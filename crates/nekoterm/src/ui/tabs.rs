@@ -223,7 +223,7 @@ pub fn tab_strip(
                     .border_1()
                     .border_color(hsla(p.accent))
                     .text_size(px(10.0))
-                    .text_color(hsla(p.accent))
+                    .text_color(hsla(p.accent_fg))
                     .child("zoom"),
             );
         }

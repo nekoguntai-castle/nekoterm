@@ -46,6 +46,18 @@ behaviour of the window itself.
   password.
 * **Themes**: built-in and user themes drive both the terminal and the window chrome (contrast-checked so light themes are
   readable); `.itermcolors` import, live preview, per-bookmark override.
+  The window chrome is drawn from the `Palette` tokens (`ui/palette.rs`), never from raw theme colours. Each token that
+  is drawn on several grounds is checked on all of them (WCAG relative luminance): text 4.5 : 1 (the main text 7 : 1 on the
+  tab bar), dim text (placeholders, "Ctrl+F", the inactive tab number) 4.5 : 1 on the tab bar, dialog, input, terminal area
+  and hover row, the accent as text (`accent_fg`: headings, the host-key fingerprint) 4.5 : 1, the keyboard focus ring and
+  the active pane border 3 : 1 against both neighbours (the ring is 2 px, drawn outside the control so a selected state
+  stays visible inside it), a disabled control a flat neutral fill with a 4.5 : 1 label (never the red or blue fill).
+  Derived tokens adapt: when a theme's accent is too weak for text, `accent_fg` is a lighter or darker variant of it
+  (the fill keeps the theme's accent); a too-light accent fill is pulled toward the ground until the ring is 3 : 1 from
+  it; dim text and the ring move toward white or black as far as needed. This applies to imported themes too, so a theme
+  can look different from its own file in the chrome, never unreadable. Not covered: contrast over a background picture or a see-through window, and per-profile theme overrides (same derivation, not asserted by the test). The sidebar button shows "sidebar shown" as a
+  pressed-in look (fill and a bar under it), not by colour alone. Segmented controls draw the ring inside (their box clips anything outside). The unit test
+  `every_builtin_theme_meets_the_contrast_floors` fails below these floors for any built-in theme.
 * **Import / export**: JSON export (passwords only when encrypted with a passphrase; it proposes a file in your Documents folder
   (`NEKOTERM_EXPORT_DIR` overrides), asks before replacing a file and never writes over the live database), import of NekoTerm
   exports only, with Skip / Overwrite / Duplicate (copies are titled "name (copy)", "name (copy 2)", ...) and a dry-run preview;
