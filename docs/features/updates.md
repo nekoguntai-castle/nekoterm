@@ -11,12 +11,15 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
 - **Nothing is downloaded until you click Install**, and the check sends only `User-Agent: NekoTerm/<version>`: no id, no data
   directory, no host name.
 - The check runs a short time after start and then about once every 24 hours (the time of the last completed check is kept in the
-  settings table, so a restart does not check again within a day). A failed automatic check is silent (it is written to the log and
+  settings table, so a restart does not check again within a day). On the release-candidate channel (the default of a release-candidate
+  build, or chosen in Settings) it runs about every 4 hours (`update::state::interval_for`); the channel decides, not the version of the
+  build, so a final build set to Release candidates also checks every 4 hours and a release-candidate build set to Stable once a day. A failed automatic check is silent (it is written to the log and
   tried again in an hour). It never runs in a temporary profile, nor when `NEKOTERM_DATA_DIR` is set (the test and end-to-end hook).
 - **Settings, General, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
   made, and the result of an automatic check that was already running is dropped. The palette action **Check for updates** always works
   and always says what it found (up to date, "no release published yet", a new version, or why the check failed). A build whose own
   version is neither `X.Y.Z` nor `X.Y.Z-rc.N` has updating switched off (no check, no offer, one log line). A release-candidate build (`0.1.0-rc.1`) keeps updating on.
+- **The update mark**: while a newer version on the chosen channel is known, a small round arrow icon sits in the tab bar left of the settings gear, with the tooltip "NekoTerm X is available". Clicking it opens the same Details dialog; it never opens anything by itself and never takes the keyboard. It is hidden when updating is off, when the offer is not newer than this build, and after **Skip this version** (unless the installer for it is already downloaded). The same mark, with its text, sits on the Settings, General, **Updates** row, next to **Check now** (the manual check, as the palette action) and the time of the last completed check. Rules: `update::mark::mark_version`.
 - A thin notice under the tab bar says "NekoTerm X.Y.Z is available" with **Details**; its close button means Later. Details opens a
   dialog with the version, the release notes as plain text (control, bidi and invisible characters are written out, never markup, never
   a link) and the buttons Install (only where this build can install), **Later** (the default) and **Skip this version**. A skipped

@@ -313,6 +313,49 @@ enum Placement {
     Split { target: PaneId, axis: Axis },
 }
 
+/// Why a split of a pane is refused, and the words for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitRefusal {
+    /// Side by side would leave a half narrower than the least pane width, but a split down fits.
+    TooNarrow,
+    /// A split down would leave a half shorter than the least pane height, but side by side fits.
+    TooShort,
+    /// Neither direction fits.
+    NoRoom,
+}
+
+impl SplitRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            SplitRefusal::TooNarrow => {
+                "This pane is too narrow to split side by side. Split it down instead."
+            }
+            SplitRefusal::TooShort => {
+                "This pane is too short to split downwards. Split it side by side instead."
+            }
+            SplitRefusal::NoRoom => "There is not enough room to split this pane.",
+        }
+    }
+}
+
+/// The reason a split of the pane at `rect` along `axis` is refused, None when it fits. A pane
+/// that looks big can still be too narrow for side by side (two panes need 2 x the least width):
+/// then the other direction is named.
+fn split_refusal(rect: tiles::Rect, axis: Axis) -> Option<SplitRefusal> {
+    if tiles::can_split(rect, axis) {
+        return None;
+    }
+    let other = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
+    Some(match (tiles::can_split(rect, other), axis) {
+        (true, Axis::Horizontal) => SplitRefusal::TooNarrow,
+        (true, Axis::Vertical) => SplitRefusal::TooShort,
+        (false, _) => SplitRefusal::NoRoom,
+    })
+}
+
 /// The pane a split goes next to, for either kind of split.
 fn split_target(dest: &Dest) -> Option<PaneId> {
     match dest {
@@ -483,6 +526,8 @@ pub struct Root {
     /// area's own prepaint, which also asks for the panes to be resized when it changed.
     measured: Rc<Cell<Option<Rect>>>,
     modals: Vec<ModalEntry>,
+    /// How many covering layers (dialogs, palette, menus) the last frame had.
+    layers_seen: usize,
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
     prev_for_next_modal: Option<FocusHandle>,
@@ -517,6 +562,9 @@ pub struct Root {
     headed: Vec<PaneId>,
     /// While a tab is dragged: its id and the strip slot the pointer is over.
     tab_drop: Option<(u64, usize)>,
+    /// While a tab is dragged over the terminal area: its id and the side of the pane it would dock
+    /// on (`root/tab_menu.rs`, `ui/dock.rs`).
+    dock_drop: Option<(u64, PaneId, tiles::Dir, bool)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -835,6 +883,7 @@ impl Root {
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
+            layers_seen: 0,
             next_modal: 1,
             prev_for_next_modal: None,
             shortcut_pending: None,
@@ -852,6 +901,7 @@ impl Root {
             tab_reveal: 0,
             headed: Vec::new(),
             tab_drop: None,
+            dock_drop: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -886,6 +936,9 @@ impl Root {
                 this.handle_request(req.clone(), None, window, cx)
             },
         ));
+        // The update mark in the tab bar follows the controller.
+        root._subs
+            .push(cx.observe(&update, |_this, _u, cx| cx.notify()));
         root._subs.push(cx.subscribe_in(
             &update,
             window,
@@ -910,6 +963,7 @@ impl Root {
                     // window and the drag would stay, with its ghost and insertion line.
                     cx.stop_active_drag(window);
                     this.tab_drop = None;
+                    this.dock_drop = None;
                     cx.notify();
                 }
             }));
@@ -3948,6 +4002,11 @@ impl Root {
         });
     }
 
+    /// The update controller (the Settings dialog shows the update mark and "Check now" from it).
+    pub(crate) fn update_controller(&self) -> Entity<crate::update::UpdateController> {
+        self.update.clone()
+    }
+
     pub(crate) fn services_ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
     }
@@ -4400,12 +4459,8 @@ impl Root {
             return;
         };
         let axis = direction.axis(rect);
-        if !tiles::can_split(rect, axis) {
-            self.toast(
-                ToastLevel::Info,
-                "There is not enough room to split this pane.".into(),
-                cx,
-            );
+        if let Some(why) = split_refusal(rect, axis) {
+            self.toast(ToastLevel::Info, why.message().into(), cx);
             return;
         }
         match bookmark.filter(|_| same_bookmark) {
@@ -6005,7 +6060,13 @@ impl Root {
         )
         .absolute()
         .size_full();
-        let mut area = div().relative().flex_1().min_w_0().min_h_0().child(measure);
+        let mut area = div()
+            .id("tile-area")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
             return area.into_any_element();
@@ -6019,6 +6080,7 @@ impl Root {
                 tab.layout.leaves().len() > 1,
             ),
         };
+        let dock_rects = panes.clone();
         // Computed from the model at every draw: nothing to keep in step.
         let zoom = tab.zoom_indicator();
         let active = tab.active;
@@ -6223,7 +6285,9 @@ impl Root {
             };
             area = area.child(h);
         }
-        area.into_any_element()
+        let hooks = self.tab_hooks(cx);
+        crate::ui::tab_drag::attach_dock_area(area, tab_id, dock_rects, &hooks, &p)
+            .into_any_element()
     }
 }
 
@@ -6352,10 +6416,20 @@ impl Render for Root {
         }
         crate::ui::modal::set_max_height(f32::from(window.viewport_size().height) * 0.92);
         let modal_open = !self.modals.is_empty();
+        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
+        // that were showing (their element is now covered, and gpui keeps such a tooltip).
+        let layers = self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.tab_menu.is_some())
+            + usize::from(self.term_menu.is_some());
+        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
+            crate::ui::tooltip::modal_opened(cx);
+        }
+        self.layers_seen = layers;
         cx.set_global(crate::files::ModalsOpen(modal_open));
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
-            t.set_anchor(crate::ui::toast::anchor_for(modal_open));
+            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
         });
         self.prune_marks();
         let specs: Vec<TabSpec> = self
@@ -6451,6 +6525,9 @@ impl Render for Root {
                 &tab_hooks,
                 &self.tab_scroll,
             )))
+            .children(self.update.read(cx).mark().map(|v| {
+                crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
+            }))
             .child(
                 div()
                     .id("open-settings")
@@ -6579,8 +6656,8 @@ impl Render for Root {
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
         }
-        for m in &self.modals {
-            root = root.child(crate::ui::modal::backdrop(m.view.clone()));
+        for (depth, m) in self.modals.iter().enumerate() {
+            root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
         }
         let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
         if self.keychain_waiting {
@@ -6836,6 +6913,33 @@ mod tests {
             "an identical request is not queued twice"
         );
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_split_names_its_real_reason() {
+        use tiles::Rect;
+        // A tall, narrow pane (a Files pane beside a shell): side by side does not fit, down does.
+        let tall = Rect::new(0.0, 0.0, 365.0, 590.0);
+        assert_eq!(
+            split_refusal(tall, Axis::Horizontal),
+            Some(SplitRefusal::TooNarrow)
+        );
+        assert_eq!(split_refusal(tall, Axis::Vertical), None);
+        // A wide, flat pane the other way round.
+        let flat = Rect::new(0.0, 0.0, 900.0, 150.0);
+        assert_eq!(
+            split_refusal(flat, Axis::Vertical),
+            Some(SplitRefusal::TooShort)
+        );
+        assert_eq!(split_refusal(flat, Axis::Horizontal), None);
+        // Neither fits: the general message.
+        let small = Rect::new(0.0, 0.0, 365.0, 150.0);
+        assert_eq!(
+            split_refusal(small, Axis::Horizontal),
+            Some(SplitRefusal::NoRoom)
+        );
+        assert!(SplitRefusal::TooNarrow.message().contains("narrow"));
+        assert!(SplitRefusal::TooShort.message().contains("short"));
     }
 
     #[test]
