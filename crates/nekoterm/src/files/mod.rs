@@ -65,6 +65,46 @@ const SWEEP_BOUND: Duration = Duration::from_secs(12);
 /// How long closing the app waits for the clean-up of partial files after cancelling transfers.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 
+/// What the one toolbar of the docked Files view can do on a browser right now (a button for
+/// something it cannot do is drawn disabled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarState {
+    pub up: bool,
+    pub refresh: bool,
+    pub home: bool,
+    pub upload: bool,
+    pub download: bool,
+    pub new_folder: bool,
+    pub rename: bool,
+    pub delete: bool,
+    pub copy_path: bool,
+    /// Hidden files are shown (the menu entry has a check).
+    pub hidden_on: bool,
+    /// The list of drives can be shown (Windows, local side).
+    pub drives: bool,
+}
+
+/// A command of the toolbar (or its "..." menu), for the browser it acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarAction {
+    Up,
+    Refresh,
+    Home,
+    Upload,
+    UploadFolder,
+    Download,
+    NewFolder,
+    Rename,
+    Delete,
+    CopyPath,
+    ToggleHidden,
+    Drives,
+    /// Ctrl+L: the path line becomes the path field.
+    EditPath,
+    /// Ctrl+F: the filter box opens.
+    Filter,
+}
+
 /// A global the root keeps up to date: some dialog is open. A conflict question waits for it.
 pub struct ModalsOpen(pub bool);
 impl gpui::Global for ModalsOpen {}
@@ -272,6 +312,13 @@ pub struct FilesView {
     shutting_down: bool,
     /// The pane's width as last painted (decides how many columns a row has).
     width: Rc<std::cell::Cell<f32>>,
+    /// Docked in the left panel, with the server's name for its path line: the compact layout
+    /// (one path line, name and size; the shared toolbar holds the buttons). None in a pane.
+    docked: Option<String>,
+    /// The path line is the path field (after a click on it or Ctrl+L) until Enter or Esc.
+    editing_path: bool,
+    /// The shared toolbar acts on this browser (its path line is marked).
+    marked: bool,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -335,8 +382,12 @@ impl FilesView {
         });
         let path_field = cx.new(|cx| TextField::new("files-path", cx));
         let sub = cx.subscribe(&path_field, |this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Submit => this.path_submitted(cx),
+            FieldEvent::Submit => {
+                this.editing_path = false;
+                this.path_submitted(cx)
+            }
             FieldEvent::Cancel => {
+                this.editing_path = false;
                 this.reset_path_text(cx);
                 this.focus_list_soon(cx);
             }
@@ -386,6 +437,9 @@ impl FilesView {
             want_select: None,
             shutting_down: false,
             width: Rc::new(std::cell::Cell::new(0.0)),
+            docked: None,
+            editing_path: false,
+            marked: false,
         }
     }
 
@@ -429,6 +483,75 @@ impl FilesView {
 
     pub fn title(&self) -> String {
         files_title(&self.host, self.cwd.as_bytes())
+    }
+
+    /// Docked in the left panel (`Some(server name)`): the compact layout; None: a pane.
+    pub fn set_docked(&mut self, label: Option<String>) {
+        self.docked = label;
+    }
+
+    /// The toolbar marks the browser it acts on.
+    pub fn set_marked(&mut self, on: bool) {
+        self.marked = on;
+    }
+
+    /// What the shared toolbar of the docked view can do here.
+    pub fn bar_state(&self) -> BarState {
+        let connected = self.link == Link::Up;
+        let picked = self.sel.visible_count(&self.listing);
+        BarState {
+            up: self.cwd.parent().is_some(),
+            refresh: connected,
+            home: connected && self.home.is_some(),
+            upload: connected,
+            download: connected && picked > 0,
+            new_folder: connected,
+            rename: connected && picked == 1,
+            delete: connected && picked > 0,
+            copy_path: true,
+            hidden_on: self.listing.show_hidden(),
+            drives: false,
+        }
+    }
+
+    /// A command of the shared toolbar (a disabled one does nothing).
+    pub fn bar(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.bar_state();
+        match a {
+            BarAction::Up if s.up => self.go_up(cx),
+            BarAction::Refresh if s.refresh => self.refresh(cx),
+            BarAction::Home if s.home => self.go_home(cx),
+            BarAction::Upload if s.upload => self.upload_files_picker(cx),
+            BarAction::UploadFolder if s.upload => self.upload_folder_picker(cx),
+            BarAction::Download if s.download => self.download_selected(cx),
+            BarAction::NewFolder if s.new_folder => self.new_folder_prompt(cx),
+            BarAction::Rename if s.rename => self.rename_prompt(cx),
+            BarAction::Delete if s.delete => self.delete_prompt(cx),
+            BarAction::CopyPath => self.copy_path(cx),
+            BarAction::ToggleHidden => {
+                let on = !self.listing.show_hidden();
+                self.listing.set_show_hidden(on);
+                cx.notify();
+            }
+            BarAction::EditPath => {
+                self.editing_path = self.docked.is_some();
+                let f = self.path_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
+                cx.notify();
+            }
+            BarAction::Filter => {
+                let f = self.filter_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -978,19 +1101,11 @@ impl FilesView {
                 true
             }
             "f" if m.control && !m.alt && !m.shift => {
-                let f = self.filter_field.clone();
-                f.update(cx, |f, cx| {
-                    f.select_all(cx);
-                    f.focus(window);
-                });
+                self.bar(BarAction::Filter, window, cx);
                 true
             }
             "l" if m.control && !m.alt && !m.shift => {
-                let f = self.path_field.clone();
-                f.update(cx, |f, cx| {
-                    f.select_all(cx);
-                    f.focus(window);
-                });
+                self.bar(BarAction::EditPath, window, cx);
                 true
             }
             "escape" => {
@@ -2192,6 +2307,7 @@ impl FilesView {
         range: std::ops::Range<usize>,
         me: &Entity<FilesView>,
         focused: bool,
+        layout: Layout,
         p: Palette,
     ) -> Vec<AnyElement> {
         let (m1, m3) = (me.clone(), me.clone());
@@ -2253,6 +2369,7 @@ impl FilesView {
             &self.listing,
             &self.sel,
             self.width.get(),
+            layout,
             focused,
             p,
             &hooks,
@@ -2315,6 +2432,73 @@ impl FilesView {
         c.into_any_element()
     }
 
+    /// The docked view's one path line: the server's name in the remote colour, then the path
+    /// (one clickable part per folder; the path field while it is edited, the filter box while
+    /// there is a filter).
+    fn docked_head(
+        &mut self,
+        me: &Entity<FilesView>,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let filter_focused = self
+            .filter_field
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
+        if self.editing_path && !self.path_field.read(cx).focus_handle(cx).is_focused(window) {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+        }
+        let field: Option<AnyElement> = if self.editing_path {
+            Some(self.path_field.clone().into_any_element())
+        } else if filtering {
+            Some(self.filter_field.clone().into_any_element())
+        } else {
+            None
+        };
+        let parts: Vec<rows::Crumb<Vec<u8>>> = if self.cwd.is_empty() {
+            Vec::new()
+        } else {
+            breadcrumbs(self.cwd.as_bytes())
+                .into_iter()
+                .map(|(text, raw)| rows::Crumb { text, to: raw })
+                .collect()
+        };
+        let crumbs = rows::elide(parts, 2)
+            .into_iter()
+            .map(|c| {
+                let (raw, m) = (c.to, me.clone());
+                rows::Crumb {
+                    text: c.text,
+                    to: Rc::new(move |_w: &mut Window, cx: &mut App| {
+                        let to = RemotePath::new(raw.clone());
+                        m.update(cx, |v, cx| v.go(to, cx))
+                    }) as Rc<dyn Fn(&mut Window, &mut App)>,
+                }
+            })
+            .collect();
+        let name = self.docked.clone().unwrap_or_default();
+        let label = if filtering && !self.editing_path {
+            format!("{name} \u{b7} filter")
+        } else {
+            name
+        };
+        let me_edit = me.clone();
+        rows::crumb_line(
+            "files-path-line",
+            label,
+            p.side_remote,
+            self.marked,
+            crumbs,
+            field,
+            move |w, cx| me_edit.update(cx, |v, cx| v.bar(BarAction::EditPath, w, cx)),
+            p,
+        )
+    }
+
     fn status_line(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut line = div()
             .flex()
@@ -2322,7 +2506,13 @@ impl FilesView {
             .items_center()
             .gap(px(8.0))
             .px(px(8.0))
-            .h(px(22.0))
+            .h(px(if self.docked.is_some() {
+                crate::left_panel::metrics::STATUS
+            } else {
+                22.0
+            }))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .flex_none()
             .text_size(px(12.0))
             .text_color(hsla(p.text_dim));
@@ -2758,7 +2948,17 @@ impl Render for FilesView {
         let one_sel = picked == 1;
         let connected = self.link == Link::Up;
         let rows = self.listing.len();
-        let layout = Layout::for_width(self.width.get());
+        let compact = self.docked.is_some();
+        let layout = if compact {
+            Layout::Compact
+        } else {
+            Layout::for_width(self.width.get())
+        };
+        let head = if compact {
+            Some(self.docked_head(&me, &p, window, cx))
+        } else {
+            None
+        };
 
         let nav = div()
             .flex()
@@ -2897,13 +3097,17 @@ impl Render for FilesView {
             }
         }
 
-        let header = div()
+        let mut header = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
             .px(px(6.0))
-            .h(px(20.0))
+            .h(px(if compact {
+                crate::left_panel::metrics::HEADER
+            } else {
+                20.0
+            }))
             .flex_none()
             .border_b_1()
             .border_color(hsla(p.border))
@@ -2916,27 +3120,28 @@ impl Render for FilesView {
                 Some(layout.size_w()),
                 &p,
                 cx,
-            ))
-            .child(self.header_cell(
-                "files-h-time",
-                if layout == Layout::Narrow {
-                    "Date (UTC)"
-                } else {
-                    "Modified (UTC)"
-                },
-                SortKey::Time,
-                Some(layout.time_w()),
-                &p,
-                cx,
-            ))
-            .child(
-                div()
-                    .w(px(layout.mode_w()))
-                    .flex_none()
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("Mode"),
-            );
+            ));
+        if layout.has_details() {
+            header = header
+                .child(self.header_cell(
+                    "files-h-time",
+                    layout.time_header(),
+                    SortKey::Time,
+                    Some(layout.time_w()),
+                    &p,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w(px(layout.mode_w()))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child("Mode"),
+                );
+        }
 
         let body: AnyElement = if rows == 0 {
             let msg = match &self.listing.state {
@@ -2946,7 +3151,7 @@ impl Render for FilesView {
                 _ => {
                     if self.listing.hidden_count() > 0 {
                         format!(
-                            "Nothing to show: {} hidden item{} (use Hidden to show them).",
+                            "Nothing to show: {} hidden item{} (\"Show hidden files\" shows them).",
                             self.listing.hidden_count(),
                             plural(self.listing.hidden_count() as u64)
                         )
@@ -2957,8 +3162,11 @@ impl Render for FilesView {
             };
             div()
                 .flex_1()
-                .p(px(12.0))
-                .text_size(px(13.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .px(px(if compact { 10.0 } else { 12.0 }))
+                .py(px(if compact { 6.0 } else { 12.0 }))
+                .text_size(px(if compact { 12.0 } else { 13.0 }))
                 .text_color(hsla(p.text_dim))
                 .child(msg)
                 .into_any_element()
@@ -2966,13 +3174,13 @@ impl Render for FilesView {
             let me2 = me.clone();
             div()
                 .flex_1()
-                .min_h(px(40.0))
+                .min_h(px(if compact { 0.0 } else { 40.0 }))
                 .child(virtual_list(
                     "files-list",
                     rows,
                     &self.scroll,
                     &p,
-                    move |range, _w, cx| me2.read(cx).row_elements(range, &me2, focused, p),
+                    move |range, _w, cx| me2.read(cx).row_elements(range, &me2, focused, layout, p),
                 ))
                 .into_any_element()
         };
@@ -2992,16 +3200,19 @@ impl Render for FilesView {
         )
         .absolute()
         .size_full();
-        div()
+        let view = div()
             .id("files-view")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(p.bg))
+            .bg(hsla(if compact { p.remote_tint } else { p.bg }))
             .text_color(hsla(p.text))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            // A drag over the list shows where it lands (the whole browser is the target).
+            .drag_over::<rows::DragData>(move |s, _, _, _| s.bg(hsla(p.hover)))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(hsla(p.hover)))
             .on_drop::<rows::DragData>(cx.listener(|this, d: &rows::DragData, _w, cx| {
                 let onto = drag::Place::Remote(this.cwd.clone());
                 this.dropped(d, onto, cx)
@@ -3010,18 +3221,19 @@ impl Render for FilesView {
                 let into = this.cwd.clone();
                 this.upload_paths(into, paths.paths().to_vec(), cx)
             }))
-            .child(measure)
-            .child(nav)
-            .child(actions)
-            .child(crumbs)
-            .child(
+            .child(measure);
+        let view = match head {
+            // Docked: one path line; the buttons are the panel's shared toolbar.
+            Some(head) => view.overflow_hidden().child(head),
+            None => view.child(nav).child(actions).child(crumbs).child(
                 div()
                     .px(px(6.0))
                     .pb(px(3.0))
                     .flex_none()
                     .child(self.filter_field.clone()),
-            )
-            .child(header)
+            ),
+        };
+        view.child(header)
             .child(body)
             .child(self.status_line(&p, cx))
             .child(self.transfers_panel(&p, cx))

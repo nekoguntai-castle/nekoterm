@@ -94,12 +94,21 @@ pub fn render_rows(
     listing: &Listing,
     sel: &Selection,
     width: f32,
+    layout: Layout,
     focused: bool,
     p: Palette,
     hooks: &Hooks,
 ) -> Vec<AnyElement> {
     let cursor = sel.cursor_name().map(<[u8]>::to_vec);
-    let layout = Layout::for_width(width);
+    let row_h = if layout.has_details() {
+        ROW_H
+    } else {
+        crate::left_panel::metrics::ROW
+    };
+    // The name gets a definite width, so a long one ends with an ellipsis (a flexible width is
+    // measured before it is known, and the text was then cut without one).
+    let name_w = layout.name_w(width);
+    let key = hooks.key;
     range
         .filter_map(|ix| {
             let e = listing.at(ix)?;
@@ -124,19 +133,34 @@ pub fn render_rows(
             } else {
                 p.text_dim
             };
+            // The docked view has no date column: the date is in the tooltip.
+            let tip = if layout.has_details() {
+                e.shown.clone()
+            } else {
+                format!(
+                    "{}\nModified: {} (UTC)",
+                    e.shown,
+                    super::model::format_mtime(e.mtime)
+                )
+            };
             let mut name = div()
                 .id(("fname", ix))
-                .flex_1()
-                .min_w(px(0.0))
+                .flex_none()
+                .w(px(if e.altered {
+                    (name_w - 18.0).max(40.0)
+                } else {
+                    name_w
+                }))
                 .truncate()
-                .tooltip(crate::ui::tooltip::tooltip(e.shown.clone(), p))
+                .tooltip(crate::ui::tooltip::tooltip(tip, p))
                 .child(e.shown.clone());
             if e.is_dir() {
                 name = name.font_weight(gpui::FontWeight::SEMIBOLD);
             }
             let mut row = div()
                 .id((hooks.key, ix))
-                .h(px(ROW_H))
+                .debug_selector(move || format!("{key}-{ix}"))
+                .h(px(row_h))
                 .w_full()
                 .flex()
                 .flex_row()
@@ -165,37 +189,43 @@ pub fn render_rows(
                         .child("\u{26A0}"),
                 );
             }
-            row = row
-                .child(
-                    div()
-                        .w(px(layout.size_w()))
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(hsla(dim))
-                        .flex()
-                        .justify_end()
-                        .child(if e.is_dir() {
-                            String::new()
-                        } else {
-                            e.size.map_or("-".into(), format_size)
-                        }),
-                )
-                .child(
-                    div()
-                        .w(px(layout.time_w()))
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(hsla(dim))
-                        .child(layout.time_text(e.mtime)),
-                )
-                .child(
-                    div()
-                        .w(px(layout.mode_w()))
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(hsla(dim))
-                        .child(layout.mode_text(e.kind, e.mode)),
-                );
+            row = row.child(
+                div()
+                    .w(px(layout.size_w()))
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(hsla(dim))
+                    .flex()
+                    .justify_end()
+                    .child(if e.is_dir() {
+                        String::new()
+                    } else {
+                        e.size.map_or("-".into(), format_size)
+                    }),
+            );
+            if layout.has_details() {
+                row = row
+                    .child(
+                        div()
+                            .w(px(layout.time_w()))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
+                            .text_color(hsla(dim))
+                            .child(layout.time_text(e.mtime)),
+                    )
+                    .child(
+                        div()
+                            .w(px(layout.mode_w()))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_size(px(11.0))
+                            .text_color(hsla(dim))
+                            .child(layout.mode_text(e.kind, e.mode)),
+                    );
+            }
             if is_cursor && focused {
                 row = row.border_1().border_color(hsla(p.focus_ring));
             }
@@ -273,4 +303,155 @@ pub fn hidden_toggle(
         )
         .child("Show hidden files")
         .on_click(click)
+}
+
+/// One part of a docked browser's path line: its text and where a click on it goes.
+pub struct Crumb<T> {
+    pub text: String,
+    pub to: T,
+}
+
+/// Keep a long path on one line: the first part (the root), "..." for the middle (a click goes
+/// to the last folder it hides) and the last `tail` parts. A short path is kept whole.
+pub fn elide<T: Clone>(parts: Vec<Crumb<T>>, tail: usize) -> Vec<Crumb<T>> {
+    let tail = tail.max(1);
+    if parts.len() <= tail + 2 {
+        return parts;
+    }
+    let n = parts.len();
+    let mut out = Vec::with_capacity(tail + 2);
+    let mut it = parts.into_iter();
+    if let Some(first) = it.next() {
+        out.push(first);
+    }
+    let rest: Vec<Crumb<T>> = it.collect();
+    let hidden_last = n - 1 - tail - 1;
+    if let Some(h) = rest.get(hidden_last) {
+        out.push(Crumb {
+            text: "\u{2026}".into(),
+            to: h.to.clone(),
+        });
+    }
+    out.extend(rest.into_iter().skip(n - 1 - tail));
+    out
+}
+
+type CrumbFn = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The one-line head of a docked browser: a stripe and a label in the side's colour ("Local" or
+/// the server's name: never the colour alone), then the path as clickable parts. A click on the
+/// empty end of the line (or Ctrl+L) turns it into the path field (`editing`). The side the
+/// toolbar acts on is marked by a heavier label and a coloured underline.
+#[allow(clippy::too_many_arguments)]
+pub fn crumb_line(
+    id: &'static str,
+    label: String,
+    colour: nekoterm_store::Color,
+    active: bool,
+    crumbs: Vec<Crumb<CrumbFn>>,
+    editing: Option<AnyElement>,
+    on_edit: impl Fn(&mut Window, &mut App) + 'static,
+    p: &Palette,
+) -> AnyElement {
+    use crate::left_panel::metrics;
+    let hover = p.hover;
+    let mut line = div()
+        .id(id)
+        .debug_selector(move || format!("{id}-line"))
+        .h(px(metrics::CRUMB))
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .pr(px(4.0))
+        .overflow_hidden()
+        .text_size(px(12.0))
+        .border_l(px(3.0))
+        .border_color(hsla(colour));
+    line = if active {
+        line.border_b(px(2.0))
+    } else {
+        line.border_b_1()
+    };
+    let mut label_el = div()
+        .flex_none()
+        .max_w(px(120.0))
+        .pl(px(4.0))
+        .truncate()
+        .text_color(hsla(colour))
+        .child(label);
+    if active {
+        label_el = label_el.font_weight(gpui::FontWeight::BOLD);
+    }
+    line = line.child(label_el);
+    match editing {
+        Some(field) => line
+            .child(div().flex_1().min_w(px(0.0)).child(field))
+            .into_any_element(),
+        None => {
+            let mut path = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap();
+            for (i, c) in crumbs.into_iter().enumerate() {
+                let go = c.to.clone();
+                path = path.child(
+                    div()
+                        .id((id, i))
+                        .flex_none()
+                        .px(px(1.0))
+                        .rounded(px(2.0))
+                        .cursor_pointer()
+                        .text_color(hsla(p.text))
+                        .hover(move |s| s.bg(hsla(hover)))
+                        .child(c.text)
+                        .on_click(move |_e: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            go(w, cx)
+                        }),
+                );
+            }
+            line.child(path)
+                .cursor_text()
+                .on_click(move |_e: &ClickEvent, w, cx| on_edit(w, cx))
+                .into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(n: usize) -> Vec<Crumb<usize>> {
+        (0..n)
+            .map(|i| Crumb {
+                text: format!("p{i}"),
+                to: i,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_short_path_is_kept_whole() {
+        for n in 0..=4 {
+            assert_eq!(elide(parts(n), 2).len(), n);
+        }
+    }
+
+    #[test]
+    fn a_long_path_keeps_the_root_and_the_last_folders_and_the_dots_go_to_the_middle() {
+        let e = elide(parts(7), 2);
+        let texts: Vec<&str> = e.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["p0", "\u{2026}", "p5", "p6"]);
+        // The dots lead to the last folder they hide.
+        assert_eq!(e[1].to, 4);
+        assert_eq!(e[2].to, 5);
+    }
 }

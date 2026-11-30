@@ -98,13 +98,57 @@ impl Loc {
     }
 }
 
-/// Where the browser starts: the home folder, else the drives (Windows) or the root.
+/// Where the browser starts: the drives on Windows; elsewhere the home folder, else the root.
 pub fn start_loc() -> Loc {
+    if cfg!(windows) {
+        return Loc::Drives;
+    }
     match nekoterm_core::platform::home_dir() {
         Some(h) if h.is_dir() => Loc::Dir(h),
-        _ if cfg!(windows) => Loc::Drives,
         _ => Loc::Dir(PathBuf::from("/")),
     }
+}
+
+/// The parts of the path line: each folder from the top down with the place a click goes to.
+/// On Windows the first part is "Drives".
+pub fn crumbs_of(loc: &Loc) -> Vec<rows::Crumb<Loc>> {
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        out.push(rows::Crumb {
+            text: "Drives".into(),
+            to: Loc::Drives,
+        });
+    }
+    if let Loc::Dir(p) = loc {
+        use std::path::Component;
+        let mut acc = PathBuf::new();
+        // "C:" waits for the "\" after it: the drive's root is one part.
+        let mut prefix = false;
+        for c in p.components() {
+            acc.push(c.as_os_str());
+            let text = match c {
+                Component::Prefix(_) => {
+                    prefix = true;
+                    continue;
+                }
+                Component::RootDir => acc.display().to_string(),
+                Component::Normal(n) => safe_text(&raw_of(n)),
+                other => other.as_os_str().to_string_lossy().into_owned(),
+            };
+            prefix = false;
+            out.push(rows::Crumb {
+                text,
+                to: Loc::Dir(acc.clone()),
+            });
+        }
+        if prefix {
+            out.push(rows::Crumb {
+                text: acc.display().to_string(),
+                to: Loc::Dir(acc.clone()),
+            });
+        }
+    }
+    out
 }
 
 /// What the path bar's text means, given the folder shown (`~` is the home folder).
@@ -300,6 +344,10 @@ pub struct LocalView {
     refocus: bool,
     /// A name to put the cursor on when the next listing is done (the folder just left).
     want_select: Option<Vec<u8>>,
+    /// The path line is the path field (after a click on it or Ctrl+L) until Enter or Esc.
+    editing_path: bool,
+    /// The shared toolbar acts on this browser (its path line is marked).
+    marked: bool,
 }
 
 impl EventEmitter<LocalEvent> for LocalView {}
@@ -335,8 +383,12 @@ impl LocalView {
         });
         let path_field = cx.new(|cx| TextField::new("local-path", cx));
         let sub = cx.subscribe(&path_field, |this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Submit => this.path_submitted(cx),
+            FieldEvent::Submit => {
+                this.editing_path = false;
+                this.path_submitted(cx)
+            }
             FieldEvent::Cancel => {
+                this.editing_path = false;
                 this.reset_path_text(cx);
                 this.refocus = true;
                 cx.notify();
@@ -359,6 +411,8 @@ impl LocalView {
             status: None,
             refocus: false,
             want_select: None,
+            editing_path: false,
+            marked: false,
         };
         v.list(cx);
         v.reset_path_text(cx);
@@ -376,6 +430,78 @@ impl LocalView {
             self.path_field.read(cx).focus_handle(cx),
             self.filter_field.read(cx).focus_handle(cx),
         ]
+    }
+
+    /// The toolbar marks the browser it acts on.
+    pub fn set_marked(&mut self, on: bool) {
+        self.marked = on;
+    }
+
+    /// What the shared toolbar can do here. Upload, download, new folder, rename and delete are
+    /// the server side's: they are off while the local side is the one acted on.
+    pub fn bar_state(&self) -> super::BarState {
+        super::BarState {
+            up: self.cwd().parent().is_some(),
+            refresh: true,
+            home: self.home.is_some(),
+            copy_path: self.cwd().dir().is_some(),
+            hidden_on: self.listing.show_hidden(),
+            drives: cfg!(windows) && *self.cwd() != Loc::Drives,
+            ..Default::default()
+        }
+    }
+
+    /// A command of the shared toolbar.
+    pub fn bar(&mut self, a: super::BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        use super::BarAction as A;
+        match a {
+            A::Up => self.go_up(cx),
+            A::Refresh => self.refresh(cx),
+            A::Home => self.go_home(cx),
+            A::Drives => self.go(Loc::Drives, cx),
+            A::ToggleHidden => {
+                let s = !self.listing.show_hidden();
+                self.listing.set_show_hidden(s);
+                cx.notify();
+            }
+            A::CopyPath => {
+                if self.sel.visible_count(&self.listing) > 0 {
+                    self.menu_chosen(super::menu::Choice::CopyPath.id(), cx);
+                } else if let Some(d) = self.cwd().dir() {
+                    let (text, exact) =
+                        super::model::copyable_path(d.display().to_string().as_bytes());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.toast(
+                        if exact { ToastLevel::Info } else { ToastLevel::Warning },
+                        if exact {
+                            "Path copied.".into()
+                        } else {
+                            "Copied, but the path has unusual characters: they are copied as visible marks.".into()
+                        },
+                        cx,
+                    );
+                }
+            }
+            A::EditPath => {
+                self.editing_path = true;
+                let f = self.path_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
+                cx.notify();
+            }
+            A::Filter => {
+                let f = self.filter_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
+                cx.notify();
+            }
+            // The server side's commands.
+            A::Upload | A::UploadFolder | A::Download | A::NewFolder | A::Rename | A::Delete => {}
+        }
     }
 
     /// The folder shown, as a place a drop lands in (None at the list of drives).
@@ -605,19 +731,11 @@ impl LocalView {
                 true
             }
             "f" if m.control && !m.alt && !m.shift => {
-                let f = self.filter_field.clone();
-                f.update(cx, |f, cx| {
-                    f.select_all(cx);
-                    f.focus(window);
-                });
+                self.bar(super::BarAction::Filter, window, cx);
                 true
             }
             "l" if m.control && !m.alt && !m.shift => {
-                let f = self.path_field.clone();
-                f.update(cx, |f, cx| {
-                    f.select_all(cx);
-                    f.focus(window);
-                });
+                self.bar(super::BarAction::EditPath, window, cx);
                 true
             }
             "escape" => {
@@ -760,39 +878,6 @@ impl LocalView {
 
     // ------------------------------------------------------------ drawing
 
-    fn small_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        enabled: bool,
-        p: &Palette,
-        on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        let mut b = div()
-            .id(id)
-            .px(px(7.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(hsla(p.border))
-            .bg(hsla(p.raised))
-            .text_size(px(12.0))
-            .text_color(hsla(if enabled { p.text } else { p.text_dim }))
-            .child(label);
-        if enabled {
-            let hover = p.hover;
-            b = b
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla(hover)))
-                .on_click(on);
-        } else {
-            b = b.opacity(0.55);
-        }
-        b
-    }
-
     fn header_cell(
         &self,
         id: &'static str,
@@ -811,6 +896,8 @@ impl LocalView {
         let mut c = div()
             .id(id)
             .flex_none()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .cursor_pointer()
             .text_size(px(11.0))
             .text_color(hsla(p.text_dim))
@@ -905,80 +992,66 @@ impl Render for LocalView {
         self.path_field.update(cx, |f, _| f.set_palette(p));
         self.filter_field.update(cx, |f, _| f.set_palette(p));
         let focused = self.focus.is_focused(window);
-        let layout = super::model::Layout::for_width(self.width.get());
+        // The local browser only lives in the docked view: name and size, the date in a tooltip.
+        let layout = super::model::Layout::Compact;
         let rows_n = self.listing.len();
 
-        let nav = div()
-            .flex()
-            .flex_wrap()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(6.0))
-            .py(px(4.0))
-            .flex_none()
-            .child(self.small_button(
-                "local-up",
-                "Up",
-                self.cwd().parent().is_some(),
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_up(cx)),
-            ))
-            .child(self.small_button(
-                "local-refresh",
-                "Refresh",
-                true,
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| this.refresh(cx)),
-            ))
-            .child(self.small_button(
-                "local-home",
-                "Home",
-                self.home.is_some(),
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .child(self.path_field.clone()),
-            );
-        let nav = if cfg!(windows) {
-            nav.child(self.small_button(
-                "local-drives",
-                "Drives",
-                *self.cwd() != Loc::Drives,
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| this.go(Loc::Drives, cx)),
-            ))
+        let filter_focused = self
+            .filter_field
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
+        if self.editing_path && !self.path_field.read(cx).focus_handle(cx).is_focused(window) {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+        }
+        // The path line: the crumbs, or the path field while it is edited, or the filter box
+        // while there is a filter (the line keeps its one-line height in every case).
+        let field: Option<AnyElement> = if self.editing_path {
+            Some(self.path_field.clone().into_any_element())
+        } else if filtering {
+            Some(self.filter_field.clone().into_any_element())
         } else {
-            nav
+            None
         };
-        let opts = div()
-            .flex()
-            .flex_row()
-            .px(px(6.0))
-            .pb(px(2.0))
-            .flex_none()
-            .child(rows::hidden_toggle(
-                "local-hidden",
-                self.listing.show_hidden(),
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| {
-                    let s = !this.listing.show_hidden();
-                    this.listing.set_show_hidden(s);
-                    cx.notify();
-                }),
-            ));
+        let crumbs = rows::elide(crumbs_of(self.cwd()), 2)
+            .into_iter()
+            .map(|c| {
+                let (to, m) = (c.to, me.clone());
+                rows::Crumb {
+                    text: c.text,
+                    to: Rc::new(move |_w: &mut Window, cx: &mut App| {
+                        let to = to.clone();
+                        m.update(cx, |v, cx| v.go(to, cx))
+                    }) as Rc<dyn Fn(&mut Window, &mut App)>,
+                }
+            })
+            .collect();
+        let me_edit = me.clone();
+        let crumb = rows::crumb_line(
+            "local-path-line",
+            if filtering && !self.editing_path {
+                "Local \u{b7} filter".into()
+            } else {
+                "Local".into()
+            },
+            p.side_local,
+            self.marked,
+            crumbs,
+            field,
+            move |w, cx| me_edit.update(cx, |v, cx| v.bar(super::BarAction::EditPath, w, cx)),
+            &p,
+        );
 
         let header = div()
+            .debug_selector(|| "local-header".to_string())
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
             .px(px(6.0))
-            .h(px(20.0))
+            .h(px(crate::left_panel::metrics::HEADER))
             .flex_none()
             .border_b_1()
             .border_color(hsla(p.border))
@@ -991,30 +1064,14 @@ impl Render for LocalView {
                 Some(layout.size_w()),
                 &p,
                 cx,
-            ))
-            .child(self.header_cell(
-                "local-h-time",
-                "Modified (UTC)",
-                SortKey::Time,
-                Some(layout.time_w()),
-                &p,
-                cx,
-            ))
-            .child(
-                div()
-                    .w(px(layout.mode_w()))
-                    .flex_none()
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("Mode"),
-            );
+            ));
 
         let body: AnyElement = if rows_n == 0 {
             let msg = match &self.listing.state {
                 LoadState::Loading => "Reading the folder...".to_string(),
                 LoadState::Failed(why) => format!("The folder could not be read: {why}"),
                 _ if self.listing.hidden_count() > 0 => format!(
-                    "Nothing to show: {} hidden item{} (use Hidden to show them).",
+                    "Nothing to show: {} hidden item{} (\"...\" > Show hidden files).",
                     self.listing.hidden_count(),
                     plural(self.listing.hidden_count() as u64)
                 ),
@@ -1022,8 +1079,11 @@ impl Render for LocalView {
             };
             div()
                 .flex_1()
-                .p(px(12.0))
-                .text_size(px(13.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .px(px(10.0))
+                .py(px(6.0))
+                .text_size(px(12.0))
                 .text_color(hsla(p.text_dim))
                 .child(msg)
                 .into_any_element()
@@ -1031,7 +1091,7 @@ impl Render for LocalView {
             let (me2, hooks) = (me.clone(), self.hooks(&me));
             div()
                 .flex_1()
-                .min_h(px(40.0))
+                .min_h(px(0.0))
                 .child(virtual_list(
                     "local-list",
                     rows_n,
@@ -1044,6 +1104,7 @@ impl Render for LocalView {
                             &v.listing,
                             &v.sel,
                             v.width.get(),
+                            layout,
                             focused,
                             p,
                             &hooks,
@@ -1066,16 +1127,19 @@ impl Render for LocalView {
             count.push_str(&format!(", {picked} selected"));
         }
         let mut status = div()
+            .debug_selector(|| "local-status".to_string())
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .px(px(8.0))
-            .h(px(22.0))
+            .h(px(crate::left_panel::metrics::STATUS))
             .flex_none()
-            .text_size(px(12.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(11.0))
             .text_color(hsla(p.text_dim))
-            .child(count);
+            .child(div().flex_none().child(count));
         if let Some((t, err)) = &self.status {
             status = status.child(
                 div()
@@ -1108,10 +1172,13 @@ impl Render for LocalView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(p.bg))
+            .overflow_hidden()
+            .bg(hsla(p.local_tint))
             .text_color(hsla(p.text))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            // A drag over the list shows where it lands (the whole browser is the target).
+            .drag_over::<DragData>(move |s, _, _, _| s.bg(hsla(p.hover)))
             .on_drop::<DragData>(move |d, _w, cx| {
                 let d = d.clone();
                 drop_me.update(cx, |v, cx| {
@@ -1121,15 +1188,7 @@ impl Render for LocalView {
                 });
             })
             .child(measure)
-            .child(nav)
-            .child(opts)
-            .child(
-                div()
-                    .px(px(6.0))
-                    .pb(px(3.0))
-                    .flex_none()
-                    .child(self.filter_field.clone()),
-            )
+            .child(crumb)
             .child(header)
             .child(body)
             .child(status)
@@ -1146,6 +1205,33 @@ mod tests {
         for n in ["plain.txt", "with space", "\u{e9}t\u{e9}", "a;b"] {
             let raw = raw_of(OsStr::new(n));
             assert_eq!(path_from_raw(&dir, &raw), dir.join(n));
+        }
+    }
+
+    #[test]
+    fn the_browser_starts_at_the_drives_on_windows_and_at_home_elsewhere() {
+        if cfg!(windows) {
+            assert_eq!(start_loc(), Loc::Drives);
+        } else {
+            assert!(matches!(start_loc(), Loc::Dir(_)));
+        }
+    }
+
+    #[test]
+    fn the_path_line_has_one_part_per_folder_and_the_drive_root_is_one_part() {
+        let texts = |l: &Loc| -> Vec<String> { crumbs_of(l).into_iter().map(|c| c.text).collect() };
+        if cfg!(windows) {
+            let at = Loc::Dir(PathBuf::from(r"C:\Users\someone"));
+            assert_eq!(texts(&at), ["Drives", r"C:\", "Users", "someone"]);
+            let c = crumbs_of(&at);
+            assert_eq!(c[0].to, Loc::Drives);
+            assert_eq!(c[1].to, Loc::Dir(PathBuf::from(r"C:\")));
+            assert_eq!(c[3].to, at);
+            assert_eq!(texts(&Loc::Drives), ["Drives"]);
+        } else {
+            let at = Loc::Dir(PathBuf::from("/home/someone"));
+            assert_eq!(texts(&at), ["/", "home", "someone"]);
+            assert_eq!(crumbs_of(&at)[1].to, Loc::Dir(PathBuf::from("/home")));
         }
     }
 
@@ -1260,5 +1346,110 @@ mod focus_tests {
             assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
             assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
         });
+    }
+}
+
+/// The docked local browser at the least height the panel's plan gives a browser, and at the
+/// heights the plan gives it in small windows: at least four whole rows, and the path line, the
+/// header, the rows and the count line never overlap (before the fix the path, the buttons, the
+/// hidden-files box and the filter box took all of it: no row at all at 1424x829 at 150%).
+#[cfg(all(test, not(windows)))]
+mod layout_tests {
+    use super::*;
+    use crate::left_panel::{self, metrics};
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, size};
+
+    struct Host {
+        view: Entity<LocalView>,
+        h: f32,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(260.0))
+                .h(px(self.h))
+                .debug_selector(|| "host-box".to_string())
+                .child(self.view.clone())
+        }
+    }
+
+    fn b(cx: &mut VisualTestContext, s: &str) -> Option<Bounds<Pixels>> {
+        let name: &'static str = Box::leak(s.to_string().into_boxed_str());
+        cx.debug_bounds(name)
+    }
+
+    /// The height the plan gives the local browser in a window of `win` logical px, with Show
+    /// and Browse both set to Both.
+    fn planned(win: (f32, f32)) -> f32 {
+        let p = left_panel::plan(&left_panel::DockInput {
+            width: 260.0,
+            height: win.1 - 30.0 - metrics::SHOW_BAR,
+            state: left_panel::PanelState {
+                mode: left_panel::PanelMode::Both,
+                side: left_panel::FilesSide::Both,
+                ..Default::default()
+            },
+            bookmarks_content: 214.0,
+            prefer_bookmarks: false,
+            active: left_panel::Which::Local,
+        });
+        match p.local {
+            left_panel::Part::Shown(h) => h,
+            other => panic!("{win:?}: the local browser is not shown: {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn the_docked_local_list_shows_four_rows_and_nothing_overlaps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for i in 0..40 {
+            std::fs::write(dir.path().join(format!("file-{i:02}.txt")), b"x").expect("write");
+        }
+        let mut heights = vec![metrics::side_min()];
+        for win in [(1280.0, 720.0), (1366.0, 768.0), (949.0, 553.0)] {
+            heights.push(planned(win));
+        }
+        for h in heights {
+            let path = dir.path().to_path_buf();
+            let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, cx| Host {
+                view: cx.new(LocalView::new),
+                h,
+            });
+            cx.simulate_resize(size(px(400.0), px(900.0)));
+            host.update(cx, |h, cx| {
+                let v = h.view.clone();
+                v.update(cx, |v, cx| v.go(Loc::Dir(path.clone()), cx));
+            });
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(|window, _| window.refresh());
+            }
+            cx.run_until_parked();
+            let frame = b(cx, "host-box").expect("host");
+            let line = b(cx, "local-path-line-line").expect("path line");
+            let header = b(cx, "local-header").expect("header");
+            let status = b(cx, "local-status").expect("count line");
+            let rows: Vec<Bounds<Pixels>> = (0..40)
+                .filter_map(|i| b(cx, &format!("lrow-{i}")))
+                .collect();
+            let whole = rows
+                .iter()
+                .filter(|r| r.top() >= header.bottom() && r.bottom() <= status.top())
+                .count();
+            assert!(whole >= 4, "height {h}: {whole} whole rows");
+            assert!(
+                line.bottom() <= header.top(),
+                "height {h}: path line over the header"
+            );
+            assert!(
+                header.bottom() <= rows[0].top(),
+                "height {h}: header over the rows"
+            );
+            assert!(
+                status.bottom() <= frame.bottom() + px(0.5),
+                "height {h}: count line cut off"
+            );
+        }
     }
 }
