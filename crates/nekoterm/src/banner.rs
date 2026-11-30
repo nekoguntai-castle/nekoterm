@@ -5,12 +5,22 @@
 use crate::disconnect::{Action, FormError, FormKind, Shown, Tone};
 use crate::theme::{Theme, hsla};
 use crate::ui::text_buffer::Charset;
-use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::text_field::{FieldEvent, MIN_FIELD_WIDTH, TextField};
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+
+/// Width of the field in a form row. Never below what the field itself needs
+/// ([`MIN_FIELD_WIDTH`]): a narrower box would let the field run out of it under the next label.
+pub fn field_width(kind: FormKind, index: usize) -> f32 {
+    match (kind, index) {
+        (FormKind::Serial, _) => 320.0,
+        (_, 1) => MIN_FIELD_WIDTH,
+        _ => 220.0,
+    }
+}
 
 pub fn end_banner_sized(
     theme: &Theme,
@@ -226,11 +236,7 @@ pub fn down_banner<V: 'static>(
             .gap_x(px(16.0))
             .gap_y(px(6.0));
         for (i, (label, f)) in form.kind().labels().iter().zip(&form.fields).enumerate() {
-            let w = match (form.kind(), i) {
-                (FormKind::Serial, _) => 320.0,
-                (_, 1) => 90.0,
-                _ => 220.0,
-            };
+            let w = field_width(form.kind(), i);
             row = row.child(
                 div()
                     .flex()
@@ -300,4 +306,26 @@ pub fn down_banner<V: 'static>(
         .border_color(hsla(color))
         .child(col)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_field_is_given_a_box_narrower_than_its_own_minimum() {
+        for kind in [
+            FormKind::Ssh,
+            FormKind::Telnet { has_user: true },
+            FormKind::Telnet { has_user: false },
+            FormKind::Serial,
+        ] {
+            for i in 0..kind.labels().len() {
+                assert!(
+                    field_width(kind, i) >= MIN_FIELD_WIDTH,
+                    "{kind:?} field {i}: the box is narrower than the field, which would run under the next label"
+                );
+            }
+        }
+    }
 }

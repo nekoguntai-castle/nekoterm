@@ -15,7 +15,10 @@
 //! The geometry is pure functions ([`slot_in_tab`], [`drop_move`]) and unit tested; the gpui part
 //! is a thin layer that cannot be driven headlessly.
 
-use crate::ui::palette::{Palette, hsla};
+use crate::ui::dock;
+use crate::ui::palette::{Palette, hsla, hsla_a};
+use crate::ui::panes::PaneId;
+use crate::ui::tiles::{Dir, Rect};
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, Point, Render, Stateful, StatefulInteractiveElement, Styled,
@@ -35,6 +38,9 @@ pub struct TabDrag {
 pub enum DropTarget {
     /// Between tabs: slot `i` is the gap before tab `i`; slot `len` is after the last tab.
     Slot(usize),
+    /// Onto the terminal area: on the `dir` side of the pane `pane` of the shown tab (a dock as
+    /// a split, `ui/dock.rs`).
+    Dock { pane: PaneId, dir: Dir },
 }
 
 type HoverFn = Rc<dyn Fn(u64, Option<DropTarget>, &mut Window, &mut App)>;
@@ -47,6 +53,12 @@ pub struct TabHooks {
     /// Where the insertion line is drawn (the window sets it only for a drop that would move the
     /// tab), or None.
     pub indicator: Option<usize>,
+    /// The side of a pane the tab would dock on and whether that is allowed (a refused side is
+    /// shown as not allowed), or None.
+    pub dock: Option<(PaneId, Dir, bool)>,
+    /// The tiled area in window coordinates (as last painted): a pointer inside it is not "left the
+    /// strip" for the strip's row, whatever the order the listeners run in.
+    pub content: Option<Rect>,
     /// Show the number at the start of each tab (`ui/tab_number.rs`).
     pub numbers: bool,
     /// The pointer is over a place a drag could land, or None when it is over none (also called
@@ -56,6 +68,9 @@ pub struct TabHooks {
     pub on_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
+    /// Tooltip of the new-tab button and of a tab's close button (with their shortcuts).
+    pub new_tip: String,
+    pub close_tip: String,
 }
 
 /// The insertion slot for a pointer at `x` over tab `index` that spans `left..left + width`:
@@ -194,14 +209,92 @@ pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
         .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
 }
 
+/// Is (`x`, `y`) inside `r` (its near edges in, its far edges out)?
+pub fn in_rect(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
 /// The pointer left the strip altogether: no place to land (set on the strip's row).
 pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
+    let content = hooks.content;
     row.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
-        if !ev.bounds.contains(&ev.event.position) {
+        let at = ev.event.position;
+        let over_content = content.is_some_and(|r| in_rect(r, f32::from(at.x), f32::from(at.y)));
+        if !ev.bounds.contains(&at) && !over_content {
             hover(ev.drag(cx).tab_id, None, window, cx);
         }
     })
+}
+
+/// The tiled area of the shown tab (`tab_id`) while a tab is dragged: reports the side of the pane
+/// the pointer is on (`panes`: each pane's rectangle in the area, as drawn) and, once that is
+/// known, covers the area with a catcher that takes the drop and tints the half the tab would
+/// take. The tab being dragged is never a target for itself.
+pub fn attach_dock_area(
+    area: Stateful<Div>,
+    tab_id: u64,
+    panes: Vec<(PaneId, Rect)>,
+    hooks: &TabHooks,
+    p: &Palette,
+) -> Stateful<Div> {
+    let hover = hooks.on_hover.clone();
+    let dropped = hooks.on_drop.clone();
+    let shown = hooks.dock.and_then(|(pane, dir, ok)| {
+        let r = panes.iter().find(|(id, _)| *id == pane)?.1;
+        Some((dock::zone_rect(r, dir), ok))
+    });
+    let mut area = area.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+        let at = ev.event.position;
+        let id = ev.drag(cx).tab_id;
+        if ev.bounds.contains(&at) {
+            let target = (id != tab_id)
+                .then(|| {
+                    dock::pane_zone_at(
+                        &panes,
+                        f32::from(at.x - ev.bounds.left()),
+                        f32::from(at.y - ev.bounds.top()),
+                    )
+                })
+                .flatten()
+                .map(|(pane, dir)| DropTarget::Dock { pane, dir });
+            hover(id, target, window, cx);
+        } else if at.y >= ev.bounds.top() {
+            // Left the area sideways or downwards; above it is the strip, which reports itself.
+            hover(id, None, window, cx);
+        }
+    });
+    if let Some((z, allowed)) = shown {
+        let tone = if allowed { p.accent } else { p.warn };
+        area = area.child(
+            div()
+                .id("dock-catcher")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(z.x))
+                        .top(px(z.y))
+                        .w(px(z.w))
+                        .h(px(z.h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(hsla_a(tone, 0.25))
+                        .border_2()
+                        .border_color(hsla(tone))
+                        .text_size(px(13.0))
+                        .text_color(hsla(p.text))
+                        .children((!allowed).then_some("Not enough room")),
+                ),
+        );
+    }
+    area
 }
 
 fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
@@ -217,6 +310,16 @@ fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_over_the_tile_area_is_not_outside_the_strips_reach() {
+        let r = Rect::new(100.0, 50.0, 400.0, 200.0);
+        assert!(in_rect(r, 100.0, 50.0));
+        assert!(in_rect(r, 499.0, 249.0));
+        assert!(!in_rect(r, 500.0, 100.0));
+        assert!(!in_rect(r, 300.0, 49.0));
+        assert!(!in_rect(r, 99.0, 100.0));
+    }
 
     #[test]
     fn the_slot_is_before_a_tab_in_its_left_half_and_after_it_in_its_right_half() {
