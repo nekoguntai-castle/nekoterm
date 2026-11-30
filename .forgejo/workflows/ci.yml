@@ -6,8 +6,10 @@ on:
   # re-runs the full suite on main.
   push:
     branches: ['forgejo-mq/*']
-  # Default pull_request types only (do not add `labeled`: forgejo-mq toggles mq/*
-  # labels on PRs, which would otherwise trigger spurious CI runs).
+  # Affected e2e groups run on pull requests as well as forgejo-mq/*, schedule, and
+  # workflow_dispatch because forgejo-mq fast-paths up-to-date PRs without creating a
+  # forgejo-mq/* branch. Default pull_request types only (do not add `labeled`:
+  # forgejo-mq toggles mq/* labels on PRs, which would otherwise trigger spurious CI runs).
   pull_request:
   schedule:
     # Nightly full run on main (including all e2e groups) at 00:00 HST / 10:00 UTC.
@@ -39,10 +41,10 @@ env:
 
 jobs:
   # Path-based filter and event policy: skips unaffected jobs on pull requests and merge-queue
-  # branches (`forgejo-mq/*`) while keeping passing status checks for branch protection. Routine
-  # pull requests defer the heavy `e2e` matrix to `forgejo-mq/*` unless the PR directly touches
-  # E2E scripts/helpers/seed/fixtures/CI workflow or carries the `run-e2e` label (evaluated on
-  # push/reopen). Nightly schedules and manual runs always run the full suite.
+  # branches (`forgejo-mq/*`) while keeping passing status checks for branch protection. Affected
+  # `e2e` groups run on pull requests (as well as `forgejo-mq/*`, `schedule`, and
+  # `workflow_dispatch`) because `forgejo-mq` fast-paths up-to-date PRs without creating a
+  # `forgejo-mq/*` branch. Nightly schedules and manual runs always run the full suite.
   changes:
     name: changes
     runs-on: ubuntu-latest
@@ -89,7 +91,6 @@ jobs:
           REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
           is_mq_push=false
@@ -126,13 +127,12 @@ jobs:
             classified=$(printf '%s\n' \
               lint=true rust_test=true need_gui_bin=true cross_windows=true docker=true \
               selftest=true e2e_gui=true e2e_ssh1=true e2e_ssh2=true e2e_mixed=true \
-              e2e_direct=true e2e_deferred=false run_e2e=true need_gui_artifact=true)
+              run_e2e=true need_gui_artifact=true)
           else
             classified=$(printf '%s\n' "$files" \
               | CI_APPLY_EVENT_POLICY=1 \
                 CI_EVENT_NAME="$EVENT_NAME" \
                 CI_REF="$REF" \
-                CI_PR_LABELS_JSON="${PR_LABELS_JSON:-}" \
                 bash scripts/ci/classify-changes.sh)
           fi
 
@@ -777,11 +777,12 @@ jobs:
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
   # non-zero, prints a FAIL or skip line, or reports no checks at all.
   #
-  # Runs on merge-queue test branches (`forgejo-mq/*`), manual dispatches, the nightly main
-  # schedule, and pull requests that directly touch E2E files/CI workflow or carry the `run-e2e`
-  # label (routine PRs defer `e2e` to `forgejo-mq/*`). Uses the pre-baked Debian 13 image
-  # (nekoterm-ci-linux) and downloads the binaries built once by `build` — no apt-get, no target
-  # cache restore, and no duplicate builds. On failure the screenshots and logs are uploaded.
+  # Runs affected groups on pull requests and merge-queue branches (`forgejo-mq/*`), and all
+  # groups on manual dispatches and the nightly main schedule (pull requests run affected `e2e`
+  # groups because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/*`
+  # branch). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and downloads the binaries
+  # built once by `build` — no apt-get, no target cache restore, and no duplicate builds. On
+  # failure the screenshots and logs are uploaded.
   e2e:
     name: e2e (${{ matrix.group }})
     needs: [changes, build]
@@ -879,6 +880,9 @@ jobs:
           path: target/e2e-out
           if-no-files-found: warn
 
+  # Dedicated `gui` E2E group (no Docker fixtures). Runs when affected on pull requests and
+  # `forgejo-mq/*` branches (because `forgejo-mq` fast-paths up-to-date PRs without creating a
+  # `forgejo-mq/*` branch), and unconditionally on `schedule` and `workflow_dispatch`.
   e2e-gui:
     name: e2e (gui)
     needs: [changes, build, test]
