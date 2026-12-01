@@ -91,6 +91,8 @@ pub enum Error {
     ThemeParse(String),
     #[error(transparent)]
     QuickCommand(#[from] crate::quick_commands::QuickCommandError),
+    #[error(transparent)]
+    Layout(#[from] crate::layouts::LayoutError),
     #[error("no suitable data directory could be determined")]
     NoDataDir,
 }

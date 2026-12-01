@@ -24,6 +24,7 @@ mod app;
 mod appearance;
 mod backdrop_setting;
 mod banner;
+mod bell;
 mod bg_effect;
 mod bg_image;
 mod binding_trust;
@@ -42,13 +43,17 @@ mod editor;
 mod files;
 mod files_toggle;
 mod find;
+mod forwards_dialog;
+mod forwards_ui;
 mod history;
 mod host_question;
 mod i18n;
 mod import_export;
+mod inband_ui;
 mod keygen_ui;
 mod keys;
 mod known_hosts_ui;
+mod layouts_ui;
 mod left_panel;
 mod ligatures;
 mod mark_cache;
@@ -82,15 +87,19 @@ mod runs;
 mod secrets_ui;
 mod selftest;
 mod session;
+mod session_restore;
 mod settings_ui;
+mod shell_picker;
 mod shell_state;
 mod shell_ui;
 mod sidebar;
 mod single_instance;
 mod snapshot;
+mod ssh_import;
 mod ssh_session;
 mod ssh_view;
 mod stats;
+mod status_bar;
 mod streams;
 mod sync_ui;
 mod tab_activity;
@@ -108,10 +117,11 @@ mod update;
 mod view;
 mod whats_new;
 mod widgets_panel;
+mod window_hub;
 mod x11;
 mod x11_dialog;
 
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::Application;
 use std::path::PathBuf;
 
 fn usage() {
@@ -165,6 +175,7 @@ fn main() -> std::process::ExitCode {
     let mut initial: Vec<root::Initial> = Vec::new();
     let mut stream_texts: Vec<String> = Vec::new();
     let mut opens: Vec<deep_link::Open> = Vec::new();
+    let mut new_window = false;
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // macOS LaunchServices passes `-psn_0_...` when launching an app bundle.
     if cfg!(target_os = "macos") {
@@ -195,7 +206,13 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(cli::Cli::Mcp) => return mcp_server::run_stdio(),
-            Ok(cli::Cli::Run(open)) => opens.extend(open),
+            Ok(cli::Cli::Run {
+                open,
+                new_window: nw,
+            }) => {
+                opens.extend(open);
+                new_window = nw;
+            }
             Err(e) => {
                 eprintln!("nekoterm: {e}");
                 return std::process::ExitCode::from(2);
@@ -275,6 +292,7 @@ fn main() -> std::process::ExitCode {
                 .collect(),
             stream: stream_texts,
             open: opens,
+            new_window,
         };
         match dir.map(|d| single_instance::acquire(&d, &ask)) {
             Ok(single_instance::Outcome::Primary(mut g)) => {
@@ -313,46 +331,51 @@ fn main() -> std::process::ExitCode {
     }
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_in = failed.clone();
-    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let (mut url_tx, mut url_rx) =
+        futures::channel::mpsc::channel::<root::OpenUrlBatch>(root::MAX_OPEN_URL_BATCHES);
+    let url_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url_dropped_cb = url_dropped.clone();
     let gpui_app = Application::new();
     // macOS delivers `ssh://` and `telnet://` deep links via Apple Events (`application:openURLs:`)
-    // rather than argv; buffer them through the channel so URLs arriving during launch are handled
-    // once the window is ready.
+    // rather than argv; buffer them through a bounded channel so URLs arriving during cold launch
+    // or while running go through `Root::on_open_urls` and its confirmation queue.
     gpui_app.on_open_urls(move |urls| {
-        let _ = url_tx.unbounded_send(urls);
+        match root::enqueue_open_url_batch(&mut url_tx, &url_dropped_cb, urls) {
+            Ok(()) => {}
+            Err(root::OpenUrlSendError::Full(count)) => {
+                eprintln!(
+                    "nekoterm: dropped an incoming open-URL batch ({count} link(s); queue full)"
+                );
+            }
+            Err(root::OpenUrlSendError::Disconnected) => {
+                eprintln!("nekoterm: open-URL channel disconnected; ignoring incoming URLs");
+            }
+        }
     });
     gpui_app.on_reopen(|cx| {
         cx.activate(true);
-        if let Some(w) = cx.windows().first() {
+        if let Some(w) =
+            window_hub::active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
+        {
             let _ = w.update(cx, |_, window, _| window.activate_window());
+        } else {
+            window_hub::open_new_window(Vec::new(), cx);
         }
     });
     gpui_app.run(move |cx| {
-        let os = ui::titlebar::TitlebarOs::current();
-        let bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(ui::titlebar::titlebar_options(os, custom_titlebar)),
-                window_decorations: ui::titlebar::window_decorations(os, custom_titlebar),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| root::Root::new(window, cx, initial, custom_titlebar)),
-        );
-        let root = match opened {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("nekoterm: could not open a window: {e}");
-                failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
-                cx.quit();
-                return;
-            }
+        window_hub::init_with_titlebar(custom_titlebar, cx);
+        let Some(root) = window_hub::open_new_window(initial, cx) else {
+            failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+            cx.quit();
+            return;
         };
-        // The window's close button goes through `Root::request_quit` (the quit question and the
-        // bounded clean-up of partial files); this only ends the process once the window is gone.
+        // Each window's close button goes through `Root::request_close_window` (and closing the
+        // last window or `Action::Quit` goes through `window_hub::request_app_quit`); this ends
+        // the process once all windows are gone.
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            window_hub::prune_closed_windows(cx);
+            if cx.windows().is_empty() && !window_hub::is_quitting(cx) {
+                window_hub::quit_now_all(false, cx);
             }
         })
         .detach();
@@ -368,26 +391,26 @@ fn main() -> std::process::ExitCode {
         cx.activate(true);
         {
             use futures::StreamExt;
-            let root_urls = root;
             cx.spawn(async move |cx| {
-                while let Some(urls) = url_rx.next().await {
-                    let open: Vec<deep_link::Open> = urls
-                        .into_iter()
-                        .filter(|u| deep_link::parse_url(u).is_ok())
-                        .map(deep_link::Open::Url)
-                        .collect();
-                    if open.is_empty() {
-                        continue;
-                    }
-                    let req = single_instance::Request {
-                        ssh: Vec::new(),
-                        stream: Vec::new(),
-                        open,
-                    };
-                    if root_urls
-                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
-                        .is_err()
-                    {
+                while let Some(batch) = url_rx.next().await {
+                    let overflow = url_dropped.swap(0, std::sync::atomic::Ordering::AcqRel);
+                    let res = cx.update(|cx| {
+                        let target = window_hub::active_window_handle(cx)
+                            .or_else(|| cx.windows().into_iter().next())
+                            .or_else(|| {
+                                window_hub::open_new_window(Vec::new(), cx).map(Into::into)
+                            });
+                        if let Some(handle) = target {
+                            let _ = handle.update(cx, |view, window, cx| {
+                                if let Ok(root) = view.downcast::<root::Root>() {
+                                    root.update(cx, |root, cx| {
+                                        root.on_open_urls(batch, overflow, window, cx)
+                                    });
+                                }
+                            });
+                        }
+                    });
+                    if res.is_err() {
                         break;
                     }
                 }
@@ -398,10 +421,7 @@ fn main() -> std::process::ExitCode {
             use futures::StreamExt;
             cx.spawn(async move |cx| {
                 while let Some(req) = rx.next().await {
-                    if root
-                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
-                        .is_err()
-                    {
+                    if cx.update(|cx| window_hub::handle_handoff(req, cx)).is_err() {
                         break;
                     }
                 }

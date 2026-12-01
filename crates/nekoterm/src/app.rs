@@ -326,6 +326,32 @@ pub struct PromptSpec {
     pub then: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }
 
+/// Callback invoked when live forwards change so the owning pane can refresh its chip.
+pub type ForwardChangeCb = Rc<dyn Fn(&mut gpui::App)>;
+
+/// Live SSH port forwards dialog specification (`forwards_dialog`).
+#[derive(Clone)]
+pub struct PortForwardsSpec {
+    pub backend: std::sync::Arc<dyn crate::forwards_ui::ForwardBackend>,
+    pub on_change: Option<ForwardChangeCb>,
+}
+
+#[derive(Clone)]
+pub struct SaveLayoutSpec {
+    pub initial_name: String,
+    pub tree: nekoterm_store::layouts::LayoutNode,
+    pub stats: crate::layouts_ui::CaptureStats,
+}
+
+#[derive(Clone)]
+pub struct LayoutParamsSpec {
+    pub layout_name: String,
+    pub params: Vec<nekoterm_store::layouts::LayoutParam>,
+    pub has_commands: bool,
+    pub danger: bool,
+    pub on_submit: crate::layouts_ui::ParamsSubmit,
+}
+
 #[derive(Clone)]
 pub enum DialogKind {
     Editor(EditTarget),
@@ -335,6 +361,9 @@ pub enum DialogKind {
     KnownHosts,
     ImportExport,
     Sync,
+    SshConfigImport {
+        preselect: Option<String>,
+    },
     /// Ask for the vault master password (or create one when the vault is new).
     Unlock {
         reason: String,
@@ -344,11 +373,15 @@ pub enum DialogKind {
     X11Trust(X11TrustSpec),
     /// SSH agent forwarding for a host key: cancel / skip / allow once / remember.
     AgentFwdTrust(AgentFwdTrustSpec),
+    /// Live port-forwarding manager for the active SSH connection.
+    PortForwards(PortForwardsSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
     /// Prompt for `{{placeholder}}` variables of a quick command (`quick_prompt.rs`).
     QuickPrompt(crate::quick_prompt::QuickPromptSpec),
     Prompt(PromptSpec),
+    SaveLayout(SaveLayoutSpec),
+    LayoutParams(LayoutParamsSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
     /// The redacted problem report with a Copy button.
@@ -408,6 +441,8 @@ pub enum AppRequest {
     OpenQuickCommands {
         create: bool,
     },
+    /// Saved workspace layouts changed: reload the sidebar / settings list.
+    LayoutsChanged,
     ThemesChanged,
     /// Close Settings (after flushing) and enter toolbar customize mode with its latest config.
     CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
@@ -424,6 +459,10 @@ pub enum AppRequest {
     ConnectQuick(String),
     /// Open a local PTY shell attached to a Docker container or Kubernetes pod.
     AttachContainer(nekoterm_core::containers::AttachTarget),
+    /// Open a new local tab running a discovered shell profile.
+    OpenShellProfile(nekoterm_core::shell::ShellProfile),
+    /// Switch to an open tab by its stable tab id.
+    SelectTab(u64),
 }
 
 // -------------------------------------------------------------- background

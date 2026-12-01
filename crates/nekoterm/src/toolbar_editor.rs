@@ -98,6 +98,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         Action::SplitPane { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane
+        | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom
@@ -105,11 +106,16 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Arrange { .. }
         | Action::SnapPane { .. }
         | Action::NewTab
+        | Action::NewTabWithShell
+        | Action::NewWindow
+        | Action::MoveTabToNewWindow
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
-        | Action::RenameTab => CatalogGroup::Layout,
+        | Action::RenameTab
+        | Action::SaveLayout
+        | Action::OpenLayout { .. } => CatalogGroup::Layout,
         Action::FindInTerminal
         | Action::CopyLastOutput
         | Action::PreviousPrompt
@@ -131,6 +137,9 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ReconnectFresh
         | Action::OpenFiles
         | Action::FilesArrangement
+        | Action::PortForwards
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile
         | Action::Containers
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
@@ -153,6 +162,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Settings
         | Action::CommandPalette
         | Action::ImportExport
+        | Action::ImportSshConfig
         | Action::SyncNow
         | Action::Secrets
         | Action::ManageKnownHosts

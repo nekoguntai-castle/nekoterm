@@ -15,6 +15,8 @@ pub(super) fn system_locale() -> Option<String> {
     None
 }
 
+pub(super) fn bell() {}
+
 pub(super) fn user_name() -> Option<String> {
     for var in ["USER", "LOGNAME"] {
         if let Ok(u) = std::env::var(var)
@@ -69,9 +71,13 @@ fn lookup_passwd_name(uid: libc::uid_t) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "macos_foreground.rs"]
+mod macos_foreground;
+
 /// Linux: `/proc/<pid>/stat` names the terminal's foreground process group (field 8, `tpgid`),
 /// and `/proc/<that>/cwd` is its directory. A group whose leader has gone is looked up as the
-/// shell. Other Unix systems have no `/proc` to ask.
+/// shell. macOS uses `libproc` (`macos_foreground`). Other Unix systems have no source to ask.
 #[cfg(target_os = "linux")]
 pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
     let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
@@ -96,19 +102,35 @@ pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
     foreground_group_of(&stat).filter(|p| *p > 0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
+    macos_foreground::foreground(shell_pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
+    macos_foreground::foreground_group(shell_pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn foreground(_shell_pid: u32) -> Option<super::Foreground> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
     None
 }
 
-/// See `platform::shell_in_foreground`: the same answer [`foreground`] gives.
+/// See `platform::shell_in_foreground`.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
     foreground(shell_pid).map(|f| f.shell_is_foreground)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    macos_foreground::shell_in_foreground(shell_pid)
 }
 
 /// `tpgid` out of the text of `/proc/<pid>/stat`: the fields after the command name (which is in
@@ -154,7 +176,12 @@ pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
+    macos_foreground::session_procs(shell_pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn session_procs(_shell_pid: u32) -> super::SessionProcs {
     super::SessionProcs::Unknown
 }

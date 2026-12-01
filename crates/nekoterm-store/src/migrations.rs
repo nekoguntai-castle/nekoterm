@@ -208,6 +208,21 @@ CREATE INDEX quick_commands_bookmark ON quick_commands(bookmark_id);
 ",
         apply: None,
     },
+    Migration {
+        version: 10,
+        name: "saved layouts",
+        sql: "
+CREATE TABLE layouts (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    json        TEXT NOT NULL,
+    reviewed_fp TEXT,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX layouts_updated ON layouts(updated_at);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

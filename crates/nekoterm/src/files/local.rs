@@ -672,6 +672,11 @@ impl LocalView {
         ]
     }
 
+    #[cfg(test)]
+    pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.filter_field.read(cx).focus_handle(cx)
+    }
+
     /// The toolbar marks the browser it acts on.
     pub fn set_marked(&mut self, on: bool) {
         self.marked = on;
@@ -997,10 +1002,38 @@ impl LocalView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        let accel = if cfg!(target_os = "macos") {
+            (m.control ^ m.platform) && !m.alt && !m.shift
+        } else {
+            m.control && !m.platform && !m.alt && !m.shift
+        };
+        let key = ks.key.as_str();
         if m.platform {
+            let handled = if accel {
+                match key {
+                    "a" => {
+                        self.sel.select_all(&self.listing);
+                        cx.notify();
+                        true
+                    }
+                    "f" => {
+                        self.bar(super::BarAction::Filter, window, cx);
+                        true
+                    }
+                    "l" => {
+                        self.bar(super::BarAction::EditPath, window, cx);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if handled {
+                cx.stop_propagation();
+            }
             return;
         }
-        let key = ks.key.as_str();
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
         let page = 10usize;
@@ -1034,28 +1067,28 @@ impl LocalView {
                 self.refresh(cx);
                 true
             }
-            "f2" if !m.control && !m.alt && !m.shift => {
+            "f2" if !m.control && !m.alt && !m.shift && !m.platform => {
                 self.rename_prompt(cx);
                 true
             }
-            "f7" if !m.control && !m.alt && !m.shift => {
+            "f7" if !m.control && !m.alt && !m.shift && !m.platform => {
                 self.new_folder_prompt(cx);
                 true
             }
-            "delete" if !m.control && !m.alt && !m.shift => {
+            "delete" if !m.control && !m.alt && !m.shift && !m.platform => {
                 self.delete_prompt(cx);
                 true
             }
-            "a" if m.control && !m.alt && !m.shift => {
+            "a" if accel => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
                 true
             }
-            "f" if m.control && !m.alt && !m.shift => {
+            "f" if accel => {
                 self.bar(super::BarAction::Filter, window, cx);
                 true
             }
-            "l" if m.control && !m.alt && !m.shift => {
+            "l" if accel => {
                 self.bar(super::BarAction::EditPath, window, cx);
                 true
             }
@@ -1075,7 +1108,7 @@ impl LocalView {
                     .key_char
                     .as_deref()
                     .and_then(|s| s.chars().next())
-                    .filter(|c| !c.is_control() && !m.control && !m.alt);
+                    .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
                 match ch {
                     Some(c) => {
                         self.find.push(c, Instant::now());
@@ -2049,7 +2082,7 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 mod focus_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
 
     /// Every field the browser can hold the keyboard in is listed in `handles`, so the window
     /// knows the keyboard is inside the docked view (a field missing from the list loses the
@@ -2233,6 +2266,102 @@ mod focus_tests {
         });
         cx.run_until_parked();
         assert_eq!(opened.borrow().len(), 1);
+    }
+
+    struct LocalKeyHost {
+        view: Entity<LocalView>,
+        propagated: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for LocalKeyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let propagated = self.propagated.clone();
+            div()
+                .size_full()
+                .on_key_down(move |_ev, _w, _cx| {
+                    propagated.set(propagated.get() + 1);
+                })
+                .child(self.view.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_keys_outside_afl_do_not_navigate_or_type_to_find(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let child = tmp.path().join("child");
+        std::fs::create_dir(&child).expect("mkdir child");
+        let propagated = Rc::new(std::cell::Cell::new(0));
+        let prop_in = propagated.clone();
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, cx| {
+            let view = cx.new(LocalView::new);
+            LocalKeyHost {
+                view,
+                propagated: prop_in,
+            }
+        });
+        cx.simulate_resize(size(px(800.0), px(500.0)));
+        let view = host.read_with(cx, |h, _| h.view.clone());
+        let child_loc = Loc::Dir(child);
+        let child_cmp = child_loc.clone();
+        cx.update(|window, cx| {
+            view.update(cx, |v, _cx| {
+                v.nav = Nav::new(child_loc);
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![
+                        FileEntry::new(b"alpha.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"charlie.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"kilo.txt".to_vec(), FileType::File, None, None, None),
+                    ],
+                );
+                v.listing.finish(gn, 0);
+                v.sel.move_to(0, false, &v.listing);
+                v.focus.focus(window);
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        for (key, key_char) in [
+            ("k", Some("k")),
+            ("c", Some("c")),
+            ("backspace", None),
+            ("delete", None),
+            ("down", None),
+        ] {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::command(),
+                    key: key.into(),
+                    key_char: key_char.map(Into::into),
+                },
+                is_held: false,
+            });
+            cx.run_until_parked();
+        }
+
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.find.is_active(Instant::now()),
+                "Cmd+K / Cmd+C must not trigger type-to-find"
+            );
+            assert_eq!(
+                v.sel.cursor_row(&v.listing),
+                Some(0),
+                "Cmd+Down / Cmd+K / Cmd+C must not move cursor"
+            );
+            assert_eq!(
+                v.cwd(),
+                &child_cmp,
+                "Cmd+Backspace must not navigate to parent"
+            );
+        });
+        assert_eq!(
+            propagated.get(),
+            5,
+            "unhandled Cmd keys must propagate without stop_propagation"
+        );
     }
 }
 

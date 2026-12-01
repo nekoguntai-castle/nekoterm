@@ -327,6 +327,116 @@ fn quick_command_keybindings_support_recording_conflicts_trust_and_delete_cleanu
 }
 
 #[gpui::test]
+fn kb_filter_escape_clears_text_then_closes_dialog(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    let closed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let closed2 = closed.clone();
+    let _sub = cx.update(|_, app| {
+        app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
+            if matches!(ev, AppRequest::CloseDialog) {
+                closed2.set(closed2.get() + 1);
+            }
+        })
+    });
+
+    cx.update(|window, app| {
+        dialog.update(app, |d, cx| {
+            d.kb_filter.read(cx).focus(window);
+            assert!(d.kb_filter.read(cx).text().is_empty());
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        1,
+        "empty kb_filter + Escape must close dialog"
+    );
+
+    cx.update(|window, app| {
+        dialog.update(app, |d, cx| {
+            d.kb_filter.update(cx, |f, cx| f.set_text("new tab", cx));
+            d.kb_filter.read(cx).focus(window);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    dialog.read_with(cx, |d, app| {
+        assert!(
+            d.kb_filter.read(app).text().is_empty(),
+            "first Escape must clear kb_filter text"
+        );
+    });
+    assert_eq!(closed.get(), 1, "first Escape must not close dialog");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        2,
+        "second Escape on cleared kb_filter must close dialog"
+    );
+}
+
+#[gpui::test]
+fn kb_filter_change_click_captures_backspace_and_unbinds_action(cx: &mut TestAppContext) {
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    let svc = crate::app::Services::new(store);
+    cx.update(|app| {
+        app.set_global(svc);
+    });
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    redraw(cx);
+
+    cx.update(|window, app| {
+        dialog.update(app, |d, cx| {
+            d.kb_filter.read(cx).focus(window);
+            d.kb_filter.update(cx, |f, cx| f.set_text("new tab", cx));
+        });
+    });
+    redraw(cx);
+
+    let btn = cx
+        .debug_bounds("key-change-new_tab")
+        .expect("key-change-new_tab laid out");
+    cx.simulate_click(btn.center(), gpui::Modifiers::none());
+    redraw(cx);
+
+    dialog.read_with(cx, |d, _| {
+        assert_eq!(
+            d.key_edit,
+            KeyEdit::Capturing(crate::actions::Action::NewTab)
+        );
+    });
+    cx.update(|window, app| {
+        dialog.read_with(app, |d, _| {
+            assert!(
+                d.focus.is_focused(window),
+                "clicking Change must move focus to SettingsDialog"
+            );
+        });
+    });
+
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    dialog.read_with(cx, |d, app| {
+        assert_eq!(
+            d.keymap.label(&crate::actions::Action::NewTab),
+            None,
+            "Backspace during capture must unbind action"
+        );
+        assert_eq!(
+            d.kb_filter.read(app).text(),
+            "new tab",
+            "Backspace must not edit kb_filter"
+        );
+        assert_eq!(d.key_edit, KeyEdit::Idle);
+    });
+}
+
+#[gpui::test]
 fn unbind_deleted_quick_command_clears_noncanonical_entries_and_conflict_state(
     cx: &mut TestAppContext,
 ) {
@@ -395,5 +505,150 @@ fn unbind_deleted_quick_command_clears_noncanonical_entries_and_conflict_state(
         assert!(d.keymap.problems().is_empty());
         assert!(!d.keymap.overrides().contains_key(&non_canon_bound));
         assert!(!d.keymap.overrides().contains_key(&non_canon_bad));
+    });
+}
+
+#[gpui::test]
+fn browse_export_writes_originally_selected_theme_after_switch(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let themes = nekoterm_store::theme::builtin_themes();
+    let orig = themes[0].clone();
+    let other_id = themes[1].id.clone();
+    assert_ne!(orig.id, other_id);
+    let out_dir = std::env::temp_dir().join(format!("nekoterm-export-test-{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).expect("dir");
+    let out_path = out_dir.join("exported.nekotheme");
+    let _ = std::fs::remove_file(&out_path);
+
+    let (tx, rx) = futures::channel::oneshot::channel();
+    dialog.update(cx, |d, cx| {
+        d.preview_theme(orig.id.clone(), cx);
+        d.spawn_browse_export(rx, orig.to_text(), cx);
+        d.preview_theme(other_id.clone(), cx);
+        assert_eq!(d.pick.chosen(), other_id);
+    });
+    tx.send(Ok(Some(out_path.clone()))).expect("send path");
+    cx.run_until_parked();
+
+    let written = std::fs::read_to_string(&out_path).expect("exported theme file written");
+    assert_eq!(written, orig.to_text());
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[gpui::test]
+fn backdrop_click_cancels_capture_and_ignores_open_quick_editor(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    let closed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let closed2 = closed.clone();
+    let _sub = cx.update(|_, app| {
+        app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
+            if matches!(ev, AppRequest::CloseDialog) {
+                closed2.set(closed2.get() + 1);
+            }
+        })
+    });
+
+    dialog.update(cx, |d, cx| {
+        d.key_edit = KeyEdit::Capturing(crate::actions::Action::NewTab);
+        d.close_from_backdrop(cx);
+        assert_eq!(
+            d.key_edit,
+            KeyEdit::Idle,
+            "backdrop click must cancel capture"
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(closed.get(), 0, "cancelling capture must not close dialog");
+
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::QuickCommands, cx);
+        d.quick.editing = Some(quick_commands::Editing {
+            id: None,
+            enter: false,
+            err: None,
+        });
+        d.close_from_backdrop(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        0,
+        "backdrop click with open QuickCommand editor must be ignored"
+    );
+
+    dialog.update(cx, |d, cx| {
+        d.quick.editing = None;
+        d.close_from_backdrop(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(closed.get(), 1, "clean backdrop click closes dialog");
+}
+
+#[gpui::test]
+fn reset_all_keybindings_wipes_external_entries_and_clears_filter(cx: &mut TestAppContext) {
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    let svc = crate::app::Services::new(store.clone());
+    cx.update(|app| {
+        app.set_global(svc);
+    });
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    // Simulate an entry added to the store outside dialog.kb_base.
+    store
+        .update_settings(|s| {
+            s.keybindings
+                .insert("open_bookmark:id=ext".into(), "ctrl-alt-k".into());
+        })
+        .expect("seed external binding");
+
+    dialog.update(cx, |d, cx| {
+        d.kb_filter.update(cx, |f, cx| f.set_text("tab", cx));
+        d.key_edit = KeyEdit::Capturing(crate::actions::Action::NewTab);
+        d.ask_reset_all_keybindings(cx);
+        assert_eq!(
+            d.key_edit,
+            KeyEdit::Idle,
+            "opening confirm must clear capture"
+        );
+        d.reset_all_keybindings(cx);
+    });
+    cx.run_until_parked();
+
+    dialog.read_with(cx, |d, app| {
+        assert!(d.kb_base.is_empty());
+        assert!(d.kb_filter.read(app).text().is_empty());
+    });
+    assert!(
+        store.settings().expect("settings").keybindings.is_empty(),
+        "reset all must wipe externally added entries"
+    );
+}
+
+#[gpui::test]
+fn leaving_keybindings_clears_capture_and_non_keybindings_on_key_ignores_capture(
+    cx: &mut TestAppContext,
+) {
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    dialog.update(cx, |d, cx| {
+        d.key_edit = KeyEdit::WarnTerminal {
+            action: crate::actions::Action::NewTab,
+            chord: "alt-x".into(),
+        };
+        d.switch_section(SettingsSection::General, cx);
+        assert_eq!(d.key_edit, KeyEdit::Idle);
+
+        // Even if key_edit were set to Capturing outside Keybindings, on_key must ignore it.
+        d.key_edit = KeyEdit::Capturing(crate::actions::Action::NewTab);
+    });
+    cx.update(|window, app| {
+        dialog.update(app, |d, _| window.focus(&d.focus));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    dialog.read_with(cx, |d, _| {
+        assert!(
+            d.keymap.label(&crate::actions::Action::NewTab).is_some(),
+            "NewTab must not be unbound while on General section"
+        );
     });
 }

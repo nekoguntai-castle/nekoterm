@@ -43,6 +43,8 @@ pub enum Prepared {
     NeedsUnlock {
         bookmark_title: String,
     },
+    /// The bookmark ID was not found in the store (deleted before connect ran).
+    BookmarkNotFound(String),
     Failed(String),
 }
 
@@ -53,7 +55,9 @@ impl Prepared {
             Prepared::Ssh { trust, .. } | Prepared::Local { trust, .. } => Some(trust),
             Prepared::Stream(plan) => plan.trust.as_deref(),
             Prepared::RemoteDesktop(plan) => plan.trust.as_deref(),
-            Prepared::NeedsUnlock { .. } | Prepared::Failed(_) => None,
+            Prepared::NeedsUnlock { .. } | Prepared::BookmarkNotFound(_) | Prepared::Failed(_) => {
+                None
+            }
         }
     }
 }
@@ -112,6 +116,9 @@ pub fn prepare(
     let token = store.lock_token();
     let bookmark = match store.get_bookmark(bookmark_id) {
         Ok(b) => b,
+        Err(e @ StoreError::NotFound { .. }) => {
+            return Prepared::BookmarkNotFound(crate::app::describe_store_error(&e));
+        }
         Err(e) => return Prepared::Failed(crate::app::describe_store_error(&e)),
     };
     let resolved = binding_trust::resolve(&bookmark, &|id| store.get_bookmark(id).ok());
@@ -631,7 +638,7 @@ mod tests {
         );
         assert!(matches!(
             prepare(&svc, "missing", &PlanDefaults::default(), None),
-            Prepared::Failed(_)
+            Prepared::BookmarkNotFound(_)
         ));
         // Nothing was rewritten by trying.
         assert_eq!(
@@ -844,5 +851,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(local_post_input(&blank), None);
+    }
+
+    #[test]
+    fn missing_bookmark_returns_typed_bookmark_not_found() {
+        let store = Store::open_in_memory().unwrap();
+        let svc = Services::new(store);
+        assert!(matches!(
+            prepare(&svc, "no-such-bookmark", &PlanDefaults::default(), None),
+            Prepared::BookmarkNotFound(_)
+        ));
     }
 }

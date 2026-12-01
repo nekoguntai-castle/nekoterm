@@ -165,6 +165,8 @@ pub fn term_settings(
         sticky_prompt: sticky_prompt(s),
         osc52: crate::osc52::chosen(s),
         notifications: crate::notifications::chosen(s),
+        bell: crate::view::bell_chosen(s),
+        inband_transfers: crate::inband_ui::enabled(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,

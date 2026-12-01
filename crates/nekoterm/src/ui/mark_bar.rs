@@ -89,14 +89,10 @@ pub fn chip(mark: &Mark, p: &Palette) -> Option<gpui::Div> {
 /// terminal or list starts below it, so the chip never covers its first line or toolbar.
 pub const PANE_HEADER_HEIGHT: f32 = 22.0;
 
-/// The height reserved above a pane: the header when the tab is split and the pane's mark draws
-/// something, none otherwise (a single pane, a zoomed pane, an unmarked pane).
-pub fn header_height(several: bool, mark_shown: bool) -> f32 {
-    if several && mark_shown {
-        PANE_HEADER_HEIGHT
-    } else {
-        0.0
-    }
+/// The height reserved above a pane: the slim 22 px header when the tab is split (`several == true`),
+/// none otherwise (a single-pane or zoomed pane stays header-free so zero vertical space is lost).
+pub fn header_height(several: bool) -> f32 {
+    if several { PANE_HEADER_HEIGHT } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -104,11 +100,9 @@ mod header_tests {
     use super::*;
 
     #[test]
-    fn only_a_marked_pane_in_a_split_reserves_a_header() {
-        assert_eq!(header_height(true, true), PANE_HEADER_HEIGHT);
-        assert_eq!(header_height(true, false), 0.0);
-        assert_eq!(header_height(false, true), 0.0, "a single or zoomed pane");
-        assert_eq!(header_height(false, false), 0.0);
+    fn only_a_split_pane_reserves_a_header() {
+        assert_eq!(header_height(true), PANE_HEADER_HEIGHT);
+        assert_eq!(header_height(false), 0.0, "a single or zoomed pane");
     }
 
     #[test]

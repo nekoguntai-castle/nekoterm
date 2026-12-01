@@ -22,10 +22,22 @@ pub enum NoticeKind {
     WhatsNew(WhatsNew),
     /// A session from before the update; Reconnect opens it and closes this tab.
     Reconnect(TabRecord),
+    /// A remote session restored from `session-restore.json` or a startup layout; Reconnect
+    /// replaces this pane in place inside its split tree (preserving split axes and ratios).
+    SessionReconnect {
+        record: TabRecord,
+        error: Option<String>,
+    },
+    /// A placeholder for a bookmark in a saved layout that no longer exists.
+    Unavailable {
+        title: String,
+        message: String,
+    },
 }
 
 pub enum NoticeEvent {
     Reconnect,
+    Close,
 }
 
 pub struct NoticeView {
@@ -47,7 +59,7 @@ impl Focusable for NoticeView {
 pub fn title_of(kind: &NoticeKind) -> String {
     match kind {
         NoticeKind::WhatsNew(w) => format!("What's new in {}", w.version),
-        NoticeKind::Reconnect(r) => {
+        NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => {
             if let Some(n) = &r.name {
                 n.clone()
             } else if r.title.is_empty() {
@@ -55,6 +67,9 @@ pub fn title_of(kind: &NoticeKind) -> String {
             } else {
                 r.title.clone()
             }
+        }
+        NoticeKind::Unavailable { title, .. } => {
+            crate::ui::display::title_text(title, "Unavailable")
         }
     }
 }
@@ -105,6 +120,32 @@ impl ReconnectGate {
     pub fn end(&mut self) {
         self.busy = false;
     }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+}
+
+pub fn sanitize_unavailable(title: &str, message: &str) -> (String, String) {
+    (
+        crate::ui::display::title_text(title, "Unavailable"),
+        crate::ui::display::message_text(message),
+    )
+}
+
+pub fn sanitize_reconnect_error(error: &str) -> String {
+    crate::ui::display::message_text(error)
+}
+
+pub fn session_reconnect_status(r: &TabRecord, connecting: bool) -> String {
+    if connecting {
+        "Connecting...".to_string()
+    } else {
+        format!(
+            "{} from your restored workspace. Nothing reconnects automatically on startup, and no password was kept.",
+            describe(r)
+        )
+    }
 }
 
 impl NoticeView {
@@ -122,21 +163,46 @@ impl NoticeView {
     }
 
     /// A Reconnect press: true when it may start a connect (none is in flight).
-    pub fn begin_reconnect(&mut self) -> bool {
-        self.gate.begin()
+    pub fn begin_reconnect(&mut self, cx: &mut Context<Self>) -> bool {
+        let started = self.gate.begin();
+        if started {
+            cx.notify();
+        }
+        started
     }
 
     /// The connect answered; the next press may retry.
-    pub fn end_reconnect(&mut self) {
-        self.gate.end();
+    pub fn end_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.gate.is_busy() {
+            self.gate.end();
+            cx.notify();
+        }
     }
 
-    /// The record of a Reconnect tab (what the next update writes down again), or None.
+    /// The record of a Reconnect pane, or None.
     pub fn record(&self) -> Option<&TabRecord> {
         match &self.kind {
-            NoticeKind::Reconnect(r) => Some(r),
-            NoticeKind::WhatsNew(_) => None,
+            NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => Some(r),
+            NoticeKind::WhatsNew(_) | NoticeKind::Unavailable { .. } => None,
         }
+    }
+
+    pub fn is_session_reconnect(&self) -> bool {
+        matches!(self.kind, NoticeKind::SessionReconnect { .. })
+    }
+
+    pub fn set_reconnect_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if let NoticeKind::SessionReconnect { error: slot, .. } = &mut self.kind {
+            *slot = error;
+            cx.notify();
+        }
+    }
+
+    pub fn set_unavailable(&mut self, message: String, cx: &mut Context<Self>) {
+        let title = title_of(&self.kind);
+        self.gate.end();
+        self.kind = NoticeKind::Unavailable { title, message };
+        cx.notify();
     }
 
     pub fn handles(&self) -> Vec<FocusHandle> {
@@ -145,7 +211,11 @@ impl NoticeView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        if matches!(self.kind, NoticeKind::Reconnect(_))
+        if !self.gate.is_busy()
+            && matches!(
+                self.kind,
+                NoticeKind::Reconnect(_) | NoticeKind::SessionReconnect { .. }
+            )
             && enter_reconnects(&ev.keystroke.key, m.control, m.alt, m.shift, ev.is_held)
         {
             cx.stop_propagation();
@@ -230,6 +300,75 @@ impl Render for NoticeView {
                         ),
                 );
             }
+            NoticeKind::SessionReconnect { record: r, error } => {
+                let connecting = self.gate.is_busy();
+                col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child(session_reconnect_status(r, connecting)),
+                );
+                if let Some(a) = address_of(r) {
+                    col = col.child(div().child(format!("Address: {a}")));
+                }
+                if let Some(err) = error {
+                    let clean = sanitize_reconnect_error(err);
+                    if !clean.is_empty() {
+                        col = col.child(div().text_color(hsla(p.danger)).child(clean));
+                    }
+                }
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "session-reconnect",
+                        if connecting {
+                            "Connecting..."
+                        } else {
+                            "Reconnect"
+                        },
+                        ButtonKind::Primary,
+                        !connecting,
+                        &p,
+                        cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                            if !this.gate.is_busy() {
+                                cx.emit(NoticeEvent::Reconnect);
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "session-reconnect-close",
+                        "Close pane",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                            cx.emit(NoticeEvent::Close)
+                        }),
+                    ));
+                if !connecting {
+                    row = row.child(
+                        div()
+                            .text_color(hsla(p.text_dim))
+                            .child("or press Enter to reconnect."),
+                    );
+                }
+                col = col.child(row);
+            }
+            NoticeKind::Unavailable { title, message } => {
+                let (clean_title, clean_msg) = sanitize_unavailable(title, message);
+                col = col.child(div().text_size(px(20.0)).child(clean_title));
+                col = col.child(div().text_color(hsla(p.text_dim)).child(clean_msg));
+                col = col.child(div().flex().gap(px(8.0)).child(button(
+                    "notice-unavailable-close",
+                    "Close pane",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
+                )));
+            }
         }
         div()
             .id("notice-view")
@@ -293,5 +432,42 @@ mod tests {
             g.begin(),
             "after a failed or finished connect the user can retry"
         );
+    }
+
+    #[test]
+    fn session_reconnect_and_unavailable_titles_and_records_work() {
+        let r = TabRecord::new(TabKind::Bookmark { id: "bm1".into() }, "db-prod").unwrap();
+        let kind = NoticeKind::SessionReconnect {
+            record: r.clone(),
+            error: Some("connection refused".into()),
+        };
+        assert_eq!(title_of(&kind), "db-prod");
+        let unavail = NoticeKind::Unavailable {
+            title: "missing".into(),
+            message: "deleted".into(),
+        };
+        assert_eq!(title_of(&unavail), "missing");
+    }
+
+    #[test]
+    fn untrusted_notice_text_strips_bidi_and_control_chars() {
+        let (t, m) = sanitize_unavailable("evil\u{202E}title\x1b[31m", "bad\u{009B}msg\r\nnext");
+        assert!(!t.contains('\u{202E}') && !t.contains('\x1b'));
+        assert_eq!(t, "eviltitle[31m");
+        assert!(!m.contains('\u{009B}') && !m.contains('\n') && !m.contains('\r'));
+        assert_eq!(m, "badmsg next");
+
+        let unavail = NoticeKind::Unavailable {
+            title: "\u{202E}\x1b".into(),
+            message: "x".into(),
+        };
+        assert_eq!(title_of(&unavail), "Unavailable");
+
+        let err = sanitize_reconnect_error("auth\u{202E}failed\u{009D}\nretry");
+        assert!(!err.contains('\u{202E}') && !err.contains('\u{009D}') && !err.contains('\n'));
+        assert_eq!(err, "authfailed retry");
+
+        let r = TabRecord::new(TabKind::Bookmark { id: "bm1".into() }, "db").unwrap();
+        assert_eq!(session_reconnect_status(&r, true), "Connecting...");
     }
 }

@@ -141,6 +141,7 @@ pub fn summarize(r: &ImportReport) -> Vec<String> {
         ("Profiles", r.profiles),
         ("Themes", r.themes),
         ("Quick commands", r.quick_commands),
+        ("Layouts", r.layouts),
         ("Settings", r.settings),
     ] {
         if c.created + c.updated + c.skipped + c.duplicated == 0 {
@@ -186,14 +187,27 @@ pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
 pub fn toast_text(r: &ImportReport) -> String {
     // Only the ones that really ask before their first run.
     let quick = r.quick_unreviewed;
+    let layouts_new = r.layouts.created + r.layouts.updated + r.layouts.duplicated;
     let profiles = r.profiles.created + r.profiles.updated + r.profiles.duplicated;
     format!(
-        "Imported {} bookmark(s), {} group(s), {} theme(s){}{}{}",
+        "Imported {} bookmark(s), {} group(s), {} theme(s){}{}{}{}{}",
         r.bookmarks.created + r.bookmarks.updated + r.bookmarks.duplicated,
         r.groups.created + r.groups.updated + r.groups.duplicated,
         r.themes.created + r.themes.updated + r.themes.duplicated,
         if profiles > 0 {
             format!(", {profiles} profile(s)")
+        } else {
+            String::new()
+        },
+        if layouts_new > 0 {
+            if r.layouts_unreviewed > 0 {
+                format!(
+                    ", {layouts_new} layout(s) ({} ask before running commands/remote panes)",
+                    r.layouts_unreviewed
+                )
+            } else {
+                format!(", {layouts_new} layout(s)")
+            }
         } else {
             String::new()
         },
@@ -207,7 +221,8 @@ pub fn toast_text(r: &ImportReport) -> String {
             String::new()
         } else {
             format!(" ({} warning(s))", r.warnings.len())
-        }
+        },
+        ""
     )
 }
 
@@ -1209,6 +1224,7 @@ impl ImportExportDialog {
                 match r {
                     Ok(report) => {
                         cx.emit(AppRequest::BookmarksChanged);
+                        cx.emit(AppRequest::LayoutsChanged);
                         cx.emit(AppRequest::ThemesChanged);
                         cx.emit(AppRequest::Toast(ToastLevel::Success, toast_text(&report)));
                         this.import_pass
@@ -1700,7 +1716,28 @@ impl Render for ImportExportDialog {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().flex().child(tabs))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(tabs)
+                    .child(button(
+                        "import-ssh-config",
+                        "Import from ~/.ssh/config...",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|_t, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                                preselect: None,
+                            }))
+                        }),
+                    )),
+            )
             .child({
                 // The Import tab has a fixed height so that the buttons in the footer, which belong to it,
                 // stay where they are while a preview appears; Export is short and takes what it needs.

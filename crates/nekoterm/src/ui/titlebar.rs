@@ -766,7 +766,7 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 mod visual_tests {
     use super::*;
-    use crate::ui::tab_drag::{DropTarget, TabHooks};
+    use crate::ui::tab_drag::TabHooks;
     use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
     use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, point, size};
     use std::cell::Cell;
@@ -797,11 +797,12 @@ mod visual_tests {
     impl gpui::Render for BarHarness {
         fn render(
             &mut self,
-            _: &mut Window,
+            window: &mut Window,
             _: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
             let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
             let hooks = TabHooks {
+                window_id: window.window_handle().window_id(),
                 indicator: None,
                 dock: None,
                 pane_tab_highlight: None,
@@ -810,7 +811,8 @@ mod visual_tests {
                 content: None,
                 numbers: true,
                 titlebar: self.layout,
-                on_hover: Rc::new(|_: u64, _: Option<DropTarget>, _, _| {}),
+                tear_off_hint: Rc::new(Cell::new(false)),
+                on_hover: Rc::new(|_, _, _, _| {}),
                 on_strip_drop: Rc::new(|_, _, _| {}),
                 on_dock_drop: Rc::new(|_, _, _| {}),
                 on_pane_hover: Rc::new(|_, _, _, _| {}),
@@ -818,7 +820,9 @@ mod visual_tests {
                 on_pane_new_drop: Rc::new(|_, _, _| {}),
                 on_pane_dock_drop: Rc::new(|_, _, _| {}),
                 on_menu: Rc::new(|_, _, _, _| {}),
+                on_new_menu: Rc::new(|_, _, _| {}),
                 on_rename: Rc::new(|_, _, _| {}),
+                on_picker: Rc::new(|_, _, _| {}),
                 new_tip: "New tab".into(),
                 close_tip: "Close tab".into(),
             };
@@ -864,6 +868,8 @@ mod visual_tests {
                             |_, _| {},
                             &hooks,
                             &scroll,
+                            false,
+                            |_, _, _| {},
                         )),
                 )
                 .children(drag_spacer(self.layout))

@@ -40,9 +40,16 @@ const HIGHLIGHT: Duration = Duration::from_millis(1800);
 pub const ICON_ROOM: f32 = 28.0;
 pub const HINT_ROOM: f32 = 52.0;
 
-/// Is this the keystroke that jumps to the search field (Ctrl+F, no other modifier)?
+/// Is this the keystroke that jumps to the search field (Ctrl+F, or Cmd+F on macOS)?
 pub fn is_find_chord(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
-    key == "f" && ctrl && !alt && !shift && !platform
+    if key != "f" || alt || shift {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        ctrl ^ platform
+    } else {
+        ctrl && !platform
+    }
 }
 
 /// A search result that is not a registry setting: a row or page of Settings that has its own
@@ -102,6 +109,20 @@ pub const PAGE_HITS: &[PageHit] = &[
             "use global value",
         ],
         section: SettingsSection::Profiles,
+    },
+    PageHit {
+        key: "quick_commands",
+        title: "Quick commands",
+        description: "Saved text commands and snippets sent to the active terminal",
+        keywords: &[
+            "quick command",
+            "snippet",
+            "macro",
+            "command",
+            "text",
+            "paste",
+        ],
+        section: SettingsSection::QuickCommands,
     },
 ];
 
@@ -261,6 +282,7 @@ impl SettingsDialog {
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
             self.quick.search.read(cx).focus_handle(cx),
+            self.startup_layout.read(cx).focus_handle(cx),
             self.quick.name.read(cx).focus_handle(cx),
             self.quick.text.read(cx).focus_handle(cx),
             self.quick.description.read(cx).focus_handle(cx),
@@ -273,6 +295,7 @@ impl SettingsDialog {
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
             self.bg.path.read(cx).focus_handle(cx),
+            self.kb_filter.read(cx).focus_handle(cx),
         ];
         if handles.contains(&f) {
             return true;
@@ -649,6 +672,11 @@ impl SettingsDialog {
                         .to_string();
                     self.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
                 }
+                crate::layouts_ui::STARTUP_LAYOUT_ID_KEY => {
+                    let v = crate::layouts_ui::startup_layout_id(&self.s);
+                    self.startup_layout
+                        .update(cx, |sel, cx| sel.set_selected(v.as_deref(), cx));
+                }
                 _ => {}
             }
         }
@@ -728,7 +756,11 @@ impl SettingsDialog {
                             .border_1()
                             .border_color(hsla(p.border))
                             .rounded(px(3.0))
-                            .child("Ctrl+F"),
+                            .child(if cfg!(target_os = "macos") {
+                                "Cmd+F"
+                            } else {
+                                "Ctrl+F"
+                            }),
                     ),
             );
         }
@@ -1070,6 +1102,10 @@ mod tests {
         assert!(!is_find_chord("f", true, false, true, false));
         assert!(!is_find_chord("f", true, false, false, true));
         assert!(!is_find_chord("g", true, false, false, false));
+        assert_eq!(
+            is_find_chord("f", false, false, false, true),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -1105,11 +1141,33 @@ mod tests {
     }
 
     #[test]
-    fn every_page_hit_opens_the_profiles_section_and_keys_are_unique() {
+    fn search_finds_the_quick_commands_page() {
+        let keys =
+            |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };
+        assert!(keys("quick command").contains(&"quick_commands"));
+        assert!(keys("quick commands").contains(&"quick_commands"));
+        assert!(keys("snippet").contains(&"quick_commands"));
+        assert!(keys("snippets").contains(&"quick_commands"));
+        let hit = search_hits("snippet")
+            .into_iter()
+            .find(|h| h.key() == "quick_commands")
+            .expect("quick_commands hit");
+        assert_eq!(hit.section(), Some(SettingsSection::QuickCommands));
+    }
+
+    #[test]
+    fn every_page_hit_opens_a_known_section_and_keys_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for h in PAGE_HITS {
-            assert_eq!(h.section, SettingsSection::Profiles);
-            assert_eq!(section_label(h.section), "Profiles");
+            assert!(
+                matches!(
+                    h.section,
+                    SettingsSection::Profiles | SettingsSection::QuickCommands
+                ),
+                "{:?}",
+                h.section
+            );
+            assert!(!section_label(h.section).is_empty(), "{}", h.key);
             assert!(seen.insert(h.key), "{}", h.key);
             assert!(
                 registry::find(h.key).is_none(),
