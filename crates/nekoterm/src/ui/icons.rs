@@ -163,6 +163,15 @@ pub const MORE: &[Seg] = &[
     ((11.6, 8.0), (13.0, 8.0)),
 ];
 
+/// Quick commands: a prompt chevron `>_` inside a rounded frame.
+pub const QUICK_CMD: &[Seg] = &[
+    // chevron `>`
+    ((3.0, 4.5), (7.5, 8.0)),
+    ((7.5, 8.0), (3.0, 11.5)),
+    // underscore `_`
+    ((8.5, 11.5), (13.5, 11.5)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -199,6 +208,7 @@ mod tests {
             ("download", DOWNLOAD),
             ("new folder", NEW_FOLDER),
             ("more", MORE),
+            ("quick_cmd", QUICK_CMD),
             ("gear", GEAR),
             ("bell", BELL),
         ] {

@@ -757,6 +757,11 @@ pub struct Root {
     palette: Palette,
     keymap: Keymap,
     sidebar: Entity<Sidebar>,
+    quick_drawer: Entity<crate::quick_drawer::QuickDrawer>,
+    quick_drawer_prev_mode: crate::left_panel::PanelMode,
+    /// True when `ToggleQuickCommands` revealed an otherwise-hidden sidebar so toggling it off
+    /// hides the sidebar symmetrically without overwriting `SIDEBAR_VISIBLE`.
+    quick_drawer_opened_sidebar: bool,
     sidebar_visible: bool,
     /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
     sidebar_pref: bool,
@@ -872,6 +877,7 @@ pub struct Root {
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
+    _quick_drawer_sub: Option<Subscription>,
     /// File browsers that were closed with transfers running: the app waits (a bounded time) for
     /// the engine to remove their partial files before it exits.
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
@@ -1162,6 +1168,7 @@ impl Root {
         )));
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let quick_drawer = cx.new(|cx| crate::quick_drawer::QuickDrawer::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
         let update = cx.new(|_| crate::update::UpdateController::new());
         let mut root = Root {
@@ -1194,6 +1201,9 @@ impl Root {
             palette,
             keymap,
             sidebar: sidebar.clone(),
+            quick_drawer: quick_drawer.clone(),
+            quick_drawer_prev_mode: crate::left_panel::PanelMode::Bookmarks,
+            quick_drawer_opened_sidebar: false,
             sidebar_visible: true,
             sidebar_pref: true,
             sidebar_forced: false,
@@ -1252,6 +1262,7 @@ impl Root {
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
+            _quick_drawer_sub: None,
             cleanups: Vec::new(),
         };
         // A tree that loads or changes redraws the marks that depend on it; a sidebar context
@@ -1280,6 +1291,13 @@ impl Root {
             &sidebar,
             window,
             |this, _s, req: &AppRequest, window, cx| {
+                this.handle_request(req.clone(), None, window, cx)
+            },
+        ));
+        root._quick_drawer_sub = Some(cx.subscribe_in(
+            &quick_drawer,
+            window,
+            |this, _q, req: &AppRequest, window, cx| {
                 this.handle_request(req.clone(), None, window, cx)
             },
         ));
@@ -1563,6 +1581,7 @@ impl Root {
                     cx,
                 );
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
             }
         }
         self.open_initial(window, cx);
@@ -3563,6 +3582,7 @@ impl Root {
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),
         ));
+        self.sync_quick_drawer_bookmark(cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -4210,7 +4230,11 @@ impl Root {
                 .quick
                 .as_ref()
                 .map(|(q, _)| q.read(cx).focus_handle(cx)),
-            Layer::Sidebar => Some(self.sidebar.read(cx).focus_handle(cx)),
+            Layer::Sidebar => Some(if self.quick_drawer_shown() {
+                self.quick_drawer.read(cx).focus_handle(cx)
+            } else {
+                self.sidebar.read(cx).focus_handle(cx)
+            }),
             Layer::PaneQuestion => self
                 .ws
                 .active_pane()
@@ -4348,7 +4372,14 @@ impl Root {
                 .active_pane()
                 .and_then(|(_, p)| p.view.question_focus(cx)),
             Intent::Sidebar
-                if matches!(owner, Layer::Terminal | Layer::Sidebar) && self.bookmarks_shown() =>
+                if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar)
+                    && self.quick_drawer_shown() =>
+            {
+                Some(self.quick_drawer.read(cx).focus_handle(cx))
+            }
+            Intent::Sidebar
+                if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar)
+                    && self.bookmarks_shown() =>
             {
                 Some(self.sidebar.read(cx).focus_handle(cx))
             }
@@ -4366,6 +4397,8 @@ impl Root {
                             .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
                             || (self.bookmarks_shown()
                                 && h == self.sidebar.read(cx).focus_handle(cx))
+                            || (self.quick_drawer_shown()
+                                && self.quick_drawer.read(cx).owns_handle(&h, window, cx))
                             || self.dock_owns_handle(&h, cx)
                     }
                     Layer::Modal(_) | Layer::Palette => self
@@ -4572,8 +4605,23 @@ impl Root {
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
                 self.revalidate_offers(cx);
                 self.refresh_tints(window, cx);
+            }
+            AppRequest::QuickCommandsChanged => {
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+            }
+            AppRequest::OpenQuickCommands { create } => {
+                self.open_dialog(
+                    if create {
+                        DialogKind::SettingsQuickNew
+                    } else {
+                        DialogKind::Settings(SettingsSection::QuickCommands)
+                    },
+                    window,
+                    cx,
+                );
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -5461,6 +5509,7 @@ impl Root {
             Action::ShowAbout => self.open_dialog(DialogKind::About, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
+            Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),
             Action::FocusSidebar => {
                 self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
@@ -6522,10 +6571,16 @@ impl Root {
         );
     }
 
+    fn desired_sidebar_shown(&self, width: f32) -> bool {
+        crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            || self.quick_drawer_opened_sidebar
+    }
+
     /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
     /// choice is remembered; a narrow window hides the panel by itself (`left_panel::sidebar_shown`).
     fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
+        self.quick_drawer_opened_sidebar = false;
         let width = f32::from(window.viewport_size().width);
         if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width) != v {
             let (pref, forced) =
@@ -6548,7 +6603,7 @@ impl Root {
         if width >= crate::left_panel::AUTO_COLLAPSE_WIDTH {
             self.sidebar_forced = false;
         }
-        let shown = crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width);
+        let shown = self.desired_sidebar_shown(width);
         if shown != self.sidebar_visible {
             self.sidebar_visible = shown;
             self.resize_all(window, cx);
@@ -7600,7 +7655,8 @@ impl Root {
             cx.stop_propagation();
             return;
         }
-        // Esc in the sidebar hands the keyboard back to the terminal.
+        // Esc in the sidebar hands the keyboard back to the terminal (clearing any Quick Commands
+        // drawer filter on the first Esc).
         if owner == Layer::Sidebar
             && ks.key == "escape"
             && !m.control
@@ -7608,10 +7664,14 @@ impl Root {
             && !m.shift
             && !self.dock_has_focus(window, cx)
         {
-            self.intent = Some(Intent::ActivePane);
-            self.sync_focus(window, cx);
-            cx.stop_propagation();
-            return;
+            if self.quick_drawer_shown() && !self.quick_drawer.read(cx).search_empty(cx) {
+                // Let QuickDrawer's search TextField handle Esc and clear the filter first.
+            } else {
+                self.intent = Some(Intent::ActivePane);
+                self.sync_focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         // Plain Esc is never taken here: with the terminal as the keyboard owner it belongs to
         // the program in it (an editor, a pager). A keychain wait is ended by the bar's Cancel
@@ -8160,8 +8220,7 @@ impl Render for Root {
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
-        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
-            != self.sidebar_visible
+        if self.desired_sidebar_shown(width) != self.sidebar_visible
             || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
         {
             let this = cx.entity();
@@ -8331,7 +8390,7 @@ impl Render for Root {
                     t_files.update(cx, |r, cx| r.run_action(Action::OpenFiles, window, cx))
                 })
         });
-        let (t_keys, t_pal) = (this.clone(), this.clone());
+        let (t_qc, t_keys, t_pal) = (this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
         let side_tip = tip(
@@ -8342,6 +8401,8 @@ impl Render for Root {
             },
             &Action::ToggleSidebar,
         );
+        let qc_tip = tip("Quick commands", &Action::ToggleQuickCommands);
+        let qc_open = self.quick_drawer_shown();
         let set_tip = tip("Settings", &Action::Settings);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
@@ -8408,6 +8469,29 @@ impl Render for Root {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
             .children(files_chrome)
+            .child(
+                div()
+                    .id("toggle-quick-commands")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(if qc_open { p.text } else { p.text_dim }))
+                    .when(qc_open, |d| {
+                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
+                    })
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::QUICK_CMD,
+                        hsla(if qc_open { p.text } else { p.text_dim }),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
+                    .on_click(move |_e, window, cx| {
+                        t_qc.update(cx, |r, cx| {
+                            r.run_action(Action::ToggleQuickCommands, window, cx)
+                        })
+                    }),
+            )
             .child(
                 div()
                     .id("open-keyboard")
@@ -9673,5 +9757,174 @@ mod tests {
             false
         ));
         assert!(!dest_is_files(&Dest::NewTab, false));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toggle_quick_commands_focuses_drawer_restores_after_dialog_esc_and_sidebar_symmetry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::session::{Connected, EventSource, Session, SessionEvent};
+        use crate::view::TerminalView;
+        use gpui::{VisualTestContext, size};
+        use nekoterm_store::{QuickCommandInput, Store};
+        use std::sync::mpsc::channel;
+
+        struct NullSession;
+        impl Session for NullSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct Events(std::sync::mpsc::Receiver<SessionEvent>);
+        impl EventSource for Events {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_quick_command(&QuickCommandInput {
+                name: "Echo".into(),
+                text: "echo hi".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (root, cx): (Entity<Root>, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| {
+                let mut r = Root::new_in_memory_for_test(store, window, cx);
+                let (_tx, rx) = channel();
+                let term = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        Default::default(),
+                        Arc::new(crate::theme::Theme::default()),
+                        "local".into(),
+                        Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                let pid = PaneId::alloc();
+                let sub = cx.subscribe(&term, |_, _, _, _| {});
+                let ps = PaneState {
+                    view: Pane::Local(term),
+                    title: "local".into(),
+                    osc: String::new(),
+                    bookmark_id: None,
+                    fingerprint: None,
+                    layers: Default::default(),
+                    log: Default::default(),
+                    private: false,
+                    quick_text: None,
+                    open_label: "local".into(),
+                    activity: Default::default(),
+                    _sub: sub,
+                };
+                r.ws.push_tab(1, "local".into(), pid, ps);
+                r.intent = Some(Intent::ActivePane);
+                r.sync_focus(window, cx);
+                r
+            });
+        cx.simulate_resize(size(px(1200.0), px(720.0)));
+        cx.run_until_parked();
+
+        // Hide the sidebar on a wide window first to test symmetry.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.set_sidebar_visible(false, window, cx);
+                assert!(!r.sidebar_visible);
+                assert!(!r.sidebar_pref);
+            });
+        });
+        cx.run_until_parked();
+
+        // 1) ToggleQuickCommands auto-opens sidebar (without setting sidebar_pref) and focuses QuickDrawer.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::ToggleQuickCommands, window, cx);
+                assert!(r.sidebar_visible);
+                assert!(r.quick_drawer_shown());
+                assert!(
+                    !r.sidebar_pref,
+                    "auto-opening QuickDrawer must not overwrite SIDEBAR_VISIBLE pref"
+                );
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+                let qd_search = r.quick_drawer.read(cx).focus_handle(cx);
+                assert!(qd_search.is_focused(window));
+            });
+        });
+        cx.run_until_parked();
+
+        // 2) Open a dialog from QuickDrawer (focus on + New button via Tab) and close it -> restores focus to QuickDrawer.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                assert!(r.quick_drawer.read(cx).has_focus(window, cx));
+                assert!(!r.quick_drawer.read(cx).focus_handle(cx).is_focused(window));
+                r.open_dialog(DialogKind::About, window, cx);
+                assert_eq!(r.modals.len(), 1);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                let id = r.modals[0].id;
+                r.remove_modal(id, window, cx);
+                assert!(r.modals.is_empty());
+                assert!(
+                    r.quick_drawer.read(cx).has_focus(window, cx),
+                    "closing dialog opened from QuickDrawer must restore focus to QuickDrawer"
+                );
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+            });
+        });
+        cx.run_until_parked();
+
+        // 3) Set non-empty search while focus is on + New button (not search), press Esc once -> clears
+        // search & stays in QuickDrawer; press Esc a second time -> returns focus to terminal pane.
+        root.update(cx, |r, cx| {
+            r.quick_drawer.update(cx, |qd, cx| {
+                qd.search_field()
+                    .update(cx, |tf, cx| tf.set_text("Echo", cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let r = root.read(cx);
+            assert!(r.quick_drawer.read(cx).search_empty(cx));
+            assert!(r.quick_drawer.read(cx).has_focus(window, cx));
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let r = root.read(cx);
+            assert!(!r.quick_drawer.read(cx).has_focus(window, cx));
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+        });
+
+        // 4) Re-focus QuickDrawer via ToggleQuickCommands, then toggle off -> sidebar hides symmetrically.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::ToggleQuickCommands, window, cx);
+                assert!(!r.quick_drawer_shown());
+                assert!(
+                    !r.sidebar_visible,
+                    "second ToggleQuickCommands must hide auto-opened sidebar"
+                );
+                assert!(!r.sidebar_pref);
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+            });
+        });
     }
 }

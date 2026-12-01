@@ -122,6 +122,7 @@ pub enum Action {
     },
     QuickConnect,
     ToggleSidebar,
+    ToggleQuickCommands,
     FocusSidebar,
     FocusSearch,
     NewBookmark,
@@ -370,6 +371,11 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-n"],
     ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
+    plain(
+        "toggle_quick_commands",
+        "Toggle quick commands",
+        &["ctrl-shift-f7"],
+    ),
     plain(
         "focus_sidebar",
         "Focus the bookmark list",
@@ -965,6 +971,7 @@ impl Action {
             ),
             Action::QuickConnect => ("quick_connect", vec![]),
             Action::ToggleSidebar => ("toggle_sidebar", vec![]),
+            Action::ToggleQuickCommands => ("toggle_quick_commands", vec![]),
             Action::FocusSidebar => ("focus_sidebar", vec![]),
             Action::FocusSearch => ("focus_search", vec![]),
             Action::NewBookmark => ("new_bookmark", vec![]),
@@ -1337,6 +1344,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "quick_connect" => Action::QuickConnect,
         "toggle_sidebar" => Action::ToggleSidebar,
+        "toggle_quick_commands" => Action::ToggleQuickCommands,
         "focus_sidebar" => Action::FocusSidebar,
         "focus_search" => Action::FocusSearch,
         "new_bookmark" => Action::NewBookmark,
@@ -1791,6 +1799,7 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
         "ctrl-shift-f4",
     ),
     (Action::StopBroadcast, "ctrl-shift-f5"),
+    (Action::ToggleQuickCommands, "ctrl-shift-f7"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -3384,9 +3393,10 @@ mod tests {
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 55,
                 Action::ReconnectFresh => 56,
+                Action::ToggleQuickCommands => 57,
             }
         }
-        const VARIANTS: usize = 57;
+        const VARIANTS: usize = 58;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3671,6 +3681,7 @@ mod tests {
                 | Action::MoveTab { .. }
                 | Action::QuickConnect
                 | Action::ToggleSidebar
+                | Action::ToggleQuickCommands
                 | Action::FocusSidebar
                 | Action::FocusSearch
                 | Action::NewBookmark
