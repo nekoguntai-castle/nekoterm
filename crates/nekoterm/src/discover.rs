@@ -56,6 +56,7 @@ pub fn group_of(a: &Action) -> Group {
         Action::SplitPane { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane
+        | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom

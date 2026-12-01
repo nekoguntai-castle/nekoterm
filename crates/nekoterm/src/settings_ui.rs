@@ -2163,6 +2163,26 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::status_bar::KEY,
+                checkbox(
+                    "status-bar",
+                    "Show bottom status bar",
+                    crate::status_bar::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::status_bar::enabled(&this.s);
+                        this.queue(
+                            crate::status_bar::KEY,
+                            move |s| crate::status_bar::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(section_title("Updates", p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",

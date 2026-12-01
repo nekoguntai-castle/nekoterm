@@ -843,6 +843,10 @@ pub struct Root {
     shells_gen: u64,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
+    /// Tab strip overflow state as last laid out, and whether overflow just turned on and needs
+    /// one layout pass before `reveal_active_tab` measures the shrunk strip.
+    tab_overflow: bool,
+    tab_overflow_settling: bool,
     /// The tab strip last drawn for: (active tab id, active tab index, tab count). A change means:
     /// reveal the active tab.
     tab_seen: (u64, usize, usize),
@@ -1218,6 +1222,8 @@ impl Root {
             shells_discovering: false,
             shells_gen: 0,
             tab_scroll: gpui::ScrollHandle::new(),
+            tab_overflow: false,
+            tab_overflow_settling: false,
             tab_seen: (0, 0, 0),
             tab_reveal: 0,
             headed: Vec::new(),
@@ -1335,11 +1341,15 @@ impl Root {
     /// or spawning a startup shell / background shell discovery.
     #[cfg(all(test, not(windows)))]
     pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Root {
-        let store = Store::open_in_memory().expect("in-memory store");
-        let services = Services::new(store);
-        cx.set_global(services);
+        if cx.try_global::<Services>().is_none() {
+            let store = Store::open_in_memory().expect("in-memory store");
+            let services = Services::new(store);
+            cx.set_global(services);
+        }
         let mut root = Self::new_base(window, cx, Vec::new());
         root.phase = Phase::Ready;
+        root.temporary = true;
+        root.sidebar_visible = false;
         root
     }
 
@@ -2116,6 +2126,9 @@ impl Root {
         }
         self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
+        if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
+            self.resize_all(window, cx);
+        }
         self.schedule_auto_lock(cx);
         cx.notify();
     }
@@ -2260,6 +2273,14 @@ impl Root {
         self.ws.active_pane()?.1.view.terminal(cx)
     }
 
+    fn status_bar_height(&self) -> f32 {
+        if crate::status_bar::enabled(&self.settings) {
+            crate::status_bar::HEIGHT
+        } else {
+            0.0
+        }
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
         let side = if self.sidebar_visible {
@@ -2269,8 +2290,78 @@ impl Root {
         };
         gpui::size(
             (vp.width - px(side)).max(px(1.0)),
-            (vp.height - px(TAB_BAR_HEIGHT)).max(px(1.0)),
+            (vp.height - px(TAB_BAR_HEIGHT + self.status_bar_height())).max(px(1.0)),
         )
+    }
+
+    fn build_status_bar(&self, cx: &gpui::App) -> Option<gpui::Stateful<gpui::Div>> {
+        let model = self.status_bar_model(cx)?;
+        Some(crate::status_bar::render_status_bar(&model, &self.palette))
+    }
+
+    fn status_bar_model(&self, cx: &gpui::App) -> Option<crate::status_bar::StatusBarModel> {
+        if !crate::status_bar::enabled(&self.settings) {
+            return None;
+        }
+        let (protocol, destination, grid, scrollback, logging) =
+            if let Some((_, ps)) = self.ws.active_pane() {
+                let (protocol, destination) = match &ps.view {
+                    Pane::Local(_) => {
+                        let dest = if ps.open_label.is_empty() {
+                            ps.title.clone()
+                        } else {
+                            ps.open_label.clone()
+                        };
+                        ("Local".to_string(), dest)
+                    }
+                    Pane::Ssh(v) => {
+                        let vr = v.read(cx);
+                        let proto = if vr.is_files_pane() { "Files" } else { "SSH" };
+                        (proto.to_string(), vr.target_display())
+                    }
+                    Pane::Stream(v) => {
+                        let vr = v.read(cx);
+                        (vr.protocol_label().to_string(), vr.target_display())
+                    }
+                    Pane::Notice(_) => ("Notice".to_string(), ps.title.clone()),
+                };
+                let (grid, scrollback, logging) = match ps.view.terminal(cx) {
+                    Some(tv) => {
+                        let tr = tv.read(cx);
+                        (
+                            tr.grid_size(),
+                            tr.scrollback_offset(),
+                            tr.log_status().badge().is_some(),
+                        )
+                    }
+                    None => (None, 0, false),
+                };
+                (protocol, destination, grid, scrollback, logging)
+            } else {
+                (String::new(), String::new(), None, 0, false)
+            };
+        let mut active_transfers = 0usize;
+        for (id, _) in self.ws.panes() {
+            if let Some(f) = self.files_of_id(id, cx) {
+                active_transfers += f.read(cx).unfinished_transfers();
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = self.files_of_id(d.id, cx) {
+                active_transfers += f.read(cx).unfinished_transfers();
+            }
+        }
+        Some(crate::status_bar::StatusBarModel::build(
+            crate::status_bar::StatusBarInput {
+                protocol,
+                destination,
+                grid,
+                scrollback,
+                logging,
+                broadcast: self.broadcast.scope(),
+                active_transfers,
+            },
+        ))
     }
 
     /// The tiled area in window coordinates: as last painted, else estimated from the window.
@@ -2552,6 +2643,11 @@ impl Root {
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
             ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            ViewEvent::ScrollChanged => {
+                if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                    cx.notify();
+                }
+            }
         });
         self.push_tab(
             id,
@@ -2715,6 +2811,16 @@ impl Root {
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            SshEvent::ScrollChanged => {
+                if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                    cx.notify();
+                }
+            }
+            SshEvent::TransfersChanged => {
+                if crate::status_bar::enabled(&this.settings) {
+                    cx.notify();
+                }
+            }
         });
         let placed = self
             .push_tab(
@@ -2816,6 +2922,11 @@ impl Root {
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
             StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
             StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            StreamEvent::ScrollChanged => {
+                if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                    cx.notify();
+                }
+            }
             StreamEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -4499,6 +4610,12 @@ impl Root {
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)
             }
+            AppRequest::SelectTab(tab_id) => {
+                if let Some(i) = self.ws.tab_index_by_id(tab_id) {
+                    self.select(i, window, cx);
+                    self.tab_reveal = TAB_REVEAL_FRAMES;
+                }
+            }
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -5247,6 +5364,7 @@ impl Root {
                     self.request_close_pane(id, window, cx);
                 }
             }
+            Action::DetachPane => self.detach_active_pane(window, cx),
             Action::FocusPane { target } => self.focus_pane_move(target, window, cx),
             Action::ResizePane { direction, step } => {
                 self.resize_active(direction, step, window, cx)
@@ -5337,34 +5455,8 @@ impl Root {
             Action::NoticeHistory => self.with_stream(cx, |v, cx| v.toggle_notice_history(cx)),
             Action::Quit => self.request_quit(window, cx),
             Action::Reconnect => {
-                let target = self
-                    .ws
-                    .active_pane()
-                    .filter(|(_, p)| matches!(p.view, Pane::Ssh(_) | Pane::Stream(_)))
-                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
-                if let Some((id, title, live)) = target {
-                    // Reconnecting a live session ends it: ask first, like closing the tab does.
-                    if reconnect_asks(live) {
-                        let this = cx.entity();
-                        let spec = app::ConfirmSpec {
-                            title: "Reconnect?".into(),
-                            message: format!(
-                                "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
-                            ),
-                            confirm_label: "Reconnect".into(),
-                            danger: true,
-                            unattended: false,
-                            quiet_period: false,
-                            alt: None,
-                            details: Vec::new(),
-                            then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
-                            }),
-                        };
-                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
-                    } else {
-                        self.connect_pane_again(id, window, cx);
-                    }
+                if let Some((id, _)) = self.ws.active_pane() {
+                    self.reconnect_pane(id, window, cx);
                 }
             }
         }
@@ -6320,6 +6412,30 @@ impl Root {
         }
     }
 
+    fn detach_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((pane, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let title = ps.title.clone();
+        let tab_id = self.next_id;
+        if self.ws.detach_pane(pane, tab_id, title).is_none() {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has one pane: there is nothing to detach.".into(),
+                cx,
+            );
+            return;
+        }
+        self.next_id += 1;
+        self.intent = Some(Intent::ActivePane);
+        self.broadcast_reconcile(true, cx);
+        self.apply_sizes(window, cx);
+        self.apply_to_panes(window, cx);
+        self.refresh_titles(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
     /// The pointer moved the divider between panes `before` and `after` of tab `tab_id`. A divider
     /// that no longer exists (the tree changed during the drag), a tab that is not shown and a
     /// zoomed tab ignore it.
@@ -6425,6 +6541,28 @@ impl Root {
         cx.notify();
     }
 
+    fn tab_protocol(&self, t: &panes::Tab, cx: &gpui::App) -> String {
+        let Some(ps) = self
+            .ws
+            .pane(t.active)
+            .or_else(|| self.ws.pane(t.label_pane()))
+        else {
+            return String::new();
+        };
+        match &ps.view {
+            Pane::Local(_) => "Local".into(),
+            Pane::Ssh(v) => {
+                if v.read(cx).is_files_pane() {
+                    "Files".into()
+                } else {
+                    "SSH".into()
+                }
+            }
+            Pane::Stream(v) => v.read(cx).protocol_label().into(),
+            Pane::Notice(_) => "Notice".into(),
+        }
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_view.is_some() {
             self.close_palette(window, cx);
@@ -6436,11 +6574,30 @@ impl Root {
             .active_pane()
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
-        let p = cx.new(|cx| CommandPalette::new(window, log_ended, cx));
+        let tab_entries: Vec<crate::palette_view::TabEntry> = self
+            .ws
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::palette_view::TabEntry {
+                tab_id: t.id,
+                index: i,
+                title: t.title.clone(),
+                protocol: self.tab_protocol(t, cx),
+            })
+            .collect();
+        let p = cx.new(|cx| {
+            let mut pal = CommandPalette::new(window, log_ended, cx);
+            pal.set_tabs(tab_entries, cx);
+            pal
+        });
         let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
             if matches!(
                 req,
-                AppRequest::CloseDialog | AppRequest::Run(_) | AppRequest::OpenShellProfile(_)
+                AppRequest::CloseDialog
+                    | AppRequest::Run(_)
+                    | AppRequest::OpenShellProfile(_)
+                    | AppRequest::SelectTab(_)
             ) {
                 this.close_palette(window, cx);
             }
@@ -6455,14 +6612,20 @@ impl Root {
         }
         self.ensure_shells_fresh(cx);
         self.palette_view = Some((p, sub));
-        // The quick commands are read off the UI thread and added to the open palette when they
-        // arrive; the palette is usable meanwhile. Guarded by the palette's weak handle so a
-        // closed-and-reopened palette never receives a stale load.
+        // Quick commands and saved bookmarks are read off the UI thread and added to the open
+        // palette when they arrive; the palette is usable meanwhile. Guarded by the palette's weak
+        // handle so a closed-and-reopened palette never receives a stale load.
         app::with_store(
             cx,
-            |svc| svc.store().list_quick_commands().ok(),
-            move |root: &mut Root, list, cx| {
-                let Some(Some(list)) = list else { return };
+            |svc| {
+                let quick = svc.store().list_quick_commands().ok().unwrap_or_default();
+                let bookmarks = svc.store().list_bookmarks().ok().unwrap_or_default();
+                (quick, bookmarks)
+            },
+            move |root: &mut Root, res, cx| {
+                let Some((quick_list, bm_list)) = res else {
+                    return;
+                };
                 let Some(target) = weak.upgrade() else { return };
                 if !root
                     .palette_view
@@ -6471,7 +6634,7 @@ impl Root {
                 {
                     return;
                 }
-                let entries = list
+                let quick = quick_list
                     .into_iter()
                     .map(|q| crate::palette_view::QuickEntry {
                         id: q.id,
@@ -6479,13 +6642,51 @@ impl Root {
                         description: q.description,
                     })
                     .collect();
-                target.update(cx, |p, cx| p.set_quick(entries, cx));
+                let bookmarks = bm_list
+                    .into_iter()
+                    .filter(|b| crate::sidebar::kind_available(&b.kind_str()))
+                    .map(|b| crate::palette_view::BookmarkEntry {
+                        destination: palette_bookmark_hint(&b),
+                        id: b.id,
+                        title: b.title,
+                    })
+                    .collect();
+                target.update(cx, |p, cx| p.set_store_entries(quick, bookmarks, cx));
             },
         );
         self.sync_focus(window, cx);
         cx.notify();
     }
+}
 
+fn palette_bookmark_hint(b: &nekoterm_store::Bookmark) -> String {
+    use nekoterm_store::model::Session;
+    match &b.session {
+        Session::Ssh(s) => {
+            let mut out = if s.username.is_empty() {
+                s.host.clone()
+            } else {
+                format!("{}@{}", s.username, s.host)
+            };
+            if s.port != 22 {
+                out.push_str(&format!(":{}", s.port));
+            }
+            out
+        }
+        Session::Telnet(t) => {
+            if t.port != 23 {
+                format!("{}:{}", t.host, t.port)
+            } else {
+                t.host.clone()
+            }
+        }
+        Session::Serial(sr) => format!("{} ({})", sr.port, sr.baud),
+        Session::Local(_) => "Local shell".into(),
+        Session::Unknown(_) => String::new(),
+    }
+}
+
+impl Root {
     // ---------------------------------------------------------- quick connect
 
     fn open_quick_connect(
@@ -7534,6 +7735,8 @@ impl Root {
             broadcast::COLOUR.1,
             broadcast::COLOUR.2,
         );
+        let zoom_tip = crate::discover::action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom);
+        let close_tip = crate::discover::action_tip(&self.keymap, "Close pane", &Action::ClosePane);
         let mut headed: Vec<PaneId> = Vec::new();
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
@@ -7542,7 +7745,7 @@ impl Root {
             } else {
                 None
             };
-            let header = crate::ui::mark_bar::header_height(several, chip.is_some());
+            let header = crate::ui::mark_bar::header_height(several);
             if header > 0.0 {
                 headed.push(id);
             }
@@ -7554,13 +7757,17 @@ impl Root {
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
                     .child(view)
                     .into_any_element()
             } else {
                 view
             };
-            // A press anywhere on the pane (capture phase: a pane's own prompt may swallow it)
-            // makes it the active one.
+            // A press on the pane content or header title (capture phase: a pane's own prompt may
+            // swallow it) makes it the active one; header zoom/close buttons stay outside the
+            // capture target so clicking them does not steal focus.
             let mut cell = div()
                 .id(("pane", id.raw()))
                 .absolute()
@@ -7568,9 +7775,11 @@ impl Root {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h))
-                .capture_any_mouse_down(
-                    cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
-                )
+                .when(header == 0.0, |d| {
+                    d.capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
+                })
                 .child(body);
             // The active pane has the accent border while the keyboard is in the panes, and the
             // same border, quieter, while it is in the sidebar or a layer above (exactly one area
@@ -7591,25 +7800,158 @@ impl Root {
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
-            // In a split every pane says what kind of session it holds (the tab's own mark
-            // follows the active pane): its mark in a strip above the pane, which the pane's
-            // view and size (`pane_header`) leave free, so the chip covers nothing.
-            if header > 0.0
-                && let Some(chip) = chip
-            {
-                cell = cell.child(
+            // In a split, every pane shows a slim 22 px header strip with active dot, optional
+            // mark chip, truncated title, and compact Zoom & Close buttons. Single-pane and zoomed
+            // tabs stay header-free (`header == 0.0`).
+            if header > 0.0 {
+                let is_active = id == active;
+                let dot_color = if is_active {
+                    if keyboard_in_panes {
+                        p.pane_active
+                    } else {
+                        p.pane_active_quiet
+                    }
+                } else {
+                    p.text_dim
+                };
+                let title_color = if is_active { p.text } else { p.text_dim };
+                let pane_title = crate::ui::display::display_text(&ps.title, 48);
+                let hover = p.hover;
+                let text_col = p.text;
+                let (t_zoom, t_close) = (this.clone(), this.clone());
+                let mut title_part = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_none()
+                            .rounded(px(3.0))
+                            .bg(hsla(dot_color)),
+                    );
+                if let Some(chip) = chip {
+                    title_part = title_part.child(chip);
+                }
+                title_part = title_part.child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(header))
-                        .flex()
-                        .items_center()
-                        .px(px(4.0))
-                        .bg(hsla(p.panel))
-                        .child(chip),
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(hsla(title_color))
+                        .child(pane_title),
                 );
+                let hdr = div()
+                    .id(("pane-header", id.raw()))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(header))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .pr(px(6.0))
+                    .bg(hsla(p.panel))
+                    .border_b_1()
+                    .border_color(hsla(p.border))
+                    .child(title_part)
+                    .child(
+                        div()
+                            .id(("pane-zoom", id.raw()))
+                            .debug_selector(move || format!("pane-zoom-{}", id.raw()))
+                            .w(px(18.0))
+                            .h(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(zoom_tip.clone(), p))
+                            .child(crate::ui::icons::icon_sized(
+                                crate::ui::icons::PANE_ZOOM,
+                                hsla(p.text_dim),
+                                11.0,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_zoom.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content()
+                                        || r.ws.tab_index_of(id) != Some(r.ws.active)
+                                    {
+                                        return;
+                                    }
+                                    if r.ws
+                                        .tabs
+                                        .get(r.ws.active)
+                                        .is_some_and(|t| t.zoomed.is_none())
+                                        && panes::zooming_would_hide_prompt(
+                                            id,
+                                            &r.prompt_panes(r.ws.active, cx),
+                                        )
+                                    {
+                                        r.toast(
+                                            ToastLevel::Info,
+                                            "Another pane is waiting for an answer. Answer it first, then zoom."
+                                                .into(),
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    r.pane_clicked(id, window, cx);
+                                    r.toggle_zoom(window, cx);
+                                })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("pane-close", id.raw()))
+                            .debug_selector(move || format!("pane-close-{}", id.raw()))
+                            .w(px(18.0))
+                            .h(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(close_tip.clone(), p))
+                            .child(crate::ui::icons::icon_sized(
+                                crate::ui::icons::PANE_CLOSE,
+                                hsla(p.text_dim),
+                                11.0,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_close.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content()
+                                        || r.ws.tab_index_of(id) != Some(r.ws.active)
+                                    {
+                                        return;
+                                    }
+                                    r.request_close_pane(id, window, cx);
+                                })
+                            }),
+                    );
+                cell = cell.child(hdr);
             }
             let receiving =
                 broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
@@ -7628,7 +7970,7 @@ impl Root {
                 cell = cell.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
+                        .top(px(header + 2.0))
                         .left(px(2.0))
                         .px(px(6.0))
                         .py(px(1.0))
@@ -7661,7 +8003,7 @@ impl Root {
                 cell = cell.child(
                     div()
                         .absolute()
-                        .top(px(4.0))
+                        .top(px(header + 4.0))
                         .right(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
@@ -7811,6 +8153,12 @@ impl Root {
             self.tab_seen = seen;
             self.tab_reveal = TAB_REVEAL_FRAMES;
         }
+        if self.tab_overflow_settling {
+            self.tab_overflow_settling = false;
+            self.tab_reveal = self.tab_reveal.max(TAB_REVEAL_FRAMES);
+            cx.notify();
+            return;
+        }
         if self.tab_reveal == 0 {
             return;
         }
@@ -7841,17 +8189,18 @@ impl Root {
 }
 
 impl Root {
-    /// The height of the strip above `pane` that holds its mark chip: only a marked pane of a
-    /// tab with several panes (and not the zoomed one) has it. Both the drawing in `layout_view`
-    /// and the size given to the pane in `apply_sizes` use this, so they agree.
-    fn pane_header(&self, pane: PaneId, cx: &gpui::App) -> f32 {
+    /// The height of the strip above `pane`: every pane of a tab with several panes (and not the
+    /// zoomed one) has the 22 px header strip. Both `layout_view` and `apply_sizes` use this, so
+    /// they agree.
+    fn pane_header(&self, pane: PaneId, _cx: &gpui::App) -> f32 {
         let several = self
             .ws
             .tab_index_of(pane)
             .and_then(|i| self.ws.tabs.get(i))
             .is_some_and(|t| t.layout.leaf_count() > 1 && t.zoomed != Some(pane));
-        crate::ui::mark_bar::header_height(several, self.pane_marking(pane, cx).0.is_shown())
+        crate::ui::mark_bar::header_height(several)
     }
+
     fn check_sidebar_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.sidebar.read(cx).menu_open() {
             return;
@@ -7875,74 +8224,9 @@ impl Root {
             });
         }
     }
-}
 
-impl Render for Root {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.check_term_menu(window, cx);
-        self.check_tab_menu(window, cx);
-        self.check_shell_menu(window, cx);
-        self.check_files_menu(window, cx);
-        self.check_sidebar_menu(window, cx);
-        self.track_window_question(window, cx);
-        let gate_owner = self.focus_state(window, cx).owner();
-        KeyboardGate::set(cx, gate_owner);
-        // A window resized across the narrow limit shows or hides the left panel (once, after this
-        // frame: the layout of the panes follows).
-        let width = f32::from(window.viewport_size().width);
-        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
-            != self.sidebar_visible
-            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
-        {
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
-            });
-        }
-        let p = self.palette;
-        // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
-        // somewhere the owner does not accept, fix it once this frame has been drawn.
-        if !self.focus_check_pending && self.focus_needs_attention(window, cx) {
-            self.focus_check_pending = true;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.focus_check_pending = false;
-                    r.sync_focus_with(true, window, cx);
-                });
-            });
-        }
-        let modal_open = !self.modals.is_empty();
-        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
-        // that were showing (their element is now covered, and gpui keeps such a tooltip).
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open());
-        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
-            crate::ui::tooltip::modal_opened(cx);
-        }
-        self.layers_seen = layers;
-        let dialog_open = layers > 0;
-        if cx
-            .try_global::<crate::ui::tooltip::DialogOpen>()
-            .is_none_or(|d| d.0 != dialog_open)
-        {
-            cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
-        }
-        if cx
-            .try_global::<crate::files::ModalsOpen>()
-            .is_none_or(|m| m.0 != modal_open)
-        {
-            cx.set_global(crate::files::ModalsOpen(modal_open));
-        }
-        self.toasts.update(cx, |t, _| {
-            t.set_palette(p);
-            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
-        });
-        self.settle_activity();
-        let specs: Vec<TabSpec> = self
-            .ws
+    pub(super) fn tab_specs(&self, cx: &gpui::App) -> Vec<TabSpec> {
+        self.ws
             .tabs
             .iter()
             .enumerate()
@@ -8015,11 +8299,80 @@ impl Render for Root {
                     }),
                 }
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_term_menu(window, cx);
+        self.check_tab_menu(window, cx);
+        self.check_shell_menu(window, cx);
+        self.check_files_menu(window, cx);
+        self.check_sidebar_menu(window, cx);
+        self.track_window_question(window, cx);
+        let gate_owner = self.focus_state(window, cx).owner();
+        KeyboardGate::set(cx, gate_owner);
+        // A window resized across the narrow limit shows or hides the left panel (once, after this
+        // frame: the layout of the panes follows).
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            != self.sidebar_visible
+            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
+        {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
+            });
+        }
+        let p = self.palette;
+        // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
+        // somewhere the owner does not accept, fix it once this frame has been drawn.
+        if !self.focus_check_pending && self.focus_needs_attention(window, cx) {
+            self.focus_check_pending = true;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.focus_check_pending = false;
+                    r.sync_focus_with(true, window, cx);
+                });
+            });
+        }
+        let modal_open = !self.modals.is_empty();
+        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
+        // that were showing (their element is now covered, and gpui keeps such a tooltip).
+        let layers = self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.active_menu.is_some())
+            + usize::from(self.sidebar.read(cx).menu_open());
+        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
+            crate::ui::tooltip::modal_opened(cx);
+        }
+        self.layers_seen = layers;
+        let dialog_open = layers > 0;
+        if cx
+            .try_global::<crate::ui::tooltip::DialogOpen>()
+            .is_none_or(|d| d.0 != dialog_open)
+        {
+            cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
+        }
+        if cx
+            .try_global::<crate::files::ModalsOpen>()
+            .is_none_or(|m| m.0 != modal_open)
+        {
+            cx.set_global(crate::files::ModalsOpen(modal_open));
+        }
+        self.toasts.update(cx, |t, _| {
+            t.set_palette(p);
+            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
+        });
+        self.settle_activity();
+        let specs = self.tab_specs(cx);
         let this = cx.entity();
         self.reveal_active_tab(cx);
         let tab_hooks = self.tab_hooks(cx);
-        let (t_sel, t_close, t_new, t_side, t_set) = (
+        let (t_sel, t_close, t_new, t_side, t_set, t_ov) = (
+            this.clone(),
             this.clone(),
             this.clone(),
             this.clone(),
@@ -8123,6 +8476,25 @@ impl Render for Root {
                 move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
                 &tab_hooks,
                 &self.tab_scroll,
+                self.tab_overflow,
+                move |next, window, cx| {
+                    let t_ov = t_ov.clone();
+                    window.defer(cx, move |_window, cx| {
+                        t_ov.update(cx, |r, cx| {
+                            if r.tab_overflow != next {
+                                r.tab_overflow = next;
+                                if next {
+                                    r.tab_overflow_settling = true;
+                                    r.tab_reveal = TAB_REVEAL_FRAMES;
+                                } else {
+                                    let y = r.tab_scroll.offset().y;
+                                    r.tab_scroll.set_offset(gpui::point(px(0.0), y));
+                                }
+                                cx.notify();
+                            }
+                        })
+                    });
+                },
             )))
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
@@ -8317,6 +8689,9 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some(bar) = self.build_status_bar(cx) {
+            root = root.child(bar);
+        }
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
@@ -9013,6 +9388,398 @@ mod tests {
             &ModalRole::Settings,
             [ModalRole::Settings].iter()
         ));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    mod gpui_regressions {
+        use super::*;
+        use crate::app::ProfilesGlobal;
+        use crate::session::{EventSource, Session, SessionEvent};
+        use alacritty_terminal::grid::Dimensions;
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        struct NullSession;
+        impl Session for NullSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+
+        struct Events(Receiver<SessionEvent>);
+        impl EventSource for Events {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        fn make_test_root(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<Root>, &mut gpui::VisualTestContext) {
+            let store = nekoterm_store::Store::open_in_memory().expect("in-memory store");
+            let services = Services::new(store);
+            let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+            let palette = Palette::from_theme(&themes[0]);
+            cx.update(|cx| {
+                cx.set_global(services);
+                cx.set_global(palette);
+                cx.set_global(SettingsGlobal(Arc::new(AppSettings::default())));
+                cx.set_global(ThemesGlobal(themes.clone()));
+                cx.set_global(ProfilesGlobal(Arc::new(Vec::new())));
+                cx.set_global(KeymapGlobal(Keymap::default()));
+            });
+            let (root, vcx): (Entity<Root>, &mut gpui::VisualTestContext) =
+                cx.add_window_view(Root::new_for_test);
+            vcx.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+            vcx.update(|w, _| w.activate_window());
+            vcx.run_until_parked();
+            (root, vcx)
+        }
+
+        fn add_null_terminal_tab(
+            root: &Entity<Root>,
+            vcx: &mut gpui::VisualTestContext,
+            title: &str,
+        ) -> (PaneId, Entity<TerminalView>, Sender<SessionEvent>) {
+            let (tx, rx) = channel();
+            let mut term_out = None;
+            let pane_id = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let settings = r.term_settings(&Layers::default(), cx);
+                let theme = r.renderer_theme(&r.settings.theme_id.clone(), settings.min_contrast);
+                let view = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        settings,
+                        theme,
+                        title.into(),
+                        crate::session::Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                term_out = Some(view.clone());
+                let sub =
+                    cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
+                        ViewEvent::TitleChanged => this.pane_title_changed(pane_id, window, cx),
+                        ViewEvent::ScrollChanged
+                            if this.ws.is_active(pane_id)
+                                && crate::status_bar::enabled(&this.settings) =>
+                        {
+                            cx.notify();
+                        }
+                        _ => {}
+                    });
+                r.push_tab(
+                    pane_id,
+                    Pane::Local(view),
+                    title.into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+            });
+            (pane_id, term_out.expect("term"), tx)
+        }
+
+        fn split_null_terminal_pane(
+            root: &Entity<Root>,
+            vcx: &mut gpui::VisualTestContext,
+            target: PaneId,
+            title: &str,
+        ) -> (PaneId, Sender<SessionEvent>) {
+            let (tx, rx) = channel();
+            let pane_id = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let settings = r.term_settings(&Layers::default(), cx);
+                let theme = r.renderer_theme(&r.settings.theme_id.clone(), settings.min_contrast);
+                let view = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        settings,
+                        theme,
+                        title.into(),
+                        crate::session::Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                let sub = cx.subscribe_in(&view, window, move |_this, _v, _ev, _w, _cx| {});
+                r.push_tab(
+                    pane_id,
+                    Pane::Local(view),
+                    title.into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    sub,
+                    Placement::Split {
+                        target,
+                        axis: Axis::Horizontal,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            (pane_id, tx)
+        }
+
+        #[gpui::test]
+        fn pane_close_on_unfocused_pane_in_broadcast_keeps_active_and_broadcast(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (root, vcx) = make_test_root(cx);
+            let (a, _, _tx_a) = add_null_terminal_tab(&root, vcx, "A");
+            let (b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "B");
+            let (c, _tx_c) = split_null_terminal_pane(&root, vcx, b, "C");
+            root.update_in(vcx, |r, window, cx| {
+                r.pane_clicked(a, window, cx);
+                r.toggle_broadcast(crate::ui::broadcast::Scope::Tab, window, cx);
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+                assert_eq!(r.broadcast.scope(), Some(crate::ui::broadcast::Scope::Tab));
+                // Disable confirm_on_close so clicking pane-close closes B directly.
+                let mut s = (*r.settings).clone();
+                s.confirm_on_close = false;
+                r.settings = Arc::new(s);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            let close_b = vcx
+                .debug_bounds(Box::leak(
+                    format!("pane-close-{}", b.raw()).into_boxed_str(),
+                ))
+                .expect("pane-close button bounds for B");
+            vcx.simulate_click(close_b.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert!(r.ws.pane(b).is_none(), "pane B should be closed");
+                assert!(r.ws.pane(c).is_some(), "pane C should remain");
+                assert_eq!(
+                    r.ws.active_pane_id(),
+                    Some(a),
+                    "active pane A must not lose focus when closing unfocused B"
+                );
+                assert_eq!(
+                    r.broadcast.scope(),
+                    Some(crate::ui::broadcast::Scope::Tab),
+                    "broadcast must remain running"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn pane_zoom_on_unfocused_pane_while_prompt_active_refuses_without_stealing_focus(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (root, vcx) = make_test_root(cx);
+            let a = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let ssh = cx.new(|cx| SshView::new_with_prompt_for_test("host-a", window, cx));
+                let sub = cx.subscribe_in(&ssh, window, |_, _, _, _, _| {});
+                r.push_tab(
+                    a,
+                    Pane::Ssh(ssh),
+                    "A".into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+            });
+            let (b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "B");
+            root.update_in(vcx, |r, window, cx| {
+                r.pane_clicked(a, window, cx);
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            let zoom_b = vcx
+                .debug_bounds(Box::leak(format!("pane-zoom-{}", b.raw()).into_boxed_str()))
+                .expect("pane-zoom button bounds for B");
+            vcx.simulate_click(zoom_b.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert_eq!(
+                    r.ws.active_pane_id(),
+                    Some(a),
+                    "refused zoom on B must not steal focus from prompt pane A"
+                );
+                assert_eq!(r.ws.tabs[r.ws.active].zoomed, None);
+            });
+        }
+
+        #[gpui::test]
+        fn tab_picker_updates_keyboard_gate_on_open_and_escape(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(crate::ui::focus::terminal_accepts_input(cx));
+                assert!(crate::ui::focus::terminal_accepts_click(cx));
+            });
+
+            root.update_in(vcx, |r, window, cx| {
+                r.open_tab_picker(gpui::point(px(20.0), px(20.0)), window, cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(
+                    !crate::ui::focus::terminal_accepts_click(cx),
+                    "terminal must not accept clicks while tab picker is open"
+                );
+            });
+
+            vcx.simulate_keystrokes("escape");
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(
+                    crate::ui::focus::terminal_accepts_input(cx),
+                    "terminal must accept input immediately after Escape closes tab picker"
+                );
+                assert!(
+                    crate::ui::focus::terminal_accepts_click(cx),
+                    "terminal must accept clicks immediately after Escape closes tab picker"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn status_bar_updates_scrollback_and_clears_on_bottom(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (id, term, tx) = add_null_terminal_tab(&root, vcx, "scroll");
+            root.update_in(vcx, |r, window, cx| {
+                let mut s = (*r.settings).clone();
+                crate::status_bar::set_enabled(&mut s, true);
+                r.settings = Arc::new(s);
+                r.pane_clicked(id, window, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            // Feed enough lines so the terminal builds scrollback history.
+            let mut payload = String::new();
+            for i in 0..80 {
+                payload.push_str(&format!("line {i}\r\n"));
+            }
+            let _ = tx.send(SessionEvent::Output(payload.into_bytes().into()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = term.read_with(vcx, |t, _| {
+                    t.terminal()
+                        .is_some_and(|tv| tv.term.lock().grid().history_size() >= 20)
+                });
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "scrollback history did not arrive"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                vcx.run_until_parked();
+            }
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(m.scrollback, None);
+            });
+            assert!(vcx.debug_bounds("sb-scrollback").is_none());
+
+            // Scroll up via Shift+PageUp -> ViewEvent::ScrollChanged triggers status bar update
+            // without any manual refresh.
+            vcx.simulate_keystrokes("shift-pageup");
+            vcx.run_until_parked();
+
+            let off = term.read_with(vcx, |t, _| t.scrollback_offset());
+            assert!(off > 0, "expected positive scrollback offset, got {off}");
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(
+                    m.scrollback.as_deref(),
+                    Some(format!("\u{2191}{off}").as_str())
+                );
+            });
+            assert!(
+                vcx.debug_bounds("sb-scrollback").is_some(),
+                "scrollback badge must render in status bar after scrolling up"
+            );
+
+            // Return to bottom by sending a key -> scrollback badge clears.
+            vcx.simulate_keystrokes("a");
+            vcx.run_until_parked();
+
+            assert_eq!(term.read_with(vcx, |t, _| t.scrollback_offset()), 0);
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(m.scrollback, None);
+            });
+        }
+
+        #[gpui::test]
+        fn batch_close_aborts_when_anchor_tab_closes_before_confirm(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (_p1, _, _tx1) = add_null_terminal_tab(&root, vcx, "T1");
+            let (_p2, _, _tx2) = add_null_terminal_tab(&root, vcx, "T2");
+            let (_p3, _, _tx3) = add_null_terminal_tab(&root, vcx, "T3");
+
+            let t1_id = root.read_with(vcx, |r, _| r.ws.tabs[0].id);
+            let t2_id = root.read_with(vcx, |r, _| r.ws.tabs[1].id);
+            let t3_id = root.read_with(vcx, |r, _| r.ws.tabs[2].id);
+
+            // Open confirm dialog for closing others while keeping T1.
+            root.update_in(vcx, |r, window, cx| {
+                r.request_close_tabs(t1_id, vec![t2_id, t3_id], "Close other tabs", window, cx);
+                assert_eq!(r.modals.len(), 1);
+                // T1 closes before user confirms.
+                r.close_tab(0, window, cx);
+                assert_eq!(r.ws.tabs.len(), 2);
+            });
+            vcx.run_until_parked();
+
+            // User confirms the stale dialog (Enter confirms the ConfirmDialog).
+            vcx.simulate_keystrokes("enter");
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert_eq!(
+                    r.ws.tabs.len(),
+                    2,
+                    "remaining tabs must not be closed if anchor tab T1 vanished"
+                );
+                assert!(!r.quitting, "app must not quit");
+            });
+        }
     }
 }
 

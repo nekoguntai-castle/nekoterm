@@ -442,6 +442,8 @@ pub enum ViewEvent {
     Activity {
         bell: bool,
     },
+    /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
+    ScrollChanged,
 }
 
 /// Size of one cell in the terminal font.
@@ -771,6 +773,7 @@ pub struct TerminalView {
     bell_at: Option<Instant>,
     bell_task: Option<gpui::Task<()>>,
     last_audible_bell: Option<Instant>,
+    last_scroll_offset: usize,
     default_title: String,
     pub title: String,
     /// A local shell that Enter can start again after it ended.
@@ -827,6 +830,7 @@ impl TerminalView {
             bell_at: None,
             bell_task: None,
             last_audible_bell: None,
+            last_scroll_offset: 0,
             default_title: title.clone(),
             title,
             restartable,
@@ -891,6 +895,18 @@ impl TerminalView {
             ViewLifecycle::Running(s) if self.session_live() => LogStatus::of(&s.terminal.shared),
             _ => LogStatus::Off,
         }
+    }
+
+    /// Current terminal grid dimensions `(cols, rows)`, if a terminal is attached.
+    pub fn grid_size(&self) -> Option<(u16, u16)> {
+        self.lifecycle.terminal().map(Terminal::size)
+    }
+
+    /// How many lines above the live bottom the viewport is currently scrolled (`0` at bottom).
+    pub fn scrollback_offset(&self) -> usize {
+        self.lifecycle
+            .terminal()
+            .map_or(0, |t| t.term.lock().grid().display_offset())
     }
 
     /// The session is attached and has not ended (the exit flag is set before the lifecycle moves
@@ -1066,9 +1082,19 @@ impl TerminalView {
         }
         drop(term);
         if moved {
+            self.sync_scroll_event(cx);
             cx.notify();
         }
         moved
+    }
+
+    /// Emit `ViewEvent::ScrollChanged` only when `scrollback_offset()` actually changed.
+    pub(super) fn sync_scroll_event(&mut self, cx: &mut Context<Self>) {
+        let offset = self.scrollback_offset();
+        if offset != self.last_scroll_offset {
+            self.last_scroll_offset = offset;
+            cx.emit(ViewEvent::ScrollChanged);
+        }
     }
 
     /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
@@ -1649,6 +1675,7 @@ impl TerminalView {
             self.find_follow_output(cx);
         }
         if decision.notify || exited {
+            self.sync_scroll_event(cx);
             cx.notify();
         }
         if bell_seq != self.last_bell_seq {
@@ -1725,6 +1752,7 @@ impl TerminalView {
         self.install(started, cx);
         // A new shell: what the bar found belongs to the old one.
         self.find_mark_stale();
+        self.sync_scroll_event(cx);
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
     }
@@ -1751,6 +1779,8 @@ impl TerminalView {
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
             t.shared.bump_scroll(&term);
+            drop(term);
+            self.sync_scroll_event(cx);
             cx.notify();
         }
     }
@@ -1811,14 +1841,20 @@ impl TerminalView {
         }
         let mut term = t.term.lock();
         let mut changed = false;
+        let mut scrolled = false;
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
             t.shared.bump_scroll(&term);
+            scrolled = true;
             changed = true;
         }
         if term.selection.take().is_some() {
             t.shared.bump_selection(&term);
             changed = true;
+        }
+        drop(term);
+        if scrolled {
+            self.sync_scroll_event(cx);
         }
         if changed {
             cx.notify();
@@ -1983,6 +2019,8 @@ impl TerminalView {
                 term.scroll_display(s);
                 t.shared.bump_scroll(&term);
                 self.hovered_link = None;
+                drop(term);
+                self.sync_scroll_event(cx);
                 cx.notify();
                 return;
             }
@@ -2190,6 +2228,7 @@ impl TerminalView {
         if history > 0 {
             self.mark_scrolled_recently(cx);
         }
+        self.sync_scroll_event(cx);
         cx.notify();
     }
 
@@ -2335,6 +2374,7 @@ impl TerminalView {
                     if has_history {
                         self.mark_scrolled_recently(cx);
                     }
+                    self.sync_scroll_event(cx);
                     cx.notify();
                 }
             }

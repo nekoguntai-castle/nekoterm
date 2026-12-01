@@ -26,9 +26,17 @@ impl ShellMenu {
 /// How long discovered shells stay fresh before re-probing in the background on menu open.
 const SHELL_REFRESH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The open menu: which tab it is for (by id: the strip may change while it is open).
+/// What an open tab-bar menu is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuKind {
+    Tab(u64),
+    Picker,
+}
+
+/// The open menu: which tab it is for (by id: the strip may change while it is open), or the
+/// overflowing tab-picker dropdown.
 pub(super) struct TabMenu {
-    tab_id: u64,
+    kind: TabMenuKind,
     menu: Entity<ContextMenu>,
     _sub: Subscription,
 }
@@ -73,8 +81,32 @@ fn dock_drop_target(hover: Option<TabDragHover>, id: u64) -> Option<(PaneId, Dir
     }
 }
 
-/// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
-fn menu_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
+/// Tab IDs to close for "Close other tabs", keeping `keep_tab_id`.
+pub(super) fn other_tab_ids(tab_ids: &[u64], keep_tab_id: u64) -> Vec<u64> {
+    tab_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != keep_tab_id)
+        .collect()
+}
+
+/// Tab IDs to close for "Close tabs to the right" of `anchor_tab_id`.
+pub(super) fn right_tab_ids(tab_ids: &[u64], anchor_tab_id: u64) -> Vec<u64> {
+    match tab_ids.iter().position(|&id| id == anchor_tab_id) {
+        Some(i) => tab_ids[i + 1..].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), rename,
+/// duplicate/reconnect, and close operations.
+fn menu_items(
+    idx: usize,
+    len: usize,
+    can_reconnect: bool,
+    can_duplicate: bool,
+    keymap: &Keymap,
+) -> Vec<MenuItem> {
     let mut left = MenuItem::new("move_left", "Move tab left")
         .enabled(tab_drag::step(idx, false, len).is_some());
     if let Some(k) = keymap.label(&Action::MoveTab {
@@ -93,7 +125,11 @@ fn menu_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
         left,
         right,
         MenuItem::new("rename", "Rename tab").separator(),
-        MenuItem::new("close", "Close tab"),
+        MenuItem::new("duplicate", "Duplicate tab").enabled(can_duplicate),
+        MenuItem::new("reconnect", "Reconnect").enabled(can_reconnect),
+        MenuItem::new("close", "Close tab").separator(),
+        MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
+        MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
     ]
 }
 
@@ -120,7 +156,8 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, c, d, e) = (
+        let (a, b_strip, b_dock, c, d, e_picker, e_new) = (
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -169,11 +206,14 @@ impl Root {
                     }
                 })
             }),
+            on_picker: Rc::new(move |at, window, cx| {
+                e_picker.update(cx, |r, cx| r.open_tab_picker(at, window, cx))
+            }),
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
             }),
             on_new_menu: Rc::new(move |at, window, cx| {
-                e.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
+                e_new.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
             }),
             new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
@@ -208,13 +248,10 @@ impl Root {
 
     /// The strip a marked pane gets above it once its tab is split, for every pane: what a dock
     /// must leave room for (`ui/mark_bar.rs`).
-    fn dock_headers(&self, cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
+    fn dock_headers(&self, _cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
         self.ws
             .panes()
-            .map(|(id, _)| {
-                let shown = self.pane_marking(id, cx).0.is_shown();
-                (id, crate::ui::mark_bar::header_height(true, shown))
-            })
+            .map(|(id, _)| (id, crate::ui::mark_bar::header_height(true)))
             .collect()
     }
 
@@ -364,20 +401,40 @@ impl Root {
         }
     }
 
-    fn open_tab_menu(
+    fn tab_menu_caps(&self, idx: usize, cx: &gpui::App) -> (bool, bool) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return (false, false);
+        };
+        let Some(ps) = self.ws.pane(t.active) else {
+            return (false, false);
+        };
+        let can_reconnect = matches!(ps.view, Pane::Ssh(_) | Pane::Stream(_));
+        let can_duplicate = match &ps.view {
+            Pane::Local(_) => true,
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                !ps.private && !ps.is_edited(cx) && ps.bookmark_id.is_some()
+            }
+            Pane::Ssh(_) | Pane::Stream(_) => {
+                !ps.private
+                    && !ps.is_edited(cx)
+                    && (ps.bookmark_id.is_some() || ps.quick_text.is_some())
+            }
+            Pane::Notice(_) => false,
+        };
+        (can_reconnect, can_duplicate)
+    }
+
+    fn show_tab_popup(
         &mut self,
-        tab_id: u64,
+        kind: TabMenuKind,
+        items: Vec<MenuItem>,
         at: Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_state(window, cx).blocks_content() {
+        if items.is_empty() || self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
-            return;
-        };
-        let items = menu_items(idx, self.ws.tabs.len(), &self.keymap);
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
@@ -398,17 +455,55 @@ impl Root {
             }
             this.sync_focus(window, cx);
             if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.tab_menu_chosen(id, open.tab_id, window, cx);
+                this.tab_popup_chosen(id, open.kind, window, cx);
             }
             cx.notify();
         });
         self.active_menu = Some(ActiveMenu::Tab(TabMenu {
-            tab_id,
+            kind,
             menu,
             _sub: sub,
         }));
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    fn open_tab_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
+        let items = menu_items(
+            idx,
+            self.ws.tabs.len(),
+            can_reconnect,
+            can_duplicate,
+            &self.keymap,
+        );
+        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+    }
+
+    pub(super) fn open_tab_picker(
+        &mut self,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
+            return;
+        }
+        let specs = self.tab_specs(cx);
+        let items = crate::ui::tabs::tab_picker_items(&specs, self.ws.active);
+        self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }
 
     /// Close the menu without an answer when what it was for is gone: the window lost focus, a
@@ -417,10 +512,14 @@ impl Root {
         let Some(ActiveMenu::Tab(open)) = &self.active_menu else {
             return;
         };
+        let missing = match open.kind {
+            TabMenuKind::Tab(tab_id) => self.ws.tab_index_by_id(tab_id).is_none(),
+            TabMenuKind::Picker => self.ws.tabs.is_empty(),
+        };
         let stale = !window.is_window_active()
             || self.palette_view.is_some()
             || !self.modals.is_empty()
-            || self.ws.tab_index_by_id(open.tab_id).is_none();
+            || missing;
         if stale {
             self.active_menu = None;
             let this = cx.entity();
@@ -431,6 +530,28 @@ impl Root {
                     cx.notify();
                 })
             });
+        }
+    }
+
+    fn tab_popup_chosen(
+        &mut self,
+        id: &str,
+        kind: TabMenuKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            TabMenuKind::Picker => {
+                if let Some(tab_id) = id
+                    .strip_prefix("pick_tab:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && let Some(idx) = self.ws.tab_index_by_id(tab_id)
+                {
+                    self.select(idx, window, cx);
+                    self.tab_reveal = TAB_REVEAL_FRAMES;
+                }
+            }
+            TabMenuKind::Tab(tab_id) => self.tab_menu_chosen(id, tab_id, window, cx),
         }
     }
 
@@ -451,7 +572,19 @@ impl Root {
                 }
             }
             "rename" => self.rename_tab_prompt(idx, window, cx),
+            "duplicate" => self.duplicate_tab(idx, window, cx),
+            "reconnect" => self.reconnect_tab(idx, window, cx),
             "close" => self.request_close_tab(idx, window, cx),
+            "close_others" => {
+                let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+                let targets = other_tab_ids(&ids, tab_id);
+                self.request_close_tabs(tab_id, targets, "Close other tabs", window, cx);
+            }
+            "close_right" => {
+                let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+                let targets = right_tab_ids(&ids, tab_id);
+                self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
+            }
             _ => {}
         }
     }
@@ -616,6 +749,270 @@ impl Root {
             self.new_local_tab_with_profile(profile, window, cx);
         }
     }
+
+    fn duplicate_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return;
+        };
+        let Some(ps) = self.ws.pane(t.active) else {
+            return;
+        };
+        let bookmark_id = ps.bookmark_id.clone();
+        let quick_text = ps.quick_text.clone();
+        let private = ps.private;
+        let edited = ps.is_edited(cx);
+        match &ps.view {
+            Pane::Local(v) => {
+                if let Some(bm) = bookmark_id {
+                    self.connect_bookmark(bm, Dest::NewTab, window, cx);
+                } else {
+                    let start_dir = if crate::shell_ui::new_in_cwd(&self.settings) {
+                        v.read(cx).start_dir().map(|d| d.into_path())
+                    } else {
+                        None
+                    };
+                    self.new_local_with(
+                        None,
+                        None,
+                        Layers::default(),
+                        None,
+                        None,
+                        start_dir,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                if !private
+                    && !edited
+                    && let Some(bm) = bookmark_id
+                {
+                    self.connect_bookmark(bm, Dest::Files(Placement::NewTab), window, cx);
+                }
+            }
+            Pane::Ssh(_) | Pane::Stream(_) if !private && !edited => {
+                if let Some(bm) = bookmark_id {
+                    self.connect_bookmark(bm, Dest::NewTab, window, cx);
+                } else if let Some(qt) = quick_text
+                    && let Err(r) = self.connect_quick_text(&qt, false, false, window, cx)
+                {
+                    self.toast(ToastLevel::Warning, r.message, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reconnect_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return;
+        };
+        self.reconnect_pane(t.active, window, cx);
+    }
+
+    pub(super) fn reconnect_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
+        if !matches!(ps.view, Pane::Ssh(_) | Pane::Stream(_)) {
+            return;
+        }
+        let title = ps.title.clone();
+        let (is_files_pane, files_failed_or_ended, term_live) = match &ps.view {
+            Pane::Ssh(v) => {
+                let s = v.read(cx);
+                (
+                    s.is_files_pane(),
+                    s.is_failed_or_ended(),
+                    ps.view.is_live(cx),
+                )
+            }
+            Pane::Stream(_) => (false, true, ps.view.is_live(cx)),
+            Pane::Local(_) | Pane::Notice(_) => return,
+        };
+        let transfers = self.transfers_note(&[pane], cx);
+        let needs_confirm = pane_needs_reconnect_confirm(
+            is_files_pane,
+            files_failed_or_ended,
+            term_live,
+            transfers.is_some(),
+        );
+        if needs_confirm {
+            let live = if is_files_pane {
+                !files_failed_or_ended
+            } else {
+                term_live
+            };
+            let message = reconnect_confirm_message(&title, live, transfers.as_deref())
+                .unwrap_or_else(|| format!("\"{title}\": Reconnecting ends the current session."));
+            let this = cx.entity();
+            let spec = app::ConfirmSpec {
+                title: "Reconnect?".into(),
+                message,
+                confirm_label: "Reconnect".into(),
+                danger: true,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: Vec::new(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| r.connect_pane_again(pane, window, cx))
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.connect_pane_again(pane, window, cx);
+        }
+    }
+
+    pub(super) fn request_close_tabs(
+        &mut self,
+        keep_tab_id: u64,
+        tab_ids: Vec<u64>,
+        confirm_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.tab_index_by_id(keep_tab_id).is_none() {
+            return;
+        }
+        let mut existing = 0usize;
+        let mut all_panes = Vec::new();
+        let mut live = Vec::new();
+        for &tid in &tab_ids {
+            if tid == keep_tab_id {
+                continue;
+            }
+            let Some(idx) = self.ws.tab_index_by_id(tid) else {
+                continue;
+            };
+            existing += 1;
+            all_panes.extend(self.ws.tabs[idx].layout.leaves());
+            for (_, p) in self.ws.panes_of(idx) {
+                if p.view.needs_close_question(cx) {
+                    live.push(p.title.clone());
+                }
+            }
+        }
+        if existing == 0 {
+            return;
+        }
+        let transfers = self.transfers_note(&all_panes, cx);
+        if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
+            let this = cx.entity();
+            let noun = if existing == 1 { "tab" } else { "tabs" };
+            let mut message = if live.is_empty() {
+                format!("Closing {existing} {noun}.")
+            } else if live.len() == 1 {
+                format!("Closing {existing} {noun}; 1 session is still running. Closing ends it.")
+            } else {
+                format!(
+                    "Closing {existing} {noun}; {} sessions are still running. Closing ends them.",
+                    live.len()
+                )
+            };
+            if let Some(note) = &transfers {
+                message = format!("{message} {note}");
+            }
+            let spec = app::ConfirmSpec {
+                title: format!("Close {existing} {noun}?"),
+                message,
+                confirm_label: confirm_label.into(),
+                danger: true,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: live
+                    .into_iter()
+                    .take(8)
+                    .map(|t| crate::binding_trust::DetailLine {
+                        label: "Running".into(),
+                        text: t,
+                        danger: false,
+                    })
+                    .collect(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| {
+                        r.close_tabs_by_id(keep_tab_id, &tab_ids, window, cx)
+                    })
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.close_tabs_by_id(keep_tab_id, &tab_ids, window, cx);
+        }
+    }
+
+    fn close_tabs_by_id(
+        &mut self,
+        keep_tab_id: u64,
+        tab_ids: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        if !can_batch_close(&current, keep_tab_id, tab_ids) {
+            self.toast(
+                ToastLevel::Info,
+                "That tab closed before confirmation; remaining tabs were kept.".into(),
+                cx,
+            );
+            return;
+        }
+        if let Some(keep_idx) = self.ws.tab_index_by_id(keep_tab_id)
+            && self.ws.active != keep_idx
+        {
+            self.select(keep_idx, window, cx);
+        }
+        for &tid in tab_ids.iter().rev() {
+            if tid != keep_tab_id
+                && let Some(i) = self.ws.tab_index_by_id(tid)
+            {
+                self.close_tab(i, window, cx);
+            }
+        }
+    }
+}
+
+pub(super) fn pane_needs_reconnect_confirm(
+    is_files_pane: bool,
+    files_failed_or_ended: bool,
+    term_live: bool,
+    has_transfers: bool,
+) -> bool {
+    let live = if is_files_pane {
+        !files_failed_or_ended
+    } else {
+        term_live
+    };
+    reconnect_asks(live) || has_transfers
+}
+
+pub(super) fn reconnect_confirm_message(
+    title: &str,
+    live: bool,
+    transfers_note: Option<&str>,
+) -> Option<String> {
+    match (live, transfers_note) {
+        (false, None) => None,
+        (true, None) => Some(format!(
+            "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
+        )),
+        (true, Some(note)) => Some(format!(
+            "\"{title}\" still has a running session. Reconnecting ends it and starts a new one. {note}"
+        )),
+        (false, Some(note)) => Some(format!("\"{title}\": {note}")),
+    }
+}
+
+pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets: &[u64]) -> bool {
+    current_tab_ids.contains(&keep_tab_id) && current_tab_ids.iter().any(|id| !targets.contains(id))
 }
 
 #[cfg(test)]
@@ -625,18 +1022,56 @@ mod tests {
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3, &km)), [false, true, true, true]);
-        assert_eq!(on(&menu_items(1, 3, &km)), [true, true, true, true]);
-        assert_eq!(on(&menu_items(2, 3, &km)), [true, false, true, true]);
-        assert_eq!(on(&menu_items(0, 1, &km)), [false, false, true, true]);
+        let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
+        // [move_left, move_right, rename, duplicate, reconnect, close, close_others, close_right]
+        assert_eq!(
+            enabled(&menu_items(0, 3, true, true, &km)),
+            [false, true, true, true, true, true, true, true]
+        );
+        assert_eq!(
+            enabled(&menu_items(1, 3, false, true, &km)),
+            [true, true, true, true, false, true, true, true]
+        );
+        assert_eq!(
+            enabled(&menu_items(2, 3, true, false, &km)),
+            [true, false, true, false, true, true, true, false]
+        );
+        assert_eq!(
+            enabled(&menu_items(0, 1, false, true, &km)),
+            [false, false, true, true, false, true, false, false]
+        );
     }
 
     #[test]
-    fn the_menu_offers_rename_before_close() {
+    fn the_menu_lists_all_entries_in_expected_order() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
-        let ids: Vec<String> = menu_items(0, 1, &km).into_iter().map(|i| i.id).collect();
-        assert_eq!(ids, ["move_left", "move_right", "rename", "close"]);
+        let ids: Vec<String> = menu_items(0, 2, true, true, &km)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "move_left",
+                "move_right",
+                "rename",
+                "duplicate",
+                "reconnect",
+                "close",
+                "close_others",
+                "close_right",
+            ]
+        );
+    }
+
+    #[test]
+    fn close_others_and_close_right_select_expected_tab_ids() {
+        let ids = [10, 20, 30, 40];
+        assert_eq!(other_tab_ids(&ids, 20), vec![10, 30, 40]);
+        assert_eq!(other_tab_ids(&[10], 10), Vec::<u64>::new());
+        assert_eq!(right_tab_ids(&ids, 20), vec![30, 40]);
+        assert_eq!(right_tab_ids(&ids, 40), Vec::<u64>::new());
+        assert_eq!(right_tab_ids(&ids, 99), Vec::<u64>::new());
     }
 
     #[test]
@@ -666,7 +1101,7 @@ mod tests {
         overrides.insert("move_tab_left".to_string(), "ctrl-alt-h".to_string());
         overrides.insert("move_tab_right".to_string(), "ctrl-alt-l".to_string());
         let custom = Keymap::from_overrides(&overrides);
-        let items = menu_items(1, 3, &custom);
+        let items = menu_items(1, 3, true, true, &custom);
         assert_eq!(items[0].shortcut.as_deref(), Some("Ctrl+Alt+H"));
         assert_eq!(items[1].shortcut.as_deref(), Some("Ctrl+Alt+L"));
 
@@ -674,9 +1109,36 @@ mod tests {
         unbound_map.insert("move_tab_left".to_string(), String::new());
         unbound_map.insert("move_tab_right".to_string(), String::new());
         let unbound = Keymap::from_overrides(&unbound_map);
-        let items = menu_items(1, 3, &unbound);
+        let items = menu_items(1, 3, true, true, &unbound);
         assert_eq!(items[0].shortcut, None);
         assert_eq!(items[1].shortcut, None);
+    }
+
+    #[test]
+    fn reconnect_confirm_covers_files_panes_and_transfers() {
+        assert!(pane_needs_reconnect_confirm(true, false, false, false));
+        assert!(pane_needs_reconnect_confirm(true, true, false, true));
+        assert!(pane_needs_reconnect_confirm(true, false, false, true));
+        assert!(!pane_needs_reconnect_confirm(true, true, false, false));
+
+        let msg_live = reconnect_confirm_message("files", true, Some("2 transfers running."))
+            .expect("live with transfers");
+        assert!(msg_live.contains("running session"));
+        assert!(msg_live.contains("2 transfers running."));
+
+        let msg_dead_transfers =
+            reconnect_confirm_message("files", false, Some("1 transfer running."))
+                .expect("disconnected with transfers");
+        assert!(msg_dead_transfers.contains("1 transfer running."));
+
+        assert_eq!(reconnect_confirm_message("files", false, None), None);
+    }
+
+    #[test]
+    fn batch_close_aborts_if_anchor_gone_or_all_tabs_would_close() {
+        assert!(can_batch_close(&[1, 2, 3], 1, &[2, 3]));
+        assert!(!can_batch_close(&[2, 3], 1, &[2, 3]));
+        assert!(!can_batch_close(&[1, 2], 1, &[1, 2]));
     }
 }
 

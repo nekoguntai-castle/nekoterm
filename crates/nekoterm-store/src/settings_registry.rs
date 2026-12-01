@@ -785,6 +785,22 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["tab", "activity", "output", "bell", "background", "notify", "mark"]),
     row(
+        "ui.status_bar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Show bottom status bar",
+        "a slim bar along the bottom showing protocol, destination, terminal size, scrollback, recording, broadcast and active SFTP transfers. Absent means off",
+    )
+    .keywords(&[
+        "status bar",
+        "footer",
+        "dimensions",
+        "scrollback",
+        "recording",
+        "transfers",
+    ]),
+    row(
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),

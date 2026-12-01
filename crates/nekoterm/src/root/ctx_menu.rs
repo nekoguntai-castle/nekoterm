@@ -130,7 +130,7 @@ impl Root {
         };
         // Zoom and Close mean what the menu said when it opened: if the tab's pane count or zoom
         // changed meanwhile (the other pane exited), the choice is dropped.
-        if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
+        if matches!(cmd, Cmd::ZoomPane | Cmd::DetachPane | Cmd::ClosePane) {
             let tab = self.ws.tabs.get(self.ws.active);
             let panes = tab.map_or(1, |t| t.layout.leaves().len());
             let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
@@ -193,6 +193,7 @@ impl Root {
             // The keys' own actions: Close pane asks about a running session or transfers, and
             // with one pane it is the tab's own close question.
             Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
+            Cmd::DetachPane => self.run_action(Action::DetachPane, window, cx),
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
             Cmd::PortForwards => self.run_action(Action::PortForwards, window, cx),

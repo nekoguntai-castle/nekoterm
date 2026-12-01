@@ -330,6 +330,181 @@ pub fn kind_glyph(kind: &str) -> &'static str {
     }
 }
 
+/// Protocol filter in the sidebar header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolFilter {
+    #[default]
+    All,
+    Ssh,
+    Telnet,
+    Serial,
+    Local,
+}
+
+impl ProtocolFilter {
+    pub const ALL: [ProtocolFilter; 5] = [
+        ProtocolFilter::All,
+        ProtocolFilter::Ssh,
+        ProtocolFilter::Telnet,
+        ProtocolFilter::Serial,
+        ProtocolFilter::Local,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProtocolFilter::All => "All",
+            ProtocolFilter::Ssh => "SSH",
+            ProtocolFilter::Telnet => "Telnet",
+            ProtocolFilter::Serial => "Serial",
+            ProtocolFilter::Local => "Local",
+        }
+    }
+
+    pub fn matches_kind(self, kind: &str) -> bool {
+        match self {
+            ProtocolFilter::All => true,
+            ProtocolFilter::Ssh => kind == "ssh",
+            ProtocolFilter::Telnet => kind == "telnet",
+            ProtocolFilter::Serial => kind == "serial",
+            ProtocolFilter::Local => kind == "local",
+        }
+    }
+}
+
+/// Sidebar display sort order (purely visual; never mutates stored `sort_order`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortMode {
+    #[default]
+    Manual,
+    Name,
+    Recent,
+}
+
+impl SortMode {
+    pub const ALL: [SortMode; 3] = [SortMode::Manual, SortMode::Name, SortMode::Recent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Manual => "Manual",
+            SortMode::Name => "Name",
+            SortMode::Recent => "Recent",
+        }
+    }
+}
+
+/// Maximum number of tag chips shown inline on a single sidebar row.
+pub const MAX_ROW_TAGS: usize = 2;
+
+/// Sanitized, deduplicated tag `(canonical_key, display_label)` pairs (`<= MAX_ROW_TAGS`) and
+/// hidden overflow count for a row.
+pub fn row_tags(tags: &[String]) -> (Vec<(String, String)>, usize) {
+    let mut clean: Vec<(String, String)> = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        let canonical = trimmed.to_lowercase();
+        let label = crate::ui::display::display_text(trimmed, 20);
+        if !canonical.is_empty() && !label.is_empty() && !clean.iter().any(|(k, _)| k == &canonical)
+        {
+            clean.push((canonical, label));
+        }
+    }
+    if clean.len() > MAX_ROW_TAGS {
+        let extra = clean.len() - MAX_ROW_TAGS;
+        clean.truncate(MAX_ROW_TAGS);
+        (clean, extra)
+    } else {
+        (clean, 0)
+    }
+}
+
+/// Whether `b` passes the active protocol and optional tag filters.
+pub fn bookmark_matches(b: &BookmarkSummary, protocol: ProtocolFilter, tag: Option<&str>) -> bool {
+    if !protocol.matches_kind(&b.kind) {
+        return false;
+    }
+    if let Some(want) = tag {
+        let want_lower = want.trim().to_lowercase();
+        if !b.tags.iter().any(|t| t.trim().to_lowercase() == want_lower) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Combine optional text-search bookmark IDs with protocol and tag filters. Returns `None` when
+/// no filter is active so empty groups remain visible.
+pub fn combined_filter(
+    index: &HashMap<String, NodeInfo>,
+    text_hits: Option<&HashSet<String>>,
+    protocol: ProtocolFilter,
+    tag: Option<&str>,
+) -> Option<HashSet<String>> {
+    if text_hits.is_none() && protocol == ProtocolFilter::All && tag.is_none() {
+        return None;
+    }
+    let mut out = HashSet::new();
+    for (id, info) in index {
+        let NodeInfo::Bookmark(b) = info else {
+            continue;
+        };
+        if text_hits.is_some_and(|hits| !hits.contains(id)) {
+            continue;
+        }
+        if bookmark_matches(b, protocol, tag) {
+            out.insert(id.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Visually sort `nodes` recursively according to `mode` without mutating stored `sort_order`.
+/// Keeps groups before bookmarks at each level.
+pub fn sort_tree_nodes(
+    nodes: &[TreeNode],
+    index: &HashMap<String, NodeInfo>,
+    mode: SortMode,
+) -> Vec<TreeNode> {
+    if mode == SortMode::Manual {
+        return nodes.to_vec();
+    }
+    let mut groups: Vec<TreeNode> = Vec::new();
+    let mut items: Vec<TreeNode> = Vec::new();
+    for n in nodes {
+        if n.is_group {
+            let mut g = n.clone();
+            g.children = sort_tree_nodes(&n.children, index, mode);
+            groups.push(g);
+        } else {
+            items.push(n.clone());
+        }
+    }
+    match mode {
+        SortMode::Manual => {}
+        SortMode::Name => {
+            groups.sort_by_key(|g| match index.get(&g.key) {
+                Some(NodeInfo::Group { name, .. }) => (name.to_lowercase(), g.key.clone()),
+                _ => (String::new(), g.key.clone()),
+            });
+            items.sort_by_key(|it| match index.get(&it.key) {
+                Some(NodeInfo::Bookmark(b)) => (b.title.to_lowercase(), b.id.clone()),
+                _ => (String::new(), it.key.clone()),
+            });
+        }
+        SortMode::Recent => {
+            items.sort_by_key(|it| match index.get(&it.key) {
+                Some(NodeInfo::Bookmark(b)) => (
+                    std::cmp::Reverse(b.last_used_at),
+                    b.title.to_lowercase(),
+                    b.id.clone(),
+                ),
+                _ => (std::cmp::Reverse(None), String::new(), it.key.clone()),
+            });
+        }
+    }
+    groups.extend(items);
+    groups
+}
+
 /// Turn the store's tree into tree-widget nodes plus a key -> info index, consuming the tree
 /// by value so summaries are moved instead of cloned. Groups come first, then bookmarks,
 /// matching what the store sorted.
@@ -683,7 +858,11 @@ pub struct Sidebar {
     expanded_save_gen: u64,
     query: String,
     search_gen: u64,
-    filter: Option<HashSet<String>>,
+    search_hits: Option<HashSet<String>>,
+    filter_bar_open: bool,
+    protocol_filter: ProtocolFilter,
+    tag_filter: Option<String>,
+    sort_mode: SortMode,
     rows: Arc<Vec<FlatRow>>,
     selected_key: Option<String>,
     scroll: UniformListScrollHandle,
@@ -743,7 +922,11 @@ impl Sidebar {
             expanded_save_gen: 0,
             query: String::new(),
             search_gen: 0,
-            filter: None,
+            search_hits: None,
+            filter_bar_open: false,
+            protocol_filter: ProtocolFilter::All,
+            tag_filter: None,
+            sort_mode: SortMode::Manual,
             rows: Arc::new(Vec::new()),
             selected_key: None,
             scroll: UniformListScrollHandle::new(),
@@ -885,9 +1068,80 @@ impl Sidebar {
         );
     }
 
+    fn has_active_filter(&self) -> bool {
+        self.protocol_filter != ProtocolFilter::All || self.tag_filter.is_some()
+    }
+
+    fn reordering_disabled(&self) -> bool {
+        self.search_hits.is_some() || self.has_active_filter() || self.sort_mode != SortMode::Manual
+    }
+
+    fn show_filter_bar(&self) -> bool {
+        self.filter_bar_open || self.has_active_filter()
+    }
+
+    fn toggle_filter_bar(&mut self, cx: &mut Context<Self>) {
+        if self.show_filter_bar() {
+            self.filter_bar_open = false;
+            if self.has_active_filter() {
+                self.protocol_filter = ProtocolFilter::All;
+                self.tag_filter = None;
+                self.rebuild(cx);
+                return;
+            }
+        } else {
+            self.filter_bar_open = true;
+        }
+        cx.notify();
+    }
+
+    fn set_protocol_filter(&mut self, filter: ProtocolFilter, cx: &mut Context<Self>) {
+        if self.protocol_filter != filter {
+            self.protocol_filter = filter;
+            self.rebuild(cx);
+        }
+    }
+
+    fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
+        let key = tag.trim().to_lowercase();
+        if key.is_empty()
+            || self
+                .tag_filter
+                .as_deref()
+                .is_some_and(|cur| cur.trim().to_lowercase() == key)
+        {
+            self.tag_filter = None;
+        } else {
+            self.tag_filter = Some(key);
+        }
+        self.rebuild(cx);
+    }
+
+    fn set_sort_mode(&mut self, mode: SortMode, cx: &mut Context<Self>) {
+        if self.sort_mode != mode {
+            self.sort_mode = mode;
+            self.rebuild(cx);
+        }
+    }
+
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.protocol_filter = ProtocolFilter::All;
+        self.tag_filter = None;
+        self.sort_mode = SortMode::Manual;
+        self.rebuild(cx);
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         let Some(l) = &self.loaded else { return };
-        let rows = rebuild_rows(&l.nodes, &self.expanded, self.filter.as_ref());
+        let nodes = sort_tree_nodes(&l.nodes, &l.index, self.sort_mode);
+        let eff_filter = combined_filter(
+            &l.index,
+            self.search_hits.as_ref(),
+            self.protocol_filter,
+            self.tag_filter.as_deref(),
+        );
+        let rows = rebuild_rows(&nodes, &self.expanded, eff_filter.as_ref());
         if let Some(i) = restore_selection(&rows, self.selected_key.as_deref()) {
             let _ = i;
         } else {
@@ -906,7 +1160,7 @@ impl Sidebar {
         self.query = q;
         if self.query.is_empty() {
             self.search_gen += 1;
-            self.filter = None;
+            self.search_hits = None;
             self.rebuild(cx);
         } else {
             self.run_search(cx);
@@ -927,7 +1181,7 @@ impl Sidebar {
                 }
                 match r {
                     Some(Ok(ids)) => {
-                        this.filter = Some(filter_set(&ids));
+                        this.search_hits = Some(filter_set(&ids));
                         this.rebuild(cx);
                     }
                     Some(Err(e)) => cx.emit(AppRequest::Toast(
@@ -1704,7 +1958,7 @@ impl Sidebar {
         );
         let new = hit.and_then(|(ix, frac)| {
             let row = self.rows.get(ix)?;
-            if self.filter.is_some() {
+            if self.reordering_disabled() {
                 return None;
             }
             let target = drop_target(&self.rows, ix, frac, dragged_key)?;
@@ -1721,6 +1975,12 @@ impl Sidebar {
     }
 
     fn dropped(&mut self, payload: &DragPayload, cx: &mut Context<Self>) {
+        if self.reordering_disabled() {
+            if self.hint.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         let Some(hint) = self.hint.take() else { return };
         cx.notify();
         let Some(l) = &self.loaded else { return };
@@ -1788,6 +2048,7 @@ fn purge_keychain(svc: &Services, keys: &[nekoterm_store::SecretKey]) -> Option<
 // ====================================================================== rendering
 
 impl Sidebar {
+    #[allow(clippy::too_many_arguments)]
     fn row_element(
         ix: usize,
         row: &FlatRow,
@@ -1796,44 +2057,54 @@ impl Sidebar {
         list_focused: bool,
         hint: Option<&DropHint>,
         dragging: bool,
+        reorderable: bool,
         dot: Option<nekoterm_store::Color>,
+        active_tag: Option<&str>,
         p: Palette,
         me: &Entity<Sidebar>,
     ) -> AnyElement {
         let key = row.key.clone();
-        let (label, sub, glyph, _color, available, kind) = match (row.key.as_str(), info) {
-            (_, Some(NodeInfo::Group { name, color, .. })) => (
-                name.clone(),
-                String::new(),
-                "",
-                color.clone(),
-                true,
-                String::new(),
-            ),
-            (_, Some(NodeInfo::Bookmark(b))) => {
-                let sub = match (b.username.is_empty(), b.host.is_empty()) {
-                    (true, true) => String::new(),
-                    (true, false) => b.host.clone(),
-                    (false, _) => format!("{}@{}", b.username, b.host),
-                };
-                (
-                    b.title.clone(),
-                    sub,
-                    kind_glyph(&b.kind),
-                    b.color.clone(),
-                    kind_available(&b.kind),
-                    b.kind.clone(),
-                )
-            }
-            _ => (
-                row.key.clone(),
-                String::new(),
-                "?",
-                None,
-                true,
-                String::new(),
-            ),
-        };
+        let (label, sub, glyph, _color, available, kind, tags, extra_tags) =
+            match (row.key.as_str(), info) {
+                (_, Some(NodeInfo::Group { name, color, .. })) => (
+                    name.clone(),
+                    String::new(),
+                    "",
+                    color.clone(),
+                    true,
+                    String::new(),
+                    Vec::new(),
+                    0usize,
+                ),
+                (_, Some(NodeInfo::Bookmark(b))) => {
+                    let sub = match (b.username.is_empty(), b.host.is_empty()) {
+                        (true, true) => String::new(),
+                        (true, false) => b.host.clone(),
+                        (false, _) => format!("{}@{}", b.username, b.host),
+                    };
+                    let (tags, extra) = row_tags(&b.tags);
+                    (
+                        b.title.clone(),
+                        sub,
+                        kind_glyph(&b.kind),
+                        b.color.clone(),
+                        kind_available(&b.kind),
+                        b.kind.clone(),
+                        tags,
+                        extra,
+                    )
+                }
+                _ => (
+                    row.key.clone(),
+                    String::new(),
+                    "?",
+                    None,
+                    true,
+                    String::new(),
+                    Vec::new(),
+                    0usize,
+                ),
+            };
         // Titles, group names, hosts and users can come from an imported file: sanitised and capped.
         let label = crate::ui::display::title_text(&label, "(untitled)");
         let sub = crate::ui::display::display_text(&sub, 100);
@@ -1917,22 +2188,76 @@ impl Sidebar {
                 el = el.child(
                     div()
                         .flex_none()
-                        .max_w(px(150.0))
+                        .max_w(px(140.0))
                         .truncate()
                         .child(label.clone()),
                 );
+                let dim_color = if selected && list_focused {
+                    p.selected_text
+                } else {
+                    p.text_dim
+                };
                 if !sub.is_empty() {
                     el = el.child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .truncate()
                             .text_size(px(11.0))
-                            .text_color(hsla(if selected && list_focused {
-                                p.selected_text
-                            } else {
-                                p.text_dim
-                            }))
+                            .text_color(hsla(dim_color))
                             .child(sub),
+                    );
+                } else if !tags.is_empty() {
+                    el = el.child(div().flex_1().min_w(px(0.0)));
+                }
+                for (ti, (tag_key, tag_label)) in tags.into_iter().enumerate() {
+                    let is_active =
+                        active_tag.is_some_and(|cur| cur.trim().to_lowercase() == tag_key);
+                    let (chip_bg, chip_fg, chip_border) = if is_active {
+                        (p.accent, p.accent_text, p.accent)
+                    } else if selected && list_focused {
+                        (p.selected, p.selected_text, p.selected_text)
+                    } else {
+                        (p.raised, p.text_dim, p.border)
+                    };
+                    let m_tag = me.clone();
+                    let tag_val = tag_key;
+                    el = el.child(
+                        div()
+                            .id(("sb-tag", ix * 8 + ti))
+                            .flex_none()
+                            .max_w(px(64.0))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(hsla(chip_border))
+                            .bg(hsla(chip_bg))
+                            .text_size(px(10.0))
+                            .text_color(hsla(chip_fg))
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_active {
+                                    s
+                                } else {
+                                    s.bg(hsla(p.hover)).text_color(hsla(p.text))
+                                }
+                            })
+                            .child(tag_label)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_e, _w, cx| {
+                                cx.stop_propagation();
+                                m_tag.update(cx, |s, cx| s.toggle_tag_filter(tag_val.clone(), cx));
+                            }),
+                    );
+                }
+                if extra_tags > 0 {
+                    el = el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(hsla(dim_color))
+                            .child(format!("+{extra_tags}")),
                     );
                 }
             }
@@ -1951,19 +2276,21 @@ impl Sidebar {
             });
             cx.stop_propagation();
         });
-        let m3 = me.clone();
-        let payload = DragPayload {
-            key: key.clone(),
-            label: label.clone(),
-        };
-        el = el.on_drag(payload, move |pl, _pos, _w, cx| {
-            m3.update(cx, |s, _| s.hint = None);
-            let (label, pal) = (pl.label.clone(), p);
-            cx.new(|_| DragGhost {
-                label,
-                palette: pal,
-            })
-        });
+        if reorderable {
+            let m3 = me.clone();
+            let payload = DragPayload {
+                key: key.clone(),
+                label: label.clone(),
+            };
+            el = el.on_drag(payload, move |pl, _pos, _w, cx| {
+                m3.update(cx, |s, _| s.hint = None);
+                let (label, pal) = (pl.label.clone(), p);
+                cx.new(|_| DragGhost {
+                    label,
+                    palette: pal,
+                })
+            });
+        }
         let el: AnyElement = if available || kind.is_empty() {
             el.into_any_element()
         } else {
@@ -2072,14 +2399,14 @@ impl Sidebar {
     /// About how high everything the list has to show is (search row, rows or welcome, the
     /// Recent section): the bookmark half of the panel never gets more than this.
     pub fn content_height(&self) -> f32 {
-        let head = 40.0;
+        let head = if self.show_filter_bar() { 78.0 } else { 40.0 };
         let body = match &self.loaded {
             None => 40.0,
             Some(l)
                 if body_kind(
                     l.nodes.is_empty(),
                     self.rows.is_empty(),
-                    self.query.is_empty(),
+                    self.query.is_empty() && !self.has_active_filter(),
                 ) == BodyKind::Welcome =>
             {
                 if self.compact {
@@ -2583,51 +2910,148 @@ impl Render for Sidebar {
                 )
             })
             .unwrap_or_else(|| "Quick connect".to_string());
+        let header_btn = |id: &'static str, label: &'static str, active: bool| {
+            let (bg, fg, border) = if active {
+                (p.accent, p.accent_text, p.accent)
+            } else {
+                (p.raised, p.text, p.border)
+            };
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .flex_none()
+                .h(px(26.0))
+                .px(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(border))
+                .bg(hsla(bg))
+                .text_size(px(11.0))
+                .text_color(hsla(fg))
+                .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s.bg(hsla(p.accent.mix(p.text, 0.12)))
+                    } else {
+                        s.bg(hsla(p.hover))
+                    }
+                })
+                .child(label)
+        };
+        let filter_active = self.show_filter_bar() || self.sort_mode != SortMode::Manual;
         let header = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .p(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
             .child(with_tooltip(
-                button(
-                    "sb-quick-connect",
-                    ">_",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_s, _e, _w, cx| {
-                        cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
-                    }),
-                ),
+                header_btn("sb-filter-toggle", "\u{2261}", filter_active)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.toggle_filter_bar(cx))),
+                "Filter & sort bookmarks",
+                p,
+            ))
+            .child(with_tooltip(
+                header_btn("sb-quick-connect", ">_", false).on_click(cx.listener(
+                    |_s, _e, _w, cx| cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect)),
+                )),
                 quick_tip,
                 p,
             ))
             .child(with_tooltip(
-                button(
-                    "sb-new-bookmark",
-                    "+",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
-                ),
+                header_btn("sb-new-bookmark", "+", false)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx))),
                 "New bookmark",
                 p,
             ))
             .child(with_tooltip(
-                button(
-                    "sb-new-group",
-                    "\u{25a3}",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx)),
-                ),
+                header_btn("sb-new-group", "\u{25a3}", false)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx))),
                 "New group",
                 p,
             ));
+
+        let filter_strip = self.show_filter_bar().then(|| {
+            let chip_btn = |id: (&'static str, usize), label: String, active: bool| {
+                let (bg, fg, border) = if active {
+                    (p.accent, p.accent_text, p.accent)
+                } else {
+                    (p.raised, p.text_dim, p.border)
+                };
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(border))
+                    .bg(hsla(bg))
+                    .text_size(px(10.5))
+                    .text_color(hsla(fg))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(hsla(p.hover)).text_color(hsla(p.text))
+                        }
+                    })
+                    .child(label)
+            };
+            let mut proto_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(3.0));
+            for (i, pf) in ProtocolFilter::ALL.into_iter().enumerate() {
+                proto_row = proto_row.child(
+                    chip_btn(
+                        ("sb-proto", i),
+                        pf.label().into(),
+                        self.protocol_filter == pf,
+                    )
+                    .on_click(cx.listener(move |s, _e, _w, cx| s.set_protocol_filter(pf, cx))),
+                );
+            }
+            if let Some(tag) = &self.tag_filter {
+                let tag_disp = crate::ui::display::display_text(tag, 18);
+                let tag_c = tag.clone();
+                proto_row = proto_row.child(
+                    chip_btn(("sb-tag-clear", 0), format!("#{tag_disp} \u{00d7}"), true).on_click(
+                        cx.listener(move |s, _e, _w, cx| s.toggle_tag_filter(tag_c.clone(), cx)),
+                    ),
+                );
+            }
+            let mut sort_row = div().flex().flex_row().items_center().gap(px(3.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(hsla(p.text_dim))
+                    .child("Sort:"),
+            );
+            for (i, sm) in SortMode::ALL.into_iter().enumerate() {
+                sort_row = sort_row.child(
+                    chip_btn(("sb-sort", i), sm.label().into(), self.sort_mode == sm)
+                        .on_click(cx.listener(move |s, _e, _w, cx| s.set_sort_mode(sm, cx))),
+                );
+            }
+            div()
+                .id("sb-filter-strip")
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(6.0))
+                .pb(px(5.0))
+                .border_b_1()
+                .border_color(hsla(p.border))
+                .child(proto_row)
+                .child(sort_row)
+        });
 
         let body: AnyElement = match &self.loaded {
             None => {
@@ -2644,30 +3068,49 @@ impl Render for Sidebar {
                 if body_kind(
                     l.nodes.is_empty(),
                     self.rows.is_empty(),
-                    self.query.is_empty(),
+                    self.query.is_empty() && !self.has_active_filter(),
                 ) == BodyKind::Welcome =>
             {
                 self.render_empty(p, cx)
             }
-            Some(_) if self.rows.is_empty() => div()
-                .p(px(14.0))
-                .text_color(hsla(p.text_dim))
-                .child(if !self.query.is_empty() {
-                    format!(
-                        "No matches for \"{}\"",
-                        crate::ui::display::title_text(&self.query, "")
-                    )
-                } else {
-                    "Nothing to show".to_string()
-                })
-                .into_any_element(),
+            Some(_) if self.rows.is_empty() => {
+                let mut empty = div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(if !self.query.is_empty() {
+                        format!(
+                            "No matches for \"{}\"",
+                            crate::ui::display::title_text(&self.query, "")
+                        )
+                    } else if self.has_active_filter() {
+                        "No matching bookmarks".to_string()
+                    } else {
+                        "Nothing to show".to_string()
+                    });
+                if self.has_active_filter() {
+                    empty = empty.child(button(
+                        "sb-clear-filters",
+                        "Clear filters",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|s, _e, _w, cx| s.clear_filters(cx)),
+                    ));
+                }
+                empty.into_any_element()
+            }
             Some(l) => {
                 let rows = self.rows.clone();
                 let index = l.index.clone();
                 let selected = self.selected_key.clone();
                 let hint = self.hint.clone();
+                let active_tag = self.tag_filter.clone();
                 let me2 = me.clone();
                 let dragging = cx.has_active_drag();
+                let reorderable = !self.reordering_disabled();
                 let list = virtual_list(
                     "sb-list",
                     rows.len(),
@@ -2689,7 +3132,9 @@ impl Render for Sidebar {
                                     focused,
                                     hint.as_ref(),
                                     dragging,
+                                    reorderable,
                                     row_dot(info, &index, &labels, &profile_env, &p),
+                                    active_tag.as_deref(),
                                     p,
                                     &me2,
                                 ))
@@ -2728,6 +3173,7 @@ impl Render for Sidebar {
 
         let mut root = div()
             .id("sidebar")
+            .debug_selector(|| "sidebar".to_string())
             .size_full()
             .flex()
             .flex_col()
@@ -2742,6 +3188,7 @@ impl Render for Sidebar {
                 }
             }))
             .child(header)
+            .children(filter_strip)
             .child({
                 let mut b = div()
                     .id("sb-body")
@@ -3751,6 +4198,345 @@ mod tests {
         let filtered = unbookmarked_from_index(&hosts, &index);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].alias, "staging");
+    }
+
+    #[test]
+    fn row_tags_sanitizes_deduplicates_and_caps() {
+        let (chips, extra) = row_tags(&[
+            "  prod\u{202e}\n ".into(),
+            "eu-west".into(),
+            "EU-WEST".into(),
+            "critical".into(),
+            "   ".into(),
+        ]);
+        assert_eq!(
+            chips,
+            vec![
+                ("prod\u{202e}".to_string(), "prod".to_string()),
+                ("eu-west".to_string(), "eu-west".to_string()),
+            ]
+        );
+        assert_eq!(extra, 1);
+    }
+
+    #[test]
+    fn combined_filter_intersects_protocol_tag_and_text_search() {
+        let mut b1 = bm("b1", None, 10, Some(100));
+        b1.kind = "ssh".into();
+        b1.tags = vec!["prod".into(), "web".into()];
+
+        let mut b2 = bm("b2", None, 20, Some(200));
+        b2.kind = "telnet".into();
+        b2.tags = vec!["prod".into()];
+
+        let mut b3 = bm("b3", None, 30, None);
+        b3.kind = "local".into();
+        b3.tags = vec!["dev".into()];
+
+        let tree = build_tree(vec![grp("g1", None, 0)], vec![b1, b2, b3]);
+        let (_, index) = build_nodes(tree);
+
+        // No filters active => None (keeps all groups visible).
+        assert_eq!(
+            combined_filter(&index, None, ProtocolFilter::All, None),
+            None
+        );
+
+        // Protocol filter only.
+        let ssh_only = combined_filter(&index, None, ProtocolFilter::Ssh, None).unwrap();
+        assert_eq!(ssh_only, HashSet::from(["b1".to_string()]));
+
+        // Case-insensitive tag filter only.
+        let prod = combined_filter(&index, None, ProtocolFilter::All, Some("PROD")).unwrap();
+        assert_eq!(prod, HashSet::from(["b1".to_string(), "b2".to_string()]));
+
+        // Intersected with text hits and protocol.
+        let text_hits = HashSet::from(["b1".to_string(), "b2".to_string(), "b3".to_string()]);
+        let both = combined_filter(
+            &index,
+            Some(&text_hits),
+            ProtocolFilter::Telnet,
+            Some("prod"),
+        )
+        .unwrap();
+        assert_eq!(both, HashSet::from(["b2".to_string()]));
+    }
+
+    #[test]
+    fn sort_tree_nodes_orders_without_mutating_stored_sort_order() {
+        let g_z = grp("gz", None, 0);
+        let g_a = grp("ga", None, 1);
+
+        let mut bm_c = bm("c", Some("ga"), 0, Some(50));
+        bm_c.title = "Charlie".into();
+        let mut bm_a = bm("a", Some("ga"), 1, Some(300));
+        bm_a.title = "alpha".into();
+        let mut bm_b = bm("b", None, 0, Some(150));
+        bm_b.title = "Bravo".into();
+        let mut bm_d = bm("d", None, 1, None);
+        bm_d.title = "Delta".into();
+
+        let tree = build_tree(vec![g_z, g_a], vec![bm_c, bm_a, bm_b, bm_d]);
+        let (nodes, index) = build_nodes(tree);
+
+        // Manual preserves input/sort_order order verbatim.
+        let manual = sort_tree_nodes(&nodes, &index, SortMode::Manual);
+        assert_eq!(
+            manual.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["gz", "ga", "b", "d"]
+        );
+
+        // Name sorts groups alphabetically before bookmarks alphabetically (recursively).
+        let by_name = sort_tree_nodes(&nodes, &index, SortMode::Name);
+        assert_eq!(
+            by_name.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["ga", "gz", "b", "d"]
+        );
+        let ga_children: Vec<&str> = by_name[0].children.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(ga_children, vec!["a", "c"]);
+
+        // Recent orders most recently used first, None last.
+        let by_recent = sort_tree_nodes(&nodes, &index, SortMode::Recent);
+        assert_eq!(
+            by_recent.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["gz", "ga", "b", "d"]
+        );
+        let ga_recent: Vec<&str> = by_recent[1]
+            .children
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(ga_recent, vec!["a", "c"]);
+
+        // Stored sort_order in index is completely untouched.
+        let order_of = |k: &str| match index.get(k) {
+            Some(NodeInfo::Bookmark(b)) => b.sort_order,
+            _ => -1,
+        };
+        assert_eq!(
+            (order_of("c"), order_of("a"), order_of("b"), order_of("d")),
+            (0, 1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn row_tags_handles_long_and_unicode_case_tags_consistently() {
+        let long = "production-us-east-1-cluster".to_string();
+        let (chips, extra) = row_tags(&[long.clone(), "Übung".into(), "übung".into()]);
+        assert_eq!(extra, 0);
+        assert_eq!(
+            chips.len(),
+            2,
+            "Unicode case variants deduplicate: {chips:?}"
+        );
+        assert_eq!(chips[0].0, long);
+        assert!(chips[0].1.chars().count() <= 20);
+        assert_ne!(chips[0].0, chips[0].1);
+        assert_eq!(chips[1].0, "übung");
+
+        let mut b1 = bm("b1", None, 0, None);
+        b1.tags = vec![long];
+        let mut b2 = bm("b2", None, 1, None);
+        b2.tags = vec!["Übung".into()];
+        assert!(bookmark_matches(
+            &b1,
+            ProtocolFilter::All,
+            Some(&chips[0].0)
+        ));
+        assert!(bookmark_matches(
+            &b2,
+            ProtocolFilter::All,
+            Some(&chips[1].0)
+        ));
+        assert!(bookmark_matches(&b2, ProtocolFilter::All, Some("ÜBUNG")));
+    }
+
+    #[test]
+    fn empty_sidebar_with_sort_name_still_shows_welcome() {
+        assert_eq!(body_kind(true, true, true), BodyKind::Welcome);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_filter_toggle_welcome_tags_and_dnd_guards(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut b1 = nekoterm_store::Bookmark::ssh("alpha", "10.0.0.1", "ops");
+        b1.tags = vec!["production-us-east-1-cluster".into(), "Übung".into()];
+        let b1_id = store.create_bookmark(b1).unwrap().id;
+        let mut b2 = nekoterm_store::Bookmark::ssh("beta", "10.0.0.2", "ops");
+        b2.tags = vec!["übung".into()];
+        let b2_id = store.create_bookmark(b2).unwrap().id;
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        vcx.run_until_parked();
+
+        // Toggling filter bar while SortMode::Name is active cleanly shows/hides without
+        // inverting invisibly, and has_active_filter stays false for sort-only mode.
+        sb.update(vcx, |s, cx| {
+            s.set_sort_mode(SortMode::Name, cx);
+            assert!(!s.has_active_filter());
+            assert!(s.reordering_disabled());
+            assert!(!s.show_filter_bar());
+            s.toggle_filter_bar(cx);
+            assert!(s.show_filter_bar());
+            s.toggle_filter_bar(cx);
+            assert!(!s.show_filter_bar());
+        });
+
+        // Empty nodes + SortMode::Name still computes BodyKind::Welcome.
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(
+                body_kind(true, true, s.query.is_empty() && !s.has_active_filter()),
+                BodyKind::Welcome
+            );
+        });
+
+        // Long tag & Unicode case-variant filtering via toggle_tag_filter.
+        sb.update(vcx, |s, cx| {
+            s.toggle_tag_filter("production-us-east-1-cluster".into(), cx);
+        });
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+                vec![b1_id.as_str()]
+            );
+            assert!(s.show_filter_bar());
+        });
+        // Clicking filter toggle while filter bar is shown solely by active filter clears it & hides.
+        sb.update(vcx, |s, cx| {
+            assert!(!s.filter_bar_open);
+            s.toggle_filter_bar(cx);
+            assert!(!s.show_filter_bar());
+            assert!(!s.has_active_filter());
+            s.toggle_tag_filter("übung".into(), cx);
+        });
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 2, "both Übung and übung match");
+        });
+
+        // dropped() is a no-op when SortMode != Manual or any filter is active, even with stale hint.
+        sb.update(vcx, |s, cx| {
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.dropped(
+                &DragPayload {
+                    key: b1_id.clone(),
+                    label: "alpha".into(),
+                },
+                cx,
+            );
+            assert!(s.hint.is_none(), "stale hint cleared");
+            s.clear_filters(cx);
+            assert!(!s.reordering_disabled());
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.set_sort_mode(SortMode::Name, cx);
+            assert!(s.hint.is_none(), "rebuild clears stale hint");
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.dropped(
+                &DragPayload {
+                    key: b1_id.clone(),
+                    label: "alpha".into(),
+                },
+                cx,
+            );
+            assert!(s.hint.is_none());
+        });
+        vcx.run_until_parked();
+        let tree = store.tree().unwrap();
+        assert_eq!(tree.bookmarks[0].id, b1_id);
+        assert_eq!(tree.bookmarks[1].id, b2_id);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_header_fits_at_min_and_default_widths(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let services = crate::app::Services::new(store);
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (_sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        for width in [180.0f32, 260.0f32] {
+            vcx.simulate_resize(gpui::size(px(width), px(480.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let sb_bounds = vcx.debug_bounds("sidebar").expect("sidebar debug bounds");
+            let mut prev_right: Option<Pixels> = None;
+            for id in [
+                "sb-filter-toggle",
+                "sb-quick-connect",
+                "sb-new-bookmark",
+                "sb-new-group",
+            ] {
+                let b = vcx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("{id} missing at width {width}"));
+                assert!(
+                    b.size.width > px(0.0) && b.size.height > px(0.0),
+                    "{id} zero-sized at {width}: {b:?}"
+                );
+                assert!(
+                    b.left() >= sb_bounds.left() - px(0.5)
+                        && b.right() <= sb_bounds.right() + px(0.5),
+                    "{id} clipped outside sidebar {sb_bounds:?} at {width}: {b:?}"
+                );
+                if let Some(pr) = prev_right {
+                    assert!(
+                        b.left() >= pr - px(0.5),
+                        "{id} overlaps previous button at {width}: prev_right={pr:?} cur={b:?}"
+                    );
+                }
+                prev_right = Some(b.right());
+            }
+            assert!(
+                vcx.debug_bounds("sb-sort-mode").is_none(),
+                "redundant sb-sort-mode button should be removed"
+            );
+        }
     }
 }
 

@@ -170,6 +170,7 @@ pub struct ContextMenu {
     anchor: Point<Pixels>,
     palette: Palette,
     focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
     prev_focus: Option<FocusHandle>,
     focused_once: bool,
     done: bool,
@@ -201,6 +202,7 @@ impl ContextMenu {
             anchor,
             palette,
             focus: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
             prev_focus: None,
             focused_once: false,
             done: false,
@@ -259,6 +261,20 @@ impl ContextMenu {
         }
     }
 
+    fn child_index(&self, item_ix: usize) -> usize {
+        let mut child = 0;
+        for (i, item) in self.items.iter().enumerate() {
+            if item.separator_before && i > 0 {
+                child += 1;
+            }
+            if i == item_ix {
+                return child;
+            }
+            child += 1;
+        }
+        child
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         cx.stop_propagation();
@@ -284,6 +300,9 @@ impl ContextMenu {
                 }
             }
         }
+        if let Some(i) = self.nav.selected() {
+            self.scroll.scroll_to_item(self.child_index(i));
+        }
         cx.notify();
     }
 }
@@ -296,8 +315,10 @@ impl Render for ContextMenu {
             window.focus(&self.focus);
         }
         let p = self.palette;
+        let max_h = px(420.0).min(window.viewport_size().height * 0.8);
         let mut menu = div()
             .id("context-menu")
+            .debug_selector(|| "context-menu".to_string())
             .track_focus(&self.focus)
             .key_context("ContextMenu")
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
@@ -307,6 +328,9 @@ impl Render for ContextMenu {
             }))
             .occlude()
             .min_w(px(160.0))
+            .max_h(max_h)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .py_1()
             .bg(hsla(p.raised))
             .border_1()
@@ -323,7 +347,7 @@ impl Render for ContextMenu {
         }
         for (i, item) in self.items.iter().enumerate() {
             if item.separator_before && i > 0 {
-                menu = menu.child(div().h(px(1.0)).my_1().bg(hsla(p.border)));
+                menu = menu.child(div().flex_none().h(px(1.0)).my_1().bg(hsla(p.border)));
             }
             let selected = self.nav.selected() == Some(i);
             let color = if !item.enabled {
@@ -337,6 +361,7 @@ impl Render for ContextMenu {
             };
             let mut row = div()
                 .id(("menu-item", i))
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -483,5 +508,36 @@ mod tests {
         let b = estimate_menu_size(&items()[..2]);
         assert!(a.height > b.height);
         assert!(a.width >= px(160.0));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_long_context_menu_caps_height_and_scrolls(cx: &mut gpui::TestAppContext) {
+        let themes = nekoterm_store::theme::builtin_themes();
+        let palette = Palette::from_theme(&themes[0]);
+        let long: Vec<MenuItem> = (0..30)
+            .map(|i| MenuItem::new(format!("t:{i}"), format!("Tab {i}")))
+            .collect();
+        let (menu, vcx): (gpui::Entity<ContextMenu>, &mut gpui::VisualTestContext) = cx
+            .add_window_view(|_w, cx| {
+                ContextMenu::new(long, point(px(10.0), px(10.0)), palette, cx)
+            });
+        vcx.simulate_resize(size(px(800.0), px(600.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let bounds = vcx
+            .debug_bounds("context-menu")
+            .expect("context-menu debug bounds");
+        assert!(
+            bounds.size.height <= px(420.5),
+            "menu height should cap at 420px: {bounds:?}"
+        );
+        menu.read_with(vcx, |m, _| {
+            assert!(
+                f32::from(m.scroll.max_offset().height) > 100.0,
+                "30-item menu should scroll vertically"
+            );
+        });
     }
 }

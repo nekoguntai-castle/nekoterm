@@ -81,6 +81,7 @@ mod ssh_import;
 mod ssh_session;
 mod ssh_view;
 mod stats;
+mod status_bar;
 mod streams;
 mod tab_activity;
 mod tab_label;
