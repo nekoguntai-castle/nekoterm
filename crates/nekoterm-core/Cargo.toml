@@ -12,7 +12,7 @@ path = "src/lib.rs"
 default = ["telnet", "serial"]
 
 # SSH client sessions (russh). Enabled by the GUI; adds a shared tokio runtime.
-ssh = ["dep:unicode-normalization", "dep:russh", "dep:getrandom", "dep:rand", "dep:serde", "dep:zeroize", "dep:base64", "dep:hmac", "dep:sha1", "dep:futures-util",
+ssh = ["dep:unicode-normalization", "dep:russh", "dep:getrandom", "dep:rand", "dep:serde", "dep:zeroize", "dep:hmac", "dep:sha1", "dep:futures-util",
        "tokio/rt-multi-thread", "tokio/net", "tokio/io-util", "tokio/time", "tokio/macros", "tokio/process", "tokio/fs"]
 
 # Telnet client sessions (src/telnet/, blocking sockets on plain threads, no tokio runtime needed).
@@ -35,7 +35,6 @@ remote-desktop = [
     "dep:des",
     "dep:flate2",
     "dep:zeroize",
-    "dep:base64",
     "dep:sha2",
     "dep:rustls",
     "dep:tokio-rustls",

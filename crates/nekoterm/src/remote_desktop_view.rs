@@ -547,6 +547,10 @@ impl RemoteDesktopView {
         crate::ui::display::title_text(&self.desktop_name, self.plan.protocol.label())
     }
 
+    pub fn protocol_label(&self) -> &'static str {
+        self.plan.protocol.label()
+    }
+
     pub fn current_label(&self) -> String {
         self.plan.host.clone()
     }

@@ -29,6 +29,7 @@ pub struct FleetSummary {
     pub telnet_panes: usize,
     pub serial_panes: usize,
     pub files_panes: usize,
+    pub remote_desktop_panes: usize,
     pub active_transfers: usize,
     pub broadcast_label: String,
 }
@@ -285,7 +286,12 @@ impl Render for WidgetsPanel {
                         "{} / {} / {}",
                         f.telnet_panes, f.serial_panes, f.files_panes
                     ),
-                ))
+                ));
+            if f.remote_desktop_panes > 0 {
+                fleet_card =
+                    fleet_card.child(row("Remote desktop", f.remote_desktop_panes.to_string()));
+            }
+            fleet_card = fleet_card
                 .child(row("Active transfers", f.active_transfers.to_string()))
                 .child(row("Broadcast", f.broadcast_label.clone()));
         }

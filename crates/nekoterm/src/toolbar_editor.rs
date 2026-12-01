@@ -101,6 +101,9 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom
+        | Action::ToggleFloatPane
+        | Action::Arrange { .. }
+        | Action::SnapPane { .. }
         | Action::NewTab
         | Action::CloseTab
         | Action::CycleTab { .. }
@@ -114,6 +117,9 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
+        | Action::ToggleAsciinemaRecord
+        | Action::ExportAsciinema
+        | Action::ManageTriggers
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::RunQuickCommand { .. }
@@ -123,6 +129,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Reconnect
         | Action::OpenFiles
         | Action::FilesArrangement
+        | Action::Containers
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
         | Action::SerialSendBreak
@@ -134,7 +141,9 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         Action::ChangeFontSize { .. }
         | Action::Themes
         | Action::ToggleSidebar
-        | Action::ToggleToolbar => CatalogGroup::Appearance,
+        | Action::ToggleToolbar
+        | Action::ToggleAiAssistant
+        | Action::ToggleWidgets => CatalogGroup::Appearance,
         Action::FocusSidebar
         | Action::FocusSearch
         | Action::NewBookmark
@@ -142,9 +151,12 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Settings
         | Action::CommandPalette
         | Action::ImportExport
+        | Action::SyncNow
         | Action::Secrets
         | Action::LockVault
         | Action::CancelKeychainWait
+        | Action::GenerateSshKey
+        | Action::ManageMcpServers
         | Action::CheckForUpdates
         | Action::OpenProfiles
         | Action::ReportProblem
