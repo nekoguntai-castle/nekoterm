@@ -3,8 +3,8 @@
 //! `(Box<dyn ByteSession>, Receiver<SessionEvent>)`.
 //!
 //! * [`spawn_pty`]: a local shell on a PTY (an adapter thread converts the PTY's events).
-//! * [`adopt_ssh_shell`] (feature `ssh`): wraps a shell the SSH layer already opened (an
-//!   adapter thread converts its events; connecting is the SSH layer's async business).
+//! * [`adopt_ssh_shell`] (feature `ssh`): wraps a shell the SSH layer already opened (a
+//!   lightweight task on the shared SSH Tokio runtime converts its events).
 //! * [`connect_telnet`] (feature `telnet`) and [`open_serial`] (feature `serial`): the stream
 //!   engine emits [`SessionEvent`]s natively.
 //!
@@ -228,6 +228,23 @@ impl SessionState {
 /// A boxed future, so the trait stays object safe without extra crates.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Why [`ByteSession::try_send`] did not enqueue immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryWriteError {
+    /// The bounded input queue is full; the original `Bytes` are returned unconsumed.
+    Full(Bytes),
+    /// The session is closing, ended, or not connected yet.
+    Closed,
+}
+
+fn map_try_send(r: Result<(), mpsc::error::TrySendError<Bytes>>) -> Result<(), TryWriteError> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(d)) => Err(TryWriteError::Full(d)),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(TryWriteError::Closed),
+    }
+}
+
 /// The input side every session kind offers. Dyn compatible: hold a `Box<dyn ByteSession>`.
 pub trait ByteSession: Send + Sync + 'static {
     fn kind(&self) -> SessionKind;
@@ -235,6 +252,21 @@ pub trait ByteSession: Send + Sync + 'static {
     /// Queue input without waiting. False when the queue is full, the session is not connected
     /// (yet) or it is gone.
     fn try_write(&self, data: Bytes) -> bool;
+    /// Non-blocking write that distinguishes a full queue (returning the original `Bytes`) from
+    /// a closed or unconnected session.
+    fn try_send(&self, data: Bytes) -> Result<(), TryWriteError> {
+        let fallback = data.clone();
+        if self.try_write(data) {
+            Ok(())
+        } else if matches!(
+            self.state(),
+            SessionState::Connecting | SessionState::Closing | SessionState::Ended(_)
+        ) {
+            Err(TryWriteError::Closed)
+        } else {
+            Err(TryWriteError::Full(fallback))
+        }
+    }
     /// Queue input, waiting for room.
     fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool>;
     /// Queue input, waiting for room. Must not be called from an async task.
@@ -279,6 +311,9 @@ impl ByteSession for Dead {
     }
     fn try_write(&self, _data: Bytes) -> bool {
         false
+    }
+    fn try_send(&self, _data: Bytes) -> Result<(), TryWriteError> {
+        Err(TryWriteError::Closed)
     }
     fn write<'a>(&'a self, _data: Bytes) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
@@ -358,6 +393,12 @@ impl ByteSession for PtySession {
     fn try_write(&self, data: Bytes) -> bool {
         self.session.try_write(data)
     }
+    fn try_send(&self, data: Bytes) -> Result<(), TryWriteError> {
+        if !matches!(self.session.state(), State::Running) {
+            return Err(TryWriteError::Closed);
+        }
+        map_try_send(self.session.input_tx.try_send(data))
+    }
     fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
         Box::pin(async move { self.session.input_tx.send(data).await.is_ok() })
     }
@@ -400,6 +441,7 @@ fn forward<T: Send + 'static>(
 
     std::thread::Builder::new()
         .name(name.into())
+        .stack_size(crate::IO_THREAD_STACK)
         .spawn(move || {
             let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
             let mut cx = Context::from_waker(&waker);
@@ -509,6 +551,12 @@ mod ssh_adapter {
         fn try_write(&self, data: Bytes) -> bool {
             self.shell.try_write(data)
         }
+        fn try_send(&self, data: Bytes) -> Result<(), TryWriteError> {
+            if !matches!(self.state(), SessionState::Running) {
+                return Err(TryWriteError::Closed);
+            }
+            map_try_send(self.shell.input_tx.try_send(data))
+        }
         fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
             Box::pin(self.shell.write(data))
         }
@@ -533,22 +581,56 @@ mod ssh_adapter {
         }
     }
 
+    /// Forward SSH shell events onto `tx` using a lightweight Tokio task on the shared SSH
+    /// runtime instead of a dedicated OS thread per tab.
+    fn forward_ssh(
+        mut rx: mpsc::Receiver<ShellEvent>,
+        tx: mpsc::Sender<SessionEvent>,
+        state: Arc<Mutex<SessionState>>,
+    ) -> Result<(), crate::ssh::SshError> {
+        crate::ssh::runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = rx.recv() => match ev {
+                        Some(ev) => {
+                            let (ev, last) = match ev {
+                                ShellEvent::Data(b) => (SessionEvent::Data(b), false),
+                                ShellEvent::End(e) => (SessionEvent::End(e.into()), true),
+                            };
+                            if let SessionEvent::End(e) = &ev {
+                                *lock(&state) = SessionState::Ended(e.clone());
+                            }
+                            if tx.send(ev).await.is_err() || last {
+                                return;
+                            }
+                        }
+                        None => {
+                            let end = SessionEnd::Failed(
+                                "the session ended without reporting why".into(),
+                            );
+                            *lock(&state) = SessionState::Ended(end.clone());
+                            let _ = tx.send(SessionEvent::End(end)).await;
+                            return;
+                        }
+                    },
+                    () = tx.closed() => return,
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     /// Wrap a shell the SSH layer opened (`SshConnection::open_shell`) and its event receiver.
     /// Connecting (and authenticating) is done by then, so the session starts out `Running`.
     pub fn adopt_ssh_shell(shell: ShellSession, rx: mpsc::Receiver<ShellEvent>) -> SessionPair {
         let state = Arc::new(Mutex::new(SessionState::Running));
         let (tx, out) = mpsc::channel(OUT_CHANNEL);
-        let st = state.clone();
-        let map = |e: ShellEvent| match e {
-            ShellEvent::Data(b) => (SessionEvent::Data(b), false),
-            ShellEvent::End(e) => (SessionEvent::End(e.into()), true),
-        };
-        let on_end = move |e: &SessionEnd| *lock(&st) = SessionState::Ended(e.clone());
-        if let Err(e) = forward("ssh-events", rx, tx, map, on_end) {
+        if let Err(e) = forward_ssh(rx, tx, state.clone()) {
             shell.close();
             return failed(
                 SessionKind::Ssh,
-                format!("could not start the event thread: {e}"),
+                format!("could not start the event forwarder: {e}"),
             );
         }
         (Box::new(SshShell { shell, state }), out)
@@ -688,6 +770,78 @@ mod exit_text_tests {
         assert!(
             src_tx.is_closed(),
             "forwarder thread must exit when consumer drops receiver while idle"
+        );
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn ssh_try_send_distinguishes_ok_full_and_closed() {
+        let (in_tx, mut in_rx) = mpsc::channel::<Bytes>(1);
+        let (_ev_tx, ev_rx) = mpsc::channel(4);
+        let (session, _out_rx) =
+            adopt_ssh_shell(crate::ssh::ShellSession::dummy_for_test(in_tx), ev_rx);
+
+        assert_eq!(session.try_send(Bytes::from_static(b"first")), Ok(()));
+        assert_eq!(
+            session.try_send(Bytes::from_static(b"second")),
+            Err(TryWriteError::Full(Bytes::from_static(b"second")))
+        );
+        assert_eq!(
+            in_rx.try_recv().ok(),
+            Some(Bytes::from_static(b"first")),
+            "first chunk must still be queued and second must not be lost"
+        );
+        assert_eq!(session.try_send(Bytes::from_static(b"second")), Ok(()));
+        assert_eq!(in_rx.try_recv().ok(), Some(Bytes::from_static(b"second")));
+
+        session.close();
+        assert_eq!(
+            session.try_send(Bytes::from_static(b"after-close")),
+            Err(TryWriteError::Closed)
+        );
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn adopt_ssh_shell_forwards_events_and_exits_on_receiver_drop() {
+        use crate::ssh::{ShellEnd, ShellEvent};
+
+        let (in_tx, _in_rx) = mpsc::channel::<Bytes>(4);
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (session, mut out_rx) =
+            adopt_ssh_shell(crate::ssh::ShellSession::dummy_for_test(in_tx), ev_rx);
+
+        ev_tx
+            .try_send(ShellEvent::Data(Bytes::from_static(b"hello")))
+            .unwrap();
+        ev_tx
+            .try_send(ShellEvent::End(ShellEnd::Exited(0)))
+            .unwrap();
+
+        assert_eq!(
+            out_rx.blocking_recv(),
+            Some(SessionEvent::Data(Bytes::from_static(b"hello")))
+        );
+        assert_eq!(
+            out_rx.blocking_recv(),
+            Some(SessionEvent::End(SessionEnd::Exited(0)))
+        );
+        assert_eq!(out_rx.blocking_recv(), None);
+        assert_eq!(session.state(), SessionState::Ended(SessionEnd::Exited(0)));
+
+        // Receiver drop while idle must drop the source receiver promptly too.
+        let (in_tx2, _in_rx2) = mpsc::channel::<Bytes>(4);
+        let (ev_tx2, ev_rx2) = mpsc::channel(4);
+        let (_session2, out_rx2) =
+            adopt_ssh_shell(crate::ssh::ShellSession::dummy_for_test(in_tx2), ev_rx2);
+        drop(out_rx2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !ev_tx2.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ev_tx2.is_closed(),
+            "ssh event forwarder task must exit when consumer drops receiver while idle"
         );
     }
 }

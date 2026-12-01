@@ -31,3 +31,6 @@ pub use pty::{CLOSE_GRACE, Event, Session, SpawnOptions, State};
 #[cfg(windows)]
 pub use pty::{ConptySource, conpty_source};
 pub use spec::{SpawnSpec, default_shell, scrub_terminal_env, scrub_terminal_env_with};
+
+/// Reduced stack size (256 KiB) for simple, non-recursive I/O worker threads.
+pub(crate) const IO_THREAD_STACK: usize = 256 * 1024;
