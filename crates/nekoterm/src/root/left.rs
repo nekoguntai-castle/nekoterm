@@ -512,6 +512,9 @@ impl Root {
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
+            SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
+                cx.notify();
+            }
             _ => {}
         }
     }

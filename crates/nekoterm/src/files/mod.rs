@@ -125,6 +125,8 @@ pub enum FilesEvent {
     Leave,
     /// A right click on a row: the window draws the menu.
     Menu(menu::MenuRequest),
+    /// Unfinished transfer count (`unfinished_transfers()`) changed.
+    TransfersChanged,
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -291,6 +293,7 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     panel_scroll: ScrollHandle,
     board: Board,
+    last_unfinished: usize,
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
@@ -430,6 +433,7 @@ impl FilesView {
             scroll: UniformListScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             board: Board::default(),
+            last_unfinished: 0,
             panel_open: false,
             batch_seq: 0,
             batch_of: HashMap::new(),
@@ -598,6 +602,18 @@ impl FilesView {
     }
 
     /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
+    pub fn unfinished_transfers(&self) -> usize {
+        self.board.unfinished()
+    }
+
+    fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
+        let n = self.board.unfinished();
+        if n != self.last_unfinished {
+            self.last_unfinished = n;
+            cx.emit(FilesEvent::TransfersChanged);
+        }
+    }
+
     pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
         self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
     }
@@ -1641,6 +1657,7 @@ impl FilesView {
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
                 self.panel_open = true;
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -2011,6 +2028,7 @@ impl FilesView {
                     self.dests.insert(new, d);
                 }
                 self.queue.forget(id);
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -2229,7 +2247,10 @@ impl FilesView {
             if may_finish_history {
                 self.prune_finished_history();
             }
+            self.sync_transfers_event(cx);
             self.schedule_repaint(cx);
+        } else {
+            self.sync_transfers_event(cx);
         }
     }
 
@@ -2280,6 +2301,7 @@ impl FilesView {
             self.close_conflict_dialog(cx);
         }
         self.show_next_conflict(cx);
+        self.sync_transfers_event(cx);
         if outcome.changed {
             self.schedule_repaint(cx);
         }

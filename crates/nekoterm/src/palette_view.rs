@@ -10,12 +10,12 @@
 
 use crate::actions::{Action, Keymap, listed};
 use crate::app::{AppRequest, KeymapGlobal};
-use crate::ui::palette::{self, hsla};
+use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
 /// Match score: `None` when `query` does not match `title`; lower is better. A title with a
@@ -94,12 +94,70 @@ impl QuickEntry {
     }
 }
 
+/// An open tab indexed for quick switching in the palette when a query is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabEntry {
+    pub tab_id: u64,
+    pub index: usize,
+    pub title: String,
+    pub protocol: String,
+}
+
+impl TabEntry {
+    pub fn clean_title(&self) -> String {
+        crate::ui::display::display_text(&self.title, 60)
+    }
+
+    pub fn title(&self) -> String {
+        format!("Switch to tab: {}", self.clean_title())
+    }
+
+    pub fn hint(&self) -> String {
+        let proto = crate::ui::display::display_text(&self.protocol, 24);
+        if proto.is_empty() {
+            format!("#{}", self.index + 1)
+        } else {
+            format!("#{} \u{b7} {}", self.index + 1, proto)
+        }
+    }
+}
+
+/// A saved bookmark indexed for quick connecting in the palette when a query is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkEntry {
+    pub id: String,
+    pub title: String,
+    pub destination: String,
+}
+
+impl BookmarkEntry {
+    pub fn clean_title(&self) -> String {
+        crate::ui::display::display_text(&self.title, 60)
+    }
+
+    pub fn title(&self) -> String {
+        format!("Connect: {}", self.clean_title())
+    }
+
+    pub fn hint(&self) -> String {
+        crate::ui::display::display_text(&self.destination, 48)
+    }
+
+    pub fn action(&self) -> Action {
+        Action::OpenBookmark {
+            id: self.id.clone(),
+        }
+    }
+}
+
 /// One row of the palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Action(Action),
     Quick(QuickEntry),
     Shell(nekoterm_core::shell::ShellProfile),
+    Tab(TabEntry),
+    Bookmark(BookmarkEntry),
 }
 
 impl Entry {
@@ -108,6 +166,8 @@ impl Entry {
             Entry::Action(a) => a.title(),
             Entry::Quick(q) => q.title(),
             Entry::Shell(s) => format!("New tab: {}", crate::shell_picker::shell_label(s)),
+            Entry::Tab(t) => t.title(),
+            Entry::Bookmark(b) => b.title(),
         }
     }
 
@@ -116,33 +176,32 @@ impl Entry {
             Entry::Action(a) => AppRequest::Run(a.clone()),
             Entry::Quick(q) => AppRequest::Run(q.action()),
             Entry::Shell(s) => AppRequest::OpenShellProfile(s.clone()),
+            Entry::Tab(t) => AppRequest::SelectTab(t.tab_id),
+            Entry::Bookmark(b) => AppRequest::Run(b.action()),
         }
     }
 }
 
-/// Added to a description match so that a name match always ranks first.
+/// Added to a description or detail match so that a name match always ranks first.
 const DESCRIPTION_PENALTY: usize = 5000;
+/// Added to tab/bookmark title matches so exact/word-start app actions keep priority.
+const SWITCH_PENALTY: usize = 10;
 
-/// Rows matching `query`: actions, then quick commands, each group in its own order when the
-/// scores tie. A quick command matches by its title ("Run quick command: name", so typing "run
-/// quick" lists them all) or by its description.
-#[cfg(test)]
-pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
-    filter_entries_with_shells(query, quick, &[])
-}
-
-/// Rows matching `query`: actions, then quick commands, then discovered shells.
-pub fn filter_entries_with_shells(
+/// Rows matching `query`: actions, quick commands, discovered shells, and (when `query` is
+/// non-empty) open tabs and saved bookmarks.
+pub fn filter_all_entries_with_shells(
     query: &str,
     quick: &[QuickEntry],
     shells: &[nekoterm_core::shell::ShellProfile],
+    tabs: &[TabEntry],
+    bookmarks: &[BookmarkEntry],
 ) -> Vec<Entry> {
     let mut v: Vec<(usize, usize, Entry)> = listed()
         .into_iter()
         .enumerate()
         .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, Entry::Action(a))))
         .collect();
-    let base = v.len() + listed().len();
+    let mut base = v.len() + listed().len();
     for (i, q) in quick.iter().enumerate() {
         let by_name = match_score(query, &q.title());
         let by_description = if q.description.trim().is_empty() {
@@ -154,16 +213,75 @@ pub fn filter_entries_with_shells(
             v.push((s, base + i, Entry::Quick(q.clone())));
         }
     }
-    let shell_base = base + quick.len();
+    base += quick.len();
     for (i, sh) in shells.iter().enumerate() {
         let entry = Entry::Shell(sh.clone());
         let title = entry.title();
         if let Some(s) = match_score(query, &title) {
-            v.push((s, shell_base + i, entry));
+            v.push((s, base + i, entry));
+        }
+    }
+    base += shells.len();
+    if !query.trim().is_empty() {
+        for (i, t) in tabs.iter().enumerate() {
+            let clean = t.clean_title();
+            let by_name = match_score(query, &clean).map(|s| s + SWITCH_PENALTY);
+            let by_title = match_score(query, &t.title()).map(|s| s + SWITCH_PENALTY);
+            let by_proto = if t.protocol.trim().is_empty() {
+                None
+            } else {
+                match_score(query, &t.protocol).map(|s| s + DESCRIPTION_PENALTY)
+            };
+            if let Some(s) = by_name.into_iter().chain(by_title).chain(by_proto).min() {
+                v.push((s, base + i, Entry::Tab(t.clone())));
+            }
+        }
+        base += tabs.len();
+        for (i, b) in bookmarks.iter().enumerate() {
+            let clean = b.clean_title();
+            let by_name = match_score(query, &clean).map(|s| s + SWITCH_PENALTY);
+            let by_title = match_score(query, &b.title()).map(|s| s + SWITCH_PENALTY);
+            let by_dest = if b.destination.trim().is_empty() {
+                None
+            } else {
+                match_score(query, &b.destination).map(|s| s + DESCRIPTION_PENALTY)
+            };
+            if let Some(s) = by_name.into_iter().chain(by_title).chain(by_dest).min() {
+                v.push((s, base + i, Entry::Bookmark(b.clone())));
+            }
         }
     }
     v.sort_by_key(|(s, i, _)| (*s, *i));
     v.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Rows matching `query`: actions, quick commands, and (when `query` is non-empty) open tabs and
+/// saved bookmarks.
+#[cfg(test)]
+pub fn filter_all_entries(
+    query: &str,
+    quick: &[QuickEntry],
+    tabs: &[TabEntry],
+    bookmarks: &[BookmarkEntry],
+) -> Vec<Entry> {
+    filter_all_entries_with_shells(query, quick, &[], tabs, bookmarks)
+}
+
+/// Rows matching `query`: actions, then quick commands, then discovered shells.
+#[cfg(test)]
+pub fn filter_entries_with_shells(
+    query: &str,
+    quick: &[QuickEntry],
+    shells: &[nekoterm_core::shell::ShellProfile],
+) -> Vec<Entry> {
+    filter_all_entries_with_shells(query, quick, shells, &[], &[])
+}
+
+/// Rows matching `query`: actions, then quick commands, each group in its own order when the
+/// scores tie.
+#[cfg(test)]
+pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
+    filter_all_entries_with_shells(query, quick, &[], &[], &[])
 }
 
 /// How many rows the palette draws at once.
@@ -183,6 +301,36 @@ pub fn scroll_into_view(first: usize, selected: usize, len: usize, cap: usize) -
         f = selected + 1 - cap;
     }
     f.min(len.saturating_sub(cap))
+}
+
+/// Adjust the first visible row by `delta_rows` (positive = scroll down, negative = scroll up)
+/// without moving the keyboard selection. Clamped to `0..=len.saturating_sub(cap)`.
+pub fn scroll_by(first: usize, delta_rows: isize, len: usize, cap: usize) -> usize {
+    let max_first = len.saturating_sub(cap.max(1));
+    if delta_rows >= 0 {
+        first.saturating_add(delta_rows as usize).min(max_first)
+    } else {
+        first
+            .saturating_sub(delta_rows.unsigned_abs())
+            .min(max_first)
+    }
+}
+
+/// Convert a gpui scroll wheel delta into palette row delta (positive = down).
+pub fn wheel_delta_rows(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(p) => -p.y * 3.0,
+        ScrollDelta::Pixels(p) => -f32::from(p.y) / ROW_H,
+    }
+}
+
+/// Contrast-safe detail/shortcut text color for a palette row.
+pub fn row_detail_color(selected: bool, p: &Palette) -> nekoterm_store::Color {
+    if selected {
+        p.selected_text
+    } else {
+        p.text_dim
+    }
 }
 
 /// The dim line at the bottom of the palette: the key that opens it (from the live keymap, shown as
@@ -219,9 +367,12 @@ pub struct CommandPalette {
     results: Vec<Entry>,
     quick: Vec<QuickEntry>,
     shells: Vec<nekoterm_core::shell::ShellProfile>,
+    tabs: Vec<TabEntry>,
+    bookmarks: Vec<BookmarkEntry>,
     selected: usize,
-    /// The first row drawn (see [`scroll_into_view`]).
+    /// The first row drawn (see [`scroll_into_view`] and [`scroll_by`]).
     first: usize,
+    scroll_acc: f32,
     /// The active tab's session has ended: "Start / stop logging" says it cannot run.
     log_ended: bool,
     _sub: Subscription,
@@ -244,9 +395,16 @@ impl CommandPalette {
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_entries_with_shells(&q, &this.quick, &this.shells);
+                    this.results = filter_all_entries_with_shells(
+                        &q,
+                        &this.quick,
+                        &this.shells,
+                        &this.tabs,
+                        &this.bookmarks,
+                    );
                     this.selected = 0;
                     this.first = 0;
+                    this.scroll_acc = 0.0;
                     cx.notify();
                 }
                 FieldEvent::Submit => this.run_selected(cx),
@@ -257,21 +415,17 @@ impl CommandPalette {
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_entries_with_shells("", &[], &[]),
+            results: filter_all_entries_with_shells("", &[], &[], &[], &[]),
             quick: Vec::new(),
             shells: Vec::new(),
+            tabs: Vec::new(),
+            bookmarks: Vec::new(),
             selected: 0,
             first: 0,
+            scroll_acc: 0.0,
             log_ended,
             _sub: sub,
         }
-    }
-
-    /// The quick commands read from the store: listed from now on. The query typed meanwhile
-    /// stays; the selection stays on the same row when that row is still there.
-    pub fn set_quick(&mut self, quick: Vec<QuickEntry>, cx: &mut Context<Self>) {
-        self.quick = quick;
-        self.refresh_results(cx);
     }
 
     /// Discovered local shells: listed as `"New tab: <shell>"` entries.
@@ -281,13 +435,19 @@ impl CommandPalette {
         cx: &mut Context<Self>,
     ) {
         self.shells = shells;
-        self.refresh_results(cx);
+        self.refilter_keeping_selection(cx);
     }
 
-    fn refresh_results(&mut self, cx: &mut Context<Self>) {
+    fn refilter_keeping_selection(&mut self, cx: &mut Context<Self>) {
         let keep = self.results.get(self.selected).cloned();
         let q = self.field.read(cx).text().to_string();
-        self.results = filter_entries_with_shells(&q, &self.quick, &self.shells);
+        self.results = filter_all_entries_with_shells(
+            &q,
+            &self.quick,
+            &self.shells,
+            &self.tabs,
+            &self.bookmarks,
+        );
         self.selected = keep
             .and_then(|k| self.results.iter().position(|r| *r == k))
             .unwrap_or(0);
@@ -295,13 +455,50 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// The open tabs available for quick switching.
+    pub fn set_tabs(&mut self, tabs: Vec<TabEntry>, cx: &mut Context<Self>) {
+        self.tabs = tabs;
+        self.refilter_keeping_selection(cx);
+    }
+
+    /// The quick commands and saved bookmarks read from the store: listed from now on. The query
+    /// typed meanwhile stays; the selection stays on the same row when that row is still there.
+    pub fn set_store_entries(
+        &mut self,
+        quick: Vec<QuickEntry>,
+        bookmarks: Vec<BookmarkEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick = quick;
+        self.bookmarks = bookmarks;
+        self.refilter_keeping_selection(cx);
+    }
+
     fn run_selected(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.results.get(self.selected) else {
             return;
         };
-        let req = e.request();
-        // The root closes the palette before running the request.
-        cx.emit(req);
+        // The root closes the palette before it runs the request.
+        cx.emit(e.request());
+    }
+
+    fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let rows = wheel_delta_rows(ev.delta);
+        if !rows.is_finite() {
+            cx.stop_propagation();
+            return;
+        }
+        self.scroll_acc += rows;
+        let n = self.scroll_acc.trunc();
+        self.scroll_acc -= n;
+        if n != 0.0 {
+            let next = scroll_by(self.first, n as isize, self.results.len(), VISIBLE_ROWS);
+            if next != self.first {
+                self.first = next;
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -337,7 +534,12 @@ impl Render for CommandPalette {
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
             .unwrap_or_default();
-        let mut list = div().flex().flex_col().overflow_hidden();
+        let mut list = div()
+            .id("palette-list")
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel));
         if self.results.is_empty() {
             list = list.child(
                 div()
@@ -346,8 +548,9 @@ impl Render for CommandPalette {
                     .child("No matching command"),
             );
         }
-        // The selected row is always among the rows drawn.
-        let first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        let first = self
+            .first
+            .min(self.results.len().saturating_sub(VISIBLE_ROWS));
         let total = self.results.len();
         for (i, a) in self
             .results
@@ -363,6 +566,8 @@ impl Render for CommandPalette {
                     .label(&q.action())
                     .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
                 Entry::Shell(s) => crate::shell_picker::kind_badge(s.kind).to_string(),
+                Entry::Tab(t) => t.hint(),
+                Entry::Bookmark(b) => b.hint(),
             };
             let title = match a {
                 Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
@@ -370,23 +575,31 @@ impl Render for CommandPalette {
                 }
                 other => other.title(),
             };
+            let detail_color = row_detail_color(sel, &p);
             list = list.child(
                 div()
                     .id(("palette-row", i))
                     .flex()
                     .flex_row()
                     .justify_between()
+                    .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(5.0))
                     .bg(hsla(if sel { p.selected } else { p.raised }))
                     .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                    .hover(move |s| s.bg(hsla(if sel { p.selected } else { p.hover })))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _e, _window, cx| {
                         this.selected = i;
                         this.run_selected(cx);
                     }))
-                    .child(title)
-                    .child(div().text_color(hsla(p.text_dim)).child(right)),
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(detail_color))
+                            .child(right),
+                    ),
             );
         }
         if total > VISIBLE_ROWS {
@@ -640,5 +853,196 @@ mod tests {
             hits[0].request(),
             AppRequest::OpenShellProfile(p) if p.id == "wsl:Ubuntu"
         ));
+    }
+
+    fn tab(tab_id: u64, index: usize, title: &str, protocol: &str) -> TabEntry {
+        TabEntry {
+            tab_id,
+            index,
+            title: title.into(),
+            protocol: protocol.into(),
+        }
+    }
+
+    fn bm(id: &str, title: &str, destination: &str) -> BookmarkEntry {
+        BookmarkEntry {
+            id: id.into(),
+            title: title.into(),
+            destination: destination.into(),
+        }
+    }
+
+    #[test]
+    fn tabs_and_bookmarks_index_only_on_non_empty_query_and_actions_keep_priority() {
+        let tabs = vec![
+            tab(10, 0, "prod-web", "SSH"),
+            tab(11, 1, "settings", "Local"),
+        ];
+        let bms = vec![
+            bm("b1", "prod-db", "ops@10.0.1.5"),
+            bm("b2", "import", "ops@import.example"),
+        ];
+        // Empty query keeps existing actions + quick-command order so Up wraps to the last item.
+        let empty = filter_all_entries("", &[], &tabs, &bms);
+        assert_eq!(empty.len(), listed().len());
+
+        // Exact/word-start action names still win over tabs and bookmarks with matching titles.
+        assert!(matches!(
+            filter_all_entries("settings", &[], &tabs, &bms).first(),
+            Some(Entry::Action(Action::Settings))
+        ));
+        assert!(matches!(
+            filter_all_entries("import", &[], &tabs, &bms).first(),
+            Some(Entry::Action(Action::ImportExport))
+        ));
+        assert!(matches!(
+            filter_all_entries("split", &[], &tabs, &bms).first(),
+            Some(Entry::Action(Action::SplitPane { .. }))
+        ));
+
+        // Typing a tab or server name jumps straight to it ahead of scattered action matches.
+        let hit = filter_all_entries("prod", &[], &tabs, &bms);
+        assert!(
+            matches!(hit.first(), Some(Entry::Tab(t)) if t.tab_id == 10),
+            "{hit:?}"
+        );
+        assert!(
+            matches!(hit.get(1), Some(Entry::Bookmark(b)) if b.id == "b1"),
+            "{hit:?}"
+        );
+        // Typing a destination host/address matches the bookmark.
+        let by_ip = filter_all_entries("10.0.1.5", &[], &tabs, &bms);
+        assert!(
+            matches!(by_ip.first(), Some(Entry::Bookmark(b)) if b.id == "b1"),
+            "{by_ip:?}"
+        );
+        // Hints and sanitization.
+        assert_eq!(tabs[0].title(), "Switch to tab: prod-web");
+        assert_eq!(tabs[0].hint(), "#1 \u{b7} SSH");
+        assert_eq!(bms[0].title(), "Connect: prod-db");
+        assert_eq!(bms[0].hint(), "ops@10.0.1.5");
+        let hostile = tab(99, 0, "a\nb\u{202e}c", "SSH\u{202e}");
+        assert!(!hostile.title().contains('\n') && !hostile.title().contains('\u{202e}'));
+        assert!(!hostile.hint().contains('\u{202e}'));
+    }
+
+    #[test]
+    fn mouse_wheel_scroll_helper_clamps_without_stealing_selection() {
+        assert_eq!(scroll_by(0, 3, 40, VISIBLE_ROWS), 3);
+        assert_eq!(scroll_by(3, -10, 40, VISIBLE_ROWS), 0);
+        assert_eq!(scroll_by(20, 50, 40, VISIBLE_ROWS), 40 - VISIBLE_ROWS);
+        assert_eq!(scroll_by(0, 5, 5, VISIBLE_ROWS), 0);
+        // Extremes never wrap or panic.
+        assert_eq!(
+            scroll_by(0, isize::MAX, 40, VISIBLE_ROWS),
+            40 - VISIBLE_ROWS
+        );
+        assert_eq!(scroll_by(5, isize::MIN, 40, VISIBLE_ROWS), 0);
+        assert_eq!(
+            scroll_by(usize::MAX, 10, 40, VISIBLE_ROWS),
+            40 - VISIBLE_ROWS
+        );
+        // Lines wheel: negative y scrolls down (positive row delta).
+        assert!(wheel_delta_rows(ScrollDelta::Lines(gpui::point(0.0, -1.0))) > 0.0);
+        assert!(wheel_delta_rows(ScrollDelta::Lines(gpui::point(0.0, 1.0))) < 0.0);
+    }
+
+    #[test]
+    fn selected_row_detail_text_has_readable_contrast_on_all_themes() {
+        for t in nekoterm_store::theme::builtin_themes() {
+            let p = Palette::from_theme(&t);
+            let fg = row_detail_color(true, &p);
+            assert!(
+                palette::contrast(fg, p.selected) >= 4.5,
+                "{}: contrast {:.2}",
+                t.name,
+                palette::contrast(fg, p.selected)
+            );
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_palette_wheel_scroll_and_quick_switch_work(cx: &mut gpui::TestAppContext) {
+        let (pv, vcx): (Entity<CommandPalette>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(|w, cx| {
+                let mut p = CommandPalette::new(w, false, cx);
+                p.set_tabs(
+                    vec![TabEntry {
+                        tab_id: 42,
+                        index: 0,
+                        title: "alpha-srv".into(),
+                        protocol: "SSH".into(),
+                    }],
+                    cx,
+                );
+                p.set_store_entries(
+                    Vec::new(),
+                    vec![BookmarkEntry {
+                        id: "bm-42".into(),
+                        title: "beta-srv".into(),
+                        destination: "ops@beta.example".into(),
+                    }],
+                    cx,
+                );
+                p
+            });
+        vcx.run_until_parked();
+        // Scroll down with mouse wheel without changing keyboard selection (0).
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        pv.update_in(vcx, |p, w, cx| {
+            let ev = ScrollWheelEvent {
+                position: gpui::point(px(100.0), px(100.0)),
+                delta: ScrollDelta::Lines(gpui::point(0.0, -2.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            };
+            p.on_scroll_wheel(&ev, w, cx);
+        });
+        vcx.run_until_parked();
+        pv.read_with(vcx, |p, _| {
+            assert_eq!(p.selected, 0, "selection stays intact when scrolling");
+            assert!(p.first > 0, "viewport scrolled down: {}", p.first);
+        });
+        // Filtering to bookmark/tab emits expected AppRequest.
+        let reqs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let reqs_c = reqs.clone();
+        let _sub = vcx.update(|_w, cx| {
+            cx.subscribe(&pv, move |_, req: &AppRequest, _| match req {
+                AppRequest::SelectTab(id) => reqs_c.borrow_mut().push(format!("tab:{id}")),
+                AppRequest::Run(Action::OpenBookmark { id }) => {
+                    reqs_c.borrow_mut().push(format!("bm:{id}"))
+                }
+                _ => {}
+            })
+        });
+        pv.update(vcx, |p, cx| {
+            p.field.update(cx, |f, cx| f.set_text("alpha-srv", cx));
+            p.results = filter_all_entries("alpha-srv", &p.quick, &p.tabs, &p.bookmarks);
+            p.selected = 0;
+            p.run_selected(cx);
+        });
+        pv.update(vcx, |p, cx| {
+            p.field.update(cx, |f, cx| f.set_text("beta.example", cx));
+            p.results = filter_all_entries("beta.example", &p.quick, &p.tabs, &p.bookmarks);
+            p.selected = 0;
+            p.run_selected(cx);
+        });
+        assert_eq!(*reqs.borrow(), vec!["tab:42", "bm:bm-42"]);
+        // Non-finite wheel deltas are ignored without corrupting scroll_acc or first.
+        pv.update_in(vcx, |p, w, cx| {
+            p.first = 0;
+            p.scroll_acc = 0.0;
+            let ev = ScrollWheelEvent {
+                position: gpui::point(px(100.0), px(100.0)),
+                delta: ScrollDelta::Lines(gpui::point(0.0, f32::NAN)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            };
+            p.on_scroll_wheel(&ev, w, cx);
+            assert_eq!(p.first, 0);
+            assert!(p.scroll_acc.is_finite());
+        });
     }
 }

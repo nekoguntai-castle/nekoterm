@@ -536,6 +536,10 @@ pub enum SshEvent {
     Activity {
         bell: bool,
     },
+    /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
+    ScrollChanged,
+    /// Unfinished transfer count changed in the embedded file browser.
+    TransfersChanged,
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -1138,6 +1142,91 @@ impl SshView {
         v
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_prompt_for_test(
+        host: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let mut opts = ConnectOptions::default();
+        opts.target.host = host.into();
+        opts.target.user = "ops".into();
+        let start = SshStart {
+            label: host.into(),
+            post_login: None,
+            bookmark_id: None,
+            opts,
+            x11: crate::x11::Plan::QUICK,
+            destination: None,
+            files: false,
+            private: false,
+            notices: Vec::new(),
+            pending_history: None,
+            typed_user: false,
+        };
+        let mut v = SshView {
+            ssh_conn: None,
+            x11: crate::x11::PaneX11::new(crate::x11::Plan::QUICK),
+            x11_conn: None,
+            x11_popover: false,
+            kept: None,
+            x11_waiting: false,
+            pane_size: None,
+            restart_guard: Default::default(),
+            start,
+            settings: TermSettings::default(),
+            theme: Arc::new(crate::theme::Theme::default()),
+            state: State::Authenticating,
+            log: std::collections::VecDeque::new(),
+            prompt: None,
+            term: None,
+            _term_sub: None,
+            notices: Vec::new(),
+            capture: Arc::new(Mutex::new(TypedCapture::default())),
+            focus: cx.focus_handle(),
+            _focus_in: None,
+            _pump: None,
+            _connect: None,
+            first_saved: None,
+            last_method: None,
+            offer: None,
+            quick_secret: None,
+            files_mode: false,
+            files: None,
+            _files_sub: None,
+            _watch: None,
+            msg_tx: None,
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
+        };
+        let (reply, _rx) = futures::channel::oneshot::channel();
+        v.make_prompt(
+            PromptReq::Password {
+                req: nekoterm_core::ssh::PasswordRequest {
+                    hop: nekoterm_core::ssh::Hop {
+                        host: host.into(),
+                        port: 22,
+                        user: "ops".into(),
+                        index: 0,
+                        total: 1,
+                    },
+                    attempt: 1,
+                },
+                reply,
+            },
+            window,
+            cx,
+        );
+        v
+    }
+
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
     /// tab and owns the keyboard.
     pub fn has_prompt(&self) -> bool {
@@ -1150,6 +1239,20 @@ impl SshView {
         } else {
             self.start.bookmark_id.as_deref()
         }
+    }
+
+    /// Human-readable destination (`user@host[:port]` or `host[:port]`) for status display.
+    pub fn target_display(&self) -> String {
+        let t = &self.start.opts.target;
+        let mut s = if t.ask_user || t.user.is_empty() {
+            t.host.clone()
+        } else {
+            format!("{}@{}", t.user, t.host)
+        };
+        if t.port != 22 {
+            s.push_str(&format!(":{}", t.port));
+        }
+        s
     }
 
     /// This view is a Files (SFTP) pane, not a shell.
@@ -2002,6 +2105,7 @@ impl SshView {
                         }
                         ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
+                        ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
                     },
                 ));
                 self.term = Some(view);
@@ -2190,6 +2294,7 @@ impl SshView {
                         FilesEvent::TitleChanged | FilesEvent::Attention => {
                             cx.emit(SshEvent::TitleChanged)
                         }
+                        FilesEvent::TransfersChanged => cx.emit(SshEvent::TransfersChanged),
                     }));
                     self.files = Some((target, view));
                 }

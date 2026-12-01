@@ -183,6 +183,8 @@ pub enum Action {
     FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
+    /// Detach the active pane from a multi-pane tab into a brand-new tab.
+    DetachPane,
     /// Move the keyboard to another pane of the tab.
     FocusPane {
         target: FocusTarget,
@@ -538,6 +540,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
     plain("port_forwards", "Port forwards", &[]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
+    plain("detach_pane", "Detach pane to new tab", &[]),
     KindInfo {
         id: "focus_pane",
         title: "Focus pane {target}",
@@ -1021,6 +1024,7 @@ impl Action {
             Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
+            Action::DetachPane => ("detach_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
                 vec![("target", word_of(FOCUS_TARGETS, *target))],
@@ -1400,6 +1404,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
+        "detach_pane" => Action::DetachPane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
         },
@@ -3408,11 +3413,12 @@ mod tests {
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 54,
+                Action::DetachPane => 60,
                 Action::InbandSendFile => 58,
                 Action::InbandReceiveFile => 59,
             }
         }
-        const VARIANTS: usize = 59;
+        const VARIANTS: usize = 60;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3730,6 +3736,7 @@ mod tests {
                 | Action::PortForwards
                 | Action::FilesArrangement
                 | Action::ClosePane
+                | Action::DetachPane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom

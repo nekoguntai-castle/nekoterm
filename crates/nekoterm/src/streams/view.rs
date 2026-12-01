@@ -83,6 +83,8 @@ pub enum StreamEvent {
     Activity {
         bell: bool,
     },
+    /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
+    ScrollChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +277,16 @@ impl StreamView {
     /// The host or port this tab is pointed at now, as a label.
     pub fn current_label(&self) -> String {
         self.plan.host()
+    }
+
+    /// Protocol label for display ("Telnet" or "Serial").
+    pub fn protocol_label(&self) -> &'static str {
+        self.plan.kind().label()
+    }
+
+    /// Destination string for display (host/port or serial port).
+    pub fn target_display(&self) -> String {
+        self.plan.target()
     }
 
     pub fn title(&self, cx: &App) -> String {
@@ -560,6 +572,7 @@ impl StreamView {
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+                ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

@@ -373,6 +373,8 @@ pub enum AppRequest {
     ConnectQuick(String),
     /// Open a new local tab running a discovered shell profile.
     OpenShellProfile(nekoterm_core::shell::ShellProfile),
+    /// Switch to an open tab by its stable tab id.
+    SelectTab(u64),
 }
 
 // -------------------------------------------------------------- background

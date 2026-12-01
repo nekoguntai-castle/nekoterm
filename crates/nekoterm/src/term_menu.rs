@@ -144,6 +144,7 @@ pub enum Cmd {
     SplitRight,
     SplitDown,
     ZoomPane,
+    DetachPane,
     ClosePane,
     OpenFiles,
     PortForwards,
@@ -163,6 +164,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("split_right", Cmd::SplitRight),
     ("split_down", Cmd::SplitDown),
     ("zoom_pane", Cmd::ZoomPane),
+    ("detach_pane", Cmd::DetachPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
     ("port_forwards", Cmd::PortForwards),
@@ -238,6 +240,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
                 z = z.shortcut(k.clone());
             }
             v.push(z);
+            v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
         }
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
@@ -844,6 +847,8 @@ mod tests {
         s.ssh = true;
         assert_eq!(ids(&s).last().map(String::as_str), Some("close_pane"));
         assert!(ids(&s).contains(&"zoom_pane".to_string()));
+        assert!(ids(&s).contains(&"detach_pane".to_string()));
+        assert!(!ids(&multi(1, false)).contains(&"detach_pane".to_string()));
     }
 
     #[test]
