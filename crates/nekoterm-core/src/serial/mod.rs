@@ -706,17 +706,13 @@ impl SerialSession {
         let ctl = Arc::new(Ctl::new(port, &opts));
         let c2 = ctl.clone();
         let (stream, parts, rx) = stream::new_session(move |_q| Box::new(SerialBackend(c2)));
-        let stream::Parts {
-            shared,
-            input_rx,
-            out_tx,
-        } = parts;
+        let stream::Parts { shared, out_tx } = parts;
         let c3 = ctl.clone();
         std::thread::Builder::new()
             .name("serial-session".into())
             .spawn(move || {
                 shared.set_reader();
-                match start(&env, &c3, &shared, input_rx, opts) {
+                match start(&env, &c3, &shared, opts) {
                     Ok(source) => stream::run_reader(shared, out_tx, source),
                     Err(end) => {
                         c3.release();
@@ -877,7 +873,6 @@ fn start(
     env: &Arc<Env>,
     ctl: &Arc<Ctl>,
     shared: &Arc<Shared>,
-    input_rx: mpsc::Receiver<Chunk>,
     opts: SerialOptions,
 ) -> Result<SerialSource, SessionEnd> {
     let fail = |what: &str, e: io::Error| SessionEnd::faulted(what, &e);
@@ -914,7 +909,7 @@ fn start(
         ctl: ctl.clone(),
         discarded_at_encode: 0,
     };
-    stream::spawn_writer(shared.clone(), input_rx, SlotWriter(ctl.clone()), enc)
+    stream::spawn_writer(shared.clone(), SlotWriter(ctl.clone()), enc)
         .map_err(|e| fail("could not start the writer", e))?;
     Ok(SerialSource {
         env: env.clone(),

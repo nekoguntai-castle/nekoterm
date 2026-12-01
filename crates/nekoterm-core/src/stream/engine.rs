@@ -4,11 +4,11 @@
 //! * Output: bounded channel of [`SessionEvent`]s. Data frames come out of the same coalescing
 //!   code as the PTY (`pty/coalesce.rs`: idle-gap flush, 10 ms window, 64 KiB cap, UTF-8 tail
 //!   hold). A consumer that stops reading blocks the reader thread and nothing else.
-//! * Input: bounded input queue (256 chunks) with backpressure. A pump thread moves chunks into
-//!   a writer queue capped at [`DATA_CAP`] bytes; the writer thread owns the transport's write
+//! * Input: bounded writer queue capped at [`DATA_CAP`] bytes, written directly by
+//!   [`StreamSession`] and [`Shared::inject`]; the writer thread owns the transport's write
 //!   half. Protocol replies (telnet negotiation) use a separate control lane that is never
-//!   behind user input. Machine-generated input (login answers) goes through the same input
-//!   queue as typing, so it keeps its place in line.
+//!   behind user input. Machine-generated input (login answers) goes through the same data
+//!   lane as typing, so it keeps its place in line.
 //! * Lifecycle: one [`Life`] behind one lock ([`Lifecycle`]), changed only through its
 //!   transition methods. `Connecting` becomes `Opened` (transport up, input accepted); the reader
 //!   sends `StateChanged(Connected)` and only then makes it `Running`, so `state()` never shows
@@ -32,9 +32,10 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Input chunks buffered between the caller and the pump thread.
+/// Retained for public API compatibility (re-exported from `stream`). Input now goes directly
+/// into [`WriteQueue`], bounded by [`DATA_CAP`].
 pub const IN_CHANNEL: usize = 256;
-/// Bytes of user input the writer queue holds before the pump blocks (and the input queue fills up).
+/// Bytes of user input the writer queue holds before writers block or `try_send` reports full.
 pub const DATA_CAP: usize = 256 * 1024;
 /// Bytes of protocol replies that may wait for the socket. More means the peer floods us
 /// with requests while not reading: the session is failed instead of growing without bound.
@@ -180,6 +181,7 @@ struct Q {
 pub(crate) struct WriteQueue {
     q: Mutex<Q>,
     cv: Condvar,
+    space_notify: tokio::sync::Notify,
 }
 
 impl WriteQueue {
@@ -192,6 +194,7 @@ impl WriteQueue {
                 closed: false,
             }),
             cv: Condvar::new(),
+            space_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -211,9 +214,36 @@ impl WriteQueue {
         true
     }
 
-    /// Queue user input; blocks while the lane is full. False when the queue was closed.
-    fn push_data(&self, c: Chunk) -> bool {
+    /// Queue user input without waiting. Returns `Closed` when closed or `Full(data)` when
+    /// `data_bytes >= DATA_CAP`. An empty queue accepts a single chunk even if larger than
+    /// `DATA_CAP`, matching [`push_data`](Self::push_data).
+    pub(crate) fn try_push_data(&self, c: Chunk) -> Result<(), super::TryWriteError> {
         let mut q = lock(&self.q);
+        if q.closed {
+            return Err(super::TryWriteError::Closed);
+        }
+        if c.data.is_empty() && c.tag == 0 {
+            return Ok(());
+        }
+        if q.data_bytes >= DATA_CAP {
+            return Err(super::TryWriteError::Full(c.data));
+        }
+        q.data_bytes += c.data.len();
+        q.data.push_back(c);
+        drop(q);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    /// Queue user input; blocks while the lane is full. False when the queue was closed.
+    pub(crate) fn push_data(&self, c: Chunk) -> bool {
+        let mut q = lock(&self.q);
+        if q.closed {
+            return false;
+        }
+        if c.data.is_empty() && c.tag == 0 {
+            return true;
+        }
         while !q.closed && q.data_bytes >= DATA_CAP {
             q = self
                 .cv
@@ -230,6 +260,46 @@ impl WriteQueue {
         true
     }
 
+    /// Queue user input asynchronously, waiting until space is available or the queue closes.
+    pub(crate) async fn push_data_async(&self, c: Chunk) -> bool {
+        {
+            let mut q = lock(&self.q);
+            if q.closed {
+                return false;
+            }
+            if c.data.is_empty() && c.tag == 0 {
+                return true;
+            }
+            if q.data_bytes < DATA_CAP {
+                q.data_bytes += c.data.len();
+                q.data.push_back(c);
+                drop(q);
+                self.cv.notify_all();
+                return true;
+            }
+        }
+        loop {
+            let mut notified = std::pin::pin!(self.space_notify.notified());
+            // Register before locking `self.q` so a `next()` or `close()` notification
+            // between unlock and `.await` cannot be missed.
+            notified.as_mut().enable();
+            {
+                let mut q = lock(&self.q);
+                if q.closed {
+                    return false;
+                }
+                if q.data_bytes < DATA_CAP {
+                    q.data_bytes += c.data.len();
+                    q.data.push_back(c);
+                    drop(q);
+                    self.cv.notify_all();
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
     fn next(&self) -> Next {
         let mut q = lock(&self.q);
         loop {
@@ -243,6 +313,7 @@ impl WriteQueue {
                 q.data_bytes -= c.data.len();
                 drop(q);
                 self.cv.notify_all();
+                self.space_notify.notify_waiters();
                 return Next::Data(c);
             }
             q = self
@@ -255,6 +326,7 @@ impl WriteQueue {
     pub(crate) fn close(&self) {
         lock(&self.q).closed = true;
         self.cv.notify_all();
+        self.space_notify.notify_waiters();
     }
 }
 
@@ -263,9 +335,6 @@ pub(crate) struct Shared {
     pub(crate) life: Lifecycle,
     pub(crate) queue: Arc<WriteQueue>,
     backend: Box<dyn Backend>,
-    /// A clone of the input sender: wakes the pump with an empty chunk, and carries
-    /// machine-generated input in order with the user's.
-    input_tx: mpsc::Sender<Chunk>,
     /// The thread that is (or will be) the reader: unparked on close. During connecting it is
     /// the thread that waits for the transport.
     reader: Mutex<Option<Thread>>,
@@ -283,13 +352,9 @@ impl Shared {
         *lock(&self.reader) = Some(std::thread::current());
     }
 
-    /// Stop everything that can be stopped without waiting: queue, pump, blocked I/O, reader.
+    /// Stop everything that can be stopped without waiting: queue, blocked I/O, reader.
     fn stop_io(&self) {
         self.queue.close();
-        let _ = self.input_tx.try_send(Chunk {
-            data: Bytes::new(),
-            tag: 0,
-        });
         self.backend.wake();
         self.unpark_reader();
     }
@@ -306,11 +371,11 @@ impl Shared {
         self.stop_io();
     }
 
-    /// Queue machine-generated input behind what the user already typed. False when the input
+    /// Queue machine-generated input behind what the user already typed. False when the write
     /// queue is full or gone.
     #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
     pub(crate) fn inject(&self, data: Bytes, tag: u32) -> bool {
-        self.input_tx.try_send(Chunk { data, tag }).is_ok()
+        self.queue.try_push_data(Chunk { data, tag }).is_ok()
     }
 }
 
@@ -318,7 +383,6 @@ impl Shared {
 /// closes the session. Use it through [`ByteSession`](super::ByteSession) (telnet and serial
 /// sessions dereference to it).
 pub struct StreamSession {
-    input_tx: mpsc::Sender<Chunk>,
     shared: Arc<Shared>,
 }
 
@@ -328,7 +392,12 @@ impl StreamSession {
     /// which can be a moment before `Connected` is sent (the public state still says connecting);
     /// the app refuses typing on the public state.
     pub fn try_write(&self, data: Bytes) -> bool {
-        self.shared.life.is_running() && self.input_tx.try_send(Chunk { data, tag: 0 }).is_ok()
+        self.shared.life.is_running()
+            && self
+                .shared
+                .queue
+                .try_push_data(Chunk { data, tag: 0 })
+                .is_ok()
     }
 
     /// Non-blocking write that distinguishes a full queue (returning the original `Bytes`) from
@@ -337,20 +406,21 @@ impl StreamSession {
         if !self.shared.life.is_running() {
             return Err(super::TryWriteError::Closed);
         }
-        match self.input_tx.try_send(Chunk { data, tag: 0 }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(c)) => Err(super::TryWriteError::Full(c.data)),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(super::TryWriteError::Closed),
-        }
+        self.shared.queue.try_push_data(Chunk { data, tag: 0 })
     }
 
     /// Queue input, waiting for room. Must not be called from an async task.
     pub fn write_blocking(&self, data: Bytes) -> bool {
-        self.shared.life.is_running() && self.input_tx.blocking_send(Chunk { data, tag: 0 }).is_ok()
+        self.shared.life.is_running() && self.shared.queue.push_data(Chunk { data, tag: 0 })
     }
 
     pub async fn write(&self, data: Bytes) -> bool {
-        self.shared.life.is_running() && self.input_tx.send(Chunk { data, tag: 0 }).await.is_ok()
+        self.shared.life.is_running()
+            && self
+                .shared
+                .queue
+                .push_data_async(Chunk { data, tag: 0 })
+                .await
     }
 
     /// Tell the peer the terminal size changed (telnet NAWS); a no-op for serial. Accepted
@@ -388,7 +458,6 @@ impl Drop for StreamSession {
 
 pub(crate) struct Parts {
     pub shared: Arc<Shared>,
-    pub input_rx: mpsc::Receiver<Chunk>,
     pub out_tx: mpsc::Sender<SessionEvent>,
 }
 
@@ -397,7 +466,6 @@ pub(crate) struct Parts {
 pub(crate) fn new_session(
     make_backend: impl FnOnce(&Arc<WriteQueue>) -> Box<dyn Backend>,
 ) -> (StreamSession, Parts, mpsc::Receiver<SessionEvent>) {
-    let (input_tx, input_rx) = mpsc::channel::<Chunk>(IN_CHANNEL);
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let _ = out_tx.try_send(SessionEvent::StateChanged(StateChange::Connecting));
     let queue = Arc::new(WriteQueue::new());
@@ -406,19 +474,13 @@ pub(crate) fn new_session(
         life: Lifecycle::new(),
         queue,
         backend,
-        input_tx: input_tx.clone(),
         reader: Mutex::new(None),
     });
     (
         StreamSession {
-            input_tx,
             shared: shared.clone(),
         },
-        Parts {
-            shared,
-            input_rx,
-            out_tx,
-        },
+        Parts { shared, out_tx },
         out_rx,
     )
 }
@@ -464,35 +526,12 @@ pub(crate) trait Encoder: Send + 'static {
     fn written(&mut self, _chunk: &Chunk) {}
 }
 
-/// Start the pump and writer threads. `w` is the transport's write half.
-pub(crate) fn spawn_writer<W, E>(
-    shared: Arc<Shared>,
-    mut input_rx: mpsc::Receiver<Chunk>,
-    mut w: W,
-    mut enc: E,
-) -> io::Result<()>
+/// Start the writer thread. `w` is the transport's write half.
+pub(crate) fn spawn_writer<W, E>(shared: Arc<Shared>, mut w: W, mut enc: E) -> io::Result<()>
 where
     W: Write + Send + 'static,
     E: Encoder,
 {
-    let sp = shared.clone();
-    std::thread::Builder::new()
-        .name("stream-pump".into())
-        .stack_size(crate::IO_THREAD_STACK)
-        .spawn(move || {
-            while let Some(chunk) = input_rx.blocking_recv() {
-                if chunk.data.is_empty() {
-                    // The wake-up sentinel from `stop_io` (callers' empty writes are harmless too).
-                    if !sp.life.is_live() {
-                        break;
-                    }
-                    continue;
-                }
-                if !sp.queue.push_data(chunk) {
-                    break;
-                }
-            }
-        })?;
     std::thread::Builder::new()
         .name("stream-writer".into())
         .stack_size(crate::IO_THREAD_STACK)
@@ -622,13 +661,9 @@ impl FrameSink for EventSink {
     }
 }
 
-/// Stop the writer and pump and unblock the transport.
+/// Stop the writer and unblock the transport.
 fn stop_threads(shared: &Shared) {
     shared.queue.close();
-    let _ = shared.input_tx.try_send(Chunk {
-        data: Bytes::new(),
-        tag: 0,
-    });
     shared.backend.wake();
 }
 
@@ -745,7 +780,7 @@ pub(crate) fn run_reader(
     {
         let _ = out.flush(false);
     }
-    // Writer and pump are no longer needed; do not leave them blocked in I/O.
+    // The writer is no longer needed; do not leave it blocked in I/O.
     stop_threads(&shared);
     if !gone {
         let _ = out.sink.send(SessionEvent::End(end), true);
@@ -801,7 +836,6 @@ mod tests {
         assert!(session.try_write(Bytes::from_static(b"typed-2|")));
         spawn_writer(
             parts.shared.clone(),
-            parts.input_rx,
             VecWriter(sent.clone()),
             Recorder(done.clone()),
         )
@@ -945,5 +979,181 @@ mod tests {
         let end = pos(&SessionEvent::End(SessionEnd::ClosedLocally));
         assert!(connected.is_some(), "Running without Connected: {evs:?}");
         assert!(connected < end, "Connected must precede End: {evs:?}");
+    }
+
+    #[test]
+    fn write_queue_try_push_data_bounds_drain_and_close() {
+        let q = WriteQueue::new();
+        // Fill to DATA_CAP with two chunks.
+        let half = DATA_CAP / 2;
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from(vec![b'a'; half]),
+                tag: 1,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from(vec![b'b'; DATA_CAP - half]),
+                tag: 2,
+            }),
+            Ok(())
+        );
+
+        // At DATA_CAP: must return Full with the unconsumed Bytes.
+        let rejected = Bytes::from_static(b"overflow");
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: rejected.clone(),
+                tag: 3,
+            }),
+            Err(super::super::TryWriteError::Full(rejected))
+        );
+
+        // Draining one chunk frees space for another.
+        assert!(matches!(q.next(), Next::Data(c) if c.tag == 1 && c.data.len() == half));
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from_static(b"fit"),
+                tag: 4,
+            }),
+            Ok(())
+        );
+
+        // Drain the rest so the queue is empty, then verify a single oversized chunk fits.
+        assert!(matches!(q.next(), Next::Data(c) if c.tag == 2));
+        assert!(matches!(q.next(), Next::Data(c) if c.tag == 4));
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from(vec![b'x'; DATA_CAP + 1024]),
+                tag: 5,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from_static(b"blocked"),
+                tag: 6,
+            }),
+            Err(super::super::TryWriteError::Full(Bytes::from_static(
+                b"blocked"
+            )))
+        );
+
+        // After close, try_push_data returns Closed.
+        q.close();
+        assert_eq!(
+            q.try_push_data(Chunk {
+                data: Bytes::from_static(b"after-close"),
+                tag: 7,
+            }),
+            Err(super::super::TryWriteError::Closed)
+        );
+    }
+
+    #[test]
+    fn write_queue_push_data_async_wakes_on_drain_and_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Wakes cleanly when next() drains space.
+            let q = Arc::new(WriteQueue::new());
+            assert_eq!(
+                q.try_push_data(Chunk {
+                    data: Bytes::from(vec![b'a'; DATA_CAP]),
+                    tag: 1,
+                }),
+                Ok(())
+            );
+            let q2 = q.clone();
+            let waiter = tokio::spawn(async move {
+                q2.push_data_async(Chunk {
+                    data: Bytes::from_static(b"second"),
+                    tag: 2,
+                })
+                .await
+            });
+            // Yield so `waiter` reaches `notified.await`.
+            tokio::task::yield_now().await;
+            assert!(!waiter.is_finished());
+            assert!(matches!(q.next(), Next::Data(c) if c.tag == 1));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .expect("waiter timed out after drain")
+                    .unwrap()
+            );
+            assert!(matches!(q.next(), Next::Data(c) if c.tag == 2 && &c.data[..] == b"second"));
+
+            // 2. Wakes cleanly and returns false when close() runs while full.
+            assert_eq!(
+                q.try_push_data(Chunk {
+                    data: Bytes::from(vec![b'b'; DATA_CAP]),
+                    tag: 3,
+                }),
+                Ok(())
+            );
+            let q3 = q.clone();
+            let waiter2 = tokio::spawn(async move {
+                q3.push_data_async(Chunk {
+                    data: Bytes::from_static(b"never"),
+                    tag: 4,
+                })
+                .await
+            });
+            tokio::task::yield_now().await;
+            assert!(!waiter2.is_finished());
+            q.close();
+            let ok = tokio::time::timeout(Duration::from_secs(2), waiter2)
+                .await
+                .expect("waiter timed out after close")
+                .unwrap();
+            assert!(!ok, "push_data_async must return false when closed");
+        });
+    }
+
+    #[test]
+    fn write_queue_empty_writes_skip_queue_when_open_and_fail_when_closed() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let q = WriteQueue::new();
+            let empty = || Chunk {
+                data: Bytes::new(),
+                tag: 0,
+            };
+
+            // Open and empty: all three succeed without enqueueing anything.
+            assert_eq!(q.try_push_data(empty()), Ok(()));
+            assert!(q.push_data(empty()));
+            assert!(q.push_data_async(empty()).await);
+            assert!(lock(&q.q).data.is_empty());
+
+            // Open and full at DATA_CAP: empty writes still succeed without blocking or returning Full.
+            assert_eq!(
+                q.try_push_data(Chunk {
+                    data: Bytes::from(vec![b'x'; DATA_CAP]),
+                    tag: 1,
+                }),
+                Ok(())
+            );
+            assert_eq!(q.try_push_data(empty()), Ok(()));
+            assert!(q.push_data(empty()));
+            assert!(q.push_data_async(empty()).await);
+            assert_eq!(lock(&q.q).data.len(), 1);
+
+            // Closed: empty writes still report Closed / false.
+            q.close();
+            assert_eq!(
+                q.try_push_data(empty()),
+                Err(super::super::TryWriteError::Closed)
+            );
+            assert!(!q.push_data(empty()));
+            assert!(!q.push_data_async(empty()).await);
+        });
     }
 }

@@ -2,14 +2,16 @@
 //! [`SessionEvent`] (the output side) and one constructor per kind that returns
 //! `(Box<dyn ByteSession>, Receiver<SessionEvent>)`.
 //!
-//! * [`spawn_pty`]: a local shell on a PTY (an adapter thread converts the PTY's events).
+//! * [`spawn_pty`]: a local shell on a PTY (emits [`SessionEvent`]s directly without an adapter
+//!   thread).
 //! * [`adopt_ssh_shell`] (feature `ssh`): wraps a shell the SSH layer already opened (a
 //!   lightweight task on the shared SSH Tokio runtime converts its events).
 //! * [`connect_telnet`] (feature `telnet`) and [`open_serial`] (feature `serial`): the stream
 //!   engine emits [`SessionEvent`]s natively.
 //!
-//! Nothing in `pty/` or `ssh/` was changed to make this possible: the adapters use only those
-//! modules' public API.
+//! Nothing in `ssh/` was changed to make this possible: its adapter uses only that module's
+//! public API. `pty/` writes directly to the caller's [`SessionEvent`] channel via an internal
+//! sink.
 //!
 //! # Guarantees, for every kind
 //!
@@ -24,7 +26,7 @@
 //!   remote side; [`SessionEvent::Echo`] is local echo, not remote output.
 
 use super::Fault;
-use crate::{Event, Session, SpawnSpec, State};
+use crate::{Session, SpawnSpec, State};
 use bytes::Bytes;
 use std::any::Any;
 use std::future::Future;
@@ -416,91 +418,13 @@ impl ByteSession for PtySession {
     }
 }
 
-/// Forward events from a source receiver to `tx` on a plain thread, converting them with `map`.
-/// `map` returns the converted event and whether it is the source's last. If the source closes
-/// without a final event, a failure is synthesised, so the consumer always gets exactly one.
-/// The thread stops when the consumer drops its receiver, which drops the source receiver (for
-/// a PTY or SSH shell that closes the session).
-fn forward<T: Send + 'static>(
-    name: &str,
-    mut rx: mpsc::Receiver<T>,
-    tx: mpsc::Sender<SessionEvent>,
-    map: impl Fn(T) -> (SessionEvent, bool) + Send + 'static,
-    on_end: impl Fn(&SessionEnd) + Send + 'static,
-) -> io::Result<()> {
-    use std::pin::pin;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(crate::IO_THREAD_STACK)
-        .spawn(move || {
-            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-            let mut cx = Context::from_waker(&waker);
-            // Keep `closed` pinned across parks so its Notify waiter stays registered while the
-            // session is idle; dropping a temporary `tx.closed()` before `park()` unlinks the waker.
-            let mut closed = pin!(tx.closed());
-            loop {
-                // Wait for the next source event, or for the consumer to go away: an idle shell
-                // must notice a dropped receiver too, not only when the next output arrives.
-                let polled = pin!(rx.recv()).poll(&mut cx);
-                match polled {
-                    Poll::Ready(Some(ev)) => {
-                        let (ev, last) = map(ev);
-                        if let SessionEvent::End(e) = &ev {
-                            on_end(e);
-                        }
-                        if tx.blocking_send(ev).is_err() || last {
-                            return;
-                        }
-                        continue;
-                    }
-                    Poll::Ready(None) => {
-                        let end =
-                            SessionEnd::Failed("the session ended without reporting why".into());
-                        on_end(&end);
-                        let _ = tx.blocking_send(SessionEvent::End(end));
-                        return;
-                    }
-                    Poll::Pending => {}
-                }
-                if closed.as_mut().poll(&mut cx).is_ready() {
-                    return;
-                }
-                std::thread::park();
-            }
-        })?;
-    Ok(())
-}
-
 /// Start a local shell on a PTY. The spawn itself (`openpty`, `fork`/`exec`, or ConPTY) runs on
 /// the calling thread and takes milliseconds; an error is delivered as the final event.
 pub fn spawn_pty(name: &str, spec: SpawnSpec) -> SessionPair {
-    let (session, rx) = match Session::spawn(name, spec) {
-        Ok(p) => p,
-        Err(e) => return failed(SessionKind::Pty, e),
-    };
-    let (tx, out) = mpsc::channel(OUT_CHANNEL);
-    let map = |e: Event| match e {
-        Event::Data(b) => (SessionEvent::Data(b), false),
-        Event::Exit(s) => (SessionEvent::End(s.into()), true),
-    };
-    if let Err(e) = forward("pty-events", rx, tx, map, |_| {}) {
-        session.kill();
-        return failed(
-            SessionKind::Pty,
-            format!("could not start the event thread: {e}"),
-        );
+    match Session::spawn_stream(name, spec) {
+        Ok((session, out)) => (Box::new(PtySession { session }), out),
+        Err(e) => failed(SessionKind::Pty, e),
     }
-    (Box::new(PtySession { session }), out)
 }
 
 // ---------------------------------------------------------------------------
@@ -747,29 +671,71 @@ mod exit_text_tests {
         assert_eq!(exit_status_text(i32::MIN), "-2147483648 (0x80000000)");
     }
 
+    #[cfg(unix)]
+    fn sh(cmd: &str) -> SpawnSpec {
+        SpawnSpec {
+            exec: "/bin/sh".into(),
+            args: vec!["-c".into(), cmd.into()],
+            cwd: None,
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn forward_exits_promptly_when_receiver_dropped_while_idle() {
-        let (src_tx, src_rx) = mpsc::channel::<()>(4);
-        let (out_tx, out_rx) = mpsc::channel::<SessionEvent>(4);
-        forward(
-            "test-idle-forward",
-            src_rx,
-            out_tx,
-            |()| (SessionEvent::End(SessionEnd::ClosedLocally), true),
-            |_| {},
-        )
-        .unwrap();
-        // Give the forwarder thread a moment to park waiting on the idle channel.
+    fn spawn_pty_delivers_data_and_exit_code_directly() {
+        let (session, mut rx) = spawn_pty("direct-exit", sh("printf 'hi-direct'; exit 7"));
+        let mut data = Vec::new();
+        let mut end = None;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                SessionEvent::Data(b) => data.extend_from_slice(&b),
+                SessionEvent::End(e) => {
+                    assert!(end.is_none(), "duplicate End event");
+                    end = Some(e);
+                }
+                _ => {}
+            }
+        }
+        assert!(String::from_utf8_lossy(&data).contains("hi-direct"));
+        assert_eq!(end, Some(SessionEnd::Exited(7)));
+        assert_eq!(session.state(), SessionState::Ended(SessionEnd::Exited(7)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_pty_delivers_signal_end_directly() {
+        let (session, mut rx) = spawn_pty("direct-sig", sh("kill -9 $$"));
+        let mut end = None;
+        while let Some(ev) = rx.blocking_recv() {
+            if let SessionEvent::End(e) = ev {
+                end = Some(e);
+            }
+        }
+        assert_eq!(end, Some(SessionEnd::Signaled(Signal::Number(9))));
+        assert_eq!(
+            session.state(),
+            SessionState::Ended(SessionEnd::Signaled(Signal::Number(9)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_pty_shuts_down_when_receiver_dropped_while_idle() {
+        let (session, rx) = spawn_pty("direct-drop", sh("exec sleep 30"));
+        assert!(matches!(session.state(), SessionState::Running));
         std::thread::sleep(std::time::Duration::from_millis(30));
-        drop(out_rx);
-        // Once the forwarder wakes and returns, it drops `src_rx`, closing `src_tx`.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while !src_tx.is_closed() && std::time::Instant::now() < deadline {
+        drop(rx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.state().is_final() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(
-            src_tx.is_closed(),
-            "forwarder thread must exit when consumer drops receiver while idle"
+        assert_eq!(
+            session.state(),
+            SessionState::Ended(SessionEnd::ClosedLocally),
+            "PTY must shut down cleanly when consumer drops receiver while idle"
         );
     }
 

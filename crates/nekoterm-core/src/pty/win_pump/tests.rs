@@ -628,3 +628,75 @@ fn console_dimensions_are_clamped_to_the_console_range() {
     assert_eq!(console_dims(80, 24), (80, 24));
     assert_eq!(console_dims(u16::MAX, 40000), (i16::MAX, i16::MAX));
 }
+
+#[test]
+fn stream_event_sink_delivers_data_and_exit_and_closes_on_idle_drop() {
+    use crate::stream::{SessionEnd, SessionEvent};
+
+    let fake = Fake::new(CloseMode::Flush(vec![b"bye"]));
+    let (fr, fw) = (fake.clone(), fake.clone());
+    let (out_tx, mut rx) = mpsc::channel(crate::stream::OUT_CHANNEL);
+    let engine = start_with_sink(
+        "test-stream",
+        FakeOs(fake.clone()),
+        4242,
+        FakePcon(fake.clone()),
+        move |b| fr.read(b),
+        move |d| {
+            lock(&fw.input).extend_from_slice(d);
+            Ok(d.len())
+        },
+        TIMING,
+        &os_thread,
+        EventSink::Stream(out_tx),
+    )
+    .expect("start_with_sink");
+
+    fake.feed(b"hello");
+    fake.set_exit(7);
+
+    let mut data = Vec::new();
+    let mut end = None;
+    let deadline = Instant::now() + LONG;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(SessionEvent::Data(b)) => data.extend_from_slice(&b),
+            Ok(SessionEvent::End(e)) => {
+                assert!(end.is_none(), "duplicate End event");
+                end = Some(e);
+            }
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
+        }
+    }
+    assert_eq!(data, b"hellobye");
+    assert_eq!(end, Some(SessionEnd::Exited(7)));
+    assert_eq!(engine.state(), State::Exited(7));
+
+    // Receiver drop while idle closes cleanly through EventSink::Stream.
+    let fake2 = Fake::new(CloseMode::Flush(vec![]));
+    *lock(&fake2.exit_on_close) = Some(0);
+    let (fr2, fw2) = (fake2.clone(), fake2.clone());
+    let (out_tx2, rx2) = mpsc::channel(crate::stream::OUT_CHANNEL);
+    let engine2 = start_with_sink(
+        "test-stream-drop",
+        FakeOs(fake2.clone()),
+        4243,
+        FakePcon(fake2.clone()),
+        move |b| fr2.read(b),
+        move |d| {
+            lock(&fw2.input).extend_from_slice(d);
+            Ok(d.len())
+        },
+        TIMING,
+        &os_thread,
+        EventSink::Stream(out_tx2),
+    )
+    .expect("start_with_sink drop");
+    drop(rx2);
+    until("closed via EventSink::Stream", || {
+        engine2.state() == State::Closed
+    });
+    assert_eq!(fake2.closes.load(Ordering::SeqCst), 1);
+}
