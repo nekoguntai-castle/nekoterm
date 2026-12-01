@@ -31,9 +31,9 @@ installer or the user starts it with a console attached; the link form needs no 
 one argument (`%1`); a link that contains `"` is a refused link, as on every platform. The hand-over to a running window
 is the single-instance channel (`single_instance/windows.rs`, unchanged).
 
-## macOS (not implemented)
+## macOS
 
-In the bundle's `Info.plist`:
+`packaging/macos/Info.plist.in` declares the `ssh` and `telnet` URL schemes in the bundle's `Info.plist`:
 
 ```xml
 <key>CFBundleURLTypes</key>
