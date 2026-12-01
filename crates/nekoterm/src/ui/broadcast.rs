@@ -276,7 +276,7 @@ pub fn reconcile_workspace<S>(
     eligible: &[PaneId],
     check_tab: bool,
 ) -> Option<Ended> {
-    let live: Vec<PaneId> = ws.tabs.iter().flat_map(|t| t.layout.leaves()).collect();
+    let live: Vec<PaneId> = ws.tabs.iter().flat_map(|t| t.all_panes()).collect();
     let shown = if check_tab {
         ws.tabs.get(ws.active).map(|t| t.id)
     } else {
@@ -716,11 +716,7 @@ mod tests {
             }
         }
         fn everyone(&self) -> Vec<PaneId> {
-            self.ws
-                .tabs
-                .iter()
-                .flat_map(|t| t.layout.leaves())
-                .collect()
+            self.ws.tabs.iter().flat_map(|t| t.all_panes()).collect()
         }
         fn rec(&mut self, check_tab: bool) -> Option<Ended> {
             let e = self.everyone();
@@ -750,7 +746,7 @@ mod tests {
                 .ws
                 .tabs
                 .get(self.ws.active)
-                .map(|t| (t.id, t.layout.leaves()))
+                .map(|t| (t.id, t.all_panes()))
                 .unwrap_or_default();
             let all = self.everyone();
             self.b.toggle(scope, tab, &shown, &all, &all)
@@ -792,7 +788,7 @@ mod tests {
         let late = s.split(a_tab[1]).unwrap();
         assert_eq!(s.b.members(), &a_tab[..]);
         // The background tab before it closes (its shell exited): the active index shifts.
-        let b_pane = s.ws.tabs[0].layout.first_leaf();
+        let b_pane = s.ws.tabs[0].all_panes()[0];
         s.close(b_pane);
         assert!(s.b.is_on(), "an unrelated background tab closed");
         assert_eq!(s.b.members(), &a_tab[..]);

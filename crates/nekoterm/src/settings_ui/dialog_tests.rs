@@ -186,3 +186,29 @@ fn resetting_toolbar_setting_prunes_stale_binding_trust_records(cx: &mut TestApp
         );
     });
 }
+
+#[gpui::test]
+fn unfocused_pane_dim_row_appears_in_terminal_settings(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+    let row = format!("setting-row:{}", crate::ui::tiles::UNFOCUSED_DIM_KEY);
+    let row: &'static str = Box::leak(row.into_boxed_str());
+    let mut seen = cx.debug_bounds(row).is_some();
+    for step in 1..40 {
+        if seen {
+            break;
+        }
+        dialog.update(cx, |d, _| {
+            d.scroll
+                .set_offset(gpui::point(px(0.0), px(-60.0 * step as f32)))
+        });
+        redraw(cx);
+        seen = cx.debug_bounds(row).is_some();
+    }
+    assert!(
+        seen,
+        "ui.unfocused_pane_dim row must render on Terminal page"
+    );
+    dialog.read_with(cx, |d, _| {
+        assert_eq!(crate::ui::tiles::unfocused_dim_percent(&d.s), 0);
+    });
+}

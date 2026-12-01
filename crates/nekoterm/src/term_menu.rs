@@ -94,6 +94,8 @@ pub struct MenuState {
     pub panes: usize,
     /// The tab shows one pane zoomed.
     pub zoomed: bool,
+    /// The pane is currently floating above the tiled layout.
+    pub floating: bool,
     /// The chords shown next to the pane entries (the user's own bindings).
     pub keys: PaneKeys,
 }
@@ -102,6 +104,7 @@ pub struct MenuState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneKeys {
     pub zoom: Option<String>,
+    pub float_pane: Option<String>,
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
     pub find: Option<String>,
@@ -123,6 +126,7 @@ pub enum Cmd {
     SplitRight,
     SplitDown,
     ZoomPane,
+    FloatPane,
     ClosePane,
     OpenFiles,
     CopyLastOutput,
@@ -141,6 +145,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("split_right", Cmd::SplitRight),
     ("split_down", Cmd::SplitDown),
     ("zoom_pane", Cmd::ZoomPane),
+    ("float_pane", Cmd::FloatPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
     ("copy_last_output", Cmd::CopyLastOutput),
@@ -208,6 +213,16 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             }
             v.push(z);
         }
+        let float_label = if st.floating {
+            "Dock pane"
+        } else {
+            "Float pane"
+        };
+        let mut fl = MenuItem::new("float_pane", float_label);
+        if let Some(k) = &st.keys.float_pane {
+            fl = fl.shortcut(k.clone());
+        }
+        v.push(fl);
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
         }
@@ -472,6 +487,7 @@ mod tests {
             same_host: false,
             panes: 1,
             zoomed: false,
+            floating: false,
             keys: PaneKeys::default(),
         }
     }
@@ -550,6 +566,7 @@ mod tests {
                 "find",
                 "split_right",
                 "split_down",
+                "float_pane",
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
@@ -564,6 +581,7 @@ mod tests {
                 "find",
                 "split_right",
                 "split_down",
+                "float_pane",
                 "open_files",
                 "copy_last_output",
                 "previous_prompt",
@@ -600,6 +618,18 @@ mod tests {
         assert_eq!(z.shortcut.as_deref(), Some("Ctrl+Shift+Z"));
         let u = entry(&multi(3, true), "zoom_pane").expect("unzoom");
         assert_eq!(u.label, "Unzoom pane");
+    }
+
+    #[test]
+    fn float_is_offered_and_toggles_between_float_and_dock() {
+        let mut s = multi(1, false);
+        s.keys.float_pane = Some("Ctrl+Alt+F".into());
+        let f = entry(&s, "float_pane").expect("float");
+        assert_eq!(f.label, "Float pane");
+        assert_eq!(f.shortcut.as_deref(), Some("Ctrl+Alt+F"));
+        s.floating = true;
+        let d = entry(&s, "float_pane").expect("dock");
+        assert_eq!(d.label, "Dock pane");
     }
 
     #[test]

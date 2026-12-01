@@ -1092,6 +1092,15 @@ static REGISTRY: &[SettingInfo] = &[
         "a new local tab or split starts in the directory the active local pane is in, as the operating system reports it (Linux today; elsewhere the default directory). Absent means on",
     ),
     row(
+        "ui.unfocused_pane_dim",
+        Kind::Int { min: 0, max: 50 },
+        DefaultValue::Absent(&DefaultValue::Int(0)),
+        Some(Page::Terminal),
+        "Unfocused pane dimming",
+        "Dim unfocused panes when a tab has two or more panes (0% turns dimming off; capped at 50% so dimmed panes stay readable)",
+    )
+    .keywords(&["dim", "unfocused", "inactive", "pane", "split", "fade"]),
+    row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),

@@ -2,9 +2,11 @@
 //! tab), the hooks the strip uses for dragging a tab (`ui/tab_drag.rs`), and the move itself.
 
 use super::*;
-use crate::ui::dock::Docked;
+use crate::ui::arrange::ArrangeMode;
+use crate::ui::dock::{Docked, PaneDropZone};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
-use crate::ui::tab_drag::{self, DropTarget, TabHooks};
+use crate::ui::panes::PaneMoveResult;
+use crate::ui::tab_drag::{self, DropTarget, PaneDropTarget, TabHooks};
 use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
 use gpui::Point;
@@ -38,6 +40,25 @@ pub(super) enum TabDragHover {
     },
 }
 
+/// What a dragged pane header is currently hovering over: another tab in the strip, the `+`
+/// button, or one of the 5 drop zones on a pane in the active tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaneDragHover {
+    Tab {
+        pane: PaneId,
+        tab_id: u64,
+    },
+    NewTab {
+        pane: PaneId,
+    },
+    Pane {
+        src: PaneId,
+        dst: PaneId,
+        zone: PaneDropZone,
+        allowed: bool,
+    },
+}
+
 /// The strip slot hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
 fn strip_drop_slot(hover: Option<TabDragHover>, id: u64) -> Option<usize> {
     match hover {
@@ -65,6 +86,12 @@ fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
         MenuItem::new("move_right", "Move tab right")
             .shortcut("Ctrl+Alt+PageDown")
             .enabled(tab_drag::step(idx, true, len).is_some()),
+        MenuItem::new("arrange_columns", "Arrange: Even columns").separator(),
+        MenuItem::new("arrange_rows", "Arrange: Even rows"),
+        MenuItem::new("arrange_grid", "Arrange: Grid"),
+        MenuItem::new("arrange_main_stack", "Arrange: Main + stack"),
+        MenuItem::new("arrange_cascade", "Arrange: Cascade"),
+        MenuItem::new("arrange_tile", "Arrange: Tile all"),
         MenuItem::new("rename", "Rename tab").separator(),
         MenuItem::new("close", "Close tab"),
     ]
@@ -81,6 +108,7 @@ impl Root {
         // the strip, Escape) leaves it behind and it is never drawn nor used.
         if !cx.has_active_drag() {
             self.tab_drag_hover = None;
+            self.pane_drag_hover = None;
         }
         let indicator = match self.tab_drag_hover {
             Some(TabDragHover::Strip { tab_id, slot }) => {
@@ -96,8 +124,34 @@ impl Root {
             }) => Some((pane, dir, allowed)),
             _ => None,
         };
+        let pane_tab_highlight = match self.pane_drag_hover {
+            Some(PaneDragHover::Tab { pane, tab_id })
+                if self.ws.tab_index_of(pane) != self.ws.tab_index_by_id(tab_id) =>
+            {
+                Some(tab_id)
+            }
+            _ => None,
+        };
+        let pane_new_highlight = match self.pane_drag_hover {
+            Some(PaneDragHover::NewTab { pane }) => self
+                .ws
+                .tab_index_of(pane)
+                .and_then(|i| self.ws.tabs.get(i))
+                .is_some_and(|t| t.pane_count() >= 2),
+            _ => false,
+        };
+        let pane_drop = match self.pane_drag_hover {
+            Some(PaneDragHover::Pane {
+                dst, zone, allowed, ..
+            }) => Some((dst, zone, allowed)),
+            _ => None,
+        };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, c, d) = (
+        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d) = (
+            cx.entity(),
+            cx.entity(),
+            cx.entity(),
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -107,6 +161,9 @@ impl Root {
         TabHooks {
             indicator,
             dock,
+            pane_tab_highlight,
+            pane_new_highlight,
+            pane_drop,
             content,
             numbers: tab_number::enabled(&self.settings),
             titlebar,
@@ -138,6 +195,39 @@ impl Root {
             }),
             on_dock_drop: Rc::new(move |id, window, cx| {
                 b_dock.update(cx, |r, cx| r.drop_on_dock(id, window, cx))
+            }),
+            on_pane_hover: Rc::new(move |pane, target, window, cx| {
+                p_hover.update(cx, |r, cx| {
+                    let next = match target {
+                        Some(PaneDropTarget::Tab(tab_id)) => {
+                            Some(PaneDragHover::Tab { pane, tab_id })
+                        }
+                        Some(PaneDropTarget::NewTab) => Some(PaneDragHover::NewTab { pane }),
+                        Some(PaneDropTarget::Pane { pane: dst, zone }) => {
+                            let allowed = r.pane_drag_allowed(pane, dst, zone, window, cx);
+                            Some(PaneDragHover::Pane {
+                                src: pane,
+                                dst,
+                                zone,
+                                allowed,
+                            })
+                        }
+                        None => None,
+                    };
+                    if r.pane_drag_hover != next {
+                        r.pane_drag_hover = next;
+                        cx.notify();
+                    }
+                })
+            }),
+            on_pane_tab_drop: Rc::new(move |pane, tab_id, window, cx| {
+                p_tab.update(cx, |r, cx| r.drop_pane_on_tab(pane, tab_id, window, cx))
+            }),
+            on_pane_new_drop: Rc::new(move |pane, window, cx| {
+                p_new.update(cx, |r, cx| r.drop_pane_on_new_tab(pane, window, cx))
+            }),
+            on_pane_dock_drop: Rc::new(move |pane, window, cx| {
+                p_dock.update(cx, |r, cx| r.drop_pane_on_pane(pane, window, cx))
             }),
             on_rename: Rc::new(move |id, window, cx| {
                 d.update(cx, |r, cx| {
@@ -180,15 +270,118 @@ impl Root {
         cx.notify();
     }
 
-    /// The strip a marked pane gets above it once its tab is split, for every pane: what a dock
-    /// must leave room for (`ui/mark_bar.rs`).
-    fn dock_headers(&self, cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
+    fn finish_pane_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.intent = Some(Intent::ActivePane);
+        self.sync_pane_visibility(cx);
+        self.broadcast_reconcile(true, cx);
+        self.apply_sizes(window, cx);
+        self.apply_to_panes(window, cx);
+        self.refresh_titles(window, cx);
+    }
+
+    fn pane_drag_allowed(
+        &self,
+        src: PaneId,
+        dst: PaneId,
+        zone: PaneDropZone,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        if src == dst {
+            return false;
+        }
+        match zone {
+            PaneDropZone::Center => true,
+            PaneDropZone::Side(dir) => {
+                let heads = self.dock_headers(cx);
+                let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+                self.ws
+                    .move_pane_refusal(src, dst, dir, self.tile_box(window), &header)
+                    .is_none()
+            }
+        }
+    }
+
+    pub(super) fn drop_pane_on_tab(
+        &mut self,
+        pane: PaneId,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_drag_hover = None;
+        self.float_drag = None;
+        self.snap_preview = None;
+        if self.ws.move_pane_to_tab(pane, tab_id) {
+            self.finish_pane_move(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn drop_pane_on_new_tab(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_drag_hover = None;
+        self.float_drag = None;
+        self.snap_preview = None;
+        let title = self
+            .ws
+            .pane(pane)
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| "Shell".into());
+        let id = self.next_id;
+        if self.ws.detach_pane_to_new_tab(pane, id, title).is_some() {
+            self.next_id += 1;
+            self.finish_pane_move(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn drop_pane_on_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PaneDragHover::Pane { src, dst, zone, .. }) = self.pane_drag_hover.take() else {
+            cx.notify();
+            return;
+        };
+        if src != pane {
+            cx.notify();
+            return;
+        }
+        match zone {
+            PaneDropZone::Center => {
+                if self.ws.swap_panes(src, dst) {
+                    self.finish_pane_move(window, cx);
+                }
+            }
+            PaneDropZone::Side(dir) => {
+                let area = self.tile_box(window);
+                let heads = self.dock_headers(cx);
+                let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+                match self
+                    .ws
+                    .move_pane_to_split_checked(src, dst, dir, area, &header)
+                {
+                    PaneMoveResult::Done => self.finish_pane_move(window, cx),
+                    PaneMoveResult::NoRoom => self.toast(
+                        ToastLevel::Info,
+                        "There is not enough room to move this pane here.".into(),
+                        cx,
+                    ),
+                    PaneMoveResult::SamePane | PaneMoveResult::Gone => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The strip a pane gets above it once its tab is split, for every pane: what a dock or pane
+    /// split must leave room for (`ui/mark_bar.rs`).
+    fn dock_headers(&self, _cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
         self.ws
             .panes()
-            .map(|(id, _)| {
-                let shown = self.pane_marking(id, cx).0.is_shown();
-                (id, crate::ui::mark_bar::header_height(true, shown))
-            })
+            .map(|(id, _)| (id, crate::ui::mark_bar::PANE_HEADER_HEIGHT))
             .collect()
     }
 
@@ -424,6 +617,12 @@ impl Root {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
+            "arrange_columns" => self.arrange_tab(idx, ArrangeMode::EvenColumns, window, cx),
+            "arrange_rows" => self.arrange_tab(idx, ArrangeMode::EvenRows, window, cx),
+            "arrange_grid" => self.arrange_tab(idx, ArrangeMode::Grid, window, cx),
+            "arrange_main_stack" => self.arrange_tab(idx, ArrangeMode::MainStack, window, cx),
+            "arrange_cascade" => self.arrange_tab(idx, ArrangeMode::Cascade, window, cx),
+            "arrange_tile" => self.arrange_tab(idx, ArrangeMode::Tile, window, cx),
             "rename" => self.rename_tab_prompt(idx, window, cx),
             "close" => self.request_close_tab(idx, window, cx),
             _ => {}
@@ -438,16 +637,42 @@ mod tests {
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
         let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true]);
-        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true]);
-        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true]);
-        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true]);
+        assert_eq!(
+            on(&menu_items(0, 3)),
+            [false, true, true, true, true, true, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(1, 3)),
+            [true, true, true, true, true, true, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(2, 3)),
+            [true, false, true, true, true, true, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(0, 1)),
+            [false, false, true, true, true, true, true, true, true, true]
+        );
     }
 
     #[test]
     fn the_menu_offers_rename_before_close() {
         let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
-        assert_eq!(ids, ["move_left", "move_right", "rename", "close"]);
+        assert_eq!(
+            ids,
+            [
+                "move_left",
+                "move_right",
+                "arrange_columns",
+                "arrange_rows",
+                "arrange_grid",
+                "arrange_main_stack",
+                "arrange_cascade",
+                "arrange_tile",
+                "rename",
+                "close",
+            ]
+        );
     }
 
     #[test]
