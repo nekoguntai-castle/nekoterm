@@ -60,7 +60,7 @@
 //!     hanging; the console is closed after the pipe ends are dropped (read end first).
 
 use super::win_pump::{self, Engine, Os, ReadStep, Timing, console_dims};
-use super::{Event, SpawnOptions, State, clamp_size};
+use super::{Event, EventSink, OUT_CHANNEL, SpawnOptions, State, clamp_size};
 use super::{pe_machine, win_cmdline};
 use crate::spec::SpawnSpec;
 use bytes::{Bytes, BytesMut};
@@ -606,8 +606,33 @@ impl Session {
     pub fn spawn_with(
         name: &str,
         spec: SpawnSpec,
-        _opts: SpawnOptions,
+        opts: SpawnOptions,
     ) -> Result<(Session, mpsc::Receiver<Event>), String> {
+        let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
+        let session = Self::spawn_inner(name, spec, opts, EventSink::Pty(out_tx))?;
+        Ok((session, out_rx))
+    }
+
+    pub(crate) fn spawn_stream(
+        name: &str,
+        spec: SpawnSpec,
+    ) -> Result<(Session, mpsc::Receiver<crate::stream::SessionEvent>), String> {
+        let (out_tx, out_rx) = mpsc::channel(crate::stream::OUT_CHANNEL);
+        let session = Self::spawn_inner(
+            name,
+            spec,
+            SpawnOptions::default(),
+            EventSink::Stream(out_tx),
+        )?;
+        Ok((session, out_rx))
+    }
+
+    fn spawn_inner(
+        name: &str,
+        spec: SpawnSpec,
+        _opts: SpawnOptions,
+        out_tx: EventSink,
+    ) -> Result<Session, String> {
         let (cols, rows) = clamp_size(spec.cols, spec.rows);
         let (x, y) = console_dims(cols, rows);
         let size = COORD { X: x, Y: y };
@@ -664,7 +689,7 @@ impl Session {
                 Ok(n as usize)
             }
         };
-        let (engine, rx) = win_pump::start(
+        let engine = win_pump::start_with_sink(
             name,
             WinOs { process, job },
             pid,
@@ -673,16 +698,14 @@ impl Session {
             write,
             Timing::DEFAULT,
             &win_pump::os_thread,
+            out_tx,
         )?;
         let input_tx = engine.input_tx.clone();
-        Ok((
-            Session {
-                engine,
-                source,
-                input_tx,
-            },
-            rx,
-        ))
+        Ok(Session {
+            engine,
+            source,
+            input_tx,
+        })
     }
 
     /// Process id of the child.

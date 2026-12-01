@@ -19,7 +19,10 @@ mod tests;
 pub use self::row::Row;
 use self::storage::Storage;
 
-pub trait GridCell: Sized {
+pub trait GridCell: Sized + 'static {
+    /// NekoTerm patch: static default cell for transparent out-of-bounds reads on compacted rows.
+    fn default_cell() -> &'static Self;
+
     /// Check if the cell contains any content.
     fn is_empty(&self) -> bool;
 
@@ -173,6 +176,20 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         self.epoch
     }
 
+    /// NekoTerm patch: compact trailing default cells in scrollback history rows and trim excess
+    /// unused storage cache rows. Returns approximate heap bytes freed.
+    pub fn compact_scrollback(&mut self) -> usize {
+        const KEEP_CACHE_ROWS: usize = 64;
+
+        let mut freed = 0usize;
+        let history = self.history_size() as i32;
+        for line in (-history..0).map(Line::from) {
+            freed += self.raw[line].compact();
+        }
+        freed += self.raw.trim_unused_cache(KEEP_CACHE_ROWS);
+        freed
+    }
+
     /// Update the size of the scrollback history.
     pub fn update_history(&mut self, history_size: usize) {
         let current_history_size = self.history_size();
@@ -246,9 +263,10 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             // Rotate the entire line buffer downward.
             self.raw.rotate_down(positions);
 
-            // Ensure all new lines are fully cleared.
+            // Ensure all new lines are fully cleared (and re-expanded if a compacted cache row
+            // rotated into the visible viewport after `update_history(0)`).
             for i in (0..positions).map(Line::from) {
-                self.raw[i].reset(&self.cursor.template);
+                self.raw[i].reset_to_len(self.columns, &self.cursor.template);
             }
 
             // Swap the fixed lines at the top back into position.
@@ -324,9 +342,10 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             }
         }
 
-        // Ensure all new lines are fully cleared.
+        // Ensure all new lines are fully cleared (and re-expanded if a compacted history row
+        // wrapped around into the visible viewport).
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
-            self.raw[i].reset(&self.cursor.template);
+            self.raw[i].reset_to_len(self.columns, &self.cursor.template);
         }
     }
 
@@ -377,7 +396,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
     }
 }
 
-impl<T> Grid<T> {
+impl<T: GridCell> Grid<T> {
     /// Reset a visible region within the grid.
     pub fn reset_region<D, R: RangeBounds<Line>>(&mut self, bounds: R)
     where
@@ -465,7 +484,7 @@ impl<T> Grid<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq for Grid<T> {
+impl<T: PartialEq + GridCell> PartialEq for Grid<T> {
     fn eq(&self, other: &Self) -> bool {
         // Compare struct fields and check result of grid comparison.
         self.raw.eq(&other.raw)
@@ -491,7 +510,7 @@ impl<T> IndexMut<Line> for Grid<T> {
     }
 }
 
-impl<T> Index<Point> for Grid<T> {
+impl<T: GridCell> Index<Point> for Grid<T> {
     type Output = T;
 
     #[inline]
@@ -500,7 +519,7 @@ impl<T> Index<Point> for Grid<T> {
     }
 }
 
-impl<T> IndexMut<Point> for Grid<T> {
+impl<T: GridCell> IndexMut<Point> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, point: Point) -> &mut T {
         &mut self[point.line][point.column]
@@ -602,7 +621,7 @@ pub struct GridIterator<'a, T> {
     end: Point,
 }
 
-impl<'a, T> GridIterator<'a, T> {
+impl<'a, T: GridCell> GridIterator<'a, T> {
     /// Current iterator position.
     pub fn point(&self) -> Point {
         self.point
@@ -614,7 +633,7 @@ impl<'a, T> GridIterator<'a, T> {
     }
 }
 
-impl<'a, T> Iterator for GridIterator<'a, T> {
+impl<'a, T: GridCell> Iterator for GridIterator<'a, T> {
     type Item = Indexed<&'a T>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -658,7 +677,7 @@ pub trait BidirectionalIterator: Iterator {
     fn prev(&mut self) -> Option<Self::Item>;
 }
 
-impl<T> BidirectionalIterator for GridIterator<'_, T> {
+impl<T: GridCell> BidirectionalIterator for GridIterator<'_, T> {
     fn prev(&mut self) -> Option<Self::Item> {
         let topmost_line = self.grid.topmost_line();
         let last_column = self.grid.last_column();

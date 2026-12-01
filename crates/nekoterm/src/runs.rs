@@ -28,7 +28,7 @@ pub struct TextStyle {
 
 /// One grid cell as the renderer sees it, after colours were resolved and
 /// inverse / selection / cursor were applied.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellView {
     pub ch: char,
     /// Columns occupied: 1, 2 for a wide character, 0 for the spacer cell that
