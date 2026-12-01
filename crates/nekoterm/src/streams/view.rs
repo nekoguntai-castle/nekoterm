@@ -13,7 +13,7 @@
 //! automation finishes and when the tab goes away.
 
 use super::adapter::{self, Flavour};
-use super::plan::{self, StreamKind, StreamPlan};
+use super::plan::{self, StreamKind, StreamPlan, StreamTarget};
 use super::status::{StreamStatus, login_text, status_text};
 use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
@@ -138,7 +138,9 @@ pub struct StreamView {
     _obs: Option<Subscription>,
     focus: FocusHandle,
     ended: Option<SessionEnd>,
-    status: StreamStatus,
+    /// Last login-automation state notified to the user (the live connection status itself is read
+    /// directly from `shared.stream` so `on_end` and drawing never observe a stale cached copy).
+    last_login: Option<LoginState>,
     established: bool,
     notices: Vec<String>,
     popover: Option<Popover>,
@@ -227,7 +229,7 @@ impl StreamView {
             _obs: None,
             focus: cx.focus_handle(),
             ended: None,
-            status: StreamStatus::default(),
+            last_login: None,
             established: false,
             popover: None,
             dialog_focus: cx.focus_handle(),
@@ -274,30 +276,34 @@ impl StreamView {
     pub fn title(&self, cx: &App) -> String {
         match &self.term {
             Some(t) => t.read(cx).title.clone(),
-            None => crate::ui::display::title_text(&self.plan.label, self.plan.kind.label()),
+            None => crate::ui::display::title_text(&self.plan.label, self.plan.kind().label()),
         }
     }
 
-    /// The pane is at its terminal: the session is up and no login automation or dead link is in
-    /// the way (`status::at_terminal`). Read from the live shared status of the session, the same
-    /// source the input gate uses, not from the copy the view keeps for drawing (which can be a
-    /// frame behind).
-    pub fn at_terminal(&self, cx: &App) -> bool {
-        if self.ended.is_some() {
-            return false;
-        }
+    /// The authoritative connection status read directly from the session's shared state.
+    fn live_status(&self, cx: &App) -> StreamStatus {
         let Some(shared) = self
             .term
             .as_ref()
             .and_then(|t| t.read(cx).terminal().map(|t| t.shared.clone()))
         else {
-            return false;
+            return StreamStatus::default();
         };
-        let st = shared
+        shared
             .stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .clone()
+    }
+
+    /// The pane is at its terminal: the session is up and no login automation or dead link is in
+    /// the way (`status::at_terminal`). Read from the live shared status of the session, the same
+    /// source the input gate uses.
+    pub fn at_terminal(&self, cx: &App) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let st = self.live_status(cx);
         super::status::at_terminal(&st, self.plan.has_login_automation())
     }
 
@@ -435,13 +441,13 @@ impl StreamView {
     }
 
     pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
-        if self.plan.kind == StreamKind::Telnet {
+        if self.plan.kind() == StreamKind::Telnet {
             self.toggle_popover(Popover::Details, cx);
         }
     }
 
     pub fn toggle_baud_menu(&mut self, cx: &mut Context<Self>) {
-        if self.plan.kind == StreamKind::Serial && self.ended.is_none() {
+        if self.plan.kind() == StreamKind::Serial && self.ended.is_none() {
             self.toggle_popover(Popover::Baud, cx);
         }
     }
@@ -475,13 +481,13 @@ impl StreamView {
         // The banner's question ends with the down period.
         self.down_q.set(None);
         self.banner_aside = false;
-        self.status = StreamStatus::default();
+        self.last_login = None;
         self.established = false;
         self.popover = None;
         self.retry_at = None;
         self.restart_guard.new_attempt();
-        self.resends_password = self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some())
-            && self.plan.password.is_some();
+        self.resends_password =
+            self.plan.telnet().is_some_and(|t| t.login.is_some()) && self.plan.password().is_some();
         let content = self.content_size(window, cx);
         let (cols, rows) = estimate_grid_for(
             window,
@@ -489,36 +495,26 @@ impl StreamView {
             self.settings.font_size,
             content,
         );
-        let (pair, flavour) = match self.plan.kind {
-            StreamKind::Telnet => match (
-                &self.plan.telnet,
-                plan::telnet_options(&self.plan, cols, rows),
-            ) {
-                (Some(t), Some(opts)) => (
-                    nekoterm_core::stream::connect_telnet(&t.host, t.port, opts),
-                    Flavour::Telnet,
-                ),
-                _ => (
-                    nekoterm_core::stream::failed(
-                        nekoterm_core::stream::SessionKind::Telnet,
-                        "this bookmark has no telnet settings",
+        let (pair, flavour) = match &self.plan.target {
+            StreamTarget::Telnet { session: t, .. } => {
+                match plan::telnet_options(&self.plan, cols, rows) {
+                    Some(opts) => (
+                        nekoterm_core::stream::connect_telnet(&t.host, t.port, opts),
+                        Flavour::Telnet,
                     ),
-                    Flavour::Telnet,
-                ),
-            },
-            StreamKind::Serial => match &self.plan.serial {
-                Some(s) => (
-                    nekoterm_core::stream::open_serial(&s.port, plan::serial_options(s)),
-                    Flavour::Serial,
-                ),
-                None => (
-                    nekoterm_core::stream::failed(
-                        nekoterm_core::stream::SessionKind::Serial,
-                        "this bookmark has no serial settings",
+                    None => (
+                        nekoterm_core::stream::failed(
+                            nekoterm_core::stream::SessionKind::Telnet,
+                            "this bookmark has no telnet settings",
+                        ),
+                        Flavour::Telnet,
                     ),
-                    Flavour::Serial,
-                ),
-            },
+                }
+            }
+            StreamTarget::Serial(s) => (
+                nekoterm_core::stream::open_serial(&s.port, plan::serial_options(s)),
+                Flavour::Serial,
+            ),
         };
         let connected = match adapter::connected(pair.0, pair.1, flavour) {
             Ok(c) => c,
@@ -575,25 +571,25 @@ impl StreamView {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let was_login = self.status.login;
-        self.status = st;
-        if self.status.connected && !self.established {
+        let was_login = self.last_login;
+        self.last_login = st.login;
+        if st.was_connected() && !self.established {
             self.established = true;
             cx.emit(StreamEvent::Established);
         }
-        if self.status.login != was_login
+        if st.login != was_login
             && let Some(
                 l @ (LoginState::Cancelled
                 | LoginState::TimedOut
                 | LoginState::GaveUp
                 | LoginState::Refused),
-            ) = self.status.login
+            ) = st.login
         {
             let n = format!("Automatic login: {}.", login_text(l));
             self.note(n, true, cx);
         }
         // The automation is over: the saved password is not needed any more.
-        if self.status.login_finished() {
+        if st.login_finished() {
             self.plan.release_password();
         }
         cx.notify();
@@ -604,11 +600,17 @@ impl StreamView {
             return;
         }
         self.plan.release_password();
+        if self.popover == Some(Popover::Baud) {
+            self.popover = None;
+        }
         if end.is_clean() {
             cx.emit(StreamEvent::Close);
         }
+        // Read live status directly from `shared.stream`: `on_end` runs before `cx.observe`
+        // delivers `on_term_changed`.
+        let st = self.live_status(cx);
         // Back-off: an attempt that never connected makes the next one wait longer.
-        if self.status.connected {
+        if st.was_connected() {
             self.failures = 0;
         } else {
             self.failures = self.failures.saturating_add(1);
@@ -729,7 +731,7 @@ impl StreamView {
             b.downcast_ref::<nekoterm_core::serial::SerialSession>()
                 .map(|s| (s.dtr(), s.rts(), s.baud_rate()))
         });
-        let plan = self.plan.serial.as_ref();
+        let plan = self.plan.serial();
         let (dtr, rts, baud) = live.unwrap_or_else(|| {
             (
                 plan.and_then(|p| p.dtr),
@@ -765,7 +767,7 @@ impl StreamView {
 
     /// The next faster (`step` 1) or slower (-1) rate of the menu, from the rate in force.
     pub fn step_baud(&mut self, step: i32, cx: &mut Context<Self>) {
-        if self.plan.kind != StreamKind::Serial || self.ended.is_some() {
+        if self.plan.kind() != StreamKind::Serial || self.ended.is_some() {
             return;
         }
         let now = self.serial_lines(cx).2;
@@ -793,26 +795,26 @@ impl StreamView {
     }
 
     fn transport(&self) -> Transport {
-        match self.plan.kind {
+        match self.plan.kind() {
             StreamKind::Telnet => Transport::Telnet,
             StreamKind::Serial => Transport::Serial,
         }
     }
 
-    fn reason(&self) -> Option<Reason> {
+    fn reason(&self, cx: &App) -> Option<Reason> {
         let end = self.ended.as_ref()?;
         Some(Reason::from_end(
             self.transport(),
             end,
-            self.status.connected,
+            self.live_status(cx).was_connected(),
         ))
     }
 
     fn form_kind(&self) -> FormKind {
-        match self.plan.kind {
-            StreamKind::Serial => FormKind::Serial,
-            StreamKind::Telnet => FormKind::Telnet {
-                has_user: self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some()),
+        match &self.plan.target {
+            StreamTarget::Serial(_) => FormKind::Serial,
+            StreamTarget::Telnet { session, .. } => FormKind::Telnet {
+                has_user: session.login.is_some(),
             },
         }
     }
@@ -903,14 +905,13 @@ impl StreamView {
         }
         self.banner_aside = false;
         let kind = self.form_kind();
-        let initial: Vec<String> = match (&self.plan.telnet, &self.plan.serial) {
-            (Some(t), _) => vec![
+        let initial: Vec<String> = match &self.plan.target {
+            StreamTarget::Telnet { session: t, .. } => vec![
                 t.host.clone(),
                 t.port.to_string(),
                 t.login_user().to_string(),
             ],
-            (_, Some(s)) => vec![s.port.clone()],
-            _ => Vec::new(),
+            StreamTarget::Serial(s) => vec![s.port.clone()],
         };
         self.edit = Some(EditForm::open(
             kind,
@@ -970,22 +971,27 @@ impl StreamView {
         }
         self.answered = self.banner_id();
         self.plan.release_password();
-        self.plan.password = None;
-        if let Some(tel) = self.plan.telnet.as_mut() {
-            tel.host = t.host;
-            tel.port = t.port;
-            if let Some(l) = tel.login.as_mut() {
-                l.username = t.user;
+        self.plan.set_password(None);
+        match &mut self.plan.target {
+            StreamTarget::Telnet { session: tel, .. } => {
+                tel.host = t.host;
+                tel.port = t.port;
+                if let Some(l) = tel.login.as_mut() {
+                    l.username = t.user;
+                }
             }
-        } else if let Some(s) = self.plan.serial.as_mut() {
-            s.port = t.host;
+            StreamTarget::Serial(s) => {
+                s.port = t.host;
+            }
         }
+        let host = self.plan.host();
+        self.plan.label = host.clone();
         self.edited = true;
         cx.emit(StreamEvent::TitleChanged);
         // The log of this attempt describes the edited target.
-        let host = self.plan.host();
         if let Some(l) = self.settings.log.as_mut() {
             l.host = host;
+            l.title = self.plan.label.clone();
         }
         self.start(window, cx);
     }
@@ -1000,9 +1006,10 @@ impl StreamView {
 
     fn banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.banner_shown();
+        let reason = self.reason(cx)?;
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
-        self.with_banner(|m| {
+        Some(self.with_banner(reason, |m| {
             crate::banner::down_banner(
                 &theme,
                 family,
@@ -1011,7 +1018,7 @@ impl StreamView {
                 cx,
                 |this: &mut StreamView, c, window, cx| this.on_banner_click(c, window, cx),
             )
-        })
+        }))
     }
 
     /// The banner is shown to the user again (moved into the window's dialog, or back from "not
@@ -1053,9 +1060,10 @@ impl StreamView {
 
     /// The banner as a question (`pane_question`): it fits when the pane below the bar is big
     /// enough for it.
-    pub fn question(&self, _cx: &App) -> Option<Question> {
+    pub fn question(&self, cx: &App) -> Option<Question> {
         let id = self.banner_id()?;
-        let shape = self.with_banner(|m| crate::banner::down_banner_shape(&m))?;
+        let reason = self.reason(cx)?;
+        let shape = self.with_banner(reason, |m| crate::banner::down_banner_shape(&m));
         let fits = self.pane_size.is_none_or(|s| {
             crate::pane_question::fits(
                 &shape,
@@ -1112,9 +1120,10 @@ impl StreamView {
             return None;
         }
         self.banner_shown();
+        let reason = self.reason(cx)?;
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
-        self.with_banner(|m| {
+        Some(self.with_banner(reason, |m| {
             crate::banner::down_banner_body(
                 &theme,
                 family,
@@ -1128,7 +1137,7 @@ impl StreamView {
                 },
             )
             .into_any_element()
-        })
+        }))
     }
 
     /// A key in the window's dialog for banner `id`: Esc goes back from the form, else sets the
@@ -1186,8 +1195,7 @@ impl StreamView {
     }
 
     /// What the banner shows, handed to `f` (the drawing or the fit rule).
-    fn with_banner<R>(&self, f: impl FnOnce(DownBanner<'_>) -> R) -> Option<R> {
-        let reason = self.reason()?;
+    fn with_banner<R>(&self, reason: Reason, f: impl FnOnce(DownBanner<'_>) -> R) -> R {
         let shown = reason.shown();
         let wait = self
             .retry_at
@@ -1208,14 +1216,13 @@ impl StreamView {
         {
             notes.push(disconnect::TOO_SOON.to_string());
         }
-        let reconnect_to = match (&self.plan.telnet, &self.plan.serial) {
-            (Some(t), _) => disconnect::target_label(&t.host, t.port),
-            (_, Some(s)) => disconnect::target_label(&s.port, 0),
-            _ => String::new(),
+        let reconnect_to = match &self.plan.target {
+            StreamTarget::Telnet { session: t, .. } => disconnect::target_label(&t.host, t.port),
+            StreamTarget::Serial(s) => disconnect::target_label(&s.port, 0),
         };
         let form = self.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.plan.bookmark_id.is_some(), self.plan.private);
-        Some(f(DownBanner {
+        f(DownBanner {
             shown: &shown,
             notes,
             reconnect_to,
@@ -1223,7 +1230,7 @@ impl StreamView {
             wait,
             form,
             hint,
-        }))
+        })
     }
 
     /// The compact mark in place of a banner the pane is too small for.
@@ -1297,15 +1304,16 @@ impl StreamView {
     }
 
     fn bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let serial = self.plan.kind == StreamKind::Serial;
+        let serial = self.plan.kind() == StreamKind::Serial;
         let live = self.ended.is_none();
+        let st = self.live_status(cx);
         let (dtr, rts, baud) = self.serial_lines(cx);
         let (dot, text) = match &self.ended {
-            Some(_) if self.status.connected => (pal.warn, "Disconnected".to_string()),
+            Some(_) if st.was_connected() => (pal.warn, "Disconnected".to_string()),
             Some(_) => (pal.danger, "Not connected".to_string()),
-            None if self.status.link_down => (pal.warn, status_text(&self.status, serial)),
-            None if self.status.connected => (pal.ok, status_text(&self.status, serial)),
-            None => (pal.text_dim, status_text(&self.status, serial)),
+            None if st.is_link_down() => (pal.warn, status_text(&st, serial)),
+            None if st.is_connected() => (pal.ok, status_text(&st, serial)),
+            None => (pal.text_dim, status_text(&st, serial)),
         };
         let mut left = div()
             .flex()
@@ -1507,7 +1515,8 @@ impl StreamView {
                         .text_color(hsla(pal.accent_fg))
                         .child("Telnet session"),
                 );
-                match &self.status.negotiated {
+                let st = self.live_status(cx);
+                match &st.negotiated {
                     Some(n) => {
                         col = col
                             .child(row(
@@ -1524,7 +1533,7 @@ impl StreamView {
                             .child(row("Window size (NAWS)", yes(n.naws)))
                             .child(row(
                                 "Terminal type",
-                                match (&self.plan.telnet, n.ttype) {
+                                match (self.plan.telnet(), n.ttype) {
                                     (Some(t), true) => format!("asked for, sent: {}", t.term),
                                     _ => "not asked for by the server".to_string(),
                                 },
@@ -1547,7 +1556,7 @@ impl StreamView {
                             .child(row("Echo", "local until the server takes over".to_string()))
                     }
                 }
-                if let Some(l) = self.status.login {
+                if let Some(l) = st.login {
                     col = col.child(row("Automatic login", login_text(l).to_string()));
                 }
             }

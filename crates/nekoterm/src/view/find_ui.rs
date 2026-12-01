@@ -214,7 +214,7 @@ impl TerminalView {
     /// the terminal's lock for [`find::SLICE`] at most. The view is not moved, except to the current
     /// match when `scroll` (once the search ends).
     pub(super) fn find_start(&mut self, scroll: bool, cx: &mut Context<Self>) {
-        let (Some(f), Some(t)) = (self.find.as_mut(), self.terminal.as_ref()) else {
+        let (Some(f), Some(t)) = (self.find.as_mut(), self.lifecycle.terminal()) else {
             return;
         };
         // Stamped first: whatever happens during the search, the next one is a gap away.
@@ -251,7 +251,7 @@ impl TerminalView {
 
     /// One more slice of the running search. `true` while there is more to do.
     fn find_slice(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some(f), Some(t)) = (self.find.as_mut(), self.terminal.as_ref()) else {
+        let (Some(f), Some(t)) = (self.find.as_mut(), self.lifecycle.terminal()) else {
             return false;
         };
         let done = {
@@ -273,8 +273,8 @@ impl TerminalView {
     /// end of the gap when it falls inside it), and never while one is going.
     pub(super) fn find_follow_output(&mut self, cx: &mut Context<Self>) {
         let Some(bytes) = self
-            .terminal
-            .as_ref()
+            .lifecycle
+            .terminal()
             .map(|t| t.shared.bytes.load(Ordering::Relaxed))
         else {
             return;
@@ -316,7 +316,7 @@ impl TerminalView {
 
     /// Bring the current match into view (centred when it was out of sight).
     fn find_scroll_to_current(&mut self) {
-        let (Some(f), Some(t)) = (self.find.as_ref(), self.terminal.as_ref()) else {
+        let (Some(f), Some(t)) = (self.find.as_ref(), self.lifecycle.terminal()) else {
             return;
         };
         let Some(span) = f.finder.current() else {

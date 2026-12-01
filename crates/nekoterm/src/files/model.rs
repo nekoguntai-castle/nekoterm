@@ -376,10 +376,17 @@ impl Listing {
         true
     }
 
+    /// True while a refresh or navigation is still buffering incoming rows behind the previous
+    /// folder's entries.
+    pub fn is_buffered(&self) -> bool {
+        self.incoming.is_some()
+    }
+
     /// Show what a refresh or a navigation has collected so far in place of the old rows: the
-    /// listing now streams into the view. False when stale or already live.
+    /// listing now streams into the view. False when stale, already live, or when nothing has
+    /// arrived yet (cancelling before the first batch leaves the current folder intact).
     pub fn promote(&mut self, gn: u64) -> bool {
-        if gn != self.generation || self.state != LoadState::Loading {
+        if gn != self.generation || self.state != LoadState::Loading || self.received == 0 {
             return false;
         }
         match self.incoming.take() {
@@ -392,8 +399,11 @@ impl Listing {
         }
     }
 
-    /// The user stopped the listing: keep what arrived.
+    /// The user stopped the listing: keep what arrived. False when stale (mutates nothing).
     pub fn stop(&mut self, gn: u64) -> bool {
+        if gn != self.generation || self.state != LoadState::Loading {
+            return false;
+        }
         self.stopped = true;
         self.finish(gn, self.rejected)
     }
@@ -423,7 +433,11 @@ impl Listing {
     }
 
     /// The listing stops here because [`MAX_LISTED`] was reached; what was received stays.
+    /// False when stale (mutates nothing).
     pub fn cut_off(&mut self, gn: u64) -> bool {
+        if gn != self.generation || self.state != LoadState::Loading {
+            return false;
+        }
         self.capped = true;
         self.finish(gn, self.rejected)
     }
@@ -1550,6 +1564,36 @@ mod tests {
         assert!(l.stopped);
         assert_eq!(l.state, LoadState::Done);
         assert!(!l.promote(g), "a stale generation promotes nothing");
+    }
+
+    #[test]
+    fn promote_before_first_batch_keeps_old_entries_and_stale_stop_cut_off_do_not_mutate() {
+        let mut l = Listing::default();
+        let g1 = l.begin(false);
+        l.batch(g1, vec![e("old", FileType::File, 1, 1)]);
+        l.finish(g1, 0);
+
+        let g2 = l.begin(true);
+        assert!(l.is_buffered());
+        assert!(
+            !l.promote(g2),
+            "no rows received yet: promote must not wipe existing entries"
+        );
+        assert_eq!(names(&l), ["old"]);
+
+        // Stale stop/cut_off for g1 must not flip stopped or capped while g2 is loading.
+        assert!(!l.stop(g1));
+        assert!(!l.stopped);
+        assert!(!l.cut_off(g1));
+        assert!(!l.capped);
+
+        l.abandon();
+        assert_eq!(names(&l), ["old"]);
+        // Calling stop/cut_off when no longer loading must not flip flags either.
+        assert!(!l.stop(g2));
+        assert!(!l.stopped);
+        assert!(!l.cut_off(g2));
+        assert!(!l.capped);
     }
 
     #[test]

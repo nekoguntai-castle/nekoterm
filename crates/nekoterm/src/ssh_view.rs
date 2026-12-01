@@ -2054,7 +2054,7 @@ impl SshView {
             self.bring_banner_back(cx);
             return;
         }
-        // The banner's letters, only while the session is down and the keyboard is in the panes.
+        // The banner's letters and Enter, only while the session is down and the keyboard is in the panes.
         let counts = if self.down() {
             self.press_gate(cx)
         } else {
@@ -2083,23 +2083,26 @@ impl SshView {
         }
         match (&self.state, ks.key.as_str()) {
             (State::Ended(_) | State::Failed(_), "enter")
-                if disconnect::enter_reconnects(
-                    "enter",
-                    m.shift,
-                    Mods {
-                        control: m.control,
-                        alt: m.alt,
-                        platform: m.platform,
-                    },
-                    ev.is_held,
-                ) =>
+                if accepts
+                    && disconnect::enter_reconnects(
+                        "enter",
+                        m.shift,
+                        Mods {
+                            control: m.control,
+                            alt: m.alt,
+                            platform: m.platform,
+                        },
+                        ev.is_held,
+                    ) =>
             {
                 cx.stop_propagation();
                 if counts && !self.reconnecting() {
                     self.request_reconnect(window, cx);
                 }
             }
-            (State::Connecting | State::Authenticating, "escape") if self.term.is_none() => {
+            (State::Connecting | State::Authenticating, "escape")
+                if accepts && self.term.is_none() && !m.control && !m.alt && !m.platform =>
+            {
                 cx.stop_propagation();
                 self.cancel_connect(cx);
             }
