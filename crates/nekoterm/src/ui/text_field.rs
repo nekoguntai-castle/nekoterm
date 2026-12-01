@@ -266,6 +266,7 @@ impl TextField {
 
     pub fn set_text(&mut self, t: &str, cx: &mut Context<Self>) {
         self.buf.set_text(t);
+        self.layout.lines.clear();
         self.scroll_x = px(0.0);
         cx.notify();
     }
@@ -280,12 +281,14 @@ impl TextField {
     pub fn take_text(&mut self, cx: &mut Context<Self>) -> String {
         let t = self.buf.text().to_string();
         self.buf.clear();
+        self.layout.lines.clear();
         cx.notify();
         t
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.buf.clear();
+        self.layout.lines.clear();
         cx.notify();
     }
 
@@ -297,12 +300,14 @@ impl TextField {
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
         self.masked = masked;
         self.buf.set_secret(masked);
+        self.layout.lines.clear();
         cx.notify();
     }
 
     /// Show a masked field's text (the user pressed "show").
     pub fn set_reveal(&mut self, reveal: bool, cx: &mut Context<Self>) {
         self.reveal = reveal;
+        self.layout.lines.clear();
         cx.notify();
     }
 
@@ -336,6 +341,7 @@ impl TextField {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.layout.lines.clear();
         cx.emit(FieldEvent::Changed);
         cx.notify();
     }
@@ -441,6 +447,9 @@ impl TextField {
         let Some((start, shaped)) = self.layout.lines.get(line) else {
             return self.buf.len();
         };
+        if *start > self.buf.len() || !self.buf.text().is_char_boundary(*start) {
+            return self.buf.len();
+        }
         let di = shaped.closest_index_for_x(display_x);
         let line_text_end = self.buf.line_end(*start);
         if self.shows_bullets() {
@@ -451,7 +460,13 @@ impl TextField {
                 .nth(n)
                 .map_or(line_text_end, |(i, _)| start + i)
         } else {
-            (start + di).min(line_text_end)
+            let raw = start.saturating_add(di).min(line_text_end);
+            // Snap to a valid char boundary so callers (`line_start`, `line_end`) never panic.
+            let mut off = raw;
+            while off > *start && !self.buf.text().is_char_boundary(off) {
+                off -= 1;
+            }
+            off
         }
     }
 
@@ -524,8 +539,9 @@ impl EntityInputHandler for TextField {
             return None;
         }
         let r = self.buf.range_from_utf16(&range);
-        *adjusted = Some(self.buf.range_to_utf16(&r));
-        Some(self.buf.text()[r].to_string())
+        let norm = r.start.min(r.end)..r.start.max(r.end);
+        *adjusted = Some(self.buf.range_to_utf16(&norm));
+        Some(self.buf.text()[norm].to_string())
     }
 
     fn selected_text_range(
@@ -578,11 +594,7 @@ impl EntityInputHandler for TextField {
             return;
         }
         let r = range.map(|r| self.buf.range_from_utf16(&r));
-        let s = sel.map(|s| {
-            let t = TextBuffer::with_text(false, new_text);
-            t.range_from_utf16(&s)
-        });
-        self.buf.ime_mark(r, new_text, s);
+        self.buf.ime_mark_utf16(r, new_text, sel);
         self.changed(cx);
     }
 
@@ -593,13 +605,19 @@ impl EntityInputHandler for TextField {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.masked {
+            return None;
+        }
         let r = self.buf.range_from_utf16(&range);
-        let (line, _) = self.buf.line_col(r.start);
+        let norm = r.start.min(r.end)..r.start.max(r.end);
+        let (line, _) = self.buf.line_col(norm.start);
         let (start, shaped) = self.layout.lines.get(line)?;
+        if *start > self.buf.len() || !self.buf.text().is_char_boundary(*start) {
+            return None;
+        }
         let to_disp = |off: usize| display_index(&self.buf, self.shows_bullets(), *start, off);
-        let x0 = shaped.x_for_index(to_disp(r.start)) - self.layout.scroll_x;
-        let x1 = shaped.x_for_index(to_disp(r.end.max(r.start)).min(shaped.len()))
-            - self.layout.scroll_x;
+        let x0 = shaped.x_for_index(to_disp(norm.start).min(shaped.len())) - self.layout.scroll_x;
+        let x1 = shaped.x_for_index(to_disp(norm.end).min(shaped.len())) - self.layout.scroll_x;
         let y = bounds.top()
             + self.layout.line_height * (line.saturating_sub(self.layout.first_line)) as f32;
         Some(Bounds::from_corners(

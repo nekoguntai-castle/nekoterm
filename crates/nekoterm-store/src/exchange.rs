@@ -620,9 +620,11 @@ impl Store {
                 let acc = accept_secrets(tx, &secrets, &p, true)?;
                 Ok((p.unbound, acc, p.bookmark_ids))
             })?;
+            let accepted_keys: Vec<SecretKey> =
+                accepted.items.iter().map(|(_, k)| k.clone()).collect();
             for k in &unbound {
-                if secrets.iter().any(|(sk, _, _)| sk == k) {
-                    continue; // the document brings its own value
+                if accepted_keys.contains(k) {
+                    continue; // the document brings an accepted replacement value
                 }
                 checked.insert(
                     k.clone(),
@@ -633,8 +635,6 @@ impl Store {
                     },
                 );
             }
-            let accepted_keys: Vec<SecretKey> =
-                accepted.items.iter().map(|(_, k)| k.clone()).collect();
             if !opts.dry_run {
                 for (i, key) in &accepted.items {
                     let step = store.get(key).and_then(|prev| {
@@ -653,11 +653,23 @@ impl Store {
         let result = {
             let run = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                 apply(tx, doc, opts, &mut report, &mut plan)?;
-                // Secrets bound to a destination the import changed: the vault rows were already
-                // deleted inside `apply`; the entries of an external store were read in phase 1.
+                let acc = accept_secrets(tx, &secrets, &plan, opts.secrets.is_some())?;
+                let now: Vec<SecretKey> = acc.items.iter().map(|(_, k)| k.clone()).collect();
+                if let Some((unbound, accepted_keys)) = &planned {
+                    if &plan.unbound != unbound || &now != accepted_keys {
+                        return Err(Error::ImportChanged);
+                    }
+                }
+                // Secrets bound to a destination the import changed: report dropped only when the
+                // import did not bring an accepted replacement for that key.
+                for k in &plan.vault_unbound {
+                    if !now.contains(k) {
+                        report.secrets_dropped.push(k.clone());
+                    }
+                }
                 for k in &plan.unbound {
-                    if secrets.iter().any(|(sk, _, _)| sk == k) {
-                        continue; // the document brings its own value
+                    if now.contains(k) {
+                        continue; // the document brings an accepted replacement value
                     }
                     let Some(store) = ext_store else {
                         continue;
@@ -666,13 +678,6 @@ impl Store {
                         Some(Checked::Present) => report.secrets_dropped.push(k.clone()),
                         Some(Checked::Failed(e)) => report.warnings.push(format!("could not check the {:?} store for old secrets: {e}; they will not be used", store.kind())),
                         Some(Checked::Absent) | None => {}
-                    }
-                }
-                let acc = accept_secrets(tx, &secrets, &plan, opts.secrets.is_some())?;
-                if let Some((unbound, accepted_keys)) = &planned {
-                    let now: Vec<SecretKey> = acc.items.iter().map(|(_, k)| k.clone()).collect();
-                    if &plan.unbound != unbound || &now != accepted_keys {
-                        return Err(Error::ImportChanged);
                     }
                 }
                 for (i, key) in &acc.items {
@@ -904,6 +909,9 @@ struct Plan {
     profiles_changed: Vec<String>,
     /// Keys whose destination changed (the vault rows are already deleted).
     unbound: Vec<SecretKey>,
+    /// Subset of `unbound` that were actually present in `vault_secrets` before deletion; reported
+    /// as dropped only if the import does not bring an accepted replacement.
+    vault_unbound: Vec<SecretKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,7 +1131,16 @@ fn apply(
     // Pass 1: decide final ids so references between bookmarks can be remapped.
     let mut final_id: HashMap<String, String> = HashMap::new();
     let mut action: HashMap<usize, Action> = HashMap::new();
+    let mut seen_bookmark_ids: HashSet<&str> = HashSet::new();
     for (i, b) in doc.bookmarks.iter().enumerate() {
+        if !seen_bookmark_ids.insert(b.id.as_str()) {
+            report.warnings.push(format!(
+                "bookmark {:?}: duplicate id {:?} in the same file; skipped",
+                b.title, b.id
+            ));
+            action.insert(i, Action::Skipped);
+            continue;
+        }
         let exists = get_raw(tx, &b.id)?.is_some();
         let (id, a) = match (exists, strat) {
             (false, _) => (b.id.clone(), Action::Created),
@@ -1814,7 +1831,7 @@ fn unbind_changed_destination(
                 "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
                 rusqlite::params![k.owner, k.slot],
             )?;
-            report.secrets_dropped.push(k.clone());
+            plan.vault_unbound.push(k.clone());
         }
         crate::binding::forget_binding(tx, &k)?;
         plan.unbound.push(k);
@@ -2612,5 +2629,83 @@ mod tests {
             assert_eq!(bm_copy.group_id.as_deref(), Some(by_name("g3").id.as_str()));
             assert_eq!(t.get_group("g3").unwrap().parent_id.as_deref(), Some("g2"));
         }
+    }
+
+    #[test]
+    fn duplicate_bookmark_ids_in_one_export_skip_the_duplicate_instead_of_aborting() {
+        let s = Store::open_in_memory().unwrap();
+        let b1 = Bookmark::new(
+            "first",
+            Session::Ssh(crate::model::SshSession {
+                host: "a.example".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        let mut b2 = b1.clone();
+        b2.title = "second".into();
+        let mut doc = ExportDoc::empty();
+        doc.bookmarks = vec![b1.clone(), b2];
+        let r = s
+            .import(&doc, &ImportOptions::default())
+            .expect("duplicate bookmark id in one file must not abort import");
+        assert_eq!(r.bookmarks.created, 1);
+        assert_eq!(r.bookmarks.skipped, 1);
+        assert!(r.warnings.iter().any(|w| w.contains("duplicate id")));
+        assert_eq!(s.get_bookmark(&b1.id).unwrap().title, "first");
+    }
+
+    #[test]
+    fn overwrite_with_changed_destination_and_valid_vault_replacement_does_not_report_dropped() {
+        let src = Store::open_in_memory().unwrap();
+        let sv = src.vault().with_params(WEAK);
+        sv.init("master").unwrap();
+        let mut b = Bookmark::new(
+            "srv",
+            Session::Ssh(crate::model::SshSession {
+                host: "new.example".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        b.id = "bm-1".into();
+        src.create_bookmark(b.clone()).unwrap();
+        src.save_secret(&sv, &SecretKey::password("bm-1"), &"new-pw".into(), None)
+            .unwrap();
+        let exp = src
+            .export_json(&ExportOptions {
+                secrets: Some((&sv, "export-pw")),
+                kdf: WEAK,
+            })
+            .unwrap();
+
+        let dst = Store::open_in_memory().unwrap();
+        let dv = dst.vault().with_params(WEAK);
+        dv.init("master").unwrap();
+        let mut old = b;
+        if let Session::Ssh(ref mut s) = old.session {
+            s.host = "old.example".into();
+        }
+        dst.create_bookmark(old).unwrap();
+        dst.save_secret(&dv, &SecretKey::password("bm-1"), &"old-pw".into(), None)
+            .unwrap();
+
+        let rep = dst
+            .import_json(
+                &exp,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    secrets: Some(&dv),
+                    passphrase: Some("export-pw"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.secrets_imported, 1);
+        assert!(
+            rep.secrets_dropped.is_empty(),
+            "replaced vault secret must not be reported as dropped: {:?}",
+            rep.secrets_dropped
+        );
     }
 }

@@ -78,6 +78,11 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     done
 }
 
+#[derive(Clone)]
+pub struct Greeter {
+    token: String,
+}
+
 impl Listener {
     /// Accept a connection (nothing is read or written yet: a client that stalls must not hold
     /// up the next one).
@@ -85,6 +90,14 @@ impl Listener {
         self.inner.accept().map(|(c, _)| c)
     }
 
+    pub fn greeter(&self) -> Greeter {
+        Greeter {
+            token: self.token.clone(),
+        }
+    }
+}
+
+impl Greeter {
     /// Answer the connection's challenge. A client that does not send a nonce, or stalls, is
     /// dropped (an error). Called on the connection's own thread.
     pub fn greet(&self, mut c: Conn) -> io::Result<Conn> {
@@ -213,7 +226,7 @@ mod tests {
         .expect("w");
         let acceptor = std::thread::spawn({
             let l = _l;
-            move || l.accept().and_then(|c| l.greet(c)).map(drop)
+            move || l.accept().and_then(|c| l.greeter().greet(c)).map(drop)
         });
         assert!(connect(dir.path()).is_err());
         let _ = acceptor.join();

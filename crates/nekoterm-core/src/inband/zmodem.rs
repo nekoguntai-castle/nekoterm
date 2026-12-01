@@ -467,35 +467,42 @@ impl Parser {
                         return Some(Frame::BadHdr);
                     }
                 },
-                PS::Data { crc32 } => match self.unescape(b) {
-                    D::Byte(v)
-                        if self.hex_tail
-                            && self.data.is_empty()
-                            && matches!(v, 0x0d | 0x8d | 0x0a | 0x8a) => {}
-                    D::Byte(v) => {
-                        self.hex_tail = false;
-                        if self.data.len() >= MAX_SUB {
+                PS::Data { crc32 } => {
+                    // Consume the raw CR/LF/XON trailer that follows a HEX header *before*
+                    // unescaping, so a ZDLE-escaped CR/LF at byte 0 of the payload is preserved.
+                    if self.hex_tail
+                        && self.data.is_empty()
+                        && !self.zdle
+                        && matches!(b, 0x0d | 0x8d | 0x0a | 0x8a | 0x11 | 0x91)
+                    {
+                        continue;
+                    }
+                    self.hex_tail = false;
+                    match self.unescape(b) {
+                        D::Byte(v) => {
+                            if self.data.len() >= MAX_SUB {
+                                self.data.clear();
+                                self.hunting();
+                                return Some(Frame::Sub { term: 0, ok: false });
+                            }
+                            self.data.push(v);
+                        }
+                        D::Term(t) => {
+                            self.st = PS::DataCrc {
+                                crc32,
+                                term: t,
+                                n: 0,
+                            };
+                            self.bad_data = false;
+                        }
+                        D::None => {}
+                        D::Err => {
                             self.data.clear();
                             self.hunting();
                             return Some(Frame::Sub { term: 0, ok: false });
                         }
-                        self.data.push(v);
                     }
-                    D::Term(t) => {
-                        self.st = PS::DataCrc {
-                            crc32,
-                            term: t,
-                            n: 0,
-                        };
-                        self.bad_data = false;
-                    }
-                    D::None => {}
-                    D::Err => {
-                        self.data.clear();
-                        self.hunting();
-                        return Some(Frame::Sub { term: 0, ok: false });
-                    }
-                },
+                }
                 PS::DataCrc { crc32, term, n } => match self.unescape(b) {
                     D::Byte(v) => {
                         self.got_crc[n as usize] = v;
@@ -671,6 +678,8 @@ pub struct Receiver {
     bad_run: u32,
     /// A header that started while waiting for the sender's `OO` is being read.
     oo_hdr: bool,
+    /// Leading `*` bytes (0..=2) seen while waiting for `OO`, before confirming `*\x18`/`**\x18`.
+    oo_stars: u8,
     cur: Option<Cur>,
     discard: bool,
     skip_next: bool,
@@ -702,6 +711,7 @@ impl Receiver {
             retries: 0,
             bad_run: 0,
             oo_hdr: false,
+            oo_stars: 0,
             cur: None,
             discard: false,
             skip_next: false,
@@ -1040,7 +1050,8 @@ impl Receiver {
                 let Some(cur) = self.cur.as_mut() else { return };
                 let len = self.parser.data.len() as u64;
                 let new_pos = cur.pos + len;
-                if new_pos > self.limits.max_file_bytes
+                if new_pos > u64::from(u32::MAX)
+                    || new_pos > self.limits.max_file_bytes
                     || self.batch.bytes.saturating_add(new_pos) > self.limits.max_batch_bytes
                 {
                     let r = FailReason::LimitExceeded("the remote sent more than allowed".into());
@@ -1091,19 +1102,54 @@ impl Machine for Receiver {
         let out_start = io.out.len();
         while i < data.len() && self.phase == Phase::Running {
             if let Rx::Oo { seen } = self.st {
-                // The sender's `OO`. A header that begins here is the sender repeating its ZFIN
-                // (our answer had not reached it yet): the answer is on its way, so it is read and
-                // dropped, and the sender's `OO` is still awaited. (Finishing at once would leave
-                // the sender running, reading the user's next command as its own input.)
-                if seen == 0 && (self.oo_hdr || zhdr_start(&data[i..])) {
-                    self.oo_hdr = true;
+                // The sender's `OO`. A header that begins here (`*\x18` or `**\x18`) is the sender
+                // repeating its ZFIN (our answer had not reached it yet): the answer is on its way,
+                // so it is read and dropped, and the sender's `OO` is still awaited. Do not commit
+                // to `oo_hdr` on bare `*` alone so a shell prompt starting with `*` is not lost.
+                if seen == 0 && self.oo_hdr {
                     if self.parser.step(data, &mut i).is_some() {
                         self.oo_hdr = false;
                     }
                     continue;
                 }
-                // Anything else is the terminal's.
                 let b = data[i];
+                if seen == 0 && self.oo_stars > 0 {
+                    if b == b'*' && self.oo_stars == 1 {
+                        self.oo_stars = 2;
+                        i += 1;
+                        continue;
+                    } else if b == ZDLE {
+                        let stars = self.oo_stars;
+                        self.oo_stars = 0;
+                        self.oo_hdr = true;
+                        let prefix = if stars == 2 {
+                            b"**\x18".as_slice()
+                        } else {
+                            b"*\x18".as_slice()
+                        };
+                        let mut pi = 0;
+                        while pi < prefix.len() {
+                            if self.parser.step(prefix, &mut pi).is_some() {
+                                self.oo_hdr = false;
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    } else {
+                        for _ in 0..self.oo_stars {
+                            self.rest.push(b'*');
+                        }
+                        self.oo_stars = 0;
+                        self.finish_ok(io);
+                        continue;
+                    }
+                }
+                if seen == 0 && b == b'*' {
+                    self.oo_stars = 1;
+                    i += 1;
+                    continue;
+                }
+                // Anything else is the terminal's.
                 if seen == 0 && matches!(b, b'\r' | b'\n' | 0x8a | 0x11) {
                     // The tail of the sender's ZFIN header.
                     i += 1;
@@ -1207,6 +1253,13 @@ impl Machine for Receiver {
 
 impl Receiver {
     fn finish_ok(&mut self, io: &mut Io) {
+        if self.oo_stars > 0 {
+            for _ in 0..self.oo_stars {
+                self.rest.push(b'*');
+            }
+            self.oo_stars = 0;
+        }
+        self.sink.transfer_over(true);
         let ev = self.batch.finished();
         io.events.push(ev);
         self.phase = Phase::Done;
@@ -1246,16 +1299,6 @@ struct Out {
     eof: bool,
     /// ZCRC requests answered for this file.
     zcrc: u32,
-}
-
-/// True when `d` begins like a ZMODEM header (`**` ZDLE), or is a prefix of one.
-fn zhdr_start(d: &[u8]) -> bool {
-    let sig = b"**\x18";
-    if d.len() >= sig.len() {
-        d.starts_with(sig)
-    } else {
-        sig.starts_with(d)
-    }
 }
 
 /// A repeated ZRPOS for the position we restarted from within this long is ignored.
@@ -1684,9 +1727,14 @@ impl Sender {
                     return;
                 }
                 let mut crc = 0xFFFF_FFFFu32;
-                let mut left = if n == 0 { u64::MAX } else { n };
+                let mut left = if n == 0 { ZCRC_MAX_BYTES } else { n };
                 let mut buf = [0u8; 8192];
                 if c.file.source.seek(0).is_err() {
+                    self.fail(
+                        io,
+                        FailReason::Io("failed to seek file for checksum".into()),
+                        true,
+                    );
                     return;
                 }
                 while left > 0 {
@@ -1699,7 +1747,14 @@ impl Sender {
                         }
                     }
                 }
-                let _ = c.file.source.seek(c.pos);
+                if c.file.source.seek(c.pos).is_err() {
+                    self.fail(
+                        io,
+                        FailReason::Io("failed to restore file position after checksum".into()),
+                        true,
+                    );
+                    return;
+                }
                 let crc = !crc;
                 write_hex_header(io.out, ZCRC, crc.to_le_bytes());
                 self.spoke = true;

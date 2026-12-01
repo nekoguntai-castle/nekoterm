@@ -144,6 +144,7 @@ impl SshConnection {
                             transport::open(
                                 opts.proxy.as_ref(),
                                 &prompter,
+                                &deadline,
                                 &ep.host,
                                 ep.port,
                                 &ep.user,

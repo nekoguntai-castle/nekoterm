@@ -380,6 +380,8 @@ pub fn may_refill(force: bool, focused: bool, parses: bool, waiting: bool) -> bo
 pub struct ProfilesUi {
     pub selected: Option<String>,
     pub editing: Option<NameEdit>,
+    pub edit_gen: u64,
+    pub saving_name: crate::ui::in_flight::InFlight,
     pub edit_err: Option<String>,
     pub msg: Option<(bool, String)>,
     pub name: Entity<TextField>,
@@ -548,6 +550,8 @@ impl ProfilesUi {
         ProfilesUi {
             selected: None,
             editing: None,
+            edit_gen: 0,
+            saving_name: crate::ui::in_flight::InFlight::default(),
             edit_err: None,
             msg: None,
             name,
@@ -850,6 +854,7 @@ impl SettingsDialog {
             f.set_text(&text, cx);
             f.select_all(cx);
         });
+        self.pf.edit_gen = self.pf.edit_gen.wrapping_add(1);
         self.pf.editing = Some(what);
         self.pf.edit_err = None;
         self.pf.msg = None;
@@ -859,6 +864,7 @@ impl SettingsDialog {
 
     pub(super) fn pf_cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.pf.editing.take().is_some() {
+            self.pf.edit_gen = self.pf.edit_gen.wrapping_add(1);
             self.pf.edit_err = None;
             cx.notify();
         }
@@ -873,6 +879,9 @@ impl SettingsDialog {
     }
 
     fn pf_save_name(&mut self, cx: &mut Context<Self>) {
+        if self.pf.saving_name.is_running() {
+            return;
+        }
         let Some(what) = self.pf.editing.clone() else {
             return;
         };
@@ -885,6 +894,10 @@ impl SettingsDialog {
                 .map(|p| copy_values(&p.values)),
             _ => None,
         };
+        if !self.pf.saving_name.begin() {
+            return;
+        }
+        let edit_gen = self.pf.edit_gen;
         with_store(
             cx,
             move |svc| {
@@ -898,18 +911,25 @@ impl SettingsDialog {
                 }
                 .map_err(|e| error_text(&e))
             },
-            |this, r, cx| match r {
-                Some(Ok(p)) => {
-                    this.pf.editing = None;
-                    this.pf.edit_err = None;
-                    this.pf.msg = Some((true, "Saved.".into()));
-                    this.pf_select(Some(p.id), cx);
+            move |this, r, cx| {
+                this.pf.saving_name.finish();
+                match r {
+                    Some(Ok(p)) => {
+                        if this.pf.edit_gen == edit_gen {
+                            this.pf.editing = None;
+                            this.pf.edit_err = None;
+                        }
+                        this.pf.msg = Some((true, "Saved.".into()));
+                        this.pf_select(Some(p.id), cx);
+                    }
+                    Some(Err(e)) => {
+                        if this.pf.edit_gen == edit_gen {
+                            this.pf.edit_err = Some(e);
+                        }
+                        cx.notify();
+                    }
+                    None => {}
                 }
-                Some(Err(e)) => {
-                    this.pf.edit_err = Some(e);
-                    cx.notify();
-                }
-                None => {}
             },
         );
     }

@@ -40,6 +40,8 @@ pub struct QuickUi {
     pub list: Option<Vec<QuickCommand>>,
     pub selected: Option<String>,
     pub editing: Option<Editing>,
+    pub edit_gen: u64,
+    pub saving: crate::ui::in_flight::InFlight,
     pub name: Entity<TextField>,
     pub text: Entity<TextField>,
     pub description: Entity<TextField>,
@@ -121,6 +123,8 @@ impl QuickUi {
             list: None,
             selected: None,
             editing: None,
+            edit_gen: 0,
+            saving: crate::ui::in_flight::InFlight::default(),
             name,
             text,
             description,
@@ -188,6 +192,7 @@ impl SettingsDialog {
         self.quick
             .description
             .update(cx, |f, cx| f.set_text(&desc, cx));
+        self.quick.edit_gen = self.quick.edit_gen.wrapping_add(1);
         self.quick.editing = Some(Editing {
             id,
             enter,
@@ -200,6 +205,7 @@ impl SettingsDialog {
 
     pub(super) fn quick_cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.quick.editing.take().is_some() {
+            self.quick.edit_gen = self.quick.edit_gen.wrapping_add(1);
             // The text left the fields too: nothing of it stays behind in a hidden widget.
             self.quick.text.update(cx, |f, cx| f.clear(cx));
             cx.notify();
@@ -207,6 +213,9 @@ impl SettingsDialog {
     }
 
     pub(super) fn quick_save(&mut self, cx: &mut Context<Self>) {
+        if self.quick.saving.is_running() {
+            return;
+        }
         let Some(ed) = self.quick.editing.as_ref() else {
             return;
         };
@@ -224,6 +233,10 @@ impl SettingsDialog {
             cx.notify();
             return;
         }
+        if !self.quick.saving.begin() {
+            return;
+        }
+        let edit_gen = self.quick.edit_gen;
         with_store(
             cx,
             move |svc| {
@@ -234,21 +247,28 @@ impl SettingsDialog {
                 }
                 .map_err(|e| describe(&e))
             },
-            |this, r, cx| match r {
-                Some(Ok(q)) => {
-                    this.quick.selected = Some(q.id.clone());
-                    this.quick.editing = None;
-                    this.quick.text.update(cx, |f, cx| f.clear(cx));
-                    this.quick.msg = Some((true, "Saved.".into()));
-                    this.quick_reload(cx);
-                }
-                Some(Err(e)) => {
-                    if let Some(ed) = this.quick.editing.as_mut() {
-                        ed.err = Some(e);
+            move |this, r, cx| {
+                this.quick.saving.finish();
+                match r {
+                    Some(Ok(q)) => {
+                        this.quick.selected = Some(q.id.clone());
+                        if this.quick.edit_gen == edit_gen {
+                            this.quick.editing = None;
+                            this.quick.text.update(cx, |f, cx| f.clear(cx));
+                        }
+                        this.quick.msg = Some((true, "Saved.".into()));
+                        this.quick_reload(cx);
                     }
-                    cx.notify();
+                    Some(Err(e)) => {
+                        if this.quick.edit_gen == edit_gen
+                            && let Some(ed) = this.quick.editing.as_mut()
+                        {
+                            ed.err = Some(e);
+                        }
+                        cx.notify();
+                    }
+                    None => {}
                 }
-                None => {}
             },
         );
     }

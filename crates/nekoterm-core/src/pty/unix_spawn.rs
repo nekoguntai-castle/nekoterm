@@ -125,7 +125,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         _argv: argv,
         _envp: envp,
         cwds,
-        open_fds: list_open_fds(),
+        open_fds: Vec::new(),
     })
 }
 
@@ -188,7 +188,15 @@ fn set_cloexec(fd: RawFd) {
 
 /// Open a pty pair of the given size; both ends are close-on-exec.
 fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "linux")]
     let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
         ws_xpixel: 0,
@@ -196,7 +204,18 @@ fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     };
     let (mut m, mut s): (libc::c_int, libc::c_int) = (-1, -1);
     // SAFETY: out pointers are valid; name/termios are optional (null).
+    #[cfg(target_os = "linux")]
     let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
+    #[cfg(not(target_os = "linux"))]
+    let r = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -301,31 +320,44 @@ fn dup_high(fd: OwnedFd) -> io::Result<OwnedFd> {
 
 /// Start `spec.exec` on a fresh pty of `spec.cols` x `spec.rows`.
 pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, String> {
-    let prep = prepare(spec).map_err(|e| format!("cannot start {}: {e}", spec.exec))?;
+    let mut prep = prepare(spec).map_err(|e| format!("cannot start {}: {e}", spec.exec))?;
     let (cols, rows) = super::clamp_size(spec.cols, spec.rows);
-    let (master, slave) = open_pty(cols, rows).map_err(|e| format!("openpty failed: {e}"))?;
-    let slave = dup_high(slave).map_err(|e| format!("dup failed: {e}"))?;
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: pipe fills the two-element array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("pipe failed: {}", io::Error::last_os_error()));
-    }
-    // SAFETY: two fresh descriptors we own.
-    let (errr, errw) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    let errr = dup_high(errr).map_err(|e| format!("dup failed: {e}"))?;
-    let errw = dup_high(errw).map_err(|e| format!("dup failed: {e}"))?;
-    set_cloexec(errr.as_raw_fd());
-    set_cloexec(errw.as_raw_fd());
+    // Hold the process-wide spawn lock across openpty/pipe/set_cloexec/list_open_fds/fork so no
+    // concurrent fork can inherit our pre-CLOEXEC fds, and snapshot `/dev/fd` *after* creating the
+    // pty/pipe so `close_others` on macOS/non-Linux also closes `master`, `slave`, and `errr`.
+    let (master, slave, errr, errw, pid) = {
+        let _spawn_guard = crate::platform::spawn_lock();
+        let (master, slave) = open_pty(cols, rows).map_err(|e| format!("openpty failed: {e}"))?;
+        let slave = dup_high(slave).map_err(|e| format!("dup failed: {e}"))?;
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe fills the two-element array.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        // SAFETY: two fresh descriptors we own.
+        let (errr, errw) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let errr = dup_high(errr).map_err(|e| format!("dup failed: {e}"))?;
+        let errw = dup_high(errw).map_err(|e| format!("dup failed: {e}"))?;
+        set_cloexec(errr.as_raw_fd());
+        set_cloexec(errw.as_raw_fd());
+        prep.open_fds = list_open_fds();
+        for fd in [master.as_raw_fd(), slave.as_raw_fd(), errr.as_raw_fd()] {
+            if fd > 2 && !prep.open_fds.contains(&fd) {
+                prep.open_fds.push(fd);
+            }
+        }
 
-    // SAFETY: the child branch only runs async-signal-safe code (see `child`).
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(format!("fork failed: {}", io::Error::last_os_error()));
-    }
-    if pid == 0 {
-        // SAFETY: we are the child; `prep` was fully built before the fork.
-        unsafe { child(&prep, slave.as_raw_fd(), errw.as_raw_fd()) }
-    }
+        // SAFETY: the child branch only runs async-signal-safe code (see `child`).
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if pid == 0 {
+            // SAFETY: we are the child; `prep` was fully built before the fork.
+            unsafe { child(&prep, slave.as_raw_fd(), errw.as_raw_fd()) }
+        }
+        (master, slave, errr, errw, pid)
+    };
     drop(slave);
     drop(errw);
     // The error pipe closes on a successful exec; anything readable is an errno.

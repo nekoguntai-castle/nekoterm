@@ -1083,6 +1083,7 @@ impl Writer {
         for n in 1..=self.cfg.keep {
             rotation_target_ok(&rotate::numbered(&self.cfg.path, n))?;
         }
+        rotation_target_ok(&rotate::parked(&self.cfg.path))?;
         self.file = None;
         if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
             // The files are as they were: carry on with the log we had.
@@ -1152,6 +1153,21 @@ mod tests {
         assert_eq!(
             timestamp(UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
             "[2100-01-01 00:00:00.000Z] "
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_target_ok_rejects_symlink_at_parked_rotating_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("victim.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let log_path = dir.path().join("session.log");
+        let parked = rotate::parked(&log_path);
+        std::os::unix::fs::symlink(&target, &parked).unwrap();
+        assert!(
+            rotation_target_ok(&parked).is_err(),
+            "symlink at <log>.rotating must be refused before rotation"
         );
     }
 }
