@@ -60,7 +60,7 @@ fn verify_peer_uid(c: &Conn) -> io::Result<()> {
                 "peer uid mismatch",
             ));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
