@@ -233,15 +233,28 @@ pub fn bookmarks_for(
     let Some(want) = recent::destination_of_text(text) else {
         return Vec::new();
     };
-    let (_, index) = crate::sidebar::build_nodes(tree);
-    index
-        .values()
-        .filter_map(|n| match n {
-            crate::sidebar::NodeInfo::Bookmark(b) if could_match(text, b) => {
-                store.get_bookmark(&b.id).ok()
+    fn collect(
+        groups: &[nekoterm_store::model::GroupNode],
+        bookmarks: &[nekoterm_store::BookmarkSummary],
+        text: &str,
+        out: &mut Vec<String>,
+    ) {
+        for g in groups {
+            collect(&g.groups, &g.bookmarks, text, out);
+        }
+        for b in bookmarks {
+            if could_match(text, b) {
+                out.push(b.id.clone());
             }
-            _ => None,
-        })
+        }
+    }
+    let mut ids = Vec::new();
+    collect(&tree.groups, &tree.bookmarks, text, &mut ids);
+    let Ok(mut by_id) = store.get_bookmarks(&ids) else {
+        return Vec::new();
+    };
+    ids.into_iter()
+        .filter_map(|id| by_id.remove(&id))
         .filter(|b| recent::destination_of_bookmark(b).as_deref() == Some(want.as_str()))
         .collect()
 }
