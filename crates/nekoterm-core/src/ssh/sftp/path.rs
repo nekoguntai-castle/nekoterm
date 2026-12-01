@@ -228,32 +228,39 @@ pub fn sanitize_component(raw: &[u8], rules: LocalNameRules) -> Result<LocalName
             || (rules.windows && WIN_RESERVED_CHARS.contains(&c));
         out.push(if bad { '_' } else { c });
     }
-    if rules.windows {
-        // Trailing dots and spaces are silently dropped by Windows, which would alias names.
+    fn truncate_to_limit(out: &mut String) {
+        if out.len() > MAX_NAME_BYTES {
+            let mut cut = MAX_NAME_BYTES;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+        }
+    }
+    fn replace_trailing_win_dots_spaces(out: &mut String) {
         let trimmed = out.trim_end_matches(['.', ' ']).len();
         let tail = out.len() - trimmed;
         if tail > 0 {
             out.truncate(trimmed);
             out.push_str(&"_".repeat(tail));
         }
+    }
+    // Enforce the length cap *before* Windows rules so truncation cannot strip a trailing suffix
+    // and expose a reserved device stem, an 8.3 short alias, trailing dots/spaces, or an empty
+    // name.
+    truncate_to_limit(&mut out);
+    if rules.windows {
+        // Trailing dots and spaces are silently dropped by Windows, which would alias names.
+        replace_trailing_win_dots_spaces(&mut out);
         let stem = out.split('.').next().unwrap_or("");
         if win_reserved_stem(stem) {
             out.insert(0, '_');
+            truncate_to_limit(&mut out);
+            replace_trailing_win_dots_spaces(&mut out);
         }
         // `REPORT~1.TXT` is how Windows may spell the short alias of a long name that already
         // exists; writing it would overwrite that other file. The tilde loses its meaning.
         out = defuse_short_alias(&out);
-    }
-    if out.len() > MAX_NAME_BYTES {
-        let mut cut = MAX_NAME_BYTES;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        if rules.windows {
-            let t = out.trim_end_matches(['.', ' ']).len();
-            out.truncate(t);
-        }
     }
     // A name made only of `.`/space may survive on Unix as e.g. "..." which is fine; but the
     // components "." and ".." were already refused, and `_` replacement cannot create them.
@@ -586,6 +593,38 @@ mod tests {
         assert_eq!(s("progra~12", W), "progra_12");
         assert_eq!(s("a~b.txt", W), "a~b.txt");
         assert_eq!(s("REPORT~1.TXT", U), "REPORT~1.TXT");
+    }
+
+    #[test]
+    fn overlong_names_cannot_bypass_windows_rules() {
+        // 8.3 short-alias bypass via >255-byte padding + suffix.
+        let alias = format!("REPORT~1.TXT{}.a", " ".repeat(242));
+        let r = s(&alias, W);
+        assert!(r.len() <= MAX_NAME_BYTES && !r.is_empty());
+        assert!(!r.ends_with('.') && !r.ends_with(' '), "{r}");
+        assert_ne!(r, "REPORT~1.TXT");
+        assert!(!r.contains("~1"), "short alias tilde must be defused: {r}");
+
+        // Reserved DOS device name bypass via >255-byte padding + suffix.
+        for raw in [
+            format!("CON{}a", " ".repeat(252)),
+            format!("CON.txt{}a", " ".repeat(248)),
+            format!("NUL.{}a", " ".repeat(251)),
+        ] {
+            let r = s(&raw, W);
+            assert!(r.len() <= MAX_NAME_BYTES && !r.is_empty());
+            assert!(!r.ends_with('.') && !r.ends_with(' '), "{r}");
+            assert!(
+                !win_reserved_stem(r.split('.').next().unwrap_or("")),
+                "reserved device stem survived: {r}"
+            );
+        }
+
+        // All-dots >255-byte input must not collapse to an empty component.
+        let dots = format!("{}a", ".".repeat(255));
+        let r = s(&dots, W);
+        assert!(r.len() <= MAX_NAME_BYTES && !r.is_empty(), "{r:?}");
+        assert!(!r.ends_with('.') && !r.ends_with(' '), "{r}");
     }
 
     #[test]

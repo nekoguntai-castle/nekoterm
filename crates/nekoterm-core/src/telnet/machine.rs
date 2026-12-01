@@ -431,6 +431,12 @@ impl Core {
 
     /// The offers a client makes at connect time. BINARY goes first and NEW-ENVIRON / SGA
     /// last, so the burst never ends in option 0.
+    pub(crate) fn start_at(&mut self, now: Instant) {
+        self.now = now;
+        self.win_start = now;
+        self.start();
+    }
+
     pub(crate) fn start(&mut self) {
         if self.cfg.binary == BinaryPolicy::Request {
             self.want_us(OPT_BINARY);
@@ -1384,5 +1390,20 @@ mod tests {
         assert!(!valid_env("A=B", "x"));
         assert!(!valid_env("A", "x\ny"));
         assert!(!valid_env("A", &"x".repeat(MAX_ENV_LEN + 1)));
+    }
+
+    #[test]
+    fn start_at_updates_now_so_slow_connect_does_not_immediately_expire_offers() {
+        let mut m = machine(BinaryPolicy::Accept, vec![]);
+        let after_slow_connect = m.core.now + NEG_TIMEOUT + Duration::from_secs(2);
+        m.core.start_at(after_slow_connect);
+        m.core.replies.clear();
+        m.core.now = after_slow_connect + Duration::from_millis(5);
+        m.core.expire();
+        assert!(
+            m.core.replies.is_empty(),
+            "startup offers must not expire immediately after a slow connect: {:?}",
+            m.core.replies
+        );
     }
 }

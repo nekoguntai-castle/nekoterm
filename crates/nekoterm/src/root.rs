@@ -2417,12 +2417,27 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        // The report redacts what the log says about this host, user and title.
+        // The report redacts what the log says about this host, user, title, jumps, and proxy.
         crate::report::seen::note_connection(
             &start.opts.target.host,
             &start.opts.target.user,
             &start.label,
         );
+        for hop in &start.opts.jumps {
+            crate::report::seen::note_connection(&hop.host, &hop.user, "");
+        }
+        match &start.opts.proxy {
+            Some(
+                nekoterm_core::ssh::Proxy::Socks5 { host, username, .. }
+                | nekoterm_core::ssh::Proxy::HttpConnect { host, username, .. },
+            ) => {
+                crate::report::seen::note_connection(host, username.as_deref().unwrap_or(""), "");
+            }
+            Some(nekoterm_core::ssh::Proxy::Command { name: Some(n), .. }) => {
+                crate::report::seen::note_connection(n, "", "");
+            }
+            _ => {}
+        }
         let id = PaneId::alloc();
         let size = self.plan_placement(id, at, window, cx)?;
         // The size the view starts its terminal with (it is corrected once at its first paint).
@@ -4567,11 +4582,17 @@ impl Root {
         if action.quick_command_id().is_some() {
             return self.run_bound_quick_command(chord, action, window, cx);
         }
-        // An action that opens nothing (starting broadcast typing): the record carries a fixed word
-        // for what it does; without the record it asks, saying what it does.
+        // An action that opens nothing (starting broadcast typing): the record carries a keyed
+        // fingerprint of its fixed word; without the record it asks, saying what it does.
         if let Some(word) = action.fixed_fingerprint() {
-            let rec = binding_trust::record(&chord, &action, word);
-            if binding_trust::records(&self.settings).contains(&rec) {
+            let rec = app::services(cx).map(|svc| {
+                let fp = svc.trust_key().fixed_fingerprint(word);
+                binding_trust::record(&chord, &action, &fp)
+            });
+            if rec
+                .as_ref()
+                .is_some_and(|r| binding_trust::records(&self.settings).contains(r))
+            {
                 return self.run_action(action, window, cx);
             }
             let this = cx.entity();
@@ -4596,7 +4617,9 @@ impl Root {
                 then: std::rc::Rc::new(move |window, cx| {
                     let (rec, action) = (rec.clone(), action.clone());
                     this.update(cx, |r, cx| {
-                        r.remember_binding(rec, cx);
+                        if let Some(rec) = rec {
+                            r.remember_binding(rec, cx);
+                        }
                         r.run_action(action, window, cx);
                     })
                 }),

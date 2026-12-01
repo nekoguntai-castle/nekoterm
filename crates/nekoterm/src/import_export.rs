@@ -138,6 +138,7 @@ pub fn summarize(r: &ImportReport) -> Vec<String> {
     for (name, c) in [
         ("Groups", r.groups),
         ("Bookmarks", r.bookmarks),
+        ("Profiles", r.profiles),
         ("Themes", r.themes),
         ("Quick commands", r.quick_commands),
         ("Settings", r.settings),
@@ -185,11 +186,17 @@ pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
 pub fn toast_text(r: &ImportReport) -> String {
     // Only the ones that really ask before their first run.
     let quick = r.quick_unreviewed;
+    let profiles = r.profiles.created + r.profiles.updated + r.profiles.duplicated;
     format!(
-        "Imported {} bookmark(s), {} group(s), {} theme(s){}{}",
+        "Imported {} bookmark(s), {} group(s), {} theme(s){}{}{}",
         r.bookmarks.created + r.bookmarks.updated + r.bookmarks.duplicated,
         r.groups.created + r.groups.updated + r.groups.duplicated,
         r.themes.created + r.themes.updated + r.themes.duplicated,
+        if profiles > 0 {
+            format!(", {profiles} profile(s)")
+        } else {
+            String::new()
+        },
         // Imported quick commands ask before their first run; the toast says so.
         if quick > 0 {
             format!(", {quick} quick command(s) (each asks before its first run)")
@@ -305,15 +312,38 @@ impl From<StoreError> for OpError {
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 
 fn read_file(path: &Path) -> Result<String, OpError> {
-    let md = std::fs::metadata(path)
+    use std::io::Read;
+    let file = std::fs::File::open(path)
         .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
+    let md = file
+        .metadata()
+        .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
+    if !md.is_file() {
+        return Err(OpError::plain(format!(
+            "Cannot read {}: not a regular file.",
+            path.display()
+        )));
+    }
     if md.len() > MAX_FILE {
         return Err(OpError::plain(
             "That file is larger than 256 MB; it is not an export.",
         ));
     }
-    std::fs::read_to_string(path)
-        .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))
+    let mut bytes = Vec::with_capacity((md.len() as usize).min(1024 * 1024));
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(OpError::plain(
+            "That file is larger than 256 MB; it is not an export.",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        OpError::plain(format!(
+            "Cannot read {}: file is not UTF-8.",
+            path.display()
+        ))
+    })
 }
 
 /// Create a new file with owner-only permissions where the platform has them.
@@ -337,8 +367,14 @@ fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let done = nekoterm_core::platform::restrict_file(path)
+        .and_then(|()| f.write_all(bytes))
+        .and_then(|()| f.sync_all());
+    drop(f);
+    if done.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    done
 }
 
 /// Are these the same file (hard links and symlinks included)?
@@ -367,6 +403,18 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
+fn path_matches(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// Is `path` the live database or one of its side files? Exporting onto it would destroy the data.
 pub fn is_live_database(path: &Path, db: &Path) -> bool {
     let target = resolved(path);
@@ -377,7 +425,9 @@ pub fn is_live_database(path: &Path, db: &Path) -> bool {
         name.push(suffix);
         candidates.push(PathBuf::from(name));
     }
-    candidates.contains(&target) || candidates.iter().any(|c| same_file(c, &target))
+    candidates
+        .iter()
+        .any(|c| path_matches(c, &target) || same_file(c, &target))
 }
 
 /// Write `bytes` to `path` through a temporary file created `0600` in the same directory and
@@ -393,8 +443,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "export".into());
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let nonce: u64 = nekoterm_store::util::random_bytes::<8>()
+        .map(u64::from_le_bytes)
+        .unwrap_or_else(|_| u64::from(std::process::id()));
+    let tmp = dir.join(format!(".{name}.{}.{nonce:016x}.tmp", std::process::id()));
     create_private(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -981,6 +1033,7 @@ impl ImportExportDialog {
         if path.as_os_str().is_empty() {
             return;
         }
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
         let ran_for = self.inspect_gen;
         crate::app::bg_in(
             window,
@@ -988,7 +1041,7 @@ impl ImportExportDialog {
             move || run_inspect(&path),
             move |this, r, _w, cx| {
                 // The path was edited again while the file was being read: this answer is for another file.
-                if quiet && this.inspect_gen != ran_for {
+                if this.inspect_gen != ran_for {
                     return;
                 }
                 match r {

@@ -228,7 +228,11 @@ impl SettingsDialog {
                     }
                 } else {
                     // Edits saved but not imported yet: import them before the file is rewritten.
-                    self.json_import(&text, cx);
+                    // If the file has a syntax error or rejected edits, preserve it as a backup so
+                    // rewriting `settings.json` never silently discards the user's broken draft.
+                    if !self.json_import(&text, cx) {
+                        backup = Some(text);
+                    }
                 }
             }
             Some(Err(e)) => {
@@ -385,13 +389,18 @@ impl SettingsDialog {
         }
     }
 
-    /// Import `text` against the baseline and apply what it changes, then make it the baseline.
-    fn json_import(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Import `text` against the baseline and apply what it changes, then advance the baseline
+    /// only if `text` parsed cleanly. Returns `true` when there were no parse errors or rejections.
+    fn json_import(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         // Compare against what the dialog holds now, edits still queued included.
         self.flush(cx);
         let mut imp =
             nekoterm_store::settings_json::import_since(&self.s, text, &self.json.baseline);
-        self.json.baseline = text.to_string();
+        // Only advance the baseline when `text` actually parsed; otherwise a syntax error would
+        // poison `baseline` and cause the next save to treat every key as edited, clobbering UI changes.
+        if imp.report.failed.is_none() {
+            self.json.baseline = text.to_string();
+        }
         // The registry checks type and range; the installed themes are known here.
         let known_theme = crate::app::themes(cx)
             .iter()
@@ -400,6 +409,7 @@ impl SettingsDialog {
             let cur = self.s.clone();
             imp.reject_applied(&cur, "theme_id", "no theme has this id");
         }
+        let clean = imp.report.failed.is_none() && imp.report.rejected.is_empty();
         let report = &imp.report;
         let level = if report.failed.is_some() {
             ToastLevel::Error
@@ -434,6 +444,7 @@ impl SettingsDialog {
         }
         cx.emit(AppRequest::Toast(level, summary));
         cx.notify();
+        clean
     }
 }
 

@@ -557,6 +557,14 @@ impl SettingsDialog {
                     let v = f64::from(self.s.session_log.keep.max(1));
                     self.log_ui.keep.update(cx, |n, cx| n.set_value(v, cx));
                 }
+                crate::bg_image::KEY => {
+                    let _ = self.bg.checks.next();
+                    self.bg.msg = None;
+                    let text = crate::bg_image::spec_of(&self.s)
+                        .map(|s| s.path.display().to_string())
+                        .unwrap_or_default();
+                    self.bg.path.update(cx, |f, cx| f.set_text(&text, cx));
+                }
                 _ => {}
             }
         }

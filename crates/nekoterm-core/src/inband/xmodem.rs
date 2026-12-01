@@ -129,6 +129,7 @@ pub struct Receiver {
     cans: u8,
     garbage: usize,
     expected: u8,
+    got_data_block: bool,
     eot_seen: bool,
     file: Option<RFile>,
     skip_next: bool,
@@ -173,6 +174,7 @@ impl Receiver {
             cans: 0,
             garbage: 0,
             expected: if ymodem { 0 } else { 1 },
+            got_data_block: false,
             eot_seen: false,
             file: None,
             skip_next: false,
@@ -456,6 +458,7 @@ impl Receiver {
                     if !self.process_data(io, data) {
                         return;
                     }
+                    self.got_data_block = true;
                     self.expected = self.expected.wrapping_add(1);
                     if self.g {
                         self.prompt = None;
@@ -480,7 +483,7 @@ impl Receiver {
                         return;
                     }
                     io.out.push(ACK);
-                    if self.ymodem && self.expected == 1 {
+                    if self.ymodem && self.expected == 1 && !self.got_data_block {
                         let c = self.start_char();
                         io.out.push(c);
                         self.set_prompt(io, Some(c));
@@ -547,6 +550,7 @@ impl Receiver {
         }
         self.state = RState::Data;
         self.expected = 1;
+        self.got_data_block = false;
         io.out.push(ACK);
         let c = self.start_char();
         io.out.push(c);

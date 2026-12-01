@@ -215,6 +215,15 @@ impl TrustKey {
         let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
         format!("{FP_PREFIX}{hex}")
     }
+
+    /// Keyed fingerprint for a fixed-meaning external action (e.g. `ToggleBroadcast`), carrying
+    /// the `h2:` prefix so `binding_trust::apply` retains it and imported settings cannot forge it.
+    pub fn fixed_fingerprint(&self, word: &str) -> String {
+        format!(
+            "{FP_PREFIX}{}",
+            self.mac(b"nekoterm-binding-trust-v2-fixed\0", word.as_bytes())
+        )
+    }
 }
 
 /// One bookmark of a resolved connection.
@@ -1447,5 +1456,26 @@ mod tests {
         s.keybindings.clear();
         assert!(apply(&mut s, &[]));
         assert!(records(&s).is_empty());
+    }
+
+    #[test]
+    fn fixed_fingerprint_record_survives_binding_trust_apply() {
+        let key = TrustKey::ephemeral();
+        let action = Action::ToggleBroadcast {
+            scope: crate::ui::broadcast::Scope::Tab,
+        };
+        let word = action.fixed_fingerprint().expect("fixed word");
+        let fp = key.fixed_fingerprint(word);
+        let chord = Chord::parse("ctrl-shift-f3").unwrap();
+        let rec = record(&chord, &action, &fp);
+        let mut s = AppSettings {
+            keybindings: BTreeMap::from([(action.text(), "ctrl-shift-f3".to_string())]),
+            ..AppSettings::default()
+        };
+        assert!(apply(&mut s, std::slice::from_ref(&rec)));
+        assert!(
+            records(&s).contains(&rec),
+            "keyed fixed-fingerprint record must not be purged by apply()"
+        );
     }
 }

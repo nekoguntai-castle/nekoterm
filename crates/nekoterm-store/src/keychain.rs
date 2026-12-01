@@ -670,12 +670,27 @@ impl Keychain {
         ACTIVATION_PENDING.store(false, Ordering::SeqCst);
         let has_live = live.is_some();
         let exercise = move || {
+            struct Cleanup<'a> {
+                service: &'a str,
+                key: &'a SecretKey,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    let _ = raw_delete(self.service, self.key);
+                }
+            }
             let service = "nekoterm-probe";
-            let key = SecretKey::new(format!("probe-{}", new_id()), "probe");
+            // Deterministic key on macOS so an interrupted interactive prompt never orphans
+            // unbounded random UUID entries in the user's Keychain.
+            let key = if cfg!(target_os = "macos") {
+                SecretKey::new("nekoterm-probe", "probe")
+            } else {
+                SecretKey::new(format!("probe-{}", new_id()), "probe")
+            };
+            let _cleanup = Cleanup { service, key: &key };
             let value = SecretString::new("probe-value");
             after_liveness(has_live, raw_set(service, &key, &value))?;
             let back = after_liveness(has_live, raw_get(service, &key));
-            let _ = raw_delete(service, &key);
             match back? {
                 Some(v) if v == value => Ok(()),
                 _ => Err(Error::KeychainUnavailable(
@@ -691,6 +706,10 @@ impl Keychain {
                 }
                 guard.run_long(long, exercise, None)
             }
+            // On macOS, Keychain access can show an interactive OS authorization modal that a
+            // human cannot answer within `PROBE_TIMEOUT` (3 s); use the cancellable long budget
+            // without tripping the circuit breaker.
+            None if cfg!(target_os = "macos") => guard.run_long(long, exercise, None),
             None => guard.run(short, exercise),
         }
     }

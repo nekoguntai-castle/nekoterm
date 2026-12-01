@@ -338,7 +338,11 @@ impl Launch {
             .try_clone()
             .map_err(|e| fail("socket setup failed", e))?;
         let mut m = lock(&self.machine);
-        m.core.start();
+        let now = Instant::now();
+        m.core.start_at(now);
+        if let Some(l) = m.core.login.as_mut() {
+            l.reset_start(now);
+        }
         let initial_bytes = std::mem::take(&mut m.core.replies);
         let initial_state: Vec<Side> = m.changes().into_iter().map(Side::State).collect();
         // The offers go first, before any resize or reply can be queued (both need the machine lock).

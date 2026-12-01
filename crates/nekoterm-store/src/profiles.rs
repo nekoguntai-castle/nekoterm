@@ -857,7 +857,9 @@ impl Store {
                 return Err(Error::not_found("profile", id));
             }
             let mut bookmarks_cleared = 0;
-            let mut st = tx.prepare("SELECT id, data FROM bookmarks WHERE instr(data, ?1) > 0")?;
+            let mut st = tx.prepare(
+                "SELECT id, data FROM bookmarks WHERE json_valid(data) AND json_extract(data, '$.profile_id') = ?1",
+            )?;
             let rows: Vec<(String, String)> = st
                 .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<std::result::Result<_, _>>()?;
@@ -1590,5 +1592,36 @@ mod tests {
         assert!(
             validate_layer(Scope::Connection, &vals(json!({"ui.window_opacity": 80}))).is_err()
         );
+    }
+
+    #[test]
+    fn delete_profile_clears_bookmarks_with_json_escaped_profile_id() {
+        let store = Store::open_in_memory().unwrap();
+        let p = store.create_profile("ops", Values::new()).unwrap();
+        let escaped_id = "team\\ops\"1";
+        // Simulate an imported profile whose id contains JSON-escaped characters (`\` and `"`).
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "UPDATE profiles SET id = ?1 WHERE id = ?2",
+                    params![escaped_id, p.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut b = Bookmark::new(
+            "srv",
+            crate::model::Session::Ssh(crate::model::SshSession {
+                host: "h.example".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        b.profile_id = Some(escaped_id.into());
+        let bid = b.id.clone();
+        store.create_bookmark(b).unwrap();
+        let rep = store.delete_profile(escaped_id).unwrap();
+        assert_eq!(rep.bookmarks_cleared, 1);
+        assert_eq!(store.get_bookmark(&bid).unwrap().profile_id, None);
     }
 }

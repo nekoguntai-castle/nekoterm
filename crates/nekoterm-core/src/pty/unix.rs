@@ -560,6 +560,9 @@ impl Reader {
                 return self.close_sequence(None);
             }
             if self.out.sink.receiver_gone() {
+                if let Some((s, _)) = exit {
+                    return s;
+                }
                 core.begin_close(libc::SIGHUP);
                 continue;
             }
@@ -614,6 +617,9 @@ impl Reader {
                 self.out.on_timer(now)
             };
             if sent.is_err() {
+                if let Some((s, _)) = exit {
+                    return s;
+                }
                 core.begin_close(libc::SIGHUP); // receiver gone, or already closing
                 continue;
             }
@@ -641,6 +647,9 @@ impl Reader {
 
             if eof {
                 if self.out.flush(false).is_err() {
+                    if let Some((s, _)) = exit {
+                        return s;
+                    }
                     core.begin_close(libc::SIGHUP);
                     continue;
                 }

@@ -133,9 +133,38 @@ pub fn parse_itermcolors(data: &[u8], name: &str) -> Result<Theme> {
     })
 }
 
+/// Maximum size of a `.itermcolors` plist we will read from disk (2 MiB).
+const MAX_ITERMCOLORS_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Read a `.itermcolors` file; the theme name is the file stem.
 pub fn load_itermcolors_file(path: &std::path::Path) -> Result<Theme> {
-    let data = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+    let meta = file.metadata().map_err(|e| Error::io(path, e))?;
+    if !meta.is_file() {
+        return Err(Error::Invalid(format!(
+            "{}: not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_ITERMCOLORS_BYTES {
+        return Err(Error::Invalid(format!(
+            "{}: theme file exceeds {} bytes",
+            path.display(),
+            MAX_ITERMCOLORS_BYTES
+        )));
+    }
+    let mut data = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_ITERMCOLORS_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Error::io(path, e))?;
+    if data.len() as u64 > MAX_ITERMCOLORS_BYTES {
+        return Err(Error::Invalid(format!(
+            "{}: theme file exceeds {} bytes",
+            path.display(),
+            MAX_ITERMCOLORS_BYTES
+        )));
+    }
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())

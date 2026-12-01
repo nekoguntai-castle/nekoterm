@@ -905,10 +905,14 @@ impl BookmarkEditor {
             return;
         }
         self.hint_key = Some(host.clone());
+        let expected = host.clone();
         bg(
             cx,
             move || crate::connect::config_hint(&host),
-            |this, hint, cx| {
+            move |this, hint, cx| {
+                if !matches!(this.m.kind, Kind::Ssh) || this.hint_key.as_ref() != Some(&expected) {
+                    return;
+                }
                 if this.config_hint == hint {
                     return;
                 }
