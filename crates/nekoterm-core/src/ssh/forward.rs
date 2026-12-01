@@ -11,7 +11,7 @@ use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::handler::ClientHandler;
 use super::options::ForwardSpec;
-use bytes::Bytes;
+use bytes::BytesMut;
 use russh::Channel;
 use russh::client::{Handle, Msg};
 use std::collections::HashMap;
@@ -166,21 +166,23 @@ async fn pump(tcp: TcpStream, channel: Channel<Msg>, stats: &Arc<Stats>) {
         }
     };
     let up = async {
-        let mut buf = vec![0u8; 32 * 1024];
+        const ARENA: usize = 256 * 1024;
+        const MIN_SPARE: usize = 32 * 1024;
+        let mut arena = BytesMut::with_capacity(ARENA);
         loop {
-            match rd.read(&mut buf).await {
+            if arena.capacity() - arena.len() < MIN_SPARE {
+                arena.reserve(ARENA);
+            }
+            match rd.read_buf(&mut arena).await {
                 Ok(0) => {
                     let _ = write.eof().await;
                     return Ok(());
                 }
                 Ok(n) => {
                     stats.up.fetch_add(n as u64, Ordering::Relaxed);
+                    let data = arena.split().freeze();
                     // Waits for remote window: a stalled remote stops us reading the socket.
-                    if write
-                        .data_bytes(Bytes::copy_from_slice(&buf[..n]))
-                        .await
-                        .is_err()
-                    {
+                    if write.data_bytes(data).await.is_err() {
                         return Err(());
                     }
                 }

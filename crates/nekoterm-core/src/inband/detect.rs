@@ -86,32 +86,16 @@ pub struct Detector {
     hold_since: Option<Instant>,
 }
 
-#[inline]
-fn is_cand(b: u8) -> bool {
-    b == 0x18 || b == b'Z'
-}
-
-/// First candidate byte at or after `from`. The block loop has no early exit, so the compiler
-/// turns it into vector compares; only a block that holds a candidate is looked at byte by byte.
-fn find_cand(chunk: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + 32 <= chunk.len() {
-        let blk = &chunk[i..i + 32];
-        let mut acc = 0u8;
-        for &b in blk {
-            acc |= is_cand(b) as u8;
-        }
-        if acc != 0
-            && let Some(k) = blk.iter().position(|&b| is_cand(b))
-        {
-            return Some(i + k);
-        }
-        i += 32;
-    }
-    chunk[i.min(chunk.len())..]
-        .iter()
-        .position(|&b| is_cand(b))
-        .map(|k| i + k)
+/// First candidate byte at or after `from` for the enabled protocols.
+fn find_cand(chunk: &[u8], from: usize, zmodem: bool, trzsz: bool) -> Option<usize> {
+    let hay = &chunk[from..];
+    let off = match (zmodem, trzsz) {
+        (true, true) => memchr::memchr2(0x18, b'Z', hay),
+        (true, false) => memchr::memchr(0x18, hay),
+        (false, true) => memchr::memchr(b'Z', hay),
+        (false, false) => None,
+    };
+    off.map(|k| from + k)
 }
 
 impl Detector {
@@ -217,6 +201,12 @@ impl Detector {
 
     /// Process one chunk of output.
     pub fn feed(&mut self, chunk: &[u8], now: Instant) -> Scan {
+        if !self.cfg.zmodem && !self.cfg.trzsz {
+            return Scan {
+                pass_end: chunk.len(),
+                ..Scan::default()
+            };
+        }
         let mut scan = Scan::default();
         let mut start = 0;
         if !self.hold.is_empty() {
@@ -249,7 +239,7 @@ impl Detector {
             start = 0;
         }
         let mut from = start;
-        while let Some(p) = find_cand(chunk, from) {
+        while let Some(p) = find_cand(chunk, from, self.cfg.zmodem, self.cfg.trzsz) {
             from = p + 1;
             let cands: [usize; 2] = if chunk[p] == 0x18 {
                 [2, usize::MAX]

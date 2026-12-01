@@ -22,6 +22,8 @@ pub fn runtime() -> Result<&'static Runtime, SshError> {
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let rt = Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(32)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
         .thread_name("nekoterm-ssh")
         .enable_all()
         .build()

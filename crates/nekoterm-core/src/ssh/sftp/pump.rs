@@ -6,7 +6,7 @@ use super::error::SftpError;
 use super::progress::RateLimiter;
 use super::transfer::{Run, Signal, or_stop};
 use crate::ssh::Untrusted;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
@@ -120,10 +120,10 @@ async fn read_loop<'a>(
             let mut off = start;
             while off < limit {
                 let want = (limit - off).min(u64::from(chunk)) as usize;
-                let mut buf = vec![0u8; want];
-                let mut got = 0;
-                while got < want {
-                    let n = match or_stop(ctl, file.read(&mut buf[got..])).await {
+                let mut buf = BytesMut::with_capacity(want);
+                while buf.len() < want {
+                    let rem = (want - buf.len()) as u64;
+                    let n = match or_stop(ctl, (&mut file).take(rem).read_buf(&mut buf)).await {
                         Ok(r) => {
                             r.map_err(|e| SftpError::local("read", Path::new("<source>"), &e))?
                         }
@@ -132,14 +132,13 @@ async fn read_loop<'a>(
                     if n == 0 {
                         break;
                     }
-                    got += n;
                 }
-                buf.truncate(got);
+                let got = buf.len();
                 if got == 0 {
                     break;
                 }
                 let n = got as u64;
-                match or_stop(ctl, tx.send((off, Bytes::from(buf)))).await {
+                match or_stop(ctl, tx.send((off, buf.freeze()))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => return Ok(PumpEnd::Done), // the writer ended; it reports why
                     Err(s) => return Ok(PumpEnd::Stopped(s)),
@@ -220,12 +219,12 @@ async fn read_loop<'a>(
                 };
                 let Some((slot_off, res)) = next else { break };
                 let b = res?;
-                let Some(slot) = slots.get_mut(&slot_off) else {
-                    return Err(SftpError::Protocol(
-                        "internal: reply for an unknown slot".into(),
-                    ));
-                };
                 if b.is_empty() {
+                    let Some(slot) = slots.get_mut(&slot_off) else {
+                        return Err(SftpError::Protocol(
+                            "internal: reply for an unknown slot".into(),
+                        ));
+                    };
                     // The end of the file, inside or at the start of this slot.
                     let at = slot_off + slot.buf.len() as u64;
                     eof_at = Some(eof_at.map_or(at, |e| e.min(at)));
@@ -236,22 +235,13 @@ async fn read_loop<'a>(
                     }
                     continue;
                 }
-                slot.buf.extend_from_slice(&b);
-                slot.replies += 1;
-                if (slot.buf.len() as u32) < slot.want {
-                    // A short reply that is not the end: ask for the rest of this slot, and only it.
-                    if slot.replies >= REPLY_GRACE
-                        && slot.buf.len() / (slot.replies as usize) < MIN_AVG_REPLY
-                    {
-                        return Err(SftpError::Protocol(
-                            "the server answers reads with far less data than asked for".into(),
-                        ));
+                match push_slot_reply(&mut slots, slot_off, b)? {
+                    SlotAction::Done(chunk_bytes) => {
+                        done.insert(slot_off, chunk_bytes);
                     }
-                    let at = slot_off + slot.buf.len() as u64;
-                    let rest = slot.want - slot.buf.len() as u32;
-                    issue(&mut inflight, file, slot_off, at, rest);
-                } else if let Some(s) = slots.remove(&slot_off) {
-                    done.insert(slot_off, Bytes::from(s.buf));
+                    SlotAction::More { at, rest } => {
+                        issue(&mut inflight, file, slot_off, at, rest);
+                    }
                 }
             }
             match size {
@@ -423,5 +413,106 @@ async fn write_loop(
                 None => PumpEnd::Done,
             })
         }
+    }
+}
+
+enum SlotAction {
+    Done(Bytes),
+    More { at: u64, rest: u32 },
+}
+
+fn push_slot_reply(
+    slots: &mut BTreeMap<u64, Slot>,
+    slot_off: u64,
+    b: Bytes,
+) -> Result<SlotAction, SftpError> {
+    let Some(slot) = slots.get_mut(&slot_off) else {
+        return Err(SftpError::Protocol(
+            "internal: reply for an unknown slot".into(),
+        ));
+    };
+    if slot.buf.is_empty() && b.len() >= slot.want as usize {
+        slots.remove(&slot_off);
+        return Ok(SlotAction::Done(b));
+    }
+    if slot.buf.is_empty() {
+        slot.buf.reserve(slot.want as usize);
+    }
+    slot.buf.extend_from_slice(&b);
+    slot.replies += 1;
+    if (slot.buf.len() as u32) < slot.want {
+        // A short reply that is not the end: ask for the rest of this slot, and only it.
+        if slot.replies >= REPLY_GRACE && slot.buf.len() / (slot.replies as usize) < MIN_AVG_REPLY {
+            return Err(SftpError::Protocol(
+                "the server answers reads with far less data than asked for".into(),
+            ));
+        }
+        let at = slot_off + slot.buf.len() as u64;
+        let rest = slot.want - slot.buf.len() as u32;
+        Ok(SlotAction::More { at, rest })
+    } else {
+        let s = slots
+            .remove(&slot_off)
+            .ok_or_else(|| SftpError::Protocol("internal: reply for an unknown slot".into()))?;
+        Ok(SlotAction::Done(Bytes::from(s.buf)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_single_reply_is_zero_copy_fast_path() {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            64,
+            Slot {
+                want: 32,
+                buf: Vec::new(),
+                replies: 0,
+            },
+        );
+        let reply = Bytes::from(vec![0x5a; 32]);
+        let ptr = reply.as_ptr();
+        let res = push_slot_reply(&mut slots, 64, reply).unwrap();
+        assert!(slots.is_empty());
+        match res {
+            SlotAction::Done(out) => {
+                assert_eq!(out.as_ptr(), ptr, "full reply must pass through zero-copy");
+                assert_eq!(out.len(), 32);
+            }
+            SlotAction::More { .. } => panic!("expected Done"),
+        }
+    }
+
+    #[test]
+    fn short_replies_reserve_and_accumulate() {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            0,
+            Slot {
+                want: 2048,
+                buf: Vec::new(),
+                replies: 0,
+            },
+        );
+        match push_slot_reply(&mut slots, 0, Bytes::from(vec![1u8; 1024])).unwrap() {
+            SlotAction::More { at, rest } => {
+                assert_eq!(at, 1024);
+                assert_eq!(rest, 1024);
+            }
+            SlotAction::Done(_) => panic!("expected More"),
+        }
+        assert!(slots.get(&0).unwrap().buf.capacity() >= 2048);
+        match push_slot_reply(&mut slots, 0, Bytes::from(vec![2u8; 1024])).unwrap() {
+            SlotAction::Done(out) => {
+                assert_eq!(out.len(), 2048);
+                assert!(out[..1024].iter().all(|&b| b == 1));
+                assert!(out[1024..].iter().all(|&b| b == 2));
+            }
+            SlotAction::More { .. } => panic!("expected Done"),
+        }
+        assert!(slots.is_empty());
     }
 }

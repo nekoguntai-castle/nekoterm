@@ -131,7 +131,7 @@ impl Parser {
                     // so where a subnegotiation is abandoned does not depend on chunking.
                     let rest = &input[i..];
                     let scan = &rest[..rest.len().min(SB_ABORT - self.sb_seen)];
-                    let n = scan.iter().position(|&b| b == IAC).unwrap_or(scan.len());
+                    let n = memchr::memchr(IAC, scan).unwrap_or(scan.len());
                     self.sb_push(&scan[..n]);
                     i += n;
                     if n < scan.len() {
@@ -218,14 +218,12 @@ impl Parser {
                 }
                 i += 1;
             } else {
-                let mut j = i + 1;
-                while j < input.len()
-                    && input[j] != IAC
-                    && input[j] != b'\r'
-                    && !(lf && input[j] == b'\n')
-                {
-                    j += 1;
+                let j = if lf {
+                    memchr::memchr3(IAC, b'\r', b'\n', &input[i + 1..])
+                } else {
+                    memchr::memchr2(IAC, b'\r', &input[i + 1..])
                 }
+                .map_or(input.len(), |k| i + 1 + k);
                 self.emit(&input[i..j], h);
                 i = j;
             }

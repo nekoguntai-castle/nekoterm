@@ -82,28 +82,32 @@ impl OscScanner {
                     }
                     i += 1;
                 }
-                State::Osc | State::Skip => {
-                    let collecting = self.state == State::Osc;
+                State::Skip => match memchr::memchr2(0x07, 0x1b, &data[i..]) {
+                    None => return (data.len(), None),
+                    Some(off) => {
+                        let b = data[i + off];
+                        i += off + 1;
+                        self.state = if b == 0x07 {
+                            State::Ground
+                        } else {
+                            State::SkipEsc
+                        };
+                    }
+                },
+                State::Osc => {
                     let b = data[i];
                     i += 1;
                     match b {
                         0x07 => {
-                            if collecting && let Some(ev) = self.finish() {
+                            if let Some(ev) = self.finish() {
                                 return (i, Some(ev));
                             }
                             self.state = State::Ground;
                         }
-                        0x1b => {
-                            self.state = if collecting {
-                                State::OscEsc
-                            } else {
-                                State::SkipEsc
-                            }
-                        }
+                        0x1b => self.state = State::OscEsc,
                         // CAN and SUB cancel the sequence.
                         0x18 | 0x1a => self.state = State::Ground,
-                        _ if collecting => self.collect(b),
-                        _ => {}
+                        _ => self.collect(b),
                     }
                 }
                 State::OscEsc | State::SkipEsc => {
@@ -132,7 +136,7 @@ impl OscScanner {
             return;
         }
         self.buf.push(b);
-        if !could_be_ours(&self.buf) {
+        if self.buf.len() <= 4 && !could_be_ours(&self.buf) {
             self.buf.clear();
             self.state = State::Skip;
         }

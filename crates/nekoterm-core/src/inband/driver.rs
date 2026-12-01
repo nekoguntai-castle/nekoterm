@@ -216,7 +216,7 @@ pub fn attach_on(
     rx: mpsc::Receiver<SessionEvent>,
     opts: InbandOptions,
 ) -> Inband {
-    let (ev_tx, events) = mpsc::channel(64);
+    let (ev_tx, events) = mpsc::channel(16);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let ids = Arc::new(AtomicU64::new(1));
     let task_ids = ids.clone();
@@ -311,7 +311,7 @@ struct Task {
     suppress_until: Option<Instant>,
     /// When the last unanswered offer was made.
     last_offer: Option<Instant>,
-    wtx: mpsc::UnboundedSender<(u64, u64, Bytes)>,
+    wtx: Option<mpsc::UnboundedSender<(u64, u64, Bytes)>>,
     /// Output queued before the epoch changed is dropped by the writer (a transfer ended).
     epoch: Arc<AtomicU64>,
     /// Incremented on every new transfer start (`Cmd::Start` / `Cmd::Accept`) without dropping
@@ -427,34 +427,6 @@ impl Task {
         opts: InbandOptions,
         ids: Arc<AtomicU64>,
     ) -> Task {
-        let (wtx, mut wrx) = mpsc::unbounded_channel::<(u64, u64, Bytes)>();
-        let epoch = Arc::new(AtomicU64::new(0));
-        let wgen = Arc::new(AtomicU64::new(0));
-        let queued = Arc::new(AtomicUsize::new(0));
-        let wfail_gen = Arc::new(AtomicU64::new(u64::MAX));
-        let wnote = Arc::new(Notify::new());
-        {
-            let (session, queued, wfail_gen, wnote, epoch, wgen) = (
-                session.clone(),
-                queued.clone(),
-                wfail_gen.clone(),
-                wnote.clone(),
-                epoch.clone(),
-                wgen.clone(),
-            );
-            tokio::spawn(async move {
-                while let Some((e, g, b)) = wrx.recv().await {
-                    let n = b.len();
-                    // Stale protocol data must not reach the shell after the transfer is over.
-                    let ok = e < epoch.load(Ordering::Acquire) || session.write(b).await;
-                    queued.fetch_sub(n, Ordering::AcqRel);
-                    if !ok && g == wgen.load(Ordering::Acquire) {
-                        wfail_gen.store(g, Ordering::Release);
-                    }
-                    wnote.notify_one();
-                }
-            });
-        }
         Task {
             det: Detector::new(opts.detector.clone()),
             session,
@@ -467,12 +439,12 @@ impl Task {
             link_down: false,
             suppress_until: None,
             last_offer: None,
-            wtx,
-            epoch,
-            wgen,
-            queued,
-            wfail_gen,
-            wnote,
+            wtx: None,
+            epoch: Arc::new(AtomicU64::new(0)),
+            wgen: Arc::new(AtomicU64::new(0)),
+            queued: Arc::new(AtomicUsize::new(0)),
+            wfail_gen: Arc::new(AtomicU64::new(u64::MAX)),
+            wnote: Arc::new(Notify::new()),
             overflow: false,
             gone: false,
         }
@@ -520,7 +492,31 @@ impl Task {
             return;
         }
         self.queued.fetch_add(out.len(), Ordering::AcqRel);
-        let _ = self.wtx.send((
+        let wtx = self.wtx.get_or_insert_with(|| {
+            let (wtx, mut wrx) = mpsc::unbounded_channel::<(u64, u64, Bytes)>();
+            let (session, queued, wfail_gen, wnote, epoch, wgen) = (
+                self.session.clone(),
+                self.queued.clone(),
+                self.wfail_gen.clone(),
+                self.wnote.clone(),
+                self.epoch.clone(),
+                self.wgen.clone(),
+            );
+            tokio::spawn(async move {
+                while let Some((e, g, b)) = wrx.recv().await {
+                    let n = b.len();
+                    // Stale protocol data must not reach the shell after the transfer is over.
+                    let ok = e < epoch.load(Ordering::Acquire) || session.write(b).await;
+                    queued.fetch_sub(n, Ordering::AcqRel);
+                    if !ok && g == wgen.load(Ordering::Acquire) {
+                        wfail_gen.store(g, Ordering::Release);
+                    }
+                    wnote.notify_one();
+                }
+            });
+            wtx
+        });
+        let _ = wtx.send((
             self.epoch.load(Ordering::Acquire),
             self.wgen.load(Ordering::Acquire),
             Bytes::from(out),

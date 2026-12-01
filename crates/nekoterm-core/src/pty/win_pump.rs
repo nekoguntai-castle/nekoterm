@@ -645,19 +645,23 @@ fn writer_main<O: Os>(
     let waker = Waker::from(core.writer.clone());
     loop {
         // Wait for input; wake on close so the thread (and its handle) goes away.
-        let buf = {
-            let mut fut = Box::pin(rx.recv());
-            loop {
-                let mut cx = Context::from_waker(&waker);
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(Some(b)) => break b,
-                    Poll::Ready(None) => return,
-                    Poll::Pending => {}
+        let buf = match rx.try_recv() {
+            Ok(b) => b,
+            Err(mpsc::error::TryRecvError::Disconnected) => return,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let mut fut = std::pin::pin!(rx.recv());
+                loop {
+                    let mut cx = Context::from_waker(&waker);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Some(b)) => break b,
+                        Poll::Ready(None) => return,
+                        Poll::Pending => {}
+                    }
+                    if core.is_over() {
+                        return;
+                    }
+                    core.writer.wait();
                 }
-                if core.is_over() {
-                    return;
-                }
-                core.writer.wait();
             }
         };
         let mut off = 0;
@@ -720,7 +724,7 @@ impl<O: Os> WinSink<O> {
             Err(mpsc::error::TrySendError::Full(ev)) => ev,
         };
         let tx = self.tx.clone();
-        let mut fut = Box::pin(tx.reserve());
+        let mut fut = std::pin::pin!(tx.reserve());
         loop {
             let mut cx = Context::from_waker(&self.waker);
             match fut.as_mut().poll(&mut cx) {
@@ -812,12 +816,23 @@ fn run<O: Os>(out: &mut Out<WinSink<O>>) -> State {
             eof = true;
         }
         let got = !taken.data.is_empty();
-        for b in &taken.data {
-            out.pending.extend_from_slice(b);
-        }
         let sent = if got {
             last_data = now;
-            out.after_read(now)
+            if out.pending.is_empty()
+                && taken.data.len() == 1
+                && let Some(b) = taken.data.front()
+                && let Some(r) = out.try_passthrough(b, now)
+            {
+                r
+            } else {
+                if out.pending.capacity() - out.pending.len() < MIN_SPARE {
+                    out.pending.reserve(ARENA);
+                }
+                for b in &taken.data {
+                    out.pending.extend_from_slice(b);
+                }
+                out.after_read(now)
+            }
         } else {
             out.on_timer(now)
         };

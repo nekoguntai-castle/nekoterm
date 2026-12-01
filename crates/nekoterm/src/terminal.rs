@@ -100,6 +100,8 @@ pub struct Shared {
     log_input: AtomicBool,
     /// When typed input may be recorded (`streams::gate`).
     gate: crate::streams::gate::InputGate,
+    /// True once the current log has stopped on an error and its notice was recorded.
+    log_stopped: AtomicBool,
     cols: AtomicU16,
     rows: AtomicU16,
     /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
@@ -147,6 +149,7 @@ impl Shared {
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
             gate: Default::default(),
+            log_stopped: AtomicBool::new(false),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             activity: AtomicBool::new(false),
@@ -172,6 +175,7 @@ impl Shared {
             log,
             told: LogTold::default(),
         });
+        self.log_stopped.store(false, Ordering::Release);
         // `log_input` is stored before `logging` (Release); readers load `logging` (Acquire) first.
         self.log_input.store(logs_input, Ordering::Release);
         self.logging.store(true, Ordering::Release);
@@ -721,7 +725,7 @@ fn take_event(
             if shared.logging.load(Ordering::Acquire)
                 && let Some(a) = lock(&shared.log).as_ref()
             {
-                a.log.output(&b);
+                a.log.output_bytes(b.clone());
             }
             let n = b.len();
             batch.push(b);
@@ -798,21 +802,32 @@ fn log_notices(
 
 /// The log has a problem: say so, in the tab, as NekoTerm's own line (see [`log_notices`]).
 fn tell_log_trouble(shared: &Shared) {
+    if shared.log_stopped.load(Ordering::Acquire) {
+        return;
+    }
     let notices = {
         let mut guard = lock(&shared.log);
         let Some(active) = guard.as_mut() else {
             return;
         };
         if active.told.stopped {
+            shared.log_stopped.store(true, Ordering::Release);
+            return;
+        }
+        if !active.log.has_trouble() {
             return;
         }
         let st = active.log.stats();
-        log_notices(
+        let notices = log_notices(
             &mut active.told,
             st.error.as_deref(),
             st.rotation_error.as_deref(),
             st.dropped_bytes,
-        )
+        );
+        if active.told.stopped {
+            shared.log_stopped.store(true, Ordering::Release);
+        }
+        notices
     };
     for n in notices {
         shared.push_notice(n);

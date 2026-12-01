@@ -20,10 +20,11 @@ use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 /// Receive window per channel (also `client::Config::window_size`).
 pub(crate) const WINDOW: u32 = 4 * 1024 * 1024;
@@ -97,23 +98,96 @@ impl Shared {
 /// Handle to a channel's inbound queue. Dropping it stops the drain task.
 pub(crate) struct Pipe {
     shared: Arc<Shared>,
-    credit: mpsc::UnboundedSender<u32>,
+    owed: Arc<AtomicU32>,
+    credit_notify: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
     stop: Arc<Notify>,
+}
+
+trait PipeRead: Send + 'static {
+    fn wait_msg(&mut self) -> impl std::future::Future<Output = Option<ChannelMsg>> + Send;
+}
+
+impl PipeRead for ChannelReadHalf {
+    fn wait_msg(&mut self) -> impl std::future::Future<Output = Option<ChannelMsg>> + Send {
+        self.wait()
+    }
+}
+
+trait WindowSink: Send + Sync + 'static {
+    fn window_consumed(&self, bytes: u32) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl WindowSink for ChannelWriteHalf<Msg> {
+    async fn window_consumed(&self, bytes: u32) {
+        let _ = ChannelWriteHalf::window_consumed(self, bytes).await;
+    }
+}
+
+#[cfg(test)]
+trait ChannelSink: Send + Sync + 'static {
+    fn data_bytes(
+        &self,
+        data: Bytes,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), russh::Error>> + Send + '_>>;
+    fn eof(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+    fn close_owned(self: Arc<Self>) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+}
+
+#[cfg(test)]
+impl ChannelSink for ChannelWriteHalf<Msg> {
+    fn data_bytes(
+        &self,
+        data: Bytes,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), russh::Error>> + Send + '_>> {
+        Box::pin(ChannelWriteHalf::data_bytes(self, data))
+    }
+
+    fn eof(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = ChannelWriteHalf::eof(self).await;
+        })
+    }
+
+    fn close_owned(self: Arc<Self>) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let _ = ChannelWriteHalf::close(&self).await;
+        })
+    }
 }
 
 impl Pipe {
     /// Start draining `read`. `write` is used only to return window.
-    pub(crate) fn start(mut read: ChannelReadHalf, write: Arc<ChannelWriteHalf<Msg>>) -> Pipe {
+    pub(crate) fn start(read: ChannelReadHalf, write: Arc<ChannelWriteHalf<Msg>>) -> Pipe {
+        Self::start_inner(read, write)
+    }
+
+    fn start_inner<R: PipeRead, W: WindowSink>(mut read: R, write: Arc<W>) -> Pipe {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             notify: Notify::new(),
         });
-        let (credit, mut credit_rx) = mpsc::unbounded_channel::<u32>();
+        let owed = Arc::new(AtomicU32::new(0));
+        let credit_notify = Arc::new(Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Notify::new());
-        let (sh, stop_task) = (shared.clone(), stop.clone());
+        let (sh, owed_task, credit_task, stopped_task, stop_task) = (
+            shared.clone(),
+            owed.clone(),
+            credit_notify.clone(),
+            stopped.clone(),
+            stop.clone(),
+        );
         tokio::spawn(async move {
-            let mut owed: u32 = 0;
             loop {
+                if stopped_task.load(Ordering::Acquire) {
+                    let mut st = sh.lock();
+                    st.queue.clear();
+                    st.queued_bytes = 0;
+                    st.ended = true;
+                    sh.wake(&mut st);
+                    return;
+                }
                 tokio::select! {
                     biased;
                     () = stop_task.notified() => {
@@ -124,18 +198,13 @@ impl Pipe {
                         sh.wake(&mut st);
                         return;
                     }
-                    n = credit_rx.recv() => match n {
-                        Some(n) => {
-                            owed = owed.saturating_add(n);
-                            if owed >= CREDIT_STEP {
-                                let _ = write.window_consumed(owed).await;
-                                owed = 0;
-                            }
+                    () = credit_task.notified() => {
+                        let n = owed_task.swap(0, Ordering::AcqRel);
+                        if n > 0 {
+                            write.window_consumed(n).await;
                         }
-                        // The consumer side is gone.
-                        None => return,
-                    },
-                    m = read.wait() => {
+                    }
+                    m = read.wait_msg() => {
                         let mut st = sh.lock();
                         match m {
                             Some(ChannelMsg::Data { data }) => push(&mut st, data, false),
@@ -160,7 +229,9 @@ impl Pipe {
         });
         Pipe {
             shared,
-            credit,
+            owed,
+            credit_notify,
+            stopped,
             stop,
         }
     }
@@ -198,12 +269,31 @@ impl Pipe {
 
     /// Report `n` bytes as consumed: the window grows by that much.
     pub(crate) fn consumed(&self, n: usize) {
-        let _ = self.credit.send(u32::try_from(n).unwrap_or(u32::MAX));
+        let n32 = u32::try_from(n).unwrap_or(u32::MAX);
+        if n32 == 0 {
+            return;
+        }
+        let prev = self
+            .owed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(n32))
+            })
+            .unwrap_or(u32::MAX);
+        if prev.saturating_add(n32) >= CREDIT_STEP {
+            self.credit_notify.notify_one();
+        }
     }
 
     /// Stop now (we closed the channel ourselves): queued data is dropped, `next` returns `End`.
     pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         self.stop.notify_one();
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -241,7 +331,8 @@ fn push(st: &mut State, data: Bytes, ext: bool) {
                 return;
             }
             Chunk::Whole(b) if b.len() + data.len() <= MERGE_LIMIT => {
-                let mut acc = BytesMut::with_capacity(b.len() + data.len());
+                let mut acc =
+                    BytesMut::with_capacity((b.len() + data.len()).clamp(2048, MERGE_LIMIT));
                 acc.extend_from_slice(b);
                 acc.extend_from_slice(&data);
                 *chunk = Chunk::Acc(acc);
@@ -266,37 +357,50 @@ enum ShutdownState {
     Closed,
 }
 
-/// A channel as a byte stream (direct-tcpip, subsystem, jump tunnel). Reading returns window to
-/// the server; a reader that stops stops only this channel. Shutdown sends EOF, dropping closes.
-pub struct ChannelIo {
+#[cfg(not(test))]
+type ChannelWriter = Arc<ChannelWriteHalf<Msg>>;
+#[cfg(test)]
+type ChannelWriter = Arc<dyn ChannelSink>;
+
+struct ChannelDrop {
     pipe: Pipe,
-    write: Arc<ChannelWriteHalf<Msg>>,
+    write: ChannelWriter,
+    /// Keeps the connection alive while either half of the stream exists.
+    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Drop for ChannelDrop {
+    fn drop(&mut self) {
+        // Close the channel (best effort, from a task: Drop cannot await).
+        let w = self.write.clone();
+        self.pipe.stop();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                #[cfg(not(test))]
+                let _ = w.close().await;
+                #[cfg(test)]
+                w.close_owned().await;
+            });
+        }
+    }
+}
+
+/// Read half of a [`ChannelIo`], produced by [`ChannelIo::split`].
+pub(crate) struct ChannelRead {
+    shared: Arc<ChannelDrop>,
     /// Data taken from the queue that did not fit the caller's buffer yet.
     rest: Bytes,
+}
+
+/// Write half of a [`ChannelIo`], produced by [`ChannelIo::split`].
+pub(crate) struct ChannelWrite {
+    shared: Arc<ChannelDrop>,
     /// Explicit shutdown lifecycle so `poll_shutdown` never re-polls a completed future.
     closing: ShutdownState,
-    /// Keeps the connection alive while the stream exists.
-    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
     out: Option<PendingWrite>,
 }
 
-impl ChannelIo {
-    pub(crate) fn new(
-        read: ChannelReadHalf,
-        write: ChannelWriteHalf<Msg>,
-        keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> ChannelIo {
-        let write = Arc::new(write);
-        ChannelIo {
-            pipe: Pipe::start(read, write.clone()),
-            write,
-            rest: Bytes::new(),
-            closing: ShutdownState::Open,
-            _keep: keep,
-            out: None,
-        }
-    }
-
+impl ChannelWrite {
     fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let Some(pending) = self.out.as_mut() else {
             return Poll::Ready(Ok(0));
@@ -317,7 +421,45 @@ impl ChannelIo {
     }
 }
 
-impl AsyncRead for ChannelIo {
+/// A channel as a byte stream (direct-tcpip, subsystem, jump tunnel). Reading returns window to
+/// the server; a reader that stops stops only this channel. Shutdown sends EOF, dropping closes.
+pub struct ChannelIo {
+    rd: ChannelRead,
+    wr: ChannelWrite,
+}
+
+impl ChannelIo {
+    pub(crate) fn new(
+        read: ChannelReadHalf,
+        write: ChannelWriteHalf<Msg>,
+        keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> ChannelIo {
+        let write = Arc::new(write);
+        let pipe = Pipe::start(read, write.clone());
+        let shared = Arc::new(ChannelDrop {
+            pipe,
+            write,
+            _keep: keep,
+        });
+        ChannelIo {
+            rd: ChannelRead {
+                shared: shared.clone(),
+                rest: Bytes::new(),
+            },
+            wr: ChannelWrite {
+                shared,
+                closing: ShutdownState::Open,
+                out: None,
+            },
+        }
+    }
+
+    pub(crate) fn split(self) -> (ChannelRead, ChannelWrite) {
+        (self.rd, self.wr)
+    }
+}
+
+impl AsyncRead for ChannelRead {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -325,7 +467,7 @@ impl AsyncRead for ChannelIo {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if this.rest.is_empty() {
-            let mut st = this.pipe.shared.lock();
+            let mut st = this.shared.pipe.shared.lock();
             loop {
                 match st.queue.pop_front() {
                     Some(Queued::Data(c)) => {
@@ -337,7 +479,7 @@ impl AsyncRead for ChannelIo {
                     Some(Queued::Ext(b)) => {
                         // Stderr of a stream channel is not part of the stream; still return its window.
                         st.queued_bytes -= b.len();
-                        this.pipe.consumed(b.len());
+                        this.shared.pipe.consumed(b.len());
                     }
                     Some(_) => {}
                     None => {
@@ -353,12 +495,12 @@ impl AsyncRead for ChannelIo {
         let n = this.rest.len().min(buf.remaining());
         buf.put_slice(&this.rest[..n]);
         let _ = this.rest.split_to(n);
-        this.pipe.consumed(n);
+        this.shared.pipe.consumed(n);
         Poll::Ready(Ok(()))
     }
 }
 
-impl AsyncWrite for ChannelIo {
+impl AsyncWrite for ChannelWrite {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -382,7 +524,7 @@ impl AsyncWrite for ChannelIo {
                 return Poll::Ready(Ok(0));
             }
             let n = data.len().min(32 * 1024);
-            let w = this.write.clone();
+            let w = this.shared.write.clone();
             let chunk = Bytes::copy_from_slice(&data[..n]);
             let sent = chunk.clone();
             this.out = Some(PendingWrite {
@@ -411,7 +553,7 @@ impl AsyncWrite for ChannelIo {
         loop {
             match &mut this.closing {
                 ShutdownState::Open => {
-                    let w = this.write.clone();
+                    let w = this.shared.write.clone();
                     this.closing = ShutdownState::Closing(Box::pin(async move {
                         let _ = w.eof().await;
                     }));
@@ -429,21 +571,83 @@ impl AsyncWrite for ChannelIo {
     }
 }
 
-impl Drop for ChannelIo {
-    fn drop(&mut self) {
-        // Close the channel (best effort, from a task: Drop cannot await).
-        let w = self.write.clone();
-        self.pipe.stop();
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move {
-                let _ = w.close().await;
-            });
-        }
+impl AsyncRead for ChannelIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.rd).poll_read(cx, buf)
     }
 }
+
+impl AsyncWrite for ChannelIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.wr).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wr).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wr).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    struct FakeRead(mpsc::UnboundedReceiver<ChannelMsg>);
+
+    impl PipeRead for FakeRead {
+        async fn wait_msg(&mut self) -> Option<ChannelMsg> {
+            self.0.recv().await
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeWrite {
+        windows: Mutex<Vec<u32>>,
+        written: Mutex<Vec<u8>>,
+        eofs: AtomicU32,
+        closes: AtomicU32,
+        notify: Notify,
+    }
+
+    impl WindowSink for FakeWrite {
+        async fn window_consumed(&self, bytes: u32) {
+            self.windows.lock().unwrap().push(bytes);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl ChannelSink for FakeWrite {
+        fn data_bytes(
+            &self,
+            data: Bytes,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), russh::Error>> + Send + '_>>
+        {
+            self.written.lock().unwrap().extend_from_slice(&data);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+        fn eof(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            self.eofs.fetch_add(1, Ordering::Relaxed);
+            self.notify.notify_waiters();
+            Box::pin(async {})
+        }
+        fn close_owned(self: Arc<Self>) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+            self.notify.notify_waiters();
+            Box::pin(async {})
+        }
+    }
 
     #[test]
     fn small_chunks_are_merged_and_large_ones_kept_whole() {
@@ -463,5 +667,112 @@ mod tests {
         let before = st.queue.len();
         push(&mut st, Bytes::from_static(b"z"), true);
         assert_eq!(st.queue.len(), before + 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pipe_atomic_credit_threshold_and_drop_stops_task() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let w = Arc::new(FakeWrite::default());
+        let pipe = Pipe::start_inner(FakeRead(rx), w.clone());
+
+        // Below CREDIT_STEP: no window_consumed sent yet.
+        pipe.consumed(100_000);
+        tokio::task::yield_now().await;
+        assert!(w.windows.lock().unwrap().is_empty());
+
+        // Crossing CREDIT_STEP notifies and returns total owed.
+        pipe.consumed(200_000);
+        while w.windows.lock().unwrap().is_empty() {
+            w.notify.notified().await;
+        }
+        assert_eq!(*w.windows.lock().unwrap(), vec![300_000]);
+
+        // Dropping Pipe stops the drain task cleanly (closing the channel receiver / marking ended).
+        drop(pipe);
+        // Once the drain task exits, `tx.send(...)` will observe receiver dropped.
+        for _ in 0..50 {
+            if tx.is_closed() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(tx.is_closed(), "drain task must exit when Pipe drops");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pipe_consumed_saturates_instead_of_wrapping() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let w = Arc::new(FakeWrite::default());
+        let pipe = Pipe::start_inner(FakeRead(rx), w.clone());
+
+        // Set owed near u32::MAX, then consume more: must saturate at u32::MAX rather than wrap.
+        pipe.owed.store(u32::MAX - 10, Ordering::Release);
+        pipe.consumed(100);
+        assert_eq!(pipe.owed.load(Ordering::Acquire), u32::MAX);
+
+        while w.windows.lock().unwrap().is_empty() {
+            w.notify.notified().await;
+        }
+        assert_eq!(*w.windows.lock().unwrap(), vec![u32::MAX]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn channel_io_split_concurrent_read_and_write() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let w = Arc::new(FakeWrite::default());
+        let pipe = Pipe::start_inner(FakeRead(rx), w.clone());
+        let shared = Arc::new(ChannelDrop {
+            pipe,
+            write: w.clone(),
+            _keep: None,
+        });
+        let io = ChannelIo {
+            rd: ChannelRead {
+                shared: shared.clone(),
+                rest: Bytes::new(),
+            },
+            wr: ChannelWrite {
+                shared,
+                closing: ShutdownState::Open,
+                out: None,
+            },
+        };
+        let (mut rd, mut wr) = io.split();
+
+        tx.send(ChannelMsg::Data {
+            data: Bytes::from_static(b"hello "),
+        })
+        .unwrap();
+        tx.send(ChannelMsg::Data {
+            data: Bytes::from_static(b"split"),
+        })
+        .unwrap();
+        tx.send(ChannelMsg::Eof).unwrap();
+
+        let (read_res, write_res) = tokio::join!(
+            async {
+                let mut out = Vec::new();
+                rd.read_to_end(&mut out).await.map(|_| out)
+            },
+            async {
+                wr.write_all(b"outbound").await?;
+                wr.shutdown().await
+            }
+        );
+
+        assert_eq!(read_res.unwrap(), b"hello split");
+        write_res.unwrap();
+        assert_eq!(&*w.written.lock().unwrap(), b"outbound");
+        assert_eq!(w.eofs.load(Ordering::Relaxed), 1);
+
+        // Close happens only after both halves are dropped.
+        drop(rd);
+        tokio::task::yield_now().await;
+        assert_eq!(w.closes.load(Ordering::Relaxed), 0);
+        drop(wr);
+        while w.closes.load(Ordering::Relaxed) == 0 {
+            w.notify.notified().await;
+        }
+        assert_eq!(w.closes.load(Ordering::Relaxed), 1);
     }
 }

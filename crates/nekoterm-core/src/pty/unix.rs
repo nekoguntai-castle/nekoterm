@@ -462,7 +462,7 @@ impl Sink {
             Err(mpsc::error::TrySendError::Full(ev)) => ev,
         };
         let tx = self.tx.clone();
-        let mut fut = Box::pin(tx.reserve());
+        let mut fut = std::pin::pin!(tx.reserve());
         loop {
             let mut cx = Context::from_waker(&self.waker);
             match fut.as_mut().poll(&mut cx) {
@@ -729,19 +729,23 @@ fn writer_main(fd: OwnedFd, mut rx: mpsc::Receiver<Bytes>, core: Arc<Core>) {
     let waker = Waker::from(wake.clone());
     loop {
         // Wait for input; wake on close so the thread (and its descriptor) goes away.
-        let buf = {
-            let mut fut = Box::pin(rx.recv());
-            loop {
-                let mut cx = Context::from_waker(&waker);
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(Some(b)) => break b,
-                    Poll::Ready(None) => return,
-                    Poll::Pending => {}
+        let buf = match rx.try_recv() {
+            Ok(b) => b,
+            Err(mpsc::error::TryRecvError::Disconnected) => return,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let mut fut = std::pin::pin!(rx.recv());
+                loop {
+                    let mut cx = Context::from_waker(&waker);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Some(b)) => break b,
+                        Poll::Ready(None) => return,
+                        Poll::Pending => {}
+                    }
+                    if core.is_over() {
+                        return;
+                    }
+                    wake.wait(-1);
                 }
-                if core.is_over() {
-                    return;
-                }
-                wake.wait(-1);
             }
         };
         let mut off = 0;
