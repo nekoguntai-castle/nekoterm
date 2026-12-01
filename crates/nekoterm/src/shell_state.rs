@@ -135,21 +135,49 @@ fn history<T>(term: &Term<T>) -> usize {
     term.total_lines().saturating_sub(term.screen_lines())
 }
 
+/// Plain grid metadata extracted under the terminal lock so [`ShellState::gutter_for`] can run
+/// after dropping the lock.
+#[derive(Clone, Copy, Debug)]
+pub struct GridMeta {
+    pub scrolled: i64,
+    pub history: usize,
+    pub display_offset: usize,
+    pub screen_lines: usize,
+    pub epoch: u64,
+    pub alt_screen: bool,
+}
+
+impl GridMeta {
+    pub fn from_term<T>(term: &Term<T>) -> Self {
+        GridMeta {
+            scrolled: scrolled(term),
+            history: history(term),
+            display_offset: term.grid().display_offset(),
+            screen_lines: term.screen_lines(),
+            epoch: term.grid().epoch(),
+            alt_screen: alt_screen(term),
+        }
+    }
+}
+
 impl ShellState {
+    fn sync_meta(&mut self, grid: GridMeta) -> bool {
+        if grid.alt_screen {
+            return false;
+        }
+        if grid.epoch != self.epoch {
+            self.epoch = grid.epoch;
+            self.marks.clear();
+        }
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
+        self.marks.trim_before(oldest);
+        true
+    }
+
     /// Bring the marks in step with the grid: forget them after a reset, drop the ones scrolled
     /// out of the history. `false` (and nothing done) while the alternate screen is shown.
     pub fn sync<T>(&mut self, term: &Term<T>) -> bool {
-        if alt_screen(term) {
-            return false;
-        }
-        let epoch = term.grid().epoch();
-        if epoch != self.epoch {
-            self.epoch = epoch;
-            self.marks.clear();
-        }
-        let oldest = scrolled(term).saturating_sub(history(term) as i64);
-        self.marks.trim_before(oldest);
-        true
+        self.sync_meta(GridMeta::from_term(term))
     }
 
     /// A mark arrived and the emulator has handled everything before it: record it at the cursor.
@@ -183,23 +211,34 @@ impl ShellState {
         }
     }
 
-    /// The prompt lines in the viewport, as (row, the command failed).
-    pub fn gutter<T>(&mut self, term: &Term<T>) -> Vec<(usize, bool)> {
-        if self.marks.is_empty() || !self.sync(term) {
+    /// The prompt lines in the viewport, as (row, the command failed), computed from plain
+    /// [`GridMeta`] without holding the terminal lock.
+    pub fn gutter_for(&mut self, grid: GridMeta) -> Vec<(usize, bool)> {
+        if self.marks.is_empty() || !self.sync_meta(grid) {
             return Vec::new();
         }
-        let offset = term.grid().display_offset() as i64;
-        let rows = term.screen_lines() as i64;
-        self.marks
-            .records()
+        let offset = grid.display_offset as i64;
+        let rows = grid.screen_lines as i64;
+        let first_id = grid.scrolled.saturating_sub(offset);
+        let records = self.marks.records();
+        let start = records.partition_point(|r| r.prompt.line < first_id);
+        records
             .iter()
+            .skip(start)
+            .take_while(|r| r.prompt.line.saturating_sub(grid.scrolled) + offset < rows)
             .filter_map(|r| {
-                let row = line_of_id(term, r.prompt.line) + offset;
+                let row = r.prompt.line.saturating_sub(grid.scrolled) + offset;
                 (0..rows)
                     .contains(&row)
                     .then_some((row as usize, r.failed()))
             })
             .collect()
+    }
+
+    /// The prompt lines in the viewport, as (row, the command failed).
+    #[cfg(test)]
+    pub fn gutter<T>(&mut self, term: &Term<T>) -> Vec<(usize, bool)> {
+        self.gutter_for(GridMeta::from_term(term))
     }
 
     /// Scroll the view to the previous (`back`) or next prompt, counted from the top line of the
@@ -242,24 +281,34 @@ impl ShellState {
         if self.marks.is_empty() || !self.sync(term) {
             return None;
         }
-        let starts = LogicalLines::of(term);
+        let oldest = self
+            .marks
+            .records()
+            .front()
+            .map(|r| line_of_id(term, r.prompt.line));
+        let starts = LogicalLines::of_bound(term, oldest, None);
         let mut map = HashMap::new();
+        let mut max_k = 0usize;
         for r in self.marks.records() {
             for pos in [Some(r.prompt), r.input, r.output, r.end]
                 .into_iter()
                 .flatten()
             {
                 let row = line_of_id(term, pos.line);
-                map.entry(pos)
+                let val = *map
+                    .entry(pos)
                     .or_insert_with(|| starts.locate(row).map(|(k, within)| (k, within, pos.col)));
+                if let Some((k, _, _)) = val {
+                    max_k = max_k.max(k);
+                }
             }
         }
-        Some(Anchors { map })
+        Some(Anchors { map, max_k })
     }
 
     /// Put the marks back after a resize.
     pub fn restore<T>(&mut self, term: &Term<T>, anchors: Anchors) {
-        let starts = LogicalLines::of(term);
+        let starts = LogicalLines::of_bound(term, None, Some(anchors.max_k + 1));
         let cols = u32::try_from(term.columns().saturating_sub(1)).unwrap_or(0);
         self.marks.remap(|pos| {
             let (k, within, col) = (*anchors.map.get(&pos)?)?;
@@ -308,8 +357,13 @@ fn wrapped<T>(term: &Term<T>, row: i64) -> bool {
 }
 
 impl LogicalLines {
-    fn of<T>(term: &Term<T>) -> LogicalLines {
+    fn of_bound<T>(
+        term: &Term<T>,
+        stop_row: Option<i64>,
+        max_lines: Option<usize>,
+    ) -> LogicalLines {
         let top = -(history(term) as i64);
+        let stop = stop_row.map_or(top, |r| r.max(top));
         let screen_last = term.screen_lines() as i64 - 1;
         let cursor = i64::from(term.grid().cursor.point.line.0);
         let mut cursor_end = cursor;
@@ -324,12 +378,17 @@ impl LogicalLines {
                 s -= 1;
             }
             starts.push(s);
-            if s <= top {
+            if s <= stop || max_lines.is_some_and(|m| starts.len() >= m) {
                 break;
             }
             row = s - 1;
         }
         LogicalLines { starts, cursor_end }
+    }
+
+    #[cfg(test)]
+    fn of<T>(term: &Term<T>) -> LogicalLines {
+        Self::of_bound(term, None, None)
     }
 
     /// (logical line, row within it) of `row`; `None` below the cursor's logical line or above
@@ -361,6 +420,7 @@ impl LogicalLines {
 #[derive(Debug)]
 pub struct Anchors {
     map: HashMap<Pos, Option<(usize, usize, u32)>>,
+    max_k: usize,
 }
 
 /// The text between two positions: from `start` to `end`, not including the end's line when it
@@ -1071,5 +1131,74 @@ mod tests {
             Some("remote.example"),
             "the last good report is still the one held"
         );
+    }
+
+    #[test]
+    fn binary_searched_gutter_matches_linear_scan_with_many_marks() {
+        let mut r = Rig::new(30, 6, 500);
+        for i in 0..80 {
+            r.command(&format!("c{i}"), 2, if i % 3 == 0 { 1 } else { 0 });
+        }
+        // Check at bottom and at several scrollback offsets.
+        for delta in [0, 5, 25, 100, 200] {
+            if delta > 0 {
+                r.term.scroll_display(Scroll::Delta(delta));
+            }
+            let got = r.st.gutter(&r.term);
+            let offset = r.term.grid().display_offset() as i64;
+            let rows = r.term.screen_lines() as i64;
+            let expected: Vec<(usize, bool)> =
+                r.st.marks
+                    .records()
+                    .iter()
+                    .filter_map(|rec| {
+                        let row = line_of_id(&r.term, rec.prompt.line) + offset;
+                        (0..rows)
+                            .contains(&row)
+                            .then_some((row as usize, rec.failed()))
+                    })
+                    .collect();
+            assert_eq!(got, expected, "delta={delta}");
+        }
+    }
+
+    #[test]
+    fn bounded_logical_lines_matches_full_scan_for_all_marks() {
+        let mut r = Rig::new(12, 5, 1000);
+        // Push lots of unmarked history above the marks (including wrapped lines).
+        for i in 0..200 {
+            r.feed(format!("unmarked-long-line-{i}-abcdef\r\n").as_bytes());
+        }
+        // Then add commands with wrapped prompt/output lines.
+        r.command("first-wrapped-command", 4, 0);
+        r.command("second-wrapped-command", 4, 2);
+
+        let full = LogicalLines::of(&r.term);
+        let oldest =
+            r.st.marks
+                .records()
+                .front()
+                .map(|rec| line_of_id(&r.term, rec.prompt.line));
+        let bounded = LogicalLines::of_bound(&r.term, oldest, None);
+        assert!(
+            bounded.starts.len() < full.starts.len(),
+            "bounded scan stopped early: {} vs {}",
+            bounded.starts.len(),
+            full.starts.len()
+        );
+        for rec in r.st.marks.records() {
+            for pos in [Some(rec.prompt), rec.input, rec.output, rec.end]
+                .into_iter()
+                .flatten()
+            {
+                let row = line_of_id(&r.term, pos.line);
+                assert_eq!(bounded.locate(row), full.locate(row));
+            }
+        }
+
+        // Also check resize + restore still keeps every prompt text intact.
+        r.resize(24, 5);
+        assert_eq!(r.prompt_row_text(0), "$ first-wrapped-command");
+        assert_eq!(r.prompt_row_text(1), "$ second-wrapped-command");
     }
 }

@@ -51,6 +51,7 @@ pub struct CursorView {
 pub struct Refreshed {
     pub rows: usize,
     pub full: bool,
+    pub scroll_delta: isize,
 }
 
 #[derive(Default)]
@@ -60,6 +61,9 @@ pub struct Snapshot {
     pub cursor: Option<CursorView>,
     pub selection: Option<SelectionRange>,
     pub display_offset: usize,
+    pub first_stable_row: i64,
+    grid_epoch: u64,
+    dirty: Vec<bool>,
     next_generation: u64,
 }
 
@@ -84,6 +88,7 @@ pub fn cell_view(
     cell: &Cell,
     theme: &Theme,
     colors: &alacritty_terminal::term::color::Colors,
+    contrast: Option<&mut crate::readable::ContrastCache>,
 ) -> CellView {
     let flags = cell.flags;
     let mut fg = theme.resolve(cell.fg, colors);
@@ -95,9 +100,16 @@ pub fn cell_view(
         fg = dim(fg);
     }
     // Minimum contrast (a setting): text that would be hard to read on its own cell background
-    // is moved toward black or white. A hidden cell is left alone (it is meant to vanish).
-    if theme.min_contrast > 1.0 && !flags.contains(Flags::HIDDEN) {
-        fg = crate::readable::ensure(fg, bg, theme.min_contrast);
+    // is moved toward black or white. A hidden cell and blank space cells without decorations
+    // are left alone.
+    let has_visible_fg = !(cell.c == ' '
+        && cell.zerowidth().is_none_or(|z| z.is_empty())
+        && !flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT));
+    if theme.min_contrast > 1.0 && !flags.contains(Flags::HIDDEN) && has_visible_fg {
+        fg = match contrast {
+            Some(cache) => cache.ensure(fg, bg),
+            None => crate::readable::ensure(fg, bg, theme.min_contrast),
+        };
     }
     if flags.contains(Flags::HIDDEN) {
         fg = bg;
@@ -149,8 +161,14 @@ fn blank(theme: &Theme) -> CellView {
 }
 
 impl Snapshot {
+    /// Update only the selection range without touching rows or resetting damage.
+    pub fn sync_selection<T>(&mut self, term: &Term<T>) {
+        self.selection = term.selection.as_ref().and_then(|s| s.to_range(term));
+    }
+
     /// Refresh from the emulator. `cols` x `rows` is the size the view shows
     /// (normally the emulator's own). Copies only damaged rows when it can.
+    #[cfg(test)]
     pub fn update<T: EventListener>(
         &mut self,
         term: &mut Term<T>,
@@ -158,16 +176,59 @@ impl Snapshot {
         cols: usize,
         rows: usize,
     ) -> Refreshed {
-        let mut dirty = vec![false; rows];
+        self.update_incremental(term, theme, cols, rows, false)
+    }
+
+    /// Like [`Snapshot::update`], with `pure_scroll` indicating that no grid content mutated since
+    /// the last snapshot (only `scroll_display` moved the viewport), allowing `self.rows` rotation
+    /// and copying only the newly exposed rows.
+    pub fn update_incremental<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        theme: &Theme,
+        cols: usize,
+        rows: usize,
+        pure_scroll: bool,
+    ) -> Refreshed {
+        self.dirty.clear();
+        self.dirty.resize(rows, false);
         let offset = term.grid().display_offset();
-        let mut full =
-            self.rows.len() != rows || self.cols != cols || offset != 0 || self.display_offset != 0;
-        match term.damage() {
-            TermDamage::Full => full = true,
-            TermDamage::Partial(it) => {
-                for d in it {
-                    if let Some(f) = dirty.get_mut(d.line) {
-                        *f = true;
+        let scrolled = i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX);
+        let first_stable_row = scrolled - offset as i64;
+        let grid_epoch = term.grid().epoch();
+        let same_dims = self.rows.len() == rows && self.cols == cols;
+        let same_epoch = grid_epoch == self.grid_epoch;
+        let delta = first_stable_row - self.first_stable_row;
+
+        let mut scroll_delta: isize = 0;
+        let mut full = !same_dims || !same_epoch;
+        let mut reuse_scroll = false;
+
+        if !full {
+            match term.damage() {
+                TermDamage::Full => {
+                    if pure_scroll && delta != 0 && delta.unsigned_abs() < rows as u64 {
+                        reuse_scroll = true;
+                    } else if delta != 0 || !pure_scroll {
+                        full = true;
+                    }
+                }
+                TermDamage::Partial(it) => {
+                    if delta == 0 {
+                        for d in it {
+                            if let Some(f) = self.dirty.get_mut(d.line) {
+                                *f = true;
+                            }
+                        }
+                    } else if delta.unsigned_abs() < rows as u64 {
+                        reuse_scroll = true;
+                        for d in it {
+                            if let Some(f) = self.dirty.get_mut(d.line) {
+                                *f = true;
+                            }
+                        }
+                    } else {
+                        full = true;
                     }
                 }
             }
@@ -177,16 +238,34 @@ impl Snapshot {
         if full {
             self.rows.resize_with(rows, RowView::default);
             self.rows.truncate(rows);
-            dirty.iter_mut().for_each(|d| *d = true);
+            self.dirty.fill(true);
+        } else if reuse_scroll {
+            let d = delta as isize;
+            scroll_delta = d;
+            if d > 0 {
+                let k = d as usize;
+                self.rows.rotate_left(k);
+                self.dirty[rows - k..rows].fill(true);
+            } else {
+                let k = (-d) as usize;
+                self.rows.rotate_right(k);
+                self.dirty[0..k].fill(true);
+            }
         }
         self.cols = cols;
         self.display_offset = offset;
+        self.first_stable_row = first_stable_row;
+        self.grid_epoch = grid_epoch;
+
+        let any_dirty = self.dirty.iter().any(|&d| d);
+        let mut contrast = (theme.min_contrast > 1.0 && any_dirty)
+            .then(|| crate::readable::ContrastCache::new(theme.min_contrast));
 
         let content = term.renderable_content();
         let colors = content.colors;
         let blank_cell = blank(theme);
         let mut refreshed = 0;
-        for (r, row_dirty) in dirty.iter().enumerate() {
+        for (r, row_dirty) in self.dirty.iter().enumerate() {
             if !*row_dirty {
                 continue;
             }
@@ -201,7 +280,7 @@ impl Snapshot {
             let n = cols.min(term.grid().columns());
             for c in 0..n {
                 let cell = &src[Column(c)];
-                let mut v = cell_view(cell, theme, colors);
+                let mut v = cell_view(cell, theme, colors, contrast.as_mut());
                 if let Some(zw) = cell.zerowidth().filter(|z| !z.is_empty()) {
                     v.zw_start = row.zw.len() as u32;
                     let take = zw.len().min(MAX_ZEROWIDTH_PER_CELL);
@@ -237,6 +316,7 @@ impl Snapshot {
         Refreshed {
             rows: refreshed,
             full,
+            scroll_delta,
         }
     }
 }
@@ -630,5 +710,119 @@ mod tests {
         assert_eq!(grid_point(4, 0, 0), Point::new(Line(0), Column(4)));
         assert_eq!(grid_point(4, 0, 5), Point::new(Line(-5), Column(4)));
         assert_eq!(grid_point(0, 3, 5), Point::new(Line(-2), Column(0)));
+    }
+
+    #[test]
+    fn blank_cells_skip_contrast_math_and_cached_snapshot_matches_uncached() {
+        let mut r = Rig::new(20, 4);
+        r.theme.min_contrast = 4.5;
+        // Low-contrast dark grey on dark background: visible text adjusts, plain space skips.
+        r.feed("\x1b[38;2;40;40;50m \x1b[4m \x1b[0m\x1b[38;2;40;40;50mx");
+        r.update();
+        let raw_fg = Rgb {
+            r: 40,
+            g: 40,
+            b: 50,
+        };
+        let adjusted = crate::readable::ensure(raw_fg, r.theme.background, 4.5);
+        assert_ne!(adjusted, raw_fg);
+        assert_eq!(r.cell(0, 0).style.fg, raw_fg, "plain blank skips contrast");
+        assert_eq!(
+            r.cell(0, 1).style.fg,
+            adjusted,
+            "underlined blank still checks contrast"
+        );
+        assert_eq!(r.cell(0, 2).style.fg, adjusted, "visible glyph matches");
+    }
+
+    #[test]
+    fn scrolled_back_unchanged_viewport_copies_zero_rows() {
+        let mut r = Rig::new(12, 5);
+        for i in 0..20 {
+            r.feed(&format!("line{i:02}\r\n"));
+        }
+        r.update();
+        r.term.scroll_display(Scroll::Delta(6));
+        let u1 = r.update();
+        assert!(u1.full);
+        assert_eq!(u1.rows, 5);
+
+        // Cursor is below viewport (at row 4 + 6 = 10 >= 5), so a subsequent idle update with
+        // unchanged scrollback offset copies 0 rows!
+        let u2 = r.update();
+        assert!(!u2.full);
+        assert_eq!(u2.rows, 0);
+
+        // If a cell on row 0 (visible in the scrolled-back window? No, visible rows 0..5 show
+        // history, and cursor at grid line 4 is off screen; updating grid line 0 affects nothing
+        // if offset == 6 >= 5; at offset == 2, grid line 0 maps to viewport row 2).
+        r.term.scroll_display(Scroll::Delta(-4)); // offset = 2
+        r.update();
+        let gens_before: Vec<u64> = r.snap.rows.iter().map(|row| row.generation).collect();
+        // Mutate grid line 0 (which is viewport row 2 at offset=2) without scrolling.
+        r.feed("\x1b[1;1HEDIT");
+        let u3 = r.update();
+        assert!(!u3.full);
+        // Only damaged rows (cursor / line 0) are copied; untouched scrollback rows 0..2 keep gen.
+        assert!(u3.rows <= 2, "{u3:?}");
+        assert_eq!(r.snap.rows[0].generation, gens_before[0]);
+        assert_eq!(r.snap.rows[1].generation, gens_before[1]);
+    }
+
+    #[test]
+    fn scroll_delta_rotates_and_copies_only_newly_exposed_rows() {
+        let mut r = Rig::new(12, 6);
+        for i in 0..30 {
+            r.feed(&format!("row{i:02}\r\n"));
+        }
+        r.update();
+        let mut fresh = Rig::new(12, 6);
+        for i in 0..30 {
+            fresh.feed(&format!("row{i:02}\r\n"));
+        }
+
+        // Scroll up 2 lines in scrollback (pure_scroll = true).
+        r.term.scroll_display(Scroll::Delta(2));
+        let u_up = r
+            .snap
+            .update_incremental(&mut r.term, &r.theme, 12, 6, true);
+        assert!(!u_up.full);
+        assert_eq!(u_up.scroll_delta, -2);
+        assert_eq!(u_up.rows, 2);
+
+        fresh.term.scroll_display(Scroll::Delta(2));
+        fresh.update();
+        for row in 0..6 {
+            let a: String = r.snap.rows[row].cells.iter().map(|c| c.ch).collect();
+            let b: String = fresh.snap.rows[row].cells.iter().map(|c| c.ch).collect();
+            assert_eq!(a, b, "up row {row}");
+        }
+
+        // Scroll back down 1 line (pure_scroll = true).
+        r.term.scroll_display(Scroll::Delta(-1));
+        let u_down = r
+            .snap
+            .update_incremental(&mut r.term, &r.theme, 12, 6, true);
+        assert!(!u_down.full);
+        assert_eq!(u_down.scroll_delta, 1);
+        assert_eq!(u_down.rows, 1);
+
+        fresh.term.scroll_display(Scroll::Delta(-1));
+        fresh.update();
+        for row in 0..6 {
+            let a: String = r.snap.rows[row].cells.iter().map(|c| c.ch).collect();
+            let b: String = fresh.snap.rows[row].cells.iter().map(|c| c.ch).collect();
+            assert_eq!(a, b, "down row {row}");
+        }
+
+        // TermDamage::Full from ED (pure_scroll = false) still refreshes all rows.
+        r.term.scroll_display(Scroll::Bottom);
+        r.update();
+        r.feed("\x1b[2J");
+        let u_clear = r
+            .snap
+            .update_incremental(&mut r.term, &r.theme, 12, 6, false);
+        assert!(u_clear.full);
+        assert_eq!(u_clear.rows, 6);
     }
 }

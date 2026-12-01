@@ -5,24 +5,57 @@
 use nekoterm_store::theme::Appearance;
 use nekoterm_store::{Color, Theme};
 
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *v = if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
 /// WCAG relative luminance (linear light).
 pub fn luminance(c: Color) -> f32 {
-    let f = |v: u8| {
-        let s = f32::from(v) / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    let t = srgb_lut();
+    0.2126 * t[c.r as usize] + 0.7152 * t[c.g as usize] + 0.0722 * t[c.b as usize]
+}
+
+#[inline]
+fn contrast_lums(la: f32, lb: f32) -> f32 {
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// WCAG contrast ratio, 1..21.
 pub fn contrast(a: Color, b: Color) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    contrast_lums(luminance(a), luminance(b))
+}
+
+/// Move `fg` toward black or white (whichever helps) until it reaches `min` contrast on `bg`,
+/// assuming `contrast(fg, bg) < min`.
+pub(crate) fn adjust_contrast(fg: Color, bg: Color, min: f32) -> Color {
+    let lb = luminance(bg);
+    let target = if contrast_lums(luminance(Color::new(255, 255, 255)), lb)
+        >= contrast_lums(luminance(Color::new(0, 0, 0)), lb)
+    {
+        Color::new(255, 255, 255)
+    } else {
+        Color::new(0, 0, 0)
+    };
+    for step in 1..=20 {
+        let c = fg.mix(target, step as f32 / 20.0);
+        if contrast_lums(luminance(c), lb) >= min {
+            return c;
+        }
+    }
+    target
 }
 
 /// Move `fg` toward black or white (whichever helps) until it reaches `min` contrast on `bg`.
@@ -30,16 +63,7 @@ pub fn ensure_contrast(fg: Color, bg: Color, min: f32) -> Color {
     if contrast(fg, bg) >= min {
         return fg;
     }
-    // Whichever of black and white reads better on g (the crossover is a luminance of about
-    // 0.18, not the middle of the scale).
-    let target = text_on(bg);
-    for step in 1..=20 {
-        let c = fg.mix(target, step as f32 / 20.0);
-        if contrast(c, bg) >= min {
-            return c;
-        }
-    }
-    target
+    adjust_contrast(fg, bg, min)
 }
 
 /// The colour nearest to `fg` (moving toward white or toward black in 5% steps) that reaches

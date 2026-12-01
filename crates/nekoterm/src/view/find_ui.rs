@@ -225,6 +225,7 @@ impl TerminalView {
         f.scan_task = None;
         f.scroll_after = scroll;
         f.seen_bytes = t.shared.bytes.load(Ordering::Relaxed);
+        f.finder.prepare();
         {
             let term = t.term.lock();
             let anchor = find::viewport_anchor(&term);
@@ -311,6 +312,7 @@ impl TerminalView {
     pub(super) fn find_mark_stale(&mut self) {
         if let Some(f) = self.find.as_mut() {
             f.needs_search = true;
+            f.finder.invalidate_incremental();
         }
     }
 
@@ -335,6 +337,7 @@ impl TerminalView {
         );
         if let Some(new) = wanted {
             term.scroll_display(Scroll::Delta(new as i32 - offset as i32));
+            t.shared.bump_scroll(&term);
         }
     }
 

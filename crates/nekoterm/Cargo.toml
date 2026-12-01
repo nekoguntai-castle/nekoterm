@@ -24,6 +24,7 @@ url = "2"
 # CVT1100 "duplicate resource". Keep the rest of gpui's defaults.
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
 bytes = "1.12.2"
+memchr = "2"
 zeroize = "1.9.2"
 futures = "0.3"
 serde_json = "1.0.154"
