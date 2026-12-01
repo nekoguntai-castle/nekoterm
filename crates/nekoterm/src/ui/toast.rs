@@ -105,6 +105,11 @@ impl ToastQueue {
     pub fn len(&self) -> usize {
         self.items.len()
     }
+
+    #[cfg(test)]
+    pub fn items(&self) -> &[Toast] {
+        &self.items
+    }
 }
 
 /// Height reserved for the keychain-wait banner (it sits under the tab bar and may wrap).
@@ -185,6 +190,11 @@ impl ToastHost {
         if self.queue.dismiss(id) {
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn items(&self) -> &[Toast] {
+        self.queue.items()
     }
 
     /// One timer task, alive only while toasts exist: sleeps until the earliest expiry.

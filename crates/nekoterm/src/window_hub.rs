@@ -868,10 +868,7 @@ pub fn broadcast_bookmarks_changed(cx: &mut App) {
     }
 }
 
-pub fn update_runtime_layouts(
-    layouts: Vec<nekoterm_store::layouts::SavedLayout>,
-    cx: &mut App,
-) {
+pub fn update_runtime_layouts(layouts: Vec<nekoterm_store::layouts::SavedLayout>, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_some() {
         cx.update_global::<AppRuntime, _>(|rt, _| rt.layouts = layouts);
     }
@@ -1294,8 +1291,8 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         std::mem::take(&mut rt.cleanups)
     });
     // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
-    if let Some(handle) = active_window_handle(cx)
-        .or_else(|| live_windows(cx).into_iter().next().map(|(_, h, _)| h))
+    if let Some(handle) =
+        active_window_handle(cx).or_else(|| live_windows(cx).into_iter().next().map(|(_, h, _)| h))
     {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {

@@ -40,9 +40,16 @@ const HIGHLIGHT: Duration = Duration::from_millis(1800);
 pub const ICON_ROOM: f32 = 28.0;
 pub const HINT_ROOM: f32 = 52.0;
 
-/// Is this the keystroke that jumps to the search field (Ctrl+F, no other modifier)?
+/// Is this the keystroke that jumps to the search field (Ctrl+F, or Cmd+F on macOS)?
 pub fn is_find_chord(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
-    key == "f" && ctrl && !alt && !shift && !platform
+    if key != "f" || alt || shift {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        ctrl ^ platform
+    } else {
+        ctrl && !platform
+    }
 }
 
 /// A search result that is not a registry setting: a row or page of Settings that has its own
@@ -662,7 +669,11 @@ impl SettingsDialog {
                             .border_1()
                             .border_color(hsla(p.border))
                             .rounded(px(3.0))
-                            .child("Ctrl+F"),
+                            .child(if cfg!(target_os = "macos") {
+                                "Cmd+F"
+                            } else {
+                                "Ctrl+F"
+                            }),
                     ),
             );
         }
@@ -1004,6 +1015,10 @@ mod tests {
         assert!(!is_find_chord("f", true, false, true, false));
         assert!(!is_find_chord("f", true, false, false, true));
         assert!(!is_find_chord("g", true, false, false, false));
+        assert_eq!(
+            is_find_chord("f", false, false, false, true),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]

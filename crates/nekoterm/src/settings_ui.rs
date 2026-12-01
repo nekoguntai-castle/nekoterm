@@ -478,22 +478,38 @@ pub enum Capture {
     Chord(Chord),
 }
 
-pub fn chord_from_keystroke(key: &str, ctrl: bool, alt: bool, shift: bool) -> Capture {
+pub fn chord_from_keystroke(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Capture {
     let k = key.to_lowercase();
     if matches!(
         k.as_str(),
-        "control" | "ctrl" | "shift" | "alt" | "meta" | "super" | "platform" | "function" | ""
+        "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "meta"
+            | "super"
+            | "platform"
+            | "cmd"
+            | "command"
+            | "function"
+            | ""
     ) {
         return Capture::Ignore;
     }
-    if !ctrl && !alt && !shift {
+    if !ctrl && !alt && !shift && !platform {
         match k.as_str() {
             "escape" => return Capture::Cancel,
             "backspace" | "delete" => return Capture::Unbind,
             _ => {}
         }
     }
-    Capture::Chord(Chord::from_key(&k, ctrl, alt, shift))
+    Capture::Chord(Chord::from_modifiers(&k, ctrl, alt, shift, platform))
 }
 
 // ======================================================================= dialog
@@ -1857,7 +1873,7 @@ impl SettingsDialog {
 
     fn capture_key(&mut self, action: Action, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift) {
+        match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift, m.platform) {
             Capture::Ignore => {}
             Capture::Cancel => {
                 self.key_edit = KeyEdit::Idle;
@@ -2175,7 +2191,11 @@ impl SettingsDialog {
                 crate::ui::tab_number::KEY,
                 checkbox(
                     "tab-numbers",
-                    "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
+                    if cfg!(target_os = "macos") {
+                        "Show tab numbers (Cmd+1 to 9 switch to a tab)"
+                    } else {
+                        "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)"
+                    },
                     crate::ui::tab_number::enabled(&self.s),
                     true,
                     p,
@@ -4000,44 +4020,79 @@ mod tests {
     #[test]
     fn chord_capture() {
         use Capture::*;
-        assert_eq!(chord_from_keystroke("control", true, false, false), Ignore);
-        assert_eq!(chord_from_keystroke("shift", false, false, true), Ignore);
-        assert_eq!(chord_from_keystroke("escape", false, false, false), Cancel);
         assert_eq!(
-            chord_from_keystroke("backspace", false, false, false),
+            chord_from_keystroke("control", true, false, false, false),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("shift", false, false, true, false),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("platform", false, false, false, true),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("cmd", false, false, false, true),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("escape", false, false, false, false),
+            Cancel
+        );
+        assert_eq!(
+            chord_from_keystroke("backspace", false, false, false, false),
             Unbind
         );
-        assert_eq!(chord_from_keystroke("delete", false, false, false), Unbind);
         assert_eq!(
-            chord_from_keystroke("T", true, false, true),
+            chord_from_keystroke("delete", false, false, false, false),
+            Unbind
+        );
+        assert_eq!(
+            chord_from_keystroke("T", true, false, true, false),
             Chord(crate::actions::Chord::parse("ctrl-shift-t").expect("p"))
         );
         assert_eq!(
-            chord_from_keystroke("escape", true, false, false),
+            chord_from_keystroke("escape", true, false, false, false),
             Chord(crate::actions::Chord::parse("ctrl-escape").expect("p"))
         );
         assert_eq!(
-            chord_from_keystroke("tab", true, false, false).clone(),
+            chord_from_keystroke("tab", true, false, false, false).clone(),
             Chord(crate::actions::Chord::parse("ctrl-tab").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("K", false, false, false, true),
+            Chord(crate::actions::Chord::parse("cmd-k").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("P", false, false, true, true),
+            Chord(crate::actions::Chord::parse("cmd-shift-p").expect("p"))
         );
     }
 
     #[test]
     fn captured_chords_validate_against_the_keymap() {
         let km = Keymap::from_overrides(&Default::default());
-        let Capture::Chord(c) = chord_from_keystroke("w", true, false, true) else {
+        let Capture::Chord(c) = chord_from_keystroke("w", true, false, true, false) else {
             panic!("chord")
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::Conflict(Action::CloseTab))
         );
-        let Capture::Chord(c) = chord_from_keystroke("c", true, false, false) else {
+        let Capture::Chord(c) = chord_from_keystroke("c", true, false, false, false) else {
             panic!("chord")
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::ReservedByTerminal)
+        );
+        let Capture::Chord(c) = chord_from_keystroke("k", false, false, false, true) else {
+            panic!("chord")
+        };
+        assert!(
+            km.validate(&Action::NewGroup, &c.to_string_canonical())
+                .is_ok()
         );
     }
 

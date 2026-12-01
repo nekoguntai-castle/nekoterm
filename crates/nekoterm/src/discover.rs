@@ -275,7 +275,13 @@ mod tests {
             "an unbound action is not on the sheet"
         );
         let new_tab = find(&s, &Action::NewTab).expect("new tab is bound by default");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(new_tab.keys, vec!["Ctrl+Shift+T".to_string()]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            new_tab.keys,
+            vec!["Cmd+T".to_string(), "Ctrl+Shift+T".to_string()]
+        );
         let new_win = find(&s, &Action::NewWindow).expect("new window is bound by default");
         assert_eq!(new_win.keys, vec!["Ctrl+Alt+N".to_string()]);
         let tabs = s.iter().find(|s| s.group == Group::Tabs).unwrap();

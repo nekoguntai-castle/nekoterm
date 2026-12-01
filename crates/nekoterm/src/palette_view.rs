@@ -486,7 +486,10 @@ mod tests {
     #[test]
     fn the_hint_names_the_live_open_key_and_esc() {
         let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(hint_text(&km), "Ctrl+Shift+P opens \u{b7} Esc closes");
+        #[cfg(target_os = "macos")]
+        assert_eq!(hint_text(&km), "Cmd+Shift+P opens \u{b7} Esc closes");
         let mut rebound = km.clone();
         assert!(
             rebound

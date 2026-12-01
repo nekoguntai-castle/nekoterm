@@ -36,6 +36,106 @@ pub const MAX_SHOWN: usize = 340;
 /// How many requests may wait behind the one being asked about.
 pub const MAX_WAITING: usize = 8;
 
+/// Maximum number of `on_open_urls` batches buffered before the window drains them.
+pub const MAX_OPEN_URL_BATCHES: usize = 16;
+
+/// Result of trying to queue an OS open-URL batch into the bounded channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenUrlSendError {
+    /// Channel buffer was full; contains how many URLs in the batch were dropped.
+    Full(usize),
+    /// Receiver was already dropped (window closed / shutting down).
+    Disconnected,
+}
+
+/// Send an OS open-URL batch over the bounded channel, accumulating any overflow URL count into `dropped`.
+pub fn enqueue_open_url_batch(
+    tx: &mut futures::channel::mpsc::Sender<OpenUrlBatch>,
+    dropped: &std::sync::atomic::AtomicUsize,
+    urls: Vec<String>,
+) -> Result<(), OpenUrlSendError> {
+    if urls.is_empty() {
+        return Ok(());
+    }
+    let total = urls.len();
+    let batch = OpenUrlBatch::from_raw(urls);
+    match tx.try_send(batch) {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_full() => {
+            dropped.fetch_add(total, std::sync::atomic::Ordering::AcqRel);
+            Err(OpenUrlSendError::Full(total))
+        }
+        Err(err) => {
+            debug_assert!(err.is_disconnected());
+            Err(OpenUrlSendError::Disconnected)
+        }
+    }
+}
+
+/// A bounded batch of URLs received from the OS open-URL event (`Application::on_open_urls`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenUrlBatch {
+    pub urls: Vec<String>,
+    /// Number of trailing URLs dropped at reception when one OS batch exceeded [`MAX_WAITING`].
+    pub dropped: usize,
+}
+
+impl OpenUrlBatch {
+    /// Bound an incoming OS URL list at [`MAX_WAITING`] entries so bursts cannot allocate
+    /// unbounded memory before `Root` handles them.
+    pub fn from_raw(mut urls: Vec<String>) -> Self {
+        let dropped = urls.len().saturating_sub(MAX_WAITING);
+        urls.truncate(MAX_WAITING);
+        Self { urls, dropped }
+    }
+}
+
+/// Pure routing result for an [`OpenUrlBatch`]: separates valid `ssh://`/`telnet://` links from
+/// refused/malformed/overlong URLs without echoing untrusted input or auto-connecting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenUrlPlan {
+    pub accepted: Vec<Open>,
+    pub refused: Vec<String>,
+    pub dropped_burst: usize,
+}
+
+/// Validate and bound a batch of OS open-URL strings using `deep_link::parse_url`.
+pub fn plan_open_urls(batch: OpenUrlBatch) -> OpenUrlPlan {
+    let mut plan = OpenUrlPlan {
+        accepted: Vec::new(),
+        refused: Vec::new(),
+        dropped_burst: batch.dropped,
+    };
+    for raw in batch.urls {
+        let open = Open::Url(raw);
+        if !open.within_bounds() {
+            if plan.refused.len() < MAX_WAITING {
+                plan.refused
+                    .push("A request to open a connection was too long and was dropped.".into());
+            }
+            continue;
+        }
+        let Open::Url(ref text) = open else {
+            continue;
+        };
+        match deep_link::parse_url(text) {
+            Ok(_) => {
+                if plan.accepted.len() < MAX_WAITING {
+                    plan.accepted.push(open);
+                } else {
+                    plan.dropped_burst += 1;
+                }
+            }
+            Err(e) => {
+                if plan.refused.len() < MAX_WAITING {
+                    plan.refused.push(format!("A link was refused: {e}."));
+                }
+            }
+        }
+    }
+    plan
+}
+
 /// The waiting requests and whether a question about a link is on screen (or being prepared).
 #[derive(Default, Debug)]
 pub struct ExternalQueue {
@@ -492,6 +592,56 @@ impl Root {
             self.enqueue_open(o, window, cx);
         }
     }
+
+    /// URLs delivered by the OS (`Application::on_open_urls`, e.g. macOS Apple Events): route
+    /// them through `deep_link::parse_url` and the same bounded `ExternalQueue` + confirmation
+    /// dialog as CLI and single-instance hand-overs.
+    pub fn on_open_urls(
+        &mut self,
+        mut batch: OpenUrlBatch,
+        channel_dropped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        batch.dropped = batch.dropped.saturating_add(channel_dropped);
+        if batch.urls.is_empty() && batch.dropped == 0 {
+            return;
+        }
+        cx.activate(true);
+        window.activate_window();
+        let plan = plan_open_urls(batch);
+        for msg in plan.refused {
+            self.toast(ToastLevel::Warning, msg, cx);
+        }
+        let mut queue_dropped = plan.dropped_burst;
+        let mut queued = 0usize;
+        for open in plan.accepted {
+            if self.external.push(open) {
+                queued += 1;
+            } else {
+                queue_dropped += 1;
+            }
+        }
+        if queue_dropped > 0 {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "Too many requests are waiting ({MAX_WAITING}); {queue_dropped} link(s) were dropped. Answer the question on screen and send it again."
+                ),
+                cx,
+            );
+        }
+        if queued > 0 && !self.services_ready() && matches!(self.phase, Phase::Failed(_)) {
+            self.toast(
+                ToastLevel::Warning,
+                "This request waits for NekoTerm's data, which could not be opened; it is held until the store is open. See the message on screen.".into(),
+                cx,
+            );
+        }
+        self.pump_external(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -697,5 +847,213 @@ mod tests {
             assert!(deep_link::parse_url(text).is_err(), "{text}");
             assert!(deep_link::parse_connect(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn open_url_batch_accepts_valid_links_refuses_bad_ones_and_bounds_bursts() {
+        let huge = format!("ssh://{}", "a".repeat(crate::deep_link::MAX_LINK_LEN + 20));
+        let batch = OpenUrlBatch::from_raw(vec![
+            "ssh://alice@host.example:2222".into(),
+            "sftp://evil.example/file".into(),
+            "telnet://router.lan".into(),
+            "ssh://user:secret@host.example".into(),
+            huge,
+        ]);
+        assert_eq!(batch.dropped, 0);
+        let plan = plan_open_urls(batch);
+        assert_eq!(
+            plan.accepted,
+            vec![
+                Open::Url("ssh://alice@host.example:2222".into()),
+                Open::Url("telnet://router.lan".into()),
+            ]
+        );
+        assert_eq!(plan.refused.len(), 3, "{:?}", plan.refused);
+        assert!(
+            plan.refused
+                .iter()
+                .all(|m| !m.contains("secret") && !m.contains("evil.example")),
+            "refusal messages must never repeat untrusted input: {:?}",
+            plan.refused
+        );
+        assert_eq!(plan.dropped_burst, 0);
+
+        // Bursts larger than MAX_WAITING are capped at reception and recorded.
+        let flood: Vec<String> = (0..(MAX_WAITING + 5))
+            .map(|i| format!("ssh://host{i}.example"))
+            .collect();
+        let batch = OpenUrlBatch::from_raw(flood);
+        assert_eq!(batch.urls.len(), MAX_WAITING);
+        assert_eq!(batch.dropped, 5);
+        let plan = plan_open_urls(batch);
+        assert_eq!(plan.accepted.len(), MAX_WAITING);
+        assert_eq!(plan.dropped_burst, 5);
+    }
+
+    #[test]
+    fn open_url_batch_queues_on_cold_launch_before_store_ready_and_runs_when_live() {
+        let batch = OpenUrlBatch::from_raw(vec![
+            "ssh://cold1.example".into(),
+            "telnet://cold2.example".into(),
+        ]);
+        let plan = plan_open_urls(batch);
+        let mut q = ExternalQueue::default();
+        for o in plan.accepted {
+            assert!(q.push(o));
+        }
+        // Cold launch before store is ready: nothing pops, nothing is lost.
+        assert_eq!(q.next(false), None);
+        assert_eq!(q.len(), 2);
+
+        // Store becomes ready (or Root is already live): pops one link confirmation at a time.
+        assert_eq!(q.next(true), Some(url("ssh://cold1.example")));
+        assert_eq!(q.next(true), None, "second waits behind active link dialog");
+        q.finish();
+        assert_eq!(q.next(true), Some(url("telnet://cold2.example")));
+        q.finish();
+        assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn open_url_channel_overflow_tracks_dropped_urls_and_distinguishes_disconnected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<OpenUrlBatch>(MAX_OPEN_URL_BATCHES);
+        let dropped = AtomicUsize::new(0);
+
+        // `futures::channel::mpsc::channel(N)` buffers `N + num_senders` items (`16 + 1 = 17`).
+        let capacity = MAX_OPEN_URL_BATCHES + 1;
+        for i in 0..capacity {
+            assert_eq!(
+                enqueue_open_url_batch(&mut tx, &dropped, vec![format!("ssh://h{i}.example")]),
+                Ok(())
+            );
+        }
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+        // Overflowing batches increment `dropped` with all URLs in each dropped batch and return `Full`.
+        assert_eq!(
+            enqueue_open_url_batch(
+                &mut tx,
+                &dropped,
+                vec!["ssh://over1.example".into(), "ssh://over2.example".into()],
+            ),
+            Err(OpenUrlSendError::Full(2))
+        );
+        assert_eq!(
+            enqueue_open_url_batch(&mut tx, &dropped, vec!["telnet://over3.example".into()],),
+            Err(OpenUrlSendError::Full(1))
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 3);
+
+        // Draining the first batch yields the accumulated overflow count once.
+        let _first = rx.try_recv().expect("queued batch");
+        assert_eq!(dropped.swap(0, Ordering::AcqRel), 3);
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+        // Dropping the receiver reports `Disconnected` without counting it as queue-full drops.
+        drop(rx);
+        assert_eq!(
+            enqueue_open_url_batch(&mut tx, &dropped, vec!["ssh://gone.example".into()]),
+            Err(OpenUrlSendError::Disconnected)
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn on_open_urls_surfaces_channel_overflow_and_skips_waiting_toast_when_nothing_queued(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{TestAppContext, VisualTestContext, size};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _ = cx as &mut TestAppContext;
+        let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        cx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(600.0)));
+        cx.run_until_parked();
+
+        // Finding #6: Phase::Failed with ONLY refused URLs must NOT show "waits for NekoTerm's data".
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.phase = Phase::Failed(OpenFailure {
+                    path: "test.db".into(),
+                    message: "locked".into(),
+                    newer_version: false,
+                });
+                r.on_open_urls(
+                    OpenUrlBatch::from_raw(vec![
+                        "https://evil.example".into(),
+                        "sftp://bad.example/x".into(),
+                    ]),
+                    0,
+                    window,
+                    cx,
+                );
+                let toasts: Vec<String> = r
+                    .toasts
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .map(|t| t.text.clone())
+                    .collect();
+                assert!(
+                    toasts.iter().any(|t| t.contains("A link was refused")),
+                    "expected refusal toast: {toasts:?}"
+                );
+                assert!(
+                    !toasts
+                        .iter()
+                        .any(|t| t.contains("waits for NekoTerm's data")),
+                    "must not show store-waiting toast when 0 URLs were queued: {toasts:?}"
+                );
+            });
+        });
+
+        // Finding #4 + #6: Channel overflow count drained into on_open_urls is surfaced in the toast,
+        // and when an accepted URL IS queued in Phase::Failed, the store-waiting toast DOES appear.
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<OpenUrlBatch>(MAX_OPEN_URL_BATCHES);
+        let dropped = AtomicUsize::new(0);
+        for i in 0..(MAX_OPEN_URL_BATCHES + 1) {
+            enqueue_open_url_batch(&mut tx, &dropped, vec![format!("ssh://batch{i}.example")])
+                .expect("within channel capacity");
+        }
+        assert_eq!(
+            enqueue_open_url_batch(
+                &mut tx,
+                &dropped,
+                vec!["ssh://drop1.example".into(), "ssh://drop2.example".into()],
+            ),
+            Err(OpenUrlSendError::Full(2))
+        );
+        let batch = rx.try_recv().expect("batch");
+        let overflow = dropped.swap(0, Ordering::AcqRel);
+        assert_eq!(overflow, 2);
+
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.on_open_urls(batch, overflow, window, cx);
+                let toasts: Vec<String> = r
+                    .toasts
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .map(|t| t.text.clone())
+                    .collect();
+                assert!(
+                    toasts
+                        .iter()
+                        .any(|t| t.contains("2 link(s) were dropped")),
+                    "expected channel overflow drop count in warning toast: {toasts:?}"
+                );
+                assert!(
+                    toasts.iter().any(|t| t.contains("waits for NekoTerm's data")),
+                    "expected store-waiting toast when accepted URL was queued in Phase::Failed: {toasts:?}"
+                );
+            });
+        });
+        let _ = size(gpui::px(1.0), gpui::px(1.0));
     }
 }

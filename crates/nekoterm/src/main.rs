@@ -300,13 +300,26 @@ fn main() -> std::process::ExitCode {
     }
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_in = failed.clone();
-    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let (mut url_tx, mut url_rx) =
+        futures::channel::mpsc::channel::<root::OpenUrlBatch>(root::MAX_OPEN_URL_BATCHES);
+    let url_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url_dropped_cb = url_dropped.clone();
     let gpui_app = Application::new();
     // macOS delivers `ssh://` and `telnet://` deep links via Apple Events (`application:openURLs:`)
-    // rather than argv; buffer them through the channel so URLs arriving during launch are handled
-    // once the window is ready.
+    // rather than argv; buffer them through a bounded channel so URLs arriving during cold launch
+    // or while running go through `Root::on_open_urls` and its confirmation queue.
     gpui_app.on_open_urls(move |urls| {
-        let _ = url_tx.unbounded_send(urls);
+        match root::enqueue_open_url_batch(&mut url_tx, &url_dropped_cb, urls) {
+            Ok(()) => {}
+            Err(root::OpenUrlSendError::Full(count)) => {
+                eprintln!(
+                    "nekoterm: dropped an incoming open-URL batch ({count} link(s); queue full)"
+                );
+            }
+            Err(root::OpenUrlSendError::Disconnected) => {
+                eprintln!("nekoterm: open-URL channel disconnected; ignoring incoming URLs");
+            }
+        }
     });
     gpui_app.on_reopen(|cx| {
         cx.activate(true);
@@ -348,22 +361,25 @@ fn main() -> std::process::ExitCode {
         {
             use futures::StreamExt;
             cx.spawn(async move |cx| {
-                while let Some(urls) = url_rx.next().await {
-                    let open: Vec<deep_link::Open> = urls
-                        .into_iter()
-                        .filter(|u| deep_link::parse_url(u).is_ok())
-                        .map(deep_link::Open::Url)
-                        .collect();
-                    if open.is_empty() {
-                        continue;
-                    }
-                    let req = single_instance::Request {
-                        ssh: Vec::new(),
-                        stream: Vec::new(),
-                        open,
-                        new_window: false,
-                    };
-                    if cx.update(|cx| window_hub::handle_handoff(req, cx)).is_err() {
+                while let Some(batch) = url_rx.next().await {
+                    let overflow = url_dropped.swap(0, std::sync::atomic::Ordering::AcqRel);
+                    let res = cx.update(|cx| {
+                        let target = window_hub::active_window_handle(cx)
+                            .or_else(|| cx.windows().into_iter().next())
+                            .or_else(|| {
+                                window_hub::open_new_window(Vec::new(), cx).map(Into::into)
+                            });
+                        if let Some(handle) = target {
+                            let _ = handle.update(cx, |view, window, cx| {
+                                if let Ok(root) = view.downcast::<root::Root>() {
+                                    root.update(cx, |root, cx| {
+                                        root.on_open_urls(batch, overflow, window, cx)
+                                    });
+                                }
+                            });
+                        }
+                    });
+                    if res.is_err() {
                         break;
                     }
                 }
