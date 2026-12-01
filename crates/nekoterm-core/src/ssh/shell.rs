@@ -132,6 +132,16 @@ impl ShellSession {
         self._keep = Some(owner);
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(input_tx: mpsc::Sender<Bytes>) -> ShellSession {
+        let (ctl, _rx) = mpsc::unbounded_channel();
+        ShellSession {
+            _keep: None,
+            input_tx,
+            ctl,
+        }
+    }
 }
 
 impl Drop for ShellSession {

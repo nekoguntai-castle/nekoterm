@@ -318,6 +318,7 @@ impl SessionLog {
         // flushed (see `Drop`).
         let spawned = std::thread::Builder::new()
             .name("session-log".into())
+            .stack_size(crate::IO_THREAD_STACK)
             .spawn(move || {
                 if pending {
                     w.open_now(&i2);

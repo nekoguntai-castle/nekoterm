@@ -403,6 +403,7 @@ impl Session {
         let c = core.clone();
         std::thread::Builder::new()
             .name(format!("pty-write-{name}"))
+            .stack_size(crate::IO_THREAD_STACK)
             .spawn(move || writer_main(write_fd, input_rx, c))
             .map_err(|e| {
                 // The reader owns the reaping; closing makes it reap and exit.

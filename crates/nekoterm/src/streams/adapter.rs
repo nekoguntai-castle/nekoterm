@@ -2,20 +2,22 @@
 //! drives (`session::Session` + `EventSource`). Local shells, SSH shells, telnet and serial sessions
 //! all go through here, so a tab cannot tell them apart.
 //!
-//! Writes never block the UI thread. Local and SSH sessions go onto an unbounded hand-off and one
-//! thread per session forwards them in order into the session's bounded input queue (which is where
-//! backpressure from a slow device or a stalled socket applies). Telnet and serial write straight into
-//! the engine's queue (see [`Adapter`]) so that typing and the login automation share one order.
+//! Writes never block the UI thread. Local and SSH sessions try the session's bounded input
+//! queue directly first (`try_send`, zero extra threads or hops under normal load) and lazily
+//! spawn a single forwarding thread (`session-input`) only on backpressure, keeping strict FIFO
+//! order once spawned. Telnet and serial write straight into the engine's queue (see [`Adapter`])
+//! so that typing and the login automation share one order.
 
 use super::echo::LocalEcho;
 use crate::session::{Connected, EventSource, Session, SessionEnd, SessionEvent, signal_name};
 use bytes::Bytes;
-use nekoterm_core::stream::{self, ByteSession, SessionState, Signal, StateChange};
+use nekoterm_core::stream::{self, ByteSession, SessionState, Signal, StateChange, TryWriteError};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -37,16 +39,95 @@ pub enum Flavour {
 /// * still connecting: keys and paste are refused with a "connecting" notice, once per attempt;
 /// * the queue is full (the peer is not draining): refused with a notice, at most every two seconds.
 ///
-/// Local and SSH sessions keep their hand-off thread (their writers block, and their sessions are
-/// `Running` from the start).
+/// Local and SSH sessions write directly to the session's bounded input queue (`try_send`) while
+/// room exists, lazily spawning a `session-input` hand-off thread only on backpressure (and
+/// keeping strict FIFO ordering through it once spawned).
 struct Adapter {
     byte: Arc<dyn ByteSession>,
     path: Path,
 }
 
+/// Reduced stack size (256 KiB) for the lazy `session-input` forwarding worker thread.
+const INPUT_THREAD_STACK: usize = 256 * 1024;
+
+enum LazyState {
+    /// No fallback thread needed yet: writes go straight into `byte.try_send`.
+    Idle,
+    /// Backpressure occurred: all further writes go through this FIFO handoff so nothing can
+    /// overtake bytes already queued for `session-input`.
+    Running(Sender<Bytes>),
+    /// Session closed or ended: drop further writes without spawning a thread.
+    Closed,
+}
+
+struct LazyInput {
+    state: Mutex<LazyState>,
+}
+
+impl LazyInput {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LazyState::Idle),
+        }
+    }
+
+    fn write(&self, byte: &Arc<dyn ByteSession>, data: &[u8]) -> bool {
+        let bytes = Bytes::copy_from_slice(data);
+        let mut st = lock(&self.state);
+        match &*st {
+            LazyState::Closed => false,
+            LazyState::Running(tx) => {
+                if tx.send(bytes).is_ok() {
+                    true
+                } else {
+                    *st = LazyState::Closed;
+                    false
+                }
+            }
+            LazyState::Idle => match byte.try_send(bytes) {
+                Ok(()) => true,
+                Err(TryWriteError::Closed) => {
+                    *st = LazyState::Closed;
+                    false
+                }
+                Err(TryWriteError::Full(bytes)) => {
+                    let (tx, rx) = channel::<Bytes>();
+                    // Enqueue before spawning so the worker thread finds the chunk immediately
+                    // without a wake/park round-trip.
+                    if tx.send(bytes).is_err() {
+                        return false;
+                    }
+                    let fwd = byte.clone();
+                    if std::thread::Builder::new()
+                        .name("session-input".into())
+                        .stack_size(INPUT_THREAD_STACK)
+                        .spawn(move || {
+                            while let Ok(b) = rx.recv() {
+                                if !fwd.write_blocking(b) && fwd.state().is_final() {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_ok()
+                    {
+                        *st = LazyState::Running(tx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+        }
+    }
+
+    fn close(&self) {
+        *lock(&self.state) = LazyState::Closed;
+    }
+}
+
 enum Path {
-    /// Hand-off queue and one forwarding thread (local, SSH).
-    Queued(Sender<Bytes>),
+    /// Direct `try_send` with lazy hand-off thread on backpressure (local, SSH).
+    Queued(LazyInput),
     /// Straight into the engine (telnet, serial).
     Direct(Direct),
 }
@@ -109,8 +190,8 @@ impl Direct {
 impl Session for Adapter {
     fn write(&self, data: &[u8]) {
         match &self.path {
-            Path::Queued(tx) => {
-                let _ = tx.send(Bytes::copy_from_slice(data));
+            Path::Queued(q) => {
+                let _ = q.write(&self.byte, data);
             }
             Path::Direct(d) => {
                 d.deliver(&self.byte, data, false);
@@ -119,9 +200,9 @@ impl Session for Adapter {
     }
 
     fn typed(&self, data: &[u8]) -> bool {
-        let Path::Direct(d) = &self.path else {
-            self.write(data);
-            return true;
+        let d = match &self.path {
+            Path::Queued(q) => return q.write(&self.byte, data),
+            Path::Direct(d) => d,
         };
         if !d.deliver(&self.byte, data, true) {
             return false;
@@ -144,6 +225,9 @@ impl Session for Adapter {
 
     fn close(&self) {
         self.byte.close();
+        if let Path::Queued(q) = &self.path {
+            q.close();
+        }
     }
 
     fn byte_session(&self) -> Option<Arc<dyn ByteSession>> {
@@ -164,7 +248,7 @@ impl Session for Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.byte.close();
+        self.close();
     }
 }
 
@@ -182,12 +266,17 @@ struct Events {
     pending: VecDeque<SessionEvent>,
     echo: Option<Arc<Mutex<LocalEcho>>>,
     told: Arc<Told>,
+    waker: Option<(ThreadId, Waker)>,
 }
 
 struct Unpark(std::thread::Thread);
 
 impl Wake for Unpark {
     fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
         self.0.unpark();
     }
 }
@@ -222,8 +311,19 @@ impl EventSource for Events {
         if let Some(e) = self.pending.pop_front() {
             return Some(e);
         }
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut cx = Context::from_waker(&waker);
+        let tid = std::thread::current().id();
+        let waker = if matches!(&self.waker, Some((id, _)) if *id == tid) {
+            match &self.waker {
+                Some((_, w)) => w,
+                None => return None,
+            }
+        } else {
+            &self
+                .waker
+                .insert((tid, Waker::from(Arc::new(Unpark(std::thread::current())))))
+                .1
+        };
+        let mut cx = Context::from_waker(waker);
         loop {
             match self.rx.poll_recv(&mut cx) {
                 Poll::Ready(Some(e)) => return Some(self.take(e)),
@@ -302,21 +402,7 @@ pub fn connected(
             local,
             told: told.clone(),
         }),
-        Flavour::Local | Flavour::Ssh => {
-            let (input, input_rx) = channel::<Bytes>();
-            let fwd = byte.clone();
-            std::thread::Builder::new()
-                .name("session-input".into())
-                .spawn(move || {
-                    while let Ok(b) = input_rx.recv() {
-                        if !fwd.write_blocking(b) && fwd.state().is_final() {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|e| format!("could not start input thread: {e}"))?;
-            Path::Queued(input)
-        }
+        Flavour::Local | Flavour::Ssh => Path::Queued(LazyInput::new()),
     };
     Ok(Connected {
         session: Arc::new(Adapter { byte, path }),
@@ -328,6 +414,7 @@ pub fn connected(
             pending: VecDeque::new(),
             echo,
             told,
+            waker: None,
         }),
     })
 }
@@ -438,6 +525,16 @@ mod input_path_tests {
             }
             lock(&self.0.got).extend_from_slice(&data);
             true
+        }
+        fn try_send(&self, data: Bytes) -> Result<(), TryWriteError> {
+            if !matches!(self.state(), SessionState::Running) {
+                return Err(TryWriteError::Closed);
+            }
+            if self.try_write(data.clone()) {
+                Ok(())
+            } else {
+                Err(TryWriteError::Full(data))
+            }
         }
         fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
             let ok = self.try_write(data);
@@ -670,5 +767,266 @@ mod input_path_tests {
         r.c.session.write(b"\x1b[1;1R");
         assert_eq!(r.got(), b"\x1b[1;1R");
         assert!(r.drain().is_empty());
+    }
+
+    #[test]
+    fn events_recv_reuses_cached_waker_on_same_thread() {
+        let (core, rx) = tokio::sync::mpsc::channel(8);
+        let (_local, local_rx) = unbounded_channel::<SessionEvent>();
+        let mut events = Events {
+            rx,
+            flavour: Flavour::Local,
+            local_rx,
+            local_open: true,
+            pending: VecDeque::new(),
+            echo: None,
+            told: Arc::new(Told::default()),
+            waker: None,
+        };
+
+        core.try_send(stream::SessionEvent::Data(Bytes::from_static(b"a")))
+            .unwrap();
+        assert_eq!(
+            events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"a")))
+        );
+        let first_waker = events.waker.as_ref().expect("cached waker").1.clone();
+
+        core.try_send(stream::SessionEvent::Data(Bytes::from_static(b"b")))
+            .unwrap();
+        assert_eq!(
+            events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"b")))
+        );
+        let second_waker = &events.waker.as_ref().expect("cached waker").1;
+        assert!(
+            second_waker.will_wake(&first_waker),
+            "recv() on the same thread must reuse the cached Waker allocation"
+        );
+
+        // Calling from a different thread replaces the cached waker with one for that thread.
+        let moved = std::thread::spawn(move || {
+            core.try_send(stream::SessionEvent::Data(Bytes::from_static(b"c")))
+                .unwrap();
+            assert_eq!(
+                events.recv(),
+                Some(SessionEvent::Output(Bytes::from_static(b"c")))
+            );
+            events
+        })
+        .join()
+        .expect("thread");
+        let third_waker = &moved.waker.as_ref().expect("cached waker").1;
+        assert!(
+            !third_waker.will_wake(&first_waker),
+            "recv() on a new thread must build a waker for that thread"
+        );
+    }
+
+    #[test]
+    fn lazy_session_input_preserves_fifo_across_backpressure_and_closes_cleanly() {
+        use nekoterm_core::stream::SessionKind;
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        struct BoundedState {
+            queue: VecDeque<Bytes>,
+            closed: bool,
+        }
+
+        struct BackpressureSession {
+            cap: usize,
+            state: Mutex<BoundedState>,
+            cv: Condvar,
+            blocking_calls: AtomicUsize,
+        }
+
+        impl BackpressureSession {
+            fn pop(&self) -> Option<Bytes> {
+                let mut g = lock(&self.state);
+                let item = g.queue.pop_front();
+                if item.is_some() {
+                    self.cv.notify_all();
+                }
+                item
+            }
+
+            fn drain_n(&self, n: usize) -> Vec<Bytes> {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut out = Vec::with_capacity(n);
+                let mut g = lock(&self.state);
+                while out.len() < n {
+                    if let Some(b) = g.queue.pop_front() {
+                        out.push(b);
+                        self.cv.notify_all();
+                    } else {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "timed out waiting for queued writes");
+                        let (ng, _) = self
+                            .cv
+                            .wait_timeout(g, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g = ng;
+                    }
+                }
+                out
+            }
+        }
+
+        impl ByteSession for BackpressureSession {
+            fn kind(&self) -> SessionKind {
+                SessionKind::Pty
+            }
+            fn state(&self) -> SessionState {
+                if lock(&self.state).closed {
+                    SessionState::Ended(stream::SessionEnd::ClosedLocally)
+                } else {
+                    SessionState::Running
+                }
+            }
+            fn try_write(&self, data: Bytes) -> bool {
+                self.try_send(data).is_ok()
+            }
+            fn try_send(&self, data: Bytes) -> Result<(), TryWriteError> {
+                let mut g = lock(&self.state);
+                if g.closed {
+                    return Err(TryWriteError::Closed);
+                }
+                if g.queue.len() >= self.cap {
+                    return Err(TryWriteError::Full(data));
+                }
+                g.queue.push_back(data);
+                self.cv.notify_all();
+                Ok(())
+            }
+            fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+                let ok = self.write_blocking(data);
+                Box::pin(async move { ok })
+            }
+            fn write_blocking(&self, data: Bytes) -> bool {
+                self.blocking_calls.fetch_add(1, Ordering::SeqCst);
+                let mut g = lock(&self.state);
+                while g.queue.len() >= self.cap && !g.closed {
+                    g = self
+                        .cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if g.closed {
+                    return false;
+                }
+                g.queue.push_back(data);
+                self.cv.notify_all();
+                true
+            }
+            fn resize(&self, _c: u16, _r: u16) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {
+                lock(&self.state).closed = true;
+                self.cv.notify_all();
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let bp = Arc::new(BackpressureSession {
+            cap: 2,
+            state: Mutex::new(BoundedState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            blocking_calls: AtomicUsize::new(0),
+        });
+        struct ArcWrap(Arc<BackpressureSession>);
+        impl ByteSession for ArcWrap {
+            fn kind(&self) -> SessionKind {
+                self.0.kind()
+            }
+            fn state(&self) -> SessionState {
+                self.0.state()
+            }
+            fn try_write(&self, d: Bytes) -> bool {
+                self.0.try_write(d)
+            }
+            fn try_send(&self, d: Bytes) -> Result<(), TryWriteError> {
+                self.0.try_send(d)
+            }
+            fn write<'a>(&'a self, d: Bytes) -> BoxFuture<'a, bool> {
+                self.0.write(d)
+            }
+            fn write_blocking(&self, d: Bytes) -> bool {
+                self.0.write_blocking(d)
+            }
+            fn resize(&self, c: u16, r: u16) -> std::io::Result<()> {
+                self.0.resize(c, r)
+            }
+            fn close(&self) {
+                self.0.close();
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let (_core, rx) = tokio::sync::mpsc::channel(4);
+        let c = connected(Box::new(ArcWrap(bp.clone())), rx, Flavour::Local).expect("adapter");
+
+        // Fast path: writes while room exists never spawn the fallback thread.
+        c.session.write(b"1");
+        c.session.write(b"2");
+        assert_eq!(bp.blocking_calls.load(Ordering::SeqCst), 0);
+
+        // Queue is full (cap=2): write 3 triggers lazy fallback thread, write 4 queues behind it.
+        c.session.write(b"3");
+        c.session.write(b"4");
+
+        // Drain 1 and 2 so room opens in the bounded queue, then immediately write 5 and 6.
+        // Because the fallback thread exists, 5 and 6 MUST still route through it so they
+        // cannot overtake 3 and 4.
+        assert_eq!(bp.pop(), Some(Bytes::from_static(b"1")));
+        assert_eq!(bp.pop(), Some(Bytes::from_static(b"2")));
+        c.session.write(b"5");
+        c.session.write(b"6");
+
+        let rest = bp.drain_n(4);
+        assert_eq!(
+            rest,
+            vec![
+                Bytes::from_static(b"3"),
+                Bytes::from_static(b"4"),
+                Bytes::from_static(b"5"),
+                Bytes::from_static(b"6"),
+            ],
+            "FIFO order must be preserved across fast path -> fallback thread transition"
+        );
+        assert!(bp.blocking_calls.load(Ordering::SeqCst) >= 4);
+
+        c.session.close();
+        c.session.write(b"7");
+        assert_eq!(bp.pop(), None);
+    }
+
+    #[test]
+    fn typed_returns_false_when_queued_session_is_closed() {
+        // 1. After Adapter::close(), typed() must return false (so callers never log unsent input).
+        let r = rig(SessionState::Running, Flavour::Local);
+        assert!(r.c.session.typed(b"ok"));
+        assert_eq!(r.got(), b"ok");
+        r.c.session.close();
+        assert!(!r.c.session.typed(b"after-close"));
+        assert_eq!(r.got(), b"ok");
+
+        // 2. When the underlying ByteSession reports Ended/Closed (TryWriteError::Closed) before
+        //    Adapter::close() was called, typed() must also return false.
+        let r2 = rig(
+            SessionState::Ended(stream::SessionEnd::ClosedByRemote),
+            Flavour::Ssh,
+        );
+        assert!(!r2.c.session.typed(b"refused"));
+        assert!(!r2.c.session.typed(b"still-closed"));
+        assert!(r2.got().is_empty());
     }
 }

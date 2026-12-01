@@ -965,7 +965,11 @@ impl ImportExportDialog {
         crate::app::bg_in(
             window,
             cx,
-            move || run_export_report(&svc, &p, pass.as_ref().map(|s| s.as_str()), overwrite),
+            move || {
+                let r = run_export_report(&svc, &p, pass.as_ref().map(|s| s.as_str()), overwrite);
+                crate::alloc_tuning::trim();
+                r
+            },
             move |this, r, _w, cx| {
                 this.export_state = match r {
                     Ok((n, 0)) => ExportState::Done(format!("Exported {n} bookmark(s) to {shown}")),
@@ -1120,9 +1124,13 @@ impl ImportExportDialog {
             window,
             cx,
             move || {
-                let input = load_import(&req)?;
-                let report = run_import(&svc, &input, true, None)?;
-                Ok::<_, OpError>((Arc::new(input), report))
+                let r = (|| {
+                    let input = load_import(&req)?;
+                    let report = run_import(&svc, &input, true, None)?;
+                    Ok::<_, OpError>((Arc::new(input), report))
+                })();
+                crate::alloc_tuning::trim();
+                r
             },
             move |this, r, _w, cx| {
                 // An option changed while the file was being checked: this result is for options that
@@ -1179,19 +1187,23 @@ impl ImportExportDialog {
             window,
             cx,
             move || {
-                let before = svc.store().settings().ok();
-                let r = run_import(&svc, &input, false, Some(&expected))?;
-                // An older file can bring a material without an opacity: keep it see-through.
-                if let Some(before) = before {
+                let r = (|| {
+                    let before = svc.store().settings().ok();
+                    let r = run_import(&svc, &input, false, Some(&expected))?;
+                    // An older file can bring a material without an opacity: keep it see-through.
+                    if let Some(before) = before {
+                        let _ = svc.store().update_settings(|st| {
+                            crate::bg_effect::migrate_imported(&before, st);
+                        });
+                    }
+                    // Shortcut confirmations whose binding the import removed or changed go now.
                     let _ = svc.store().update_settings(|st| {
-                        crate::bg_effect::migrate_imported(&before, st);
+                        crate::binding_trust::apply(st, &[]);
                     });
-                }
-                // Shortcut confirmations whose binding the import removed or changed go now.
-                let _ = svc.store().update_settings(|st| {
-                    crate::binding_trust::apply(st, &[]);
-                });
-                Ok::<_, OpError>(r)
+                    Ok::<_, OpError>(r)
+                })();
+                crate::alloc_tuning::trim();
+                r
             },
             |this, r, _w, cx| {
                 match r {

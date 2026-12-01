@@ -520,7 +520,11 @@ pub(crate) type Spawner<'a> = &'a dyn Fn(String, Box<dyn FnOnce() + Send>) -> st
 
 /// The production spawner: a named OS thread.
 pub(crate) fn os_thread(name: String, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name).spawn(f).map(|_| ())
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(crate::IO_THREAD_STACK)
+        .spawn(f)
+        .map(|_| ())
 }
 
 /// What one read of the output pipe produced.

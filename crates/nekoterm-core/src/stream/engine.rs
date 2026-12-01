@@ -331,6 +331,19 @@ impl StreamSession {
         self.shared.life.is_running() && self.input_tx.try_send(Chunk { data, tag: 0 }).is_ok()
     }
 
+    /// Non-blocking write that distinguishes a full queue (returning the original `Bytes`) from
+    /// an inactive or closed session.
+    pub fn try_send(&self, data: Bytes) -> Result<(), super::TryWriteError> {
+        if !self.shared.life.is_running() {
+            return Err(super::TryWriteError::Closed);
+        }
+        match self.input_tx.try_send(Chunk { data, tag: 0 }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(c)) => Err(super::TryWriteError::Full(c.data)),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(super::TryWriteError::Closed),
+        }
+    }
+
     /// Queue input, waiting for room. Must not be called from an async task.
     pub fn write_blocking(&self, data: Bytes) -> bool {
         self.shared.life.is_running() && self.input_tx.blocking_send(Chunk { data, tag: 0 }).is_ok()
@@ -465,6 +478,7 @@ where
     let sp = shared.clone();
     std::thread::Builder::new()
         .name("stream-pump".into())
+        .stack_size(crate::IO_THREAD_STACK)
         .spawn(move || {
             while let Some(chunk) = input_rx.blocking_recv() {
                 if chunk.data.is_empty() {
@@ -481,6 +495,7 @@ where
         })?;
     std::thread::Builder::new()
         .name("stream-writer".into())
+        .stack_size(crate::IO_THREAD_STACK)
         .spawn(move || {
             let mut scratch = Vec::new();
             loop {
