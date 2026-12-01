@@ -367,7 +367,7 @@ impl QuickDrawer {
         self.search.read(cx).text().is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn search_field(&self) -> &Entity<TextField> {
         &self.search
     }

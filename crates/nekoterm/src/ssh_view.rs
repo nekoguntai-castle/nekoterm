@@ -1357,7 +1357,7 @@ impl SshView {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn new_running_for_test(
         conn: Arc<dyn LiveSshConn>,
         window: &mut Window,
@@ -1741,7 +1741,7 @@ impl SshView {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn new_with_prompt_for_test(
         host: &str,
         window: &mut Window,
@@ -1906,18 +1906,18 @@ impl SshView {
         self.auto_reconnect.is_attempting()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn is_auto_reconnect_counting_down(&self) -> bool {
         self.auto_reconnect.is_counting_down()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn cancel_connect_for_test(&mut self) {
         self._connect = None;
         self._pump = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn test_arm_countdown(&mut self) -> u64 {
         self.cancel_connect_for_test();
         self.auto_reconnect.on_connected();
@@ -1935,7 +1935,7 @@ impl SshView {
         g
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn test_enter_attempting(&mut self) {
         let g = self.test_arm_countdown();
         let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -2162,6 +2162,45 @@ impl SshView {
 
     /// Borrow a lease on this running pane's live SSH transport for an SFTP Files view whose
     /// transport options match identically (ignoring X11 and startup forwards).
+    /// Return a live lease for a plain split of this SSH pane when sharing is enabled and the
+    /// split targets the exact same transport (no X11/agent forwarding). Used so splitting a live
+    /// Quick Connect pane multiplexes on its connection without pooling independent Quick Connect
+    /// tabs across the app.
+    pub fn active_lease_for_split(
+        &self,
+        split_opts: &ConnectOptions,
+        split_auth: &AuthMaterial,
+        sharing_enabled: bool,
+    ) -> Option<SharedSshLease> {
+        if !sharing_enabled
+            || self.temporary_profile
+            || self.start.private
+            || self.edited
+            || self.independent
+            || self.start.degraded_secrets
+            || self.start.opts.forward_x11
+            || self.start.agent_forwarding.enabled
+            || split_opts.forward_x11
+            || !matches!(self.state, State::Running)
+        {
+            return None;
+        }
+        let obs = self.share_observer.as_ref()?;
+        let split_key = SshShareKey::from_options(split_opts, split_auth)?;
+        let active_key = self.active_share_key.clone().or_else(|| {
+            if self.start.bookmark_id.is_none() && !self.start.opts.target.ask_user {
+                let mat = SavedSecrets::default().auth_material_for_bookmark(None);
+                SshShareKey::from_options(&self.start.opts, &mat)
+            } else {
+                None
+            }
+        })?;
+        if active_key != split_key {
+            return None;
+        }
+        obs.try_lease()
+    }
+
     pub fn active_lease_for_files(
         &self,
         files_opts: &ConnectOptions,
@@ -2848,11 +2887,11 @@ impl SshView {
                     return Ok((acq.lease, reused, Some(key)));
                 }
                 let conn = Arc::new(SshConnection::connect(&opts, prompter.clone()).await?);
-                // If quick-connect asked for a username interactively (`ask_user`), register the
-                // resolved user in the pool now (epoch-guarded) so subsequent splits/Files share.
-                if can_pool
-                    && let Some(pool) = &pool
-                    && let Some(expected_epoch) = pool_epoch
+                // If quick-connect asked for a username interactively (`ask_user`), compute the
+                // resolved key so subsequent splits/Files from this pane can reuse the lease
+                // (and register in the pool only when `can_pool` is enabled).
+                let mut share_key = initial_share_key;
+                if allow_lending
                     && opts.target.ask_user
                     && opts.jumps.iter().all(|j| !j.ask_user)
                     && !saved_password_was_refused(&capture_check)
@@ -2861,12 +2900,18 @@ impl SshView {
                     resolved.target.user = conn.user().to_string();
                     resolved.target.ask_user = false;
                     if let Some(key) = SshShareKey::from_options(&resolved, &auth_material) {
-                        let lease = pool.register_if_epoch(expected_epoch, key.clone(), conn);
-                        let key_out = lease.is_pooled().then_some(key);
-                        return Ok((lease, false, key_out));
+                        if can_pool
+                            && let Some(pool) = &pool
+                            && let Some(expected_epoch) = pool_epoch
+                        {
+                            let lease = pool.register_if_epoch(expected_epoch, key.clone(), conn);
+                            let key_out = lease.is_pooled().then_some(key);
+                            return Ok((lease, false, key_out));
+                        }
+                        share_key = Some(key);
                     }
                 }
-                Ok((SharedSshLease::unpooled(conn), false, initial_share_key))
+                Ok((SharedSshLease::unpooled(conn), false, share_key))
             };
             if files_mode {
                 let r = async {
@@ -6599,14 +6644,14 @@ mod view_lifecycle_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub(crate) struct TestLiveConn {
     pub stop_calls: std::sync::atomic::AtomicUsize,
     pub closed: std::sync::atomic::AtomicBool,
     pub forwards: std::sync::Mutex<Vec<nekoterm_core::ssh::ForwardInfo>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 impl TestLiveConn {
     pub fn new(forwards: Vec<nekoterm_core::ssh::ForwardInfo>) -> Arc<Self> {
         Arc::new(Self {
@@ -6617,7 +6662,7 @@ impl TestLiveConn {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 impl LiveSshConn for TestLiveConn {
     fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)

@@ -2834,6 +2834,10 @@ mod gpui_tests {
     }
 
     fn redraw(cx: &mut VisualTestContext) {
+        // Advance the simulated executor clock so TerminalView's repaint pacer timer
+        // (`cx.background_executor().timer(wait)`) cannot stall between rapid wake-ups.
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -2883,6 +2887,7 @@ mod gpui_tests {
 
         wait_until(cx, |cx| {
             cx.update(|_, app| matches!(term.read(app).inband_phase(), InbandPhase::Idle))
+                && byte.written_snapshot().contains(&0x18)
         });
         assert!(cx.update(|_, app| !term.update(app, |v, cx| v.inband_banner_visible(cx))));
         let written = byte.written_snapshot();

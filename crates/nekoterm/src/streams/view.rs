@@ -719,12 +719,12 @@ impl StreamView {
         self.auto_reconnect.is_attempting()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn is_auto_reconnect_counting_down(&self) -> bool {
         self.auto_reconnect.is_counting_down()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn stop_stream_for_test(&mut self) {
         self.term = None;
         self._sub = None;
@@ -732,7 +732,7 @@ impl StreamView {
         self.ended = Some(SessionEnd::Lost("drop".into()));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn test_arm_countdown(&mut self) -> u64 {
         self.stop_stream_for_test();
         self.auto_reconnect.on_connected();
@@ -749,7 +749,7 @@ impl StreamView {
         g
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn test_enter_attempting(&mut self) {
         let g = self.test_arm_countdown();
         let future = Instant::now() + Duration::from_secs(60);
