@@ -492,7 +492,7 @@ impl Root {
         match ev {
             SshEvent::App(r) => self.handle_request(r.clone(), None, window, cx),
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
-            SshEvent::ReconnectRequested => self.reconnect_dock(id, window, cx),
+            SshEvent::ReconnectRequested { auto } => self.reconnect_dock(id, *auto, window, cx),
             SshEvent::SavePassword { secret, dest } => {
                 let bm = self
                     .dock_view(id)
@@ -514,6 +514,7 @@ impl Root {
     pub(super) fn reconnect_dock(
         &mut self,
         id: PaneId,
+        auto: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,9 +527,14 @@ impl Root {
         let v = v.clone();
         let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         // Only a request made now may restart this view if it is still alive when the answer comes.
-        v.update(cx, |v, _| v.mark_reconnect());
+        v.update(cx, |v, cx| {
+            if !auto {
+                v.on_manual_reconnect(cx);
+            }
+            v.mark_reconnect();
+        });
         match bookmark {
-            Some(b) => self.connect_bookmark(b, Dest::Pane(id), window, cx),
+            Some(b) => self.connect_bookmark_with(b, Dest::Pane(id), None, auto, window, cx),
             None => v.update(cx, |v, cx| {
                 v.restart_same(SavedSecrets::default(), window, cx)
             }),

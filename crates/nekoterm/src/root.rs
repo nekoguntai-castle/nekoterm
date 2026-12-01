@@ -1090,6 +1090,41 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
+        let mut root = Self::new_shell(window, cx);
+        // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
+        // are built from the loaded settings (default shell, font, theme, ...). Until then the
+        // window shows the tab bar and the sidebar over an empty pane.
+        root.initial = Some(initial);
+        root.watch_keychain(cx);
+        root.start_store_open(window, cx);
+        root
+    }
+
+    #[cfg(test)]
+    fn new_in_memory_for_test(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Root {
+        let mut root = Self::new_shell(window, cx);
+        let settings = store.settings().unwrap_or_default();
+        let themes = store
+            .list_themes()
+            .unwrap_or_else(|_| nekoterm_store::theme::builtin_themes());
+        let profiles = store.list_profiles().unwrap_or_default();
+        root.on_store_opened(
+            Ok(Opened {
+                store,
+                settings,
+                themes,
+                profiles,
+                trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+                profile_existed: false,
+                restore: (None, crate::update::restore::Taken::NoFile),
+            }),
+            window,
+            cx,
+        );
+        root
+    }
+
+    fn new_shell(window: &mut Window, cx: &mut Context<Self>) -> Root {
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
         let palette = Palette::from_theme(&themes[0]);
@@ -1290,12 +1325,6 @@ impl Root {
                     }
                 }
             }));
-        // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
-        // are built from the loaded settings (default shell, font, theme, ...). Until then the
-        // window shows the tab bar and the sidebar over an empty pane.
-        root.initial = Some(initial);
-        root.watch_keychain(cx);
-        root.start_store_open(window, cx);
         root
     }
 
@@ -1310,24 +1339,27 @@ impl Root {
             match i {
                 Initial::Stream(plan) => self.open_stream(*plan, window, cx),
                 Initial::Open(o) => self.enqueue_open(o, window, cx),
-                Initial::Ssh(args) => match SshStart::from_args(&args) {
-                    Ok(start) => self.open_ssh(
-                        start,
-                        SavedSecrets::default(),
-                        Layers::default(),
-                        None,
-                        window,
-                        cx,
-                    ),
-                    Err(e) => {
-                        eprintln!("nekoterm: {e}");
-                        self.open_quick_connect(
-                            Some((crate::ssh_view::strip_target_password(&args.target), e)),
+                Initial::Ssh(args) => {
+                    let s = app::settings(cx);
+                    match SshStart::from_args_with(&args, Some(&s)) {
+                        Ok(start) => self.open_ssh(
+                            start,
+                            SavedSecrets::default(),
+                            Layers::default(),
+                            None,
                             window,
                             cx,
-                        );
+                        ),
+                        Err(e) => {
+                            eprintln!("nekoterm: {e}");
+                            self.open_quick_connect(
+                                Some((crate::ssh_view::strip_target_password(&args.target), e)),
+                                window,
+                                cx,
+                            );
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -2631,7 +2663,7 @@ impl Root {
             ),
             SshEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            SshEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            SshEvent::ReconnectRequested { auto } => this.connect_pane_again(id, *auto, window, cx),
             SshEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -2746,7 +2778,9 @@ impl Root {
             }
             StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            StreamEvent::ReconnectRequested { auto } => {
+                this.connect_pane_again(id, *auto, window, cx)
+            }
             StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
             StreamEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
@@ -3131,10 +3165,16 @@ impl Root {
     }
 
     /// Connect a pane's session again. A bookmark pane loads its secrets afresh (and asks for an
-    /// unlock if the vault is locked); a quick-connect pane has none.
-    fn connect_pane_again(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    /// unlock if the vault is locked, unless `auto` is true); a quick-connect pane has none.
+    fn connect_pane_again(
+        &mut self,
+        pane: PaneId,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dock_by_id(pane).is_some() {
-            self.reconnect_dock(pane, window, cx);
+            self.reconnect_dock(pane, auto, window, cx);
             return;
         }
         self.broadcast_reconcile(true, cx);
@@ -3143,9 +3183,14 @@ impl Root {
         };
         if let Pane::Stream(v) = &ps.view {
             // Only a request made now may restart this pane if it is still alive when the answer comes.
-            v.update(cx, |v, _| v.mark_reconnect());
+            v.update(cx, |v, cx| {
+                if !auto {
+                    v.on_manual_reconnect(cx);
+                }
+                v.mark_reconnect();
+            });
             match ps.bookmark_id.clone() {
-                Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+                Some(b) => self.connect_bookmark_with(b, Dest::Pane(pane), None, auto, window, cx),
                 None => {
                     let v = v.clone();
                     v.update(cx, |v, cx| v.restart_same(window, cx));
@@ -3155,16 +3200,55 @@ impl Root {
         }
         let Pane::Ssh(v) = &ps.view else { return };
         // Only a request made now may restart this pane if it is still alive when the answer comes.
-        v.update(cx, |v, _| v.mark_reconnect());
+        v.update(cx, |v, cx| {
+            if !auto {
+                v.on_manual_reconnect(cx);
+            }
+            v.mark_reconnect();
+        });
         let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         match bookmark {
-            Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+            Some(b) => self.connect_bookmark_with(b, Dest::Pane(pane), None, auto, window, cx),
             None => {
                 let v = v.clone();
                 v.update(cx, |v, cx| {
                     v.restart_same(SavedSecrets::default(), window, cx)
                 });
             }
+        }
+    }
+
+    fn abort_auto_reconnect(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let Some(ps) = self.pane_any(pane) else {
+            return;
+        };
+        match &ps.view {
+            Pane::Ssh(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| {
+                    v.reconnect_question_open(cx);
+                    v.cancel_auto_reconnect(cx);
+                });
+            }
+            Pane::Stream(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| {
+                    v.reconnect_question_open(cx);
+                    v.cancel_auto_reconnect(cx);
+                });
+            }
+            Pane::Local(_) | Pane::Notice(_) => {}
+        }
+    }
+
+    fn auto_reconnect_still_attempting(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        let Some(ps) = self.pane_any(pane) else {
+            return false;
+        };
+        match &ps.view {
+            Pane::Ssh(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Stream(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Local(_) | Pane::Notice(_) => false,
         }
     }
 
@@ -4212,13 +4296,17 @@ impl Root {
     /// the secrets held by open dialogs. Queued connects stay: they wait for the unlock.
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
         for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, cx| v.clear_secrets(cx));
+            match &p.view {
+                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
         for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, cx| v.clear_secrets(cx));
+            match &d.state.view {
+                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
         let fs: Vec<_> = self
@@ -4961,6 +5049,9 @@ impl Root {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(p.bookmark_id));
                 }
+                Dest::Pane(pane) => {
+                    self.abort_auto_reconnect(pane, cx);
+                }
                 _ => {}
             }
         }
@@ -5286,6 +5377,7 @@ impl Root {
             },
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
+            Action::ManageKnownHosts => self.open_dialog(DialogKind::KnownHosts, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::ToggleLogging => self.toggle_logging(cx),
@@ -5321,12 +5413,12 @@ impl Root {
                             alt: None,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
+                                this.update(cx, |r, cx| r.connect_pane_again(id, false, window, cx))
                             }),
                         };
                         self.open_dialog(DialogKind::Confirm(spec), window, cx);
                     } else {
-                        self.connect_pane_again(id, window, cx);
+                        self.connect_pane_again(id, false, window, cx);
                     }
                 }
             }
@@ -6463,7 +6555,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
-        let mut prepared = quick_form::prepare(text, private)?;
+        let mut prepared = {
+            let s = app::settings(cx);
+            quick_form::prepare_with(text, private, Some(&s))?
+        };
         // A split of a pane whose user name was typed logs in to the same host as that user, without
         // asking again (rc.5 on-screen check).
         if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
@@ -6834,10 +6929,25 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_bookmark_with(bookmark_id, dest, expect, false, window, cx)
+    }
+
+    fn connect_bookmark_with(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(svc) = app::services(cx) else {
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.dock_opening
                     .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+            }
+            if let Dest::Pane(id) = dest {
+                self.abort_auto_reconnect(id, cx);
             }
             self.toast(
                 ToastLevel::Error,
@@ -6848,13 +6958,21 @@ impl Root {
         };
         let id = bookmark_id.clone();
         let want = expect.clone();
+        let settings = app::settings(cx);
         // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
         app::bg_in(
             window,
             cx,
-            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config(), want.as_deref()),
+            move || {
+                flow::prepare(
+                    &svc,
+                    &id,
+                    &PlanDefaults::from_ssh_config_with_settings(&settings),
+                    want.as_deref(),
+                )
+            },
             move |root: &mut Root, r, window, cx| {
-                root.on_prepared(bookmark_id, dest, expect, r, window, cx);
+                root.on_prepared(bookmark_id, dest, expect, auto, r, window, cx);
                 root.sync_focus(window, cx);
             },
         );
@@ -6865,10 +6983,24 @@ impl Root {
         bookmark_id: String,
         dest: Dest,
         expect: Option<String>,
+        auto: bool,
         r: Prepared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An automatic reconnect cancelled/locked/superseded while `prepare` ran goes nowhere.
+        if auto {
+            let active = matches!(
+                dest,
+                Dest::Pane(id) if self.auto_reconnect_still_attempting(id, cx)
+            );
+            if !active {
+                if let Prepared::Stream(plan) = r {
+                    plan.release_password();
+                }
+                return;
+            }
+        }
         // A Reconnect tab's connect answered: its next press may retry. If the placeholder is
         // gone (closed meanwhile, or already replaced by an earlier press) nothing is opened.
         if let Dest::Replace(old) = &dest {
@@ -6929,6 +7061,13 @@ impl Root {
             if let Some(opened) = opened
                 && opened.as_deref() != Some(trust.fingerprint.as_str())
             {
+                if auto {
+                    if let Prepared::Stream(plan) = r {
+                        plan.release_password();
+                    }
+                    self.abort_auto_reconnect(tab_id, cx);
+                    return;
+                }
                 let (fp, id, again) =
                     (trust.fingerprint.clone(), bookmark_id.clone(), dest.clone());
                 let splitting = split_target(&dest).is_some();
@@ -7069,7 +7208,12 @@ impl Root {
                             start.label.clone(),
                             cx,
                         );
-                        v.update(cx, |v, cx| v.restart(start, saved, window, cx))
+                        v.update(cx, |v, cx| {
+                            if matches!(dest, Dest::ActiveIfDead) {
+                                v.on_manual_reconnect(cx);
+                            }
+                            v.restart(start, saved, window, cx);
+                        })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Pane(_)) => self.reconnect_dropped(&dest, cx),
@@ -7134,7 +7278,12 @@ impl Root {
                             plan.label.clone(),
                             cx,
                         );
-                        v.update(cx, |v, cx| v.restart(*plan, window, cx))
+                        v.update(cx, |v, cx| {
+                            if matches!(dest, Dest::ActiveIfDead) {
+                                v.on_manual_reconnect(cx);
+                            }
+                            v.restart(*plan, window, cx);
+                        })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Pane(_)) => {
@@ -7185,12 +7334,21 @@ impl Root {
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
-                self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
+                if auto {
+                    if let Dest::Pane(id) = dest {
+                        self.abort_auto_reconnect(id, cx);
+                    }
+                } else {
+                    self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
+                }
             }
             Prepared::Failed(msg) => {
                 if matches!(dest, Dest::Files(Placement::Dock)) {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                }
+                if let Dest::Pane(id) = dest {
+                    self.abort_auto_reconnect(id, cx);
                 }
                 self.toast(ToastLevel::Error, msg, cx);
             }
@@ -8867,5 +9025,322 @@ mod tests {
             &ModalRole::Settings,
             [ModalRole::Settings].iter()
         ));
+    }
+
+    #[cfg(not(windows))]
+    fn test_ssh_start(target: &str, bookmark_id: Option<&str>) -> SshStart {
+        let mut s = SshStart::from_args_in(
+            &crate::ssh_view::SshArgs {
+                target: target.into(),
+                ..Default::default()
+            },
+            || Ok(Arc::new(nekoterm_core::ssh::SshConfig::default())),
+        )
+        .expect("start");
+        s.bookmark_id = bookmark_id.map(str::to_string);
+        s
+    }
+
+    #[cfg(not(windows))]
+    fn test_telnet_plan(host: &str, bookmark_id: Option<&str>) -> StreamPlan {
+        StreamPlan {
+            target: crate::streams::plan::StreamTarget::Telnet {
+                session: nekoterm_store::model::TelnetSession {
+                    host: host.into(),
+                    port: 23,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            label: host.into(),
+            bookmark_id: bookmark_id.map(str::to_string),
+            trust: None,
+            log: None,
+            terminal: Default::default(),
+            notices: Vec::new(),
+            private: false,
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn auto_reconnect_never_opens_unlock_or_bookmark_changed_dialogs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+
+        let ssh_id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", Some("bm-1")),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.fingerprint = Some("old-fp".into());
+                    if let Pane::Ssh(v) = &ps.view {
+                        v.update(cx, |v, _| v.test_enter_attempting());
+                    }
+                }
+                id
+            })
+        });
+
+        // 1. Auto-reconnect hitting NeedsUnlock must NOT open UnlockDialog, and cancels cleanly.
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_prepared(
+                    "bm-1".into(),
+                    Dest::Pane(ssh_id),
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::NeedsUnlock {
+                        bookmark_title: "bm-1".into(),
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        root.read_with(cx, |r, app| {
+            assert!(
+                r.modals.is_empty(),
+                "auto-reconnect must not open UnlockDialog"
+            );
+            assert!(r.pending.is_empty());
+            let Pane::Ssh(v) = &r.ws.pane(ssh_id).expect("pane").view else {
+                panic!("ssh pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+
+        // 2. Auto-reconnect encountering a changed bookmark fingerprint must NOT open Confirm dialog.
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                if let Some(ps) = r.ws.pane(ssh_id)
+                    && let Pane::Ssh(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| v.test_enter_attempting());
+                }
+                let mut bm = nekoterm_store::Bookmark::new(
+                    "bm-1",
+                    nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+                        host: "two.example".into(),
+                        username: "alice".into(),
+                        ..Default::default()
+                    }),
+                );
+                bm.id = "bm-1".into();
+                let plan =
+                    crate::connect::plan_from_bookmark(&bm, &|_| None, &PlanDefaults::default())
+                        .expect("plan");
+                let trust = Box::new(binding_trust::Trust {
+                    title: "bm-1".into(),
+                    fingerprint: "new-fp".into(),
+                    lines: Vec::new(),
+                });
+                r.on_prepared(
+                    "bm-1".into(),
+                    Dest::Pane(ssh_id),
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::Ssh {
+                        bookmark: Box::new(bm),
+                        plan: Box::new(plan),
+                        saved: SavedSecrets::default(),
+                        trust,
+                        notes: Vec::new(),
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        root.read_with(cx, |r, app| {
+            assert!(
+                r.modals.is_empty(),
+                "auto-reconnect must not open 'This bookmark changed' dialog"
+            );
+            let Pane::Ssh(v) = &r.ws.pane(ssh_id).expect("pane").view else {
+                panic!("ssh pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+
+        // 3. Same guarantee for StreamView: auto-reconnect hitting NeedsUnlock never opens UnlockDialog.
+        let stream_id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("telnet.example", Some("bm-stream")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane(id)
+                    && let Pane::Stream(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| v.test_enter_attempting());
+                }
+                r.on_prepared(
+                    "bm-stream".into(),
+                    Dest::Pane(id),
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::NeedsUnlock {
+                        bookmark_title: "bm-stream".into(),
+                    },
+                    w,
+                    cx,
+                );
+                id
+            })
+        });
+        root.read_with(cx, |r, app| {
+            assert!(r.modals.is_empty());
+            let Pane::Stream(v) = &r.ws.pane(stream_id).expect("pane").view else {
+                panic!("stream pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn on_vault_locked_cancels_auto_reconnect_across_tabs_and_docks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+
+        let (ssh_id, stream_id, dock_view) = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let ssh_id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                let stream_id = r
+                    .open_stream_at(
+                        test_telnet_plan("telnet.example", None),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+
+                let dock_id = PaneId::alloc();
+                let dock_ssh = cx.new(|cx| {
+                    SshView::new(
+                        test_ssh_start("alice@dock.example", None),
+                        SavedSecrets::default(),
+                        TermSettings::default(),
+                        Arc::new(Theme::default()),
+                        None,
+                        w,
+                        cx,
+                    )
+                });
+                let dock_sub = cx.subscribe(&dock_ssh, |_, _, _, _| {});
+                r.docks.push(left::Dock {
+                    id: dock_id,
+                    host: files_toggle::HostKey::Target {
+                        user: "alice".into(),
+                        host: "dock.example".into(),
+                        port: 22,
+                        private: false,
+                    },
+                    state: PaneState {
+                        view: Pane::Ssh(dock_ssh.clone()),
+                        title: "dock".into(),
+                        osc: String::new(),
+                        bookmark_id: None,
+                        quick_text: None,
+                        private: false,
+                        layers: Layers::default(),
+                        log: crate::streams::logging::LogMeta {
+                            overrides: None,
+                            host: "dock.example".into(),
+                            kind: "ssh",
+                            title: "dock".into(),
+                            stopped: false,
+                        },
+                        fingerprint: None,
+                        open_label: "dock".into(),
+                        activity: Default::default(),
+                        _sub: dock_sub,
+                    },
+                });
+
+                if let Some(ps) = r.ws.pane(ssh_id)
+                    && let Pane::Ssh(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| {
+                        v.test_arm_countdown();
+                    });
+                }
+                if let Some(ps) = r.ws.pane(stream_id)
+                    && let Pane::Stream(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| {
+                        v.test_arm_countdown();
+                    });
+                }
+                dock_ssh.update(cx, |v, _| {
+                    v.test_arm_countdown();
+                });
+
+                (ssh_id, stream_id, dock_ssh)
+            })
+        });
+
+        root.read_with(cx, |r, app| {
+            let Pane::Ssh(s) = &r.ws.pane(ssh_id).unwrap().view else {
+                panic!("ssh");
+            };
+            let Pane::Stream(st) = &r.ws.pane(stream_id).unwrap().view else {
+                panic!("stream");
+            };
+            assert!(s.read(app).is_auto_reconnect_counting_down());
+            assert!(st.read(app).is_auto_reconnect_counting_down());
+            assert!(dock_view.read(app).is_auto_reconnect_counting_down());
+        });
+
+        cx.update(|_, app| {
+            root.update(app, |r, cx| r.on_vault_locked(cx));
+        });
+
+        root.read_with(cx, |r, app| {
+            let Pane::Ssh(s) = &r.ws.pane(ssh_id).unwrap().view else {
+                panic!("ssh");
+            };
+            let Pane::Stream(st) = &r.ws.pane(stream_id).unwrap().view else {
+                panic!("stream");
+            };
+            assert!(!s.read(app).is_auto_reconnect_counting_down());
+            assert!(!st.read(app).is_auto_reconnect_counting_down());
+            assert!(!dock_view.read(app).is_auto_reconnect_counting_down());
+        });
     }
 }

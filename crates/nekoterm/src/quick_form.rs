@@ -5,7 +5,7 @@
 //!
 //! The form composes the same text the bar always took (`[user@]host[:port]`, `telnet://host[:port]`,
 //! `serial:<port>[?baud=N]`) and hands it to the existing parsers (`streams::quick::parse`,
-//! `SshStart::from_args`), so there is one place that decides what an address means. The history
+//! `SshStart::from_args_with`), so there is one place that decides what an address means. The history
 //! stores that text, so an entry made from the form is the same as one typed.
 
 use crate::ssh_view::{
@@ -373,18 +373,34 @@ pub struct Refusal {
     pub message: String,
 }
 
-/// The address as a connection. `private`: the connection says so and keeps host keys it is told to
-/// trust in memory only.
-pub fn prepare(text: &str, private: bool) -> Result<Prepared, Refusal> {
-    prepare_in(text, private, || {
+/// The address as a connection, applying global UI SSH defaults from `settings` when
+/// `ssh_config` does not override them. `private`: the connection says so and keeps host keys it
+/// is told to trust in memory only.
+pub fn prepare_with(
+    text: &str,
+    private: bool,
+    settings: Option<&nekoterm_store::settings::AppSettings>,
+) -> Result<Prepared, Refusal> {
+    prepare_in_with(text, private, settings, || {
         SshConfig::load_default_cached().map_err(|e| e.to_string())
     })
 }
 
-/// [`prepare`] with the ssh_config supplied by `load`.
+/// [`prepare_with`] with the ssh_config supplied by `load`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn prepare_in(
     text: &str,
     private: bool,
+    load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+) -> Result<Prepared, Refusal> {
+    prepare_in_with(text, private, None, load)
+}
+
+/// [`prepare_in`] with optional global UI SSH defaults from `settings`.
+pub fn prepare_in_with(
+    text: &str,
+    private: bool,
+    settings: Option<&nekoterm_store::settings::AppSettings>,
     load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
 ) -> Result<Prepared, Refusal> {
     // `telnet://host[:port]` and `serial:<port>[?baud=...]` are not SSH addresses.
@@ -415,7 +431,7 @@ pub fn prepare_in(
         target: text.to_string(),
         ..SshArgs::default()
     };
-    match SshStart::from_args_in(&args, load) {
+    match SshStart::from_args_in_with(&args, settings, load) {
         Ok(mut start) => {
             if private {
                 start.private = true;

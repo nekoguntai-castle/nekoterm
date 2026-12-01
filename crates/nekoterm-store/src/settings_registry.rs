@@ -832,6 +832,42 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["recent", "limit", "history"]),
+    row(
+        "ui.auto_reconnect",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Automatically reconnect dropped SSH and telnet sessions",
+        "When on, an established SSH or telnet session that drops unexpectedly retries with backoff (2s to 30s, up to 5 attempts). Private tabs, authentication failures, host-key rejections, and normal exits never auto-reconnect",
+    )
+    .keywords(&[
+        "reconnect",
+        "auto",
+        "retry",
+        "drop",
+        "disconnect",
+        "network",
+        "ssh",
+        "telnet",
+    ]),
+    row(
+        "ui.ssh_connect_timeout_secs",
+        Kind::Int { min: 5, max: 120 },
+        DefaultValue::Absent(&DefaultValue::Int(15)),
+        Some(Page::General),
+        "SSH connect timeout (seconds)",
+        "Default timeout for TCP connect and SSH handshake (5 to 120 seconds); ssh_config ConnectTimeout takes precedence",
+    )
+    .keywords(&["ssh", "timeout", "connect", "handshake", "seconds"]),
+    row(
+        "ui.ssh_keepalive_secs",
+        Kind::Int { min: 0, max: 300 },
+        DefaultValue::Absent(&DefaultValue::Int(30)),
+        Some(Page::General),
+        "SSH keepalive interval (seconds)",
+        "Default keepalive interval in seconds (0 to 300; 0 disables keepalive); bookmark settings and ssh_config ServerAliveInterval take precedence",
+    )
+    .keywords(&["ssh", "keepalive", "alive", "idle", "heartbeat", "seconds"]),
     // Terminal page
     row(
         "font_family",
@@ -1923,5 +1959,33 @@ mod search_reset_tests {
         restore(&plan, &before, &mut now);
         assert!(now.extra.is_empty());
         assert_eq!(now, before);
+    }
+
+    #[test]
+    fn ssh_reliability_and_connection_defaults_are_registered() {
+        let ar = find("ui.auto_reconnect").expect("ui.auto_reconnect");
+        assert!(matches!(ar.kind, Kind::Bool));
+        assert_eq!(ar.default.effective_json(), json!(false));
+        assert_eq!(ar.page, Some(Page::General));
+        assert!(ar.check_value(&json!(true)));
+        assert!(!ar.check_value(&json!(1)));
+
+        let ct = find("ui.ssh_connect_timeout_secs").expect("ui.ssh_connect_timeout_secs");
+        assert!(matches!(ct.kind, Kind::Int { min: 5, max: 120 }));
+        assert_eq!(ct.default.effective_json(), json!(15));
+        assert_eq!(ct.page, Some(Page::General));
+        assert!(ct.check_value(&json!(5)));
+        assert!(ct.check_value(&json!(120)));
+        assert!(!ct.check_value(&json!(4)));
+        assert!(!ct.check_value(&json!(121)));
+
+        let ka = find("ui.ssh_keepalive_secs").expect("ui.ssh_keepalive_secs");
+        assert!(matches!(ka.kind, Kind::Int { min: 0, max: 300 }));
+        assert_eq!(ka.default.effective_json(), json!(30));
+        assert_eq!(ka.page, Some(Page::General));
+        assert!(ka.check_value(&json!(0)));
+        assert!(ka.check_value(&json!(300)));
+        assert!(!ka.check_value(&json!(-1)));
+        assert!(!ka.check_value(&json!(301)));
     }
 }

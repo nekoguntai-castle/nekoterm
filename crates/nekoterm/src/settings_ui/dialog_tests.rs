@@ -105,3 +105,30 @@ fn a_reset_to_the_saved_theme_previews_nothing(cx: &mut TestAppContext) {
         assert_eq!(d.pick.preview(&d.s.theme_id), None);
     });
 }
+
+#[gpui::test]
+fn ssh_connection_settings_sync_and_reset_in_dialog(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::General);
+    dialog.update(cx, |d, cx| {
+        crate::reconnect::set_enabled(&mut d.s, true);
+        crate::connect::mapping::set_ssh_connect_timeout_secs(&mut d.s, 45);
+        crate::connect::mapping::set_ssh_keepalive_secs(&mut d.s, 10);
+        d.sync_widgets(
+            &[
+                crate::reconnect::AUTO_RECONNECT_KEY,
+                crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+                crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            ],
+            cx,
+        );
+        assert_eq!(d.ssh_connect_timeout.read(cx).value(cx), Some(45.0));
+        assert_eq!(d.ssh_keepalive.read(cx).value(cx), Some(10.0));
+
+        d.reset_setting(crate::reconnect::AUTO_RECONNECT_KEY, cx);
+        d.reset_setting(crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY, cx);
+        d.reset_setting(crate::connect::mapping::SSH_KEEPALIVE_KEY, cx);
+        assert!(!crate::reconnect::enabled(&d.s));
+        assert_eq!(d.ssh_connect_timeout.read(cx).value(cx), Some(15.0));
+        assert_eq!(d.ssh_keepalive.read(cx).value(cx), Some(30.0));
+    });
+}

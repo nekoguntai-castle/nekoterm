@@ -302,6 +302,7 @@ pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
     SecretsManager,
+    KnownHosts,
     ImportExport,
     /// Ask for the vault master password (or create one when the vault is new).
     Unlock {
@@ -590,6 +591,9 @@ mod tests {
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
             crate::agent_fwd::SETTING_KEY,
+            crate::reconnect::AUTO_RECONNECT_KEY,
+            crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+            crate::connect::mapping::SSH_KEEPALIVE_KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }

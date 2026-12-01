@@ -636,6 +636,8 @@ pub struct SettingsDialog {
     hist_conn: Entity<NumberField>,
     hist_quick: Entity<NumberField>,
     auto_lock: Entity<NumberField>,
+    ssh_connect_timeout: Entity<NumberField>,
+    ssh_keepalive: Entity<NumberField>,
     shell: Entity<TextField>,
     shell_err: Option<String>,
     shell_args: Entity<TextField>,
@@ -779,6 +781,30 @@ impl SettingsDialog {
         let al = f64::from(s.auto_lock_minutes);
         let auto_lock =
             cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
+        let ct = crate::connect::mapping::ssh_connect_timeout_secs(&s) as f64;
+        let ssh_connect_timeout = cx.new(|cx| {
+            NumberField::new(
+                "settings-ssh-connect-timeout",
+                ct,
+                crate::connect::mapping::MIN_SSH_CONNECT_TIMEOUT_SECS as f64,
+                crate::connect::mapping::MAX_SSH_CONNECT_TIMEOUT_SECS as f64,
+                1.0,
+                true,
+                cx,
+            )
+        });
+        let ka = crate::connect::mapping::ssh_keepalive_secs(&s) as f64;
+        let ssh_keepalive = cx.new(|cx| {
+            NumberField::new(
+                "settings-ssh-keepalive",
+                ka,
+                0.0,
+                crate::connect::mapping::MAX_SSH_KEEPALIVE_SECS as f64,
+                1.0,
+                true,
+                cx,
+            )
+        });
         let shell = cx.new(|cx| {
             TextField::new("settings-shell", cx)
                 .placeholder(shell_placeholder(
@@ -876,6 +902,16 @@ impl SettingsDialog {
         num!(auto_lock, |t, v, cx| t.queue(
             "auto_lock",
             move |s| s.auto_lock_minutes = v as u32,
+            cx
+        ));
+        num!(ssh_connect_timeout, |t, v, cx| t.queue(
+            crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+            move |s| crate::connect::mapping::set_ssh_connect_timeout_secs(s, v as u64),
+            cx
+        ));
+        num!(ssh_keepalive, |t, v, cx| t.queue(
+            crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            move |s| crate::connect::mapping::set_ssh_keepalive_secs(s, v as u64),
             cx
         ));
         // Text fields.
@@ -990,6 +1026,8 @@ impl SettingsDialog {
             hist_conn,
             hist_quick,
             auto_lock,
+            ssh_connect_timeout,
+            ssh_keepalive,
             shell,
             shell_err: None,
             shell_args,
@@ -1804,6 +1842,8 @@ impl SettingsDialog {
             &self.hist_conn,
             &self.hist_quick,
             &self.auto_lock,
+            &self.ssh_connect_timeout,
+            &self.ssh_keepalive,
         ] {
             n.update(cx, |n, cx| n.set_palette(p, cx));
         }
@@ -1974,6 +2014,49 @@ impl SettingsDialog {
                             cx,
                         )
                     }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title("Connections", p))
+            .child(self.check_row(
+                crate::reconnect::AUTO_RECONNECT_KEY,
+                checkbox(
+                    "auto-reconnect",
+                    "Automatically reconnect dropped SSH and telnet sessions",
+                    crate::reconnect::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::reconnect::enabled(&this.s);
+                        this.queue(
+                            crate::reconnect::AUTO_RECONNECT_KEY,
+                            move |s| crate::reconnect::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+                form_row(
+                    "SSH connect timeout",
+                    Some("seconds (5\u{2013}120); ssh_config overrides".into()),
+                    self.ssh_connect_timeout.clone(),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::connect::mapping::SSH_KEEPALIVE_KEY,
+                form_row(
+                    "SSH keepalive interval",
+                    Some("seconds (0 = off); bookmark or ssh_config overrides".into()),
+                    self.ssh_keepalive.clone(),
+                    p,
                 ),
                 p,
                 cx,
@@ -3045,6 +3128,9 @@ impl SettingsDialog {
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
+            .child(section_title("Known SSH hosts", p))
+            .child(message("Review or remove host keys trusted in your SSH known_hosts file. Removing a host key makes SSH prompt again on the next connection.", p.text_dim))
+            .child(div().py(px(8.0)).child(button("open-known-hosts", "Manage known hosts...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::KnownHosts))))))
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
