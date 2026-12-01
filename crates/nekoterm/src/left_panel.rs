@@ -604,10 +604,19 @@ pub enum Remote {
 /// is an SSH session (a Files pane counts for its host); `open` are the hosts that have a
 /// browser in the panel, in the order they were opened. Nothing is remembered: switching tabs
 /// back and forth shows each host's own browser again, with its listing and transfers.
+#[cfg(test)]
 pub fn remote_for(active: Option<&HostKey>, open: &[HostKey]) -> Remote {
+    remote_for_iter(active, open.iter())
+}
+
+/// Non-allocating counterpart to [`remote_for`] over any iterator of `&HostKey`.
+pub fn remote_for_iter<'a>(
+    active: Option<&HostKey>,
+    open: impl IntoIterator<Item = &'a HostKey>,
+) -> Remote {
     match active {
         None => Remote::NotSsh,
-        Some(h) => match open.iter().position(|k| k == h) {
+        Some(h) => match open.into_iter().position(|k| k == h) {
             Some(i) => Remote::Shown(i),
             None => Remote::Closed(h.clone()),
         },

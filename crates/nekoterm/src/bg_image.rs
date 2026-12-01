@@ -31,6 +31,9 @@ pub const MAX_SIDE: u32 = 16_384;
 pub const MAX_PIXELS: u64 = 36_000_000;
 /// The decoder may not allocate more than this.
 pub const MAX_DECODE_BYTES: u64 = 400 * 1024 * 1024;
+/// Floor for the per-display texture side cap so 1080p/1440p screens keep full sharpness
+/// while avoiding 4K allocations.
+pub const MIN_TEXTURE_SIDE: u32 = 1920;
 /// The picture kept in memory is scaled down to fit this many pixels on its longest side.
 pub const TEXTURE_SIDE: u32 = 3840;
 pub const MAX_PATH_CHARS: usize = 1024;
@@ -267,17 +270,25 @@ pub fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Size the picture is kept at: scaled down so the longest side is at most [`TEXTURE_SIDE`].
-pub fn texture_size(w: u32, h: u32) -> (u32, u32) {
+/// Size the picture is kept at: scaled down so the longest side is at most `max_side`
+/// (clamped to `[MIN_TEXTURE_SIDE, TEXTURE_SIDE]`).
+pub fn texture_size_for(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let cap = max_side.clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
     let longest = w.max(h);
-    if longest <= TEXTURE_SIDE {
+    if longest <= cap {
         return (w, h);
     }
-    let s = f64::from(TEXTURE_SIDE) / f64::from(longest);
+    let s = f64::from(cap) / f64::from(longest);
     (
         ((f64::from(w) * s).round() as u32).max(1),
         ((f64::from(h) * s).round() as u32).max(1),
     )
+}
+
+/// Size the picture is kept at: scaled down so the longest side is at most [`TEXTURE_SIDE`].
+#[cfg(test)]
+pub fn texture_size(w: u32, h: u32) -> (u32, u32) {
+    texture_size_for(w, h, TEXTURE_SIDE)
 }
 
 fn format_ok(f: image::ImageFormat) -> bool {
@@ -285,9 +296,26 @@ fn format_ok(f: image::ImageFormat) -> bool {
     matches!(f, F::Png | F::Jpeg | F::WebP | F::Gif | F::Bmp)
 }
 
-/// Look at the file without decoding it: size, format from its first bytes (not from its name)
-/// and the dimensions from its header. Returns the dimensions.
-pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
+fn header_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = None;
+    limits.max_image_height = None;
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
+}
+
+/// Open `path` once and validate size, magic-byte format, and header dimensions without
+/// decoding pixel data. Returns the rewound handle, detected format, and dimensions.
+fn open_checked(path: &Path) -> Result<(std::fs::File, image::ImageFormat, (u32, u32)), String> {
+    use std::io::{BufReader, Read, Seek};
     let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "That file does not exist.".to_string(),
         std::io::ErrorKind::PermissionDenied => "That file cannot be read.".to_string(),
@@ -303,26 +331,49 @@ pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
             MAX_FILE_BYTES / (1024 * 1024)
         ));
     }
+    let mut file =
+        std::fs::File::open(path).map_err(|_| "That file cannot be read.".to_string())?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "That file cannot be read.".to_string())?;
+    if !fmeta.is_file() {
+        return Err("That is not a file.".into());
+    }
+    if fmeta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "The file is too large ({} MB; most is {} MB).",
+            fmeta.len() / (1024 * 1024),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
     // The format comes from the first bytes of the file, never from its name.
     let mut head = [0u8; 32];
-    let n = {
-        use std::io::Read;
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read(&mut head))
-            .map_err(|_| "That file cannot be read.".to_string())?
-    };
-    match image::guess_format(&head[..n]) {
-        Ok(f) if format_ok(f) => {}
-        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
-    }
-    let reader = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
+    let n = file
+        .read(&mut head)
         .map_err(|_| "That file cannot be read.".to_string())?;
+    let format = match image::guess_format(&head[..n]) {
+        Ok(f) if format_ok(f) => f,
+        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
+    };
+    file.rewind()
+        .map_err(|_| "That file cannot be read.".to_string())?;
+    let mut reader = image::ImageReader::with_format(BufReader::new(&mut file), format);
+    // Leave dimension limits unset for header inspection so `check_dimensions` produces the
+    // exact "too large" message instead of `ImageError::Limits(DimensionError)`.
+    reader.limits(header_limits());
     let (w, h) = reader
         .into_dimensions()
         .map_err(|_| "The picture is damaged or not supported.".to_string())?;
     check_dimensions(w, h)?;
-    Ok((w, h))
+    file.rewind()
+        .map_err(|_| "That file cannot be read.".to_string())?;
+    Ok((file, format, (w, h)))
+}
+
+/// Look at the file without decoding it: size, format from its first bytes (not from its name)
+/// and the dimensions from its header. Returns the dimensions.
+pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
+    open_checked(path).map(|(_, _, dims)| dims)
 }
 
 // ---------------------------------------------------------------------------
@@ -334,26 +385,29 @@ pub struct Loaded {
     /// The size kept in memory (after scaling down).
     #[cfg_attr(not(test), allow(dead_code))]
     pub size: (u32, u32),
+    /// The `max_side` cap used when decoding this picture.
+    pub max_side: u32,
+    /// Whether the source picture exceeded `max_side` and had to be downscaled.
+    pub downscaled: bool,
 }
 
 /// Check, decode within the limits, scale down and convert to what the renderer takes (BGRA).
 /// Runs off the main thread; a GIF shows its first frame.
-pub fn load(path: &Path) -> Result<Loaded, String> {
-    check_file(path)?;
-    let mut reader = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|_| "That file cannot be read.".to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
+pub fn load(path: &Path, max_side: Option<u32>) -> Result<Loaded, String> {
+    let (file, format, _) = open_checked(path)?;
+    let mut reader = image::ImageReader::with_format(std::io::BufReader::new(file), format);
+    reader.limits(decode_limits());
     let img = reader
         .decode()
         .map_err(|_| "The picture is damaged, too large or not supported.".to_string())?;
     let mut rgba = img.into_rgba8();
-    let (tw, th) = texture_size(rgba.width(), rgba.height());
-    if (tw, th) != (rgba.width(), rgba.height()) {
+    let cap = max_side
+        .unwrap_or(TEXTURE_SIDE)
+        .clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
+    let (ow, oh) = (rgba.width(), rgba.height());
+    let (tw, th) = texture_size_for(ow, oh, cap);
+    let downscaled = (tw, th) != (ow, oh);
+    if downscaled {
         rgba = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
     }
     for px in rgba.pixels_mut() {
@@ -363,6 +417,8 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     Ok(Loaded {
         image: Arc::new(RenderImage::new(vec![frame])),
         size: (tw, th),
+        max_side: cap,
+        downscaled,
     })
 }
 
@@ -413,11 +469,17 @@ pub enum EntryState {
     /// Invalidated (file changed or retry requested): no load is running yet; the next lookup
     /// transitions to `Loading` and starts one.
     PendingReload,
-    /// A background load with this monotonic generation token is in flight.
+    /// A background load with this monotonic generation token is in flight; `previous` keeps the
+    /// prior texture on screen while a higher-resolution reload decodes.
     Loading {
         generation: u64,
+        previous: Option<Arc<RenderImage>>,
     },
-    Ready(Arc<RenderImage>),
+    Ready {
+        image: Arc<RenderImage>,
+        max_side: u32,
+        downscaled: bool,
+    },
     Failed(String),
 }
 
@@ -453,7 +515,7 @@ impl Default for Cache {
 }
 
 /// What a lookup found; `Start(gen)` means the caller must begin the load and pass `gen` to
-/// [`Cache::finish`].
+/// [`Cache::finish_loaded`].
 pub enum Lookup {
     Start(u64),
     Loading,
@@ -462,7 +524,7 @@ pub enum Lookup {
 }
 
 /// Most entries kept once none of the extra ones is in use or loading.
-const KEEP: usize = 6;
+pub const KEEP: usize = 2;
 
 impl Cache {
     pub fn with_stat(stat: StatFn) -> Cache {
@@ -485,32 +547,57 @@ impl Cache {
     }
 
     /// Mark the path as wanted now and say what to do about it. No disk access.
+    #[cfg(test)]
     pub fn lookup(&mut self, path: &Path) -> Lookup {
+        self.lookup_for(path, TEXTURE_SIDE)
+    }
+
+    /// Mark the path as wanted for `target_max_side` (clamped to `[MIN_TEXTURE_SIDE, TEXTURE_SIDE]`).
+    /// If the cached image was downscaled at a smaller cap than `target_max_side`, starts a
+    /// background reload while keeping the existing texture visible until the new load finishes.
+    pub fn lookup_for(&mut self, path: &Path, target_max_side: u32) -> Lookup {
+        let target = target_max_side.clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
         self.tick += 1;
         let tick = self.tick;
-        let needs_start = match self.map.get_mut(path) {
+        let previous = match self.map.get_mut(path) {
             Some(e) => {
                 e.used = tick;
                 match &e.state {
-                    EntryState::PendingReload => true,
-                    EntryState::Ready(_) => return Lookup::Ready,
+                    EntryState::PendingReload => Some(None),
+                    EntryState::Ready {
+                        image,
+                        max_side,
+                        downscaled,
+                    } => {
+                        if *downscaled && target > *max_side {
+                            Some(Some(image.clone()))
+                        } else {
+                            return Lookup::Ready;
+                        }
+                    }
                     EntryState::Failed(m) => return Lookup::Failed(m.clone()),
                     EntryState::Loading { .. } => return Lookup::Loading,
                 }
             }
-            None => false,
+            None => None,
         };
         let generation = self.alloc_gen();
-        if needs_start {
+        if let Some(previous) = previous {
             if let Some(e) = self.map.get_mut(path) {
-                e.state = EntryState::Loading { generation };
+                e.state = EntryState::Loading {
+                    generation,
+                    previous,
+                };
             }
         } else {
             self.map.insert(
                 path.to_path_buf(),
                 Entry {
                     stamp: None,
-                    state: EntryState::Loading { generation },
+                    state: EntryState::Loading {
+                        generation,
+                        previous: None,
+                    },
                     used: tick,
                 },
             );
@@ -518,9 +605,40 @@ impl Cache {
         Lookup::Start(generation)
     }
 
-    /// A load ended. Returns `true` if `generation` matched the active load and the result was
-    /// stored, or `false` if the completion was stale (entry evicted, invalidated, or superseded
-    /// by a newer load).
+    /// A load ended. Returns `(stored, replaced_image)`: `stored` is `true` if `generation`
+    /// matched the active load, and `replaced_image` is any prior downscaled texture that should
+    /// now be dropped from the window.
+    pub fn finish_loaded(
+        &mut self,
+        path: &Path,
+        generation: u64,
+        stamp: Stamp,
+        result: Result<Loaded, String>,
+    ) -> (bool, Option<Arc<RenderImage>>) {
+        let Some(e) = self.map.get_mut(path) else {
+            return (false, None);
+        };
+        if !matches!(e.state, EntryState::Loading { generation: cur, .. } if cur == generation) {
+            return (false, None);
+        }
+        e.stamp = Some(stamp);
+        let next = match result {
+            Ok(l) => EntryState::Ready {
+                image: l.image,
+                max_side: l.max_side,
+                downscaled: l.downscaled,
+            },
+            Err(msg) => EntryState::Failed(msg),
+        };
+        let old = match std::mem::replace(&mut e.state, next) {
+            EntryState::Loading { previous, .. } => previous,
+            _ => None,
+        };
+        let old = old.filter(|i| !self.contains_image(i));
+        (true, old)
+    }
+
+    #[cfg(test)]
     pub fn finish(
         &mut self,
         path: &Path,
@@ -528,27 +646,33 @@ impl Cache {
         stamp: Stamp,
         result: Result<Arc<RenderImage>, String>,
     ) -> bool {
-        let Some(e) = self.map.get_mut(path) else {
-            return false;
-        };
-        if !matches!(e.state, EntryState::Loading { generation: cur } if cur == generation) {
-            return false;
-        }
-        e.stamp = Some(stamp);
-        e.state = match result {
-            Ok(i) => EntryState::Ready(i),
-            Err(msg) => EntryState::Failed(msg),
-        };
-        true
+        self.finish_loaded(
+            path,
+            generation,
+            stamp,
+            result.map(|image| Loaded {
+                image,
+                size: (1, 1),
+                max_side: TEXTURE_SIDE,
+                downscaled: false,
+            }),
+        )
+        .0
     }
 
-    /// The decoded picture for this file, if it is loaded. No disk access.
+    /// The decoded picture for this file, if it is loaded (or a prior downscaled version while a
+    /// higher-resolution reload is in flight). No disk access.
     pub fn ready(&self, path: &Path) -> Option<Arc<RenderImage>> {
         match self.map.get(path) {
             Some(Entry {
-                state: EntryState::Ready(i),
+                state:
+                    EntryState::Ready { image, .. }
+                    | EntryState::Loading {
+                        previous: Some(image),
+                        ..
+                    },
                 ..
-            }) => Some(i.clone()),
+            }) => Some(image.clone()),
             _ => None,
         }
     }
@@ -581,9 +705,20 @@ impl Cache {
             .collect()
     }
 
+    fn contains_image(&self, img: &Arc<RenderImage>) -> bool {
+        self.map.values().any(|e| {
+            matches!(
+                &e.state,
+                EntryState::Ready { image: other, .. }
+                | EntryState::Loading { previous: Some(other), .. }
+                if Arc::ptr_eq(other, img)
+            )
+        })
+    }
+
     /// A fresh stamp from the background re-check. When it differs from the one the picture was
     /// read at, the picture is forgotten and the next lookup starts a load. Returns whether it
-    /// changed and the picture to drop from the window.
+    /// changed and the picture to drop from the window (only if no other cache slot references it).
     pub fn note_stamp(&mut self, path: &Path, stamp: Stamp) -> (bool, Option<Arc<RenderImage>>) {
         let Some(e) = self.map.get_mut(path) else {
             return (false, None);
@@ -596,14 +731,16 @@ impl Cache {
             return (false, None);
         }
         let old = match std::mem::replace(&mut e.state, EntryState::PendingReload) {
-            EntryState::Ready(i) => Some(i),
+            EntryState::Ready { image, .. } => Some(image),
             _ => None,
         };
+        let old = old.filter(|i| !self.contains_image(i));
         (true, old)
     }
 
     /// Forget the least recently used entries beyond `KEEP` that no pane uses and that are not
-    /// loading (one waiting for a restart is not). Returns the pictures to drop from the window.
+    /// loading (one waiting for a restart is not). Returns the pictures to drop from the window
+    /// (excluding any still referenced by another cache slot).
     pub fn evict(&mut self, in_use: &[PathBuf]) -> Vec<Arc<RenderImage>> {
         let mut dropped = Vec::new();
         while self.map.len() > KEEP {
@@ -615,11 +752,32 @@ impl Cache {
                 .map(|(p, _)| p.clone());
             let Some(p) = victim else { break };
             if let Some(Entry {
-                state: EntryState::Ready(i),
+                state: EntryState::Ready { image, .. },
                 ..
             }) = self.map.remove(&p)
+                && !self.contains_image(&image)
+                && !dropped.iter().any(|d| Arc::ptr_eq(d, &image))
             {
-                dropped.push(i);
+                dropped.push(image);
+            }
+        }
+        dropped
+    }
+
+    /// Drop every cached entry, returning all unique decoded pictures to remove from the window.
+    #[cfg(test)]
+    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+        for (_, entry) in self.map.drain() {
+            match entry.state {
+                EntryState::Ready { image, .. }
+                | EntryState::Loading {
+                    previous: Some(image),
+                    ..
+                } if !dropped.iter().any(|d| Arc::ptr_eq(d, &image)) => {
+                    dropped.push(image);
+                }
+                _ => {}
             }
         }
         dropped
@@ -890,6 +1048,55 @@ mod tests {
     }
 
     #[test]
+    fn oversized_png_header_reports_too_large_for_check_file_and_load() {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn chunk(tag: [u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(data);
+            let mut body = Vec::with_capacity(4 + data.len());
+            body.extend_from_slice(&tag);
+            body.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+
+        let mut png = Vec::from([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(MAX_SIDE + 1).to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(*b"IHDR", &ihdr, &mut png);
+        chunk(
+            *b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+            &mut png,
+        );
+        chunk(*b"IEND", &[], &mut png);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.png");
+        std::fs::write(&path, &png).unwrap();
+
+        let err_check = check_file(&path).unwrap_err();
+        assert!(err_check.contains("too large"), "{err_check}");
+        let err_load = match load(&path, None) {
+            Ok(_) => panic!("expected oversized PNG to fail"),
+            Err(e) => e,
+        };
+        assert!(err_load.contains("too large"), "{err_load}");
+    }
+
+    #[test]
     fn big_pictures_are_kept_smaller() {
         assert_eq!(texture_size(1920, 1080), (1920, 1080));
         assert_eq!(texture_size(7680, 4320), (3840, 2160));
@@ -906,7 +1113,7 @@ mod tests {
             .save(&ok)
             .unwrap();
         assert_eq!(check_file(&ok), Ok((40, 20)));
-        let loaded = load(&ok).unwrap();
+        let loaded = load(&ok, None).unwrap();
         assert_eq!(loaded.size, (40, 20));
         // BGRA: the blue and red bytes are swapped.
         assert_eq!(loaded.image.as_bytes(0).unwrap()[..4], [30, 20, 10, 255]);
@@ -914,7 +1121,7 @@ mod tests {
         let fake = dir.path().join("b.png");
         std::fs::write(&fake, "hello, not a picture").unwrap();
         assert!(check_file(&fake).unwrap_err().contains("not a PNG"));
-        assert!(load(&fake).is_err());
+        assert!(load(&fake, None).is_err());
         // A file that is not there, and a folder.
         assert!(
             check_file(&dir.path().join("nope.png"))
@@ -926,7 +1133,7 @@ mod tests {
         let bytes = std::fs::read(&ok).unwrap();
         let cut = dir.path().join("c.png");
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(load(&cut).is_err());
+        assert!(load(&cut, None).is_err());
     }
 
     #[test]
@@ -937,6 +1144,25 @@ mod tests {
         f.set_len(MAX_FILE_BYTES + 1).unwrap();
         let e = check_file(&big).unwrap_err();
         assert!(e.contains("too large"), "{e}");
+        assert!(load(&big, None).is_err());
+    }
+
+    #[test]
+    fn max_side_clamps_between_1920_and_texture_side_and_scales_loaded_image() {
+        // Below MIN_TEXTURE_SIDE clamps up to 1920; above TEXTURE_SIDE clamps down to 3840.
+        assert_eq!(texture_size_for(1920, 1080, 800), (1920, 1080));
+        assert_eq!(texture_size_for(2560, 1440, 800), (1920, 1080));
+        assert_eq!(texture_size_for(3840, 2160, 800), (1920, 1080));
+        assert_eq!(texture_size_for(3840, 2160, 2560), (2560, 1440));
+        assert_eq!(texture_size_for(7680, 4320, 9999), (3840, 2160));
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("wide.png");
+        image::RgbaImage::from_pixel(2400, 1200, image::Rgba([1, 2, 3, 255]))
+            .save(&big)
+            .unwrap();
+        let loaded = load(&big, Some(1920)).unwrap();
+        assert_eq!(loaded.size, (1920, 960));
     }
 
     #[test]
@@ -1139,9 +1365,43 @@ mod tests {
     }
 
     #[test]
+    fn cache_keep_cap_is_two() {
+        assert_eq!(KEEP, 2);
+        let all = pics(4);
+        let imgs: Vec<_> = (0..4).map(|_| img()).collect();
+        let mut c = Cache::default();
+        for (p, i) in all.iter().zip(&imgs) {
+            load_into(&mut c, p, Some(i.clone()));
+        }
+        let dropped = c.evict(&[]);
+        assert_eq!(c.len(), 2);
+        assert_eq!(dropped.len(), 2);
+        assert!(Arc::ptr_eq(&dropped[0], &imgs[0]));
+        assert!(Arc::ptr_eq(&dropped[1], &imgs[1]));
+    }
+
+    #[test]
+    fn evict_skips_image_still_referenced_by_another_slot() {
+        let shared = img();
+        let all = pics(3);
+        let mut c = Cache::default();
+        load_into(&mut c, &all[0], Some(shared.clone()));
+        load_into(&mut c, &all[1], Some(shared.clone()));
+        load_into(&mut c, &all[2], Some(img()));
+        // all[0] is evicted, but all[1] still holds `shared`: do not return it for GPU drop.
+        let dropped = c.evict(&all[1..]);
+        assert!(dropped.is_empty());
+        assert_eq!(c.len(), 2);
+        // Clearing drops each unique image once.
+        let cleared = c.clear();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(c.len(), 0);
+    }
+
+    #[test]
     fn eviction_takes_the_oldest_unused_ready_ones_and_reports_them() {
-        let all = pics(9);
-        let imgs: Vec<_> = (0..9).map(|_| img()).collect();
+        let all = pics(6);
+        let imgs: Vec<_> = (0..6).map(|_| img()).collect();
         let mut c = Cache::default();
         for (i, p) in all.iter().enumerate() {
             match i {
@@ -1160,21 +1420,22 @@ mod tests {
         }
         // Only the second picture is in use.
         let dropped = c.evict(&all[1..2]);
-        // Nine entries, six kept: the oldest three that are neither in use nor loading go
-        // (0, the failed 2, and 4); only the pictures among them are reported.
-        assert_eq!(dropped.len(), 2);
+        // Six entries, two kept: the oldest four that are neither in use nor loading go
+        // (0, the failed 2, 4, and 5); only the Ready pictures among them are reported.
+        assert_eq!(dropped.len(), 3);
         assert!(Arc::ptr_eq(&dropped[0], &imgs[0]));
         assert!(Arc::ptr_eq(&dropped[1], &imgs[4]));
-        assert_eq!(c.len(), 6);
+        assert!(Arc::ptr_eq(&dropped[2], &imgs[5]));
+        assert_eq!(c.len(), KEEP);
         assert!(
             matches!(c.lookup(&all[3]), Lookup::Loading),
             "loading survives"
         );
         assert!(c.ready(&all[1]).is_some(), "in use survives");
         assert!(c.ready(&all[0]).is_none());
-        // Using a picture again makes it newer than the rest.
-        assert!(matches!(c.lookup(&all[5]), Lookup::Ready));
-        assert!(c.evict(&all[1..2]).is_empty(), "six is within the limit");
+        // Using a picture again keeps it within the KEEP limit.
+        assert!(matches!(c.lookup(&all[1]), Lookup::Ready));
+        assert!(c.evict(&all[1..2]).is_empty(), "two is within the limit");
     }
 
     #[test]
@@ -1280,5 +1541,71 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         let readable = stamp_of(&p);
         assert_ne!(unreadable, readable);
+    }
+
+    #[test]
+    fn downscaled_cache_entry_reloads_when_max_side_increases_but_native_does_not() {
+        let mut c = Cache::default();
+        let p = PathBuf::from("/pics/4k.png");
+        let Lookup::Start(g1) = c.lookup_for(&p, 1920) else {
+            panic!("expected Start");
+        };
+        let img_1080 = img();
+        let (stored, old) = c.finish_loaded(
+            &p,
+            g1,
+            stamp(&p, 1),
+            Ok(Loaded {
+                image: img_1080.clone(),
+                size: (1920, 1080),
+                max_side: 1920,
+                downscaled: true,
+            }),
+        );
+        assert!(stored);
+        assert!(old.is_none());
+        assert!(matches!(c.lookup_for(&p, 1920), Lookup::Ready));
+
+        // Moving to a 4K display triggers a reload while keeping the 1080p texture visible.
+        let Lookup::Start(g2) = c.lookup_for(&p, 3840) else {
+            panic!("expected reload Start when max_side increases for downscaled image");
+        };
+        assert!(matches!(c.lookup_for(&p, 3840), Lookup::Loading));
+        assert!(Arc::ptr_eq(&c.ready(&p).unwrap(), &img_1080));
+
+        let img_4k = img();
+        let (stored, old) = c.finish_loaded(
+            &p,
+            g2,
+            stamp(&p, 1),
+            Ok(Loaded {
+                image: img_4k.clone(),
+                size: (3840, 2160),
+                max_side: 3840,
+                downscaled: false,
+            }),
+        );
+        assert!(stored);
+        assert!(Arc::ptr_eq(&old.unwrap(), &img_1080));
+        assert!(Arc::ptr_eq(&c.ready(&p).unwrap(), &img_4k));
+
+        // A native-resolution picture decoded under 1920 does NOT reload at 3840.
+        let q = PathBuf::from("/pics/native.png");
+        let Lookup::Start(g3) = c.lookup_for(&q, 1920) else {
+            panic!("expected Start");
+        };
+        let (stored, _) = c.finish_loaded(
+            &q,
+            g3,
+            stamp(&q, 1),
+            Ok(Loaded {
+                image: img(),
+                size: (1280, 720),
+                max_side: 1920,
+                downscaled: false,
+            }),
+        );
+        assert!(stored);
+        assert!(matches!(c.lookup_for(&q, 3840), Lookup::Ready));
     }
 }
