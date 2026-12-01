@@ -192,6 +192,20 @@ impl Layout {
         r
     }
 
+    /// Replace leaf `old` with `new` in place, keeping all split axes and ratios intact.
+    pub fn replace_leaf(&mut self, old: PaneId, new: PaneId) -> bool {
+        match self {
+            Layout::Leaf(l) if *l == old => {
+                *l = new;
+                true
+            }
+            Layout::Leaf(_) => false,
+            Layout::Split { children, .. } => {
+                children.iter_mut().any(|(c, _)| c.replace_leaf(old, new))
+            }
+        }
+    }
+
     fn remove_inner(&mut self, id: PaneId) -> Removed {
         match self {
             Layout::Leaf(l) => {
@@ -478,6 +492,61 @@ impl<S> Workspace<S> {
             zoomed: None,
         });
         self.tabs.len() - 1
+    }
+
+    /// Add a tab with a full pre-built layout tree and all of its leaf states, returning its index.
+    pub fn push_layout_tab(
+        &mut self,
+        tab_id: u64,
+        title: String,
+        name: Option<String>,
+        mut layout: Layout,
+        panes: Vec<(PaneId, S)>,
+    ) -> usize {
+        layout.normalize();
+        let first = layout.first_leaf();
+        for (id, state) in panes {
+            self.panes.insert(id, state);
+        }
+        self.tabs.push(Tab {
+            id: tab_id,
+            title,
+            name,
+            origin: first,
+            layout,
+            active: first,
+            zoomed: None,
+        });
+        self.debug_check();
+        self.tabs.len() - 1
+    }
+
+    /// Replace `old` in its tab's layout tree with `new` and `state` in place (preserving all
+    /// split axes, ratios, tab name and tab id). Returns the removed state and tab index.
+    pub fn replace_pane_in_place(
+        &mut self,
+        old: PaneId,
+        new: PaneId,
+        state: S,
+    ) -> Option<(S, usize)> {
+        let i = self.tab_index_of(old)?;
+        if self.panes.contains_key(&new) || !self.tabs[i].layout.replace_leaf(old, new) {
+            return None;
+        }
+        let prev = self.panes.remove(&old)?;
+        self.panes.insert(new, state);
+        let t = &mut self.tabs[i];
+        if t.origin == old {
+            t.origin = new;
+        }
+        if t.active == old {
+            t.active = new;
+        }
+        if t.zoomed == Some(old) {
+            t.zoomed = Some(new);
+        }
+        self.debug_check();
+        Some((prev, i))
     }
 
     /// Split the pane `target`: the new pane `pane` goes next to it (after it) along `axis` and
@@ -2070,5 +2139,58 @@ mod tests {
         assert!(tab_has_attention(&tab, true, |id| id == p[2]));
         assert!(tab_has_attention(&tab, false, |id| id == p[1]));
         assert!(!tab_has_attention(&tab, false, |_| false));
+    }
+
+    #[test]
+    fn push_layout_tab_and_replace_in_place_preserve_tree_and_ratios() {
+        let p = ids(4);
+        let mut layout = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(p[0]), 0.3),
+                (
+                    Layout::Split {
+                        axis: Axis::Vertical,
+                        children: vec![(Layout::Leaf(p[1]), 0.25), (Layout::Leaf(p[2]), 0.75)],
+                    },
+                    0.7,
+                ),
+            ],
+        };
+        layout.normalize();
+        let mut ws: Workspace<Fake> = Workspace::default();
+        let idx = ws.push_layout_tab(
+            42,
+            "Layout".into(),
+            Some("My tab".into()),
+            layout,
+            vec![
+                (p[0], fake("local")),
+                (p[1], fake("bm")),
+                (p[2], fake("ssh")),
+            ],
+        );
+        assert_eq!(idx, 0);
+        ws.tabs[0].zoomed = Some(p[1]);
+        ws.tabs[0].active = p[1];
+        ws.tabs[0].origin = p[1];
+
+        let (prev, rep_idx) = ws
+            .replace_pane_in_place(p[1], p[3], fake("connected"))
+            .expect("replaced");
+        assert_eq!(prev.title, "bm");
+        assert_eq!(rep_idx, 0);
+        assert_eq!(ws.tabs[0].id, 42);
+        assert_eq!(ws.tabs[0].name.as_deref(), Some("My tab"));
+        assert_eq!(ws.tabs[0].active, p[3]);
+        assert_eq!(ws.tabs[0].origin, p[3]);
+        assert_eq!(ws.tabs[0].zoomed, Some(p[3]));
+        assert_eq!(ws.tabs[0].layout.leaves(), vec![p[0], p[3], p[2]]);
+        let Layout::Split { children, .. } = &ws.tabs[0].layout else {
+            panic!("expected outer split");
+        };
+        assert!((children[0].1 - 0.3).abs() < 1e-5);
+        assert!((children[1].1 - 0.7).abs() < 1e-5);
+        ws.check().expect("workspace invariants hold");
     }
 }

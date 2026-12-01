@@ -65,9 +65,28 @@ fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
         MenuItem::new("move_right", "Move tab right")
             .shortcut("Ctrl+Alt+PageDown")
             .enabled(tab_drag::step(idx, true, len).is_some()),
-        MenuItem::new("rename", "Rename tab").separator(),
+        MenuItem::new("rename", "Rename tab"),
+        MenuItem::new("save_layout", "Save tab as layout").separator(),
         MenuItem::new("close", "Close tab"),
     ]
+}
+
+fn new_tab_menu_items(layouts: &[nekoterm_store::layouts::SavedLayout]) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::new("new_local", "New local tab").separator()];
+    for l in layouts {
+        items.push(MenuItem::new(
+            format!("layout:{}", l.id),
+            format!("Layout: {}", crate::ui::display::display_text(&l.name, 48)),
+        ));
+    }
+    if let Some(last) = items.last_mut() {
+        *last = last.clone().separator();
+    }
+    items.push(MenuItem::new(
+        "save_current",
+        "Save current tab as layout...",
+    ));
+    items
 }
 
 impl Root {
@@ -93,7 +112,8 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, c, d) = (
+        let (a, b_strip, b_dock, c, d, e) = (
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -143,6 +163,9 @@ impl Root {
             }),
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
+            }),
+            on_new_menu: Rc::new(move |at, window, cx| {
+                e.update(cx, |r, cx| r.open_new_tab_menu(at, window, cx))
             }),
             new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
@@ -228,6 +251,7 @@ impl Root {
                 // theme): the window and every pane follow the panes it has now, as on a tab switch.
                 self.apply_to_panes(window, cx);
                 self.refresh_titles(window, cx);
+                self.schedule_session_save(cx);
             }
             Docked::NoRoom => self.toast(
                 ToastLevel::Info,
@@ -251,6 +275,7 @@ impl Root {
         if self.ws.move_tab(from, to) {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -317,6 +342,7 @@ impl Root {
         let name = crate::tab_label::name_to_store(answer, &auto);
         if self.ws.set_tab_name(tab_id, name) {
             self.refresh_titles(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -383,13 +409,18 @@ impl Root {
     /// Close the menu without an answer when what it was for is gone: the window lost focus, a
     /// dialog or the palette opened, or its tab closed.
     pub(super) fn check_tab_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveMenu::Tab(open)) = &self.active_menu else {
-            return;
+        let stale = match &self.active_menu {
+            Some(ActiveMenu::Tab(open)) => {
+                !window.is_window_active()
+                    || self.palette_view.is_some()
+                    || !self.modals.is_empty()
+                    || self.ws.tab_index_by_id(open.tab_id).is_none()
+            }
+            Some(ActiveMenu::NewTab { .. }) => {
+                !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty()
+            }
+            _ => return,
         };
-        let stale = !window.is_window_active()
-            || self.palette_view.is_some()
-            || !self.modals.is_empty()
-            || self.ws.tab_index_by_id(open.tab_id).is_none();
         if stale {
             self.active_menu = None;
             let this = cx.entity();
@@ -420,9 +451,52 @@ impl Root {
                 }
             }
             "rename" => self.rename_tab_prompt(idx, window, cx),
+            "save_layout" => self.save_tab_as_layout(Some(idx), window, cx),
             "close" => self.request_close_tab(idx, window, cx),
             _ => {}
         }
+    }
+
+    fn open_new_tab_menu(
+        &mut self,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let items = new_tab_menu_items(&self.layouts);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let took = matches!(this.active_menu, Some(ActiveMenu::NewTab { .. }));
+            if took {
+                this.active_menu = None;
+            }
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
+                this.intent = Some(Intent::ActivePane);
+            }
+            this.sync_focus(window, cx);
+            if let (MenuEvent::Chosen(id), true) = (ev, took) {
+                if id == "new_local" {
+                    this.new_local_tab(window, cx);
+                } else if id == "save_current" {
+                    this.save_tab_as_layout(None, window, cx);
+                } else if let Some(layout_id) = id.strip_prefix("layout:") {
+                    this.open_layout_by_id(layout_id.to_string(), window, cx);
+                }
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::NewTab { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
     }
 }
 
@@ -433,16 +507,19 @@ mod tests {
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
         let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true]);
-        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true]);
-        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true]);
-        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true]);
+        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true, true]);
+        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true, true]);
+        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true, true]);
+        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true, true]);
     }
 
     #[test]
-    fn the_menu_offers_rename_before_close() {
+    fn the_menu_offers_rename_and_save_layout_before_close() {
         let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
-        assert_eq!(ids, ["move_left", "move_right", "rename", "close"]);
+        assert_eq!(
+            ids,
+            ["move_left", "move_right", "rename", "save_layout", "close"]
+        );
     }
 
     #[test]

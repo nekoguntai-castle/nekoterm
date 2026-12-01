@@ -94,11 +94,36 @@ impl QuickEntry {
     }
 }
 
+/// A saved workspace layout as the palette lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutEntry {
+    pub id: String,
+    pub name: String,
+    pub panes: usize,
+}
+
+impl LayoutEntry {
+    /// The title shown (the name is untrusted text: sanitised, one line).
+    pub fn title(&self) -> String {
+        format!(
+            "Layout: {}",
+            crate::ui::display::display_text(&self.name, 60)
+        )
+    }
+
+    pub fn action(&self) -> Action {
+        Action::OpenLayout {
+            id: self.id.clone(),
+        }
+    }
+}
+
 /// One row of the palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Action(Action),
     Quick(QuickEntry),
+    Layout(LayoutEntry),
 }
 
 impl Entry {
@@ -106,6 +131,7 @@ impl Entry {
         match self {
             Entry::Action(a) => a.title(),
             Entry::Quick(q) => q.title(),
+            Entry::Layout(l) => l.title(),
         }
     }
 
@@ -113,6 +139,7 @@ impl Entry {
         match self {
             Entry::Action(a) => a.clone(),
             Entry::Quick(q) => q.action(),
+            Entry::Layout(l) => l.action(),
         }
     }
 }
@@ -120,10 +147,9 @@ impl Entry {
 /// Added to a description match so that a name match always ranks first.
 const DESCRIPTION_PENALTY: usize = 5000;
 
-/// Rows matching `query`: actions, then quick commands, each group in its own order when the
-/// scores tie. A quick command matches by its title ("Run quick command: name", so typing "run
-/// quick" lists them all) or by its description.
-pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
+/// Rows matching `query`: actions, then quick commands, then saved layouts, each group in its own
+/// order when the scores tie.
+pub fn filter_entries(query: &str, quick: &[QuickEntry], layouts: &[LayoutEntry]) -> Vec<Entry> {
     let mut v: Vec<(usize, usize, Entry)> = listed()
         .into_iter()
         .enumerate()
@@ -139,6 +165,12 @@ pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
         };
         if let Some(s) = by_name.into_iter().chain(by_description).min() {
             v.push((s, base + i, Entry::Quick(q.clone())));
+        }
+    }
+    let layout_base = base + quick.len();
+    for (i, l) in layouts.iter().enumerate() {
+        if let Some(s) = match_score(query, &l.title()) {
+            v.push((s, layout_base + i, Entry::Layout(l.clone())));
         }
     }
     v.sort_by_key(|(s, i, _)| (*s, *i));
@@ -197,6 +229,7 @@ pub struct CommandPalette {
     focus: FocusHandle,
     results: Vec<Entry>,
     quick: Vec<QuickEntry>,
+    layouts: Vec<LayoutEntry>,
     selected: usize,
     /// The first row drawn (see [`scroll_into_view`]).
     first: usize,
@@ -222,7 +255,7 @@ impl CommandPalette {
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_entries(&q, &this.quick);
+                    this.results = filter_entries(&q, &this.quick, &this.layouts);
                     this.selected = 0;
                     this.first = 0;
                     cx.notify();
@@ -235,8 +268,9 @@ impl CommandPalette {
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_entries("", &[]),
+            results: filter_entries("", &[], &[]),
             quick: Vec::new(),
+            layouts: Vec::new(),
             selected: 0,
             first: 0,
             log_ended,
@@ -247,10 +281,20 @@ impl CommandPalette {
     /// The quick commands read from the store: listed from now on. The query typed meanwhile
     /// stays; the selection stays on the same row when that row is still there.
     pub fn set_quick(&mut self, quick: Vec<QuickEntry>, cx: &mut Context<Self>) {
-        let keep = self.results.get(self.selected).cloned();
         self.quick = quick;
+        self.refresh_entries(cx);
+    }
+
+    /// The saved layouts read from the store: listed from now on.
+    pub fn set_layouts(&mut self, layouts: Vec<LayoutEntry>, cx: &mut Context<Self>) {
+        self.layouts = layouts;
+        self.refresh_entries(cx);
+    }
+
+    fn refresh_entries(&mut self, cx: &mut Context<Self>) {
+        let keep = self.results.get(self.selected).cloned();
         let q = self.field.read(cx).text().to_string();
-        self.results = filter_entries(&q, &self.quick);
+        self.results = filter_entries(&q, &self.quick, &self.layouts);
         self.selected = keep
             .and_then(|k| self.results.iter().position(|r| *r == k))
             .unwrap_or(0);
@@ -325,6 +369,13 @@ impl Render for CommandPalette {
                 Entry::Quick(q) => keymap
                     .label(&q.action())
                     .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
+                Entry::Layout(l) => keymap.label(&l.action()).unwrap_or_else(|| {
+                    if l.panes == 1 {
+                        "1 pane".into()
+                    } else {
+                        format!("{} panes", l.panes)
+                    }
+                }),
             };
             let title = match a {
                 Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
@@ -505,12 +556,12 @@ mod tests {
             quick("2", "disk", "show free space on every mount"),
             quick("3", "Tail logs", "follow the journal"),
         ];
-        let all = filter_entries("", &q);
+        let all = filter_entries("", &q, &[]);
         assert_eq!(all.len(), listed().len() + 3);
         assert!(matches!(all[0], Entry::Action(_)));
         assert!(matches!(all.last(), Some(Entry::Quick(e)) if e.id == "3"));
         // By name, with the "Run quick command" wording.
-        let hit = filter_entries("run quick restart", &q);
+        let hit = filter_entries("run quick restart", &q, &[]);
         assert!(
             matches!(hit.first(), Some(Entry::Quick(e)) if e.id == "1"),
             "{hit:?}"
@@ -518,7 +569,7 @@ mod tests {
         let title = hit.first().map(Entry::title).unwrap_or_default();
         assert_eq!(title, "Run quick command: Restart nginx");
         // By description only.
-        let hit = filter_entries("journal", &q);
+        let hit = filter_entries("journal", &q, &[]);
         assert!(
             hit.iter()
                 .any(|e| matches!(e, Entry::Quick(x) if x.id == "3"))
@@ -528,7 +579,7 @@ mod tests {
                 .any(|e| matches!(e, Entry::Quick(x) if x.id == "1"))
         );
         // Typing "run quick" lists every quick command first.
-        let hit = filter_entries("run quick", &q);
+        let hit = filter_entries("run quick", &q, &[]);
         assert!(
             hit.iter().take(3).all(|e| matches!(e, Entry::Quick(_))),
             "{hit:?}"
@@ -538,12 +589,35 @@ mod tests {
             quick("a", "x", "backup the database"),
             quick("b", "backup", ""),
         ];
-        let hit = filter_entries("backup", &q);
+        let hit = filter_entries("backup", &q, &[]);
         let pos = |id: &str| {
             hit.iter()
                 .position(|e| matches!(e, Entry::Quick(x) if x.id == id))
         };
         assert!(pos("b") < pos("a"), "{hit:?}");
+    }
+
+    #[test]
+    fn saved_layouts_are_listed_and_filtered_by_name() {
+        let layouts = vec![
+            LayoutEntry {
+                id: "l1".into(),
+                name: "Dev workspace".into(),
+                panes: 3,
+            },
+            LayoutEntry {
+                id: "l2".into(),
+                name: "Prod triage".into(),
+                panes: 2,
+            },
+        ];
+        let hit = filter_entries("layout dev", &[], &layouts);
+        assert!(
+            matches!(hit.first(), Some(Entry::Layout(l)) if l.id == "l1"),
+            "{hit:?}"
+        );
+        assert_eq!(hit[0].title(), "Layout: Dev workspace");
+        assert_eq!(hit[0].action(), Action::OpenLayout { id: "l1".into() });
     }
 
     #[test]

@@ -51,7 +51,9 @@ pub fn group_of(a: &Action) -> Group {
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
-        | Action::RenameTab => Group::Tabs,
+        | Action::RenameTab
+        | Action::SaveLayout
+        | Action::OpenLayout { .. } => Group::Tabs,
         Action::SplitPane { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane

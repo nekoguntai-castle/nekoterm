@@ -38,12 +38,15 @@ const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 /// look separately.)
 /// (section, rows, segmented controls)
 const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
-    (SettingsSection::General, 4, 1),
+    (SettingsSection::General, 5, 2),
     (SettingsSection::Terminal, 12, 3),
     (SettingsSection::Logging, 7, 1),
     (SettingsSection::Secrets, 2, 1),
     (SettingsSection::Profiles, 1, 0),
 ];
+/// Fewest form rows and segmented controls the General page must measure when `ui.startup_restore`
+/// is `"layout"` (showing the Startup layout selector row): (rows, segmented controls).
+const MIN_STARTUP_LAYOUT: (usize, usize) = (6, 2);
 /// Fewest form rows and segmented controls the Terminal page must measure with every Look control
 /// shown (the window effect and the picture rows included): (rows, segmented controls).
 const MIN_CUSTOM_LOOK: (usize, usize) = (17, 5);
@@ -334,6 +337,28 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
         }
         found.extend(r.found);
     }
+    // The Startup layout picker is only shown when ui.startup_restore == "layout": sweep that too.
+    {
+        let at = format!("General (Startup layout) at {}x{}", win.0, win.1);
+        let r = sweep_page(
+            cx,
+            SettingsSection::General,
+            win,
+            line,
+            Some(show_startup_layout_control),
+        );
+        problems.extend(r.problems);
+        if r.rows < MIN_STARTUP_LAYOUT.0 || r.segmented < MIN_STARTUP_LAYOUT.1 {
+            problems.push(format!(
+                "{at}: measured {} form rows and {} segmented controls, at least {} and {} expected (MIN_STARTUP_LAYOUT)",
+                r.rows, r.segmented, MIN_STARTUP_LAYOUT.0, MIN_STARTUP_LAYOUT.1
+            ));
+        }
+        for id in &r.wrapped {
+            problems.push(format!("{at}: segmented control {id:?} wraps"));
+        }
+        found.extend(r.found);
+    }
     // Every setting of the registry that has a page is drawn as a row on it.
     for info in registry::all() {
         // The key bindings map is edited as one row per action on its own page, not as a row.
@@ -345,6 +370,14 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// Settings for which the General section shows the Startup layout selector.
+fn show_startup_layout_control(d: &mut SettingsDialog) {
+    d.s.extra.insert(
+        crate::layouts_ui::STARTUP_RESTORE_KEY.into(),
+        serde_json::json!("layout"),
+    );
 }
 
 /// Settings for which the Look section shows every control: see-through, with a picture.

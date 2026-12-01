@@ -173,6 +173,12 @@ pub enum Action {
     },
     /// Name the shown tab (an empty name gives it back its automatic label).
     RenameTab,
+    /// Save the active tab's split layout and panes as a reusable named layout.
+    SaveLayout,
+    /// Open a saved workspace layout in a new tab.
+    OpenLayout {
+        id: String,
+    },
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
@@ -421,6 +427,19 @@ pub const KINDS: &[KindInfo] = &[
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
     plain("rename_tab", "Rename tab", &[]),
+    plain("save_layout", "Save tab as layout", &[]),
+    KindInfo {
+        id: "open_layout",
+        title: "Open layout {id}",
+        args: &[ArgSpec {
+            name: "id",
+            ty: ArgType::BookmarkId,
+            default: None,
+        }],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
     plain(
         "files_arrangement",
         "Files: local and remote side by side or stacked",
@@ -997,6 +1016,8 @@ impl Action {
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
             ),
             Action::RenameTab => ("rename_tab", vec![]),
+            Action::SaveLayout => ("save_layout", vec![]),
+            Action::OpenLayout { id } => ("open_layout", vec![("id", id.clone())]),
             Action::OpenFiles => ("open_files", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
@@ -1048,6 +1069,7 @@ impl Action {
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
                 | Action::RenameTab
+                | Action::SaveLayout
         )
     }
 
@@ -1082,6 +1104,14 @@ impl Action {
     pub fn quick_command_id(&self) -> Option<&str> {
         match self {
             Action::RunQuickCommand { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The saved layout this action opens, for the kind that opens one.
+    pub fn layout_id(&self) -> Option<&str> {
+        match self {
+            Action::OpenLayout { id } => Some(id),
             _ => None,
         }
     }
@@ -1371,6 +1401,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
         "rename_tab" => Action::RenameTab,
+        "save_layout" => Action::SaveLayout,
+        "open_layout" => Action::OpenLayout {
+            id: get("id")?.to_string(),
+        },
         "open_files" => Action::OpenFiles,
         "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
@@ -3373,9 +3407,11 @@ mod tests {
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 54,
+                Action::SaveLayout => 56,
+                Action::OpenLayout { .. } => 57,
             }
         }
-        const VARIANTS: usize = 55;
+        const VARIANTS: usize = 57;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3705,16 +3741,19 @@ mod tests {
                 | Action::ReportProblem
                 | Action::ShowShortcuts
                 | Action::ShowAbout
+                | Action::SaveLayout
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
-                | Action::RunQuickCommand { .. } => true,
+                | Action::RunQuickCommand { .. }
+                | Action::OpenLayout { .. } => true,
             }
         }
         let mut samples = listed();
         samples.push(tab(1));
         samples.push(bookmark("x"));
         samples.push(Action::RunQuickCommand { id: "x".into() });
+        samples.push(Action::OpenLayout { id: "x".into() });
         for a in &samples {
             assert_eq!(
                 decided_external(a),

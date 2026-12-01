@@ -398,6 +398,7 @@ pub fn tab_strip(
         row.child(tab_drag::trailing_space(tabs.len(), hooks)),
         hooks,
     );
+    let on_new_menu = hooks.on_new_menu.clone();
     div()
         .flex()
         .flex_row()
@@ -422,6 +423,10 @@ pub fn tab_strip(
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("+")
                 .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
+                .on_mouse_down(MouseButton::Right, move |e, w, cx| {
+                    cx.stop_propagation();
+                    on_new_menu(e.position, w, cx);
+                })
                 .on_click(move |_, w, cx| on_new(w, cx)),
         )
 }

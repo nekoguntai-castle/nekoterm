@@ -536,6 +536,21 @@ const LOG_MODES: &[Choice] = &[
     },
 ];
 
+const STARTUP_RESTORE_CHOICES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "last_session",
+        label: "Last session",
+    },
+    Choice {
+        value: "layout",
+        label: "Saved layout",
+    },
+];
+
 /// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
 /// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
 const BACKDROPS: &[Choice] = &[
@@ -769,6 +784,23 @@ static REGISTRY: &[SettingInfo] = &[
         "a small dot on a tab that is not on screen when it prints output, a small bell when a program rang the bell; it clears when the tab is shown. Absent means on",
     )
     .keywords(&["tab", "activity", "output", "bell", "background", "notify", "mark"]),
+    row(
+        "ui.startup_restore",
+        Kind::Choice(STARTUP_RESTORE_CHOICES),
+        DefaultValue::Absent(&DefaultValue::Text("off")),
+        Some(Page::General),
+        "Restore on start",
+        "Opt-in: Off opens one fresh local shell; Last session restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
+    )
+    .keywords(&["startup", "restore", "last session", "reopen", "layout", "start"]),
+    row(
+        "ui.startup_layout_id",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Startup layout",
+        "The saved layout opened at startup when Restore on start is set to Saved layout",
+    ),
     row(
         "check_updates",
         Kind::Bool,
