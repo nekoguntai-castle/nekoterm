@@ -25,6 +25,7 @@ mod handler;
 pub mod known_hosts;
 mod names;
 mod options;
+pub mod pool;
 pub(crate) mod prompter;
 pub mod runtime;
 mod session_trust;
@@ -49,6 +50,10 @@ pub use names::{valid_host, valid_user};
 pub use options::{
     AuthMethod, ConnectOptions, Endpoint, ForwardSpec, Proxy, StrictHostKeyChecking,
     default_auth_order,
+};
+pub use pool::{
+    AcquireStatus, AcquiredSsh, AuthFingerprint, AuthMaterial, LeasedForward, SharedSshLease,
+    SharedSshObserver, SshConnectionPool, SshShareKey,
 };
 pub use prompter::{
     ChangedHostKey, DenyPrompter, Hop, KbdIntRequest, KbdPrompt, PassphraseRequest,

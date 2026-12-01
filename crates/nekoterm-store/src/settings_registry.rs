@@ -868,6 +868,16 @@ static REGISTRY: &[SettingInfo] = &[
         "Default keepalive interval in seconds (0 to 300; 0 disables keepalive); bookmark settings and ssh_config ServerAliveInterval take precedence",
     )
     .keywords(&["ssh", "keepalive", "alive", "idle", "heartbeat", "seconds"]),
+    row(
+        "ssh.connection_sharing",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "Share SSH connections across panes and Files",
+        "Reuses an already-authenticated SSH transport for splits, matching tabs, and SFTP file browsing when all security and proxy settings match. Private tabs never share.",
+    )
+    .portable()
+    .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
     // Terminal page
     row(
         "font_family",

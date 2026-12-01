@@ -35,6 +35,8 @@ pub struct SshConnection {
     defaults: ShellOptions,
     /// `host:port` of the server (the host key was verified under this name).
     peer: String,
+    /// Authenticated username on the target hop (after any `ask_user` prompt).
+    user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
     host_key: Option<String>,
 }
@@ -260,6 +262,7 @@ impl SshConnection {
                     loss: loss_rx,
                     forwards,
                     peer: format!("{}:{}", ep.host, ep.port),
+                    user: ep.user.clone(),
                     host_key: seen_key
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -308,6 +311,11 @@ impl SshConnection {
     /// `host:port` this connection was made to.
     pub fn peer(&self) -> &str {
         &self.peer
+    }
+
+    /// Authenticated user name on the target hop.
+    pub fn user(&self) -> &str {
+        &self.user
     }
 
     /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
@@ -448,6 +456,11 @@ impl SshConnection {
     /// refuses any future requests. Running shells stay open.
     pub fn stop_agent_forward(&self) {
         self.agent_forward.stop();
+    }
+
+    /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.
+    pub(crate) fn subscribe_loss(&self) -> watch::Receiver<Option<SshError>> {
+        self.loss.clone()
     }
 
     /// True once the transport is gone.

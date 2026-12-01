@@ -72,6 +72,7 @@ pub fn group_of(a: &Action) -> Group {
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
+        | Action::ReconnectFresh
         | Action::OpenFiles
         | Action::FilesArrangement
         | Action::SerialToggleDtr

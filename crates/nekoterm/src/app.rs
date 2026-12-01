@@ -27,6 +27,8 @@ pub struct Services {
     secret_generation: Arc<AtomicU64>,
     /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
     trust_key: Arc<crate::binding_trust::TrustKey>,
+    /// Shared pool of live SSH connections for multiplexing split panes and SFTP views.
+    ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
 }
 
 impl Global for Services {}
@@ -57,6 +59,7 @@ impl Services {
             secret: Arc::new(Mutex::new(None)),
             secret_generation: Arc::new(AtomicU64::new(0)),
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+            ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
         }
     }
 
@@ -64,6 +67,11 @@ impl Services {
     pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
         self.trust_key = key;
         self
+    }
+
+    /// Shared SSH connection pool across windows/tabs in this profile.
+    pub fn ssh_pool(&self) -> &Arc<nekoterm_core::ssh::SshConnectionPool> {
+        &self.ssh_pool
     }
 
     /// The key that fingerprints resolved connections for confirmed shortcuts.
@@ -344,6 +352,10 @@ pub enum AppRequest {
     Connect {
         bookmark_id: String,
         new_tab: bool,
+    },
+    /// Open an SSH bookmark in a new tab on its own independent connection (bypassing pooling).
+    ConnectFresh {
+        bookmark_id: String,
     },
     /// Open the file browser (SFTP) for an SSH bookmark.
     OpenFiles {
@@ -646,5 +658,12 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &second));
             assert!(Arc::ptr_eq(&first, &cx.global::<FontsGlobal>().0));
         });
+    }
+
+    #[test]
+    fn services_provides_an_initially_empty_ssh_pool() {
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        assert!(svc.ssh_pool().is_empty());
+        assert_eq!(svc.ssh_pool().total_leases(), 0);
     }
 }

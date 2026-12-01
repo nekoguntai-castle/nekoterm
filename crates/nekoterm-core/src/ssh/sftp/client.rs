@@ -285,6 +285,9 @@ struct Guard {
     sh: Arc<Shared>,
     /// Keeps the SSH connection alive for as long as any clone of the client exists.
     _conn: Option<Arc<SshConnection>>,
+    /// Optional external lease (such as a pooled [`crate::ssh::SharedSshLease`]) held for the
+    /// lifetime of this client.
+    _owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Drop for Guard {
@@ -332,10 +335,31 @@ impl SftpClient {
         conn: &Arc<SshConnection>,
         opts: SftpOptions,
     ) -> Result<SftpClient, SftpError> {
-        let mut ch = conn
-            .open_session_channel_owned()
-            .await
-            .map_err(SftpError::Ssh)?;
+        Self::open_inner(conn, opts, None).await
+    }
+
+    /// Start the `sftp` subsystem on a new channel of `conn`, retaining `owner` (typically a
+    /// [`crate::ssh::SharedSshLease`]) until the last clone of this client is dropped.
+    pub async fn open_with_owner(
+        conn: &Arc<SshConnection>,
+        opts: SftpOptions,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<SftpClient, SftpError> {
+        Self::open_inner(conn, opts, Some(owner)).await
+    }
+
+    async fn open_inner(
+        conn: &Arc<SshConnection>,
+        opts: SftpOptions,
+        owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<SftpClient, SftpError> {
+        let mut ch = if owner.is_some() {
+            conn.open_session_channel().await.map_err(SftpError::Ssh)?
+        } else {
+            conn.open_session_channel_owned()
+                .await
+                .map_err(SftpError::Ssh)?
+        };
         ch.request_subsystem("sftp").await.map_err(SftpError::Ssh)?;
         let (rd, wr) = ch.into_stream().split();
         let mut opts = opts;
@@ -347,7 +371,7 @@ impl SftpClient {
                 None => conn.peer().to_string(),
             });
         }
-        SftpClient::from_parts(rd, wr, opts, Some(conn.clone())).await
+        SftpClient::from_parts(rd, wr, opts, Some(conn.clone()), owner).await
     }
 
     /// Run SFTP over any byte stream (a pipe to `sftp-server`, an in-memory stream in tests).
@@ -356,7 +380,7 @@ impl SftpClient {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (rd, wr) = tokio::io::split(stream);
-        SftpClient::from_parts(rd, wr, opts, None).await
+        SftpClient::from_parts(rd, wr, opts, None, None).await
     }
 
     async fn from_parts<R, W>(
@@ -364,6 +388,7 @@ impl SftpClient {
         mut wr: W,
         opts: SftpOptions,
         conn: Option<Arc<SshConnection>>,
+        owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<SftpClient, SftpError>
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -555,7 +580,11 @@ impl SftpClient {
         ];
 
         let client = SftpClient {
-            g: Arc::new(Guard { sh, _conn: conn }),
+            g: Arc::new(Guard {
+                sh,
+                _conn: conn,
+                _owner: owner,
+            }),
         };
         if client.sh().ext.limits {
             // Failure to read limits is not fatal: keep the conservative defaults.

@@ -20,7 +20,7 @@ pub enum AuthMethod {
 }
 
 /// What to do about host keys that are not in known_hosts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum StrictHostKeyChecking {
     /// Refuse unknown hosts.
@@ -144,7 +144,7 @@ pub enum Proxy {
 /// an empty form field must mean). Listening on other interfaces needs an explicit value:
 /// `Some("*")` or `Some("0.0.0.0")` for all IPv4 (`"::"` for IPv6), or a specific address.
 /// `Some("")` is refused so that a blank text field can never silently expose a port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "type")]
 pub enum ForwardSpec {
     /// `-L bind_host:bind_port:dest_host:dest_port`: listen here, connect there via the server.

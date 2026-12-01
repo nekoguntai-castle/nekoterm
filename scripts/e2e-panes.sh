@@ -250,7 +250,7 @@ shot p16-tab-closed
 check "closing the tab ended all three of its shells with one answer" '! pid_alive "$OUT/pid1" && ! pid_alive "$OUT/pid4" && ! pid_alive "$OUT/pid5"'
 check "the other tab is untouched" 'pid_alive "$OUT/pid6" && alive'
 
-# --- 9. a plain split of a bookmark's SSH pane (SSH fixture)
+# --- 9. a plain split of a bookmark's SSH pane (SSH fixture) with connection sharing (default)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot p17-unlock-for-alpha
 $XI type "$MASTER"; key Return 3.0
@@ -262,36 +262,35 @@ check "the bookmark logged in once ($A1)" '[ "$A1" -ge 1 ]'
 C1=$(connections)
 key ctrl+shift+d 5.0
 shot p20-ssh-split
-check "the second pane logged in again with the saved password ($A1 -> $(accepted))" '[ "$(accepted)" -gt "$A1" ]'
-check "two connections now ($C1 -> $(connections))" '[ "$(connections)" = $((C1 + 1)) ]'
-run "echo SECOND-\$((6*7)); hostname" 1.5
+run "echo SECOND-\$((6*7)) > /tmp/e2e-pane2; hostname" 1.5
+check "the second pane shared the pooled SSH connection ($A1 == $(accepted), $C1 == $(connections))" '[ "$(accepted)" = "$A1" ] && [ "$(connections)" = "$C1" ] && docker exec "$BASTION_CONTAINER" grep -q "SECOND-42" /tmp/e2e-pane2'
 shot p21-both-ssh-panes
-A2=$(accepted)
 key ctrl+shift+s 5.0
 shot p22-plain-split-is-the-same-host
-check "a plain split of an SSH pane logged in again ($A2 -> $(accepted))" '[ "$(accepted)" -gt "$A2" ]'
-check "three connections now ($(connections))" '[ "$(connections)" = $((C1 + 2)) ]'
-run "echo THIRD-\$((6*7)); hostname" 1.5
+run "echo THIRD-\$((6*7)) > /tmp/e2e-pane3; hostname" 1.5
+check "a plain split of an SSH pane shared the pooled SSH connection ($A1 == $(accepted), $C1 == $(connections))" '[ "$(accepted)" = "$A1" ] && [ "$(connections)" = "$C1" ] && docker exec "$BASTION_CONTAINER" grep -q "THIRD-42" /tmp/e2e-pane3'
 palette "down with a local shell" 1.5
 shot p22b-explicit-local-split
 run "echo LOCALPANE > \"\$O/localpane\"; tty" 1.0
-check "the explicit local split opened a shell, not a connection ($(connections))" '[ -s "$OUT/localpane" ] && [ "$(connections)" = $((C1 + 2)) ]'
+check "the explicit local split opened a shell, not a connection ($(connections))" '[ -s "$OUT/localpane" ] && [ "$(connections)" = "$C1" ]'
 key alt+shift+Up 0.6
 run "exit" 2.0
 shot p23-remote-pane-ended
-check "exit in one SSH pane: the other two connections stay ($(connections))" '[ "$(connections)" = $((C1 + 1)) ] && alive'
+check "exit in one SSH pane: the shared connection stays alive ($(connections))" '[ "$(connections)" = "$C1" ] && alive'
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 
-# --- 9b. a quick-connect pane: a plain split opens the same address again; a Private pane's plain
-# split is a local shell (and a toast says why: look at the shot)
+# --- 9b. a quick-connect pane: a plain split shares the address connection; a Private pane's
+# plain split is a local shell (and a toast says why: look at the shot)
 key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 key Return 2.5; $XI type "$PASSWORD"; key Return 4.0
 shot p22c-quick-pane
 QC=$(connections)
-key ctrl+shift+s 2.5; $XI type "$PASSWORD"; key Return 4.0
+QA=$(accepted)
+key ctrl+shift+s 3.0
 shot p22d-quick-split-is-the-same-address
-check "a plain split of a quick-connect pane connected to the same address ($QC -> $(connections))" '[ "$(connections)" = $((QC + 1)) ]'
+run "echo QUICKSPLIT-\$((6*7)) > /tmp/e2e-quicksplit" 1.5
+check "a plain split of a quick-connect pane shared the connection to the same address ($QC == $(connections), $QA == $(accepted))" '[ "$(connections)" = "$QC" ] && [ "$(accepted)" = "$QA" ] && docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit'
 key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 $XI click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)); sleep 0.4      # the "Private (save nothing)" box
 shot p22e-private-checked

@@ -23,6 +23,9 @@ pub enum Prepared {
         plan: Box<ConnectPlan>,
         saved: SavedSecrets,
         notes: Vec<String>,
+        /// True when secret reading failed or rejected an unbound/unrecorded secret, so this
+        /// connection must not pool or borrow pooled transports.
+        degraded_secrets: bool,
         /// What was fingerprinted (and, for a confirmation, shown) for this very connection.
         trust: Box<Trust>,
     },
@@ -176,12 +179,14 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                degraded_secrets: true,
                 trust,
             };
         }
     };
     // With the vault backend, look at the key *names* first: an unlock is only needed when
     // this connection actually has something stored.
+    let mut state_err = false;
     if secrets.kind() == BackendKind::Vault {
         let owners: Vec<&str> = plan
             .hops
@@ -196,6 +201,7 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                degraded_secrets: false,
                 trust,
             };
         }
@@ -212,10 +218,14 @@ pub fn prepare(
                     plan: Box::new(plan),
                     saved: SavedSecrets::default(),
                     notes,
+                    degraded_secrets: false,
                     trust,
                 };
             }
-            Err(e) => notes.push(crate::app::describe_store_error(&e)),
+            Err(e) => {
+                state_err = true;
+                notes.push(crate::app::describe_store_error(&e));
+            }
         }
     }
     match load_saved_secrets(store, secrets.as_ref(), token, &bookmark, &plan) {
@@ -228,12 +238,14 @@ pub fn prepare(
             if secrets.kind() == BackendKind::Keychain {
                 reset_keychain_note();
             }
+            let degraded_secrets = state_err || !l.unbound.is_empty();
             notes.extend(l.unbound);
             Prepared::Ssh {
                 bookmark: Box::new(bookmark),
                 plan: Box::new(plan),
                 saved: l.saved,
                 notes,
+                degraded_secrets,
                 trust,
             }
         }
@@ -254,6 +266,7 @@ pub fn prepare(
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                degraded_secrets: true,
                 trust,
             }
         }
@@ -386,8 +399,14 @@ mod tests {
             .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
             .expect("create");
         match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
-            Prepared::Ssh { saved, plan, .. } => {
+            Prepared::Ssh {
+                saved,
+                plan,
+                degraded_secrets,
+                ..
+            } => {
                 assert!(saved.is_empty());
+                assert!(!degraded_secrets);
                 assert_eq!(plan.options.target.host, "web.example.com");
             }
             _ => panic!("expected an SSH plan without an unlock"),
@@ -454,8 +473,17 @@ mod tests {
             })
             .expect("tamper");
         match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
-            Prepared::Ssh { saved, notes, .. } => {
+            Prepared::Ssh {
+                saved,
+                notes,
+                degraded_secrets,
+                ..
+            } => {
                 assert!(saved.password(0).is_none());
+                assert!(
+                    degraded_secrets,
+                    "unbound secret must mark degraded_secrets so pooling is disabled"
+                );
                 assert!(
                     notes.iter().any(|n| n.contains("different address")),
                     "{notes:?}"

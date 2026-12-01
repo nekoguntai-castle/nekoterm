@@ -139,6 +139,8 @@ pub enum Action {
     CancelKeychainWait,
     Themes,
     Reconnect,
+    /// Disconnect/detach this SSH pane's pooled entry and reconnect on a fresh SSH transport.
+    ReconnectFresh,
     ToggleLogging,
     OpenLogFolder,
     /// Serial and telnet tabs: what the status bar offers with the mouse, for the keyboard.
@@ -420,6 +422,11 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
+    plain(
+        "reconnect_fresh",
+        "Reconnect with a new SSH connection",
+        &[],
+    ),
     plain("rename_tab", "Rename tab", &[]),
     plain(
         "files_arrangement",
@@ -975,6 +982,7 @@ impl Action {
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
             Action::Themes => ("themes", vec![]),
             Action::Reconnect => ("reconnect", vec![]),
+            Action::ReconnectFresh => ("reconnect_fresh", vec![]),
             Action::ToggleLogging => ("toggle_logging", vec![]),
             Action::OpenLogFolder => ("open_log_folder", vec![]),
             Action::SerialToggleDtr => ("serial_toggle_dtr", vec![]),
@@ -1047,6 +1055,7 @@ impl Action {
             Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::RenameTab
         )
     }
@@ -1344,6 +1353,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "cancel_keychain_wait" => Action::CancelKeychainWait,
         "themes" => Action::Themes,
         "reconnect" => Action::Reconnect,
+        "reconnect_fresh" => Action::ReconnectFresh,
         "toggle_logging" => Action::ToggleLogging,
         "open_log_folder" => Action::OpenLogFolder,
         "serial_toggle_dtr" => Action::SerialToggleDtr,
@@ -3373,9 +3383,10 @@ mod tests {
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 55,
+                Action::ReconnectFresh => 56,
             }
         }
-        const VARIANTS: usize = 55;
+        const VARIANTS: usize = 57;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3674,6 +3685,7 @@ mod tests {
                 | Action::CancelKeychainWait
                 | Action::Themes
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::ToggleLogging
                 | Action::OpenLogFolder
                 | Action::SerialToggleDtr
