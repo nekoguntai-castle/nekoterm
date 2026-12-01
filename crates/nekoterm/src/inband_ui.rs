@@ -2825,6 +2825,9 @@ mod gpui_tests {
         });
         let t2 = term.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Host { term: t2 });
+        cx.update(|_, app| {
+            crate::ui::focus::KeyboardGate::set(app, crate::ui::focus::Layer::Terminal);
+        });
         cx.simulate_resize(size(px(900.0), px(500.0)));
         cx.run_until_parked();
         (term, byte, tx, cx)
@@ -3003,10 +3006,15 @@ mod gpui_tests {
 
         let _ = byte.take_written();
         cx.update(|window, app| {
+            crate::ui::focus::KeyboardGate::set(app, crate::ui::focus::Layer::Terminal);
             let h = term.read(app).focus_handle(app);
             window.focus(&h);
+        });
+        redraw(cx);
+        cx.update(|window, app| {
             window.dispatch_keystroke(Keystroke::parse("escape").expect("escape keystroke"), app);
         });
+        redraw(cx);
 
         wait_until(cx, |cx| {
             cx.update(|_, app| !term.read(app).has_active_inband_transfer())

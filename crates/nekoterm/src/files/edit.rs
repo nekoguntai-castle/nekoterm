@@ -299,6 +299,7 @@ pub fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
             continue;
         }
         let is_target = idx + 1 == total;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

@@ -2783,7 +2783,17 @@ impl SshView {
             && !saved_stale
             && !degraded_secrets;
         let has_agent_fwd = agent_endpoint.is_some();
-        let can_pool = allow_lending && (files_mode || (!forward && !has_agent_fwd));
+        // Automatic cross-tab connection pooling applies to saved bookmarks so opening an
+        // unbookmarked Quick Connect tab never silently reuses another tab's session or stalls
+        // behind an unanswered background host-key prompt. Splits and Files opened from a live
+        // Quick Connect pane still multiplex via explicit `reuse_lease` below.
+        let can_pool = should_auto_pool(
+            allow_lending,
+            self.bookmark_id().is_some(),
+            files_mode,
+            forward,
+            has_agent_fwd,
+        );
         let initial_share_key = if allow_lending {
             SshShareKey::from_options(&opts, &auth_material)
         } else {
@@ -3615,8 +3625,8 @@ impl SshView {
         if matches!(self.state, State::Ended(_) | State::Closed) {
             return;
         }
-        self.stop_and_clear_forwards();
         self.halt_x11_on_end();
+        self.stop_and_clear_forwards();
         self.conn = None;
         self._metrics = None;
         self.stop_agent_fwd_on_end();
@@ -5168,6 +5178,17 @@ fn agent_fwd_plan_for(files_mode: bool, wanted: crate::agent_fwd::Plan) -> crate
     }
 }
 
+/// Whether an SSH connect attempt may join or coalesce into the cross-tab connection pool.
+fn should_auto_pool(
+    allow_lending: bool,
+    has_bookmark: bool,
+    files_mode: bool,
+    forward_x11: bool,
+    has_agent_fwd: bool,
+) -> bool {
+    allow_lending && has_bookmark && (files_mode || (!forward_x11 && !has_agent_fwd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5301,6 +5322,17 @@ mod tests {
         s.retarget(&edited());
         assert!(s.force_new_connection);
         assert!(s.reuse_lease.is_none());
+    }
+
+    #[test]
+    fn quick_connect_does_not_auto_pool_across_independent_tabs() {
+        assert!(!should_auto_pool(true, false, false, false, false));
+        assert!(!should_auto_pool(true, false, true, false, false));
+        assert!(should_auto_pool(true, true, false, false, false));
+        assert!(should_auto_pool(true, true, true, true, true));
+        assert!(!should_auto_pool(true, true, false, true, false));
+        assert!(!should_auto_pool(true, true, false, false, true));
+        assert!(!should_auto_pool(false, true, false, false, false));
     }
 
     #[test]

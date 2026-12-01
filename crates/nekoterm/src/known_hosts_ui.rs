@@ -474,6 +474,7 @@ impl Render for KnownHostsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use nekoterm_core::ssh::known_hosts::{list_entries, remove_entry};
 
     fn entry(line: usize, host: &str, hashed: bool, key_type: &str, fp: &str) -> KnownHostEntry {
