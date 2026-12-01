@@ -9546,6 +9546,7 @@ mod tests {
                         saved: SavedSecrets::default(),
                         trust,
                         notes: Vec::new(),
+                        degraded_secrets: false,
                     },
                     w,
                     cx,

@@ -8,7 +8,7 @@
 //! shown through the same escaping as a server's, because a name on disk can hold control or
 //! bidi characters too.
 
-use super::drag::{self, Item, Place, Plan};
+use super::drag::{self, Place, Plan};
 use super::model::{
     FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, kind_label, safe_text,
 };
@@ -1176,12 +1176,9 @@ impl LocalView {
         let Some(dir) = self.cwd().dir().map(Path::to_path_buf) else {
             return;
         };
-        let names = self.sel.names_in_order(&self.listing);
-        let [raw] = names.as_slice() else {
+        let entries = self.sel.entries_in_order(&self.listing);
+        let [e] = entries.as_slice() else {
             self.toast(ToastLevel::Info, "Select one item to rename.".into(), cx);
-            return;
-        };
-        let Some(e) = self.listing.find(raw).cloned() else {
             return;
         };
         let (initial, label) = if e.altered {
@@ -1189,14 +1186,14 @@ impl LocalView {
                 String::new(),
                 format!(
                     "\"{}\" has unusual characters, so it cannot be edited. New name:",
-                    e.shown
+                    e.shown()
                 ),
             )
         } else {
-            (e.shown.clone(), "New name:".to_string())
+            (e.shown().to_string(), "New name:".to_string())
         };
         let this = cx.weak_entity();
-        let from = e.raw.clone();
+        let from = e.raw.to_vec();
         cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Prompt(
             PromptSpec {
                 title: "Rename".into(),
@@ -1245,15 +1242,9 @@ impl LocalView {
         };
         let items: Vec<(Vec<u8>, FileType)> = self
             .sel
-            .names_in_order(&self.listing)
+            .entries_in_order(&self.listing)
             .into_iter()
-            .map(|raw| {
-                let kind = self
-                    .listing
-                    .find(&raw)
-                    .map_or(FileType::Unknown, |e| e.kind);
-                (raw, kind)
-            })
+            .map(|e| (e.raw.to_vec(), e.kind))
             .collect();
         if items.is_empty() {
             self.toast(ToastLevel::Info, "Select what to delete first.".into(), cx);

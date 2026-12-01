@@ -623,7 +623,9 @@ impl Root {
             v.mark_reconnect();
         });
         match bookmark {
-            Some(b) => self.connect_bookmark_with(b, Dest::Pane { id, fresh }, None, auto, window, cx),
+            Some(b) => {
+                self.connect_bookmark_with(b, Dest::Pane { id, fresh }, None, auto, window, cx)
+            }
             None => v.update(cx, |v, cx| {
                 v.restart_same_with_mode(SavedSecrets::default(), fresh, window, cx)
             }),

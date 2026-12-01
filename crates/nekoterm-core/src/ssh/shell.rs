@@ -153,7 +153,7 @@ impl ShellSession {
     pub(crate) fn dummy_for_test(input_tx: mpsc::Sender<Bytes>) -> ShellSession {
         let (ctl, _rx) = mpsc::unbounded_channel();
         ShellSession {
-            _keep: None,
+            _keep: Arc::new(Mutex::new(KeepSlot::default())),
             input_tx,
             ctl,
         }
