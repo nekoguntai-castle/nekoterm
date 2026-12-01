@@ -255,6 +255,49 @@ impl StreamView {
         self.plan.bookmark_id.as_deref()
     }
 
+    pub fn kind(&self) -> StreamKind {
+        self.plan.kind()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_for_test(
+        plan: StreamPlan,
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> StreamView {
+        StreamView {
+            pane_size: None,
+            plan,
+            settings,
+            theme,
+            term: None,
+            kept: None,
+            _sub: None,
+            _obs: None,
+            focus: cx.focus_handle(),
+            ended: None,
+            last_login: None,
+            established: false,
+            notices: Vec::new(),
+            popover: None,
+            history: Vec::new(),
+            retry_at: None,
+            failures: 0,
+            resends_password: false,
+            restart_guard: Default::default(),
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
+        }
+    }
+
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
     }

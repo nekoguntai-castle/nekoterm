@@ -269,6 +269,7 @@ impl SettingsDialog {
                             this.quick.msg = Some((true, "Saved.".into()));
                         }
                         this.quick_reload(cx);
+                        cx.emit(AppRequest::QuickCommandsChanged);
                     }
                     Some(Err(e)) => {
                         if same_edit && let Some(ed) = this.quick.editing.as_mut() {
@@ -309,6 +310,7 @@ impl SettingsDialog {
                     None => {}
                 }
                 this.quick_reload(cx);
+                cx.emit(AppRequest::QuickCommandsChanged);
             },
         );
     }
@@ -378,6 +380,7 @@ impl SettingsDialog {
                                 None => {}
                             }
                             this.quick_reload(cx);
+                            cx.emit(AppRequest::QuickCommandsChanged);
                         },
                     );
                 });

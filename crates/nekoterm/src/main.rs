@@ -85,6 +85,7 @@ mod term_menu;
 mod terminal;
 mod theme;
 mod theme_edit;
+mod toolbar_editor;
 mod ui;
 mod update;
 mod view;

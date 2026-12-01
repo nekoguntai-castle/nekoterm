@@ -110,15 +110,15 @@ impl ToastQueue {
 /// Height reserved for the keychain-wait banner (it sits under the tab bar and may wrap).
 pub const KEYCHAIN_BANNER_HEIGHT: f32 = 64.0;
 
-/// Distance of the toast stack from the top of the window: under the tab strip (so its tabs
-/// stay clickable), and under the keychain-wait banner while that is up.
-pub fn toast_top(keychain_waiting: bool) -> f32 {
+/// Distance of the toast stack from the top of the window: under the tab strip (and optional
+/// toolbar, so its buttons stay clickable), and under the keychain-wait banner while that is up.
+pub fn toast_top(keychain_waiting: bool, toolbar_height: f32) -> f32 {
     let banner = if keychain_waiting {
         8.0 + KEYCHAIN_BANNER_HEIGHT
     } else {
         0.0
     };
-    crate::ui::tabs::TAB_BAR_HEIGHT + banner + 6.0
+    crate::ui::tabs::TAB_BAR_HEIGHT + toolbar_height + banner + 6.0
 }
 
 pub enum ToastEvent {
@@ -140,7 +140,7 @@ impl ToastHost {
             queue: ToastQueue::default(),
             palette,
             timer: None,
-            top: toast_top(false),
+            top: toast_top(false, 0.0),
         }
     }
 
@@ -299,12 +299,13 @@ mod tests {
     fn toasts_sit_under_the_tab_strip_and_the_keychain_banner() {
         use crate::ui::tabs::TAB_BAR_HEIGHT;
         assert!(
-            toast_top(false) >= TAB_BAR_HEIGHT,
+            toast_top(false, 0.0) >= TAB_BAR_HEIGHT,
             "a toast over the tab strip makes its tabs unclickable"
         );
-        // The keychain banner starts at TAB_BAR_HEIGHT + 8 and is KEYCHAIN_BANNER_HEIGHT tall.
-        assert!(toast_top(true) >= TAB_BAR_HEIGHT + 8.0 + KEYCHAIN_BANNER_HEIGHT);
-        assert!(toast_top(true) > toast_top(false));
+        assert!(toast_top(false, 34.0) >= TAB_BAR_HEIGHT + 34.0);
+        // The keychain banner starts at TAB_BAR_HEIGHT + toolbar + 8 and is KEYCHAIN_BANNER_HEIGHT tall.
+        assert!(toast_top(true, 0.0) >= TAB_BAR_HEIGHT + 8.0 + KEYCHAIN_BANNER_HEIGHT);
+        assert!(toast_top(true, 0.0) > toast_top(false, 0.0));
     }
 
     #[test]

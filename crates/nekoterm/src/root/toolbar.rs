@@ -1,0 +1,1291 @@
+//! Global toolbar runtime integration: live state collection, dropdown & right-click menus,
+//! interactive customize mode lifecycle, external-action trust checks, and `Action::SendText`
+//! delivery.
+
+use super::*;
+use crate::quick_review;
+use crate::quick_run::{self, Decision, Facts, FinishFacts, Gate, Outcome};
+use crate::streams::logging::LogStatus;
+use crate::streams::plan::StreamKind;
+use crate::toolbar_editor::{ToolbarEditor, ToolbarEditorEvent};
+use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::toolbar::{
+    TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, build_dropdown_menu, render_toolbar,
+};
+use nekoterm_store::quick_commands::{content_fingerprint, has_line_break};
+use nekoterm_store::toolbar::{
+    self, ToolbarConfig, ToolbarItemKind, ToolbarLabelMode, ToolbarPosition, ToolbarWidgetKind,
+};
+use std::collections::{HashMap, HashSet};
+
+fn load_toolbar_picker_lists(store: &Store) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let bms = store
+        .list_bookmarks()
+        .map(|v| {
+            v.into_iter()
+                .map(|b| (b.id, crate::ui::display::display_text(&b.title, 60)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let qcs = store
+        .list_quick_commands()
+        .map(|v| {
+            v.into_iter()
+                .map(|q| (q.id, crate::ui::display::display_text(&q.name, 60)))
+                .collect()
+        })
+        .unwrap_or_default();
+    (bms, qcs)
+}
+
+impl Root {
+    pub(super) fn toolbar_config(&self) -> ToolbarConfig {
+        toolbar::load_from_settings(&self.settings)
+    }
+
+    pub(super) fn toolbar_height(&self) -> f32 {
+        let visible =
+            self.toolbar_editor.is_some() || self.toolbar_config().position == ToolbarPosition::Top;
+        if visible { TOOLBAR_HEIGHT } else { 0.0 }
+    }
+
+    /// Refresh the sets of existing bookmark and quick-command IDs used to mark missing targets
+    /// as unavailable without touching the store on the UI thread, and refresh any open
+    /// [`ToolbarEditor`] pickers.
+    pub(super) fn refresh_toolbar_refs(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        app::bg(
+            cx,
+            move || load_toolbar_picker_lists(svc.store()),
+            |root, (bm_list, qc_list), cx| {
+                let bms: HashSet<String> = bm_list.iter().map(|(id, _)| id.clone()).collect();
+                let qcs: HashSet<String> = qc_list.iter().map(|(id, _)| id.clone()).collect();
+                if root.known_bookmarks != bms || root.known_quick_commands != qcs {
+                    root.known_bookmarks = bms;
+                    root.known_quick_commands = qcs;
+                    cx.notify();
+                }
+                if let Some((ed, _)) = &root.toolbar_editor {
+                    ed.update(cx, |ed, cx| ed.refresh_targets(bm_list, qc_list, cx));
+                }
+            },
+        );
+    }
+
+    pub(super) fn toolbar_live_state(&self, cx: &gpui::App) -> ToolbarLiveState {
+        let broadcast_scope = self.broadcast.scope();
+        let broadcast_panes = if self.broadcast.is_on() {
+            self.broadcast_targets(cx).len()
+        } else {
+            0
+        };
+        let (session_label, session_connected) = match self.ws.active_pane() {
+            Some((_, p)) => match &p.view {
+                Pane::Local(_) => (Some("Local".into()), p.view.is_live(cx)),
+                Pane::Ssh(v) => {
+                    let r = v.read(cx);
+                    let lbl = if r.is_files_pane() { "Files" } else { "SSH" };
+                    (Some(lbl.into()), r.is_files_pane() || p.view.is_live(cx))
+                }
+                Pane::Stream(v) => {
+                    let lbl = match v.read(cx).kind() {
+                        StreamKind::Serial => "Serial",
+                        StreamKind::Telnet => "Telnet",
+                    };
+                    (Some(lbl.into()), p.view.is_live(cx))
+                }
+                Pane::Notice(_) => (Some("Notice".into()), false),
+            },
+            None => (None, false),
+        };
+        let log_status = self
+            .ws
+            .active_pane()
+            .and_then(|(_, p)| p.view.terminal(cx))
+            .map(|t| t.read(cx).log_status())
+            .unwrap_or(LogStatus::Off);
+        let has_active_terminal = self
+            .ws
+            .active_pane()
+            .is_some_and(|(_, p)| p.view.at_terminal(cx));
+
+        ToolbarLiveState {
+            broadcast_scope,
+            broadcast_panes,
+            session_label,
+            session_connected,
+            log_status,
+            has_active_terminal,
+            known_bookmarks: self.known_bookmarks.clone(),
+            known_quick_commands: self.known_quick_commands.clone(),
+        }
+    }
+
+    pub(super) fn render_global_toolbar(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if let Some((ed, _)) = &self.toolbar_editor {
+            let ed_ref = ed.read(cx);
+            let cfg = ed_ref.config().clone();
+            let live = self.toolbar_live_state(cx);
+            let hooks = ToolbarHooks {
+                on_action: Rc::new(|_, _, _, _| {}),
+                on_widget_click: Rc::new(|_, _, _| {}),
+                on_open_menu: Rc::new(|_, _, _, _| {}),
+                on_context_menu: Rc::new(|_, _, _| {}),
+                edit: Some(ed_ref.edit_hooks(ed.clone(), cx)),
+            };
+            return Some(render_toolbar(&cfg, &live, &self.keymap, p, &hooks));
+        }
+
+        let cfg = self.toolbar_config();
+        if cfg.position != ToolbarPosition::Top {
+            return None;
+        }
+        let live = self.toolbar_live_state(cx);
+        let this = cx.entity();
+        let this_act = this.clone();
+        let this_widget = this.clone();
+        let this_menu = this.clone();
+        let this_ctx = this;
+        let hooks = ToolbarHooks {
+            on_action: Rc::new(move |_id, action, window, cx| {
+                this_act.update(cx, |r, cx| r.run_toolbar_action(action, window, cx));
+            }),
+            on_widget_click: Rc::new(move |kind, window, cx| {
+                this_widget.update(cx, |r, cx| r.run_toolbar_widget(kind, window, cx));
+            }),
+            on_open_menu: Rc::new(move |menu_id, pos, window, cx| {
+                this_menu.update(cx, |r, cx| r.open_toolbar_menu(&menu_id, pos, window, cx));
+            }),
+            on_context_menu: Rc::new(move |pos, window, cx| {
+                this_ctx.update(cx, |r, cx| r.open_toolbar_context_menu(pos, window, cx));
+            }),
+            edit: None,
+        };
+        Some(render_toolbar(&cfg, &live, &self.keymap, p, &hooks))
+    }
+
+    pub(super) fn update_toolbar_config(
+        &mut self,
+        cfg: ToolbarConfig,
+        trust_records: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = Arc::make_mut(&mut self.settings);
+        toolbar::save_to_settings(st, &cfg);
+        binding_trust::apply(st, &trust_records);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        self.measured.set(None);
+        self.apply_sizes(window, cx);
+        cx.notify();
+
+        app::with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_settings(|st| {
+                        toolbar::save_to_settings(st, &cfg);
+                        binding_trust::apply(st, &trust_records);
+                    })
+                    .map(|_| ())
+            },
+            |root, r, cx| {
+                if let Some(Err(e)) = r {
+                    root.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "Could not save toolbar settings: {}",
+                            app::describe_store_error(&e)
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
+
+    pub(super) fn toggle_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cfg = self.toolbar_config();
+        cfg.position = match cfg.position {
+            ToolbarPosition::Hidden => ToolbarPosition::Top,
+            ToolbarPosition::Top => ToolbarPosition::Hidden,
+        };
+        self.update_toolbar_config(cfg, Vec::new(), window, cx);
+    }
+
+    pub(super) fn open_toolbar_editor(
+        &mut self,
+        initial: Option<ToolbarConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.toolbar_editor.is_some() {
+            self.sync_focus(window, cx);
+            return;
+        }
+        self.active_menu = None;
+        if self.palette_view.is_some() {
+            self.close_palette(window, cx);
+        }
+        let cfg = initial.unwrap_or_else(|| self.toolbar_config());
+        let Some(svc) = app::services(cx) else {
+            self.install_toolbar_editor(cfg, Vec::new(), Vec::new(), window, cx);
+            return;
+        };
+        app::bg_in(
+            window,
+            cx,
+            move || load_toolbar_picker_lists(svc.store()),
+            move |root, (bms, qcs), window, cx| {
+                root.install_toolbar_editor(cfg, bms, qcs, window, cx);
+            },
+        );
+    }
+
+    pub(super) fn install_toolbar_editor(
+        &mut self,
+        cfg: ToolbarConfig,
+        bookmarks: Vec<(String, String)>,
+        quick_commands: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.toolbar_editor.is_some() {
+            return;
+        }
+        let p = self.palette;
+        let ed = cx.new(|cx| ToolbarEditor::new(cfg, bookmarks, quick_commands, p, cx));
+        let sub = cx.subscribe_in(
+            &ed,
+            window,
+            |this, _ed, ev: &ToolbarEditorEvent, window, cx| match ev {
+                ToolbarEditorEvent::Done {
+                    config,
+                    trusted_external,
+                } => {
+                    let mut recs = Vec::new();
+                    if let Some(svc) = app::services(cx) {
+                        for act in trusted_external {
+                            match act {
+                                Action::SendText { text, enter } => {
+                                    let fp = svc.trust_key().send_text_fingerprint(text, *enter);
+                                    recs.push(binding_trust::toolbar_record(act, &fp));
+                                }
+                                Action::ToggleBroadcast { .. } => {
+                                    if let Some(word) = act.fixed_fingerprint() {
+                                        let fp = svc.trust_key().fixed_fingerprint(word);
+                                        recs.push(binding_trust::toolbar_record(act, &fp));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let cfg = config.clone();
+                    this.toolbar_editor = None;
+                    this.update_toolbar_config(cfg, recs, window, cx);
+                    this.sync_focus(window, cx);
+                }
+                ToolbarEditorEvent::Cancel => {
+                    this.toolbar_editor = None;
+                    this.measured.set(None);
+                    this.apply_sizes(window, cx);
+                    this.sync_focus(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.toolbar_editor = Some((ed, sub));
+        self.measured.set(None);
+        self.apply_sizes(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_toolbar_menu(
+        &mut self,
+        menu_id: &str,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.toolbar_config();
+        let Some(item) = cfg.find_item(menu_id) else {
+            return;
+        };
+        let ToolbarItemKind::Menu {
+            items: children, ..
+        } = &item.kind
+        else {
+            return;
+        };
+        let live = self.toolbar_live_state(cx);
+        let (menu_items, action_map) = build_dropdown_menu(children, &live, &self.keymap);
+        let p = self.palette;
+        let menu = cx.new(|cx| ContextMenu::new(menu_items, pos, p, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                this.active_menu = None;
+                if let MenuEvent::Chosen(id) = ev
+                    && let Some((_, act)) = action_map.iter().find(|(k, _)| k == id)
+                {
+                    this.run_toolbar_action(act.clone(), window, cx);
+                }
+                this.sync_focus(window, cx);
+                cx.notify();
+            },
+        );
+        self.active_menu = Some(ActiveMenu::Toolbar { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_toolbar_context_menu(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.toolbar_config();
+        let mark = |active: bool, label: &str| {
+            if active {
+                format!("\u{2713} {label}")
+            } else {
+                format!("   {label}")
+            }
+        };
+        let items = vec![
+            MenuItem::new("customize", "Customize toolbar..."),
+            MenuItem::new(
+                "icons",
+                mark(cfg.label_mode == ToolbarLabelMode::Icons, "Show icons"),
+            )
+            .separator(),
+            MenuItem::new(
+                "both",
+                mark(
+                    cfg.label_mode == ToolbarLabelMode::IconsAndLabels,
+                    "Show icons and labels",
+                ),
+            ),
+            MenuItem::new(
+                "labels",
+                mark(cfg.label_mode == ToolbarLabelMode::Labels, "Show labels"),
+            ),
+            MenuItem::new("hide", "Hide toolbar").separator(),
+        ];
+        let p = self.palette;
+        let menu = cx.new(|cx| ContextMenu::new(items, pos, p, cx));
+        let sub = cx.subscribe_in(&menu, window, |this, _m, ev: &MenuEvent, window, cx| {
+            this.active_menu = None;
+            if let MenuEvent::Chosen(id) = ev {
+                match id.as_str() {
+                    "customize" => this.open_toolbar_editor(None, window, cx),
+                    "icons" => {
+                        let mut c = this.toolbar_config();
+                        c.label_mode = ToolbarLabelMode::Icons;
+                        this.update_toolbar_config(c, Vec::new(), window, cx);
+                    }
+                    "both" => {
+                        let mut c = this.toolbar_config();
+                        c.label_mode = ToolbarLabelMode::IconsAndLabels;
+                        this.update_toolbar_config(c, Vec::new(), window, cx);
+                    }
+                    "labels" => {
+                        let mut c = this.toolbar_config();
+                        c.label_mode = ToolbarLabelMode::Labels;
+                        this.update_toolbar_config(c, Vec::new(), window, cx);
+                    }
+                    "hide" => {
+                        let mut c = this.toolbar_config();
+                        c.position = ToolbarPosition::Hidden;
+                        this.update_toolbar_config(c, Vec::new(), window, cx);
+                    }
+                    _ => {}
+                }
+            }
+            this.sync_focus(window, cx);
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::Toolbar { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn check_toolbar_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_menu, Some(ActiveMenu::Toolbar { .. })) {
+            return;
+        }
+        if !window.is_window_active()
+            || self.palette_view.is_some()
+            || !self.modals.is_empty()
+            || self.toolbar_editor.is_some()
+            || self.toolbar_height() == 0.0
+        {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
+    }
+
+    /// Route clicks on built-in status widgets directly to their handlers without passing
+    /// through imported-button `binding_trust` checks.
+    pub(super) fn run_toolbar_widget(
+        &mut self,
+        kind: ToolbarWidgetKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ToolbarWidgetKind::BroadcastIndicator => {
+                if self.broadcast.is_on() {
+                    self.stop_broadcast(window, cx);
+                } else {
+                    self.toggle_broadcast(broadcast::Scope::Tab, window, cx);
+                }
+            }
+            ToolbarWidgetKind::LoggingToggle => {
+                self.toggle_logging(cx);
+            }
+            ToolbarWidgetKind::SessionStatus => {}
+        }
+    }
+
+    /// Execute an action from a toolbar button or dropdown menu item. External actions
+    /// (`SendText`, `OpenBookmark`, `RunQuickCommand`, `ToggleBroadcast`) check machine-local
+    /// `binding_trust` first so imported toolbars always show full details and confirm before
+    /// first run on this machine.
+    pub(super) fn run_toolbar_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = action.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", action.text()),
+                cx,
+            );
+            return;
+        }
+        if !action.is_external() {
+            self.run_action(action, window, cx);
+            return;
+        }
+        match action {
+            Action::SendText { text, enter } => {
+                self.run_trusted_toolbar_send_text(text, enter, window, cx);
+            }
+            Action::OpenBookmark { id } => {
+                self.run_trusted_toolbar_bookmark(id, window, cx);
+            }
+            Action::RunQuickCommand { id } => {
+                self.run_trusted_toolbar_quick_command(id, window, cx);
+            }
+            Action::ToggleBroadcast { scope } => {
+                let act = Action::ToggleBroadcast { scope };
+                let rec = app::services(cx).and_then(|svc| {
+                    act.fixed_fingerprint().map(|w| {
+                        let fp = svc.trust_key().fixed_fingerprint(w);
+                        binding_trust::toolbar_record(&act, &fp)
+                    })
+                });
+                if rec
+                    .as_ref()
+                    .is_some_and(|r| binding_trust::records(&self.settings).contains(r))
+                {
+                    self.toggle_broadcast(scope, window, cx);
+                    return;
+                }
+                let pending_key = format!("toolbar {}", act.text());
+                if self.shortcut_is_pending(&pending_key) {
+                    return;
+                }
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this toolbar button?".into(),
+                    message: format!(
+                        "This toolbar button starts broadcast typing ({}). Confirm once to run it and allow this button on this device.",
+                        match scope {
+                            broadcast::Scope::All => "in every tab",
+                            broadcast::Scope::Tab => "in this tab",
+                        }
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: false,
+                    quiet_period: false,
+                    alt: None,
+                    details: Vec::new(),
+                    then: Rc::new(move |window, cx| {
+                        let rec = rec.clone();
+                        this.update(cx, |r, cx| {
+                            if let Some(rec) = rec {
+                                r.remember_binding(rec, cx);
+                            }
+                            r.toggle_broadcast(scope, window, cx);
+                        });
+                    }),
+                };
+                self.open_dialog_with_role(
+                    DialogKind::Confirm(spec),
+                    ModalRole::ShortcutTrust(pending_key),
+                    window,
+                    cx,
+                );
+            }
+            other => self.run_action(other, window, cx),
+        }
+    }
+
+    fn run_trusted_toolbar_send_text(
+        &mut self,
+        text: String,
+        enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = Action::SendText {
+            text: text.clone(),
+            enter,
+        };
+        let Some(svc) = app::services(cx) else {
+            // Without storage (e.g. standalone test window), still show full text confirmation
+            // before sending external text.
+            self.confirm_and_send_text(text, enter, None, false, window, cx);
+            return;
+        };
+        let fp = svc.trust_key().send_text_fingerprint(&text, enter);
+        let rec = binding_trust::toolbar_record(&act, &fp);
+        if binding_trust::records(&self.settings).contains(&rec) {
+            self.run_send_text(text, enter, false, false, window, cx);
+        } else {
+            self.confirm_and_send_text(text, enter, Some(rec), false, window, cx);
+        }
+    }
+
+    fn confirm_and_send_text(
+        &mut self,
+        text: String,
+        enter: bool,
+        record: Option<String>,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = Action::SendText {
+            text: text.clone(),
+            enter,
+        };
+        let pending_key = format!(
+            "{} {}",
+            if unattended { "shortcut" } else { "toolbar" },
+            act.text()
+        );
+        if self.shortcut_is_pending(&pending_key) {
+            return;
+        }
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: if unattended {
+                "Run this keyboard shortcut?".into()
+            } else {
+                "Send this text to the terminal?".into()
+            },
+            message: format!(
+                "This {} sends the text below to the active terminal{}. The whole text is listed ({}); scroll to read all of it. Confirm once on this device before running it.",
+                if unattended {
+                    "shortcut"
+                } else {
+                    "toolbar button"
+                },
+                if enter { " and presses Enter" } else { "" },
+                quick_review::summary(&text),
+            ),
+            confirm_label: "Run and allow".into(),
+            danger: true,
+            unattended,
+            quiet_period: false,
+            alt: None,
+            details: quick_review::detail_rows(&text, enter),
+            then: Rc::new(move |window, cx| {
+                let (record, text) = (record.clone(), text.clone());
+                this.update(cx, |r, cx| {
+                    if let Some(rec) = record {
+                        r.remember_binding(rec, cx);
+                    }
+                    r.run_send_text(text, enter, true, unattended, window, cx);
+                });
+            }),
+        };
+        self.open_dialog_with_role(
+            DialogKind::Confirm(spec),
+            ModalRole::ShortcutTrust(pending_key),
+            window,
+            cx,
+        );
+    }
+
+    fn run_trusted_toolbar_bookmark(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = Action::OpenBookmark { id: id.clone() };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this toolbar button was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let pending_key = format!("toolbar {}", act.text());
+        if self.shortcut_is_pending(&pending_key) {
+            return;
+        }
+        self.shortcut_lookups.insert(pending_key.clone());
+        let records = binding_trust::records(&self.settings);
+        let lookup_id = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let store = svc.store();
+                let b = store.get_bookmark(&lookup_id).ok()?;
+                let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                Some(binding_trust::Trust::of(svc.trust_key(), &r))
+            },
+            move |root: &mut Root, trust, window, cx| {
+                root.shortcut_lookups.remove(&pending_key);
+                let Some(trust) = trust else {
+                    root.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "\"{}\" was not run: that bookmark does not exist (any more).",
+                            act.text()
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                let fp = trust.fingerprint.clone();
+                let rec = binding_trust::toolbar_record(&act, &fp);
+                if records.contains(&rec) {
+                    return root.connect_bookmark_expect(
+                        id,
+                        Dest::ActiveIfDead,
+                        Some(fp),
+                        window,
+                        cx,
+                    );
+                }
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this toolbar button?".into(),
+                    message: format!(
+                        "This toolbar button opens the bookmark \"{}\". Opening it does the following. Run it now and allow this button?",
+                        crate::ui::display::display_text(&trust.title, 60),
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: false,
+                    quiet_period: false,
+                    alt: None,
+                    details: trust.lines.clone(),
+                    then: Rc::new(move |window, cx| {
+                        let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            r.connect_bookmark_expect(id, Dest::ActiveIfDead, Some(fp), window, cx);
+                        });
+                    }),
+                };
+                root.open_dialog_with_role(
+                    DialogKind::Confirm(spec),
+                    ModalRole::ShortcutTrust(pending_key),
+                    window,
+                    cx,
+                );
+            },
+        );
+    }
+
+    fn run_trusted_toolbar_quick_command(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let act = Action::RunQuickCommand { id: id.clone() };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this toolbar button was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let pending_key = format!("toolbar {}", act.text());
+        if self.shortcut_is_pending(&pending_key) {
+            return;
+        }
+        self.shortcut_lookups.insert(pending_key.clone());
+        let records = binding_trust::records(&self.settings);
+        let want = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let q = svc.store().get_quick_command(&want).ok()?;
+                let fp = q.fingerprint();
+                let bound = svc.trust_key().quick_command_fingerprint(&want, &fp);
+                Some((q, bound))
+            },
+            move |root: &mut Root, found, window, cx| {
+                root.shortcut_lookups.remove(&pending_key);
+                let Some((q, bound)) = found else {
+                    return root.quick_command_gone(id, window, cx);
+                };
+                let rec = binding_trust::toolbar_record(&act, &bound);
+                if records.contains(&rec) {
+                    return root.run_quick_command(id, None, false, window, cx);
+                }
+                let content = q.fingerprint();
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this toolbar button?".into(),
+                    message: format!(
+                        "This toolbar button runs the quick command \"{}\". It sends the text below{}. The whole text is listed ({}); scroll to read all of it. Run it now and allow this button?",
+                        crate::ui::display::display_text(&q.name, 60),
+                        if q.enter { " and presses Enter" } else { "" },
+                        quick_review::summary(&q.text),
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: false,
+                    quiet_period: false,
+                    alt: None,
+                    details: quick_run::detail_lines(&q.text, q.enter),
+                    then: Rc::new(move |window, cx| {
+                        let (rec, id, content) = (rec.clone(), id.clone(), content.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            r.run_quick_command(id, Some(content), false, window, cx);
+                        });
+                    }),
+                };
+                root.open_dialog_with_role(
+                    DialogKind::Confirm(spec),
+                    ModalRole::ShortcutTrust(pending_key),
+                    window,
+                    cx,
+                );
+            },
+        );
+    }
+
+    pub(super) fn run_bound_send_text(
+        &mut self,
+        chord: Chord,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Action::SendText { text, enter } = &action else {
+            return;
+        };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this shortcut was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let fp = svc.trust_key().send_text_fingerprint(text, *enter);
+        let rec = binding_trust::record(&chord, &action, &fp);
+        if binding_trust::records(&self.settings).contains(&rec) {
+            self.run_send_text(text.clone(), *enter, false, true, window, cx);
+        } else {
+            self.confirm_and_send_text(text.clone(), *enter, Some(rec), true, window, cx);
+        }
+    }
+
+    /// Deliver literal `text` through NekoTerm's paste/terminal path (`TerminalView::run_text`),
+    /// honoring broadcast rules and refusing password prompts / ended panes.
+    pub(super) fn run_send_text(
+        &mut self,
+        text: String,
+        enter: bool,
+        shown: bool,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = Action::SendText {
+            text: text.clone(),
+            enter,
+        };
+        let Some(src) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no pane to send text to.".into(),
+                cx,
+            );
+            return;
+        };
+        let (go, skipped) = self.quick_targets(src, cx);
+        let session = self.quick_session(src, cx);
+        let facts = Facts {
+            gate: self.quick_gate(src, cx),
+            others: go.len().saturating_sub(1),
+            has_break: has_line_break(&text),
+            enter,
+            lines: quick_review::line_total(&text),
+            chars: text.chars().count(),
+            reviewed: true,
+            shown,
+            damaged: action.validate().is_err(),
+        };
+        match quick_run::decide(&facts) {
+            Decision::Refuse(r) => {
+                let msg = match r {
+                    quick_run::Refusal::Damaged => {
+                        "Text was not sent: it contains invalid characters or exceeds size limits."
+                    }
+                    quick_run::Refusal::Hidden => {
+                        "Text was not sent: the program in this pane is asking for a password."
+                    }
+                    quick_run::Refusal::AppPrompt => {
+                        "Text was not sent: this pane is showing a prompt that needs an answer first."
+                    }
+                    quick_run::Refusal::NotAtTerminal => {
+                        "Text was not sent: this pane has ended or is not at its terminal yet."
+                    }
+                };
+                self.toast(ToastLevel::Info, msg.into(), cx);
+            }
+            Decision::Send => self.deliver_send_text(&text, enter, &go, skipped, cx),
+            Decision::Ask(question) => {
+                let fp = content_fingerprint(&text, enter);
+                let this = cx.entity();
+                let title = if question.panes > 1 {
+                    format!("Send text to {} panes?", question.panes)
+                } else {
+                    format!(
+                        "Send {} line{} to terminal?",
+                        question.lines,
+                        if question.lines == 1 { "" } else { "s" }
+                    )
+                };
+                let spec = app::ConfirmSpec {
+                    title,
+                    message: quick_run::question_message(&question),
+                    confirm_label: "Send".into(),
+                    danger: true,
+                    unattended,
+                    quiet_period: false,
+                    alt: None,
+                    details: quick_review::detail_rows(&text, enter),
+                    then: Rc::new(move |_window, cx| {
+                        let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
+                        this.update(cx, |r, cx| {
+                            r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
+                        });
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            }
+        }
+    }
+
+    fn finish_send_text(
+        &mut self,
+        text: String,
+        enter: bool,
+        shown: String,
+        src: PaneId,
+        session: u64,
+        planned: Vec<PaneId>,
+        skipped: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if planned.len() > 1 {
+            self.broadcast_reconcile(true, cx);
+        }
+        let broadcast_now = if planned.len() > 1 {
+            self.broadcast_targets(cx)
+        } else {
+            Vec::new()
+        };
+        let gates: HashMap<PaneId, Gate> = planned
+            .iter()
+            .map(|p| (*p, self.quick_gate(*p, cx)))
+            .collect();
+        let session_now = self
+            .ws
+            .pane(src)
+            .and_then(|p| p.view.terminal(cx))
+            .map(|t| t.read(cx).session_token());
+        let gate_of = |p: PaneId| gates.get(&p).copied().unwrap_or(Gate::NotAtTerminal);
+        let now_fp = content_fingerprint(&text, enter);
+        let outcome = quick_run::finish(&FinishFacts {
+            shown: &shown,
+            now: Some(&now_fp),
+            damaged: Action::SendText {
+                text: text.clone(),
+                enter,
+            }
+            .validate()
+            .is_err(),
+            src,
+            active: self.ws.active_pane_id(),
+            session_then: session,
+            session_now,
+            src_gate: gate_of(src),
+            planned: &planned,
+            skipped,
+            broadcast_now: &broadcast_now,
+            gate_of: &gate_of,
+        });
+        match outcome {
+            Outcome::Stop(a) => {
+                if let Some(m) = quick_run::answer_message("Send text", a) {
+                    self.toast(ToastLevel::Info, m, cx);
+                }
+            }
+            Outcome::Refuse(why) => {
+                self.toast(
+                    ToastLevel::Info,
+                    quick_run::refusal_message("Send text", why),
+                    cx,
+                );
+            }
+            Outcome::Send { panes, skipped } => {
+                self.deliver_send_text(&text, enter, &panes, skipped, cx);
+            }
+        }
+    }
+
+    fn deliver_send_text(
+        &mut self,
+        text: &str,
+        enter: bool,
+        go: &[PaneId],
+        skipped: usize,
+        cx: &mut Context<Self>,
+    ) {
+        for id in go {
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+                t.update(cx, |v, cx| v.run_text(text, enter, cx));
+            }
+        }
+        if go.len() > 1 || skipped > 0 {
+            let mut m = format!(
+                "Text sent to {} pane{}.",
+                go.len(),
+                if go.len() == 1 { "" } else { "s" }
+            );
+            if skipped > 0 {
+                m.push_str(&format!(
+                    " {skipped} other pane(s) were skipped: not ready for text."
+                ));
+            }
+            self.toast(ToastLevel::Info, m, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use gpui::{VisualContext, VisualTestContext, size};
+
+    fn test_root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let store = Store::open_in_memory().unwrap();
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| Root::new_for_test(store, window, cx));
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn root_toolbar_hidden_by_default_toggle_and_customize_revert_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, cx) = test_root(cx);
+
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Hidden);
+            assert_eq!(r.toolbar_height(), 0.0);
+        });
+
+        // ToggleToolbar reveals the bar and shifts height by TOOLBAR_HEIGHT.
+        let win = cx.window_handle();
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| r.run_action(Action::ToggleToolbar, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Top);
+            assert_eq!(r.toolbar_height(), TOOLBAR_HEIGHT);
+        });
+
+        // Toggle again hides it.
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| r.run_action(Action::ToggleToolbar, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Hidden);
+            assert_eq!(r.toolbar_height(), 0.0);
+        });
+
+        // CustomizeToolbar opens ToolbarEditor with Layer::ToolbarEditor; Cancel restores Hidden.
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::CustomizeToolbar, window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let ed = root.read_with(cx, |r, _| r.toolbar_editor.as_ref().map(|(e, _)| e.clone()));
+        let ed = ed.expect("toolbar editor opened");
+        cx.update_window(win, |_, window, cx| {
+            root.read_with(cx, |r, cx| {
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::ToolbarEditor);
+            });
+            ed.update(cx, |e, cx| {
+                e.add_from_catalog("special-send-text", None, None, cx);
+                e.emit_cancel(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.toolbar_editor.is_none());
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Hidden);
+        });
+    }
+
+    #[gpui::test]
+    fn imported_send_text_button_requires_first_run_trust_confirmation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, cx) = test_root(cx);
+        let win = cx.window_handle();
+        let act = Action::SendText {
+            text: "uname -a\nuptime".into(),
+            enter: true,
+        };
+
+        // Clicking an unconfirmed SendText toolbar button opens a dangerous Confirm modal
+        // showing full text (lines + Enter) instead of running immediately.
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| r.run_toolbar_action(act.clone(), window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.len(), 1, "first-run confirmation modal must open");
+            assert!(matches!(
+                r.modals[0].role,
+                ModalRole::ShortcutTrust(ref k) if k.starts_with("toolbar send_text:")
+            ));
+        });
+
+        // Close modal without confirming, then store trust record for exact payload and re-verify
+        // modifying text invalidates trust.
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let id = r.modals[0].id;
+                r.remove_modal(id, window, cx);
+                let svc = app::services(cx).unwrap();
+                let fp = svc
+                    .trust_key()
+                    .send_text_fingerprint("uname -a\nuptime", true);
+                let rec = binding_trust::toolbar_record(&act, &fp);
+                let st = Arc::make_mut(&mut r.settings);
+                let mut cfg = toolbar::load_from_settings(st);
+                cfg.add_item(
+                    nekoterm_store::toolbar::ToolbarItem {
+                        id: "st".into(),
+                        kind: ToolbarItemKind::Button {
+                            action: act.text(),
+                            icon: None,
+                            label: Some("Uname".into()),
+                            tooltip: None,
+                        },
+                    },
+                    None,
+                );
+                toolbar::save_to_settings(st, &cfg);
+                binding_trust::apply(st, &[rec]);
+
+                // Trusted action bypasses the ShortcutTrust modal (no pane active -> info toast).
+                r.run_toolbar_action(act.clone(), window, cx);
+                assert!(r.modals.is_empty(), "trusted button must not re-ask");
+
+                // Changed payload must still ask again.
+                let changed = Action::SendText {
+                    text: "rm -rf /".into(),
+                    enter: true,
+                };
+                r.run_toolbar_action(changed, window, cx);
+                assert_eq!(
+                    r.modals.len(),
+                    1,
+                    "changed text must require fresh confirmation"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn broadcast_indicator_widget_runs_without_trust_prompt_or_unpruned_record(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, cx) = test_root(cx);
+        let win = cx.window_handle();
+
+        // Turn the toolbar on and trigger the built-in BroadcastIndicator widget repeatedly.
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::ToggleToolbar, window, cx);
+                for _ in 0..3 {
+                    r.run_toolbar_widget(ToolbarWidgetKind::BroadcastIndicator, window, cx);
+                    assert!(
+                        r.modals.is_empty(),
+                        "built-in BroadcastIndicator must not open a ShortcutTrust confirmation modal"
+                    );
+                    assert!(
+                        binding_trust::records(&r.settings).is_empty(),
+                        "built-in BroadcastIndicator must not create binding_trust records"
+                    );
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn session_status_uses_typed_stream_kind_not_title_substring(cx: &mut gpui::TestAppContext) {
+        use crate::streams::plan::{StreamPlan, StreamTarget};
+        use nekoterm_store::stream_model::{SerialSession, TelnetSession};
+
+        let (root, cx) = test_root(cx);
+        let win = cx.window_handle();
+
+        let make_plan = |target: StreamTarget, label: &str| StreamPlan {
+            target,
+            label: label.into(),
+            bookmark_id: None,
+            trust: None,
+            log: None,
+            terminal: Default::default(),
+            notices: Vec::new(),
+            private: false,
+        };
+
+        // 1. Serial stream titled "COM3" (no "serial" substring in title) -> must report "Serial".
+        let serial_plan = make_plan(
+            StreamTarget::Serial(SerialSession {
+                port: "COM3".into(),
+                ..Default::default()
+            }),
+            "COM3",
+        );
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let ov = Default::default();
+                let settings = r.term_settings(&ov, cx);
+                let tid = r.theme_id_of(&ov, None, true).to_string();
+                let theme = r.renderer_theme(&tid, settings.min_contrast);
+                let view = cx.new(|cx| StreamView::new_for_test(serial_plan, settings, theme, cx));
+                let id = PaneId::alloc();
+                let sub = cx.subscribe(&view, |_, _, _, _| {});
+                assert!(r.push_tab(
+                    id,
+                    Pane::Stream(view),
+                    "COM3".into(),
+                    None,
+                    Default::default(),
+                    Default::default(),
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                ));
+                assert_eq!(
+                    r.toolbar_live_state(cx).session_label.as_deref(),
+                    Some("Serial")
+                );
+            });
+        })
+        .unwrap();
+
+        // 2. Telnet stream titled "serial-box" (contains "serial" substring) -> must report "Telnet".
+        let telnet_plan = make_plan(
+            StreamTarget::Telnet {
+                session: TelnetSession {
+                    host: "serial-box".into(),
+                    ..Default::default()
+                },
+                password: None,
+            },
+            "serial-box",
+        );
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let ov = Default::default();
+                let settings = r.term_settings(&ov, cx);
+                let tid = r.theme_id_of(&ov, None, true).to_string();
+                let theme = r.renderer_theme(&tid, settings.min_contrast);
+                let view = cx.new(|cx| StreamView::new_for_test(telnet_plan, settings, theme, cx));
+                let id = PaneId::alloc();
+                let sub = cx.subscribe(&view, |_, _, _, _| {});
+                assert!(r.push_tab(
+                    id,
+                    Pane::Stream(view),
+                    "serial-box".into(),
+                    None,
+                    Default::default(),
+                    Default::default(),
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                ));
+                assert_eq!(
+                    r.toolbar_live_state(cx).session_label.as_deref(),
+                    Some("Telnet")
+                );
+            });
+        })
+        .unwrap();
+    }
+}

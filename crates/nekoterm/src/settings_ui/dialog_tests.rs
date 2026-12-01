@@ -126,3 +126,63 @@ fn sync_resync_updates_both_sync_path_and_sync_auto_check(cx: &mut TestAppContex
         assert_eq!(d.sync_path.read(app).text(), "/tmp/remote.nekosync");
     });
 }
+
+#[gpui::test]
+fn rebinding_send_text_in_settings_does_not_auto_trust(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        app.set_global(crate::app::Services::new(
+            nekoterm_store::Store::open_in_memory().unwrap(),
+        ));
+    });
+    let (dialog, cx) = open(cx, SettingsSection::Keybindings);
+    dialog.read_with(cx, |d, app| {
+        let act = Action::SendText {
+            text: "rm -rf /tmp/test".into(),
+            enter: true,
+        };
+        assert_eq!(
+            d.fingerprint_of(&act, app),
+            None,
+            "SendText bindings must require first-run full-text review"
+        );
+    });
+}
+
+#[gpui::test]
+fn resetting_toolbar_setting_prunes_stale_binding_trust_records(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::General);
+    dialog.update(cx, |d, cx| {
+        let mut cfg = nekoterm_store::toolbar::ToolbarConfig {
+            position: nekoterm_store::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        let act = Action::SendText {
+            text: "echo hi".into(),
+            enter: true,
+        };
+        cfg.add_item(
+            nekoterm_store::toolbar::ToolbarItem {
+                id: "st".into(),
+                kind: nekoterm_store::toolbar::ToolbarItemKind::Button {
+                    action: act.text(),
+                    icon: None,
+                    label: Some("Hi".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+        nekoterm_store::toolbar::save_to_settings(&mut d.s, &cfg);
+        let key = crate::binding_trust::TrustKey::ephemeral();
+        let fp = key.send_text_fingerprint("echo hi", true);
+        let rec = crate::binding_trust::toolbar_record(&act, &fp);
+        crate::binding_trust::apply(&mut d.s, &[rec]);
+        assert_eq!(crate::binding_trust::records(&d.s).len(), 1);
+
+        d.reset_setting(nekoterm_store::toolbar::SETTING_KEY, cx);
+        assert!(
+            crate::binding_trust::records(&d.s).is_empty(),
+            "resetting ui.toolbar must prune stale toolbar trust records"
+        );
+    });
+}

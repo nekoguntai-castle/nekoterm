@@ -83,6 +83,12 @@ use std::sync::OnceLock;
 pub const MAX_BINDINGS: usize = 512;
 /// Longest stored key that is parsed (a bookmark id of 128 characters percent-encoded fits).
 pub const MAX_KEY_LEN: usize = 2048;
+/// Longest serialized action text accepted by [`parse`] (e.g. a 4 KB `send_text` toolbar button).
+pub const MAX_ACTION_LEN: usize = 16 * 1024;
+/// Longest text in `Action::SendText`, in bytes.
+pub const MAX_SEND_TEXT_BYTES: usize = 4096;
+/// Most lines in `Action::SendText`.
+pub const MAX_SEND_TEXT_LINES: usize = 200;
 /// Longest stored chord that is parsed.
 pub const MAX_VALUE_LEN: usize = 64;
 /// Problems listed one by one; further ones are only counted.
@@ -214,6 +220,15 @@ pub enum Action {
     RunQuickCommand {
         id: String,
     },
+    /// Send literal text to the active pane (through the paste path; marked `external`).
+    SendText {
+        text: String,
+        enter: bool,
+    },
+    /// Enter toolbar customize mode.
+    CustomizeToolbar,
+    /// Show or hide the global toolbar.
+    ToggleToolbar,
     /// Look for a newer release now and say what was found (the automatic check stays quiet).
     CheckForUpdates,
     /// Open Settings on the Profiles page.
@@ -226,7 +241,7 @@ pub enum Action {
     ShowAbout,
 }
 
-/// What an argument may hold. (Free text is not here: no action takes any yet.)
+/// What an argument may hold.
 #[derive(Clone, Copy, Debug)]
 pub enum ArgType {
     /// One of these words.
@@ -236,6 +251,8 @@ pub enum ArgType {
     /// An id of a saved item (a bookmark or a quick command): 1..=128 characters, no control, format or bidi characters. Whether the
     /// bookmark exists is checked when the action runs.
     BookmarkId,
+    /// Bounded literal text payload (non-empty after trim, no control characters except `\n` and `\t`).
+    Text { max_bytes: usize, max_lines: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -705,6 +722,33 @@ pub const KINDS: &[KindInfo] = &[
         presets: &[],
         external: true,
     },
+    // Sends literal text to a session, so it is `external`: a button or binding for it that did
+    // not come from this machine's local editor asks before its first run, showing the whole text.
+    // Not listed in the palette (open text + enter args).
+    KindInfo {
+        id: "send_text",
+        title: "Send text: {text}",
+        args: &[
+            ArgSpec {
+                name: "text",
+                ty: ArgType::Text {
+                    max_bytes: MAX_SEND_TEXT_BYTES,
+                    max_lines: MAX_SEND_TEXT_LINES,
+                },
+                default: None,
+            },
+            ArgSpec {
+                name: "enter",
+                ty: ArgType::Choice(&["false", "true"]),
+                default: Some("false"),
+            },
+        ],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
+    plain("customize_toolbar", "Customize toolbar...", &[]),
+    plain("toggle_toolbar", "Show or hide toolbar", &[]),
     plain("check_for_updates", "Check for updates", &[]),
     plain("open_profiles", "Open profiles", &[]),
     plain("report_problem", "Report a problem", &[]),
@@ -840,6 +884,28 @@ fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
 
 use nekoterm_store::util::is_unsafe_id_char;
 
+/// Normalise line breaks in free text sent to a terminal (`\r\n` and `\r` -> `\n`).
+pub fn normalize_send_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Check free text against size, line-count and control-character bounds.
+pub fn check_send_text(v: &str, max_bytes: usize, max_lines: usize) -> Result<(), String> {
+    if v.trim().is_empty() {
+        return Err("must not be empty".into());
+    }
+    if v.len() > max_bytes {
+        return Err(format!("must be at most {max_bytes} bytes"));
+    }
+    if v.split('\n').count() > max_lines {
+        return Err(format!("must be at most {max_lines} lines"));
+    }
+    if v.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err("cannot contain control characters except tabs and line breaks".into());
+    }
+    Ok(())
+}
+
 fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
     match spec.ty {
         ArgType::Choice(words) if words.contains(&v) => Ok(()),
@@ -857,6 +923,10 @@ fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
         ArgType::BookmarkId => {
             Err("must be 1 to 128 characters without control or hidden characters".into())
         }
+        ArgType::Text {
+            max_bytes,
+            max_lines,
+        } => check_send_text(v, max_bytes, max_lines),
     }
 }
 
@@ -891,6 +961,7 @@ const FONT_CHANGES: &[(&str, FontChange)] = &[
     ("decrease", FontChange::Decrease),
     ("reset", FontChange::Reset),
 ];
+const BOOLEANS: &[(&str, bool)] = &[("false", false), ("true", true)];
 
 /// The word for a value. A value missing from its table gives a word no schema accepts, so the
 /// action fails `validate` instead of turning into another one.
@@ -1023,6 +1094,12 @@ impl Action {
             Action::FindInTerminal => ("find_in_terminal", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
+            Action::SendText { text, enter } => (
+                "send_text",
+                vec![("text", text.clone()), ("enter", word_of(BOOLEANS, *enter))],
+            ),
+            Action::CustomizeToolbar => ("customize_toolbar", vec![]),
+            Action::ToggleToolbar => ("toggle_toolbar", vec![]),
             Action::CheckForUpdates => ("check_for_updates", vec![]),
             Action::OpenProfiles => ("open_profiles", vec![]),
             Action::ReportProblem => ("report_problem", vec![]),
@@ -1048,6 +1125,8 @@ impl Action {
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
                 | Action::RenameTab
+                | Action::CustomizeToolbar
+                | Action::ToggleToolbar
         )
     }
 
@@ -1119,6 +1198,9 @@ impl Action {
 
     /// Human title: the preset's, or the kind's template with the arguments filled in.
     pub fn title(&self) -> String {
+        if let Action::SendText { text, .. } = self {
+            return format!("Send text: {}", crate::ui::display::display_text(text, 40));
+        }
         if let Some(p) = self.preset() {
             return p.title.to_string();
         }
@@ -1242,7 +1324,7 @@ pub fn parse(text: &str) -> Result<Action, ParseError> {
     if text.is_empty() {
         return Err(ParseError::Empty);
     }
-    if text.len() > MAX_KEY_LEN {
+    if text.len() > MAX_ACTION_LEN {
         return Err(ParseError::Syntax("the text is too long"));
     }
     let (id, rest) = match text.split_once(':') {
@@ -1397,6 +1479,12 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
         },
+        "send_text" => Action::SendText {
+            text: get("text")?.to_string(),
+            enter: value_of(BOOLEANS, "enter", get("enter")?)?,
+        },
+        "customize_toolbar" => Action::CustomizeToolbar,
+        "toggle_toolbar" => Action::ToggleToolbar,
         "check_for_updates" => Action::CheckForUpdates,
         "open_profiles" => Action::OpenProfiles,
         "report_problem" => Action::ReportProblem,
@@ -3262,6 +3350,7 @@ mod tests {
                     ArgType::Choice(w) => w.iter().map(|s| s.to_string()).collect(),
                     ArgType::Int { min, max } => (min..=max).map(|n| n.to_string()).collect(),
                     ArgType::BookmarkId => vec!["x".into(), "a,b=c:d%e f".into()],
+                    ArgType::Text { .. } => vec!["ls -la\n".into(), "a,b=c:d%e f\t1".into()],
                 };
                 // The other required arguments (a kind with two) get a valid first value.
                 let others: Vec<(String, String)> = k
@@ -3272,7 +3361,7 @@ mod tests {
                         let v = match o.ty {
                             ArgType::Choice(w) => w[0].to_string(),
                             ArgType::Int { min, .. } => min.to_string(),
-                            ArgType::BookmarkId => "x".to_string(),
+                            ArgType::BookmarkId | ArgType::Text { .. } => "x".to_string(),
                         };
                         (o.name.to_string(), v)
                     })
@@ -3290,7 +3379,7 @@ mod tests {
                     assert_eq!(parse(&a.text()), Ok(a), "{} {v}", k.id);
                 }
                 // A value outside the set is an error, never another choice.
-                let bad = if matches!(spec.ty, ArgType::BookmarkId) {
+                let bad = if matches!(spec.ty, ArgType::BookmarkId | ArgType::Text { .. }) {
                     ""
                 } else {
                     "zzz"
@@ -3373,9 +3462,12 @@ mod tests {
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 54,
+                Action::SendText { .. } => 56,
+                Action::CustomizeToolbar => 57,
+                Action::ToggleToolbar => 58,
             }
         }
-        const VARIANTS: usize = 55;
+        const VARIANTS: usize = 58;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3388,7 +3480,7 @@ mod tests {
                     let v = match s.ty {
                         ArgType::Choice(w) => w[0].to_string(),
                         ArgType::Int { min, .. } => min.to_string(),
-                        ArgType::BookmarkId => "x".to_string(),
+                        ArgType::BookmarkId | ArgType::Text { .. } => "x".to_string(),
                     };
                     (s.name.to_string(), v)
                 })
@@ -3705,16 +3797,23 @@ mod tests {
                 | Action::ReportProblem
                 | Action::ShowShortcuts
                 | Action::ShowAbout
-                | Action::SwitchToTab { .. } => false,
+                | Action::SwitchToTab { .. }
+                | Action::CustomizeToolbar
+                | Action::ToggleToolbar => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
-                | Action::RunQuickCommand { .. } => true,
+                | Action::RunQuickCommand { .. }
+                | Action::SendText { .. } => true,
             }
         }
         let mut samples = listed();
         samples.push(tab(1));
         samples.push(bookmark("x"));
         samples.push(Action::RunQuickCommand { id: "x".into() });
+        samples.push(Action::SendText {
+            text: "ls".into(),
+            enter: true,
+        });
         for a in &samples {
             assert_eq!(
                 decided_external(a),
@@ -4261,5 +4360,54 @@ mod tests {
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
         assert!(!km.remove_problem(&unlisted_key));
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
+    }
+
+    #[test]
+    fn send_text_is_external_bounded_sanitised_and_round_trips() {
+        let a = Action::SendText {
+            text: "uname -a\nuptime".into(),
+            enter: true,
+        };
+        assert!(a.is_external());
+        assert_eq!(a.on_key_press(true), KeyPress::IgnoreRepeat);
+        let serialized = a.text();
+        assert_eq!(parse(&serialized), Ok(a.clone()));
+        assert!(parse("send_text:text=whoami").is_ok());
+        assert_eq!(
+            parse("send_text:text=whoami"),
+            Ok(Action::SendText {
+                text: "whoami".into(),
+                enter: false
+            })
+        );
+        // Empty, control characters, oversized text/lines are rejected.
+        assert!(parse("send_text:text=").is_err());
+        assert!(parse("send_text:text=%20%20").is_err());
+        assert!(parse("send_text:text=bad%1Besc").is_err());
+        assert!(parse("send_text:text=bad%0Dcr").is_err());
+        assert!(
+            parse(&format!(
+                "send_text:text={}",
+                "a".repeat(MAX_SEND_TEXT_BYTES + 1)
+            ))
+            .is_err()
+        );
+        assert!(
+            Action::SendText {
+                text: std::iter::repeat_n("x", MAX_SEND_TEXT_LINES + 1)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                enter: false,
+            }
+            .validate()
+            .is_err()
+        );
+        // Title strips control/bidi chars so untrusted text never injects into single-line UI chrome.
+        let evil = Action::SendText {
+            text: "ls\n\u{202E}rm -rf /".into(),
+            enter: false,
+        };
+        assert!(!evil.title().contains('\n'));
+        assert!(!evil.title().contains('\u{202E}'));
     }
 }

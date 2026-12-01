@@ -68,7 +68,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
-        | Action::RunQuickCommand { .. } => Group::Terminal,
+        | Action::RunQuickCommand { .. }
+        | Action::SendText { .. } => Group::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
@@ -95,6 +96,8 @@ pub fn group_of(a: &Action) -> Group {
         Action::Settings
         | Action::CommandPalette
         | Action::Themes
+        | Action::CustomizeToolbar
+        | Action::ToggleToolbar
         | Action::Quit
         | Action::CheckForUpdates
         | Action::OpenProfiles

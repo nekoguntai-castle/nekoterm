@@ -1994,6 +1994,132 @@ impl SettingsDialog {
         form_row("Updates", Some(hint.into()), control, p)
     }
 
+    fn toolbar_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use nekoterm_store::toolbar::{
+            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings, save_to_settings,
+        };
+        let cfg = load_from_settings(&self.s);
+        let pos_segs = vec![
+            segment(
+                "tb-pos-hidden",
+                "Hidden",
+                cfg.position == ToolbarPosition::Hidden,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.position = ToolbarPosition::Hidden;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-pos-top",
+                "Top",
+                cfg.position == ToolbarPosition::Top,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.position = ToolbarPosition::Top;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+        ];
+        let label_segs = vec![
+            segment(
+                "tb-lbl-icons",
+                "Icons",
+                cfg.label_mode == ToolbarLabelMode::Icons,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::Icons;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-lbl-both",
+                "Icons + labels",
+                cfg.label_mode == ToolbarLabelMode::IconsAndLabels,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::IconsAndLabels;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-lbl-labels",
+                "Labels",
+                cfg.label_mode == ToolbarLabelMode::Labels,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::Labels;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+        ];
+        let control = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(segmented("toolbar-position", p, pos_segs))
+            .child(segmented("toolbar-labels", p, label_segs))
+            .child(button(
+                "toolbar-customize",
+                "Customize toolbar...",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    let cfg = load_from_settings(&this.s);
+                    this.close(cx);
+                    cx.emit(AppRequest::CustomizeToolbar(cfg));
+                }),
+            ));
+        self.setting_row_stacked(
+            SETTING_KEY,
+            form_row_stacked(
+                "Toolbar",
+                Some("Quick action buttons, dropdown menus and live status widgets below the tab strip".into()),
+                control,
+                p,
+            ),
+            p,
+            cx,
+        )
+    }
+
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let s = &self.s;
         let confirm = s.confirm_on_close;
@@ -2127,6 +2253,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.toolbar_row(p, cx))
             .child(section_title("Updates", p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",

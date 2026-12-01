@@ -45,7 +45,7 @@ fn lookup(
 
 impl Root {
     /// The token of the session running in pane `id` now (see `TerminalView::session_token`).
-    fn quick_session(&self, id: PaneId, cx: &gpui::App) -> u64 {
+    pub(super) fn quick_session(&self, id: PaneId, cx: &gpui::App) -> u64 {
         self.ws
             .pane(id)
             .and_then(|p| p.view.terminal(cx))
@@ -53,7 +53,7 @@ impl Root {
     }
 
     /// What state the pane is in for receiving a quick command.
-    fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
+    pub(super) fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
         let Some(p) = self.ws.pane(id) else {
             return Gate::NotAtTerminal;
         };
@@ -75,7 +75,11 @@ impl Root {
     /// The panes a run from `src` reaches: `src` alone, or, under broadcast, what a paste would
     /// reach (the broadcast receivers) minus receivers whose program asked for a hidden answer.
     /// Returns the panes (the source first) and how many receivers were left out for that.
-    fn quick_targets(&mut self, src: PaneId, cx: &mut Context<Self>) -> (Vec<PaneId>, usize) {
+    pub(super) fn quick_targets(
+        &mut self,
+        src: PaneId,
+        cx: &mut Context<Self>,
+    ) -> (Vec<PaneId>, usize) {
         self.broadcast_reconcile(true, cx);
         let targets = if self.ws.active_pane_id() == Some(src) {
             self.broadcast_targets(cx)
