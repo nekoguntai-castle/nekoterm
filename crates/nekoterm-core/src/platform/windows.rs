@@ -176,6 +176,39 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// Open a local file strictly in Notepad (never ShellExecute / Explorer).
+pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+/// Rename `from` to `to` via `MoveFileExW(from, to, 0)` (no `MOVEFILE_REPLACE_EXISTING` flag —
+/// atomically refuses distinct targets even on case-sensitive NTFS while allowing same-file
+/// case-only rename on case-insensitive NTFS).
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if from.as_os_str() == to.as_os_str() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    let f: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let t: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) } == 0 {
+        let e = std::io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, e));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Give a file the protected DACL (current user, SYSTEM, Administrators; full control). A volume
 /// without ACL support (`ERROR_NOT_SUPPORTED` / `ERROR_INVALID_FUNCTION`, or any failure on a
 /// volume lacking `FILE_PERSISTENT_ACLS`) is accepted as is; any other failure is returned.

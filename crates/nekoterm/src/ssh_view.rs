@@ -2915,7 +2915,8 @@ impl SshView {
             let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());
             match made {
                 Ok(queue) => {
-                    let view = cx.new(|cx| FilesView::new(host, queue, cx));
+                    let private = self.start.private;
+                    let view = cx.new(|cx| FilesView::new(host, queue, private, cx));
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),

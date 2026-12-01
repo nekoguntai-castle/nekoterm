@@ -133,6 +133,10 @@ pub struct TransferOptions {
     /// With `preserve_permissions`: copy the nine permission bits exactly, umask and all
     /// (setuid, setgid and sticky are still never copied).
     pub exact_permissions: bool,
+    /// Explicit POSIX permission bits (`0o7777`, including special bits) to apply to a remote
+    /// destination handle via `fsetstat` before publishing. Overrides `preserve_permissions` /
+    /// `exact_permissions` when `Some`. Default `None`.
+    pub remote_mode: Option<u32>,
     /// Do not fail a transfer because the modification time or permissions could not be set
     /// (some SFTP-only servers refuse `setstat`). Off by default: a failure is an error.
     pub lenient_attributes: bool,
@@ -185,6 +189,7 @@ impl Default for TransferOptions {
             preserve_mtime: true,
             preserve_permissions: true,
             exact_permissions: false,
+            remote_mode: None,
             lenient_attributes: false,
             remote_to_remote_names: RemoteNames::Sanitize,
             symlinks: SymlinkPolicy::Skip,
@@ -2063,7 +2068,11 @@ pub(crate) fn local_file_mode(o: &TransferOptions, src_mode: Option<u32>, um: u3
 }
 
 /// The same for a file sent to a server, whose umask we do not know: group and other write go.
+/// When [`TransferOptions::remote_mode`] is set, it wins and keeps `0o7777` (including special bits).
 fn remote_file_mode(o: &TransferOptions, src_mode: Option<u32>) -> u32 {
+    if let Some(m) = o.remote_mode {
+        return m & 0o7777;
+    }
     match (o.preserve_permissions, src_mode) {
         (true, Some(m)) => {
             let m = m & 0o777;
@@ -3196,5 +3205,194 @@ mod tests {
             .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
             .count();
         assert_eq!(links, 1, "the link that is not ours was removed");
+    }
+
+    #[test]
+    fn remote_file_mode_uses_explicit_remote_mode_including_special_bits() {
+        let mut o = TransferOptions {
+            preserve_permissions: false,
+            ..TransferOptions::default()
+        };
+        assert_eq!(remote_file_mode(&o, Some(0o600)), 0o644);
+        o.remote_mode = Some(0o600);
+        assert_eq!(remote_file_mode(&o, Some(0o644)), 0o600);
+        o.remote_mode = Some(0o102_644);
+        assert_eq!(remote_file_mode(&o, None), 0o2644);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_mode_applies_before_publish_and_preserves_0600_and_special_bits() {
+        use super::super::client::SftpOptions;
+        use super::super::engine::run_transfer;
+        use std::os::unix::fs::PermissionsExt;
+
+        let found = [
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/openssh/sftp-server",
+            "/usr/lib/ssh/sftp-server",
+            "/usr/libexec/sftp-server",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).exists());
+        let Some(bin) = found else {
+            assert!(
+                std::env::var("NEKOTERM_SSH_TESTS").is_ok_and(|v| v == "skip"),
+                "sftp-server not found (set NEKOTERM_SSH_TESTS=skip to run without it)"
+            );
+            return;
+        };
+
+        let mut child = tokio::process::Command::new(bin)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (mut srv_out, mut srv_in) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+        let (cli_stream, proxy_stream) = tokio::io::duplex(256 * 1024);
+
+        let d = tempfile::tempdir().unwrap();
+        let dst_dir = d.path().join("remote");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let saw_open_part = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_bad_part_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_part_flag = saw_open_part.clone();
+        let bad_mode_flag = saw_bad_part_mode.clone();
+        let watch_dir = dst_dir.clone();
+
+        // Proxy SFTP frames to inspect the .nekopart file's mode right before FXP_EXTENDED
+        // (posix-rename) is forwarded to sftp-server.
+        let proxy_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut pr, mut pw) = tokio::io::split(proxy_stream);
+            let fwd_to_srv = async {
+                let mut len_buf = [0u8; 4];
+                while pr.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; len];
+                    if pr.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    // SSH_FXP_EXTENDED = 200
+                    if body.first() == Some(&200) {
+                        for ent in std::fs::read_dir(&watch_dir).unwrap().flatten() {
+                            let name = ent.file_name().to_string_lossy().into_owned();
+                            if name.ends_with(".nekopart") {
+                                saw_part_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let mode = ent.metadata().unwrap().permissions().mode() & 0o7777;
+                                if name.starts_with(".secret.txt.") && (mode & 0o077) != 0 {
+                                    bad_mode_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
+                    if srv_in.write_all(&len_buf).await.is_err()
+                        || srv_in.write_all(&body).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let fwd_to_cli = async {
+                let mut buf = [0u8; 16 * 1024];
+                while let Ok(n) = srv_out.read(&mut buf).await {
+                    if n == 0 || pw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = fwd_to_srv => {}
+                _ = fwd_to_cli => {}
+            }
+        });
+
+        let client = SftpClient::from_stream(cli_stream, SftpOptions::default())
+            .await
+            .unwrap();
+
+        // 1. 0o600 remote file: neither .nekopart before posix-rename nor published target exposes 0o077.
+        let secret_remote = dst_dir.join("secret.txt");
+        std::fs::write(&secret_remote, b"old-secret").unwrap();
+        std::fs::set_permissions(&secret_remote, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let local_src = d.path().join("local-secret.txt");
+        std::fs::write(&local_src, b"new-secret").unwrap();
+        std::fs::set_permissions(&local_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let opts = TransferOptions {
+            conflict: ConflictPolicy::Overwrite,
+            preserve_permissions: false,
+            remote_mode: Some(0o600),
+            keep_partial_on_failure: false,
+            ..TransferOptions::default()
+        };
+        run_transfer(
+            &Place::Local(local_src.clone()),
+            &Place::Remote(
+                client.clone(),
+                RemotePath::from(secret_remote.to_str().unwrap()),
+            ),
+            opts,
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            saw_open_part.load(std::sync::atomic::Ordering::SeqCst),
+            "expected to inspect .nekopart before posix-rename"
+        );
+        assert!(
+            !saw_bad_part_mode.load(std::sync::atomic::Ordering::SeqCst),
+            ".nekopart exposed group/other bits before posix-rename"
+        );
+        let target_mode = std::fs::metadata(&secret_remote)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(target_mode, 0o600, "secret target mode: {target_mode:o}");
+
+        // 2. 0o2644 remote file preserves setgid (0o2000) when filesystem allows it.
+        let sgid_remote = dst_dir.join("sgid.txt");
+        std::fs::write(&sgid_remote, b"old").unwrap();
+        std::fs::set_permissions(&sgid_remote, std::fs::Permissions::from_mode(0o2644)).unwrap();
+        let fs_kept_sgid = (std::fs::metadata(&sgid_remote)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o2000)
+            != 0;
+        let opts_sgid = TransferOptions {
+            conflict: ConflictPolicy::Overwrite,
+            preserve_permissions: false,
+            remote_mode: Some(0o2644),
+            keep_partial_on_failure: false,
+            ..TransferOptions::default()
+        };
+        run_transfer(
+            &Place::Local(local_src),
+            &Place::Remote(
+                client.clone(),
+                RemotePath::from(sgid_remote.to_str().unwrap()),
+            ),
+            opts_sgid,
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        if fs_kept_sgid {
+            let got = std::fs::metadata(&sgid_remote)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(got, 0o2644, "setgid bit must be preserved: {got:o}");
+        }
+
+        drop(client);
+        proxy_task.abort();
     }
 }
