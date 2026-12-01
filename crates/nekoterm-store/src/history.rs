@@ -48,22 +48,22 @@ impl Store {
         self.with_tx(|tx| {
             // Reconnecting moves the entry up: drop the earlier row for the same
             // bookmark, or for the same ad-hoc target.
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM history_connections
                  WHERE (bookmark_id IS NOT NULL AND bookmark_id = ?1) OR (bookmark_id IS NULL AND kind = ?2 AND target = ?3)",
-                params![bookmark_id, kind, target],
-            )?;
+            )?
+            .execute(params![bookmark_id, kind, target])?;
             // A bookmark id that does not exist (ad-hoc or already deleted) is stored as
             // NULL: the column is a foreign key.
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO history_connections(bookmark_id, title, kind, target, connected_at)
                  VALUES ((SELECT id FROM bookmarks WHERE id = ?1), ?2, ?3, ?4, ?5)",
-                params![bookmark_id, title, kind, target, now_ms()],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![bookmark_id, title, kind, target, now_ms()])?;
+            tx.prepare_cached(
                 "DELETE FROM history_connections WHERE seq NOT IN (SELECT seq FROM history_connections ORDER BY seq DESC LIMIT ?1)",
-                [cap],
-            )?;
+            )?
+            .execute([cap])?;
             Ok(())
         })
     }
@@ -71,7 +71,7 @@ impl Store {
     /// Newest first.
     pub fn recent_connections(&self, limit: usize) -> Result<Vec<ConnectionRecord>> {
         self.with_conn(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT seq, bookmark_id, title, kind, target, connected_at FROM history_connections ORDER BY seq DESC LIMIT ?1",
             )?;
             let it = st.query_map([limit as i64], |r| {
@@ -90,7 +90,8 @@ impl Store {
 
     pub fn clear_connection_history(&self) -> Result<()> {
         self.with_conn(|c| {
-            c.execute("DELETE FROM history_connections", [])?;
+            c.prepare_cached("DELETE FROM history_connections")?
+                .execute([])?;
             Ok(())
         })
     }
@@ -112,25 +113,27 @@ impl Store {
         let cap = i64::from(s.history_max_quick_connect);
         self.with_tx(|tx| {
             // Strictly increasing timestamps keep ordering stable within one millisecond.
-            let max: Option<i64> = tx.query_row("SELECT MAX(used_at) FROM history_quick_connect", [], |r| r.get(0))?;
+            let max: Option<i64> = tx
+                .prepare_cached("SELECT MAX(used_at) FROM history_quick_connect")?
+                .query_row([], |r| r.get(0))?;
             let at = now_ms().max(max.map(|m| m + 1).unwrap_or(0));
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO history_quick_connect(text, used_at, use_count) VALUES (?1, ?2, 1)
                  ON CONFLICT(text) DO UPDATE SET used_at = excluded.used_at, use_count = use_count + 1",
-                params![text, at],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![text, at])?;
+            tx.prepare_cached(
                 "DELETE FROM history_quick_connect WHERE text NOT IN
                  (SELECT text FROM history_quick_connect ORDER BY used_at DESC, rowid DESC LIMIT ?1)",
-                [cap],
-            )?;
+            )?
+            .execute([cap])?;
             Ok(())
         })
     }
 
     pub fn recent_quick_connects(&self, limit: usize) -> Result<Vec<QuickConnectEntry>> {
         self.with_conn(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT text, used_at, use_count FROM history_quick_connect ORDER BY used_at DESC, rowid DESC LIMIT ?1",
             )?;
             let it = st.query_map([limit as i64], |r| {
@@ -142,14 +145,16 @@ impl Store {
 
     pub fn remove_quick_connect(&self, text: &str) -> Result<()> {
         self.with_conn(|c| {
-            c.execute("DELETE FROM history_quick_connect WHERE text = ?1", [text])?;
+            c.prepare_cached("DELETE FROM history_quick_connect WHERE text = ?1")?
+                .execute([text])?;
             Ok(())
         })
     }
 
     pub fn clear_quick_connect_history(&self) -> Result<()> {
         self.with_conn(|c| {
-            c.execute("DELETE FROM history_quick_connect", [])?;
+            c.prepare_cached("DELETE FROM history_quick_connect")?
+                .execute([])?;
             Ok(())
         })
     }
