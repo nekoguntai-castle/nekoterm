@@ -100,14 +100,20 @@ pub fn term_settings(
     available: &[String],
 ) -> TermSettings {
     let r = resolve(s, profile, ov).values;
+    let font_ligatures = crate::ligatures::enabled(&r);
+    let mut font = font_for_setting(&r.font_family, available);
+    font.features = crate::ligatures::font_features(font_ligatures);
     TermSettings {
-        font: font_for_setting(&r.font_family, available),
+        font,
         font_size: clamp_font_size(r.font_size),
+        font_ligatures,
         scrollback_lines: r.scrollback_lines,
         cursor_style: r.cursor_style,
         cursor_blink: r.cursor_blink,
         copy_on_select: r.copy_on_select,
         right_click: crate::term_menu::chosen(s),
+        osc52: crate::osc52::chosen(s),
+        notifications: crate::notifications::chosen(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,
@@ -399,5 +405,28 @@ mod tests {
     fn a_tab_with_its_own_theme_is_told_apart_from_the_saved_one() {
         assert_eq!(tab_theme_override("a", "a"), None);
         assert_eq!(tab_theme_override("a", "b").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn font_ligatures_resolve_through_profile_and_disable_features_by_default() {
+        let mut g = AppSettings::default();
+        let t = term_settings(&g, None, &Values::default(), &fonts());
+        assert!(!t.font_ligatures);
+        assert_eq!(t.font.features, crate::ligatures::font_features(false));
+
+        let p = profile("lig", serde_json::json!({"ui.font_ligatures": true}));
+        let tp = term_settings(&g, Some(&p), &Values::default(), &fonts());
+        assert!(tp.font_ligatures);
+        assert_eq!(tp.font.features, crate::ligatures::font_features(true));
+
+        g.extra
+            .insert(crate::osc52::KEY.into(), serde_json::json!("off"));
+        g.extra.insert(
+            crate::notifications::KEY.into(),
+            serde_json::json!("always"),
+        );
+        let tg = term_settings(&g, None, &Values::default(), &fonts());
+        assert_eq!(tg.osc52, crate::osc52::Osc52Mode::Off);
+        assert_eq!(tg.notifications, crate::notifications::NotifyMode::Always);
     }
 }

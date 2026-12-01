@@ -2305,6 +2305,91 @@ impl SettingsDialog {
                 cx,
             ),
         ];
+        let osc52_chosen = crate::osc52::chosen(&self.s);
+        let osc52_seg = |id: &'static str,
+                         label: &'static str,
+                         v: crate::osc52::Osc52Mode,
+                         cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                osc52_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::osc52::KEY,
+                        move |s| {
+                            if v == crate::osc52::Osc52Mode::Write {
+                                s.extra.remove(crate::osc52::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::osc52::KEY.to_string(),
+                                    crate::osc52::serialize(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let osc52_segs: Vec<crate::ui::widgets::Seg> = vec![
+            osc52_seg("osc52-off", "Off", crate::osc52::Osc52Mode::Off, cx),
+            osc52_seg(
+                "osc52-write",
+                "Write only",
+                crate::osc52::Osc52Mode::Write,
+                cx,
+            ),
+        ];
+        let notif_chosen = crate::notifications::chosen(&self.s);
+        let notif_seg = |id: &'static str,
+                         label: &'static str,
+                         v: crate::notifications::NotifyMode,
+                         cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                notif_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::notifications::KEY,
+                        move |s| {
+                            if v == crate::notifications::NotifyMode::Background {
+                                s.extra.remove(crate::notifications::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::notifications::KEY.to_string(),
+                                    crate::notifications::serialize(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let notif_segs: Vec<crate::ui::widgets::Seg> = vec![
+            notif_seg(
+                "notif-off",
+                "Off",
+                crate::notifications::NotifyMode::Off,
+                cx,
+            ),
+            notif_seg(
+                "notif-bg",
+                "Background tabs",
+                crate::notifications::NotifyMode::Background,
+                cx,
+            ),
+            notif_seg(
+                "notif-always",
+                "Always",
+                crate::notifications::NotifyMode::Always,
+                cx,
+            ),
+        ];
         let mut font_col = div()
             .flex()
             .flex_col()
@@ -2355,6 +2440,26 @@ impl SettingsDialog {
             .child(self.setting_row(
                 "font_size",
                 form_row("Font size", None, self.size.clone(), p),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::ligatures::KEY,
+                checkbox(
+                    "font-ligatures",
+                    "Font ligatures",
+                    crate::ligatures::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::ligatures::enabled(&this.s);
+                        this.queue(
+                            crate::ligatures::KEY,
+                            move |s| crate::ligatures::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
                 p,
                 cx,
             ))
@@ -2456,6 +2561,28 @@ impl SettingsDialog {
                     "Right-click",
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::osc52::KEY,
+                form_row_stacked(
+                    "Clipboard access (OSC 52)",
+                    Some("Write only lets programs such as tmux or Neovim copy text to the clipboard without ever letting remote programs read from it".into()),
+                    segmented("osc52-mode", p, osc52_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::notifications::KEY,
+                form_row_stacked(
+                    "Terminal notifications",
+                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
+                    segmented("notifications-mode", p, notif_segs),
                     p,
                 ),
                 p,

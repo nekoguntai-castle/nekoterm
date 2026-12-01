@@ -1042,6 +1042,7 @@ mod tests {
             "theme_id",
             "font_family",
             "font_size",
+            "ui.font_ligatures",
             "cursor_style",
             "cursor_blink",
             "scrollback_lines",

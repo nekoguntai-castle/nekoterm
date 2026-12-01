@@ -1,0 +1,190 @@
+//! OSC 52 clipboard write policy (`ui.osc52`) and bounded, rate-limited pending queue.
+//!
+//! Security model:
+//! - Default is `Write` ("write"): remote/local programs such as `tmux` or Neovim can write text
+//!   to the local clipboard.
+//! - Clipboard reads (`ClipboardLoad`) are ALWAYS refused so remote hosts can never read local
+//!   clipboard secrets.
+//! - Payloads larger than [`MAX_OSC52_BYTES`] (1 MiB) are dropped.
+//! - Rapid floods are rate-limited and only the latest pending write is kept (at most 1 MiB).
+//! - Clipboard contents are never written to logs or `Debug` output.
+
+use nekoterm_store::settings::AppSettings;
+use std::time::{Duration, Instant};
+
+/// Generic settings key for OSC 52 clipboard access.
+pub const KEY: &str = "ui.osc52";
+
+/// Maximum accepted decoded clipboard write payload (1 MiB).
+pub const MAX_OSC52_BYTES: usize = 1024 * 1024;
+
+/// Token bucket burst and refill interval so legitimate rapid yanks work while hostile floods
+/// are throttled.
+const BURST_CAP: u32 = 4;
+const REFILL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Osc52Mode {
+    Off,
+    #[default]
+    Write,
+}
+
+pub fn serialize(m: Osc52Mode) -> &'static str {
+    match m {
+        Osc52Mode::Off => "off",
+        Osc52Mode::Write => "write",
+    }
+}
+
+pub fn parse(s: &str) -> Osc52Mode {
+    match s {
+        "off" => Osc52Mode::Off,
+        _ => Osc52Mode::Write,
+    }
+}
+
+pub fn chosen(s: &AppSettings) -> Osc52Mode {
+    s.extra
+        .get(KEY)
+        .and_then(|v| v.as_str())
+        .map_or(Osc52Mode::Write, parse)
+}
+
+/// Bounded single-slot queue with token-bucket rate limiting for OSC 52 clipboard writes.
+/// Intentionally omits `Debug` on the payload so clipboard contents never appear in logs.
+pub struct ClipboardQueue {
+    pending: Option<String>,
+    tokens: u32,
+    last_refill: Option<Instant>,
+}
+
+impl Default for ClipboardQueue {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            tokens: BURST_CAP,
+            last_refill: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ClipboardQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardQueue")
+            .field("has_pending", &self.pending.is_some())
+            .field("tokens", &self.tokens)
+            .finish()
+    }
+}
+
+impl ClipboardQueue {
+    /// Queue a clipboard write if within [`MAX_OSC52_BYTES`] and allowed by the rate limit.
+    /// Returns `true` if accepted, `false` if dropped.
+    pub fn push_at(&mut self, now: Instant, text: String) -> bool {
+        if text.len() > MAX_OSC52_BYTES {
+            return false;
+        }
+        match self.last_refill {
+            None => self.last_refill = Some(now),
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                let intervals = elapsed.as_millis() / REFILL_INTERVAL.as_millis();
+                if intervals > 0 {
+                    let add = intervals.min(u128::from(BURST_CAP)) as u32;
+                    self.tokens = self.tokens.saturating_add(add).min(BURST_CAP);
+                    self.last_refill = Some(if self.tokens == BURST_CAP {
+                        now
+                    } else {
+                        prev + REFILL_INTERVAL.saturating_mul(add)
+                    });
+                }
+            }
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        self.pending = Some(text);
+        true
+    }
+
+    /// Drain the latest queued write, if any.
+    pub fn take(&mut self) -> Option<String> {
+        self.pending.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn setting_defaults_to_write_and_parses_off() {
+        let mut s = AppSettings::default();
+        assert_eq!(chosen(&s), Osc52Mode::Write);
+        s.extra.insert(KEY.into(), json!("off"));
+        assert_eq!(chosen(&s), Osc52Mode::Off);
+        s.extra.insert(KEY.into(), json!("write"));
+        assert_eq!(chosen(&s), Osc52Mode::Write);
+        // Unknown values fall back safely to default Write (never read).
+        s.extra.insert(KEY.into(), json!("read"));
+        assert_eq!(chosen(&s), Osc52Mode::Write);
+    }
+
+    #[test]
+    fn oversized_payload_is_dropped_without_panic() {
+        let mut q = ClipboardQueue::default();
+        let now = Instant::now();
+        let too_big = "x".repeat(MAX_OSC52_BYTES + 1);
+        assert!(!q.push_at(now, too_big));
+        assert!(q.take().is_none());
+
+        let exact = "x".repeat(MAX_OSC52_BYTES);
+        assert!(q.push_at(now, exact));
+        assert_eq!(q.take().map(|s| s.len()), Some(MAX_OSC52_BYTES));
+    }
+
+    #[test]
+    fn rate_limit_drops_flood_and_keeps_latest() {
+        let mut q = ClipboardQueue::default();
+        let t0 = Instant::now();
+        for i in 0..BURST_CAP {
+            assert!(q.push_at(t0, format!("msg-{i}")));
+        }
+        // Burst exhausted: next write at t0 is dropped, latest kept is msg-3.
+        assert!(!q.push_at(t0, "flood".into()));
+        assert_eq!(q.take().as_deref(), Some("msg-3"));
+
+        // After one refill interval, one write is accepted again.
+        assert!(q.push_at(t0 + REFILL_INTERVAL, "after".into()));
+        assert_eq!(q.take().as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn debug_does_not_leak_clipboard_contents() {
+        let mut q = ClipboardQueue::default();
+        q.push_at(Instant::now(), "TOP_SECRET_CLIPBOARD_TOKEN".into());
+        let dbg = format!("{q:?}");
+        assert!(!dbg.contains("TOP_SECRET_CLIPBOARD_TOKEN"));
+    }
+
+    #[test]
+    fn huge_elapsed_duration_does_not_overflow_refill() {
+        let mut q = ClipboardQueue::default();
+        let t0 = Instant::now();
+        for i in 0..BURST_CAP {
+            assert!(q.push_at(t0, format!("m-{i}")));
+        }
+        assert!(!q.push_at(t0, "dropped".into()));
+
+        // ~63 years: elapsed.as_millis() / 250 exceeds u32::MAX.
+        let t_far = t0 + Duration::from_secs(2_000_000_000);
+        for i in 0..BURST_CAP {
+            assert!(q.push_at(t_far, format!("far-{i}")));
+        }
+        // Burst cap must still hold on subsequent calls immediately after t_far.
+        assert!(!q.push_at(t_far + Duration::from_millis(1), "excess".into()));
+    }
+}

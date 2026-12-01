@@ -606,6 +606,9 @@ mod tests {
             crate::reconnect::AUTO_RECONNECT_KEY,
             crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
             crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            crate::osc52::KEY,
+            crate::notifications::KEY,
+            crate::ligatures::KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }

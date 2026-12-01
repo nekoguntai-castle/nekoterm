@@ -653,6 +653,32 @@ const RIGHT_CLICK: &[Choice] = &[
     },
 ];
 
+const OSC52_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "write",
+        label: "Write only",
+    },
+];
+
+const NOTIFICATION_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "background",
+        label: "Background tabs",
+    },
+    Choice {
+        value: "always",
+        label: "Always",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -906,6 +932,16 @@ static REGISTRY: &[SettingInfo] = &[
     .connection()
     .keywords(&["zoom", "text size", "bigger", "smaller"]),
     row(
+        "ui.font_ligatures",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Terminal),
+        "Font ligatures",
+        "Render programming ligatures (such as -> and !=) when the chosen font supports them. Absent means off",
+    )
+    .profile()
+    .keywords(&["ligature", "ligatures", "calt", "liga", "font", "arrows"]),
+    row(
         "theme_id",
         Kind::Text,
         DefaultValue::Text(DEFAULT_DARK_ID),
@@ -1059,6 +1095,33 @@ static REGISTRY: &[SettingInfo] = &[
         "clipboard",
         "putty",
         "mouse",
+    ]),
+    row(
+        "ui.osc52",
+        Kind::Choice(OSC52_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("write")),
+        Some(Page::Terminal),
+        "Clipboard access (OSC 52)",
+        "Write only lets programs such as tmux or Neovim copy text to the clipboard without ever letting remote programs read from it. Absent means write only",
+    )
+    .keywords(&["osc52", "osc 52", "clipboard", "copy", "yank", "tmux", "neovim", "remote"]),
+    row(
+        "ui.notifications",
+        Kind::Choice(NOTIFICATION_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("background")),
+        Some(Page::Terminal),
+        "Terminal notifications",
+        "Show a toast when a program sends an escape notification (OSC 9, 777 or 99). Background tabs notifies only when the pane is not focused or the window is inactive. Absent means background tabs",
+    )
+    .keywords(&[
+        "notification",
+        "notifications",
+        "toast",
+        "alert",
+        "osc9",
+        "osc777",
+        "osc99",
+        "background",
     ]),
     row(
         "ui.paste_confirm",
@@ -1531,7 +1594,32 @@ mod tests {
         assert_eq!(eff("ui.bg_image_dim"), json!(60));
         assert_eq!(eff("ui.expanded_groups"), json!([]));
         assert_eq!(eff("ui.confirmed_bindings"), json!([]));
+        assert_eq!(eff("ui.osc52"), json!("write"));
+        assert_eq!(eff("ui.notifications"), json!("background"));
+        assert_eq!(eff("ui.font_ligatures"), json!(false));
         assert_eq!(eff("default_shell"), Value::Null);
+    }
+
+    #[test]
+    fn osc52_notifications_and_ligatures_are_registered_on_terminal_page() {
+        let osc = find("ui.osc52").expect("ui.osc52 registered");
+        assert_eq!(osc.page, Some(Page::Terminal));
+        assert!(osc.check_value(&json!("off")));
+        assert!(osc.check_value(&json!("write")));
+        assert!(!osc.check_value(&json!("read")));
+
+        let notif = find("ui.notifications").expect("ui.notifications registered");
+        assert_eq!(notif.page, Some(Page::Terminal));
+        assert!(notif.check_value(&json!("off")));
+        assert!(notif.check_value(&json!("background")));
+        assert!(notif.check_value(&json!("always")));
+        assert!(!notif.check_value(&json!("never")));
+
+        let lig = find("ui.font_ligatures").expect("ui.font_ligatures registered");
+        assert_eq!(lig.page, Some(Page::Terminal));
+        assert!(lig.scopes.contains(&Scope::Profile));
+        assert!(matches!(lig.kind, Kind::Bool));
+        assert_eq!(lig.default.effective_json(), json!(false));
     }
 
     #[test]

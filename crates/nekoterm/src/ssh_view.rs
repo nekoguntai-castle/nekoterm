@@ -634,6 +634,11 @@ pub enum SshEvent {
     Activity {
         bell: bool,
     },
+    /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
+    Notification {
+        title: String,
+        body: String,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -2648,6 +2653,12 @@ impl SshView {
                         }
                         ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                         ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
+                        ViewEvent::Notification { title, body } => {
+                            cx.emit(SshEvent::Notification {
+                                title: title.clone(),
+                                body: body.clone(),
+                            })
+                        }
                     },
                 ));
                 self.term = Some(view);
