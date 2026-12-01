@@ -102,6 +102,8 @@ pub struct Shared {
     gate: crate::streams::gate::InputGate,
     /// True once the current log has stopped on an error and its notice was recorded.
     log_stopped: AtomicBool,
+    /// Monotonic counter bumped whenever the emulator emits `TermEvent::Bell`.
+    pub bell_seq: AtomicU64,
     cols: AtomicU16,
     rows: AtomicU16,
     /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
@@ -162,6 +164,7 @@ impl Shared {
             log_input: AtomicBool::new(false),
             gate: Default::default(),
             log_stopped: AtomicBool::new(false),
+            bell_seq: AtomicU64::new(0),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             activity: AtomicBool::new(false),
@@ -388,10 +391,13 @@ impl EventListener for Listener {
             }
             TermEvent::Bell => {
                 self.shared.bell.store(true, Ordering::SeqCst);
+                self.shared.bell_seq.fetch_add(1, Ordering::SeqCst);
                 self.mark_dirty();
             }
-            // Clipboard access from the shell (OSC 52), cursor blink and
-            // mouse-cursor hints are not acted on yet.
+            TermEvent::CursorBlinkingChange => {
+                self.mark_dirty();
+            }
+            // Clipboard access from the shell (OSC 52) and mouse-cursor hints are not acted on yet.
             _ => {}
         }
     }
@@ -442,6 +448,7 @@ pub struct Terminal {
 pub struct EmuOptions {
     pub scrollback_lines: usize,
     pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
 }
 
 impl Default for EmuOptions {
@@ -449,6 +456,7 @@ impl Default for EmuOptions {
         EmuOptions {
             scrollback_lines: SCROLLBACK_LINES,
             cursor_shape: CursorShape::Block,
+            cursor_blink: false,
         }
     }
 }
@@ -460,7 +468,7 @@ impl EmuOptions {
             scrolling_history: self.scrollback_lines.min(1_000_000),
             default_cursor_style: CursorStyle {
                 shape: self.cursor_shape,
-                blinking: false,
+                blinking: self.cursor_blink,
             },
             ..Config::default()
         }
@@ -2091,5 +2099,47 @@ mod tests {
         r.send("\x1b[?1l");
         settle(&mut r);
         assert!(!r.term.mode().contains(TermMode::APP_CURSOR));
+    }
+
+    #[test]
+    fn bell_event_increments_counter_and_wakes_ui() {
+        let mut r = rig();
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 0);
+        r.send("\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 1);
+        r.send("hi\x07\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn decscusr_overrides_cursor_shape_and_resets_to_default() {
+        let mut r = rig();
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
+        // DECSCUSR 6 = steady beam
+        r.send("\x1b[6 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Beam,
+                blinking: false
+            }
+        );
+        // DECSCUSR 3 = blinking underline
+        r.send("\x1b[3 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Underline,
+                blinking: true
+            }
+        );
+        // DECSCUSR 0 = reset to user default
+        r.send("\x1b[0 q");
+        settle(&mut r);
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
     }
 }

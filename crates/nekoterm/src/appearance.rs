@@ -108,6 +108,7 @@ pub fn term_settings(
         cursor_blink: r.cursor_blink,
         copy_on_select: r.copy_on_select,
         right_click: crate::term_menu::chosen(s),
+        bell: crate::view::bell_chosen(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,

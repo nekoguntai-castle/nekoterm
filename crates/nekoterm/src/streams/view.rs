@@ -54,6 +54,10 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 pub enum StreamEvent {
     /// A right click in the terminal opened its menu (the root draws and runs it).
     ContextMenu(crate::term_menu::MenuRequest),
+    /// The user `Ctrl/Cmd+Click`ed an HTTP(S) link in the terminal.
+    OpenLink(String),
+    /// The emulator emitted `TermEvent::Bell`.
+    Bell,
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -540,6 +544,8 @@ impl StreamView {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
                 ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
                 ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
+                ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
+                ViewEvent::Bell => cx.emit(StreamEvent::Bell),
                 ViewEvent::PasteRequested { text, hidden } => {
                     cx.emit(StreamEvent::PasteRequested {
                         text: text.clone(),

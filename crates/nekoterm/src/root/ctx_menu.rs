@@ -203,7 +203,12 @@ impl Root {
 
     /// Ask before a link from the terminal opens in the browser. The text came from a program or
     /// a server, so the dialog shows the whole address, neutralised.
-    fn confirm_open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_open_link(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(link) = term_menu::parse_link(&url) else {
             return;
         };

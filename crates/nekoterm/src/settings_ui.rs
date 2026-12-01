@@ -2386,6 +2386,44 @@ impl SettingsDialog {
                 cx,
             ),
         ];
+        let bell_chosen = crate::view::bell_chosen(&self.s);
+        let bell_seg = |id: &'static str,
+                        label: &'static str,
+                        v: crate::view::BellMode,
+                        cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                bell_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::view::BELL_KEY,
+                        move |s| {
+                            if v == crate::view::BellMode::Visual {
+                                s.extra.remove(crate::view::BELL_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::view::BELL_KEY.to_string(),
+                                    crate::view::serialize_bell(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let bell_segs: Vec<crate::ui::widgets::Seg> = vec![
+            bell_seg("bell-off", "Off", crate::view::BellMode::Off, cx),
+            bell_seg("bell-visual", "Visual", crate::view::BellMode::Visual, cx),
+            bell_seg(
+                "bell-audible",
+                "Audible",
+                crate::view::BellMode::Audible,
+                cx,
+            ),
+        ];
         let mut font_col = div()
             .flex()
             .flex_col()
@@ -2537,6 +2575,17 @@ impl SettingsDialog {
                     "Right-click",
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                "ui.bell",
+                form_row_stacked(
+                    "Bell",
+                    Some("Visual flashes the pane; Audible plays the system alert sound where supported".into()),
+                    segmented("bell-mode", p, bell_segs),
                     p,
                 ),
                 p,
