@@ -2,8 +2,11 @@
 //! generation counter, selection, type-to-find, number and time formatting. No UI types, no I/O.
 
 use nekoterm_core::ssh::sftp::{DirEntry, FileType};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 /// The most entries one listing keeps. A folder with more is cut here: the first `MAX_LISTED`
@@ -52,18 +55,59 @@ fn is_invisible(c: char) -> bool {
         || (c.is_whitespace() && c != ' ')
 }
 
-/// One drawn unit of a name: what to draw and whether it replaced something.
-fn unit_of(c: char) -> (String, bool) {
-    if c.is_control() {
-        match c as u32 {
-            n @ 0..=0x1f => (format!("\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]), true),
-            0x7f => ("\u{27E6}DEL\u{27E7}".to_string(), true),
-            n => (format!("\u{27E6}U+{n:04X}\u{27E7}"), true),
+/// True when `s` is non-empty, not all plain spaces, has no control or invisible characters,
+/// and has at most `MAX_NAME_CHARS` characters.
+fn is_clean_name(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.is_ascii() {
+        return s.len() <= MAX_NAME_CHARS
+            && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+            && s.bytes().any(|b| b != b' ');
+    }
+    let mut all_space = true;
+    let mut chars = 0usize;
+    for c in s.chars() {
+        chars += 1;
+        if chars > MAX_NAME_CHARS {
+            return false;
         }
+        if c != ' ' {
+            all_space = false;
+        }
+        if c.is_control() || is_invisible(c) {
+            return false;
+        }
+    }
+    !all_space
+}
+
+/// Write one drawn unit for `c` into `buf`, returning `(altered, char_count)`.
+fn push_unit(buf: &mut String, c: char, all_space: bool) -> (bool, usize) {
+    if all_space {
+        buf.push_str("\u{27E6}U+0020\u{27E7}");
+        return (true, 8);
+    }
+    if c.is_control() {
+        let start = buf.len();
+        match c as u32 {
+            n @ 0..=0x1f => {
+                let _ = write!(buf, "\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]);
+            }
+            0x7f => buf.push_str("\u{27E6}DEL\u{27E7}"),
+            n => {
+                let _ = write!(buf, "\u{27E6}U+{n:04X}\u{27E7}");
+            }
+        }
+        (true, buf[start..].chars().count())
     } else if is_invisible(c) {
-        (format!("\u{27E6}U+{:04X}\u{27E7}", c as u32), true)
+        let start = buf.len();
+        let _ = write!(buf, "\u{27E6}U+{:04X}\u{27E7}", c as u32);
+        (true, buf[start..].chars().count())
     } else {
-        (c.to_string(), false)
+        buf.push(c);
+        (false, 1)
     }
 }
 
@@ -78,9 +122,49 @@ fn unit_of(c: char) -> (String, bool) {
 ///   `…` between and the length after it, so names that agree in their first 255 characters
 ///   still read differently.
 pub fn safe_name(raw: &[u8]) -> SafeName {
-    let mut units: Vec<String> = Vec::new();
+    if raw.is_empty() {
+        return SafeName {
+            text: String::new(),
+            altered: false,
+        };
+    }
+    if let Ok(s) = std::str::from_utf8(raw)
+        && is_clean_name(s)
+    {
+        return SafeName {
+            text: s.to_string(),
+            altered: false,
+        };
+    }
+
+    // Slow path: escape invalid UTF-8 / control / invisible chars or elide > MAX_NAME_CHARS into
+    // a single pre-sized buffer. A small stack ring remembers the last ELIDE_TAIL unit lengths so
+    // middle elision never splits an escape unit and needs zero per-character String allocations.
+    const TAIL_RING: usize = ELIDE_TAIL + 1;
+    let all_space = raw.iter().all(|&b| b == b' ');
+    let mut buf = String::with_capacity(raw.len());
     let mut altered = false;
-    let mut all_space = !raw.is_empty();
+    let mut total_chars = 0usize;
+    let mut head_chars = 0usize;
+    let mut head_bytes = 0usize;
+    let mut head_done = false;
+    let mut tail_ring = [(0u8, 0u8); TAIL_RING];
+    let mut ring_pos = 0usize;
+
+    let mut record = |u_bytes: usize, u_chars: usize| {
+        total_chars += u_chars;
+        if !head_done {
+            if head_chars + u_chars <= ELIDE_HEAD {
+                head_chars += u_chars;
+                head_bytes += u_bytes;
+            } else {
+                head_done = true;
+            }
+        }
+        tail_ring[ring_pos % TAIL_RING] = (u_bytes as u8, u_chars as u8);
+        ring_pos += 1;
+    };
+
     let mut rest = raw;
     while !rest.is_empty() {
         let (good, bad_len) = match std::str::from_utf8(rest) {
@@ -92,53 +176,42 @@ pub fn safe_name(raw: &[u8]) -> SafeName {
             }
         };
         for c in good.chars() {
-            if c != ' ' {
-                all_space = false;
-            }
-            let (u, changed) = unit_of(c);
+            let before = buf.len();
+            let (changed, u_chars) = push_unit(&mut buf, c, all_space);
             altered |= changed;
-            units.push(u);
+            record(buf.len() - before, u_chars);
         }
         if bad_len == 0 {
             break;
         }
         let consumed = good.len();
         for b in &rest[consumed..consumed + bad_len] {
-            all_space = false;
             altered = true;
-            units.push(format!("\\x{b:02X}"));
+            let before = buf.len();
+            let _ = write!(buf, "\\x{b:02X}");
+            record(buf.len() - before, 4);
         }
         rest = &rest[consumed + bad_len..];
     }
-    if all_space {
-        // Nothing to see: draw what is there.
-        altered = true;
-        for u in &mut units {
-            *u = "\u{27E6}U+0020\u{27E7}".to_string();
-        }
-    }
-    let chars: usize = units.iter().map(|u| u.chars().count()).sum();
-    let text = if chars <= MAX_NAME_CHARS {
-        units.concat()
+
+    let text = if total_chars <= MAX_NAME_CHARS {
+        buf
     } else {
         altered = true;
-        let take = |it: &mut dyn Iterator<Item = &String>, budget: usize| -> Vec<String> {
-            let mut got = Vec::new();
-            let mut used = 0;
-            for u in it {
-                let l = u.chars().count();
-                if used + l > budget {
-                    break;
-                }
-                used += l;
-                got.push(u.clone());
+        let mut tail_chars = 0usize;
+        let mut tail_bytes = 0usize;
+        let recent = ring_pos.min(TAIL_RING);
+        for k in 1..=recent {
+            let (ub, uc) = tail_ring[(ring_pos - k) % TAIL_RING];
+            if tail_chars + usize::from(uc) > ELIDE_TAIL {
+                break;
             }
-            got
-        };
-        let head = take(&mut units.iter(), ELIDE_HEAD).concat();
-        let mut tail = take(&mut units.iter().rev(), ELIDE_TAIL);
-        tail.reverse();
-        format!("{head}\u{2026}{} ({chars} characters)", tail.concat())
+            tail_chars += usize::from(uc);
+            tail_bytes += usize::from(ub);
+        }
+        let head = &buf[..head_bytes];
+        let tail = &buf[buf.len() - tail_bytes..];
+        format!("{head}\u{2026}{tail} ({total_chars} characters)")
     };
     SafeName { text, altered }
 }
@@ -150,13 +223,31 @@ pub fn safe_text(raw: &[u8]) -> String {
 
 // ------------------------------------------------------------------ entries and sorting
 
+/// Return the lower-cased form of `s` only when it differs from `s`.
+fn fold_if_different(s: &str) -> Option<Box<str>> {
+    if s.is_ascii() {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Some(s.to_ascii_lowercase().into_boxed_str())
+        } else {
+            None
+        }
+    } else {
+        let low = s.to_lowercase();
+        if low == s {
+            None
+        } else {
+            Some(low.into_boxed_str())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     /// The real name, bytes as the server sent them. Every operation uses these.
-    pub raw: Vec<u8>,
-    pub shown: String,
-    /// Lower-cased `shown`, for sorting and type-to-find.
-    pub fold: String,
+    pub raw: Box<[u8]>,
+    shown: Option<Box<str>>,
+    /// Lower-cased `shown`, when it differs from `shown`.
+    fold: Option<Box<str>>,
     pub altered: bool,
     pub kind: FileType,
     pub size: Option<u64>,
@@ -168,7 +259,7 @@ pub struct FileEntry {
 impl FileEntry {
     pub fn from_dir_entry(e: &DirEntry) -> FileEntry {
         FileEntry::new(
-            e.name.as_bytes().to_vec(),
+            e.name.as_bytes(),
             e.file_type(),
             e.attrs.size,
             e.attrs.mtime,
@@ -177,24 +268,54 @@ impl FileEntry {
     }
 
     pub fn new(
-        raw: Vec<u8>,
+        raw: impl Into<Box<[u8]>>,
         kind: FileType,
         size: Option<u64>,
         mtime: Option<u32>,
         mode: Option<u32>,
     ) -> FileEntry {
-        let s = safe_name(&raw);
+        let raw: Box<[u8]> = raw.into();
+        let hidden = raw.first() == Some(&b'.');
+        let (shown, altered, clean_utf8) = if raw.is_empty() {
+            (None, false, Some(""))
+        } else if let Ok(s) = std::str::from_utf8(&raw)
+            && is_clean_name(s)
+        {
+            (None, false, Some(s))
+        } else {
+            let s = safe_name(&raw);
+            if !s.altered {
+                (None, false, None)
+            } else {
+                (Some(s.text.into_boxed_str()), true, None)
+            }
+        };
+        let shown_str = shown
+            .as_deref()
+            .or(clean_utf8)
+            .unwrap_or_else(|| std::str::from_utf8(&raw).unwrap_or(""));
+        let fold = fold_if_different(shown_str);
         FileEntry {
-            hidden: raw.first() == Some(&b'.'),
-            fold: s.text.to_lowercase(),
-            shown: s.text,
-            altered: s.altered,
             raw,
+            shown,
+            fold,
+            altered,
             kind,
             size,
             mtime,
             mode,
+            hidden,
         }
+    }
+
+    pub fn shown(&self) -> &str {
+        self.shown
+            .as_deref()
+            .unwrap_or_else(|| std::str::from_utf8(&self.raw).unwrap_or(""))
+    }
+
+    pub fn fold(&self) -> &str {
+        self.fold.as_deref().unwrap_or_else(|| self.shown())
     }
 
     pub fn is_dir(&self) -> bool {
@@ -250,7 +371,7 @@ pub fn compare(a: &FileEntry, b: &FileEntry, spec: SortSpec) -> Ordering {
         (false, true) => return Ordering::Greater,
         _ => {}
     }
-    let by_name = || a.fold.cmp(&b.fold).then_with(|| a.raw.cmp(&b.raw));
+    let by_name = || a.fold().cmp(b.fold()).then_with(|| a.raw.cmp(&b.raw));
     let primary = match spec.key {
         SortKey::Name => by_name(),
         SortKey::Size => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
@@ -265,6 +386,8 @@ pub fn compare(a: &FileEntry, b: &FileEntry, spec: SortSpec) -> Ordering {
 }
 
 // ------------------------------------------------------------------ listing
+
+static NEXT_LISTING_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
@@ -281,7 +404,10 @@ pub enum LoadState {
 /// listing of a folder the user already left cannot overwrite the one they are looking at.
 #[derive(Debug)]
 pub struct Listing {
+    id: u64,
     generation: u64,
+    /// Monotonic counter bumped whenever `entries`, `order`, `show_hidden`, or `filter` changes.
+    revision: u64,
     entries: Vec<FileEntry>,
     /// A refresh keeps showing `entries` and collects here until the listing is complete.
     incoming: Option<Vec<FileEntry>>,
@@ -305,7 +431,9 @@ pub struct Listing {
 impl Default for Listing {
     fn default() -> Self {
         Listing {
+            id: NEXT_LISTING_ID.fetch_add(1, AtomicOrdering::Relaxed),
             generation: 0,
+            revision: 0,
             entries: Vec::new(),
             incoming: None,
             order: Vec::new(),
@@ -342,6 +470,8 @@ impl Listing {
             self.incoming = None;
             self.entries.clear();
             self.order.clear();
+            self.hidden_total = 0;
+            self.revision += 1;
         }
         self.generation
     }
@@ -361,17 +491,20 @@ impl Listing {
             return false;
         }
         self.received += batch.len();
+        let live = self.incoming.is_none();
         let target = match self.incoming.as_mut() {
             Some(v) => v,
             None => &mut self.entries,
         };
-        let room = MAX_LISTED.saturating_sub(target.len());
+        let old_len = target.len();
+        let room = MAX_LISTED.saturating_sub(old_len);
         if batch.len() > room {
             self.capped = true;
         }
         target.extend(batch.into_iter().take(room));
-        if self.incoming.is_none() {
-            self.rebuild();
+        let new_len = target.len();
+        if live && new_len > old_len {
+            self.merge_range(old_len..new_len);
         }
         true
     }
@@ -413,12 +546,12 @@ impl Listing {
         if gn != self.generation || self.state != LoadState::Loading {
             return false;
         }
-        if let Some(v) = self.incoming.take() {
-            self.entries = v;
-        }
         self.rejected = rejected;
         self.state = LoadState::Done;
-        self.rebuild();
+        if let Some(v) = self.incoming.take() {
+            self.entries = v;
+            self.rebuild();
+        }
         true
     }
 
@@ -472,17 +605,56 @@ impl Listing {
         self.show_hidden
     }
 
+    fn merge_range(&mut self, range: std::ops::Range<usize>) {
+        let hidden = self.show_hidden;
+        let filter = self.filter.as_str();
+        self.hidden_total += self.entries[range.clone()]
+            .iter()
+            .filter(|e| e.hidden)
+            .count();
+        let mut added: Vec<usize> = range
+            .filter(|&i| hidden || !self.entries[i].hidden)
+            .filter(|&i| filter.is_empty() || self.entries[i].fold().contains(filter))
+            .collect();
+        if !added.is_empty() {
+            let (es, sort) = (&self.entries, self.sort);
+            added.sort_by(|a, b| compare(&es[*a], &es[*b], sort));
+            if self.order.is_empty() {
+                self.order = added;
+            } else {
+                let mut merged = Vec::with_capacity(self.order.len() + added.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.order.len() && j < added.len() {
+                    let a = self.order[i];
+                    let b = added[j];
+                    if compare(&es[a], &es[b], sort) != Ordering::Greater {
+                        merged.push(a);
+                        i += 1;
+                    } else {
+                        merged.push(b);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&self.order[i..]);
+                merged.extend_from_slice(&added[j..]);
+                self.order = merged;
+            }
+        }
+        self.revision += 1;
+    }
+
     fn rebuild(&mut self) {
         let hidden = self.show_hidden;
         let filter = self.filter.as_str();
         self.hidden_total = self.entries.iter().filter(|e| e.hidden).count();
         let mut o: Vec<usize> = (0..self.entries.len())
             .filter(|i| hidden || !self.entries[*i].hidden)
-            .filter(|i| filter.is_empty() || self.entries[*i].fold.contains(filter))
+            .filter(|i| filter.is_empty() || self.entries[*i].fold().contains(filter))
             .collect();
         let (es, sort) = (&self.entries, self.sort);
         o.sort_by(|a, b| compare(&es[*a], &es[*b], sort));
         self.order = o;
+        self.revision += 1;
     }
 
     /// How many rows are drawn.
@@ -504,16 +676,12 @@ impl Listing {
     }
 
     pub fn row_of(&self, name: &[u8]) -> Option<usize> {
-        (0..self.order.len()).find(|r| self.at(*r).is_some_and(|e| e.raw == name))
-    }
-
-    pub fn find(&self, name: &[u8]) -> Option<&FileEntry> {
-        self.entries.iter().find(|e| e.raw == name)
+        (0..self.order.len()).find(|r| self.at(*r).is_some_and(|e| e.raw.as_ref() == name))
     }
 
     /// Every name of the listing, hidden ones included, for one pass of look-ups.
     pub fn names(&self) -> HashSet<&[u8]> {
-        self.entries.iter().map(|e| e.raw.as_slice()).collect()
+        self.entries.iter().map(|e| e.raw.as_ref()).collect()
     }
 }
 
@@ -533,13 +701,20 @@ pub struct Selection {
     names: HashSet<Vec<u8>>,
     anchor: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
+    /// Cached `(listing_id, listing_revision, count)` for O(1) `visible_count`.
+    visible_cache: Cell<Option<(u64, u64, usize)>>,
 }
 
 impl Selection {
+    fn invalidate_cache(&self) {
+        self.visible_cache.set(None);
+    }
+
     pub fn clear(&mut self) {
         self.names.clear();
         self.anchor = None;
         self.cursor = None;
+        self.invalidate_cache();
     }
 
     pub fn is_selected(&self, name: &[u8]) -> bool {
@@ -563,7 +738,7 @@ impl Selection {
     /// anchor to it.
     pub fn click(&mut self, row: usize, m: Mods, list: &Listing) {
         let Some(e) = list.at(row) else { return };
-        let name = e.raw.clone();
+        let name = e.raw.to_vec();
         match m {
             Mods::None => {
                 self.names.clear();
@@ -579,6 +754,7 @@ impl Selection {
             Mods::Shift => self.range_to(row, list),
         }
         self.cursor = Some(name);
+        self.invalidate_cache();
     }
 
     fn range_to(&mut self, row: usize, list: &Listing) {
@@ -591,20 +767,21 @@ impl Selection {
         self.names.clear();
         for r in a..=b {
             if let Some(e) = list.at(r) {
-                self.names.insert(e.raw.clone());
+                self.names.insert(e.raw.to_vec());
             }
         }
         if self.anchor.is_none()
             && let Some(e) = list.at(from)
         {
-            self.anchor = Some(e.raw.clone());
+            self.anchor = Some(e.raw.to_vec());
         }
+        self.invalidate_cache();
     }
 
     /// The keyboard moved the cursor to `row`: plain selects only it, Shift extends the range.
     pub fn move_to(&mut self, row: usize, extend: bool, list: &Listing) {
         let Some(e) = list.at(row) else { return };
-        let name = e.raw.clone();
+        let name = e.raw.to_vec();
         if extend {
             if self.anchor.is_none() {
                 self.anchor = self.cursor.clone().or_else(|| Some(name.clone()));
@@ -616,15 +793,17 @@ impl Selection {
             self.anchor = Some(name.clone());
         }
         self.cursor = Some(name);
+        self.invalidate_cache();
     }
 
     pub fn select_all(&mut self, list: &Listing) {
         self.names.clear();
         for r in 0..list.len() {
             if let Some(e) = list.at(r) {
-                self.names.insert(e.raw.clone());
+                self.names.insert(e.raw.to_vec());
             }
         }
+        self.invalidate_cache();
     }
 
     /// Forget what a new listing no longer has (called when a listing is complete).
@@ -639,6 +818,7 @@ impl Selection {
         if self.cursor.as_deref().is_some_and(|n| !have.contains(n)) {
             self.cursor = None;
         }
+        self.invalidate_cache();
     }
 
     /// How many selected items are drawn (a hidden item that stayed selected is not counted: it
@@ -647,19 +827,43 @@ impl Selection {
         if self.names.is_empty() {
             return 0;
         }
-        (0..list.len())
-            .filter_map(|r| list.at(r))
-            .filter(|e| self.names.contains(&e.raw))
-            .count()
+        if let Some((list_id, rev, count)) = self.visible_cache.get()
+            && list_id == list.id
+            && rev == list.revision
+        {
+            return count;
+        }
+        let count = list
+            .order
+            .iter()
+            .filter_map(|&i| list.entries.get(i))
+            .filter(|e| self.names.contains(e.raw.as_ref()))
+            .count();
+        self.visible_cache
+            .set(Some((list.id, list.revision, count)));
+        count
+    }
+
+    /// Selected entries in drawn order. Hidden entries that stayed selected are not drawn and are
+    /// not operated on: an operation affects what the user can see.
+    pub fn entries_in_order<'a>(&self, list: &'a Listing) -> Vec<&'a FileEntry> {
+        if self.names.is_empty() {
+            return Vec::new();
+        }
+        list.order
+            .iter()
+            .filter_map(|&i| list.entries.get(i))
+            .filter(|e| self.names.contains(e.raw.as_ref()))
+            .collect()
     }
 
     /// Selected names in drawn order. Hidden entries that stayed selected are not drawn and are
     /// not operated on: an operation affects what the user can see.
+    #[cfg(test)]
     pub fn names_in_order(&self, list: &Listing) -> Vec<Vec<u8>> {
-        (0..list.len())
-            .filter_map(|r| list.at(r))
-            .filter(|e| self.names.contains(&e.raw))
-            .map(|e| e.raw.clone())
+        self.entries_in_order(list)
+            .into_iter()
+            .map(|e| e.raw.to_vec())
             .collect()
     }
 }
@@ -1024,7 +1228,7 @@ mod tests {
         assert_eq!(l.len(), 2);
         let shown: Vec<&str> = (0..l.len())
             .filter_map(|i| l.at(i))
-            .map(|e| e.shown.as_str())
+            .map(|e| e.shown())
             .collect();
         assert!(
             shown.contains(&"Report.txt") && shown.contains(&"REPORT-2.csv"),
@@ -1085,7 +1289,7 @@ mod tests {
 
     fn names(l: &Listing) -> Vec<String> {
         (0..l.len())
-            .map(|r| l.at(r).map(|e| e.shown.clone()).unwrap_or_default())
+            .map(|r| l.at(r).map(|e| e.shown().to_string()).unwrap_or_default())
             .collect()
     }
 
@@ -1523,7 +1727,7 @@ mod tests {
             l.finish(g, 0);
             l
         };
-        let at = |r: usize| l.at(r).map(|e| e.fold.as_str());
+        let at = |r: usize| l.at(r).map(FileEntry::fold);
         let t0 = Instant::now();
         let mut tf = TypeFind::default();
         tf.push('b', t0);
@@ -1668,5 +1872,345 @@ mod tests {
         assert_eq!(c[2].1, b"/srv/a\x1bb");
         assert!(!c[2].0.contains('\x1b'));
         assert_eq!(breadcrumbs(b"/").len(), 1);
+    }
+
+    /// Reference model of `safe_name` (one unit per character/byte) to verify fast and slow paths.
+    fn reference_safe_name(raw: &[u8]) -> SafeName {
+        let unit_of = |c: char| -> (String, bool) {
+            if c.is_control() {
+                match c as u32 {
+                    n @ 0..=0x1f => (format!("\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]), true),
+                    0x7f => ("\u{27E6}DEL\u{27E7}".to_string(), true),
+                    n => (format!("\u{27E6}U+{n:04X}\u{27E7}"), true),
+                }
+            } else if is_invisible(c) {
+                (format!("\u{27E6}U+{:04X}\u{27E7}", c as u32), true)
+            } else {
+                (c.to_string(), false)
+            }
+        };
+        let mut units: Vec<String> = Vec::new();
+        let mut altered = false;
+        let mut all_space = !raw.is_empty();
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let (good, bad_len) = match std::str::from_utf8(rest) {
+                Ok(s) => (s, 0),
+                Err(e) => {
+                    let (ok, tail) = rest.split_at(e.valid_up_to());
+                    let n = e.error_len().unwrap_or(tail.len());
+                    (std::str::from_utf8(ok).unwrap_or(""), n)
+                }
+            };
+            for c in good.chars() {
+                if c != ' ' {
+                    all_space = false;
+                }
+                let (u, changed) = unit_of(c);
+                altered |= changed;
+                units.push(u);
+            }
+            if bad_len == 0 {
+                break;
+            }
+            let consumed = good.len();
+            for b in &rest[consumed..consumed + bad_len] {
+                all_space = false;
+                altered = true;
+                units.push(format!("\\x{b:02X}"));
+            }
+            rest = &rest[consumed + bad_len..];
+        }
+        if all_space {
+            altered = true;
+            for u in &mut units {
+                *u = "\u{27E6}U+0020\u{27E7}".to_string();
+            }
+        }
+        let chars: usize = units.iter().map(|u| u.chars().count()).sum();
+        let text = if chars <= MAX_NAME_CHARS {
+            units.concat()
+        } else {
+            altered = true;
+            let take = |it: &mut dyn Iterator<Item = &String>, budget: usize| -> Vec<String> {
+                let mut got = Vec::new();
+                let mut used = 0;
+                for u in it {
+                    let l = u.chars().count();
+                    if used + l > budget {
+                        break;
+                    }
+                    used += l;
+                    got.push(u.clone());
+                }
+                got
+            };
+            let head = take(&mut units.iter(), ELIDE_HEAD).concat();
+            let mut tail = take(&mut units.iter().rev(), ELIDE_TAIL);
+            tail.reverse();
+            format!("{head}\u{2026}{} ({chars} characters)", tail.concat())
+        };
+        SafeName { text, altered }
+    }
+
+    #[test]
+    fn safe_name_fast_path_matches_slow_path_across_edge_cases() {
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"plain-file.txt".to_vec(),
+            b"UPPER_case 123.tar.gz".to_vec(),
+            b" ".to_vec(),
+            b"   ".to_vec(),
+            b" ".repeat(40),
+            b" ".repeat(MAX_NAME_CHARS),
+            b" ".repeat(MAX_NAME_CHARS + 1),
+            b"a\x00b\x1bc\x7fd\xc2\x85e".to_vec(),
+            b"\xff\xfe\xfd".to_vec(),
+            b"caf\xe9-\x80-\xe2\x82".to_vec(),
+            "caf\u{e9}-\u{65e5}\u{672c}-\u{1F600}.txt"
+                .as_bytes()
+                .to_vec(),
+            "a\u{202E}b\u{200B}c\u{00A0}d\u{E0041}e".as_bytes().to_vec(),
+            "x".repeat(MAX_NAME_CHARS).into_bytes(),
+            "x".repeat(MAX_NAME_CHARS + 1).into_bytes(),
+            "\u{00E9}".repeat(MAX_NAME_CHARS).into_bytes(),
+            "\u{00E9}".repeat(MAX_NAME_CHARS + 1).into_bytes(),
+        ];
+        // Escape units landing right across ELIDE_HEAD (160) and ELIDE_TAIL (80) boundaries.
+        let mut head_boundary = "a".repeat(158);
+        head_boundary.push('\x1b'); // 5 chars: 158 + 5 > 160, stops before escape
+        head_boundary.push_str(&"b".repeat(120));
+        cases.push(head_boundary.into_bytes());
+
+        let mut tail_boundary = "a".repeat(200);
+        tail_boundary.push('\x1b'); // 5 chars
+        tail_boundary.push_str(&"b".repeat(78)); // 78 + 5 > 80, stops after b's
+        cases.push(tail_boundary.into_bytes());
+
+        let mut tail_exact = "a".repeat(200);
+        tail_exact.push('\x1b'); // 5 chars
+        tail_exact.push_str(&"b".repeat(75)); // 75 + 5 == 80
+        cases.push(tail_exact.into_bytes());
+
+        let mut non_utf8_long = vec![b'z'; 159];
+        non_utf8_long.push(0xFF); // 4 chars: 159 + 4 > 160
+        non_utf8_long.extend(vec![b'm'; 100]);
+        non_utf8_long.push(0xFE);
+        non_utf8_long.extend(vec![b'q'; 76]); // 76 + 4 == 80
+        cases.push(non_utf8_long);
+
+        for raw in cases {
+            assert_eq!(safe_name(&raw), reference_safe_name(&raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn safe_name_handles_large_all_control_character_name() {
+        let raw = vec![0x1b; 4096];
+        let got = safe_name(&raw);
+        assert!(got.altered);
+        let unit = "\u{27E6}ESC\u{27E7}";
+        let expected_head = unit.repeat(ELIDE_HEAD / 5);
+        let expected_tail = unit.repeat(ELIDE_TAIL / 5);
+        assert_eq!(
+            got.text,
+            format!("{expected_head}\u{2026}{expected_tail} (20480 characters)")
+        );
+    }
+
+    #[test]
+    fn file_entry_compact_shown_and_fold_preserve_semantics() {
+        let lower = FileEntry::new(b"readme.md".to_vec(), FileType::File, Some(1), None, None);
+        assert_eq!(lower.shown(), "readme.md");
+        assert_eq!(lower.fold(), "readme.md");
+        assert!(!lower.altered);
+
+        let upper = FileEntry::new(b"Report.TXT".to_vec(), FileType::File, Some(1), None, None);
+        assert_eq!(upper.shown(), "Report.TXT");
+        assert_eq!(upper.fold(), "report.txt");
+        assert!(!upper.altered);
+
+        let unicode_lower = FileEntry::new(
+            "caf\u{e9}-\u{65e5}.txt".as_bytes(),
+            FileType::File,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(unicode_lower.shown(), "caf\u{e9}-\u{65e5}.txt");
+        assert_eq!(unicode_lower.fold(), "caf\u{e9}-\u{65e5}.txt");
+        assert!(!unicode_lower.altered);
+
+        let unicode_title = FileEntry::new(
+            "CAF\u{c9}-\u{01C5}.txt".as_bytes(),
+            FileType::File,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(unicode_title.shown(), "CAF\u{c9}-\u{01C5}.txt");
+        assert_eq!(unicode_title.fold(), "caf\u{e9}-\u{01C6}.txt");
+        assert!(!unicode_title.altered);
+
+        let escaped = FileEntry::new(
+            b"a\x1b[31mB\xfe".as_slice(),
+            FileType::File,
+            None,
+            None,
+            None,
+        );
+        assert!(escaped.altered);
+        assert_eq!(escaped.shown(), "a\u{27E6}ESC\u{27E7}[31mB\\xFE");
+        assert_eq!(escaped.fold(), "a\u{27E6}esc\u{27E7}[31mb\\xfe");
+
+        let empty = FileEntry::new(b"".as_slice(), FileType::File, None, None, None);
+        assert_eq!(empty.shown(), "");
+        assert_eq!(empty.fold(), "");
+        assert!(!empty.altered);
+    }
+
+    #[test]
+    fn selection_visible_count_cache_invalidates_across_mutations_and_listings() {
+        let mut l = Listing::default();
+        let g = l.begin(false);
+        l.batch(
+            g,
+            vec![
+                e(".dot", FileType::File, 1, 1),
+                e("alpha", FileType::File, 1, 1),
+                e("beta", FileType::File, 1, 1),
+                e("gamma", FileType::File, 1, 1),
+            ],
+        );
+        l.finish(g, 0);
+
+        let mut s = Selection::default();
+        assert_eq!(s.visible_count(&l), 0);
+
+        s.click(0, Mods::None, &l); // alpha
+        assert_eq!(s.visible_count(&l), 1);
+        assert_eq!(s.visible_count(&l), 1); // cached hit
+
+        s.click(2, Mods::Ctrl, &l); // alpha, gamma
+        assert_eq!(s.visible_count(&l), 2);
+        let ordered: Vec<&[u8]> = s
+            .entries_in_order(&l)
+            .into_iter()
+            .map(|x| x.raw.as_ref())
+            .collect();
+        assert_eq!(ordered, vec![b"alpha".as_slice(), b"gamma".as_slice()]);
+
+        // Filter hides gamma -> visible_count drops via Listing revision bump.
+        l.set_filter("al");
+        assert_eq!(s.visible_count(&l), 1);
+        l.set_filter("");
+        assert_eq!(s.visible_count(&l), 2);
+
+        // Select all with hidden shown, then hide dot files.
+        l.set_show_hidden(true);
+        s.select_all(&l);
+        assert_eq!(s.visible_count(&l), 4);
+        l.set_show_hidden(false);
+        assert_eq!(s.visible_count(&l), 3);
+
+        // Streaming batch into live listing updates visible_count when a selected name arrives.
+        let g2 = l.begin(false);
+        assert_eq!(s.visible_count(&l), 0);
+        l.batch(g2, vec![e("alpha", FileType::File, 1, 1)]);
+        assert_eq!(s.visible_count(&l), 1);
+        l.finish(g2, 0);
+
+        // Distinct Listing instance must never hit stale cache from `l`.
+        let mut other = Listing::default();
+        let g3 = other.begin(false);
+        other.batch(
+            g3,
+            vec![
+                e("alpha", FileType::File, 1, 1),
+                e("beta", FileType::File, 1, 1),
+            ],
+        );
+        other.finish(g3, 0);
+        assert_eq!(s.visible_count(&other), 2);
+
+        s.prune(&l);
+        assert_eq!(s.visible_count(&l), 1);
+        s.clear();
+        assert_eq!(s.visible_count(&l), 0);
+    }
+
+    #[test]
+    fn incremental_batch_merge_matches_full_rebuild_order() {
+        let sample = vec![
+            e("z.txt", FileType::File, 10, 50),
+            e(".hidden", FileType::File, 5, 100),
+            e("dir_b", FileType::Dir, 0, 20),
+            e("Alpha.txt", FileType::File, 100, 10),
+            e("dir_a", FileType::Dir, 0, 30),
+            e("beta.txt", FileType::File, 10, 50),
+            e("dup.txt", FileType::File, 1, 1),
+            e(".dir_h", FileType::Dir, 0, 5),
+            e("dup.txt", FileType::File, 1, 1),
+            e("gamma.log", FileType::File, 500, 5),
+            e("delta.txt", FileType::File, 50, 99),
+        ];
+
+        let sorts = [
+            SortSpec {
+                key: SortKey::Name,
+                descending: false,
+            },
+            SortSpec {
+                key: SortKey::Name,
+                descending: true,
+            },
+            SortSpec {
+                key: SortKey::Size,
+                descending: false,
+            },
+            SortSpec {
+                key: SortKey::Size,
+                descending: true,
+            },
+            SortSpec {
+                key: SortKey::Time,
+                descending: false,
+            },
+            SortSpec {
+                key: SortKey::Time,
+                descending: true,
+            },
+        ];
+
+        for sort in sorts {
+            for show_hidden in [false, true] {
+                for filter in ["", "a", "txt"] {
+                    let mut streamed = Listing::default();
+                    streamed.set_sort(sort);
+                    streamed.set_show_hidden(show_hidden);
+                    streamed.set_filter(filter);
+                    let g = streamed.begin(false);
+                    for chunk in sample.chunks(2) {
+                        assert!(streamed.batch(g, chunk.to_vec()));
+                    }
+
+                    let mut full = Listing::default();
+                    full.set_sort(sort);
+                    full.set_show_hidden(show_hidden);
+                    full.set_filter(filter);
+                    let g2 = full.begin(true);
+                    assert!(full.batch(g2, sample.clone()));
+                    assert!(full.finish(g2, 0));
+
+                    assert_eq!(
+                        names(&streamed),
+                        names(&full),
+                        "sort={sort:?} hidden={show_hidden} filter={filter:?}"
+                    );
+                    assert_eq!(streamed.hidden_count(), full.hidden_count());
+                }
+            }
+        }
     }
 }
