@@ -102,6 +102,7 @@ pub fn bookmark_env(index: &HashMap<String, NodeInfo>, id: &str) -> Option<Bookm
 /// The colour of the small dot beside a bookmark: the colour of its tab's bar (the label that
 /// applies, else the user's colour for it, else the colour derived from its id). None for a local
 /// shell without a label, which has no bar either. `labels` is every known label.
+#[cfg(test)]
 pub fn dot_color(
     labels: &[nekoterm_store::env_label::EnvLabel],
     env: &BookmarkEnv,
@@ -128,65 +129,139 @@ pub fn dot_color(
     m.is_shown().then_some(m.color)
 }
 
+/// Both the environment label and the tab colour a profile (else the global setting) gives,
+/// resolved with a single `pick_profile` scan and returned as borrowed slices.
+pub fn profile_env_for<'a>(
+    s: &'a nekoterm_store::settings::AppSettings,
+    profiles: &'a [nekoterm_store::profiles::Profile],
+    bookmark_profile: Option<&str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    use nekoterm_store::env_label::{PROFILE_KEY, valid_ref};
+    let ok = |v: Option<&'a serde_json::Value>| v.and_then(|v| v.as_str()).filter(|t| valid_ref(t));
+    let profile = crate::appearance::pick_profile(
+        profiles,
+        bookmark_profile,
+        s.default_profile_id.as_deref(),
+    );
+    let label = profile
+        .and_then(|p| ok(p.values.get(PROFILE_KEY)))
+        .or_else(|| ok(s.extra.get(PROFILE_KEY)));
+    // A profile that sets the key (even to "none") decides; otherwise the global value.
+    let tint = match profile.and_then(|p| p.values.get(crate::tab_tint::KEY)) {
+        Some(v) => v.as_str(),
+        None => s.extra.get(crate::tab_tint::KEY).and_then(|v| v.as_str()),
+    };
+    (label, tint)
+}
+
 /// The environment label a profile gives: the profile the bookmark names, else the default
 /// profile, with the global value under it; a value that is not a well-formed id is skipped, as
 /// the settings resolver skips it. (Whether the id is defined is the label list's business.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn profile_label_for(
     s: &nekoterm_store::settings::AppSettings,
     profiles: &[nekoterm_store::profiles::Profile],
     bookmark_profile: Option<&str>,
 ) -> Option<String> {
-    use nekoterm_store::env_label::{PROFILE_KEY, valid_ref};
-    let ok = |v: Option<&serde_json::Value>| {
-        v.and_then(|v| v.as_str())
-            .filter(|t| valid_ref(t))
-            .map(str::to_string)
-    };
-    let profile = crate::appearance::pick_profile(
-        profiles,
-        bookmark_profile,
-        s.default_profile_id.as_deref(),
-    );
-    profile
-        .and_then(|p| ok(p.values.get(PROFILE_KEY)))
-        .or_else(|| ok(s.extra.get(PROFILE_KEY)))
+    profile_env_for(s, profiles, bookmark_profile)
+        .0
+        .map(str::to_string)
 }
 
 /// The tab colour a profile gives (the profile the bookmark names, else the default profile),
 /// else the global setting `ui.tab_tint`: the same two levels the tab resolves, as typed (the
 /// colour is read by `tab_tint::pick`, as for the tab).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn profile_tint_for(
     s: &nekoterm_store::settings::AppSettings,
     profiles: &[nekoterm_store::profiles::Profile],
     bookmark_profile: Option<&str>,
 ) -> Option<String> {
-    let profile = crate::appearance::pick_profile(
-        profiles,
-        bookmark_profile,
-        s.default_profile_id.as_deref(),
-    );
-    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
-    // A profile that sets the key (even to "none") decides; otherwise the global value.
-    match profile.and_then(|p| p.values.get(crate::tab_tint::KEY)) {
-        Some(v) => text(Some(v)),
-        None => text(s.extra.get(crate::tab_tint::KEY)),
+    profile_env_for(s, profiles, bookmark_profile)
+        .1
+        .map(str::to_string)
+}
+
+/// Zero-allocation dot colour for a bookmark row: resolves bookmark label -> ancestor folder
+/// labels in `index` -> `profile_label` without cloning `BookmarkEnv` or `Vec<Option<String>>`.
+fn dot_color_for_bookmark(
+    b: &BookmarkSummary,
+    index: &HashMap<String, NodeInfo>,
+    labels: &[nekoterm_store::env_label::EnvLabel],
+    profile_label: Option<&str>,
+    profile_tint: Option<&str>,
+    p: &Palette,
+) -> Option<nekoterm_store::Color> {
+    use crate::tab_mark::{Labelled, Source, tab_mark_labelled};
+    use nekoterm_store::env_label::find;
+
+    let mut resolved = b.env_label.as_deref().and_then(|id| find(labels, id));
+    let mut any_named = b
+        .env_label
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+
+    if resolved.is_none() {
+        let mut cur = b.group_id.as_deref();
+        let mut steps = 0usize;
+        while let Some(gid) = cur
+            && steps < 256
+        {
+            steps += 1;
+            let Some(NodeInfo::Group {
+                parent, env_label, ..
+            }) = index.get(gid)
+            else {
+                break;
+            };
+            if let Some(id) = env_label.as_deref() {
+                if !id.trim().is_empty() {
+                    any_named = true;
+                }
+                if let Some(found) = find(labels, id) {
+                    resolved = Some(found);
+                    break;
+                }
+            }
+            cur = parent.as_deref();
+        }
     }
+    if resolved.is_none()
+        && let Some(id) = profile_label.filter(|id| !id.is_empty())
+    {
+        if !id.trim().is_empty() {
+            any_named = true;
+        }
+        resolved = find(labels, id);
+    }
+    let labelled = match resolved {
+        Some(l) => Labelled::Known(l),
+        None if any_named => Labelled::Unknown,
+        None => Labelled::None,
+    };
+    let own = crate::tab_tint::pick(b.color.as_deref(), profile_tint);
+    let source = if b.kind == "local" {
+        Source::Local
+    } else {
+        Source::Bookmark(&b.id)
+    };
+    let m = tab_mark_labelled(source, labelled, own, false, p);
+    m.is_shown().then_some(m.color)
 }
 
 /// The dot of a row: a bookmark's (`dot_color`), or a folder's own colour, else the colour of its
 /// label.
-pub fn row_dot(
+pub fn row_dot<'r>(
     info: Option<&NodeInfo>,
     index: &HashMap<String, NodeInfo>,
     labels: &[nekoterm_store::env_label::EnvLabel],
-    profile_env: &dyn Fn(Option<&str>) -> (Option<String>, Option<String>),
+    profile_env: &dyn Fn(Option<&str>) -> (Option<&'r str>, Option<&'r str>),
     p: &Palette,
 ) -> Option<nekoterm_store::Color> {
     match info? {
         NodeInfo::Bookmark(b) => {
-            let mut env = bookmark_env(index, &b.id)?;
-            (env.profile_label, env.profile_tint) = profile_env(b.profile_id.as_deref());
-            dot_color(labels, &env, &b.id, &b.kind, p)
+            let (profile_label, profile_tint) = profile_env(b.profile_id.as_deref());
+            dot_color_for_bookmark(b, index, labels, profile_label, profile_tint, p)
         }
         NodeInfo::Group {
             color, env_label, ..
@@ -239,35 +314,54 @@ pub fn kind_glyph(kind: &str) -> &'static str {
     }
 }
 
-/// Turn the store's tree into tree-widget nodes plus a key -> info index. Groups come
-/// first, then bookmarks, matching what the store sorted.
-pub fn build_nodes(tree: &Tree) -> (Vec<TreeNode>, HashMap<String, NodeInfo>) {
-    let mut index = HashMap::new();
-    fn group(g: &GroupNode, index: &mut HashMap<String, NodeInfo>) -> TreeNode {
+/// Turn the store's tree into tree-widget nodes plus a key -> info index, consuming the tree
+/// by value so summaries are moved instead of cloned. Groups come first, then bookmarks,
+/// matching what the store sorted.
+pub fn build_nodes(tree: Tree) -> (Vec<TreeNode>, HashMap<String, NodeInfo>) {
+    let mut index = HashMap::with_capacity(tree.groups.len() + tree.bookmarks.len());
+    fn group(g: GroupNode, index: &mut HashMap<String, NodeInfo>) -> TreeNode {
+        let env_label = g.group.env_label().map(str::to_string);
+        let id = g.group.id;
         index.insert(
-            g.group.id.clone(),
+            id.clone(),
             NodeInfo::Group {
-                name: g.group.name.clone(),
-                parent: g.group.parent_id.clone(),
-                color: g.group.color.clone(),
-                env_label: g.group.env_label().map(str::to_string),
+                name: g.group.name,
+                parent: g.group.parent_id,
+                color: g.group.color,
+                env_label,
             },
         );
-        let mut children: Vec<TreeNode> = g.groups.iter().map(|c| group(c, index)).collect();
-        for b in &g.bookmarks {
-            index.insert(b.id.clone(), NodeInfo::Bookmark(b.clone()));
-            children.push(TreeNode::item(&b.id));
+        let mut children: Vec<TreeNode> = g.groups.into_iter().map(|c| group(c, index)).collect();
+        children.reserve(g.bookmarks.len());
+        for b in g.bookmarks {
+            let bid = b.id.clone();
+            index.insert(bid.clone(), NodeInfo::Bookmark(b));
+            children.push(TreeNode {
+                key: bid,
+                is_group: false,
+                children: Vec::new(),
+            });
         }
         TreeNode {
-            key: g.group.id.clone(),
+            key: id,
             is_group: true,
             children,
         }
     }
-    let mut nodes: Vec<TreeNode> = tree.groups.iter().map(|g| group(g, &mut index)).collect();
-    for b in &tree.bookmarks {
-        index.insert(b.id.clone(), NodeInfo::Bookmark(b.clone()));
-        nodes.push(TreeNode::item(&b.id));
+    let mut nodes: Vec<TreeNode> = tree
+        .groups
+        .into_iter()
+        .map(|g| group(g, &mut index))
+        .collect();
+    nodes.reserve(tree.bookmarks.len());
+    for b in tree.bookmarks {
+        let bid = b.id.clone();
+        index.insert(bid.clone(), NodeInfo::Bookmark(b));
+        nodes.push(TreeNode {
+            key: bid,
+            is_group: false,
+            children: Vec::new(),
+        });
     }
     (nodes, index)
 }
@@ -315,35 +409,46 @@ pub fn restore_selection(rows: &[FlatRow], key: Option<&str>) -> Option<usize> {
 }
 
 /// (group id, label indented by depth) in tree order; `exclude` removes a group and its subtree.
-pub fn group_labels(tree: &Tree, exclude: Option<&str>) -> Vec<(String, String)> {
+pub fn group_labels(
+    nodes: &[TreeNode],
+    index: &HashMap<String, NodeInfo>,
+    exclude: Option<&str>,
+) -> Vec<(String, String)> {
     fn walk(
-        nodes: &[GroupNode],
+        nodes: &[TreeNode],
+        index: &HashMap<String, NodeInfo>,
         depth: usize,
         exclude: Option<&str>,
         out: &mut Vec<(String, String)>,
     ) {
-        for g in nodes {
-            if Some(g.group.id.as_str()) == exclude {
+        for n in nodes {
+            if !n.is_group || Some(n.key.as_str()) == exclude {
                 continue;
             }
+            let Some(NodeInfo::Group { name, .. }) = index.get(&n.key) else {
+                continue;
+            };
             out.push((
-                g.group.id.clone(),
-                format!("{}{}", "\u{00a0}\u{00a0}".repeat(depth), g.group.name),
+                n.key.clone(),
+                format!("{}{}", "\u{00a0}\u{00a0}".repeat(depth), name),
             ));
-            walk(&g.groups, depth + 1, exclude, out);
+            walk(&n.children, index, depth + 1, exclude, out);
         }
     }
     let mut out = Vec::new();
-    walk(&tree.groups, 0, exclude, &mut out);
+    walk(nodes, index, 0, exclude, &mut out);
     out
 }
 
-fn find_group<'a>(nodes: &'a [GroupNode], id: &str) -> Option<&'a GroupNode> {
-    for g in nodes {
-        if g.group.id == id {
-            return Some(g);
+fn find_group_node<'a>(nodes: &'a [TreeNode], id: &str) -> Option<&'a TreeNode> {
+    for n in nodes {
+        if !n.is_group {
+            continue;
         }
-        if let Some(f) = find_group(&g.groups, id) {
+        if n.key == id {
+            return Some(n);
+        }
+        if let Some(f) = find_group_node(&n.children, id) {
             return Some(f);
         }
     }
@@ -351,21 +456,19 @@ fn find_group<'a>(nodes: &'a [GroupNode], id: &str) -> Option<&'a GroupNode> {
 }
 
 /// Ids of the sibling groups (`group == true`) or bookmarks under `parent`, in display order.
-pub fn sibling_order(tree: &Tree, parent: Option<&str>, group: bool) -> Vec<String> {
-    match parent {
-        None => {
-            if group {
-                tree.groups.iter().map(|g| g.group.id.clone()).collect()
-            } else {
-                tree.bookmarks.iter().map(|b| b.id.clone()).collect()
-            }
-        }
-        Some(p) => match find_group(&tree.groups, p) {
-            Some(g) if group => g.groups.iter().map(|c| c.group.id.clone()).collect(),
-            Some(g) => g.bookmarks.iter().map(|b| b.id.clone()).collect(),
-            None => Vec::new(),
+pub fn sibling_order(nodes: &[TreeNode], parent: Option<&str>, group: bool) -> Vec<String> {
+    let slice = match parent {
+        None => nodes,
+        Some(p) => match find_group_node(nodes, p) {
+            Some(g) => &g.children,
+            None => return Vec::new(),
         },
-    }
+    };
+    slice
+        .iter()
+        .filter(|n| n.is_group == group)
+        .map(|n| n.key.clone())
+        .collect()
 }
 
 /// `order` with `id` moved by `delta` places; `None` when it cannot move that way.
@@ -413,7 +516,7 @@ pub enum DropPlan {
 /// What to write to the store for a drop. A bookmark dropped before a *group* row (or a
 /// group before a bookmark) just goes to the end of its kind in the target parent.
 pub fn plan_drop(
-    tree: &Tree,
+    nodes: &[TreeNode],
     dragged: &Dragged,
     target: &DropTarget,
     current_parent: Option<&str>,
@@ -421,7 +524,7 @@ pub fn plan_drop(
     let parent = target.parent.as_deref();
     match dragged {
         Dragged::Bookmark(id) => {
-            let mut order: Vec<String> = sibling_order(tree, parent, false)
+            let mut order: Vec<String> = sibling_order(nodes, parent, false)
                 .into_iter()
                 .filter(|b| b != id)
                 .collect();
@@ -441,7 +544,7 @@ pub fn plan_drop(
             }
         }
         Dragged::Group(id) => {
-            let siblings: Vec<String> = sibling_order(tree, parent, true)
+            let siblings: Vec<String> = sibling_order(nodes, parent, true)
                 .into_iter()
                 .filter(|g| g != id)
                 .collect();
@@ -503,13 +606,11 @@ pub fn duplicate_title(title: &str) -> String {
 // ==================================================================== the view
 
 struct Loaded {
-    tree: Arc<Tree>,
     nodes: Arc<Vec<TreeNode>>,
     index: Arc<HashMap<String, NodeInfo>>,
-    /// What the Recent section merges: quick connects (newest first) and used bookmarks, and
-    /// whether history is on; a switched-off history shows no section.
-    recents: Vec<nekoterm_store::history::QuickConnectEntry>,
-    used: Vec<BookmarkUse>,
+    /// Merged Recent items computed once at reload time (raw `when_ms` is formatted per draw);
+    /// empty when history is off.
+    merged_recents: Vec<recent::Item>,
     history_on: bool,
 }
 
@@ -576,6 +677,12 @@ pub struct Sidebar {
     recent_timer: Option<gpui::Task<()>>,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
+    /// Cached parsed environment labels keyed by the `AppSettings` Arc so `virtual_list`
+    /// never re-parses JSON per draw.
+    label_cache: Option<(
+        Arc<nekoterm_store::settings::AppSettings>,
+        Arc<Vec<nekoterm_store::env_label::EnvLabel>>,
+    )>,
 }
 
 impl EventEmitter<AppRequest> for Sidebar {}
@@ -625,6 +732,7 @@ impl Sidebar {
             recent_open: true,
             recent_timer: None,
             compact: false,
+            label_cache: None,
         };
         if services(cx).is_some() {
             s.reload(cx);
@@ -674,40 +782,50 @@ impl Sidebar {
         crate::stats::trace("sidebar-reload-start");
         self.load_gen += 1;
         let g = self.load_gen;
+        let app_settings = settings(cx);
+        let history_enabled = app_settings.history_enabled;
+        let history_max_quick_connect = app_settings.history_max_quick_connect;
         with_store(
             cx,
-            |svc| -> Result<_, StoreError> {
+            move |svc| -> Result<_, StoreError> {
                 let tree = svc.store().tree()?;
-                let (nodes, index) = build_nodes(&tree);
-                let st = svc.store().settings()?;
+                let (nodes, index) = build_nodes(tree);
                 let (recents, used, history_on) = recents_for(
-                    st.history_enabled,
-                    st.history_max_quick_connect,
+                    history_enabled,
+                    history_max_quick_connect,
                     |n| svc.store().recent_quick_connects(n),
                     |n| {
-                        let mut out = Vec::new();
-                        for summary in svc.store().recent_bookmarks(n)? {
+                        let summaries = svc.store().recent_bookmarks(n)?;
+                        let ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
+                        let by_id = svc.store().get_bookmarks(&ids)?;
+                        let mut out = Vec::with_capacity(summaries.len());
+                        for summary in summaries {
                             // Deleted since the list was read: not listed.
-                            match svc.store().get_bookmark(&summary.id) {
-                                Ok(b) => out.push(BookmarkUse {
-                                    dest: recent::destination_of_bookmark(&b),
+                            if let Some(b) = by_id.get(&summary.id) {
+                                out.push(BookmarkUse {
+                                    dest: recent::destination_of_bookmark(b),
                                     summary,
-                                }),
-                                Err(StoreError::NotFound { .. }) => {}
-                                Err(e) => return Err(e),
+                                });
                             }
                         }
                         Ok(out)
                     },
                 )?;
-                Ok((tree, nodes, index, recents, used, history_on))
+                let merged_recents = if history_on {
+                    recent::merge(&used, &recents, 0, recent::LIMIT, |id| {
+                        index.contains_key(id)
+                    })
+                } else {
+                    Vec::new()
+                };
+                Ok((nodes, index, merged_recents, history_on))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((tree, nodes, index, recents, used, history_on))) => {
+                    Some(Ok((nodes, index, merged_recents, history_on))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -719,11 +837,9 @@ impl Sidebar {
                         }
                         this.tree_gen += 1;
                         this.loaded = Some(Loaded {
-                            tree: Arc::new(tree),
                             nodes: Arc::new(nodes),
                             index: Arc::new(index),
-                            recents,
-                            used,
+                            merged_recents,
                             history_on,
                         });
                         this.rebuild(cx);
@@ -1336,14 +1452,13 @@ impl Sidebar {
     /// Move a bookmark or group one place up (-1) or down (+1) among its siblings.
     fn move_step(&mut self, t: MenuTarget, delta: isize, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else { return };
-        let tree = l.tree.clone();
         match t {
             MenuTarget::Bookmark(id) => {
                 let parent = match l.index.get(&id) {
                     Some(NodeInfo::Bookmark(b)) => b.group_id.clone(),
                     _ => return,
                 };
-                let order = sibling_order(&tree, parent.as_deref(), false);
+                let order = sibling_order(&l.nodes, parent.as_deref(), false);
                 match move_in_order(&order, &id, delta) {
                     Some(new) => self.store_op(
                         cx,
@@ -1362,7 +1477,7 @@ impl Sidebar {
                     Some(NodeInfo::Group { parent, .. }) => parent.clone(),
                     _ => return,
                 };
-                let order = sibling_order(&tree, parent.as_deref(), true);
+                let order = sibling_order(&l.nodes, parent.as_deref(), true);
                 match move_in_order(&order, &id, delta) {
                     Some(new) => self.store_op(
                         cx,
@@ -1459,7 +1574,7 @@ impl Sidebar {
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
-            group_labels(&l.tree, exclude.as_deref())
+            group_labels(&l.nodes, &l.index, exclude.as_deref())
                 .into_iter()
                 .map(|(id, label)| SelectOption::new(id, label)),
         );
@@ -1551,7 +1666,7 @@ impl Sidebar {
             Some(NodeInfo::Group { parent, .. }) => parent.clone(),
             None => None,
         };
-        let plan = plan_drop(&l.tree, &dragged, &hint.target, current_parent.as_deref());
+        let plan = plan_drop(&l.nodes, &dragged, &hint.target, current_parent.as_deref());
         if let Some(p) = &hint.target.parent {
             self.expanded.insert(p.clone());
             self.save_expanded_later(cx);
@@ -1872,6 +1987,20 @@ impl Sidebar {
         self.compact = on;
     }
 
+    pub fn recent_section_height(history_on: bool, recent_open: bool, count: usize) -> f32 {
+        if !history_on {
+            return 0.0;
+        }
+        let list = if !recent_open {
+            0.0
+        } else if count == 0 {
+            44.0
+        } else {
+            count as f32 * 38.0
+        };
+        (26.0 + list).min(260.0)
+    }
+
     /// About how high everything the list has to show is (search row, rows or welcome, the
     /// Recent section): the bookmark half of the panel never gets more than this.
     pub fn content_height(&self) -> f32 {
@@ -1895,21 +2024,10 @@ impl Sidebar {
             Some(_) => self.rows.len() as f32 * ROW_HEIGHT + 4.0,
         };
         let recent = match &self.loaded {
-            Some(l) if l.history_on => {
-                let n = recent::merge(&l.used, &l.recents, 0, recent::LIMIT, |id| {
-                    l.index.contains_key(id)
-                })
-                .len();
-                let list = if !self.recent_open {
-                    0.0
-                } else if n == 0 {
-                    44.0
-                } else {
-                    n as f32 * 38.0
-                };
-                (26.0 + list).min(260.0)
+            Some(l) => {
+                Self::recent_section_height(l.history_on, self.recent_open, l.merged_recents.len())
             }
-            _ => 0.0,
+            None => 0.0,
         };
         head + body + recent
     }
@@ -1920,16 +2038,14 @@ impl Sidebar {
             .map_or(0, |d| d.as_millis() as i64)
     }
 
-    fn displayed_recents(&self, now_ms: i64) -> Vec<recent::Item> {
+    fn displayed_recents(&self) -> &[recent::Item] {
         let Some(l) = self.loaded.as_ref() else {
-            return Vec::new();
+            return &[];
         };
         if !l.history_on || !self.recent_open {
-            return Vec::new();
+            return &[];
         }
-        recent::merge(&l.used, &l.recents, now_ms, recent::LIMIT, |id| {
-            l.index.contains_key(id)
-        })
+        &l.merged_recents
     }
 
     /// Arm a timer for the exact millisecond boundary when any displayed recent item's relative
@@ -1937,11 +2053,14 @@ impl Sidebar {
     fn schedule_recent_tick(&mut self, cx: &mut Context<Self>) {
         self.recent_timer = None;
         let now = Self::now_ms();
-        let items = self.displayed_recents(now);
+        let items = self.displayed_recents();
         let Some(mut delay) = next_age_tick(now, items.iter().map(|i| i.when_ms)) else {
             return;
         };
-        let mut last_labels: Vec<String> = items.into_iter().map(|i| i.when).collect();
+        let mut last_labels: Vec<String> = items
+            .iter()
+            .map(|i| recent::relative_time(now, i.when_ms))
+            .collect();
         self.recent_timer = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1952,8 +2071,11 @@ impl Sidebar {
                         return None;
                     }
                     let now = Self::now_ms();
-                    let items = s.displayed_recents(now);
-                    let labels: Vec<String> = items.iter().map(|i| i.when.clone()).collect();
+                    let items = s.displayed_recents();
+                    let labels: Vec<String> = items
+                        .iter()
+                        .map(|i| recent::relative_time(now, i.when_ms))
+                        .collect();
                     if labels != last_labels {
                         last_labels = labels;
                         cx.notify();
@@ -1974,9 +2096,7 @@ impl Sidebar {
             return None;
         }
         let now = Self::now_ms();
-        let rows = recent::merge(&l.used, &l.recents, now, recent::LIMIT, |id| {
-            l.index.contains_key(id)
-        });
+        let rows = &l.merged_recents;
         let open = self.recent_open;
         let mut header = div()
             .id("sb-recent-header")
@@ -2036,7 +2156,7 @@ impl Sidebar {
                         .child("Nothing yet. Bookmarks you open and connections made with Quick connect (Ctrl+Shift+N) appear here, unless you tick Private."),
                 );
             }
-            for (i, r) in rows.into_iter().enumerate() {
+            for (i, r) in rows.iter().enumerate() {
                 let (connect, remove) = (r.source.clone(), r.sources());
                 let save = match &r.source {
                     recent::Source::Quick(text) => Some(text.clone()),
@@ -2061,7 +2181,7 @@ impl Sidebar {
                 } else {
                     format!("{} {} \u{b7} {}", r.mark.icon(), r.mark.text(), detail)
                 };
-                let when = r.when.clone();
+                let when = recent::relative_time(now, r.when_ms);
                 let mut row = div()
                     .id(("sb-recent-row", i))
                     .flex()
@@ -2221,6 +2341,30 @@ impl Sidebar {
             )
             .into_any_element()
     }
+    fn env_labels_cached(
+        &mut self,
+        current: &Arc<nekoterm_store::settings::AppSettings>,
+    ) -> Arc<Vec<nekoterm_store::env_label::EnvLabel>> {
+        if let Some((cached_settings, cached_labels)) = &self.label_cache {
+            if Arc::ptr_eq(cached_settings, current) {
+                return cached_labels.clone();
+            }
+            if cached_settings
+                .extra
+                .get(nekoterm_store::env_label::SETTING_KEY)
+                == current.extra.get(nekoterm_store::env_label::SETTING_KEY)
+            {
+                let labels = cached_labels.clone();
+                self.label_cache = Some((current.clone(), labels.clone()));
+                return labels;
+            }
+        }
+        let labels = Arc::new(nekoterm_store::env_label::labels(
+            current.extra.get(nekoterm_store::env_label::SETTING_KEY),
+        ));
+        self.label_cache = Some((current.clone(), labels.clone()));
+        labels
+    }
 }
 
 impl Render for Sidebar {
@@ -2230,6 +2374,9 @@ impl Render for Sidebar {
         self.search.update(cx, |f, _| f.set_palette(p));
         let me = cx.entity();
         let focused = self.focus.is_focused(window);
+        let app_settings = crate::app::settings(cx);
+        let app_profiles = crate::app::profiles(cx);
+        let labels = self.env_labels_cached(&app_settings);
 
         let header = div()
             .flex()
@@ -2321,20 +2468,9 @@ impl Render for Sidebar {
                     rows.len(),
                     &self.scroll,
                     &p,
-                    move |range, _w, cx| {
-                        let labels = nekoterm_store::env_label::labels(
-                            crate::app::settings(cx)
-                                .extra
-                                .get(nekoterm_store::env_label::SETTING_KEY),
-                        );
-                        let app_settings = crate::app::settings(cx);
-                        let app_profiles = crate::app::profiles(cx);
-                        let profile_env = |pid: Option<&str>| {
-                            (
-                                profile_label_for(&app_settings, &app_profiles, pid),
-                                profile_tint_for(&app_settings, &app_profiles, pid),
-                            )
-                        };
+                    move |range, _w, _cx| {
+                        let profile_env =
+                            |pid: Option<&str>| profile_env_for(&app_settings, &app_profiles, pid);
                         range
                             .filter_map(|ix| {
                                 let r = rows.get(ix)?;
@@ -2696,7 +2832,7 @@ mod tests {
 
     #[test]
     fn nodes_and_index_cover_everything() {
-        let (nodes, index) = build_nodes(&sample());
+        let (nodes, index) = build_nodes(sample());
         assert_eq!(index.len(), 7);
         let rows = rebuild_rows(
             &nodes,
@@ -2711,7 +2847,7 @@ mod tests {
 
     #[test]
     fn filter_shows_matches_with_their_ancestors() {
-        let (nodes, _) = build_nodes(&sample());
+        let (nodes, _) = build_nodes(sample());
         let f = filter_set(&["b3".to_string()]);
         let rows = rebuild_rows(&nodes, &HashSet::new(), Some(&f));
         assert_eq!(
@@ -2789,7 +2925,7 @@ mod tests {
     #[test]
     fn the_tree_rows_carry_no_recent_group() {
         // The Recent section is not part of the bookmark tree any more: the rows are the tree.
-        let (nodes, _) = build_nodes(&sample());
+        let (nodes, _) = build_nodes(sample());
         let rows = rebuild_rows(&nodes, &HashSet::new(), None);
         assert!(keys(&rows).iter().all(|k| !k.contains("recent")));
         // While searching, the tree shows only the matches.
@@ -2803,7 +2939,7 @@ mod tests {
 
     #[test]
     fn selection_survives_a_rebuild_by_key() {
-        let (nodes, _) = build_nodes(&sample());
+        let (nodes, _) = build_nodes(sample());
         let open: HashSet<String> = ["g1".to_string()].into_iter().collect();
         let rows = rebuild_rows(&nodes, &open, None);
         assert_eq!(
@@ -2821,15 +2957,15 @@ mod tests {
 
     #[test]
     fn group_labels_are_indented_and_can_exclude_a_subtree() {
-        let t = sample();
-        let all = group_labels(&t, None);
+        let (nodes, index) = build_nodes(sample());
+        let all = group_labels(&nodes, &index, None);
         assert_eq!(
             all.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
             vec!["g1", "g1a", "g2"]
         );
         assert!(all[1].1.starts_with('\u{00a0}'));
         assert!(!all[0].1.starts_with('\u{00a0}'));
-        let ex = group_labels(&t, Some("g1"));
+        let ex = group_labels(&nodes, &index, Some("g1"));
         assert_eq!(
             ex.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
             vec!["g2"]
@@ -2838,8 +2974,8 @@ mod tests {
 
     #[test]
     fn moving_up_and_down_swaps_neighbours() {
-        let t = sample();
-        let order = sibling_order(&t, Some("g1"), false);
+        let (nodes, _) = build_nodes(sample());
+        let order = sibling_order(&nodes, Some("g1"), false);
         assert_eq!(order, vec!["b1", "b2"]);
         assert_eq!(
             move_in_order(&order, "b2", -1),
@@ -2848,14 +2984,14 @@ mod tests {
         assert_eq!(move_in_order(&order, "b1", -1), None);
         assert_eq!(move_in_order(&order, "b2", 1), None);
         assert_eq!(move_in_order(&order, "zz", 1), None);
-        assert_eq!(sibling_order(&t, None, true), vec!["g1", "g2"]);
-        assert_eq!(sibling_order(&t, None, false), vec!["b4"]);
-        assert_eq!(sibling_order(&t, Some("g1"), true), vec!["g1a"]);
+        assert_eq!(sibling_order(&nodes, None, true), vec!["g1", "g2"]);
+        assert_eq!(sibling_order(&nodes, None, false), vec!["b4"]);
+        assert_eq!(sibling_order(&nodes, Some("g1"), true), vec!["g1a"]);
     }
 
     #[test]
     fn new_items_go_into_the_selected_group() {
-        let (_, index) = build_nodes(&sample());
+        let (_, index) = build_nodes(sample());
         assert_eq!(
             new_item_group(index.get("g1"), Some("g1")),
             Some("g1".into())
@@ -2870,10 +3006,10 @@ mod tests {
 
     #[test]
     fn drop_plans() {
-        let t = sample();
+        let (nodes, _) = build_nodes(sample());
         // b4 (top level) dropped before b2 inside g1: moves and lands between b1 and b2.
         let plan = plan_drop(
-            &t,
+            &nodes,
             &Dragged::Bookmark("b4".into()),
             &DropTarget {
                 parent: Some("g1".into()),
@@ -2892,7 +3028,7 @@ mod tests {
         );
         // Reorder inside the same group: no move needed.
         let plan = plan_drop(
-            &t,
+            &nodes,
             &Dragged::Bookmark("b1".into()),
             &DropTarget {
                 parent: Some("g1".into()),
@@ -2911,7 +3047,7 @@ mod tests {
         );
         // Before a group row = append for a bookmark.
         let plan = plan_drop(
-            &t,
+            &nodes,
             &Dragged::Bookmark("b4".into()),
             &DropTarget {
                 parent: None,
@@ -2930,7 +3066,7 @@ mod tests {
         );
         // Groups: position among the target's groups.
         let plan = plan_drop(
-            &t,
+            &nodes,
             &Dragged::Group("g2".into()),
             &DropTarget {
                 parent: None,
@@ -2947,7 +3083,7 @@ mod tests {
             }
         );
         let plan = plan_drop(
-            &t,
+            &nodes,
             &Dragged::Group("g2".into()),
             &DropTarget {
                 parent: Some("g1".into()),
@@ -3015,7 +3151,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let tree = build_tree(groups, marks);
         let t1 = std::time::Instant::now();
-        let (nodes, index) = build_nodes(&tree);
+        let (nodes, index) = build_nodes(tree);
         let t2 = std::time::Instant::now();
         assert_eq!(index.len(), 5200);
         let collapsed = rebuild_rows(&nodes, &HashSet::new(), None);
@@ -3056,7 +3192,7 @@ mod tests {
                 l
             }],
         );
-        build_nodes(&tree).1
+        build_nodes(tree).1
     }
 
     #[test]
@@ -3272,6 +3408,96 @@ mod tests {
         );
         assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| (None, None), &p).is_none());
         assert!(row_dot(None, &idx, &all, &|_| (None, None), &p).is_none());
+    }
+
+    #[test]
+    fn borrowed_row_dot_matches_dot_color_across_inherited_and_profile_labels() {
+        use nekoterm_store::env_label::{PROFILE_KEY, labels};
+        use nekoterm_store::profiles::Profile;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let idx = env_index();
+        let prof = Profile {
+            id: "pr".into(),
+            name: "pr".into(),
+            sort_order: 0,
+            values: serde_json::json!({
+                PROFILE_KEY: "production",
+                crate::tab_tint::KEY: "#2090f0",
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let s = nekoterm_store::settings::AppSettings::default();
+        let profiles = [prof];
+        assert_eq!(
+            profile_env_for(&s, &profiles, Some("pr")),
+            (Some("production"), Some("#2090f0"))
+        );
+        for id in ["own", "plain", "shell"] {
+            let mut env = bookmark_env(&idx, id).unwrap();
+            env.profile_label = Some("production".into());
+            env.profile_tint = Some("#2090f0".into());
+            let expected = match idx.get(id) {
+                Some(NodeInfo::Bookmark(b)) => dot_color(&all, &env, &b.id, &b.kind, &p),
+                _ => None,
+            };
+            let got = row_dot(
+                idx.get(id),
+                &idx,
+                &all,
+                &|_| (Some("production"), Some("#2090f0")),
+                &p,
+            );
+            assert_eq!(got, expected, "mismatch for {id}");
+        }
+    }
+
+    #[test]
+    fn cached_merged_recents_and_content_height_stay_consistent() {
+        use nekoterm_store::history::QuickConnectEntry;
+        let (_, idx) = build_nodes(sample());
+        let quick = vec![
+            QuickConnectEntry {
+                text: "ssh://alice@host1".into(),
+                used_at: 2_000,
+                use_count: 1,
+            },
+            QuickConnectEntry {
+                text: "ssh://bob@host2".into(),
+                used_at: 1_000,
+                use_count: 1,
+            },
+        ];
+        let used = vec![BookmarkUse {
+            summary: bm("b2", Some("g1"), 1, Some(5_000)),
+            dest: Some("ssh|example.com|22|user".into()),
+        }];
+        // Merging at t=0 yields the exact count and raw `when_ms` timestamps needed for
+        // O(1) content_height() and on-demand relative_time() formatting during render.
+        let cached = recent::merge(&used, &quick, 0, recent::LIMIT, |id| idx.contains_key(id));
+        assert_eq!(cached.len(), 3);
+        assert_eq!(cached[0].when_ms, 5_000);
+        assert_eq!(
+            recent::relative_time(65_000, cached[0].when_ms),
+            "1 min ago"
+        );
+        assert_eq!(
+            Sidebar::recent_section_height(false, true, cached.len()),
+            0.0
+        );
+        assert_eq!(
+            Sidebar::recent_section_height(true, false, cached.len()),
+            26.0
+        );
+        assert_eq!(Sidebar::recent_section_height(true, true, 0), 26.0 + 44.0);
+        assert_eq!(
+            Sidebar::recent_section_height(true, true, cached.len()),
+            26.0 + 3.0 * 38.0
+        );
     }
 }
 

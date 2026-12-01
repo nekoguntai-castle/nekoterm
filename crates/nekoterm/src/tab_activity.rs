@@ -72,6 +72,7 @@ impl Activity {
 }
 
 /// The mark of a tab: the strongest of its panes'.
+#[cfg(test)]
 pub fn of_tab(panes: impl IntoIterator<Item = Activity>) -> Activity {
     panes.into_iter().max().unwrap_or_default()
 }

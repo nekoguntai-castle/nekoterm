@@ -119,9 +119,8 @@ impl Root {
 
     /// Index of the docked remote browser currently shown for the active tab, if any.
     fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
-        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
         let active = self.active_host(cx).map(|a| a.0);
-        match left_panel::remote_for(active.as_ref(), &open) {
+        match left_panel::remote_for_iter(active.as_ref(), self.docks.iter().map(|d| &d.host)) {
             Remote::Shown(i) => Some(i),
             _ => None,
         }
@@ -544,9 +543,11 @@ impl Root {
         if !self.dock_visible() {
             return;
         }
-        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
         let active = self.active_host(cx).map(|a| a.0);
-        let remote = match left_panel::remote_for(active.as_ref(), &open) {
+        let remote = match left_panel::remote_for_iter(
+            active.as_ref(),
+            self.docks.iter().map(|d| &d.host),
+        ) {
             Remote::Shown(i) if self.panel.side.shows_remote() => match &self.docks[i].state.view {
                 Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
                 _ => None,
@@ -623,9 +624,8 @@ impl Root {
 
     /// The docked remote browser shown for the active tab, if there is one.
     fn shown_remote(&self, cx: &gpui::App) -> Option<(usize, Entity<crate::files::FilesView>)> {
-        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
         let active = self.active_host(cx).map(|a| a.0);
-        match left_panel::remote_for(active.as_ref(), &open) {
+        match left_panel::remote_for_iter(active.as_ref(), self.docks.iter().map(|d| &d.host)) {
             Remote::Shown(i) => match &self.docks[i].state.view {
                 Pane::Ssh(v) => v.read(cx).files_view().map(|f| (i, f)),
                 _ => None,
@@ -635,14 +635,19 @@ impl Root {
     }
 
     /// The side that holds the keyboard is the one the toolbar acts on.
-    fn follow_focus(&mut self, window: &Window, cx: &gpui::App) {
+    fn follow_focus_with(
+        &mut self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        window: &Window,
+        cx: &gpui::App,
+    ) {
         let in_local = self.local.as_ref().is_some_and(|(l, _)| {
             l.read(cx)
                 .handles(cx)
                 .iter()
                 .any(|h| h.contains_focused(window, cx))
         });
-        let in_remote = self.shown_remote(cx).is_some_and(|(_, f)| {
+        let in_remote = shown_remote.is_some_and(|(_, f)| {
             f.read(cx)
                 .handles(cx)
                 .iter()
@@ -672,14 +677,22 @@ impl Root {
     }
 
     fn bar_state(&self, cx: &gpui::App) -> BarState {
+        let sr = self.shown_remote(cx);
+        self.bar_state_with(sr.as_ref(), cx)
+    }
+
+    fn bar_state_with(
+        &self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        cx: &gpui::App,
+    ) -> BarState {
         match self.acting_side() {
             Which::Local => self
                 .local
                 .as_ref()
                 .map(|(l, _)| l.read(cx).bar_state())
                 .unwrap_or_default(),
-            Which::Remote => self
-                .shown_remote(cx)
+            Which::Remote => shown_remote
                 .map(|(_, f)| f.read(cx).bar_state())
                 .unwrap_or_default(),
         }
@@ -781,11 +794,15 @@ impl Root {
 
     /// The one toolbar of the Files view. It acts on one side: that side's colour as its left
     /// edge and its name as a label ("Local" or "Remote: server"), so which one is plain.
-    fn files_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn files_toolbar(
+        &mut self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         use crate::ui::icons;
         let p = self.palette;
         let side = self.acting_side();
-        let s = self.bar_state(cx);
+        let s = self.bar_state_with(shown_remote, cx);
         let (colour, label) = match side {
             Which::Local => (p.side_local, "Local".to_string()),
             Which::Remote => {
@@ -1258,10 +1275,11 @@ impl Root {
             ));
 
         // The plan, from the size the panel body had when it last painted.
+        let shown_remote = self.shown_remote(cx);
         let both = mode == PanelMode::Both;
         self.sidebar.update(cx, |s, _| s.set_compact(both));
         let content = self.sidebar.read(cx).content_height();
-        self.follow_focus(window, cx);
+        self.follow_focus_with(shown_remote.as_ref(), window, cx);
         let (w, h) = match self.left_stack.get() {
             Some((_, _, w, h)) => (w, h),
             None => (
@@ -1276,7 +1294,8 @@ impl Root {
         // parts', from the last draw.
         if let (Some((_, _, _, side_h)), Some(list_h)) = (
             self.remote_side.get(),
-            self.shown_remote(cx)
+            shown_remote
+                .as_ref()
                 .and_then(|(_, f)| f.read(cx).list_height()),
         ) {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
@@ -1367,7 +1386,7 @@ impl Root {
                 }))
             }
             Part::Shown(_) => {
-                let files = self.files_view(&plan, cx);
+                let files = self.files_view(&plan, shown_remote.as_ref(), cx);
                 body = body.child(
                     div()
                         .debug_selector(|| "left-files".to_string())
@@ -1415,6 +1434,7 @@ impl Root {
     fn files_view(
         &mut self,
         plan: &left_panel::DockPlan,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
@@ -1467,7 +1487,7 @@ impl Root {
                     .text_color(hsla(p.text_dim)),
             );
         }
-        let toolbar = self.files_toolbar(cx);
+        let toolbar = self.files_toolbar(shown_remote, cx);
 
         // Mark the side the toolbar acts on, and tell the remote browser it is docked.
         let acting = self.acting_side();
@@ -1475,7 +1495,8 @@ impl Root {
             let on = side == FilesSide::Both && acting == Which::Local;
             l.update(cx, |v, _| v.set_marked(on));
         }
-        if let Some((i, f)) = self.shown_remote(cx) {
+        if let Some((i, f)) = shown_remote {
+            let i = *i;
             let host = self.docks[i].host.clone();
             let mut name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
             if host_is_private(&host) {
@@ -1633,7 +1654,6 @@ impl Root {
     fn remote_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let active = self.active_host(cx);
-        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
         let marked = self.panel.side == FilesSide::Both && self.acting_side() == Which::Remote;
         // No browser to show: the side's own line (its colour and name) and one short note.
         let frame = |label: String| {
@@ -1680,7 +1700,10 @@ impl Root {
                 .pt(px(6.0))
         };
         let row = self.browsers_row(active.as_ref().map(|a| &a.0), cx);
-        let inner = match left_panel::remote_for(active.as_ref().map(|a| &a.0), &open) {
+        let inner = match left_panel::remote_for_iter(
+            active.as_ref().map(|a| &a.0),
+            self.docks.iter().map(|d| &d.host),
+        ) {
             Remote::NotSsh => {
                 let mut b = buttons().child(self.note_button(
                     "files-connect",

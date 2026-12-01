@@ -103,14 +103,60 @@ impl Layout {
         }
     }
 
-    pub fn first_leaf(&self) -> PaneId {
+    /// Number of leaves in this layout without allocating.
+    pub fn leaf_count(&self) -> usize {
         match self {
-            Layout::Leaf(l) => *l,
-            Layout::Split { children, .. } => match children.first() {
-                Some((c, _)) => c.first_leaf(),
-                // A split with no children is never built; keep the function total.
-                None => PaneId(0),
-            },
+            Layout::Leaf(_) => 1,
+            Layout::Split { children, .. } => children.iter().map(|(c, _)| c.leaf_count()).sum(),
+        }
+    }
+
+    pub fn try_first_leaf(&self) -> Option<PaneId> {
+        match self {
+            Layout::Leaf(l) => Some(*l),
+            Layout::Split { children, .. } => {
+                children.first().and_then(|(c, _)| c.try_first_leaf())
+            }
+        }
+    }
+
+    pub fn first_leaf(&self) -> PaneId {
+        // A split with no children is never built; keep the function total.
+        self.try_first_leaf().unwrap_or(PaneId(0))
+    }
+
+    pub fn any_leaf(&self, mut f: impl FnMut(PaneId) -> bool) -> bool {
+        self.any_leaf_ref(&mut f)
+    }
+
+    fn any_leaf_ref(&self, f: &mut dyn FnMut(PaneId) -> bool) -> bool {
+        match self {
+            Layout::Leaf(l) => f(*l),
+            Layout::Split { children, .. } => children.iter().any(|(c, _)| c.any_leaf_ref(f)),
+        }
+    }
+
+    pub fn for_each_leaf(&self, mut f: impl FnMut(PaneId)) {
+        self.for_each_leaf_ref(&mut f);
+    }
+
+    fn for_each_leaf_ref(&self, f: &mut dyn FnMut(PaneId)) {
+        match self {
+            Layout::Leaf(l) => f(*l),
+            Layout::Split { children, .. } => {
+                children.iter().for_each(|(c, _)| c.for_each_leaf_ref(f))
+            }
+        }
+    }
+
+    pub fn find_leaf<T>(&self, mut f: impl FnMut(PaneId) -> Option<T>) -> Option<T> {
+        self.find_leaf_ref(&mut f)
+    }
+
+    fn find_leaf_ref<T>(&self, f: &mut dyn FnMut(PaneId) -> Option<T>) -> Option<T> {
+        match self {
+            Layout::Leaf(l) => f(*l),
+            Layout::Split { children, .. } => children.iter().find_map(|(c, _)| c.find_leaf_ref(f)),
         }
     }
 
@@ -354,22 +400,28 @@ impl Tab {
     /// The pane whose label the tab shows: its origin while that pane is in the tab, else the first
     /// pane of the layout.
     pub fn label_pane(&self) -> PaneId {
-        let leaves = self.layout.leaves();
-        if leaves.contains(&self.origin) {
+        if self.layout.contains(self.origin) {
             self.origin
         } else {
-            leaves.first().copied().unwrap_or(self.active)
+            self.layout.try_first_leaf().unwrap_or(self.active)
         }
     }
 
     /// None unless the tab is zoomed on a pane that is in its layout among two or more panes.
     pub fn zoom_indicator(&self) -> Option<ZoomIndicator> {
         let z = self.zoomed?;
-        let leaves = self.layout.leaves();
-        let pos = leaves.iter().position(|l| *l == z)?;
-        (leaves.len() >= 2).then_some(ZoomIndicator {
+        let mut pos = None;
+        let mut count = 0usize;
+        self.layout.for_each_leaf(|id| {
+            if id == z && pos.is_none() {
+                pos = Some(count);
+            }
+            count += 1;
+        });
+        let pos = pos?;
+        (count >= 2).then_some(ZoomIndicator {
             index: pos + 1,
-            count: leaves.len(),
+            count,
         })
     }
 }
@@ -454,7 +506,7 @@ impl<S> Workspace<S> {
     /// pane (nothing to zoom out of), else whether the tab is zoomed now.
     pub fn toggle_zoom(&mut self, tab: usize) -> Option<bool> {
         let t = self.tabs.get_mut(tab)?;
-        if t.layout.leaves().len() < 2 {
+        if t.layout.leaf_count() < 2 {
             t.zoomed = None;
             return None;
         }
@@ -660,7 +712,7 @@ impl<S> Workspace<S> {
                 }
                 // The zoomed pane is the active one, so it closes only as the active pane; a pane
                 // that was hidden behind it dying leaves the zoom alone, unless one pane is left.
-                if t.zoomed == Some(id) || t.layout.leaves().len() < 2 {
+                if t.zoomed == Some(id) || t.layout.leaf_count() < 2 {
                     t.zoomed = None;
                 }
                 let active = t.active;
@@ -721,6 +773,31 @@ impl<S> Workspace<S> {
             .map(|(id, r)| (id, r, shown.contains(&id)))
             .collect()
     }
+
+    /// Visit each pane of the active tab mutably without allocating a temporary `Vec<PaneId>`.
+    pub fn visit_active_tab_panes_mut(
+        &mut self,
+        mut f: impl FnMut(PaneId, Option<PaneId>, &mut S),
+    ) {
+        if let Some(t) = self.tabs.get(self.active) {
+            let zoomed = t.zoomed;
+            let panes = &mut self.panes;
+            t.layout.for_each_leaf(|id| {
+                if let Some(s) = panes.get_mut(&id) {
+                    f(id, zoomed, s);
+                }
+            });
+        }
+    }
+}
+
+/// Non-allocating counterpart to [`tab_attention`] for per-frame tab-strip rendering.
+pub fn tab_has_attention(tab: &Tab, shown: bool, mut needs: impl FnMut(PaneId) -> bool) -> bool {
+    if shown && tab.zoomed.is_none() {
+        return false;
+    }
+    tab.layout
+        .any_leaf(|id| (!shown || tab.zoomed != Some(id)) && needs(id))
 }
 
 /// A zoom hides every pane but the zoomed one. Does it hide a prompt (a pane in `prompts` other
@@ -739,6 +816,7 @@ pub fn zooming_would_hide_prompt(active: PaneId, prompts: &[PaneId]) -> bool {
 /// with a prompt. The shown tab gets no mark: its waiting panes are on screen with their own
 /// "Needs you" mark (rc.5 on-screen check: the dot on the tab in front of the user said nothing
 /// new), unless a zoom (`zoomed`) hides one of them.
+#[cfg(test)]
 pub fn tab_attention(shown: bool, zoomed: Option<PaneId>, prompts: &[PaneId]) -> bool {
     if shown {
         zoom_hides_prompt(zoomed, prompts)
@@ -1924,5 +2002,73 @@ mod tests {
             ..Default::default()
         };
         assert!(empty.check().is_err());
+    }
+
+    #[test]
+    fn non_allocating_layout_helpers_match_leaves() {
+        let p = [
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+        ];
+        let leaf = Layout::Leaf(p[0]);
+        assert_eq!(leaf.leaf_count(), leaf.leaves().len());
+        assert_eq!(leaf.try_first_leaf(), leaf.leaves().first().copied());
+        assert!(leaf.any_leaf(|id| id == p[0]));
+        assert!(!leaf.any_leaf(|id| id == p[1]));
+
+        let nested = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(p[0]), 0.3),
+                (
+                    Layout::Split {
+                        axis: Axis::Vertical,
+                        children: vec![(Layout::Leaf(p[1]), 0.5), (Layout::Leaf(p[2]), 0.5)],
+                    },
+                    0.4,
+                ),
+                (Layout::Leaf(p[3]), 0.3),
+            ],
+        };
+        let leaves = nested.leaves();
+        assert_eq!(nested.leaf_count(), leaves.len());
+        assert_eq!(nested.try_first_leaf(), leaves.first().copied());
+
+        let mut collected = Vec::new();
+        nested.for_each_leaf(|id| collected.push(id));
+        assert_eq!(collected, leaves);
+
+        for target in p {
+            assert_eq!(nested.any_leaf(|id| id == target), leaves.contains(&target));
+            assert_eq!(
+                nested.find_leaf(|id| (id == target).then_some(id)),
+                Some(target)
+            );
+        }
+        let missing = PaneId::alloc();
+        assert!(!nested.any_leaf(|id| id == missing));
+        assert_eq!(nested.find_leaf(|id| (id == missing).then_some(id)), None);
+
+        let tab = Tab {
+            id: 1,
+            title: "t".into(),
+            name: None,
+            origin: p[2],
+            layout: nested,
+            active: p[1],
+            zoomed: Some(p[1]),
+        };
+        assert_eq!(tab.label_pane(), p[2]);
+        assert_eq!(
+            tab.zoom_indicator(),
+            Some(ZoomIndicator { index: 2, count: 4 })
+        );
+        // Attention check matches tab_attention for background, shown, and zoomed tabs.
+        assert!(!tab_has_attention(&tab, true, |id| id == p[1]));
+        assert!(tab_has_attention(&tab, true, |id| id == p[2]));
+        assert!(tab_has_attention(&tab, false, |id| id == p[1]));
+        assert!(!tab_has_attention(&tab, false, |_| false));
     }
 }
