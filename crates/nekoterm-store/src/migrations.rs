@@ -198,6 +198,21 @@ CREATE INDEX history_quick_connect_used ON history_quick_connect(used_at DESC);
 ",
         apply: Some(backfill_bookmark_summary_cols),
     },
+    Migration {
+        version: 9,
+        name: "saved layouts",
+        sql: "
+CREATE TABLE layouts (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    json        TEXT NOT NULL,
+    reviewed_fp TEXT,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX layouts_updated ON layouts(updated_at);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

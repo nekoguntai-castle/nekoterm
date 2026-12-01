@@ -22,6 +22,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
             | DialogKind::Sync
+            | DialogKind::SaveLayout(_)
             | DialogKind::Unlock { .. }
     );
     !needs_store || services_ready
@@ -102,6 +103,32 @@ pub fn open(
         }
         DialogKind::Prompt(spec) => {
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::SaveLayout(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::SaveLayoutDialog::new(
+                    spec.initial_name,
+                    spec.tree,
+                    spec.stats,
+                    window,
+                    cx,
+                )
+            });
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::LayoutParams(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::LayoutParamsDialog::new(
+                    spec.layout_name,
+                    spec.params,
+                    spec.has_commands,
+                    spec.danger,
+                    spec.on_submit,
+                    window,
+                    cx,
+                )
+            });
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::ShellSetup => {

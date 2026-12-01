@@ -62,6 +62,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod ctx_menu;
+mod layouts;
 mod left;
 mod look;
 pub use look::WindowStatus;
@@ -403,6 +404,7 @@ struct Opened {
     settings: AppSettings,
     themes: Vec<StoreTheme>,
     profiles: Vec<Profile>,
+    layouts: Vec<nekoterm_store::layouts::SavedLayout>,
     trust_key: Arc<binding_trust::TrustKey>,
     /// The profile had settings or bookmarks before this start (not a fresh install).
     profile_existed: bool,
@@ -472,6 +474,8 @@ enum Dest {
     /// new tab was really opened (the connect may wait for an unlock or a question, fail, or be
     /// cancelled, and the placeholder must stay until then).
     Replace(PaneId),
+    /// Replace a Reconnect placeholder pane in place inside its existing tab and split tree.
+    ReplaceInPlace(PaneId),
     /// Reconnect this pane (by id; it may have been closed meanwhile).
     Pane(PaneId),
     /// Not a connection: the "Save password" offer of this pane waits for the unlock (its own purpose
@@ -496,6 +500,8 @@ enum Placement {
         target: PaneId,
         axis: Axis,
     },
+    /// Replace an existing placeholder pane in place inside its split tree.
+    ReplaceInPlace(PaneId),
     /// Not in a tab: the remote browser docked in the left panel (`root/left.rs`).
     Dock,
 }
@@ -580,7 +586,7 @@ fn reconnect_asks(live: bool) -> bool {
 /// A connect for a Reconnect tab whose placeholder is gone (closed while the prepare ran, or
 /// already replaced by an earlier press): it opens nothing.
 fn stale_replace(dest: &Dest, placeholder_exists: bool) -> bool {
-    matches!(dest, Dest::Replace(_)) && !placeholder_exists
+    matches!(dest, Dest::Replace(_) | Dest::ReplaceInPlace(_)) && !placeholder_exists
 }
 
 impl Dest {
@@ -590,6 +596,7 @@ impl Dest {
                 target: *target,
                 axis: *axis,
             },
+            Dest::ReplaceInPlace(id) => Placement::ReplaceInPlace(*id),
             Dest::Files(p) => *p,
             _ => Placement::NewTab,
         }
@@ -638,6 +645,7 @@ impl PendingQueue {
         self.items.retain(|q| {
             q.dest != Dest::Pane(id)
                 && q.dest != Dest::Replace(id)
+                && q.dest != Dest::ReplaceInPlace(id)
                 && q.dest != Dest::SaveOffer(id)
                 && !matches!(q.dest, Dest::Split { target, .. } if target == id)
                 && !matches!(q.dest, Dest::Files(Placement::Split { target, .. }) if target == id)
@@ -675,6 +683,10 @@ impl PendingQueue {
 enum ActiveMenu {
     Term(Box<ctx_menu::TermMenu>),
     Tab(tab_menu::TabMenu),
+    NewTab {
+        menu: Entity<crate::ui::menu::ContextMenu>,
+        _sub: Subscription,
+    },
     Files {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
@@ -686,7 +698,9 @@ impl ActiveMenu {
         match self {
             ActiveMenu::Term(m) => m.element().into_any_element(),
             ActiveMenu::Tab(m) => m.element().into_any_element(),
-            ActiveMenu::Files { menu, .. } => menu.clone().into_any_element(),
+            ActiveMenu::NewTab { menu, .. } | ActiveMenu::Files { menu, .. } => {
+                menu.clone().into_any_element()
+            }
         }
     }
 }
@@ -839,6 +853,12 @@ pub struct Root {
     profile_existed: bool,
     /// Tabs saved before an in-app update restart, taken from `Opened`.
     pending_restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
+    /// Cached saved layouts for the `+` new-tab menu and startup layout lookup.
+    layouts: Vec<nekoterm_store::layouts::SavedLayout>,
+    /// True once `open_initial` has run so debounced session saves never overwrite startup state
+    /// before it is read.
+    startup_restored: bool,
+    session_save_gen: u64,
     /// Update check, notice and downloads (`update/`).
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
@@ -1076,11 +1096,13 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
             }
         }
     }
+    let layouts = store.list_layouts().map_err(fail)?;
     Ok(Opened {
         store,
         settings,
         themes: snap.themes,
         profiles: snap.profiles,
+        layouts,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
         profile_existed,
         restore: (None, crate::update::restore::Taken::NoFile),
@@ -1192,6 +1214,9 @@ impl Root {
             temporary: false,
             profile_existed: false,
             pending_restore: (None, crate::update::restore::Taken::NoFile),
+            layouts: Vec::new(),
+            startup_restored: false,
+            session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
             quitting: false,
@@ -1509,6 +1534,7 @@ impl Root {
                 }));
                 self.profile_existed = o.profile_existed;
                 self.pending_restore = o.restore;
+                self.layouts = o.layouts;
                 self.phase = Phase::Ready;
                 self.apply_settings(
                     Arc::new(o.settings),
@@ -1526,8 +1552,8 @@ impl Root {
         self.pump_external(window, cx);
     }
 
-    /// Create the start-up tab(s): one per command-line request, or one local shell. Runs once,
-    /// after the store result (settings loaded, or defaults if it failed) is in place.
+    /// Create the start-up tab(s): one per command-line request, opt-in startup restore (or one-time
+    /// update restore), or one local shell. Runs once, after the store result is in place.
     fn open_initial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(initial) = self.initial.take() else {
             return;
@@ -1537,7 +1563,12 @@ impl Root {
         let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
         // After an update installed from inside the app: the tabs that were open, as Reconnect tabs.
-        self.reopen_after_update(window, cx);
+        let reopened_update = self.reopen_after_update(window, cx);
+        // Opt-in startup restore (D3): runs only when no CLI target and no update-restore tabs
+        // opened.
+        if self.ws.is_empty() && !asked && !reopened_update {
+            self.restore_on_startup(window, cx);
+        }
         let whats_new = self.whats_new_for_start(cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
@@ -1558,6 +1589,7 @@ impl Root {
         if let Some(w) = whats_new {
             self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
         }
+        self.startup_restored = true;
     }
 
     /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
@@ -1567,13 +1599,14 @@ impl Root {
     /// deleted off-thread here once consumed, so it applies once and never vanishes if window
     /// creation fails. Nothing connects: a saved or quick connection becomes a Reconnect tab; a
     /// plain local shell starts fresh (it is no connection, holds no secret and asks nothing).
-    fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns `true` if `update-restore.json` restored tabs.
+    fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use crate::update::restore::{self, TabKind, Taken};
         let (dir, taken) = std::mem::replace(&mut self.pending_restore, (None, Taken::NoFile));
         // A temporary profile writes nothing and reads nothing; a store that did not open leaves
         // the file for the next start.
         if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
-            return;
+            return false;
         }
         if !matches!(taken, Taken::NoFile)
             && let Some(dir) = dir
@@ -1583,16 +1616,19 @@ impl Root {
                 .detach();
         }
         let read = match taken {
-            Taken::NoFile => return,
+            Taken::NoFile => return false,
             Taken::Rejected(why) => {
                 eprintln!(
                     "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
                 );
-                return;
+                return false;
             }
             Taken::Found(s) => Ok(*s),
         };
         let tabs = restore::decide(read, self.settings.reopen_tabs_after_update);
+        if tabs.is_empty() {
+            return false;
+        }
         eprintln!(
             "nekoterm: update: reopening {} tab(s) after the update",
             tabs.len()
@@ -1627,6 +1663,7 @@ impl Root {
                 }
             }
         }
+        true
     }
 
     /// The What's new tab to open at this start, if any (`whats_new::should_show`); the version
@@ -1659,6 +1696,41 @@ impl Root {
         w
     }
 
+    /// Build a `PaneState` for a `NoticeView` (used by `open_notice_tab`, layout placeholders, and
+    /// restored sessions).
+    fn build_notice_entry(
+        &self,
+        id: PaneId,
+        kind: NoticeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneState {
+        let title = crate::notice_view::title_of(&kind);
+        let view = cx.new(|cx| NoticeView::new(kind, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _v, ev: &NoticeEvent, window, cx| match ev {
+                NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
+                NoticeEvent::Close => this.close_pane(id, window, cx),
+            },
+        );
+        PaneState {
+            view: Pane::Notice(view),
+            title: title.clone(),
+            osc: String::new(),
+            bookmark_id: None,
+            fingerprint: None,
+            layers: Layers::default(),
+            log: LogMeta::default(),
+            private: false,
+            quick_text: None,
+            open_label: title,
+            activity: Default::default(),
+            _sub: sub,
+        }
+    }
+
     /// A tab that holds no session (`notice_view`).
     fn open_notice_tab(
         &mut self,
@@ -1667,73 +1739,85 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         let id = PaneId::alloc();
-        let title = crate::notice_view::title_of(&kind);
-        let view = cx.new(|cx| NoticeView::new(kind, cx));
-        let sub = cx.subscribe_in(
-            &view,
-            window,
-            move |this, _v, ev: &NoticeEvent, window, cx| match ev {
-                NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
-            },
-        );
-        self.push_tab(
-            id,
-            Pane::Notice(view),
-            title,
-            None,
-            Layers::default(),
-            LogMeta::default(),
-            sub,
-            Placement::NewTab,
-            window,
-            cx,
-        )
-        .then_some(id)
+        let state = self.build_notice_entry(id, kind, window, cx);
+        self.push_state_tab(id, state, Placement::NewTab, window, cx)
+            .then_some(id)
     }
 
-    /// Enter (or the button) on a Reconnect tab: open that session the usual way (its questions
-    /// about host keys, unlocking and passwords are asked as always). The new session opens first
-    /// and the placeholder is closed only once the new tab exists: a cancelled unlock, a deleted
-    /// bookmark, a refused address or a failed start keeps the placeholder, and closing it first
-    /// would empty the window (and quit) when it is the last tab. The new tab opens at the end of
-    /// the strip.
+    /// Enter (or the button) on a Reconnect tab or SessionReconnect pane: open that session the
+    /// usual way. For `Reconnect` (update restore), opens a new tab and closes the placeholder;
+    /// for `SessionReconnect` (session restore / startup layout), replaces the placeholder in place
+    /// inside its existing split tree.
     fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::TabKind;
-        let rec = self.ws.pane(id).and_then(|p| match &p.view {
-            Pane::Notice(v) => v.read(cx).record().cloned(),
+        let info = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => {
+                let vr = v.read(cx);
+                vr.record().cloned().map(|r| (r, vr.is_session_reconnect()))
+            }
             _ => None,
         });
-        let Some(rec) = rec else { return };
+        let Some((rec, is_session)) = info else {
+            return;
+        };
         // One connect at a time: it is asynchronous, and a second press before it answers would
         // open a second session.
         let allowed = match self.ws.pane(id).map(|p| &p.view) {
-            Some(Pane::Notice(v)) => v.update(cx, |v, _| v.begin_reconnect()),
+            Some(Pane::Notice(v)) => v.update(cx, |v, cx| v.begin_reconnect(cx)),
             _ => false,
         };
         if !allowed {
             return;
         }
+        let dest = if is_session {
+            Dest::ReplaceInPlace(id)
+        } else {
+            Dest::Replace(id)
+        };
+        let placement = dest.placement();
         match rec.kind {
             TabKind::Local => {
-                let before = self.ws.tabs.len();
-                self.new_local_tab(window, cx);
-                if self.ws.tabs.len() > before {
-                    let new = self.ws.tabs.last().map(|t| t.active);
-                    self.close_replaced(&Dest::Replace(id), new, window, cx);
+                let new = self.new_local_at(
+                    None,
+                    None,
+                    Layers::default(),
+                    None,
+                    None,
+                    None,
+                    placement,
+                    window,
+                    cx,
+                );
+                if let Some(new_id) = new {
+                    if !is_session {
+                        self.close_replaced(&dest, Some(new_id), window, cx);
+                    }
                 } else {
                     self.end_reconnect(id, cx);
                 }
             }
             TabKind::Bookmark { id: bookmark } => {
-                self.connect_bookmark(bookmark, Dest::Replace(id), window, cx);
+                self.connect_bookmark(bookmark, dest, window, cx);
             }
             TabKind::Quick { text } => {
-                match self.connect_quick_text(&text, false, false, window, cx) {
+                match self.connect_quick_text_at(&text, false, false, placement, window, cx) {
                     Ok(new) => {
-                        self.close_replaced(&Dest::Replace(id), Some(new), window, cx);
+                        if !is_session {
+                            self.close_replaced(&dest, Some(new), window, cx);
+                        }
                     }
                     Err(r) => {
                         self.end_reconnect(id, cx);
+                        if is_session
+                            && let Some(PaneState {
+                                view: Pane::Notice(v),
+                                ..
+                            }) = self.ws.pane(id)
+                        {
+                            let v = v.clone();
+                            let msg = r.message.clone();
+                            v.update(cx, |v, cx| v.set_reconnect_error(Some(msg), cx));
+                        }
                         self.toast(ToastLevel::Warning, r.message, cx)
                     }
                 }
@@ -1748,7 +1832,7 @@ impl Root {
             _ => None,
         });
         if let Some(v) = view {
-            v.update(cx, |v, _| v.end_reconnect());
+            v.update(cx, |v, cx| v.end_reconnect(cx));
         }
     }
 
@@ -2050,6 +2134,25 @@ impl Root {
         {
             self.sidebar.update(cx, |s, cx| s.reload(cx));
         }
+        if self.startup_restored
+            && crate::layouts_ui::StartupRestoreMode::from_settings(&old)
+                != crate::layouts_ui::StartupRestoreMode::from_settings(&settings)
+        {
+            if crate::layouts_ui::StartupRestoreMode::from_settings(&settings)
+                == crate::layouts_ui::StartupRestoreMode::LastSession
+            {
+                self.schedule_session_save(cx);
+            } else if !self.temporary && !app::is_temporary(cx) {
+                self.session_save_gen = crate::session_restore::next_save_gen();
+                let save_gen = self.session_save_gen;
+                cx.background_spawn(async move {
+                    if let Ok(dir) = nekoterm_store::default_data_dir() {
+                        crate::session_restore::remove_gen(&dir, save_gen);
+                    }
+                })
+                .detach();
+            }
+        }
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
@@ -2274,6 +2377,15 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Size<gpui::Pixels>> {
+        if let Placement::ReplaceInPlace(target) = at {
+            let area = self.tile_box(window);
+            let r = self
+                .ws
+                .tab_index_of(target)
+                .and_then(|i| self.ws.tabs.get(i))
+                .and_then(|t| t.layout.rect_of(area, target))?;
+            return Some(gpui::size(px(r.w), px(r.h)));
+        }
         let Placement::Split { target, axis } = at else {
             return Some(self.content_size(window));
         };
@@ -2307,40 +2419,15 @@ impl Root {
         Some(gpui::size(px(r.w), px(r.h)))
     }
 
-    /// Add a pane at `at` and make it the active one of its tab, with that tab shown. A new tab is
-    /// selected; a split ends the tab's zoom. `id` was allocated before the view so its
-    /// subscription could capture it. False when the pane could not be placed (its state, and with
-    /// it the view, is dropped).
-    fn push_tab(
+    fn push_state_tab(
         &mut self,
         id: PaneId,
-        view: Pane,
-        title: String,
-        bookmark_id: Option<String>,
-        layers: Layers,
-        log: LogMeta,
-        sub: Subscription,
+        state: PaneState,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if at == Placement::Dock {
-            return self.install_dock(id, view, title, bookmark_id, layers, log, sub, window, cx);
-        }
-        let state = PaneState {
-            view,
-            title: title.clone(),
-            osc: String::new(),
-            bookmark_id,
-            fingerprint: None,
-            layers,
-            log,
-            private: false,
-            quick_text: None,
-            open_label: title.clone(),
-            activity: Default::default(),
-            _sub: sub,
-        };
+        let title = state.title.clone();
         let idx = match at {
             Placement::NewTab => {
                 let tab_id = self.next_id;
@@ -2352,6 +2439,15 @@ impl Root {
                     Some(i) => i,
                     None => return false,
                 }
+            }
+            Placement::ReplaceInPlace(target) => {
+                let Some((old, i)) = self.ws.replace_pane_in_place(target, id, state) else {
+                    return false;
+                };
+                self.track_cleanup(&old.view, window, cx);
+                drop(old);
+                self.pending.drop_pane(target);
+                i
             }
             Placement::Dock => return false,
         };
@@ -2370,7 +2466,21 @@ impl Root {
                 // The layout changed: every pane of the tab gets its new size once.
                 self.apply_sizes(window, cx);
             }
+            Placement::ReplaceInPlace(_) => {
+                self.sync_unlock_dialog(window, cx);
+                self.broadcast_reconcile(false, cx);
+                if panes::split_shows_tab(self.ws.active, idx)
+                    && self.focus_state(window, cx).keyboard_in_panes()
+                {
+                    self.select(idx, window, cx);
+                } else {
+                    self.refresh_titles(window, cx);
+                }
+                self.apply_sizes(window, cx);
+                self.apply_to_panes(window, cx);
+            }
         }
+        self.schedule_session_save(cx);
         true
     }
 
@@ -2427,27 +2537,20 @@ impl Root {
         );
     }
 
-    /// A local shell pane at `at`. The new pane's id, or None when it could not be placed.
-    fn new_local_at(
+    /// Build a `PaneState` for a local shell without inserting it yet.
+    fn build_local_entry(
         &mut self,
+        id: PaneId,
+        size: gpui::Size<gpui::Pixels>,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
         ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
-        at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<PaneId> {
-        // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
-        debug_assert!(
-            prefetched.is_none()
-                || (local.is_none() && bookmark_id.is_none() && ov == Layers::default()),
-            "a prefetched shell can only serve a plain default local tab"
-        );
-        let id = PaneId::alloc();
-        let size = self.plan_placement(id, at, window, cx)?;
+    ) -> PaneState {
         let title = local
             .as_ref()
             .map(|(_, t)| t.clone())
@@ -2503,19 +2606,56 @@ impl Root {
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
             ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
-        self.push_tab(
+        PaneState {
+            view: Pane::Local(view),
+            title: title.clone(),
+            osc: String::new(),
+            bookmark_id,
+            fingerprint: None,
+            layers: ov,
+            log: meta,
+            private: false,
+            quick_text: None,
+            open_label: title,
+            activity: Default::default(),
+            _sub: sub,
+        }
+    }
+
+    /// A local shell pane at `at`. The new pane's id, or None when it could not be placed.
+    fn new_local_at(
+        &mut self,
+        local: Option<(nekoterm_store::model::LocalSession, String)>,
+        bookmark_id: Option<String>,
+        ov: Layers,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
+        start_dir: Option<std::path::PathBuf>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
+        debug_assert!(
+            prefetched.is_none()
+                || (local.is_none() && bookmark_id.is_none() && ov == Layers::default()),
+            "a prefetched shell can only serve a plain default local tab"
+        );
+        let id = PaneId::alloc();
+        let size = self.plan_placement(id, at, window, cx)?;
+        let state = self.build_local_entry(
             id,
-            Pane::Local(view),
-            title,
+            size,
+            local,
             bookmark_id,
             ov,
-            meta,
-            sub,
-            at,
+            log_overrides,
+            prefetched,
+            start_dir,
             window,
             cx,
-        )
-        .then_some(id)
+        );
+        self.push_state_tab(id, state, at, window, cx).then_some(id)
     }
 
     fn open_ssh(
@@ -2538,17 +2678,18 @@ impl Root {
         );
     }
 
-    /// An SSH pane at `at`. The new pane's id, or None when it could not be placed.
-    fn open_ssh_at(
+    /// Build a `PaneState` for an SSH session without inserting it yet.
+    fn build_ssh_entry(
         &mut self,
+        id: PaneId,
+        size: gpui::Size<gpui::Pixels>,
         start: SshStart,
         saved: SavedSecrets,
         ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
-        at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<PaneId> {
+    ) -> PaneState {
         // The report redacts what the log says about this host, user, title, jumps, and proxy.
         crate::report::seen::note_connection(
             &start.opts.target.host,
@@ -2570,8 +2711,6 @@ impl Root {
             }
             _ => {}
         }
-        let id = PaneId::alloc();
-        let size = self.plan_placement(id, at, window, cx)?;
         // The size the view starts its terminal with (it is corrected once at its first paint).
         cx.set_global(ContentArea(size));
         let meta = LogMeta {
@@ -2663,20 +2802,53 @@ impl Root {
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
-        let placed = self
-            .push_tab(
+        PaneState {
+            view: Pane::Ssh(view),
+            title: label.clone(),
+            osc: String::new(),
+            bookmark_id,
+            fingerprint: None,
+            layers: ov,
+            log: meta,
+            private,
+            quick_text: None,
+            open_label: label,
+            activity: Default::default(),
+            _sub: sub,
+        }
+    }
+
+    /// An SSH pane at `at`. The new pane's id, or None when it could not be placed.
+    fn open_ssh_at(
+        &mut self,
+        start: SshStart,
+        saved: SavedSecrets,
+        ov: Layers,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let id = PaneId::alloc();
+        let size = self.plan_placement(id, at, window, cx)?;
+        let private = start.private;
+        let state = self.build_ssh_entry(id, size, start, saved, ov, log_overrides, window, cx);
+        let placed = if at == Placement::Dock {
+            self.install_dock(
                 id,
-                Pane::Ssh(view),
-                label,
-                bookmark_id,
-                ov,
-                meta,
-                sub,
-                at,
+                state.view,
+                state.title,
+                state.bookmark_id,
+                state.layers,
+                state.log,
+                state._sub,
                 window,
                 cx,
             )
-            .then_some(id);
+            .then_some(id)
+        } else {
+            self.push_state_tab(id, state, at, window, cx).then_some(id)
+        };
         self.mark_private(placed, private)
     }
 
@@ -2695,21 +2867,16 @@ impl Root {
         self.open_stream_at(plan, Placement::NewTab, window, cx);
     }
 
-    /// A telnet or serial pane at `at`. The new pane's id, or None when it could not be placed
-    /// (the plan's password is released then).
-    fn open_stream_at(
+    /// Build a `PaneState` for a telnet or serial session without inserting it yet.
+    fn build_stream_entry(
         &mut self,
+        id: PaneId,
+        size: gpui::Size<gpui::Pixels>,
         plan: StreamPlan,
-        at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<PaneId> {
+    ) -> PaneState {
         crate::report::seen::note_connection(&plan.host(), "", &plan.label);
-        let id = PaneId::alloc();
-        let Some(size) = self.plan_placement(id, at, window, cx) else {
-            plan.release_password();
-            return None;
-        };
         cx.set_global(ContentArea(size));
         let ov = plan.terminal.clone();
         let meta = LogMeta {
@@ -2769,20 +2936,39 @@ impl Root {
             }
         });
         let title = view.read(cx).title(cx);
-        let placed = self
-            .push_tab(
-                id,
-                Pane::Stream(view),
-                title,
-                bookmark_id,
-                ov,
-                meta,
-                sub,
-                at,
-                window,
-                cx,
-            )
-            .then_some(id);
+        PaneState {
+            view: Pane::Stream(view),
+            title: title.clone(),
+            osc: String::new(),
+            bookmark_id,
+            fingerprint: None,
+            layers: ov,
+            log: meta,
+            private,
+            quick_text: None,
+            open_label: title,
+            activity: Default::default(),
+            _sub: sub,
+        }
+    }
+
+    /// A telnet or serial pane at `at`. The new pane's id, or None when it could not be placed
+    /// (the plan's password is released then).
+    fn open_stream_at(
+        &mut self,
+        plan: StreamPlan,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let id = PaneId::alloc();
+        let Some(size) = self.plan_placement(id, at, window, cx) else {
+            plan.release_password();
+            return None;
+        };
+        let private = plan.private;
+        let state = self.build_stream_entry(id, size, plan, window, cx);
+        let placed = self.push_state_tab(id, state, at, window, cx).then_some(id);
         self.mark_private(placed, private)
     }
 
@@ -3816,6 +4002,8 @@ impl Root {
             }
         }
         self.quitting = true;
+        // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
+        self.write_session_snapshot_now(cx);
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
@@ -3846,6 +4034,7 @@ impl Root {
     /// are shut down, so the app does not stay as a half-closed window: it says so in plain words
     /// (an error notice stays 8 seconds) and closes after that.
     fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
+        self.write_session_snapshot_now(cx);
         if install {
             // Before the installer: its restart reads this (and a failed start removes it again).
             self.write_restore_snapshot(cx);
@@ -3902,6 +4091,7 @@ impl Root {
             self.reap_docks(window, cx);
         }
         self.after_tab_removed(idx, old_active, window, cx);
+        self.schedule_session_save(cx);
     }
 
     /// The tab at `tab` is gone (its last pane closed, or it was closed as a batch): quit when it was
@@ -3971,6 +4161,7 @@ impl Root {
                 }
             }
         }
+        self.schedule_session_save(cx);
     }
 
     fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4445,8 +4636,23 @@ impl Root {
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.reload_layouts(cx);
                 self.revalidate_offers(cx);
                 self.refresh_tints(window, cx);
+            }
+            AppRequest::LayoutsChanged => {
+                self.reload_layouts(cx);
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                for m in &self.modals {
+                    if m.role == ModalRole::Settings
+                        && let Ok(d) = m
+                            .view
+                            .clone()
+                            .downcast::<crate::settings_ui::SettingsDialog>()
+                    {
+                        d.update(cx, |d, cx| d.reload_startup_layouts(cx));
+                    }
+                }
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -4984,6 +5190,9 @@ impl Root {
         if action.quick_command_id().is_some() {
             return self.run_bound_quick_command(chord, action, window, cx);
         }
+        if action.layout_id().is_some() {
+            return self.run_bound_layout(chord, action, window, cx);
+        }
         // An action that opens nothing (starting broadcast typing): the record carries a keyed
         // fingerprint of its fixed word; without the record it asks, saying what it does.
         if let Some(word) = action.fixed_fingerprint() {
@@ -5213,6 +5422,8 @@ impl Root {
             // Run from the palette or Settings: the user's own request. A bound key goes through
             // `run_bound_quick_command` instead (`run_bound_external`).
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
+            Action::SaveLayout => self.save_tab_as_layout(None, window, cx),
+            Action::OpenLayout { id } => self.open_layout_by_id(id, window, cx),
             Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
@@ -6338,9 +6549,15 @@ impl Root {
         // closed-and-reopened palette never receives a stale load.
         app::with_store(
             cx,
-            |svc| svc.store().list_quick_commands().ok(),
-            move |root: &mut Root, list, cx| {
-                let Some(Some(list)) = list else { return };
+            |svc| {
+                let quick = svc.store().list_quick_commands().ok();
+                let layouts = svc.store().list_layouts().ok();
+                (quick, layouts)
+            },
+            move |root: &mut Root, res, cx| {
+                let Some((quick_opt, layouts_opt)) = res else {
+                    return;
+                };
                 let Some(target) = weak.upgrade() else { return };
                 if !root
                     .palette_view
@@ -6349,15 +6566,29 @@ impl Root {
                 {
                     return;
                 }
-                let entries = list
-                    .into_iter()
-                    .map(|q| crate::palette_view::QuickEntry {
-                        id: q.id,
-                        name: q.name,
-                        description: q.description,
-                    })
-                    .collect();
-                target.update(cx, |p, cx| p.set_quick(entries, cx));
+                if let Some(list) = quick_opt {
+                    let entries = list
+                        .into_iter()
+                        .map(|q| crate::palette_view::QuickEntry {
+                            id: q.id,
+                            name: q.name,
+                            description: q.description,
+                        })
+                        .collect();
+                    target.update(cx, |p, cx| p.set_quick(entries, cx));
+                }
+                if let Some(layouts) = layouts_opt {
+                    root.layouts = layouts.clone();
+                    let entries = layouts
+                        .into_iter()
+                        .map(|l| crate::palette_view::LayoutEntry {
+                            id: l.id,
+                            name: l.name,
+                            panes: l.tree.leaf_count(),
+                        })
+                        .collect();
+                    target.update(cx, |p, cx| p.set_layouts(entries, cx));
+                }
             },
         );
         self.sync_focus(window, cx);
@@ -6469,7 +6700,7 @@ impl Root {
         // the history (the source pane's entry stands).
         let split_source = match at {
             Placement::Split { target, .. } => Some(target),
-            Placement::NewTab | Placement::Dock => None,
+            Placement::NewTab | Placement::Dock | Placement::ReplaceInPlace(_) => None,
         };
         if split_source.is_some() {
             write = None;
@@ -6844,14 +7075,14 @@ impl Root {
     ) {
         // A Reconnect tab's connect answered: its next press may retry. If the placeholder is
         // gone (closed meanwhile, or already replaced by an earlier press) nothing is opened.
-        if let Dest::Replace(old) = &dest {
+        if let Dest::Replace(old) | Dest::ReplaceInPlace(old) = &dest {
             let old = *old;
             let notice = self.ws.pane(old).and_then(|p| match &p.view {
                 Pane::Notice(v) => Some(v.clone()),
                 _ => None,
             });
             if let Some(v) = &notice {
-                v.update(cx, |v, _| v.end_reconnect());
+                v.update(cx, |v, cx| v.end_reconnect(cx));
             }
             if stale_replace(&dest, notice.is_some()) {
                 if let Prepared::Stream(plan) = r {
@@ -7018,6 +7249,7 @@ impl Root {
                     },
                     Dest::NewTab
                     | Dest::Replace(_)
+                    | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
                     | Dest::Files(_) => None,
@@ -7087,6 +7319,7 @@ impl Root {
                     },
                     Dest::NewTab
                     | Dest::Replace(_)
+                    | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
                     | Dest::Files(_) => None,
@@ -7159,10 +7392,37 @@ impl Root {
             Prepared::NeedsUnlock { bookmark_title } => {
                 self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
             }
+            Prepared::BookmarkNotFound(msg) => {
+                if matches!(dest, Dest::Files(Placement::Dock)) {
+                    self.dock_opening
+                        .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                }
+                if let Dest::ReplaceInPlace(old) = dest
+                    && let Some(PaneState {
+                        view: Pane::Notice(v),
+                        ..
+                    }) = self.ws.pane(old)
+                {
+                    let v = v.clone();
+                    let err_msg = msg.clone();
+                    v.update(cx, |v, cx| v.set_unavailable(err_msg, cx));
+                }
+                self.toast(ToastLevel::Error, msg, cx);
+            }
             Prepared::Failed(msg) => {
                 if matches!(dest, Dest::Files(Placement::Dock)) {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                }
+                if let Dest::ReplaceInPlace(old) = dest
+                    && let Some(PaneState {
+                        view: Pane::Notice(v),
+                        ..
+                    }) = self.ws.pane(old)
+                {
+                    let v = v.clone();
+                    let err_msg = msg.clone();
+                    v.update(cx, |v, cx| v.set_reconnect_error(Some(err_msg), cx));
                 }
                 self.toast(ToastLevel::Error, msg, cx);
             }
@@ -8774,9 +9034,24 @@ mod tests {
         let old = pid(17);
         assert!(stale_replace(&Dest::Replace(old), false));
         assert!(!stale_replace(&Dest::Replace(old), true));
+        assert!(stale_replace(&Dest::ReplaceInPlace(old), false));
+        assert!(!stale_replace(&Dest::ReplaceInPlace(old), true));
         // Only a replace can be stale this way.
         assert!(!stale_replace(&Dest::NewTab, false));
         assert!(!stale_replace(&Dest::Pane(old), false));
+    }
+
+    #[test]
+    fn replace_in_place_places_in_place_and_drops_with_pane() {
+        let id = pid(22);
+        let dest = Dest::ReplaceInPlace(id);
+        assert_eq!(dest.placement(), Placement::ReplaceInPlace(id));
+        assert_eq!(placeholder_to_close(&dest, Some(pid(23))), None);
+        let mut q = PendingQueue::default();
+        q.push(pend("a", Dest::ReplaceInPlace(id)));
+        q.push(pend("b", Dest::ReplaceInPlace(pid(24))));
+        q.drop_pane(id);
+        assert_eq!(q.take_all(), vec![pend("b", Dest::ReplaceInPlace(pid(24)))]);
     }
 
     #[test]

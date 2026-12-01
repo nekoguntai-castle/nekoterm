@@ -254,6 +254,7 @@ impl SettingsDialog {
             l.rotate.read(cx).focus_handle(cx),
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
+            self.startup_layout.read(cx).focus_handle(cx),
             self.quick.name.read(cx).focus_handle(cx),
             self.quick.text.read(cx).focus_handle(cx),
             self.quick.description.read(cx).focus_handle(cx),
@@ -576,6 +577,11 @@ impl SettingsDialog {
                 }
                 nekoterm_store::env_label::SETTING_KEY => {
                     self.env_sync_from_settings(cx);
+                }
+                crate::layouts_ui::STARTUP_LAYOUT_ID_KEY => {
+                    let v = crate::layouts_ui::startup_layout_id(&self.s);
+                    self.startup_layout
+                        .update(cx, |sel, cx| sel.set_selected(v.as_deref(), cx));
                 }
                 _ => {}
             }

@@ -290,6 +290,22 @@ pub struct PromptSpec {
 }
 
 #[derive(Clone)]
+pub struct SaveLayoutSpec {
+    pub initial_name: String,
+    pub tree: nekoterm_store::layouts::LayoutNode,
+    pub stats: crate::layouts_ui::CaptureStats,
+}
+
+#[derive(Clone)]
+pub struct LayoutParamsSpec {
+    pub layout_name: String,
+    pub params: Vec<nekoterm_store::layouts::LayoutParam>,
+    pub has_commands: bool,
+    pub danger: bool,
+    pub on_submit: crate::layouts_ui::ParamsSubmit,
+}
+
+#[derive(Clone)]
 pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
@@ -306,6 +322,8 @@ pub enum DialogKind {
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
     Prompt(PromptSpec),
+    SaveLayout(SaveLayoutSpec),
+    LayoutParams(LayoutParamsSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
     /// The redacted problem report with a Copy button.
@@ -345,6 +363,8 @@ pub enum AppRequest {
     RevokeX11Host(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    /// Saved workspace layouts changed: reload the sidebar / settings list.
+    LayoutsChanged,
     ThemesChanged,
     /// Show this theme on the active terminal without saving (None: back to the saved one).
     ThemePreview(Option<String>),

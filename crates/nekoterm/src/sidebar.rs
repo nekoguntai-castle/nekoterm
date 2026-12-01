@@ -28,6 +28,7 @@ use gpui::{
     Point, Render, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
     Window, canvas, div, px,
 };
+use nekoterm_store::layouts::SavedLayout;
 use nekoterm_store::model::{GroupNode, Tree};
 use nekoterm_store::{BookmarkSummary, DeleteMode, Error as StoreError};
 use std::cell::Cell;
@@ -612,6 +613,7 @@ struct Loaded {
     /// empty when history is off.
     merged_recents: Vec<recent::Item>,
     history_on: bool,
+    layouts: Vec<SavedLayout>,
 }
 
 #[derive(Clone)]
@@ -675,6 +677,8 @@ pub struct Sidebar {
     recent_open: bool,
     /// Boundary-scheduled redraw timer for relative timestamps in Recent.
     recent_timer: Option<gpui::Task<()>>,
+    /// The saved Layouts section is expanded.
+    layouts_open: bool,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
     /// Cached parsed environment labels keyed by the `AppSettings` Arc so `virtual_list`
@@ -731,6 +735,7 @@ impl Sidebar {
             hint: None,
             recent_open: true,
             recent_timer: None,
+            layouts_open: true,
             compact: false,
             label_cache: None,
         };
@@ -818,14 +823,15 @@ impl Sidebar {
                 } else {
                     Vec::new()
                 };
-                Ok((nodes, index, merged_recents, history_on))
+                let layouts = svc.store().list_layouts()?;
+                Ok((nodes, index, merged_recents, history_on, layouts))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((nodes, index, merged_recents, history_on))) => {
+                    Some(Ok((nodes, index, merged_recents, history_on, layouts))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -841,6 +847,7 @@ impl Sidebar {
                             index: Arc::new(index),
                             merged_recents,
                             history_on,
+                            layouts,
                         });
                         this.rebuild(cx);
                         this.schedule_recent_tick(cx);
@@ -2023,13 +2030,186 @@ impl Sidebar {
             Some(_) if self.rows.is_empty() => 48.0,
             Some(_) => self.rows.len() as f32 * ROW_HEIGHT + 4.0,
         };
+        let layouts_h = match &self.loaded {
+            Some(l) => {
+                if !self.layouts_open || l.layouts.is_empty() {
+                    26.0
+                } else {
+                    26.0 + (l.layouts.len() as f32 * 24.0 + 4.0).min(156.0)
+                }
+            }
+            None => 0.0,
+        };
         let recent = match &self.loaded {
             Some(l) => {
                 Self::recent_section_height(l.history_on, self.recent_open, l.merged_recents.len())
             }
             None => 0.0,
         };
-        head + body + recent
+        head + body + layouts_h + recent
+    }
+
+    fn ask_delete_layout(&self, id: String, name: String, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let display = crate::ui::display::display_text(&name, 60);
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Delete saved layout?".into(),
+            message: format!("Delete \"{display}\"? This cannot be undone."),
+            confirm_label: "Delete".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: Rc::new(move |_w, cx| {
+                let _ = sb.update(cx, |s, cx| {
+                    s.perform_delete_layout(id.clone(), display.clone(), cx)
+                });
+            }),
+        })));
+    }
+
+    fn perform_delete_layout(&mut self, id: String, display: String, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            move |svc| svc.store().delete_layout(&id),
+            move |this, r, cx| match r {
+                Some(Ok(_)) => {
+                    cx.emit(AppRequest::LayoutsChanged);
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Info,
+                        format!("Deleted layout \"{display}\"."),
+                    ));
+                    this.reload(cx);
+                }
+                Some(Err(e)) => cx.emit(AppRequest::Toast(
+                    ToastLevel::Error,
+                    describe_store_error(&e),
+                )),
+                None => {}
+            },
+        );
+    }
+
+    fn render_layouts(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let l = self.loaded.as_ref()?;
+        let open = self.layouts_open;
+        let has_rows = !l.layouts.is_empty();
+        let header = div()
+            .id("sb-layouts-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim))
+            .on_click(cx.listener(|s, _e, _w, cx| {
+                s.layouts_open = !s.layouts_open;
+                cx.notify();
+            }))
+            .child(if has_rows && open {
+                "\u{25be}"
+            } else {
+                "\u{25b8}"
+            })
+            .child(div().flex_1().child("Layouts"))
+            .child(
+                div()
+                    .id("sb-layouts-save")
+                    .px(px(5.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("+ Save")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        "Save current tab as a layout",
+                        p,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_s, _e, _w, cx| {
+                        cx.stop_propagation();
+                        cx.emit(AppRequest::Run(crate::actions::Action::SaveLayout));
+                    })),
+            );
+        let mut col = div()
+            .id("sb-layouts")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(184.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .child(header);
+        if open && has_rows {
+            let mut list = div()
+                .id("sb-layouts-list")
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+            for (i, layout) in l.layouts.iter().enumerate() {
+                let open_id = layout.id.clone();
+                let del_id = layout.id.clone();
+                let del_name = layout.name.clone();
+                let panes = layout.tree.leaf_count();
+                let pane_label = if panes == 1 {
+                    "1 pane".to_string()
+                } else {
+                    format!("{panes} panes")
+                };
+                let row = div()
+                    .id(("sb-layout-row", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(p.hover)))
+                    .on_click(cx.listener(move |_s, _e, _w, cx| {
+                        cx.emit(AppRequest::Run(crate::actions::Action::OpenLayout {
+                            id: open_id.clone(),
+                        }));
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .child(crate::ui::display::title_text(&layout.name, "(untitled)")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(hsla(p.text_dim))
+                            .child(pane_label),
+                    )
+                    .child(
+                        div()
+                            .id(("sb-layout-del", i))
+                            .flex_none()
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                            .child("\u{d7}")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |s, _e, _w, cx| {
+                                cx.stop_propagation();
+                                s.ask_delete_layout(del_id.clone(), del_name.clone(), cx);
+                            })),
+                    );
+                list = list.child(row);
+            }
+            col = col.child(list);
+        }
+        Some(col.into_any_element())
     }
 
     fn now_ms() -> i64 {
@@ -2553,6 +2733,9 @@ impl Render for Sidebar {
                 b = b.child(body);
                 b
             });
+        if let Some(l) = self.render_layouts(p, cx) {
+            root = root.child(l);
+        }
         if let Some(r) = self.render_recents(p, cx) {
             root = root.child(r);
         }

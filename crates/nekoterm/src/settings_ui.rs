@@ -24,6 +24,7 @@ use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scroll::scroll_container;
+use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
@@ -640,6 +641,8 @@ pub struct SettingsDialog {
     shell_err: Option<String>,
     shell_args: Entity<TextField>,
     args_err: Option<String>,
+    startup_layout: Entity<Select>,
+    startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
     sync_path: Entity<TextField>,
@@ -973,6 +976,31 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
+        let startup_layout = cx.new(|cx| {
+            let mut sel = Select::new(Vec::new(), crate::layouts_ui::startup_layout_id(&s), p, cx);
+            sel.set_placeholder("Select a saved layout...");
+            sel
+        });
+        subs.push(
+            cx.subscribe(&startup_layout, |this, _sel, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(id) = ev;
+                let id = id.clone();
+                this.queue(
+                    crate::layouts_ui::STARTUP_LAYOUT_ID_KEY,
+                    move |s| {
+                        if id.is_empty() {
+                            s.extra.remove(crate::layouts_ui::STARTUP_LAYOUT_ID_KEY);
+                        } else {
+                            s.extra.insert(
+                                crate::layouts_ui::STARTUP_LAYOUT_ID_KEY.to_string(),
+                                serde_json::json!(id),
+                            );
+                        }
+                    },
+                    cx,
+                );
+            }),
+        );
 
         let search = cx.new(|cx| {
             TextField::new("settings-search", cx)
@@ -1035,6 +1063,8 @@ impl SettingsDialog {
             shell_err: None,
             shell_args,
             args_err: None,
+            startup_layout,
+            startup_layouts: None,
             import_path,
             export_path,
             sync_path,
@@ -1070,6 +1100,7 @@ impl SettingsDialog {
         };
         dialog.load_bookmark_info(cx);
         dialog.load_sync_status(cx);
+        dialog.reload_startup_layouts(cx);
         dialog
     }
 
@@ -1089,6 +1120,35 @@ impl SettingsDialog {
                     this.sync_status = status;
                     cx.notify();
                 }
+            },
+        );
+    }
+
+    pub(crate) fn reload_startup_layouts(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().list_layouts().ok(),
+            |this, list, cx| {
+                let layouts = list.flatten().unwrap_or_default();
+                let opts: Vec<SelectOption> = layouts
+                    .iter()
+                    .map(|l| {
+                        let panes = l.tree.leaf_count();
+                        let label = if panes == 1 {
+                            format!("{} (1 pane)", display_text(&l.name, 48))
+                        } else {
+                            format!("{} ({panes} panes)", display_text(&l.name, 48))
+                        };
+                        SelectOption::new(l.id.clone(), label)
+                    })
+                    .collect();
+                let selected = crate::layouts_ui::startup_layout_id(&this.s);
+                this.startup_layout.update(cx, |sel, cx| {
+                    sel.set_options(opts, cx);
+                    sel.set_selected(selected.as_deref(), cx);
+                });
+                this.startup_layouts = Some(layouts);
+                cx.notify();
             },
         );
     }
@@ -2018,6 +2078,78 @@ impl SettingsDialog {
             uc_seg("uc-stable", "Stable", UpdateChannel::Stable, cx),
             uc_seg("uc-rc", "Release candidates", UpdateChannel::Rc, cx),
         ];
+        let sr_mode = crate::layouts_ui::StartupRestoreMode::from_settings(s);
+        let sr_seg = |id: &'static str,
+                      label: &'static str,
+                      v: crate::layouts_ui::StartupRestoreMode,
+                      cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                sr_mode == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    let val = v.as_str();
+                    this.queue(
+                        crate::layouts_ui::STARTUP_RESTORE_KEY,
+                        move |s| {
+                            if val == "off" {
+                                s.extra.remove(crate::layouts_ui::STARTUP_RESTORE_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::layouts_ui::STARTUP_RESTORE_KEY.to_string(),
+                                    serde_json::json!(val),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let sr_segs: Vec<crate::ui::widgets::Seg> = vec![
+            sr_seg(
+                "sr-off",
+                "Fresh shell",
+                crate::layouts_ui::StartupRestoreMode::Off,
+                cx,
+            ),
+            sr_seg(
+                "sr-last",
+                "Last session",
+                crate::layouts_ui::StartupRestoreMode::LastSession,
+                cx,
+            ),
+            sr_seg(
+                "sr-layout",
+                "Saved layout",
+                crate::layouts_ui::StartupRestoreMode::Layout,
+                cx,
+            ),
+        ];
+        self.startup_layout.update(cx, |sel, _| sel.set_palette(*p));
+        let layout_row = (sr_mode == crate::layouts_ui::StartupRestoreMode::Layout).then(|| {
+            let chosen = crate::layouts_ui::startup_layout_id(&self.s);
+            let hint = match &self.startup_layouts {
+                Some(ls) if ls.is_empty() => {
+                    "No saved layouts yet — save a tab first. Falls back to a local shell."
+                }
+                Some(ls)
+                    if chosen
+                        .as_deref()
+                        .is_some_and(|id| !ls.iter().any(|l| l.id == id)) =>
+                {
+                    "The selected layout no longer exists — falls back to a local shell."
+                }
+                _ => "Remote connections in the layout open as Reconnect placeholders at startup.",
+            };
+            form_row(
+                "Startup layout",
+                Some(hint.into()),
+                self.startup_layout.clone(),
+                p,
+            )
+        });
         div()
             .flex()
             .flex_col()
@@ -2093,6 +2225,19 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(section_title("Startup", p))
+            .child(self.setting_row_stacked(
+                crate::layouts_ui::STARTUP_RESTORE_KEY,
+                form_row_stacked(
+                    "On startup",
+                    Some("Default opens one fresh local shell. Last session restores your non-private tabs and split trees, keeping remote sessions as Reconnect placeholders.".into()),
+                    segmented("startup-restore", p, sr_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .children(layout_row)
             .child(section_title("Updates", p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",

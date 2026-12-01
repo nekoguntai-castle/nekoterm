@@ -46,6 +46,7 @@ pub enum DropTarget {
 type HoverFn = Rc<dyn Fn(u64, Option<DropTarget>, &mut Window, &mut App)>;
 type DropFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 type MenuFn = Rc<dyn Fn(u64, Point<Pixels>, &mut Window, &mut App)>;
+type NewMenuFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// What the strip needs from the window, bundled so the strip's own code stays small.
 #[derive(Clone)]
@@ -70,6 +71,8 @@ pub struct TabHooks {
     pub on_dock_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
+    /// Right click on the `+` new-tab button, at this window position.
+    pub on_new_menu: NewMenuFn,
     /// Double click on the tab with this id: rename it.
     pub on_rename: DropFn,
     /// Tooltip of the new-tab button and of a tab's close button (with their shortcuts).
