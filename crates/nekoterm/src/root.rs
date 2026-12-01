@@ -432,6 +432,8 @@ struct ModalEntry {
     on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
     /// Called when the vault was unlocked (dialogs that list secrets reload).
     on_unlock: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    /// Called when the dimmed backdrop outside this modal is clicked (only set for non-destructive modals).
+    dismiss: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     _sub: Option<Subscription>,
 }
 
@@ -1086,6 +1088,13 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
+        let mut root = Self::new_base(window, cx, initial);
+        root.watch_keychain(cx);
+        root.start_store_open(window, cx);
+        root
+    }
+
+    fn new_base(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
         let palette = Palette::from_theme(&themes[0]);
@@ -1289,8 +1298,6 @@ impl Root {
         // are built from the loaded settings (default shell, font, theme, ...). Until then the
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
-        root.watch_keychain(cx);
-        root.start_store_open(window, cx);
         root
     }
 
@@ -4338,16 +4345,21 @@ impl Root {
             AppRequest::Connect {
                 bookmark_id,
                 new_tab,
-            } => self.connect_bookmark(
-                bookmark_id,
-                if new_tab {
-                    Dest::NewTab
-                } else {
-                    Dest::ActiveIfDead
-                },
-                window,
-                cx,
-            ),
+            } => {
+                if self.quick.is_some() {
+                    self.close_quick_connect(window, cx);
+                }
+                self.connect_bookmark(
+                    bookmark_id,
+                    if new_tab {
+                        Dest::NewTab
+                    } else {
+                        Dest::ActiveIfDead
+                    },
+                    window,
+                    cx,
+                );
+            }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::BookmarksChanged => {
@@ -4689,6 +4701,7 @@ impl Root {
             prev,
             on_lock: None,
             on_unlock: None,
+            dismiss: None,
             _sub: Some(sub),
         });
     }
@@ -4710,6 +4723,27 @@ impl Root {
         }
     }
 
+    /// Register what happens when the dimmed backdrop outside the topmost modal is clicked.
+    pub(crate) fn on_backdrop_dismiss_for_top(
+        &mut self,
+        f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    ) {
+        if let Some(m) = self.modals.last_mut() {
+            m.dismiss = Some(f);
+        }
+    }
+
+    /// Allow clicking the dimmed backdrop outside the topmost modal to close it.
+    pub(crate) fn allow_backdrop_dismiss_for_top(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.modals.last().map(|m| m.id) else {
+            return;
+        };
+        let me = cx.entity();
+        self.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |window, cx| {
+            me.update(cx, |r, cx| r.remove_modal(id, window, cx));
+        }));
+    }
+
     /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
     pub(crate) fn push_custom_modal(
         &mut self,
@@ -4727,6 +4761,7 @@ impl Root {
             prev,
             on_lock: None,
             on_unlock: None,
+            dismiss: None,
             _sub: None,
         });
     }
@@ -7837,6 +7872,8 @@ impl Render for Root {
         let set_tip = tip("Settings", &Action::Settings);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
+        let hover = p.hover;
+        let text_hover = p.text;
         let tab_bar = div()
             .flex()
             .flex_row()
@@ -7864,6 +7901,7 @@ impl Render for Root {
                     .when(self.sidebar_visible, |d| {
                         d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
                     })
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child("\u{2630}")
                     .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
@@ -7909,6 +7947,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::KEYBOARD,
                         hsla(p.text_dim),
@@ -7927,6 +7966,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::PALETTE,
                         hsla(p.text_dim),
@@ -7945,6 +7985,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::GEAR,
                         hsla(p.text_dim),
@@ -8020,6 +8061,39 @@ impl Render for Root {
                 .text_size(px(12.0))
                 .child("Temporary profile: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
         });
+        let touch_capture = this.clone();
+        let activity_capture = gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let touch_down = touch_capture.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && matches!(
+                            ev.button,
+                            gpui::MouseButton::Left | gpui::MouseButton::Right
+                        )
+                    {
+                        touch_down.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+                let touch_move = touch_capture.clone();
+                window.on_mouse_event(move |_ev: &gpui::MouseMoveEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        touch_move.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+                let touch_scroll = touch_capture.clone();
+                window.on_mouse_event(move |_ev: &gpui::ScrollWheelEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        touch_scroll.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0();
         let mut root = div()
             .id("root")
             .size_full()
@@ -8032,20 +8106,11 @@ impl Render for Root {
             } else {
                 gpui::transparent_black()
             })
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| this.touch(cx)),
-            )
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, _e, _w, cx| this.touch(cx)),
-            )
-            .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
-            .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .capture_key_down(cx.listener(Self::on_key))
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
             }))
+            .child(activity_capture)
             .child(tab_bar);
         if let Some(b) = temp_banner {
             root = root.child(b);
@@ -8070,8 +8135,14 @@ impl Render for Root {
         if let Some(layer) = self.window_question_layer(window, cx) {
             root = root.child(layer);
         }
+        let top_modal = self.modals.len().saturating_sub(1);
         for (depth, m) in self.modals.iter().enumerate() {
-            root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
+            let on_dismiss = (depth == top_modal).then(|| m.dismiss.clone()).flatten();
+            root = root.child(crate::ui::modal::backdrop_dismissable(
+                m.view.clone(),
+                depth,
+                on_dismiss,
+            ));
         }
         let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
         if self.keychain_waiting {
@@ -8111,6 +8182,7 @@ impl Render for Root {
             );
         }
         if let Some((pv, _)) = &self.palette_view {
+            let close_pal = this.clone();
             root = root.child(
                 div()
                     .id("palette-backdrop")
@@ -8124,7 +8196,18 @@ impl Render for Root {
                     .pt(px(crate::palette_view::PALETTE_TOP))
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
                     .occlude()
-                    .child(pv.clone()),
+                    .on_click(move |_e, w, cx| {
+                        close_pal.update(cx, |r, cx| r.close_palette(w, cx));
+                    })
+                    .child(
+                        div()
+                            .id("palette-dialog-wrap")
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(pv.clone()),
+                    ),
             );
         }
         root.child(self.toasts.clone())
@@ -8737,5 +8820,277 @@ mod tests {
             &ModalRole::Settings,
             [ModalRole::Settings].iter()
         ));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{MouseButton, TestAppContext, VisualTestContext, point, size};
+
+    fn open_test_root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| Root::new_base(window, cx, Vec::new()));
+        let store = Store::open_in_memory().expect("store");
+        let svc = Services::new(store);
+        cx.update(|window, app| {
+            app.set_global(svc);
+            root.update(app, |r, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn dialogs_open_matches_backdrop_dismisses_policy(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let confirm = DialogKind::Confirm(app::ConfirmSpec {
+            title: "Confirm".into(),
+            message: "Proceed?".into(),
+            confirm_label: "OK".into(),
+            danger: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: Rc::new(|_, _| {}),
+        });
+        let unlock = DialogKind::Unlock {
+            reason: "Unlock".into(),
+        };
+        let editor = DialogKind::Editor(EditTarget::New {
+            group_id: None,
+            prefill: None,
+        });
+        let about = DialogKind::About;
+        let settings = DialogKind::Settings(SettingsSection::General);
+
+        for (label, expected, kind) in [
+            (
+                "confirm",
+                crate::ui::modal::backdrop_dismisses(&confirm),
+                confirm,
+            ),
+            (
+                "unlock",
+                crate::ui::modal::backdrop_dismisses(&unlock),
+                unlock,
+            ),
+            (
+                "editor",
+                crate::ui::modal::backdrop_dismisses(&editor),
+                editor,
+            ),
+            ("about", crate::ui::modal::backdrop_dismisses(&about), about),
+            (
+                "settings",
+                crate::ui::modal::backdrop_dismisses(&settings),
+                settings,
+            ),
+        ] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.open_dialog(kind, window, cx);
+                    let top = r.modals.last().expect(label);
+                    assert_eq!(
+                        top.dismiss.is_some(),
+                        expected,
+                        "{label} dismiss hook mismatch"
+                    );
+                    let id = top.id;
+                    r.remove_modal(id, window, cx);
+                });
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn left_click_inside_dismissable_modal_touches_idle_timer(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::About, window, cx);
+                r.last_activity = Instant::now() - Duration::from_secs(120);
+                r.idle_locked = true;
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Click near the center of the 1000x640 window (inside modal-dialog-wrap, which calls stop_propagation).
+        cx.simulate_mouse_down(
+            point(px(500.0), px(320.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(px(500.0), px(320.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+
+        root.read_with(cx, |r, _| {
+            assert!(!r.idle_locked, "left click inside modal must call touch()");
+            assert!(
+                r.last_activity.elapsed() < Duration::from_secs(5),
+                "last_activity must be refreshed"
+            );
+            assert_eq!(
+                r.modals.len(),
+                1,
+                "click inside modal wrap must not dismiss modal"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn connect_request_closes_quick_connect_underneath(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_quick_connect(None, window, cx);
+                assert!(r.quick.is_some());
+                r.open_dialog(
+                    DialogKind::Editor(EditTarget::New {
+                        group_id: None,
+                        prefill: None,
+                    }),
+                    window,
+                    cx,
+                );
+                r.handle_request(
+                    AppRequest::Connect {
+                        bookmark_id: "nonexistent".into(),
+                        new_tab: true,
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+                r.handle_request(AppRequest::CloseDialog, None, window, cx);
+                assert!(
+                    r.quick.is_none(),
+                    "Quick Connect underneath must close on Connect"
+                );
+                assert_ne!(
+                    r.focus_state(window, cx).owner(),
+                    Layer::QuickConnect,
+                    "Quick Connect must no longer own focus"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn e2e_paths_click_coordinates_hit_targets_at_1000x640(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx);
+            });
+        });
+        refresh(cx);
+        let kb = cx.debug_bounds("sec-Keybindings").expect("sec-Keybindings");
+        assert!(kb.contains(&point(px(173.0), px(292.0))));
+
+        cx.simulate_click(point(px(173.0), px(292.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let chg_new_tab = cx
+            .debug_bounds("key-change-new_tab")
+            .expect("key-change-new_tab");
+        assert!(chg_new_tab.contains(&point(px(756.0), px(288.0))));
+
+        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("ctrl-shift-w");
+        refresh(cx);
+        let keep = cx.debug_bounds("key-keep").expect("key-keep");
+        assert!(keep.contains(&point(px(577.0), px(223.0))));
+        cx.simulate_click(point(px(577.0), px(223.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let chg_new_tab2 = cx
+            .debug_bounds("key-change-new_tab")
+            .expect("key-change-new_tab after keep");
+        assert!(chg_new_tab2.contains(&point(px(756.0), px(288.0))));
+        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("alt-x");
+        refresh(cx);
+        let anyway = cx.debug_bounds("key-anyway").expect("key-anyway");
+        assert!(anyway.contains(&point(px(327.0), px(242.0))));
+        cx.simulate_click(point(px(327.0), px(242.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let reset = cx
+            .debug_bounds("key-reset-new_tab")
+            .expect("key-reset-new_tab");
+        assert!(reset.contains(&point(px(833.0), px(313.0))));
+        cx.simulate_click(point(px(833.0), px(313.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let wheel_pos = point(px(560.0), px(400.0));
+        for _ in 0..60 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: wheel_pos,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+        refresh(cx);
+        let chg_settings = cx
+            .debug_bounds("key-change-settings")
+            .expect("key-change-settings");
+        assert!(chg_settings.contains(&point(px(756.0), px(232.0))));
+        cx.simulate_click(point(px(756.0), px(232.0)), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("backspace");
+        refresh(cx);
+        for _ in 0..60 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: wheel_pos,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+        refresh(cx);
+        let chg_palette = cx
+            .debug_bounds("key-change-command_palette")
+            .expect("key-change-command_palette");
+        assert!(chg_palette.contains(&point(px(756.0), px(267.0))));
+
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                if let Some(id) = r.modals.last().map(|m| m.id) {
+                    r.remove_modal(id, window, cx);
+                }
+                if let Some(svc) = app::services(cx) {
+                    let _ = svc.store().record_quick_connect("tester@127.0.0.1:2201");
+                }
+                r.open_quick_connect(None, window, cx);
+            });
+        });
+        refresh(cx);
+        let qc_save = cx.debug_bounds("qc-save").expect("qc-save");
+        let qc_close = cx.debug_bounds("qc-close").expect("qc-close");
+        assert!(qc_save.contains(&point(px(887.0), px(52.0))));
+        assert!(qc_save.contains(&point(px(925.0), px(51.0))));
+        assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
     }
 }

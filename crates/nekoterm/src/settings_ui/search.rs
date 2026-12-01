@@ -103,6 +103,20 @@ pub const PAGE_HITS: &[PageHit] = &[
         ],
         section: SettingsSection::Profiles,
     },
+    PageHit {
+        key: "quick_commands",
+        title: "Quick commands",
+        description: "Saved text commands and snippets sent to the active terminal",
+        keywords: &[
+            "quick command",
+            "snippet",
+            "macro",
+            "command",
+            "text",
+            "paste",
+        ],
+        section: SettingsSection::QuickCommands,
+    },
 ];
 
 /// One search result.
@@ -263,6 +277,7 @@ impl SettingsDialog {
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
             self.bg.path.read(cx).focus_handle(cx),
+            self.kb_filter.read(cx).focus_handle(cx),
         ];
         if handles.contains(&f) {
             return true;
@@ -1027,11 +1042,33 @@ mod tests {
     }
 
     #[test]
-    fn every_page_hit_opens_the_profiles_section_and_keys_are_unique() {
+    fn search_finds_the_quick_commands_page() {
+        let keys =
+            |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };
+        assert!(keys("quick command").contains(&"quick_commands"));
+        assert!(keys("quick commands").contains(&"quick_commands"));
+        assert!(keys("snippet").contains(&"quick_commands"));
+        assert!(keys("snippets").contains(&"quick_commands"));
+        let hit = search_hits("snippet")
+            .into_iter()
+            .find(|h| h.key() == "quick_commands")
+            .expect("quick_commands hit");
+        assert_eq!(hit.section(), Some(SettingsSection::QuickCommands));
+    }
+
+    #[test]
+    fn every_page_hit_opens_a_known_section_and_keys_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for h in PAGE_HITS {
-            assert_eq!(h.section, SettingsSection::Profiles);
-            assert_eq!(section_label(h.section), "Profiles");
+            assert!(
+                matches!(
+                    h.section,
+                    SettingsSection::Profiles | SettingsSection::QuickCommands
+                ),
+                "{:?}",
+                h.section
+            );
+            assert!(!section_label(h.section).is_empty(), "{}", h.key);
             assert!(seen.insert(h.key), "{}", h.key);
             assert!(
                 registry::find(h.key).is_none(),

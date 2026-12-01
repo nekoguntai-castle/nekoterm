@@ -186,39 +186,45 @@ fn set_cloexec(fd: RawFd) {
     }
 }
 
-/// Open a pty pair of the given size; both ends are close-on-exec.
-fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
-    #[cfg(target_os = "linux")]
-    let ws = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let mut ws = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
+#[cfg(target_os = "linux")]
+fn open_pty_pair(ws: &mut libc::winsize) -> io::Result<(libc::c_int, libc::c_int)> {
     let (mut m, mut s): (libc::c_int, libc::c_int) = (-1, -1);
     // SAFETY: out pointers are valid; name/termios are optional (null).
-    #[cfg(target_os = "linux")]
-    let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
-    #[cfg(not(target_os = "linux"))]
+    let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), ws) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((m, s))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_pty_pair(ws: &mut libc::winsize) -> io::Result<(libc::c_int, libc::c_int)> {
+    let (mut m, mut s): (libc::c_int, libc::c_int) = (-1, -1);
+    // SAFETY: out pointers are valid; name/termios are optional (null).
     let r = unsafe {
         libc::openpty(
             &mut m,
             &mut s,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            ws,
         )
     };
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok((m, s))
+}
+
+/// Open a pty pair of the given size; both ends are close-on-exec.
+fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (m, s) = open_pty_pair(&mut ws)?;
     set_cloexec(m);
     set_cloexec(s);
     // SAFETY: openpty returned two fresh descriptors we exclusively own.
