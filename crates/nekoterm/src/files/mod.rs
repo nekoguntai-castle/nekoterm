@@ -1969,7 +1969,7 @@ impl FilesView {
             this.chmod_dialog = None;
             cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
             if let chmod::ChmodEvent::Apply(mode) = ev {
-                this.apply_chmod(folder.clone(), raw.clone(), *mode, cx);
+                this.apply_chmod(folder.clone(), raw.to_vec(), *mode, cx);
             }
             this.focus_list_soon(cx);
         });

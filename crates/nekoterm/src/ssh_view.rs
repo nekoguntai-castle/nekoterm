@@ -2072,8 +2072,8 @@ impl SshView {
             && !force_new
             && !saved_stale
             && !degraded_secrets;
-        let can_pool =
-            allow_lending && (files_mode || (!forward && agent_endpoint.is_none()));
+        let has_agent_fwd = agent_endpoint.is_some();
+        let can_pool = allow_lending && (files_mode || (!forward && !has_agent_fwd));
         let initial_share_key = if allow_lending {
             SshShareKey::from_options(&opts, &auth_material)
         } else {
@@ -2090,7 +2090,7 @@ impl SshView {
         let spawned = runtime::spawn(async move {
             let acquire_lease = async {
                 if allow_lending
-                    && (files_mode || (!forward && agent_endpoint.is_none()))
+                    && (files_mode || (!forward && !has_agent_fwd))
                     && let Some(lease) = reuse_lease
                     && !lease.is_closed()
                 {

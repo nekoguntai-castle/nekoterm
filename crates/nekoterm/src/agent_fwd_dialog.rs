@@ -163,7 +163,7 @@ impl Drop for AgentFwdTrustDialog {
 }
 
 impl Render for AgentFwdTrustDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let title = crate::ui::display::display_text(&self.spec.ask.title, 80);
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
@@ -264,6 +264,7 @@ impl Render for AgentFwdTrustDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "Allow SSH agent forwarding?",
                 660.0,
                 body.into_any_element(),

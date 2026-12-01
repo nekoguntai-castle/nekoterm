@@ -964,7 +964,7 @@ impl TerminalView {
         if emu_changed && let Some(t) = self.lifecycle.terminal() {
             t.set_options(settings.emu());
         }
-        if let Some(t) = &self.terminal {
+        if let Some(t) = self.lifecycle.terminal() {
             if osc52_re_enabled {
                 let _ = t.shared.take_clipboard();
             }
