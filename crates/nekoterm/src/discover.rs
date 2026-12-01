@@ -84,6 +84,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::DismissNotices
         | Action::NoticeHistory => Group::Connections,
         Action::ToggleSidebar
+        | Action::ToggleQuickCommands
         | Action::FocusSidebar
         | Action::FocusSearch
         | Action::NewBookmark

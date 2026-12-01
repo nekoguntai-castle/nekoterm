@@ -309,6 +309,7 @@ pub struct PromptSpec {
 pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
+    SettingsQuickNew,
     SecretsManager,
     KnownHosts,
     ImportExport,
@@ -323,6 +324,8 @@ pub enum DialogKind {
     AgentFwdTrust(AgentFwdTrustSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
+    /// Prompt for `{{placeholder}}` variables of a quick command (`quick_prompt.rs`).
+    QuickPrompt(crate::quick_prompt::QuickPromptSpec),
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
@@ -369,6 +372,12 @@ pub enum AppRequest {
     RevokeAgentFwdHost(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    /// Quick commands were added, edited, duplicated, deleted, or reordered.
+    QuickCommandsChanged,
+    /// Open Settings directly to Quick commands (optionally opening the new-command editor).
+    OpenQuickCommands {
+        create: bool,
+    },
     ThemesChanged,
     /// Show this theme on the active terminal without saving (None: back to the saved one).
     ThemePreview(Option<String>),

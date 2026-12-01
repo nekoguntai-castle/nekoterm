@@ -1,8 +1,16 @@
 //! Quick commands: saved snippets of text that the app sends to the active terminal.
 //!
 //! A quick command is an id, a name, the text (several lines allowed), a flag "press Enter at the
-//! end", an optional description and a position in the list. No placeholders or variables: the
-//! text is sent as it is stored.
+//! end", an optional description, an optional folder name, an optional bookmark scope, and a
+//! position in the list.
+//!
+//! ## Placeholders
+//!
+//! Command text may include `{{name}}` or `{{name=default}}` placeholders. When present, the app
+//! prompts for each unique variable (preserving first-occurrence order) before sending.
+//! Escapes: `{{{{` produces a literal `{{` and `}}}}` produces a literal `}}`. Backslashes are
+//! always preserved verbatim (so Windows paths like `C:\{{dir}}` work naturally). Unclosed `{{`
+//! or `{{` spanning a line break is treated as literal text.
 //!
 //! Rules kept here, so that no caller can break them:
 //!
@@ -26,6 +34,7 @@
 //!   out, creates commands unreviewed, and leaves an overwritten command reviewed only when its
 //!   content did not change.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use rusqlite::{params, Connection};
@@ -35,7 +44,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::theme::optional;
-use crate::util::{new_id, now_ms};
+use crate::util::{new_id, now_ms, valid_id};
 
 /// Longest name, in characters.
 pub const MAX_NAME_CHARS: usize = 100;
@@ -47,6 +56,12 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_TEXT_LINES: usize = 200;
 /// Longest description, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
+/// Longest folder name, in characters.
+pub const MAX_FOLDER_CHARS: usize = 80;
+/// Longest placeholder variable name, in characters.
+pub const MAX_VAR_NAME_CHARS: usize = 64;
+/// Most unique placeholder variables allowed in one command.
+pub const MAX_VARS_PER_COMMAND: usize = 50;
 /// Most quick commands in a profile.
 pub const MAX_COMMANDS: usize = 500;
 
@@ -75,6 +90,14 @@ pub enum QuickCommandError {
     DescriptionTooLong,
     #[error("the description of a quick command cannot contain control characters")]
     DescriptionBadChar,
+    #[error("the folder of a quick command can have at most {MAX_FOLDER_CHARS} characters")]
+    FolderTooLong,
+    #[error("the folder of a quick command cannot contain control characters")]
+    FolderBadChar,
+    #[error("the bookmark scope id of a quick command is not valid")]
+    BookmarkInvalid,
+    #[error("a quick command can have at most {MAX_VARS_PER_COMMAND} variables")]
+    TooManyVars,
     #[error("there can be at most {MAX_COMMANDS} quick commands")]
     TooMany,
 }
@@ -89,6 +112,12 @@ pub struct QuickCommand {
     pub enter: bool,
     #[serde(default)]
     pub description: String,
+    /// Optional folder name (`""` = unfiled).
+    #[serde(default)]
+    pub folder: String,
+    /// Optional bookmark id this command is scoped to (`None` = global).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_id: Option<String>,
     /// Position in the list (smaller first). An import assigns its own.
     #[serde(default)]
     pub sort_order: i64,
@@ -98,7 +127,7 @@ pub struct QuickCommand {
     pub reviewed: bool,
 }
 
-/// The name and the size, never the text.
+/// The name, metadata and size, never the text.
 impl fmt::Debug for QuickCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuickCommand")
@@ -106,6 +135,8 @@ impl fmt::Debug for QuickCommand {
             .field("name", &self.name)
             .field("text_bytes", &self.text.len())
             .field("enter", &self.enter)
+            .field("folder", &self.folder)
+            .field("bookmark_id", &self.bookmark_id)
             .field("reviewed", &self.reviewed)
             .finish()
     }
@@ -118,6 +149,8 @@ pub struct QuickCommandInput {
     pub text: String,
     pub enter: bool,
     pub description: String,
+    pub folder: String,
+    pub bookmark_id: Option<String>,
 }
 
 impl fmt::Debug for QuickCommandInput {
@@ -126,6 +159,8 @@ impl fmt::Debug for QuickCommandInput {
             .field("name", &self.name)
             .field("text_bytes", &self.text.len())
             .field("enter", &self.enter)
+            .field("folder", &self.folder)
+            .field("bookmark_id", &self.bookmark_id)
             .finish()
     }
 }
@@ -181,10 +216,260 @@ fn bad_char(c: char) -> bool {
     c.is_control()
 }
 
-/// The rules for a text that is stored as it is (already normalised to `\n`): size, line count
-/// and no control character but line break and tab. Run again on text read back from the
-/// database, which a file edit or a damaged profile could have changed behind the app's back.
-pub fn check_text(text: &str) -> std::result::Result<(), QuickCommandError> {
+/// A `{{name}}` or `{{name=default}}` placeholder extracted from quick-command text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placeholder {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+/// Piece of a parsed quick-command template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemplateToken {
+    Literal(String),
+    Var {
+        name: String,
+        default: Option<String>,
+    },
+}
+
+/// Strip all control characters (including CR, LF, TAB, ESC) from a placeholder input or default
+/// value so single-line placeholder inputs cannot inject newlines or terminal escape sequences.
+pub fn sanitize_var_value(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn valid_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_VAR_NAME_CHARS
+        && !name.chars().any(|c| c.is_control() || c == '{' || c == '}')
+}
+
+enum TemplatePiece<'a> {
+    Literal(&'a str),
+    Var {
+        name: &'a str,
+        default: Option<String>,
+    },
+}
+
+/// Visit template tokens in `text` without allocating the full token list upfront.
+fn visit_template(
+    text: &str,
+    mut f: impl FnMut(TemplatePiece<'_>) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("{{{{") {
+            f(TemplatePiece::Literal("{{"))?;
+            rest = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("}}}}") {
+            f(TemplatePiece::Literal("}}"))?;
+            rest = tail;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix("{{") {
+            if let Some((name, default, tail)) = try_parse_var_ref(after_open) {
+                f(TemplatePiece::Var { name, default })?;
+                rest = tail;
+                continue;
+            }
+        }
+        // Consume one char and any following literal bytes up to the next '{' or '}'.
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        let next_brace = rest[first_len..]
+            .find(['{', '}'])
+            .map_or(rest.len(), |i| first_len + i);
+        f(TemplatePiece::Literal(&rest[..next_brace]))?;
+        rest = &rest[next_brace..];
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
+/// Tokenise `text` into literal chunks (with `{{{{` unescaped to `{{` and `}}}}` to `}}`) and
+/// valid `{{name}}` / `{{name=default}}` placeholders.
+///
+/// Rules:
+/// - `{{{{` emits literal `{{` and `}}}}` emits literal `}}`. Backslashes are preserved verbatim.
+/// - `{{name}}` or `{{name=default}}` must close with `}}` on the same line (before `\n`, `\r`, or
+///   another `{{`), with a trimmed non-empty name of at most [`MAX_VAR_NAME_CHARS`] characters and
+///   no control characters or `{` / `}`. Invalid or unclosed `{{` sequences stay literal text.
+pub fn tokenize_template(text: &str) -> Vec<TemplateToken> {
+    let mut out: Vec<TemplateToken> = Vec::new();
+    let mut lit = String::new();
+    let _ = visit_template(text, |piece| {
+        match piece {
+            TemplatePiece::Literal(s) => lit.push_str(s),
+            TemplatePiece::Var { name, default } => {
+                if !lit.is_empty() {
+                    out.push(TemplateToken::Literal(std::mem::take(&mut lit)));
+                }
+                out.push(TemplateToken::Var {
+                    name: name.to_string(),
+                    default,
+                });
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    if !lit.is_empty() {
+        out.push(TemplateToken::Literal(lit));
+    }
+    out
+}
+
+fn try_parse_var_ref(after_open: &str) -> Option<(&str, Option<String>, &str)> {
+    // Must close before a line break or another `{{`.
+    let close = after_open.find("}}")?;
+    let inner = &after_open[..close];
+    if inner.contains(['\n', '\r']) || inner.contains("{{") {
+        return None;
+    }
+    let (raw_name, raw_default) = match inner.split_once('=') {
+        Some((n, d)) => (n, Some(d)),
+        None => (inner, None),
+    };
+    let name = raw_name.trim();
+    if !valid_var_name(name) {
+        return None;
+    }
+    let default = raw_default.map(sanitize_var_value);
+    Some((name, default, &after_open[close + 2..]))
+}
+
+/// Unique placeholders in `text`, in order of first occurrence. Repeated occurrences of the same
+/// variable name are deduplicated; if the first occurrence had no default and a later one has a
+/// default, the default is preserved.
+pub fn parse_placeholders(text: &str) -> Vec<Placeholder> {
+    let mut out: Vec<Placeholder> = Vec::new();
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    for tok in tokenize_template(text) {
+        if let TemplateToken::Var { name, default } = tok {
+            if let Some(&ix) = index_by_name.get(&name) {
+                if out[ix].default.is_none() && default.is_some() {
+                    out[ix].default = default;
+                }
+            } else {
+                index_by_name.insert(name.clone(), out.len());
+                out.push(Placeholder { name, default });
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` contains at least one `{{name}}` / `{{name=default}}` placeholder.
+pub fn has_placeholders(text: &str) -> bool {
+    let mut found = false;
+    let _ = visit_template(text, |piece| {
+        if matches!(piece, TemplatePiece::Var { .. }) {
+            found = true;
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    found
+}
+
+fn push_str_bounded(
+    out: &mut String,
+    s: &str,
+    limit: usize,
+) -> std::result::Result<(), QuickCommandError> {
+    if out.len().saturating_add(s.len()) > limit {
+        return Err(QuickCommandError::TextTooLong);
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+/// Substitute `values` into `text`, sanitizing variable values and unescaping `{{{{` / `}}}}` to
+/// `{{` / `}}`. Missing keys fall back to the placeholder's default (or `""` if none).
+/// Returns [`QuickCommandError::TextTooLong`] as soon as the accumulated output exceeds
+/// [`MAX_TEXT_BYTES`], without allocating beyond that bound.
+pub fn substitute_placeholders_bounded(
+    text: &str,
+    values: &HashMap<String, String>,
+) -> std::result::Result<String, QuickCommandError> {
+    let mut out = String::with_capacity(text.len().min(MAX_TEXT_BYTES));
+    let flow = visit_template(text, |piece| match piece {
+        TemplatePiece::Literal(s) => {
+            if push_str_bounded(&mut out, s, MAX_TEXT_BYTES).is_err() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        TemplatePiece::Var { name, default } => {
+            if let Some(v) = values.get(name) {
+                for ch in v.chars().filter(|c| !c.is_control()) {
+                    if out.len().saturating_add(ch.len_utf8()) > MAX_TEXT_BYTES {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    out.push(ch);
+                }
+            } else if let Some(d) = default {
+                if push_str_bounded(&mut out, &d, MAX_TEXT_BYTES).is_err() {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    if flow.is_break() {
+        Err(QuickCommandError::TextTooLong)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Substitute `values` into `text`, sanitizing variable values and unescaping `{{{{` / `}}}}` to
+/// `{{` / `}}`. Missing keys fall back to the placeholder's default (or `""` if none).
+/// Output is bounded to [`MAX_TEXT_BYTES`] (truncated at a character boundary if exceeded).
+pub fn substitute_placeholders(text: &str, values: &HashMap<String, String>) -> String {
+    match substitute_placeholders_bounded(text, values) {
+        Ok(s) => s,
+        Err(_) => {
+            let mut out = String::with_capacity(MAX_TEXT_BYTES);
+            let _ = visit_template(text, |piece| {
+                let push_chars = |out: &mut String, s: &str, filter_ctl: bool| {
+                    for ch in s.chars() {
+                        if filter_ctl && ch.is_control() {
+                            continue;
+                        }
+                        if out.len() + ch.len_utf8() > MAX_TEXT_BYTES {
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        out.push(ch);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                };
+                match piece {
+                    TemplatePiece::Literal(s) => push_chars(&mut out, s, false),
+                    TemplatePiece::Var { name, default } => {
+                        if let Some(v) = values.get(name) {
+                            push_chars(&mut out, v, true)
+                        } else if let Some(d) = default {
+                            push_chars(&mut out, &d, false)
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    }
+                }
+            });
+            out
+        }
+    }
+}
+
+/// Check resolved command text (after placeholder substitution): byte limit, line count, and
+/// allowed characters (printable, tabs, and `\n` line breaks). Unlike [`check_text`], this does
+/// not enforce [`MAX_VARS_PER_COMMAND`] because resolved output may legitimately contain literal
+/// `{{...}}` tokens from escaped braces or user-entered Go/Jinja templates.
+pub fn check_resolved_text(text: &str) -> std::result::Result<(), QuickCommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(QuickCommandError::TextTooLong);
     }
@@ -197,9 +482,21 @@ pub fn check_text(text: &str) -> std::result::Result<(), QuickCommandError> {
     Ok(())
 }
 
+/// The rules for a text that is stored as it is (already normalised to `\n`): size, line count,
+/// variable count, and no control character but line break and tab. Run again on text read back
+/// from the database, which a file edit or a damaged profile could have changed behind the app's
+/// back.
+pub fn check_text(text: &str) -> std::result::Result<(), QuickCommandError> {
+    check_resolved_text(text)?;
+    if parse_placeholders(text).len() > MAX_VARS_PER_COMMAND {
+        return Err(QuickCommandError::TooManyVars);
+    }
+    Ok(())
+}
+
 impl QuickCommandInput {
-    /// Check the limits and normalise (names and descriptions trimmed, `\r\n` and `\r` in the
-    /// text become `\n`). Returns the cleaned input.
+    /// Check the limits and normalise (names, descriptions, and folders trimmed, `\r\n` and `\r`
+    /// in the text become `\n`, empty bookmark scope becomes `None`). Returns the cleaned input.
     pub fn validated(&self) -> std::result::Result<QuickCommandInput, QuickCommandError> {
         let name = self.name.trim().to_string();
         if name.is_empty() {
@@ -223,11 +520,31 @@ impl QuickCommandInput {
         if description.chars().any(bad_char) {
             return Err(QuickCommandError::DescriptionBadChar);
         }
+        let folder = self.folder.trim().to_string();
+        if folder.chars().count() > MAX_FOLDER_CHARS {
+            return Err(QuickCommandError::FolderTooLong);
+        }
+        if folder.chars().any(bad_char) {
+            return Err(QuickCommandError::FolderBadChar);
+        }
+        let bookmark_id = self
+            .bookmark_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref bid) = bookmark_id {
+            if !valid_id(bid) {
+                return Err(QuickCommandError::BookmarkInvalid);
+            }
+        }
         Ok(QuickCommandInput {
             name,
             text,
             enter: self.enter,
             description,
+            folder,
+            bookmark_id,
         })
     }
 }
@@ -236,7 +553,7 @@ impl QuickCommandInput {
 
 macro_rules! cols {
     () => {
-        "id, name, text, enter, description, sort_order, reviewed_fp"
+        "id, name, text, enter, description, folder, bookmark_id, sort_order, reviewed_fp"
     };
 }
 
@@ -247,12 +564,18 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuickCommand> {
         text: r.get(2)?,
         enter: r.get::<_, i64>(3)? != 0,
         description: r.get(4)?,
-        sort_order: r.get(5)?,
+        folder: r.get(5)?,
+        bookmark_id: r.get(6)?,
+        sort_order: r.get(7)?,
         reviewed: false,
     };
-    let fp: Option<String> = r.get(6)?;
+    let fp: Option<String> = r.get(8)?;
     q.reviewed = fp.as_deref() == Some(q.fingerprint().as_str());
     Ok(q)
+}
+
+pub(crate) fn bookmark_exists_raw(c: &Connection, id: &str) -> Result<bool> {
+    Ok(optional(c.query_row("SELECT 1 FROM bookmarks WHERE id = ?1", [id], |_| Ok(())))?.is_some())
 }
 
 pub(crate) fn get_raw(c: &Connection, id: &str) -> Result<Option<QuickCommand>> {
@@ -304,8 +627,8 @@ pub(crate) fn insert_raw(c: &Connection, q: &QuickCommand, reviewed: bool) -> Re
     }
     let now = now_ms();
     c.prepare_cached(
-        "INSERT INTO quick_commands(id, name, text, enter, description, sort_order, reviewed_fp, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+        "INSERT INTO quick_commands(id, name, text, enter, description, folder, bookmark_id, sort_order, reviewed_fp, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
     )?
     .execute(params![
         q.id,
@@ -313,6 +636,8 @@ pub(crate) fn insert_raw(c: &Connection, q: &QuickCommand, reviewed: bool) -> Re
         q.text,
         i64::from(q.enter),
         q.description,
+        q.folder,
+        q.bookmark_id,
         q.sort_order,
         reviewed.then(|| q.fingerprint()),
         now
@@ -326,9 +651,18 @@ pub(crate) fn insert_raw(c: &Connection, q: &QuickCommand, reviewed: bool) -> Re
 pub(crate) fn update_raw(c: &Connection, id: &str, v: &QuickCommandInput) -> Result<()> {
     let n = c
         .prepare_cached(
-            "UPDATE quick_commands SET name = ?2, text = ?3, enter = ?4, description = ?5, updated_at = ?6 WHERE id = ?1",
+            "UPDATE quick_commands SET name = ?2, text = ?3, enter = ?4, description = ?5, folder = ?6, bookmark_id = ?7, updated_at = ?8 WHERE id = ?1",
         )?
-        .execute(params![id, v.name, v.text, i64::from(v.enter), v.description, now_ms()])?;
+        .execute(params![
+            id,
+            v.name,
+            v.text,
+            i64::from(v.enter),
+            v.description,
+            v.folder,
+            v.bookmark_id,
+            now_ms()
+        ])?;
     if n == 0 {
         return Err(Error::not_found("quick command", id));
     }
@@ -405,12 +739,19 @@ impl Store {
     pub fn create_quick_command(&self, input: &QuickCommandInput) -> Result<QuickCommand> {
         let v = input.validated()?;
         self.with_tx(|tx| {
+            if let Some(ref bid) = v.bookmark_id {
+                if !bookmark_exists_raw(tx, bid)? {
+                    return Err(Error::not_found("bookmark", bid));
+                }
+            }
             let q = QuickCommand {
                 id: new_id(),
                 name: v.name,
                 text: v.text,
                 enter: v.enter,
                 description: v.description,
+                folder: v.folder,
+                bookmark_id: v.bookmark_id,
                 sort_order: next_order(tx)?,
                 reviewed: true,
             };
@@ -420,11 +761,12 @@ impl Store {
     }
 
     /// Edit a command. Saving never counts as a review of what it did not change: when the text
-    /// and the Enter flag are as they were, the reviewed mark is left exactly as it was (a rename
-    /// or a new description reviews nothing). When they change, the new content is reviewed only
-    /// if the command was reviewed before (the user typed the new text over text they had
-    /// accepted); an unreviewed command (from an import) stays unreviewed, so its first run shows
-    /// the escaped question, as the user cannot be assumed to have read what they kept.
+    /// and the Enter flag are as they were, the reviewed mark is left exactly as it was (a rename,
+    /// folder change, scope change, or a new description reviews nothing). When they change, the new
+    /// content is reviewed only if the command was reviewed before (the user typed the new text over
+    /// text they had accepted); an unreviewed command (from an import) stays unreviewed, so its
+    /// first run shows the escaped question, as the user cannot be assumed to have read what they
+    /// kept.
     pub fn update_quick_command(
         &self,
         id: &str,
@@ -432,6 +774,11 @@ impl Store {
     ) -> Result<QuickCommand> {
         let v = input.validated()?;
         self.with_tx(|tx| {
+            if let Some(ref bid) = v.bookmark_id {
+                if !bookmark_exists_raw(tx, bid)? {
+                    return Err(Error::not_found("bookmark", bid));
+                }
+            }
             let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
             update_raw(tx, id, &v)?;
             if (old.text != v.text || old.enter != v.enter) && old.reviewed {
@@ -895,6 +1242,8 @@ mod tests {
             text: "export TOKEN=hunter2".into(),
             enter: true,
             description: String::new(),
+            folder: String::new(),
+            bookmark_id: None,
             sort_order: 0,
             reviewed: false,
         };
@@ -905,5 +1254,190 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{i:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn placeholders_parse_deduplicate_and_preserve_first_order() {
+        let cmd = "ssh {{user=root}}@{{host}} -p {{port=22}} && echo {{user}} {{host=fallback}}";
+        let vars = parse_placeholders(cmd);
+        assert_eq!(
+            vars,
+            vec![
+                Placeholder {
+                    name: "user".into(),
+                    default: Some("root".into()),
+                },
+                Placeholder {
+                    name: "host".into(),
+                    default: Some("fallback".into()),
+                },
+                Placeholder {
+                    name: "port".into(),
+                    default: Some("22".into()),
+                },
+            ]
+        );
+        assert!(has_placeholders(cmd));
+
+        let mut vals = HashMap::new();
+        vals.insert("user".into(), "deploy".into());
+        vals.insert("host".into(), "10.0.0.5".into());
+        // port omitted -> uses default "22"
+        assert_eq!(
+            substitute_placeholders(cmd, &vals),
+            "ssh deploy@10.0.0.5 -p 22 && echo deploy 10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn placeholders_escape_and_reject_invalid_syntax() {
+        // Escaped braces {{{{ and }}}} produce literal {{ and }} and do not trigger prompts.
+        assert!(!has_placeholders(
+            r"docker inspect -f '{{{{.State.Running}}}}'"
+        ));
+        assert!(has_placeholders(
+            r"docker inspect -f '{{{{.State.Running}}}}' {{id}}"
+        ));
+        let vars = parse_placeholders(r"docker inspect -f '{{{{.State.Running}}}}' {{{{.Id}}}}");
+        assert!(vars.is_empty());
+        assert_eq!(
+            substitute_placeholders_bounded(
+                r"docker inspect -f '{{{{.State.Running}}}}' {{{{.Id}}}}",
+                &HashMap::new()
+            )
+            .unwrap(),
+            "docker inspect -f '{{.State.Running}}' {{.Id}}"
+        );
+        assert_eq!(
+            substitute_placeholders("{{{{foo}}}}", &HashMap::new()),
+            "{{foo}}"
+        );
+        // Windows backslash paths immediately before {{var}} parse the variable cleanly.
+        let win_vars = parse_placeholders(r"C:\{{dir}}\file && \\server\{{share}}");
+        assert_eq!(
+            win_vars,
+            vec![
+                Placeholder {
+                    name: "dir".into(),
+                    default: None,
+                },
+                Placeholder {
+                    name: "share".into(),
+                    default: None,
+                },
+            ]
+        );
+        let mut win_vals = HashMap::new();
+        win_vals.insert("dir".into(), "Users\\ops".into());
+        win_vals.insert("share".into(), "logs".into());
+        assert_eq!(
+            substitute_placeholders_bounded(r"C:\{{dir}}\file && \\server\{{share}}", &win_vals)
+                .unwrap(),
+            r"C:\Users\ops\file && \\server\logs"
+        );
+        // Backslashes not preceding {{ stay verbatim.
+        assert_eq!(
+            substitute_placeholders(r"printf 'a\nb' {{x=1}}", &HashMap::new()),
+            r"printf 'a\nb' 1"
+        );
+        // Unclosed or newline-spanning braces stay literal.
+        assert!(!has_placeholders("echo {{unclosed"));
+        assert!(!has_placeholders("echo {{a\nb}}"));
+        assert!(!has_placeholders("echo {{   }}"));
+        assert!(!has_placeholders("echo {{a{b}}"));
+    }
+
+    #[test]
+    fn substitute_placeholders_bounded_stops_at_limit_and_check_resolved_allows_many_literal_tokens(
+    ) {
+        // Repeated {{a}} with huge input returns TextTooLong without huge allocation.
+        let template = "{{a}}".repeat(2000);
+        let mut vals = HashMap::new();
+        vals.insert("a".into(), "x".repeat(1000));
+        assert_eq!(
+            substitute_placeholders_bounded(&template, &vals),
+            Err(QuickCommandError::TextTooLong)
+        );
+        // Huge single variable value also returns TextTooLong immediately.
+        let mut huge = HashMap::new();
+        huge.insert("a".into(), "y".repeat(MAX_TEXT_BYTES + 100));
+        assert_eq!(
+            substitute_placeholders_bounded("echo {{a}}", &huge),
+            Err(QuickCommandError::TextTooLong)
+        );
+
+        // Resolved output containing >50 {{...}} tokens (from escaped braces or user-entered
+        // Go/Jinja template text) passes check_resolved_text cleanly.
+        let escaped_many = (0..60)
+            .map(|i| format!("{{{{{{{{v{i}}}}}}}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // The template itself has 0 placeholder variables, and resolved output has 60 literal {{vN}}.
+        assert!(check_text(&escaped_many).is_ok());
+        let resolved_escaped =
+            substitute_placeholders_bounded(&escaped_many, &HashMap::new()).unwrap();
+        assert!(check_resolved_text(&resolved_escaped).is_ok());
+
+        // Also user-entered literal {{vN}} via a single placeholder variable.
+        let user_tpl = (0..60)
+            .map(|i| format!("{{{{k{i}}}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut user_vals = HashMap::new();
+        user_vals.insert("tpl".into(), user_tpl);
+        let resolved_user = substitute_placeholders_bounded("echo {{tpl}}", &user_vals).unwrap();
+        assert!(check_resolved_text(&resolved_user).is_ok());
+    }
+
+    #[test]
+    fn placeholder_values_strip_control_chars_and_newlines() {
+        let mut vals = HashMap::new();
+        vals.insert("msg".into(), "hello\nrm -rf /\r\x1b[2J".into());
+        assert_eq!(
+            substitute_placeholders("echo {{msg}}", &vals),
+            "echo hellorm -rf /[2J"
+        );
+    }
+
+    #[test]
+    fn folder_and_bookmark_scope_round_trip_and_unscope_on_bookmark_delete() {
+        let s = Store::open_in_memory().unwrap();
+        let mut bm =
+            crate::model::Bookmark::new("srv", crate::model::Session::Local(Default::default()));
+        bm.id = "bm-1".into();
+        s.create_bookmark(bm).unwrap();
+
+        let q = s
+            .create_quick_command(&QuickCommandInput {
+                name: "restart".into(),
+                text: "systemctl restart app".into(),
+                enter: true,
+                description: "restart service".into(),
+                folder: "  Ops  ".into(),
+                bookmark_id: Some("bm-1".into()),
+            })
+            .unwrap();
+        assert_eq!(q.folder, "Ops");
+        assert_eq!(q.bookmark_id.as_deref(), Some("bm-1"));
+
+        // Duplicating preserves folder and bookmark scope.
+        let copy = s.duplicate_quick_command(&q.id).unwrap();
+        assert_eq!(copy.folder, "Ops");
+        assert_eq!(copy.bookmark_id.as_deref(), Some("bm-1"));
+
+        // Non-existent bookmark scope is rejected cleanly.
+        let err = s.create_quick_command(&QuickCommandInput {
+            name: "bad".into(),
+            text: "ls".into(),
+            bookmark_id: Some("missing-bm".into()),
+            ..Default::default()
+        });
+        assert!(matches!(err, Err(Error::NotFound { .. })));
+
+        // Deleting the bookmark unscopes the quick commands (ON DELETE SET NULL).
+        s.delete_bookmark("bm-1").unwrap();
+        let after = s.get_quick_command(&q.id).unwrap();
+        assert_eq!(after.bookmark_id, None);
+        assert_eq!(after.folder, "Ops");
     }
 }

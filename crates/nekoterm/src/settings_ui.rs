@@ -526,6 +526,15 @@ impl KeyEdit {
         matches!(self, KeyEdit::Capturing(a) if a == action)
     }
 
+    fn references(&self, action: &Action) -> bool {
+        match self {
+            KeyEdit::Idle => false,
+            KeyEdit::Capturing(a) => a == action,
+            KeyEdit::WarnTerminal { action: a, .. } => a == action,
+            KeyEdit::Conflict(c) => &c.action == action || &c.other == action,
+        }
+    }
+
     fn toggle_capture(&mut self, action: Action) {
         *self = if self.is_capturing(&action) {
             KeyEdit::Idle
@@ -668,6 +677,9 @@ pub struct SettingsDialog {
     /// What the bookmarks named by the keybindings are (title, what they run), once read.
     /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
     bookmarks: Option<HashMap<String, Option<Trust>>>,
+    /// Saved quick commands for Keybindings rows, trust fingerprints, and readable titles.
+    quick_commands_meta: Option<HashMap<String, nekoterm_store::QuickCommand>>,
+    quick_commands_list: Vec<nekoterm_store::QuickCommand>,
     /// The stored keybindings as this dialog last knew them (when it opened, then as last saved):
     /// a save applies only what the user changed here on top of what is stored now, so a change
     /// made elsewhere meanwhile (an import) is not overwritten.
@@ -998,7 +1010,7 @@ impl SettingsDialog {
         ));
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
-        let quick = quick_commands::QuickUi::new(cx);
+        let quick = quick_commands::QuickUi::new(p, cx);
         let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
         let bg = background::BgUi::new(&s, cx);
         let keymap = cx
@@ -1050,6 +1062,8 @@ impl SettingsDialog {
             key_edit: KeyEdit::Idle,
             key_msg: None,
             bookmarks: None,
+            quick_commands_meta: None,
+            quick_commands_list: Vec::new(),
             kb_base,
             search,
             results: Vec::new(),
@@ -1063,6 +1077,7 @@ impl SettingsDialog {
             _subs: subs,
         };
         dialog.load_bookmark_info(cx);
+        dialog.load_quick_command_info(cx);
         dialog
     }
 
@@ -1099,21 +1114,156 @@ impl SettingsDialog {
         );
     }
 
-    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
-    /// info has not loaded (or the bookmark does not exist).
+    /// Read all saved quick commands so Keybindings shows a recorder row per quick command and
+    /// computes trust fingerprints when binding one here.
+    fn load_quick_command_info(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().list_quick_commands().ok(),
+            |this, r, cx| {
+                if let Some(Some(list)) = r {
+                    this.set_quick_commands_meta(&list);
+                } else {
+                    this.quick_commands_meta.get_or_insert_with(HashMap::new);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn set_quick_commands_meta(&mut self, list: &[nekoterm_store::QuickCommand]) {
+        self.quick_commands_list = list.to_vec();
+        self.quick_commands_meta = Some(list.iter().map(|q| (q.id.clone(), q.clone())).collect());
+    }
+
+    pub(super) fn upsert_quick_command_meta(&mut self, q: &nekoterm_store::QuickCommand) {
+        if let Some(slot) = self
+            .quick_commands_list
+            .iter_mut()
+            .find(|item| item.id == q.id)
+        {
+            *slot = q.clone();
+        } else {
+            self.quick_commands_list.push(q.clone());
+        }
+        self.quick_commands_meta
+            .get_or_insert_with(HashMap::new)
+            .insert(q.id.clone(), q.clone());
+    }
+
+    /// Remove any keybinding pointing to a deleted quick command so no stale chord remains.
+    pub(super) fn unbind_deleted_quick_command(&mut self, id: &str, cx: &mut Context<Self>) {
+        let action = Action::RunQuickCommand { id: id.to_string() };
+        if self.key_edit.references(&action) {
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
+        }
+        self.quick_commands_list.retain(|q| q.id != id);
+        if let Some(meta) = self.quick_commands_meta.as_mut() {
+            meta.remove(id);
+        }
+        let had_in_store = self
+            .s
+            .keybindings
+            .keys()
+            .any(|k| crate::actions::parse(k).ok().as_ref() == Some(&action));
+        let had_in_keymap = !self.keymap.chords(&action).is_empty()
+            || self
+                .keymap
+                .overrides()
+                .keys()
+                .any(|k| crate::actions::parse(k).ok().as_ref() == Some(&action));
+        if had_in_store || had_in_keymap {
+            let _ = self.keymap.unbind(&action);
+            let stale: Vec<String> = self
+                .keymap
+                .overrides()
+                .keys()
+                .filter(|k| crate::actions::parse(k).ok().as_ref() == Some(&action))
+                .cloned()
+                .collect();
+            for k in stale {
+                self.keymap.remove_problem(&k);
+            }
+            let o = self.keymap.overrides();
+            let base = std::mem::replace(&mut self.kb_base, o.clone());
+            let action_for_store = action.clone();
+            self.queue(
+                "keybindings",
+                move |s| {
+                    s.keybindings = merge_keybindings(&base, &o, &s.keybindings);
+                    s.keybindings.retain(|k, _| {
+                        crate::actions::parse(k).ok().as_ref() != Some(&action_for_store)
+                    });
+                    binding_trust::apply(s, &[]);
+                },
+                cx,
+            );
+            // If `s.keybindings` still differed (e.g., an over-limit entry removed above),
+            // rebuild `keymap` + `kb_base` when the store was the source of bindings.
+            if had_in_store {
+                self.keymap = Keymap::from_overrides(&self.s.keybindings);
+            }
+            self.kb_base = self.s.keybindings.clone();
+            self.flush(cx);
+        }
+    }
+
+    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark or
+    /// quick command info has not loaded (or does not exist).
     fn fingerprint_of(&self, a: &Action, cx: &App) -> Option<String> {
         if let Some(word) = a.fixed_fingerprint() {
             return crate::app::services(cx).map(|svc| svc.trust_key().fixed_fingerprint(word));
+        }
+        if let Some(id) = a.quick_command_id() {
+            let q = self.quick_commands_meta.as_ref()?.get(id)?;
+            return crate::app::services(cx).map(|svc| {
+                svc.trust_key()
+                    .quick_command_fingerprint(id, &q.fingerprint())
+            });
         }
         a.bookmark_id()
             .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
             .map(|i| i.fingerprint.clone())
     }
 
-    /// The bookmark's info had not loaded when the binding was made: read it now and write the
-    /// confirmation record when it arrives (a record with no fingerprint would never match and
-    /// the binding would ask on its first use).
+    /// The bookmark's or quick command's info had not loaded when the binding was made: read it
+    /// now and write the confirmation record when it arrives (a record with no fingerprint would
+    /// never match and the binding would ask on its first use).
     fn record_when_known(&mut self, chord: Chord, action: Action, cx: &mut Context<Self>) {
+        if let Some(id) = action.quick_command_id().map(str::to_string) {
+            with_store(
+                cx,
+                move |svc| {
+                    let q = svc.store().get_quick_command(&id).ok()?;
+                    let fp = svc
+                        .trust_key()
+                        .quick_command_fingerprint(&q.id, &q.fingerprint());
+                    Some((q, fp))
+                },
+                move |this, r, cx| {
+                    let Some((q, fp)) = r.flatten() else {
+                        return;
+                    };
+                    let rec = binding_trust::record(&chord, &action, &fp);
+                    this.quick_commands_meta
+                        .get_or_insert_with(HashMap::new)
+                        .insert(q.id.clone(), q);
+                    let (c2, a2) = (chord.to_string_canonical(), action.text());
+                    this.queue(
+                        "binding-record",
+                        move |s| {
+                            if s.keybindings.get(&a2) == Some(&c2) {
+                                binding_trust::apply(s, std::slice::from_ref(&rec));
+                            }
+                        },
+                        cx,
+                    );
+                    this.flush(cx);
+                },
+            );
+            return;
+        }
         let Some(id) = action.bookmark_id().map(str::to_string) else {
             return;
         };
@@ -1729,9 +1879,10 @@ impl SettingsDialog {
             }
             Capture::Unbind => {
                 self.key_edit = KeyEdit::Idle;
+                let title = self.action_title(&action);
                 match self.keymap.unbind(&action) {
                     Ok(()) => {
-                        self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
+                        self.key_msg = Some(format!("\"{title}\" is now unbound."));
                         self.persist_keymap(None, cx);
                     }
                     Err(e) => self.key_msg = Some(e.to_string()),
@@ -1739,11 +1890,11 @@ impl SettingsDialog {
             }
             Capture::Chord(c) => {
                 let s = c.to_string_canonical();
+                let title = self.action_title(&action);
                 match self.keymap.rebind(&action, &s) {
                     Ok(_) => {
                         self.key_edit = KeyEdit::Idle;
-                        self.key_msg =
-                            Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
+                        self.key_msg = Some(format!("\"{title}\" is now {}.", c.pretty()));
                         self.persist_keymap(Some((&action, &s)), cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
@@ -1755,11 +1906,11 @@ impl SettingsDialog {
                         self.key_edit = KeyEdit::WarnTerminal { action, chord: s };
                     }
                     Err(BindError::Conflict(other)) => {
-                        self.key_msg =
-                            Some(BindError::Conflict(other.clone()).to_string().replace(
-                                "already used",
-                                &format!("{} is already used", c.pretty()),
-                            ));
+                        self.key_msg = Some(format!(
+                            "{} is already used by \"{}\"",
+                            c.pretty(),
+                            self.action_title(&other)
+                        ));
                         self.key_edit = KeyEdit::Conflict(PendingConflict {
                             action,
                             chord: s,
@@ -1784,17 +1935,21 @@ impl SettingsDialog {
     /// The user accepted the warning about a chord terminal programs use.
     fn bind_anyway(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::WarnTerminal { action, chord } = std::mem::take(&mut self.key_edit) {
+            let title = self.action_title(&action);
             match self.keymap.rebind_confirmed(&action, &chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
-                        "\"{}\" is now {}.",
-                        action.title(),
+                        "\"{title}\" is now {}.",
                         Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
                     ));
                     self.persist_keymap(Some((&action, &chord)), cx);
                 }
                 Err(BindError::Conflict(other)) => {
-                    self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
+                    let pretty = Chord::parse(&chord).map_or_else(|| chord.clone(), |c| c.pretty());
+                    self.key_msg = Some(format!(
+                        "{pretty} is already used by \"{}\"",
+                        self.action_title(&other)
+                    ));
                     self.key_edit = KeyEdit::Conflict(PendingConflict {
                         action,
                         chord,
@@ -1815,12 +1970,12 @@ impl SettingsDialog {
                 cx.notify();
                 return;
             }
+            let action_title = self.action_title(&c.action);
+            let other_title = self.action_title(&c.other);
             match self.keymap.rebind_confirmed(&c.action, &c.chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
-                        "\"{}\" now uses it; \"{}\" is unbound.",
-                        c.action.title(),
-                        c.other.title()
+                        "\"{action_title}\" now uses it; \"{other_title}\" is unbound."
                     ));
                     self.persist_keymap(Some((&c.action, &c.chord)), cx);
                 }
@@ -2912,8 +3067,18 @@ impl SettingsDialog {
             .child(right)
     }
 
-    /// The name of a keybinding row. An action that opens a bookmark shows the bookmark's title
-    /// (or that it is missing) with the id as secondary text. All of it is untrusted text.
+    fn action_title(&self, a: &Action) -> String {
+        if let Some(id) = a.quick_command_id() {
+            return match self.quick_commands_meta.as_ref().and_then(|m| m.get(id)) {
+                Some(q) => format!("Run quick command \"{}\"", display_text(&q.name, 60)),
+                None => format!("Run quick command ({})", display_text(id, 24)),
+            };
+        }
+        a.title()
+    }
+
+    /// The name of a keybinding row. An action that opens a bookmark or runs a quick command shows
+    /// its title/name (or that it is missing) with secondary context. All of it is untrusted text.
     fn row_title(&self, a: &Action, p: &Palette) -> Div {
         let flag = self.keymap.terminal_flag(a).map(|_| {
             div()
@@ -2921,9 +3086,46 @@ impl SettingsDialog {
                 .text_color(hsla(p.warn))
                 .child("a key terminal programs use")
         });
+        if let Some(id) = a.quick_command_id() {
+            let (name, sub) = match self.quick_commands_meta.as_ref().map(|m| m.get(id)) {
+                None => (
+                    "Run quick command".to_string(),
+                    format!("id {}", display_text(id, 60)),
+                ),
+                Some(Some(q)) => {
+                    let sub = if !q.folder.is_empty() {
+                        format!("folder: {}", display_text(&q.folder, 40))
+                    } else if !q.description.is_empty() {
+                        display_text(&q.description, 60)
+                    } else {
+                        "Quick command".to_string()
+                    };
+                    (
+                        format!("Run quick command \"{}\"", display_text(&q.name, 60)),
+                        sub,
+                    )
+                }
+                Some(None) => (
+                    "Run quick command (missing command)".to_string(),
+                    format!("id {}", display_text(id, 60)),
+                ),
+            };
+            return div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(name)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(sub),
+                )
+                .children(flag);
+        }
         let Some(id) = a.bookmark_id() else {
             return div()
                 .flex_1()
+                .min_w(px(0.0))
                 .child(display_text(&a.title(), 80))
                 .children(flag);
         };
@@ -2945,6 +3147,66 @@ impl SettingsDialog {
             .children(flag)
     }
 
+    fn render_key_row(
+        &self,
+        a: Action,
+        overrides: &BTreeMap<String, String>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = a.text();
+        let capturing = self.key_edit.is_capturing(&a);
+        let label = if capturing {
+            "Press keys...".to_string()
+        } else {
+            self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
+        };
+        let changed = overrides.contains_key(&id);
+        let (a_change, a_reset) = (a.clone(), a.clone());
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .py(px(2.0))
+            .child(self.row_title(&a, p))
+            .child(
+                div()
+                    .w(px(150.0))
+                    .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
+                    .child(label),
+            )
+            .child(button(
+                gpui::ElementId::Name(format!("key-change-{id}").into()),
+                if capturing { "Cancel" } else { "Change" },
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.key_edit.toggle_capture(a_change.clone());
+                    this.key_msg = None;
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                gpui::ElementId::Name(format!("key-reset-{id}").into()),
+                if a.quick_command_id().is_some() {
+                    "Unbind"
+                } else {
+                    "Reset"
+                },
+                ButtonKind::Ghost,
+                changed,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.keymap.reset(&a_reset);
+                    this.key_edit = KeyEdit::Idle;
+                    this.key_msg = None;
+                    this.persist_keymap(None, cx);
+                }),
+            ))
+    }
+
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(1.0));
         col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
@@ -2952,8 +3214,8 @@ impl SettingsDialog {
             col = col.child(message(
                 format!(
                     "Conflict: \"{}\" and \"{}\" both use {}; neither runs until one is changed.",
-                    display_text(&c.0.title(), 60),
-                    display_text(&c.1.title(), 60),
+                    display_text(&self.action_title(&c.0), 60),
+                    display_text(&self.action_title(&c.1), 60),
                     c.2.pretty()
                 ),
                 p.danger,
@@ -2998,7 +3260,7 @@ impl SettingsDialog {
             );
         }
         if let KeyEdit::Conflict(c) = &self.key_edit {
-            let other = c.other.title();
+            let other = self.action_title(&c.other);
             col = col.child(
                 div()
                     .flex()
@@ -3086,56 +3348,27 @@ impl SettingsDialog {
             ));
         }
         let overrides = self.keymap.overrides();
-        for a in self.keymap.rows() {
-            let id = a.text();
-            let capturing = self.key_edit.is_capturing(&a);
-            let label = if capturing {
-                "Press keys...".to_string()
-            } else {
-                self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
-            };
-            let changed = overrides.contains_key(&id);
-            let (a_change, a_reset) = (a.clone(), a.clone());
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(2.0))
-                    .child(self.row_title(&a, p))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
-                            .child(label),
-                    )
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-change-{id}").into()),
-                        if capturing { "Cancel" } else { "Change" },
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.key_edit.toggle_capture(a_change.clone());
-                            this.key_msg = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-reset-{id}").into()),
-                        "Reset",
-                        ButtonKind::Ghost,
-                        changed,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.keymap.reset(&a_reset);
-                            this.key_edit = KeyEdit::Idle;
-                            this.key_msg = None;
-                            this.persist_keymap(None, cx);
-                        }),
-                    )),
-            );
+        let all_rows = self.keymap.rows();
+        let mut quick_rows: Vec<Action> = Vec::new();
+        let mut seen_quick: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for q in &self.quick_commands_list {
+            seen_quick.insert(q.id.clone());
+            quick_rows.push(Action::RunQuickCommand { id: q.id.clone() });
+        }
+        for a in &all_rows {
+            if let Some(id) = a.quick_command_id() {
+                if !seen_quick.contains(id) {
+                    quick_rows.push(a.clone());
+                }
+                continue;
+            }
+            col = col.child(self.render_key_row(a.clone(), &overrides, p, cx));
+        }
+        if !quick_rows.is_empty() {
+            col = col.child(section_title("Quick commands", p));
+            for a in quick_rows {
+                col = col.child(self.render_key_row(a, &overrides, p, cx));
+            }
         }
         col
     }
