@@ -210,6 +210,15 @@ impl ConflictRequest {
     pub fn answer(&self, decision: ConflictDecision) {
         self.answer.answer(decision);
     }
+
+    /// True while no consumer has answered this question yet.
+    pub fn is_open(&self) -> bool {
+        self.answer
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 /// How a question ended (see [`QueueEvent::ConflictClosed`]): every consumer that showed a
@@ -485,10 +494,23 @@ struct EndpointInfo {
     running: usize,
 }
 
+/// Weakly tracked open conflict in `Inner::active_conflicts` so holding the snapshot index never
+/// keeps `ConflictAnswer::tx` alive after all consumers drop their handles.
+struct ActiveConflict {
+    id: TransferId,
+    attempt: u32,
+    request_id: u64,
+    conflict: Conflict,
+    tx: std::sync::Weak<Mutex<Option<oneshot::Sender<ConflictDecision>>>>,
+}
+
 #[derive(Default)]
 struct Inner {
     entries: HashMap<TransferId, Entry>,
     endpoints: HashMap<EndpointId, EndpointInfo>,
+    /// Open conflict questions keyed by `request_id` (ordered oldest-first) so a lagging consumer
+    /// can resynchronise from authoritative queue state after `QueueEvent::Lagged`.
+    active_conflicts: std::collections::BTreeMap<u64, ActiveConflict>,
     next_id: u64,
     next_endpoint: u64,
     running_total: usize,
@@ -724,6 +746,9 @@ struct QuestionGuard<'a> {
 
 impl Drop for QuestionGuard<'_> {
     fn drop(&mut self) {
+        lock(&self.r.q.sh.inner)
+            .active_conflicts
+            .remove(&self.request_id);
         self.r.q.sh.bus.push(QueueEvent::ConflictClosed {
             id: self.r.id,
             attempt: self.r.attempt,
@@ -746,23 +771,33 @@ impl ConflictResolver for EventResolver {
             }
             let (tx, rx) = oneshot::channel();
             let request_id = self.q.sh.next_request.fetch_add(1, Ordering::Relaxed);
+            let tx_arc = Arc::new(Mutex::new(Some(tx)));
+            let weak_tx = Arc::downgrade(&tx_arc);
             let request = ConflictRequest {
                 conflict: conflict.clone(),
                 request_id,
-                answer: ConflictAnswer {
-                    tx: Arc::new(Mutex::new(Some(tx))),
+                answer: ConflictAnswer { tx: tx_arc },
+            };
+            lock(&self.q.sh.inner).active_conflicts.insert(
+                request_id,
+                ActiveConflict {
+                    id: self.id,
+                    attempt: self.attempt,
+                    request_id,
+                    conflict: conflict.clone(),
+                    tx: weak_tx,
                 },
+            );
+            let mut guard = QuestionGuard {
+                r: self,
+                request_id,
+                reason: ConflictClosed::Withdrawn,
             };
             self.q.sh.bus.push(QueueEvent::Conflict {
                 id: self.id,
                 attempt: self.attempt,
                 request,
             });
-            let mut guard = QuestionGuard {
-                r: self,
-                request_id,
-                reason: ConflictClosed::Withdrawn,
-            };
             match tokio::time::timeout(self.q.sh.config.conflict_timeout, rx).await {
                 Ok(Ok(d)) => {
                     guard.reason = ConflictClosed::Answered(d);
@@ -1213,6 +1248,45 @@ impl TransferQueue {
                 return rx.borrow().clone();
             }
         }
+    }
+
+    /// Whether a cancelled transfer still has partial-file clean-up running.
+    pub fn is_cleaning(&self, id: TransferId) -> bool {
+        lock(&self.sh.inner)
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.cleaning)
+    }
+
+    /// Whether a conflict question with `request_id` is still open and unanswered.
+    pub fn is_conflict_open(&self, request_id: u64) -> bool {
+        lock(&self.sh.inner)
+            .active_conflicts
+            .get(&request_id)
+            .and_then(|c| c.tx.upgrade())
+            .is_some_and(|tx| {
+                tx.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            })
+    }
+
+    /// Snapshot of all currently open conflict questions, ordered by request id (oldest first).
+    /// Used to resynchronise consumers after [`QueueEvent::Lagged`].
+    pub fn pending_conflicts(&self) -> Vec<(TransferId, u32, ConflictRequest)> {
+        lock(&self.sh.inner)
+            .active_conflicts
+            .values()
+            .filter_map(|c| {
+                let tx = c.tx.upgrade()?;
+                let req = ConflictRequest {
+                    conflict: c.conflict.clone(),
+                    request_id: c.request_id,
+                    answer: ConflictAnswer { tx },
+                };
+                req.is_open().then_some((c.id, c.attempt, req))
+            })
+            .collect()
     }
 
     /// All transfers, in the order they were enqueued.
@@ -2174,5 +2248,97 @@ mod tests {
         std::fs::write(&a, b"hi").unwrap();
         let id2 = q.enqueue(spec(&a, &d.path().join("b"))).unwrap();
         assert_eq!(q.wait(id2).await, Some(TransferState::Completed));
+    }
+
+    #[tokio::test]
+    async fn pending_conflicts_snapshot_tracks_open_questions_and_clears_on_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.txt");
+        let dst = d.path().join("dst.txt");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let ev = q.events();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+
+        // Wait until the conflict question arrives, then verify `pending_conflicts()` exposes it.
+        let req = loop {
+            if let QueueEvent::Conflict { request, .. } =
+                tokio::time::timeout(Duration::from_secs(5), ev.recv())
+                    .await
+                    .unwrap()
+            {
+                break request;
+            }
+        };
+        let snap = q.pending_conflicts();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, id);
+        assert_eq!(snap[0].2.request_id, req.request_id);
+
+        // Answer through the snapshot handle; once the transfer finishes the snapshot is empty.
+        snap[0].2.answer(ConflictDecision {
+            action: ConflictAction::Overwrite,
+            apply_to_all: false,
+        });
+        assert_eq!(q.wait(id).await, Some(TransferState::Completed));
+        assert!(q.pending_conflicts().is_empty());
+        assert!(!q.is_cleaning(id));
+    }
+
+    #[tokio::test]
+    async fn dropping_conflict_request_withdraws_immediately_despite_active_conflicts_index() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.txt");
+        let dst = d.path().join("dst.txt");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+
+        let cfg = QueueConfig {
+            conflict_timeout: Duration::from_secs(60),
+            ..QueueConfig::default()
+        };
+        let q = TransferQueue::new(cfg).unwrap();
+        let ev = q.events();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+
+        // Receive the conflict and drop the handle without answering: transfer must skip promptly
+        // with `ConflictClosed::Withdrawn` rather than waiting for the 60s timeout.
+        let req_id = loop {
+            if let QueueEvent::Conflict { request, .. } =
+                tokio::time::timeout(Duration::from_secs(5), ev.recv())
+                    .await
+                    .unwrap()
+            {
+                let rid = request.request_id;
+                drop(request);
+                break rid;
+            }
+        };
+        let closed_reason = loop {
+            if let QueueEvent::ConflictClosed {
+                request_id, reason, ..
+            } = tokio::time::timeout(Duration::from_secs(5), ev.recv())
+                .await
+                .unwrap()
+                && request_id == req_id
+            {
+                break reason;
+            }
+        };
+        assert_eq!(closed_reason, ConflictClosed::Withdrawn);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), q.wait(id))
+                .await
+                .unwrap(),
+            Some(TransferState::Completed)
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old", "file was skipped");
+        assert!(q.pending_conflicts().is_empty());
     }
 }
