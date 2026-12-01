@@ -483,6 +483,10 @@ impl State {
 pub enum SshEvent {
     /// A right click in the terminal opened its menu (the root draws and runs it).
     ContextMenu(crate::term_menu::MenuRequest),
+    /// The user `Ctrl/Cmd+Click`ed an HTTP(S) link in the terminal.
+    OpenLink(String),
+    /// The emulator emitted `TermEvent::Bell`.
+    Bell,
     /// Esc in a file browser with nothing left to cancel (the docked browser gives the keyboard back).
     LeaveFiles,
     /// A right click on a row of the file browser inside: the window draws the menu.
@@ -1781,6 +1785,8 @@ impl SshView {
                         ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
                         ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
                         ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
+                        ViewEvent::OpenLink(u) => cx.emit(SshEvent::OpenLink(u.clone())),
+                        ViewEvent::Bell => cx.emit(SshEvent::Bell),
                         ViewEvent::PasteRequested { text, hidden } => {
                             cx.emit(SshEvent::PasteRequested {
                                 text: text.clone(),

@@ -11,7 +11,7 @@
 
 mod external;
 
-use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
+use crate::actions::{Action, Chord, Keymap, TabDirection, TabMove};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
@@ -2477,6 +2477,8 @@ impl Root {
             ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             ViewEvent::Typed(t) => this.typed_in(id, t, cx),
             ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+            ViewEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+            ViewEvent::Bell => {}
             ViewEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -2588,6 +2590,8 @@ impl Root {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+            SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+            SshEvent::Bell => {}
             SshEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -2721,6 +2725,8 @@ impl Root {
             StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             StreamEvent::Typed(t) => this.typed_in(id, t, cx),
             StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+            StreamEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+            StreamEvent::Bell => {}
             StreamEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -5185,11 +5191,11 @@ impl Root {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
             Action::CommandPalette => self.open_palette(window, cx),
-            Action::ChangeFontSize { change } => match change {
-                FontChange::Increase => self.change_font_size(1.0, cx),
-                FontChange::Decrease => self.change_font_size(-1.0, cx),
-                FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
-            },
+            Action::ChangeFontSize { change } => {
+                if let Some(tv) = self.active_view(cx) {
+                    tv.update(cx, |v, cx| v.zoom(change, window, cx));
+                }
+            }
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
@@ -6168,19 +6174,6 @@ impl Root {
             return;
         }
         self.focus_pane(id, window, cx);
-    }
-
-    fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let v = appearance::step_font_size(self.settings.font_size, delta);
-        self.set_font_size(v, cx);
-    }
-
-    fn set_font_size(&mut self, v: f32, cx: &mut Context<Self>) {
-        app::with_store(
-            cx,
-            move |s| s.store().update_settings(|st| st.font_size = v).ok(),
-            |_, _, _| {},
-        );
     }
 
     /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's

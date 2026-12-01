@@ -21,6 +21,7 @@ mod app;
 mod appearance;
 mod backdrop_setting;
 mod banner;
+mod bell;
 mod bg_effect;
 mod bg_image;
 mod binding_trust;

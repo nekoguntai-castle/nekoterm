@@ -3,6 +3,8 @@
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+pub(super) fn bell() {}
+
 pub(super) fn user_name() -> Option<String> {
     for var in ["USER", "LOGNAME"] {
         if let Ok(u) = std::env::var(var)

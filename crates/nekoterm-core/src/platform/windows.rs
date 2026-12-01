@@ -15,6 +15,13 @@ mod win_foreground;
 #[path = "win_x11peer.rs"]
 mod win_x11peer;
 
+pub(super) fn bell() {
+    // SAFETY: standard Win32 sound call with a constant flag and no pointers.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0);
+    }
+}
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }
