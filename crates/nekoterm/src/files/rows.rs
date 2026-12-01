@@ -16,16 +16,87 @@ use std::rc::Rc;
 
 pub const ROW_H: f32 = 24.0;
 
-/// What a drag out of a list carries. A plain value: the window side asks [`super::drag::plan`]
-/// what a drop of it means.
+/// Where a drag started, so the dragged selection is resolved lazily when a drag actually starts.
+/// Carries the folder identity from the draw pass so a concurrent navigation cannot pair an old
+/// anchor name with a new folder.
 #[derive(Clone)]
-pub struct DragData {
+pub enum DragSource {
+    Remote {
+        view: WeakEntity<FilesView>,
+        epoch: u64,
+    },
+    Local {
+        view: WeakEntity<super::local::LocalView>,
+        from: Rc<std::path::PathBuf>,
+    },
+}
+
+/// The resolved drag payload, constructed once when a drag begins.
+#[derive(Clone)]
+pub struct ResolvedDrag {
     pub from: Place,
     pub items: Vec<Item>,
     /// The remote browser the drag started in (a download is queued on its transfer queue).
     pub origin: Option<WeakEntity<FilesView>>,
     /// What the pointer shows, already drawn through the name escaping.
     pub label: String,
+}
+
+/// What a drag out of a list carries. The selection is resolved lazily when the drag starts
+/// rather than cloned for every visible row on every render frame.
+#[derive(Clone)]
+pub struct DragData {
+    source: DragSource,
+    anchor_raw: Box<[u8]>,
+    anchor_kind: FileType,
+    resolved: Rc<std::cell::OnceCell<ResolvedDrag>>,
+}
+
+impl DragData {
+    pub fn new(source: DragSource, anchor_raw: Box<[u8]>, anchor_kind: FileType) -> Self {
+        DragData {
+            source,
+            anchor_raw,
+            anchor_kind,
+            resolved: Rc::new(std::cell::OnceCell::new()),
+        }
+    }
+
+    /// Resolve the dragged items from the source view once when the drag starts (or on drop if not
+    /// yet resolved).
+    pub fn resolve(&self, cx: &App) -> &ResolvedDrag {
+        self.resolved.get_or_init(|| match &self.source {
+            DragSource::Remote { view, epoch } => view.upgrade().map_or_else(
+                || ResolvedDrag {
+                    from: Place::Remote(nekoterm_core::ssh::sftp::RemotePath::new(Vec::new())),
+                    items: Vec::new(),
+                    origin: None,
+                    label: String::new(),
+                },
+                |entity| {
+                    entity.read(cx).resolve_drag(
+                        &self.anchor_raw,
+                        self.anchor_kind,
+                        view.clone(),
+                        *epoch,
+                    )
+                },
+            ),
+            DragSource::Local { view, from } => view.upgrade().map_or_else(
+                || ResolvedDrag {
+                    from: Place::Local(std::path::PathBuf::new()),
+                    items: Vec::new(),
+                    origin: None,
+                    label: String::new(),
+                },
+                |entity| {
+                    entity
+                        .read(cx)
+                        .resolve_drag(&self.anchor_raw, self.anchor_kind, from)
+                },
+            ),
+        })
+    }
 }
 
 /// The little box that follows the pointer.
@@ -48,9 +119,8 @@ impl Render for DragLabel {
 }
 
 type ClickFn = Rc<dyn Fn(&[u8], Mods, usize, &mut Window, &mut App)>;
-type DragFn = Rc<dyn Fn(&super::model::FileEntry) -> DragData>;
 type MenuFn = Rc<dyn Fn(&[u8], gpui::Point<gpui::Pixels>, &mut Window, &mut App)>;
-type DropFn = Rc<dyn Fn(&super::model::FileEntry, &DragData, &mut Window, &mut App)>;
+type DropFn = Rc<dyn Fn(&[u8], FileType, &DragData, &mut Window, &mut App)>;
 
 /// What a list's owner supplies.
 #[derive(Clone)]
@@ -59,7 +129,7 @@ pub struct Hooks {
     pub key: &'static str,
     pub focus: FocusHandle,
     pub click: ClickFn,
-    pub drag: Option<DragFn>,
+    pub drag: Option<DragSource>,
     /// A drop onto a folder row.
     pub drop_on_folder: Option<DropFn>,
     /// A right click on a row (the entry's name and where the pointer is).
@@ -113,7 +183,7 @@ pub fn render_rows(
         .filter_map(|ix| {
             let e = listing.at(ix)?;
             let selected = sel.is_selected(&e.raw);
-            let is_cursor = cursor.as_deref() == Some(e.raw.as_slice());
+            let is_cursor = cursor.as_deref() == Some(e.raw.as_ref());
             let bg = if selected {
                 if focused {
                     hsla(p.selected)
@@ -135,11 +205,11 @@ pub fn render_rows(
             };
             // The docked view has no date column: the date is in the tooltip.
             let tip = if layout.has_details() {
-                e.shown.clone()
+                e.shown().to_string()
             } else {
                 format!(
                     "{}\nModified: {} (UTC)",
-                    e.shown,
+                    e.shown(),
                     super::model::format_mtime(e.mtime)
                 )
             };
@@ -153,7 +223,7 @@ pub fn render_rows(
                 }))
                 .truncate()
                 .tooltip(crate::ui::tooltip::tooltip(tip, p))
-                .child(e.shown.clone());
+                .child(e.shown().to_string());
             if e.is_dir() {
                 name = name.font_weight(gpui::FontWeight::SEMIBOLD);
             }
@@ -229,23 +299,24 @@ pub fn render_rows(
             if is_cursor && focused {
                 row = row.border_1().border_color(hsla(p.focus_ring));
             }
-            if let Some(make) = &hooks.drag {
-                let data = make(e);
+            if let Some(source) = &hooks.drag {
+                let data = DragData::new(source.clone(), e.raw.clone(), e.kind);
                 row = row.on_drag(data, |d, _off, _w, cx| {
-                    let t = d.label.clone();
+                    let t = d.resolve(cx).label.clone();
                     cx.new(|_| DragLabel(t))
                 });
             }
             if e.is_dir()
                 && let Some(drop) = hooks.drop_on_folder.clone()
             {
-                let entry = e.clone();
+                let raw = e.raw.clone();
+                let kind = e.kind;
                 let hover = p.hover;
                 row = row
                     .drag_over::<DragData>(move |s, _, _, _| s.bg(hsla(hover)))
                     .on_drop::<DragData>(move |d, w, cx| {
                         cx.stop_propagation();
-                        drop(&entry, d, w, cx)
+                        drop(&raw, kind, d, w, cx)
                     });
             }
             if let Some(menu) = hooks.menu.clone() {

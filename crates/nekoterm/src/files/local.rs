@@ -7,10 +7,10 @@
 //! questions as the buttons there. File names are shown through the same escaping as a
 //! server's, because a name on disk can hold control or bidi characters too.
 
-use super::drag::{self, Item, Place, Plan};
+use super::drag::{self, Place, Plan};
 use super::model::{FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, safe_text};
 use super::plural;
-use super::rows::{self, DragData, Hooks};
+use super::rows::{self, DragData, DragSource, Hooks, ResolvedDrag};
 use crate::app::AppRequest;
 use crate::left_panel::Nav;
 use crate::ui::list::{scroll_to, virtual_list};
@@ -558,7 +558,6 @@ impl LocalView {
         match result {
             Ok((entries, rejected, capped)) => {
                 if self.listing.batch(gn, entries) {
-                    self.listing.promote(gn);
                     if capped {
                         self.listing.capped = true;
                     }
@@ -759,9 +758,7 @@ impl LocalView {
                     Some(c) => {
                         self.find.push(c, Instant::now());
                         let l = &self.listing;
-                        if let Some(r) = self
-                            .find
-                            .find(cur, len, |r| l.at(r).map(|e| e.fold.as_str()))
+                        if let Some(r) = self.find.find(cur, len, |r| l.at(r).map(FileEntry::fold))
                         {
                             self.move_cursor(r, false, cx);
                         }
@@ -814,11 +811,10 @@ impl LocalView {
                 }
             }
             Some(Choice::CopyPath) => {
-                let names = self.sel.names_in_order(&self.listing);
+                let entries = self.sel.entries_in_order(&self.listing);
                 // Control and bidi characters in a name are copied as visible marks, never raw.
-                let text: Vec<(String, bool)> = names
-                    .iter()
-                    .filter_map(|n| self.listing.find(n))
+                let text: Vec<(String, bool)> = entries
+                    .into_iter()
                     .map(|e| {
                         super::model::copyable_path(
                             self.path_of(e).display().to_string().as_bytes(),
@@ -864,7 +860,7 @@ impl LocalView {
     }
 
     /// Something was dropped on the folder `onto` of this browser.
-    fn dropped(&mut self, d: &DragData, onto: Place, cx: &mut Context<Self>) {
+    fn dropped(&mut self, d: &ResolvedDrag, onto: Place, cx: &mut Context<Self>) {
         match drag::plan(&d.from, &d.items, &onto) {
             Plan::Download { from, items, into } => {
                 if let Some(origin) = d.origin.clone() {
@@ -873,6 +869,32 @@ impl LocalView {
             }
             Plan::Nothing(t) if !t.is_empty() => self.toast(ToastLevel::Info, t.into(), cx),
             _ => {}
+        }
+    }
+
+    pub(super) fn resolve_drag(
+        &self,
+        anchor_raw: &[u8],
+        anchor_kind: FileType,
+        from: &Path,
+    ) -> ResolvedDrag {
+        if self.cwd().dir() != Some(from) || self.listing.row_of(anchor_raw).is_none() {
+            return ResolvedDrag {
+                from: Place::Local(from.to_path_buf()),
+                label: String::new(),
+                items: Vec::new(),
+                origin: None,
+            };
+        }
+        let items = drag::items_for_drag(&self.sel, &self.listing, anchor_raw, anchor_kind);
+        let first = items
+            .first()
+            .map_or_else(String::new, |i| safe_text(&i.raw));
+        ResolvedDrag {
+            from: Place::Local(from.to_path_buf()),
+            label: drag::label(&first, items.len()),
+            items,
+            origin: None,
         }
     }
 
@@ -919,15 +941,6 @@ impl LocalView {
 
     fn hooks(&self, me: &Entity<LocalView>) -> Hooks {
         let (m1, m3) = (me.clone(), me.clone());
-        let at_drives = self.cwd().dir().is_none();
-        // What a drag from a row carries is worked out when the row is drawn, from this view's
-        // own state, so the closure only needs the pieces it uses.
-        let from = self.here().unwrap_or(Place::Local(PathBuf::new()));
-        let sel = self.sel.names_in_order(&self.listing);
-        let kinds: std::collections::HashMap<Vec<u8>, FileType> = sel
-            .iter()
-            .filter_map(|n| self.listing.find(n).map(|e| (n.clone(), e.kind)))
-            .collect();
         Hooks {
             key: "lrow",
             menu: Some(Rc::new({
@@ -942,38 +955,18 @@ impl LocalView {
                 let name = name.to_vec();
                 m1.update(cx, |v, cx| v.row_clicked(&name, mods, count, cx));
             }),
-            // The drives are not dragged.
-            drag: (!at_drives).then(|| {
-                Rc::new(move |e: &FileEntry| {
-                    let names = drag::dragged_names(&sel, &e.raw);
-                    let items: Vec<Item> = names
-                        .into_iter()
-                        .map(|n| {
-                            let kind = if n == e.raw {
-                                e.kind
-                            } else {
-                                kinds.get(&n).copied().unwrap_or(FileType::Unknown)
-                            };
-                            Item { raw: n, kind }
-                        })
-                        .collect();
-                    let first = items
-                        .first()
-                        .map_or_else(String::new, |i| safe_text(&i.raw));
-                    DragData {
-                        from: from.clone(),
-                        label: drag::label(&first, items.len()),
-                        items,
-                        origin: None,
-                    }
-                }) as Rc<dyn Fn(&FileEntry) -> DragData>
+            // The drives are not dragged; non-drive rows resolve the selection lazily on drag.
+            drag: self.cwd().dir().map(|d| DragSource::Local {
+                view: me.downgrade(),
+                from: Rc::new(d.to_path_buf()),
             }),
-            drop_on_folder: Some(Rc::new(move |e, d, _w, cx| {
-                let (e, d) = (e.clone(), d.clone());
+            drop_on_folder: Some(Rc::new(move |raw, kind, d, _w, cx| {
+                let resolved = d.resolve(cx).clone();
+                let raw = raw.to_vec();
                 m3.update(cx, |v, cx| {
                     if let Some(base) = v.here() {
-                        let onto = drag::drop_folder(&base, &e.raw, e.kind);
-                        v.dropped(&d, onto, cx);
+                        let onto = drag::drop_folder(&base, &raw, kind);
+                        v.dropped(&resolved, onto, cx);
                     }
                 });
             })),
@@ -1182,10 +1175,10 @@ impl Render for LocalView {
             // A drag over the list shows where it lands (the whole browser is the target).
             .drag_over::<DragData>(move |s, _, _, _| s.bg(hsla(p.hover)))
             .on_drop::<DragData>(move |d, _w, cx| {
-                let d = d.clone();
+                let resolved = d.resolve(cx).clone();
                 drop_me.update(cx, |v, cx| {
                     if let Some(onto) = v.here() {
-                        v.dropped(&d, onto, cx);
+                        v.dropped(&resolved, onto, cx);
                     }
                 });
             })
@@ -1288,7 +1281,7 @@ mod tests {
         let (mut es, rejected, capped) = read_folder(t.path()).expect("read");
         assert_eq!((rejected, capped), (0, false));
         es.sort_by(|a, b| a.raw.cmp(&b.raw));
-        let names: Vec<&str> = es.iter().map(|e| e.shown.as_str()).collect();
+        let names: Vec<&str> = es.iter().map(FileEntry::shown).collect();
         assert_eq!(names, [".dot", "a.txt", "sub"]);
         assert!(es[0].hidden && !es[1].hidden);
         assert_eq!(es[1].kind, FileType::File);
@@ -1314,7 +1307,7 @@ mod tests {
     fn a_name_with_an_escape_is_drawn_harmlessly() {
         let e = FileEntry::new(b"a\x1b[31mred".to_vec(), FileType::File, None, None, None);
         assert!(e.altered);
-        assert!(!e.shown.contains('\u{1b}'));
+        assert!(!e.shown().contains('\u{1b}'));
     }
 
     #[cfg(unix)]
@@ -1324,7 +1317,7 @@ mod tests {
         std::fs::create_dir(t.path().join("real")).expect("mkdir");
         std::os::unix::fs::symlink(t.path().join("real"), t.path().join("ln")).expect("link");
         let (es, _, _) = read_folder(t.path()).expect("read");
-        let ln = es.iter().find(|e| e.shown == "ln").expect("ln");
+        let ln = es.iter().find(|e| e.shown() == "ln").expect("ln");
         assert_eq!(ln.kind, FileType::Symlink);
     }
 }
@@ -1347,6 +1340,65 @@ mod focus_tests {
             assert!(listed.contains(&v.focus));
             assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
             assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
+        });
+    }
+
+    #[gpui::test]
+    fn stale_local_drag_dir_or_missing_anchor_resolves_empty(cx: &mut TestAppContext) {
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        std::fs::write(dir_a.path().join("same.txt"), b"a").expect("write a");
+        std::fs::write(dir_b.path().join("same.txt"), b"b").expect("write b");
+
+        let (view, cx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        let path_a = dir_a.path().to_path_buf();
+        let path_b = dir_b.path().to_path_buf();
+
+        view.update(cx, |v, _| {
+            v.nav = Nav::new(Loc::Dir(path_a.clone()));
+            let gn = v.listing.begin(false);
+            v.listing.batch(
+                gn,
+                vec![FileEntry::new(
+                    b"same.txt".to_vec(),
+                    FileType::File,
+                    Some(1),
+                    None,
+                    None,
+                )],
+            );
+            v.listing.finish(gn, 0);
+        });
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let ok = v.resolve_drag(b"same.txt", FileType::File, &path_a);
+            assert_eq!(ok.items.len(), 1);
+            assert_eq!(ok.label, "same.txt");
+            let missing = v.resolve_drag(b"gone.txt", FileType::File, &path_a);
+            assert!(missing.items.is_empty());
+            assert!(missing.label.is_empty());
+        });
+
+        view.update(cx, |v, _| {
+            v.nav = Nav::new(Loc::Dir(path_b.clone()));
+            let gn = v.listing.begin(false);
+            v.listing.batch(
+                gn,
+                vec![FileEntry::new(
+                    b"same.txt".to_vec(),
+                    FileType::File,
+                    Some(1),
+                    None,
+                    None,
+                )],
+            );
+            v.listing.finish(gn, 0);
+        });
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let stale = v.resolve_drag(b"same.txt", FileType::File, &path_a);
+            assert!(stale.items.is_empty());
+            assert!(stale.label.is_empty());
         });
     }
 }

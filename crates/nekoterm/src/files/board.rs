@@ -187,6 +187,17 @@ impl Row {
     }
 }
 
+/// Most finished rows retained in the board before oldest clean terminal rows are evicted.
+pub const MAX_FINISHED_ROWS: usize = 500;
+
+fn is_evictable_finished(r: &Row) -> bool {
+    r.state.is_finished() && !r.cleaning && !r.has_partial_files()
+}
+
+fn is_auto_evictable_finished(r: &Row) -> bool {
+    is_evictable_finished(r) && r.leftover.is_none()
+}
+
 /// What applying an event changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -241,11 +252,41 @@ impl Board {
     pub fn clear_finished(&mut self) -> Vec<TransferId> {
         let mut gone = Vec::new();
         self.rows.retain(|r| {
-            let keep = !r.state.is_finished() || r.cleaning || r.has_partial_files();
-            if !keep {
+            let evict = is_evictable_finished(r);
+            if evict {
                 gone.push(r.id);
             }
-            keep
+            !evict
+        });
+        gone
+    }
+
+    /// Keep at most [`MAX_FINISHED_ROWS`] clean terminal rows, dropping the oldest ones first
+    /// while leaving all active, queued, paused, cleaning, unswept failed, and leftover-failed
+    /// rows untouched until explicitly cleared.
+    pub fn trim_finished(&mut self) -> Vec<TransferId> {
+        self.trim_finished_to(MAX_FINISHED_ROWS)
+    }
+
+    pub fn trim_finished_to(&mut self, cap: usize) -> Vec<TransferId> {
+        let finished = self
+            .rows
+            .iter()
+            .filter(|r| is_auto_evictable_finished(r))
+            .count();
+        if finished <= cap {
+            return Vec::new();
+        }
+        let mut to_evict = finished - cap;
+        let mut gone = Vec::with_capacity(to_evict);
+        self.rows.retain(|r| {
+            if to_evict > 0 && is_auto_evictable_finished(r) {
+                to_evict -= 1;
+                gone.push(r.id);
+                false
+            } else {
+                true
+            }
         });
         gone
     }
@@ -1558,5 +1599,87 @@ mod tests {
         assert!(closed_shown, "stale shown dialog must close");
         assert_eq!(q.shown(), None);
         assert_eq!(q.next_to_show().map(|p| p.request_id), Some(11));
+    }
+
+    #[test]
+    fn trim_finished_evicts_oldest_clean_terminal_rows_and_keeps_active_or_cleaning_rows() {
+        let mut b = Board::default();
+        // 1: completed (oldest evictable -> evicted)
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Completed, 1));
+        // 2: running (active -> kept)
+        b.add(row(2));
+        b.apply(&state(2, TransferState::Running, 1));
+        // 3: cancelled still cleaning (kept)
+        b.add(row(3));
+        b.apply(&state(3, TransferState::Cancelled, 1));
+        // 4: failed with partial files (kept)
+        b.add(row(4));
+        b.apply(&state(
+            4,
+            TransferState::Failed {
+                error: SftpError::ConnectionLost("eof".into()),
+            },
+            1,
+        ));
+        // 5: cancelled and cleaned (evictable -> evicted)
+        b.add(row(5));
+        b.apply(&state(5, TransferState::Cancelled, 1));
+        b.apply(&QueueEvent::CleanedUp { id: TransferId(5) });
+        // 6: paused (active -> kept)
+        b.add(row(6));
+        b.apply(&state(6, TransferState::Paused, 1));
+        // 7, 8: completed (newest 2 evictable -> kept under cap 2)
+        b.add(row(7));
+        b.apply(&state(7, TransferState::Completed, 1));
+        b.add(row(8));
+        b.apply(&state(8, TransferState::Completed, 1));
+
+        let evicted = b.trim_finished_to(2);
+        assert_eq!(evicted, vec![TransferId(1), TransferId(5)]);
+        let remaining: Vec<u64> = b.rows.iter().map(|r| r.id.0).collect();
+        assert_eq!(remaining, vec![2, 3, 4, 6, 7, 8]);
+
+        // Default MAX_FINISHED_ROWS cap retains MAX_FINISHED_ROWS completed rows.
+        let mut big = Board::default();
+        for i in 1..=(MAX_FINISHED_ROWS as u64 + 25) {
+            big.add(row(i));
+            big.apply(&state(i, TransferState::Completed, 1));
+        }
+        let evicted = big.trim_finished();
+        assert_eq!(evicted.len(), 25);
+        assert_eq!(evicted[0], TransferId(1));
+        assert_eq!(evicted[24], TransferId(25));
+        assert_eq!(big.rows.len(), MAX_FINISHED_ROWS);
+        assert_eq!(big.rows[0].id, TransferId(26));
+    }
+
+    #[test]
+    fn trim_finished_retains_failed_rows_with_leftovers_until_explicitly_cleared() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(
+            1,
+            TransferState::Failed {
+                error: SftpError::ConnectionLost("eof".into()),
+            },
+            1,
+        ));
+        b.sweeping(TransferId(1));
+        assert!(!b.swept(TransferId(1), Some("partial file may remain".into())));
+
+        for i in 2..=5 {
+            b.add(row(i));
+            b.apply(&state(i, TransferState::Completed, 1));
+        }
+
+        let evicted = b.trim_finished_to(2);
+        assert_eq!(evicted, vec![TransferId(2), TransferId(3)]);
+        let remaining: Vec<u64> = b.rows.iter().map(|r| r.id.0).collect();
+        assert_eq!(remaining, vec![1, 4, 5]);
+        assert_eq!(
+            b.clear_finished(),
+            vec![TransferId(1), TransferId(4), TransferId(5)]
+        );
     }
 }
