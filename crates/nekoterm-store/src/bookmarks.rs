@@ -426,6 +426,31 @@ impl Store {
         self.with_conn(|c| get_raw(c, id)?.ok_or_else(|| Error::not_found("bookmark", id)))
     }
 
+    /// Fetch many bookmarks in a single connection lock (missing ids are simply absent).
+    pub fn get_bookmarks(&self, ids: &[String]) -> Result<HashMap<String, Bookmark>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_conn(|c| {
+            let mut out = HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT id, data FROM bookmarks WHERE id IN ({placeholders})");
+                let mut st = c.prepare(&sql)?;
+                let rows = st
+                    .query_map(params_from_iter(chunk.iter().map(String::as_str)), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                for row in rows {
+                    let (id, data) = row?;
+                    let b: Bookmark = serde_json::from_str(&data)?;
+                    out.insert(id, b);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Replace a bookmark's content. `created_at`, `last_used_at` and
     /// `use_count` are kept from the stored row; `updated_at` is set to now.
     ///
@@ -2128,5 +2153,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![many.id]
         );
+    }
+
+    #[test]
+    fn batch_get_bookmarks_returns_present_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open_in_dir(dir.path()).unwrap();
+        assert!(s.get_bookmarks(&[]).unwrap().is_empty());
+
+        let b1 = s.create_bookmark(ssh("one", "h1", "u1")).unwrap();
+        let b2 = s.create_bookmark(ssh("two", "h2", "u2")).unwrap();
+        let _b3 = s.create_bookmark(ssh("three", "h3", "u3")).unwrap();
+
+        let got = s
+            .get_bookmarks(&[b1.id.clone(), "missing".into(), b2.id.clone()])
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[&b1.id].title, "one");
+        assert_eq!(got[&b2.id].title, "two");
+        assert!(!got.contains_key("missing"));
     }
 }

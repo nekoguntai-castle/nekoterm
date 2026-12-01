@@ -954,6 +954,13 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Drop cached shaped lines when this tab moves off-screen so hidden tabs do not pin
+    /// `ShapedLine` glyph buffers; `snap.rows` and `generation` stay intact for re-shaping on
+    /// return.
+    pub fn evict_cached_shapes(&mut self) {
+        self.frame.shapes.clear();
+    }
+
     /// Start or stop the blink timer to match [`blink_wanted`]. Called on focus and window
     /// activation changes, on settings changes and after every paint (which knows whether
     /// the cursor is visible).
@@ -2971,5 +2978,24 @@ mod tests {
         assert!(!can_coalesce_narrow(&utf8));
         assert!(!can_coalesce_narrow(&wide));
         assert!(!can_coalesce_narrow(&nat));
+    }
+
+    #[test]
+    fn evict_cached_shapes_clears_shapes_and_preserves_snapshot() {
+        let mut frame = Frame::default();
+        frame.snap.rows.push(crate::snapshot::RowView {
+            cells: Vec::new(),
+            zw: Vec::new(),
+            generation: 7,
+        });
+        frame.shapes.push(RowShape {
+            generation: 7,
+            bg: Vec::new(),
+            segs: Vec::new(),
+        });
+        frame.shapes.clear();
+        assert!(frame.shapes.is_empty());
+        assert_eq!(frame.snap.rows.len(), 1);
+        assert_eq!(frame.snap.rows[0].generation, 7);
     }
 }

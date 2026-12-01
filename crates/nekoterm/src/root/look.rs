@@ -228,9 +228,10 @@ impl Root {
                 paths.push(s.path);
             }
         }
+        let max_side = display_max_side(window, cx);
         let mut shown_failure: Option<String> = None;
         for path in &paths {
-            match self.bg_cache.lookup(path) {
+            match self.bg_cache.lookup_for(path, max_side) {
                 Lookup::Start(generation) => {
                     self.start_image_load(path.clone(), generation, window, cx)
                 }
@@ -402,17 +403,24 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let stat = self.bg_cache.stat_fn();
+        let max_side = display_max_side(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let p = path.clone();
             let (stamp, result) = cx
                 .background_executor()
                 .spawn(async move {
                     let stamp = stat(&p);
-                    (stamp, bg_image::load(&p).map(|l| l.image))
+                    (stamp, bg_image::load(&p, Some(max_side)))
                 })
                 .await;
             let _ = this.update_in(cx, move |root, window, cx| {
-                if root.bg_cache.finish(&path, generation, stamp, result) {
+                let (stored, old) = root
+                    .bg_cache
+                    .finish_loaded(&path, generation, stamp, result);
+                if let Some(old) = old {
+                    let _ = window.drop_image(old);
+                }
+                if stored {
                     root.apply_to_panes(window, cx);
                 }
             });
@@ -519,6 +527,24 @@ impl Root {
     }
 }
 
+/// Pixel dimension cap for background images on `window`'s active display, clamped to
+/// `[MIN_TEXTURE_SIDE, TEXTURE_SIDE]`. Falls back to `TEXTURE_SIDE` if no display is reported.
+fn display_max_side(window: &Window, cx: &gpui::App) -> u32 {
+    let Some(display) = window.display(cx) else {
+        return bg_image::TEXTURE_SIDE;
+    };
+    let bounds = display.bounds();
+    let sf = window.scale_factor().max(1.0);
+    let w = (f32::from(bounds.size.width).max(0.0) * sf).ceil() as u32;
+    let h = (f32::from(bounds.size.height).max(0.0) * sf).ceil() as u32;
+    let longest = w.max(h);
+    if longest == 0 {
+        bg_image::TEXTURE_SIDE
+    } else {
+        longest.clamp(bg_image::MIN_TEXTURE_SIDE, bg_image::TEXTURE_SIDE)
+    }
+}
+
 /// Whether any pane of `tab` is private (`private_of` reads a pane's flag).
 pub(super) fn tab_has_private_pane<S>(
     ws: &Workspace<S>,
@@ -526,9 +552,7 @@ pub(super) fn tab_has_private_pane<S>(
     private_of: impl Fn(&S) -> bool,
 ) -> bool {
     tab.layout
-        .leaves()
-        .into_iter()
-        .any(|id| ws.pane(id).is_some_and(&private_of))
+        .any_leaf(|id| ws.pane(id).is_some_and(&private_of))
 }
 
 /// Whether `pane` is in a tab that has a private pane. A pane that is in no tab is not private.

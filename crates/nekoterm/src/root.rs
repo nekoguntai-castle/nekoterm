@@ -2037,6 +2037,7 @@ impl Root {
         }
         self.settings = settings.clone();
         self.look_gen += 1;
+        cx.set_global(SettingsGlobal(settings.clone()));
         // The Recent connections section follows the history settings (on/off, how many are kept).
         if old.history_enabled != settings.history_enabled
             || old.history_max_quick_connect != settings.history_max_quick_connect
@@ -2053,7 +2054,6 @@ impl Root {
         );
         cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
-        cx.set_global(SettingsGlobal(settings.clone()));
         cx.set_global(ThemesGlobal(themes));
         self.retry_failed_images(window, cx);
         self.recheck_images(window, cx);
@@ -3093,24 +3093,17 @@ impl Root {
     /// changed). Run at every frame, so every way of showing a pane clears its mark. A pane hidden
     /// by a zoom in the shown tab keeps its mark, and the tab shows it.
     fn settle_activity(&mut self) {
-        let enabled = crate::tab_activity::enabled(&self.settings);
-        let shown: Vec<PaneId> = self
-            .ws
-            .tabs
-            .get(self.ws.active)
-            .map(|t| {
-                t.layout
-                    .leaves()
-                    .into_iter()
-                    .filter(|id| crate::tab_activity::on_screen(true, t.zoomed, *id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (id, p) in self.ws.panes_mut() {
-            if !enabled || shown.contains(&id) {
+        if !crate::tab_activity::enabled(&self.settings) {
+            for (_, p) in self.ws.panes_mut() {
                 p.activity = crate::tab_activity::Activity::None;
             }
+            return;
         }
+        self.ws.visit_active_tab_panes_mut(|id, zoomed, p| {
+            if crate::tab_activity::on_screen(true, zoomed, id) {
+                p.activity = crate::tab_activity::Activity::None;
+            }
+        });
     }
 
     /// A pane's own title changed (the program set it): record it as that pane's secondary text.
@@ -3414,6 +3407,15 @@ impl Root {
         let was = self.ws.active;
         self.ws.active = idx;
         self.sync_pane_visibility(cx);
+        if was != idx
+            && let Some(prev) = self.ws.tabs.get(was)
+        {
+            prev.layout.for_each_leaf(|id| {
+                if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
+                    v.update(cx, |v, _| v.evict_cached_shapes());
+                }
+            });
+        }
         self.broadcast_reconcile(true, cx);
         if was != idx && self.preview.is_some() {
             // A theme preview belongs to the tab it was shown on.
@@ -3767,6 +3769,8 @@ impl Root {
                 let _ = tx.send(ok);
             })
             .detach();
+            self.cleanups
+                .retain_mut(|rx| matches!(rx.try_recv(), Ok(None)));
             self.cleanups.push(forwarded);
         }
     }
@@ -3870,6 +3874,7 @@ impl Root {
         for id in ids {
             self.pending.drop_pane(id);
         }
+        self.prune_marks();
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         if !self.ws.is_empty() {
@@ -3920,6 +3925,7 @@ impl Root {
         }
         self.broadcast_reconcile(false, cx);
         self.pending.drop_pane(id);
+        self.prune_marks();
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         if !self.ws.is_empty() {
@@ -5534,18 +5540,6 @@ impl Root {
             .panes_of(tab)
             .into_iter()
             .filter(|(_, p)| p.view.has_prompt(cx))
-            .map(|(id, _)| id)
-            .collect()
-    }
-
-    /// Panes of tab `tab` that want a look: a prompt, or a file browser with a failed transfer.
-    fn attention_panes(&self, tab: usize, cx: &gpui::App) -> Vec<PaneId> {
-        self.ws
-            .panes_of(tab)
-            .into_iter()
-            .filter(|(_, p)| {
-                p.view.has_prompt(cx) || p.view.files_attention(cx) || p.view.needs_you(cx)
-            })
             .map(|(id, _)| id)
             .collect()
     }
@@ -7290,11 +7284,11 @@ impl Root {
         let tab_id = tab.id;
         let (panes, dividers, several) = match tab.zoomed {
             Some(z) => (vec![(z, boxed)], Vec::new(), false),
-            None => (
-                tab.layout.rects(boxed),
-                tab.layout.dividers(boxed),
-                tab.layout.leaves().len() > 1,
-            ),
+            None => {
+                let rects = tab.layout.rects(boxed);
+                let several = rects.len() > 1;
+                (rects, tab.layout.dividers(boxed), several)
+            }
         };
         let dock_rects = panes.clone();
         // Computed from the model at every draw: nothing to keep in step.
@@ -7306,7 +7300,11 @@ impl Root {
             matches!(self.active_menu, Some(ActiveMenu::Term(_))),
             self.focus_state(window, cx).keyboard_in_panes(),
         );
-        let eligible = self.eligible_panes(cx);
+        let eligible = if self.broadcast.is_on() {
+            self.eligible_panes(cx)
+        } else {
+            Vec::new()
+        };
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
             broadcast::COLOUR.1,
@@ -7627,7 +7625,7 @@ impl Root {
             .ws
             .tab_index_of(pane)
             .and_then(|i| self.ws.tabs.get(i))
-            .is_some_and(|t| t.layout.leaves().len() > 1 && t.zoomed != Some(pane));
+            .is_some_and(|t| t.layout.leaf_count() > 1 && t.zoomed != Some(pane));
         crate::ui::mark_bar::header_height(several, self.pane_marking(pane, cx).0.is_shown())
     }
     fn check_sidebar_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -7700,13 +7698,23 @@ impl Render for Root {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
-        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
-        cx.set_global(crate::files::ModalsOpen(modal_open));
+        let dialog_open = layers > 0;
+        if cx
+            .try_global::<crate::ui::tooltip::DialogOpen>()
+            .is_none_or(|d| d.0 != dialog_open)
+        {
+            cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
+        }
+        if cx
+            .try_global::<crate::files::ModalsOpen>()
+            .is_none_or(|m| m.0 != modal_open)
+        {
+            cx.set_global(crate::files::ModalsOpen(modal_open));
+        }
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
             t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
         });
-        self.prune_marks();
         self.settle_activity();
         let specs: Vec<TabSpec> = self
             .ws
@@ -7743,28 +7751,43 @@ impl Render for Root {
                         }),
                     modified: false,
                     // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
-                    kind_icon: std::iter::once(t.active)
-                        .chain(t.layout.leaves())
-                        .filter_map(|id| self.ws.pane(id))
-                        .filter_map(|p| p.view.terminal(cx))
-                        .find_map(|v| v.read(cx).log_status().badge()),
+                    kind_icon: self
+                        .ws
+                        .pane(t.active)
+                        .and_then(|p| p.view.terminal(cx))
+                        .and_then(|v| v.read(cx).log_status().badge())
+                        .or_else(|| {
+                            t.layout.find_leaf(|id| {
+                                if id == t.active {
+                                    return None;
+                                }
+                                self.ws
+                                    .pane(id)
+                                    .and_then(|p| p.view.terminal(cx))
+                                    .and_then(|v| v.read(cx).log_status().badge())
+                            })
+                        }),
                     zoomed: t.zoom_indicator().is_some(),
-                    activity: crate::tab_activity::of_tab(
-                        t.layout
-                            .leaves()
-                            .into_iter()
-                            .filter_map(|id| self.ws.pane(id))
-                            .map(|p| p.activity),
-                    ),
+                    activity: {
+                        let mut max = crate::tab_activity::Activity::None;
+                        t.layout.for_each_leaf(|id| {
+                            if let Some(p) = self.ws.pane(id) {
+                                max = max.max(p.activity);
+                            }
+                        });
+                        max
+                    },
                     tint: marking.1,
                     mark: marking.0,
                     // Any pane of the tab, so the look does not depend on which pane is active.
                     private: self.tab_is_private(t),
-                    attention: panes::tab_attention(
-                        i == self.ws.active,
-                        t.zoomed,
-                        &self.attention_panes(i, cx),
-                    ),
+                    attention: panes::tab_has_attention(t, i == self.ws.active, |id| {
+                        self.ws.pane(id).is_some_and(|p| {
+                            p.view.has_prompt(cx)
+                                || p.view.files_attention(cx)
+                                || p.view.needs_you(cx)
+                        })
+                    }),
                 }
             })
             .collect();
