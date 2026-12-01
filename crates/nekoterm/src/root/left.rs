@@ -30,7 +30,7 @@ const DRAG_FILES: u64 = 7002;
 impl Root {
     // ------------------------------------------------------------ facts
 
-    fn dock_at(&self, host: &files_toggle::HostKey) -> Option<usize> {
+    pub(super) fn dock_at(&self, host: &files_toggle::HostKey) -> Option<usize> {
         self.docks.iter().position(|d| &d.host == host)
     }
 
@@ -77,27 +77,83 @@ impl Root {
         self.sidebar_visible && self.panel.mode.shows_files()
     }
 
-    /// The keyboard is inside the docked Files view (either browser, a prompt in it, a dialog
-    /// field of it).
-    pub(super) fn dock_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        if !self.dock_visible() {
+    /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
+    pub(super) fn bookmarks_shown(&self) -> bool {
+        if !self.sidebar_visible || !self.panel.mode.shows_bookmarks() {
             return false;
         }
-        let in_local = self.local.as_ref().is_some_and(|(l, _)| {
-            l.read(cx)
+        if let Some((mut inp, _)) = self.last_plan.get() {
+            inp.state = self.panel;
+            inp.prefer_bookmarks = self.prefer_bookmarks;
+            inp.active = self.files_active;
+            left_panel::plan(&inp).bookmarks.is_shown()
+        } else {
+            true
+        }
+    }
+
+    /// Which browsers in the docked Files view are currently drawn: `(local_shown, remote_shown)`.
+    /// Recomputes the plan against current `panel`, `prefer_bookmarks`, and `files_active` so
+    /// focus queries made right after a state change (before the next `render`) never see a stale
+    /// layout.
+    fn dock_shown_sides(&self) -> (bool, bool) {
+        if !self.dock_visible() {
+            return (false, false);
+        }
+        if let Some((mut inp, _)) = self.last_plan.get() {
+            inp.state = self.panel;
+            inp.prefer_bookmarks = self.prefer_bookmarks;
+            inp.active = self.files_active;
+            let plan = left_panel::plan(&inp);
+            (
+                plan.files.is_shown() && plan.local.is_shown(),
+                plan.files.is_shown() && plan.remote.is_shown(),
+            )
+        } else {
+            (
+                self.panel.side.shows_local(),
+                self.panel.side.shows_remote(),
+            )
+        }
+    }
+
+    /// Index of the docked remote browser currently shown for the active tab, if any.
+    fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
+        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
+        let active = self.active_host(cx).map(|a| a.0);
+        match left_panel::remote_for(active.as_ref(), &open) {
+            Remote::Shown(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn dock_entry_has_focus(d: &Dock, window: &Window, cx: &gpui::App) -> bool {
+        match &d.state.view {
+            Pane::Ssh(v) => v
+                .read(cx)
                 .handles(cx)
                 .iter()
-                .any(|h| h.contains_focused(window, cx))
-        });
-        in_local
-            || self.docks.iter().any(|d| match &d.state.view {
-                Pane::Ssh(v) => v
-                    .read(cx)
+                .any(|h| h.contains_focused(window, cx)),
+            _ => false,
+        }
+    }
+
+    /// The keyboard is inside a currently shown browser of the docked Files view (local or the
+    /// active host's remote browser, a prompt in it, or a dialog field of it).
+    pub(super) fn dock_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        let (show_local, show_remote) = self.dock_shown_sides();
+        let in_local = show_local
+            && self.local.as_ref().is_some_and(|(l, _)| {
+                l.read(cx)
                     .handles(cx)
                     .iter()
-                    .any(|h| h.contains_focused(window, cx)),
-                _ => false,
-            })
+                    .any(|h| h.contains_focused(window, cx))
+            });
+        let in_remote = show_remote
+            && self
+                .shown_remote_dock(cx)
+                .is_some_and(|i| Self::dock_entry_has_focus(&self.docks[i], window, cx));
+        in_local || in_remote
     }
 
     // ------------------------------------------------------------ state
@@ -125,9 +181,13 @@ impl Root {
             .panel_loaded
             .then_some((self.panel, self.panel_saved_mode));
         let read = read_gen.unwrap_or(u64::MAX);
-        if let Some((state, saved)) =
-            left_panel::on_reload(current, stored, read, self.panel_written_gen)
-        {
+        if let Some((state, saved)) = left_panel::on_reload(
+            current,
+            stored,
+            read,
+            self.panel_written_gen,
+            self.panel_pending_writes,
+        ) {
             self.panel = state;
             self.panel_saved_mode = saved;
             self.panel_loaded = true;
@@ -136,21 +196,28 @@ impl Root {
     }
 
     /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`): a
-    /// shortcut that shows the bookmark list for now never becomes the saved choice. One write
-    /// for all the keys; once it has landed, reads that started before it are known to be older
-    /// than the panel (see `load_panel`).
-    fn save_panel(&self, cx: &mut Context<Self>) {
+    /// shortcut that shows the bookmark list for now never becomes the saved choice. One atomic
+    /// transaction for all keys; while writes are in flight, reloads cannot overwrite the panel
+    /// state, and once the write lands `panel_written_gen` marks earlier reads as older than it
+    /// (see `load_panel`).
+    fn save_panel(&mut self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.mode = self.panel_saved_mode;
         let values = kept.to_settings();
+        self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
             cx,
             move |s| {
-                for (k, v) in values {
-                    let _ = s.store().set_setting_raw(k, v);
-                }
+                let _ = s.store().update_settings(|st| {
+                    for (k, v) in values {
+                        st.extra.insert(k.to_string(), v);
+                    }
+                });
             },
-            |root: &mut Root, _, _| root.panel_written_gen = root.read_gen,
+            |root: &mut Root, _, _| {
+                root.panel_pending_writes = root.panel_pending_writes.saturating_sub(1);
+                root.panel_written_gen = root.read_gen;
+            },
         );
     }
 
@@ -175,10 +242,21 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_panel_mode_inner(mode, true, window, cx);
+    }
+
+    fn set_panel_mode_inner(
+        &mut self,
+        mode: PanelMode,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved_mode != mode;
         self.panel.mode = mode;
         self.panel_saved_mode = mode;
-        if changed {
+        if save && changed {
             self.save_panel(cx);
         }
         if !self.sidebar_visible {
@@ -191,7 +269,10 @@ impl Root {
             self.open_dock_for_active(window, cx);
         }
         // The keyboard cannot stay in a view that is no longer drawn.
-        if !mode.shows_files() || !mode.shows_bookmarks() {
+        if !mode.shows_files()
+            || !mode.shows_bookmarks()
+            || (was_in_left && !self.left_has_focus(window, cx))
+        {
             self.intent = Some(Intent::ActivePane);
         }
         self.sync_focus(window, cx);
@@ -204,14 +285,31 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_files_side_inner(side, true, window, cx);
+    }
+
+    fn set_files_side_inner(
+        &mut self,
+        side: FilesSide,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_in_dock = self.dock_has_focus(window, cx);
         if self.panel.side != side {
             self.panel.side = side;
-            self.save_panel(cx);
+            if save {
+                self.save_panel(cx);
+            }
         }
         self.ensure_local(window, cx);
         if side.shows_remote() {
             self.open_dock_for_active(window, cx);
         }
+        if was_in_dock && !self.dock_has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
@@ -261,15 +359,20 @@ impl Root {
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
                 let start = view.read(cx).start_for_files();
-                self.open_ssh_at(
-                    start,
-                    SavedSecrets::default(),
-                    overrides,
-                    None,
-                    Placement::Dock,
-                    window,
-                    cx,
-                );
+                if self
+                    .open_ssh_at(
+                        start,
+                        SavedSecrets::default(),
+                        overrides,
+                        None,
+                        Placement::Dock,
+                        window,
+                        cx,
+                    )
+                    .is_none()
+                {
+                    self.dock_opening.remove(&host);
+                }
             }
         }
     }
@@ -367,8 +470,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Some(i) = self.dock_at(&host) {
+            let had_focus = Self::dock_entry_has_focus(&self.docks[i], window, cx);
             let d = self.docks.remove(i);
-            let had_focus = self.dock_has_focus(window, cx);
             self.retire_dock(d, window, cx);
             if had_focus {
                 self.intent = Some(Intent::ActivePane);
@@ -391,6 +494,12 @@ impl Root {
             SshEvent::App(r) => self.handle_request(r.clone(), None, window, cx),
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
             SshEvent::ReconnectRequested => self.reconnect_dock(id, window, cx),
+            SshEvent::SavePassword { secret, dest } => {
+                let bm = self
+                    .dock_view(id)
+                    .and_then(|v| v.read(cx).bookmark_id().map(str::to_string));
+                self.save_password(id, bm, dest.clone(), secret.clone(), window, cx);
+            }
             SshEvent::OfferGone => {
                 self.pending.drop_offer(id);
                 self.sync_unlock_dialog(window, cx);
@@ -459,7 +568,7 @@ impl Root {
         };
         if let Some((h, side)) = target {
             self.files_active = side;
-            window.focus(&h);
+            self.intent = Some(Intent::Dock(h));
             self.sync_focus(window, cx);
         }
         cx.notify();
@@ -595,9 +704,14 @@ impl Root {
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
-    fn set_files_active(&mut self, side: Which, cx: &mut Context<Self>) {
+    fn set_files_active(&mut self, side: Which, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_active != side {
+            let was_in_dock = self.dock_has_focus(window, cx);
             self.files_active = side;
+            if was_in_dock && !self.dock_has_focus(window, cx) {
+                self.intent = Some(Intent::ActivePane);
+            }
+            self.sync_focus(window, cx);
             cx.notify();
         }
     }
@@ -612,13 +726,13 @@ impl Root {
     /// narrow for two lists the choice is kept and the user is told why it does not show yet.
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel.arrange = self.panel.arrange.toggled();
-        self.save_panel(cx);
         if !self.panel.mode.shows_files() {
-            self.set_panel_mode(PanelMode::Files, window, cx);
+            self.set_panel_mode_inner(PanelMode::Files, false, window, cx);
         }
         if self.panel.side != FilesSide::Both {
-            self.set_files_side(FilesSide::Both, window, cx);
+            self.set_files_side_inner(FilesSide::Both, false, window, cx);
         }
+        self.save_panel(cx);
         if self.panel.arrange == Arrange::SideBySide && self.too_narrow_for_two() {
             self.toast(
                 ToastLevel::Info,
@@ -857,7 +971,9 @@ impl Root {
             &menu,
             window,
             move |this, _m, ev: &MenuEvent, window, cx| {
-                this.files_menu = None;
+                if matches!(this.active_menu, Some(ActiveMenu::Files { .. })) {
+                    this.active_menu = None;
+                }
                 if let MenuEvent::Chosen(id) = ev {
                     let now = (this.acting_side(), this.active_host(cx).map(|a| a.0));
                     if left_panel::menu_still_applies(&opened_for, &now) {
@@ -875,7 +991,8 @@ impl Root {
                 cx.notify();
             },
         );
-        self.files_menu = Some((menu, sub));
+        self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
@@ -1028,8 +1145,13 @@ impl Root {
                 let (note, tip) = left_panel::notes::FOLDED;
                 crate::ui::ellipsis::fitted((id, 1usize), note, tip, p).text_color(hsla(p.text_dim))
             })
-            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+            .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                let was_in_left = this.left_has_focus(window, cx);
                 on(this);
+                if was_in_left && !this.left_has_focus(window, cx) {
+                    this.intent = Some(Intent::ActivePane);
+                }
+                this.sync_focus(window, cx);
                 cx.notify();
             }))
             .into_any_element()
@@ -1277,9 +1399,11 @@ impl Root {
             .debug_selector(move || id.to_string())
             .relative()
             .size_full()
-            .capture_any_mouse_down(cx.listener(move |r, _e: &gpui::MouseDownEvent, _w, cx| {
-                r.set_files_active(which, cx)
-            }));
+            .capture_any_mouse_down(cx.listener(
+                move |r, _e: &gpui::MouseDownEvent, window, cx| {
+                    r.set_files_active(which, window, cx)
+                },
+            ));
         if which == Which::Remote {
             // Its height, for what it draws besides its list (`remote_extra` of the plan).
             el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
@@ -1387,7 +1511,9 @@ impl Root {
             let shown_local = plan.local.is_shown();
             let sw = |w: Which| -> SegPick {
                 let this = me.clone();
-                Rc::new(move |_e, _w, cx| this.update(cx, |r, cx| r.set_files_active(w, cx)))
+                Rc::new(move |_e, window, cx| {
+                    this.update(cx, |r, cx| r.set_files_active(w, window, cx))
+                })
             };
             let items = vec![
                 ("Local".into(), shown_local, sw(Which::Local)),
@@ -1612,9 +1738,28 @@ impl Root {
 
     // ------------------------------------------------------------ the pure facts, for tests
 
-    /// Is the keyboard's current place the docked view? (For the focus rules in `root.rs`.)
+    /// Is the keyboard's current place the bookmark list or the docked Files view (only counting
+    /// views that are currently shown)? (For the focus rules in `root.rs`.)
     pub(super) fn left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.sidebar.read(cx).has_focus(window, cx) || self.dock_has_focus(window, cx)
+        (self.bookmarks_shown() && self.sidebar.read(cx).has_focus(window, cx))
+            || self.dock_has_focus(window, cx)
+    }
+
+    /// Does any handle belonging to the left panel (bookmark list, local browser, or any docked
+    /// remote browser, whether currently shown or hidden) hold gpui focus? Used by `focus_place`
+    /// so a hidden left-panel handle is classified as `Place::Other` rather than `Place::Unknown`.
+    pub(super) fn any_left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.sidebar.read(cx).has_focus(window, cx)
+            || self.local.as_ref().is_some_and(|(l, _)| {
+                l.read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx))
+            })
+            || self
+                .docks
+                .iter()
+                .any(|d| Self::dock_entry_has_focus(d, window, cx))
     }
 }
 
@@ -1675,7 +1820,9 @@ impl Root {
             &menu,
             window,
             move |this, _m, ev: &MenuEvent, window, cx| {
-                this.files_menu = None;
+                if matches!(this.active_menu, Some(ActiveMenu::Files { .. })) {
+                    this.active_menu = None;
+                }
                 if let MenuEvent::Chosen(id) = ev {
                     choose(id, cx);
                 }
@@ -1683,18 +1830,19 @@ impl Root {
                 cx.notify();
             },
         );
-        self.files_menu = Some((menu, sub));
+        self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
     /// Close the menu when what it was for is gone: the window lost focus, a dialog or the
     /// palette opened.
     pub(super) fn check_files_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.files_menu.is_none() {
+        if !matches!(self.active_menu, Some(ActiveMenu::Files { .. })) {
             return;
         }
         if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
-            self.files_menu = None;
+            self.active_menu = None;
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
                 this.update(cx, |r, cx| {
@@ -1745,19 +1893,24 @@ impl Root {
         }
     }
 
-    /// Is `h` a focus handle of the docked Files view (either browser, a prompt or dialog field
-    /// of it)? A dialog opened from there gives the keyboard back to it.
+    /// Is `h` a focus handle of a currently shown browser in the docked Files view (local or the
+    /// active host's remote browser, a prompt or dialog field of it)? A dialog opened from there
+    /// gives the keyboard back to it.
     pub(super) fn dock_owns_handle(&self, h: &FocusHandle, cx: &gpui::App) -> bool {
-        if !self.dock_visible() {
-            return false;
-        }
-        self.local
-            .as_ref()
-            .is_some_and(|(l, _)| l.read(cx).handles(cx).contains(h))
-            || self.docks.iter().any(|d| match &d.state.view {
-                Pane::Ssh(v) => v.read(cx).handles(cx).contains(h),
-                _ => false,
-            })
+        let (show_local, show_remote) = self.dock_shown_sides();
+        let in_local = show_local
+            && self
+                .local
+                .as_ref()
+                .is_some_and(|(l, _)| l.read(cx).handles(cx).contains(h));
+        let in_remote = show_remote
+            && self
+                .shown_remote_dock(cx)
+                .is_some_and(|i| match &self.docks[i].state.view {
+                    Pane::Ssh(v) => v.read(cx).handles(cx).contains(h),
+                    _ => false,
+                });
+        in_local || in_remote
     }
 
     /// Docked browsers that want a look (a prompt to answer, a failed transfer): their hosts.
@@ -1873,12 +2026,8 @@ impl Root {
             Pane::Ssh(v) if &v.read(cx).host_key() == host => Some(id),
             _ => None,
         });
-        if let Some(id) = target
-            && self.ws.activate_pane(id).is_some()
-        {
-            self.intent = Some(Intent::ActivePane);
-            self.refresh_titles(window, cx);
+        if let Some(id) = target {
+            self.focus_pane(id, window, cx);
         }
-        cx.notify();
     }
 }
