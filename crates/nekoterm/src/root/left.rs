@@ -505,6 +505,11 @@ impl Root {
             }
             SshEvent::LeaveFiles => self.leave_dock(window, cx),
             SshEvent::FilesMenu(m) => self.open_files_menu(m.clone(), window, cx),
+            SshEvent::PortForwards => {
+                if let Some(v) = self.dock_view(id) {
+                    self.open_port_forwards_for(&v, window, cx);
+                }
+            }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
             _ => {}

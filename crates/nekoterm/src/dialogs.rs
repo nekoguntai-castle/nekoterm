@@ -90,6 +90,10 @@ pub fn open(
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::X11Trust, prev, window, cx);
         }
+        DialogKind::PortForwards(spec) => {
+            let d = cx.new(|cx| crate::forwards_dialog::PortForwardsDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::PortForwards, prev, window, cx);
+        }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
