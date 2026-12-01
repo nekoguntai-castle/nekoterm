@@ -770,6 +770,23 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["tab", "activity", "output", "bell", "background", "notify", "mark"]),
     row(
+        "ui.custom_titlebar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::General),
+        "Custom title bar with tabs",
+        "Shows tabs inside the title bar to save vertical space; turn off to use the system title bar. Applies to new windows; restart to take effect. Absent means on",
+    )
+    .keywords(&[
+        "titlebar",
+        "title bar",
+        "system",
+        "chrome",
+        "window",
+        "decorations",
+        "tabs",
+    ]),
+    row(
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),

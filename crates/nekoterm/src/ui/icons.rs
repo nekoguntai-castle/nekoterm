@@ -163,6 +163,34 @@ pub const MORE: &[Seg] = &[
     ((11.6, 8.0), (13.0, 8.0)),
 ];
 
+/// Window caption button: Minimize (horizontal bar).
+pub const WIN_MINIMIZE: &[Seg] = &[((3.0, 8.0), (13.0, 8.0))];
+
+/// Window caption button: Maximize (square outline).
+pub const WIN_MAXIMIZE: &[Seg] = &[
+    ((3.5, 3.5), (12.5, 3.5)),
+    ((12.5, 3.5), (12.5, 12.5)),
+    ((12.5, 12.5), (3.5, 12.5)),
+    ((3.5, 12.5), (3.5, 3.5)),
+];
+
+/// Window caption button: Restore (two overlapping squares).
+pub const WIN_RESTORE: &[Seg] = &[
+    // Front square
+    ((3.0, 5.5), (10.5, 5.5)),
+    ((10.5, 5.5), (10.5, 13.0)),
+    ((10.5, 13.0), (3.0, 13.0)),
+    ((3.0, 13.0), (3.0, 5.5)),
+    // Back square (top and right edges)
+    ((5.5, 5.5), (5.5, 3.0)),
+    ((5.5, 3.0), (13.0, 3.0)),
+    ((13.0, 3.0), (13.0, 10.5)),
+    ((13.0, 10.5), (10.5, 10.5)),
+];
+
+/// Window caption button: Close (X).
+pub const WIN_CLOSE: &[Seg] = &[((3.5, 3.5), (12.5, 12.5)), ((12.5, 3.5), (3.5, 12.5))];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -201,6 +229,10 @@ mod tests {
             ("more", MORE),
             ("gear", GEAR),
             ("bell", BELL),
+            ("win_minimize", WIN_MINIMIZE),
+            ("win_maximize", WIN_MAXIMIZE),
+            ("win_restore", WIN_RESTORE),
+            ("win_close", WIN_CLOSE),
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {

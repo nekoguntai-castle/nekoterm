@@ -281,6 +281,10 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    // Read the creation-only title bar preference before `prefetch_store()` spawns `"store-open"`
+    // so the read-only lookup avoids SQLite lock contention with startup migrations/WAL setup.
+    let custom_titlebar = ui::titlebar::read_startup_custom_titlebar();
+
     // Open the store while gpui starts and the window is created (see `root::prefetch_store`).
     root::prefetch_store();
     // And the first local shell, unless a command-line request opens the first tab instead.
@@ -304,13 +308,16 @@ fn main() -> std::process::ExitCode {
         }
     });
     gpui_app.run(move |cx| {
+        let os = ui::titlebar::TitlebarOs::current();
         let bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(ui::titlebar::titlebar_options(os, custom_titlebar)),
+                window_decorations: ui::titlebar::window_decorations(os, custom_titlebar),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| root::Root::new(window, cx, initial)),
+            move |window, cx| cx.new(|cx| root::Root::new(window, cx, initial, custom_titlebar)),
         );
         let root = match opened {
             Ok(w) => w,
