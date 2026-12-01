@@ -3433,7 +3433,7 @@ impl Root {
         {
             prev.layout.for_each_leaf(|id| {
                 if let Some(v) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
-                    v.update(cx, |v, _| v.evict_cached_shapes());
+                    v.update(cx, |v, cx| v.evict_cached_shapes(cx));
                 }
             });
         }

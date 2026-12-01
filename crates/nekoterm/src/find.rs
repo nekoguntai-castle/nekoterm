@@ -1207,4 +1207,31 @@ mod tests {
         while !f.advance(&t, std::time::Duration::MAX) {}
         assert_eq!(f.matches, full_resized);
     }
+
+    #[test]
+    fn finder_matches_identical_after_scrollback_compaction() {
+        let mut t = term_with(
+            80,
+            4,
+            100,
+            &lines(40, |i| {
+                if i % 4 == 0 {
+                    String::new()
+                } else {
+                    format!("needle row {i}")
+                }
+            }),
+        );
+        let mut before = Finder::new();
+        before.set_query("needle");
+        before.search(&t, viewport_anchor(&t));
+        assert!(!before.matches.is_empty());
+
+        assert!(t.grid_mut().compact_scrollback() > 0);
+
+        let mut after = Finder::new();
+        after.set_query("needle");
+        after.search(&t, viewport_anchor(&t));
+        assert_eq!(after.matches, before.matches);
+    }
 }
