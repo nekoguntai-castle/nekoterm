@@ -172,6 +172,8 @@ impl QuickConnect {
     fn set_protocol(&mut self, p: Protocol, cx: &mut Context<Self>) {
         let old = self.protocol;
         self.protocol = p;
+        self.selected = None;
+        self.error = None;
         // A port that still holds the old protocol's default goes back to "default"; one the user
         // typed stays.
         if old != p {
@@ -212,6 +214,7 @@ impl QuickConnect {
                 this.history = h.unwrap_or_default();
                 let typed = this.host.read(cx).text().to_string();
                 this.shown = suggestions(&this.history, &typed, 6);
+                this.selected = None;
                 cx.notify();
             },
         );
@@ -224,10 +227,15 @@ impl QuickConnect {
 
     /// Put an address in the form (the protocol follows it).
     pub fn set_text(&mut self, t: &str, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.error = None;
         match quick_form::absorb(t, &self.fields(cx)) {
             Some(f) => self.apply(&f, cx),
             None => self.host.update(cx, |f, cx| f.set_text(t, cx)),
         }
+        let typed = self.host.read(cx).text().to_string();
+        self.shown = suggestions(&self.history, &typed, 6);
+        cx.notify();
     }
 
     /// Enter: connect to the highlighted suggestion, else to what the form says.
