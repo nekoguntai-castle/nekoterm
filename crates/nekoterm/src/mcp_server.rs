@@ -36,6 +36,8 @@ impl StoreDataSource {
         let port = match &b.session {
             Session::Ssh(s) => Some(s.port),
             Session::Telnet(t) => Some(t.port),
+            Session::Rdp(r) => Some(r.port),
+            Session::Vnc(v) => Some(v.port),
             Session::Local(_) | Session::Serial(_) | Session::Unknown(_) => None,
         };
         let group = b.group_id.as_ref().and_then(|id| groups.get(id).cloned());

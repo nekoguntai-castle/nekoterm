@@ -739,9 +739,7 @@ impl ActiveMenu {
             ActiveMenu::Tab(m) => m.element().into_any_element(),
             ActiveMenu::Files { menu, .. }
             | ActiveMenu::Toolbar { menu, .. }
-            | ActiveMenu::Snap { menu, .. } => {
-                menu.clone().into_any_element()
-            }
+            | ActiveMenu::Snap { menu, .. } => menu.clone().into_any_element(),
         }
     }
 }
@@ -2945,7 +2943,7 @@ impl Root {
                 .ws
                 .tab_index_of(id)
                 .and_then(|ti| self.ws.tabs.get(ti))
-                .map(|t| t.layout.leaves())
+                .map(|t| t.all_panes())
                 .unwrap_or_else(|| vec![id]);
             for pid in tab_panes {
                 if let Some(ps) = self.ws.pane(pid)
@@ -3154,7 +3152,7 @@ impl Root {
                 cx,
             )
             .then_some(id);
-        self.mark_private(placed, private)
+        self.mark_private(placed, private, cx)
     }
 
     /// Run `f` on the active pane when it is a telnet or serial session (the palette's bar actions).
@@ -6426,6 +6424,7 @@ impl Root {
                     crate::streams::plan::StreamKind::Telnet => out.telnet_panes += 1,
                     crate::streams::plan::StreamKind::Serial => out.serial_panes += 1,
                 },
+                Pane::RemoteDesktop(_) => out.remote_desktop_panes += 1,
                 Pane::Notice(_) => {}
             }
         }
@@ -9823,90 +9822,90 @@ impl Render for Root {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
         }
-        let specs: Vec<TabSpec> = self
-            .ws
-            .tabs
-            .iter()
-            .enumerate()
-            // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
-            .map(|(i, t)| {
-                let marking = self.pane_marking(t.active, cx);
-                TabSpec {
-                    id: t.id,
-                    title: t.title.clone(),
-                    tooltip: crate::tab_label::tooltip(
-                        &t.title,
-                        self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
-                    ),
-                    // Only a tab that is a local shell (its origin pane is one): the program running in the
-                    // active local pane, else in the origin.
-                    secondary: self
-                        .ws
-                        .pane(t.label_pane())
-                        .filter(|p| matches!(p.view, Pane::Local(_)))
-                        .and_then(|origin| {
-                            let shown = self
-                                .ws
-                                .pane(t.active)
-                                .filter(|p| matches!(p.view, Pane::Local(_)))
-                                .unwrap_or(origin);
-                            crate::tab_label::local_secondary(
-                                &t.title,
-                                &shown.open_label,
-                                &shown.osc,
-                            )
-                        }),
-                    modified: false,
-                    // The active pane's badge, else any pane's: a tab with a pane being logged or cast shows it.
-                    kind_icon: self
-                        .ws
-                        .pane(t.active)
-                        .and_then(|p| p.view.terminal(cx))
-                        .and_then(|v| {
-                            let vr = v.read(cx);
-                            vr.log_status()
-                                .badge()
-                                .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
-                        })
-                        .or_else(|| {
-                            t.find_pane(|id| {
-                                if id == t.active {
-                                    return None;
-                                }
-                                self.ws.pane(id).and_then(|p| p.view.terminal(cx)).and_then(
-                                    |v| {
-                                        let vr = v.read(cx);
-                                        vr.log_status()
-                                            .badge()
-                                            .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
-                                    },
+        let specs: Vec<TabSpec> =
+            self.ws
+                .tabs
+                .iter()
+                .enumerate()
+                // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
+                .map(|(i, t)| {
+                    let marking = self.pane_marking(t.active, cx);
+                    TabSpec {
+                        id: t.id,
+                        title: t.title.clone(),
+                        tooltip: crate::tab_label::tooltip(
+                            &t.title,
+                            self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
+                        ),
+                        // Only a tab that is a local shell (its origin pane is one): the program running in the
+                        // active local pane, else in the origin.
+                        secondary: self
+                            .ws
+                            .pane(t.label_pane())
+                            .filter(|p| matches!(p.view, Pane::Local(_)))
+                            .and_then(|origin| {
+                                let shown = self
+                                    .ws
+                                    .pane(t.active)
+                                    .filter(|p| matches!(p.view, Pane::Local(_)))
+                                    .unwrap_or(origin);
+                                crate::tab_label::local_secondary(
+                                    &t.title,
+                                    &shown.open_label,
+                                    &shown.osc,
                                 )
+                            }),
+                        modified: false,
+                        // The active pane's badge, else any pane's: a tab with a pane being logged or cast shows it.
+                        kind_icon: self
+                            .ws
+                            .pane(t.active)
+                            .and_then(|p| p.view.terminal(cx))
+                            .and_then(|v| {
+                                let vr = v.read(cx);
+                                vr.log_status()
+                                    .badge()
+                                    .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
+                            })
+                            .or_else(|| {
+                                t.find_pane(|id| {
+                                    if id == t.active {
+                                        return None;
+                                    }
+                                    self.ws.pane(id).and_then(|p| p.view.terminal(cx)).and_then(
+                                        |v| {
+                                            let vr = v.read(cx);
+                                            vr.log_status().badge().or_else(|| {
+                                                vr.is_casting().then_some("\u{25cf} CAST")
+                                            })
+                                        },
+                                    )
+                                })
+                            }),
+                        zoomed: t.zoom_indicator().is_some(),
+                        activity: {
+                            let mut max = crate::tab_activity::Activity::None;
+                            t.for_each_pane(|id| {
+                                if let Some(p) = self.ws.pane(id) {
+                                    max = max.max(p.activity);
+                                }
+                            });
+                            max
+                        },
+                        tint: marking.1,
+                        mark: marking.0,
+                        // Any pane of the tab, so the look does not depend on which pane is active.
+                        private: self.tab_is_private(t),
+                        attention: panes::tab_has_attention(t, i == self.ws.active, |id| {
+                            self.ws.pane(id).is_some_and(|p| {
+                                p.view.has_prompt(cx)
+                                    || p.view.files_attention(cx)
+                                    || p.view.needs_you(cx)
                             })
                         }),
-                    zoomed: t.zoom_indicator().is_some(),
-                    activity: {
-                        let mut max = crate::tab_activity::Activity::None;
-                        t.for_each_pane(|id| {
-                            if let Some(p) = self.ws.pane(id) {
-                                max = max.max(p.activity);
-                            }
-                        });
-                        max
-                    },
-                    tint: marking.1,
-                    mark: marking.0,
-                    // Any pane of the tab, so the look does not depend on which pane is active.
-                    private: self.tab_is_private(t),
-                    attention: panes::tab_has_attention(t, i == self.ws.active, |id| {
-                        self.ws.pane(id).is_some_and(|p| {
-                            p.view.has_prompt(cx)
-                                || p.view.files_attention(cx)
-                                || p.view.needs_you(cx)
-                        })
-                    }),
-                }
-            })
-            .collect();
+                    }
+                })
+                .collect();
         let this = cx.entity();
         self.reveal_active_tab(cx);
         let titlebar_layout =
@@ -11055,7 +11054,8 @@ mod tests {
         use crate::ui::floating::{FloatRect, SnapZone};
         use gpui::{VisualTestContext, px, size};
 
-        let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(super::Root::new_ready_for_test);
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
         cx.simulate_resize(size(px(1200.0), px(700.0)));
         cx.run_until_parked();
 
@@ -11114,7 +11114,8 @@ mod tests {
         use crate::ui::floating::{FloatRect, SnapZone};
         use gpui::{VisualTestContext, px, size};
 
-        let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(super::Root::new_ready_for_test);
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
         cx.simulate_resize(size(px(1200.0), px(700.0)));
         cx.run_until_parked();
 
@@ -11181,7 +11182,8 @@ mod tests {
         use crate::ui::tiles::{Dir, FocusTarget};
         use gpui::{VisualTestContext, px, size};
 
-        let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(super::Root::new_ready_for_test);
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
         cx.simulate_resize(size(px(1200.0), px(700.0)));
         cx.run_until_parked();
 

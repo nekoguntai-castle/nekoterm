@@ -96,6 +96,9 @@ impl Root {
                     };
                     (Some(lbl.into()), p.view.is_live(cx))
                 }
+                Pane::RemoteDesktop(v) => {
+                    (Some(v.read(cx).protocol_label().into()), p.view.is_live(cx))
+                }
                 Pane::Notice(_) => (Some("Notice".into()), false),
             },
             None => (None, false),
