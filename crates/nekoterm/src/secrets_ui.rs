@@ -529,11 +529,13 @@ impl UnlockDialog {
             cx,
             move || {
                 let vault = svc.store().vault();
-                if creating {
+                let r = if creating {
                     vault.init(&pw)
                 } else {
                     vault.unlock(&pw)
-                }
+                };
+                crate::alloc_tuning::trim();
+                r
             },
             move |this, r, window, cx| {
                 match r {
@@ -1158,7 +1160,11 @@ impl SecretsManagerDialog {
             crate::app::bg_in(
                 window,
                 cx,
-                move || svc.store().vault().change_master_password(&old, &new),
+                move || {
+                    let r = svc.store().vault().change_master_password(&old, &new);
+                    crate::alloc_tuning::trim();
+                    r
+                },
                 move |this, r, window, cx| {
                     this.change_in_flight = false;
                     if this.busy_op == Some(op_tok) {
@@ -1266,7 +1272,9 @@ impl SecretsManagerDialog {
             cx,
             move || -> Result<Vec<(&'static str, SecretString)>, StoreError> {
                 if vault {
-                    svc.store().vault().verify_password(&pw)?;
+                    let r = svc.store().vault().verify_password(&pw);
+                    crate::alloc_tuning::trim();
+                    r?;
                 }
                 let s = svc.secret_store()?;
                 let mut out = Vec::new();

@@ -560,6 +560,9 @@ impl ByteSession for TelnetSession {
     fn try_write(&self, data: Bytes) -> bool {
         self.stream.try_write(data)
     }
+    fn try_send(&self, data: Bytes) -> Result<(), crate::stream::TryWriteError> {
+        self.stream.try_send(data)
+    }
     fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
         Box::pin(self.stream.write(data))
     }
