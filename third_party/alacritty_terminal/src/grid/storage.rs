@@ -6,7 +6,7 @@ use std::ops::{Index, IndexMut};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use super::Row;
+use super::{GridCell, Row};
 use crate::index::Line;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
@@ -52,7 +52,7 @@ pub struct Storage<T> {
     len: usize,
 }
 
-impl<T: PartialEq> PartialEq for Storage<T> {
+impl<T: PartialEq + GridCell> PartialEq for Storage<T> {
     fn eq(&self, other: &Self) -> bool {
         // Both storage buffers need to be truncated and zeroed.
         assert_eq!(self.zero, 0);
@@ -119,6 +119,30 @@ impl<T> Storage<T> {
         self.rezero();
 
         self.inner.truncate(self.len);
+    }
+
+    /// NekoTerm patch: trim excess unused resize-cache rows beyond `self.len + keep` and shrink
+    /// the outer vector when significantly oversized. Returns approximate heap bytes freed.
+    pub fn trim_unused_cache(&mut self, keep: usize) -> usize {
+        let target = self.len.saturating_add(keep);
+        let mut freed = 0usize;
+        let cell_size = mem::size_of::<T>();
+
+        if self.inner.len() > target {
+            self.rezero();
+            freed +=
+                self.inner[target..].iter().map(|row| row.capacity_bytes(cell_size)).sum::<usize>();
+            self.inner.truncate(target);
+        }
+
+        let old_outer_cap = self.inner.capacity();
+        if target * 4 <= old_outer_cap * 3 && old_outer_cap - target >= 64 {
+            self.inner.shrink_to_fit();
+            freed +=
+                old_outer_cap.saturating_sub(self.inner.capacity()) * mem::size_of::<Row<T>>();
+        }
+
+        freed
     }
 
     /// Dynamically grow the storage buffer at runtime.
@@ -272,6 +296,11 @@ mod tests {
     use crate::term::cell::Flags;
 
     impl GridCell for char {
+        fn default_cell() -> &'static Self {
+            static DEFAULT: char = '\0';
+            &DEFAULT
+        }
+
         fn is_empty(&self) -> bool {
             *self == ' ' || *self == '\t'
         }
@@ -759,6 +788,37 @@ mod tests {
         storage.rotate(2);
 
         assert!(storage.zero < storage.inner.len());
+    }
+
+    #[test]
+    fn trim_unused_cache_preserves_active_ring_and_frees_excess() {
+        let mut storage = Storage::<char>::with_capacity(4, 10);
+        storage.initialize(150, 10);
+        assert!(storage.inner.len() > storage.len + 64);
+
+        // Rotate ring so zero != 0 and mark active rows.
+        storage.rotate(50);
+        storage[Line(0)][Column(0)] = 'V';
+        storage[Line(-1)][Column(0)] = 'H';
+
+        let freed = storage.trim_unused_cache(64);
+        assert!(freed > 0);
+        assert_eq!(storage.inner.len(), storage.len + 64);
+        assert_eq!(storage[Line(0)][Column(0)], 'V');
+        assert_eq!(storage[Line(-1)][Column(0)], 'H');
+    }
+
+    #[test]
+    fn trim_unused_cache_shrinks_outer_vec_after_truncate() {
+        let mut storage = Storage::<char>::with_capacity(4, 10);
+        storage.initialize(1_500, 10);
+        storage.shrink_lines(1_500);
+        assert_eq!(storage.inner.len(), storage.len);
+        assert!(storage.inner.capacity() >= 1_500);
+
+        let freed = storage.trim_unused_cache(64);
+        assert!(freed > 0);
+        assert!(storage.inner.capacity() < 1_000);
     }
 
     fn filled_row(content: char) -> Row<char> {

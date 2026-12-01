@@ -168,6 +168,8 @@ pub struct Shared {
     clipboard: Mutex<crate::osc52::ClipboardQueue>,
     /// Bounded, rate-limited terminal notifications (OSC 9, 777, 99) waiting for the UI.
     notifications: Mutex<crate::notifications::NotificationQueue>,
+    /// Deduplicates background tab-switch scrollback compaction tasks.
+    pub compacting: AtomicBool,
 }
 
 struct ActiveLog {
@@ -228,6 +230,7 @@ impl Shared {
             trigger_alerts: Mutex::new(Vec::new()),
             clipboard: Mutex::new(Default::default()),
             notifications: Mutex::new(Default::default()),
+            compacting: AtomicBool::new(false),
         }
     }
 
@@ -704,6 +707,18 @@ impl Dimensions for Dims {
 /// The emulator of a session that ended, handed to its successor (see `history`).
 pub type Carried = Arc<FairMutex<Term<Listener>>>;
 
+/// Minimum scrollback advancement between automatic flood-time compactions.
+const COMPACT_SCROLL_INTERVAL: u64 = 2_000;
+/// Only ask the system allocator to return pages when compaction freed at least 1 MiB.
+pub(crate) const COMPACT_TRIM_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+/// Compact scrollback history rows in `term` (including primary scrollback when `ALT_SCREEN` is
+/// active) and trim excess unused storage cache rows. Returns approximate heap bytes freed.
+pub fn compact_scrollback_term(term: &FairMutex<Term<Listener>>) -> usize {
+    let mut guard = term.lock();
+    guard.compact_scrollback()
+}
+
 /// One emulated terminal plus the session behind it.
 pub struct Terminal {
     pub term: Arc<FairMutex<Term<Listener>>>,
@@ -848,6 +863,7 @@ impl Terminal {
         shared
             .mode_bits
             .store(fresh.mode().bits(), Ordering::Relaxed);
+        let initial_scrolled = fresh.grid().scrolled_lines();
         let term = Arc::new(FairMutex::new(fresh));
 
         let events = connected.events;
@@ -855,7 +871,16 @@ impl Terminal {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("term-parse".into())
-            .spawn(move || parse_loop(events, thread_term, thread_shared, listener, carried))
+            .spawn(move || {
+                parse_loop(
+                    events,
+                    thread_term,
+                    thread_shared,
+                    listener,
+                    carried,
+                    initial_scrolled,
+                )
+            })
             .map_err(|e| format!("could not start parser thread: {e}"))?;
 
         Ok((
@@ -960,6 +985,13 @@ impl Terminal {
         self.size
     }
 
+    /// Compact trailing empty cells in scrollback rows and trim excess storage cache rows.
+    /// Returns approximate heap bytes freed.
+    #[cfg(test)]
+    pub fn compact_scrollback(&self) -> usize {
+        compact_scrollback_term(&self.term)
+    }
+
     /// Resize the emulator and the session. No-op when nothing changed.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = (cols.max(1), rows.max(1));
@@ -1020,6 +1052,7 @@ fn parse_loop(
     shared: Arc<Shared>,
     listener: Listener,
     carried: bool,
+    mut last_compacted_scrolled: u64,
 ) {
     let mut parser = Parser::new(listener.session.clone());
     // A session that replaces an earlier one marks the join when it first prints, not before: one
@@ -1091,7 +1124,13 @@ fn parse_loop(
                 crate::history::write_marker(&mut guard, &crate::history::marker_text(h, m));
                 shared.sync_term_state(&guard, true);
             }
-            parse_batch(&mut parser, &term, &shared, &batch);
+            parse_batch(
+                &mut parser,
+                &term,
+                &shared,
+                &batch,
+                &mut last_compacted_scrolled,
+            );
             shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
             shared
                 .last_parse_ns
@@ -1104,6 +1143,10 @@ fn parse_loop(
     *lock(&shared.end) = Some(end.unwrap_or(SessionEnd::ClosedByRemote));
     shared.exited.store(true, Ordering::SeqCst);
     listener.mark_dirty();
+    let freed = compact_scrollback_term(&term);
+    if freed >= COMPACT_TRIM_THRESHOLD_BYTES {
+        crate::alloc_tuning::trim();
+    }
 }
 
 /// The batch just parsed changed the screen (`content`): that is activity for the tab, unless it
@@ -1452,6 +1495,7 @@ fn parse_batch(
     term: &FairMutex<Term<Listener>>,
     shared: &Shared,
     batch: &[Bytes],
+    last_compacted_scrolled: &mut u64,
 ) {
     let t_pre = Instant::now();
     let mut segments: Vec<(Bytes, Option<PreparedStreamEvent>)> = Vec::with_capacity(batch.len());
@@ -1521,8 +1565,25 @@ fn parse_batch(
             }
         }
     }
+    let should_compact = guard
+        .grid()
+        .scrolled_lines()
+        .saturating_sub(*last_compacted_scrolled)
+        >= COMPACT_SCROLL_INTERVAL;
+    if should_compact {
+        *last_compacted_scrolled = guard.grid().scrolled_lines();
+    }
     shared.sync_term_state(&guard, true);
+    // Drop the lock before compacting so a waiting UI frame gets its turn on FairMutex.
     drop(guard);
+    let freed = if should_compact {
+        compact_scrollback_term(term)
+    } else {
+        0
+    };
+    if freed >= COMPACT_TRIM_THRESHOLD_BYTES {
+        crate::alloc_tuning::trim();
+    }
     shared
         .parse_ns
         .fetch_add(parse.as_nanos() as u64, Ordering::Relaxed);
@@ -2946,5 +3007,96 @@ mod tests {
         r.send("\x1b[0 q");
         settle(&mut r);
         assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
+    }
+
+    #[test]
+    fn compact_scrollback_preserves_snapshot_search_and_shell_output() {
+        let mut r = rig();
+        r.send("\x1b]133;C\x07");
+        for i in 0..80 {
+            if i % 3 == 0 {
+                r.send("\r\n");
+            } else {
+                r.send(&format!("match item {i:02}\r\n"));
+            }
+        }
+        r.send("\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        settle(&mut r);
+
+        let (before_output, before_snap, before_matches) = {
+            let mut guard = r.term.term.lock();
+            let output = lock(&r.term.shared.shell).last_output(&guard);
+            guard.scroll_display(alacritty_terminal::grid::Scroll::Top);
+            let mut snap = crate::snapshot::Snapshot::default();
+            snap.update(&mut guard, &Theme::default(), 40, 10);
+            let mut finder = crate::find::Finder::new();
+            finder.set_query("match");
+            finder.search(&guard, crate::find::viewport_anchor(&guard));
+            let matches: Vec<_> = finder
+                .visible(i64::MIN, i64::MAX)
+                .map(|(_, s)| *s)
+                .collect();
+            (
+                output,
+                snap.rows
+                    .iter()
+                    .map(|row| row.cells.clone())
+                    .collect::<Vec<_>>(),
+                matches,
+            )
+        };
+
+        let freed = r.term.compact_scrollback();
+        assert!(freed > 0, "expected compaction to free heap bytes");
+
+        let (after_output, after_snap, after_matches) = {
+            let mut guard = r.term.term.lock();
+            let output = lock(&r.term.shared.shell).last_output(&guard);
+            let mut snap = crate::snapshot::Snapshot::default();
+            snap.update(&mut guard, &Theme::default(), 40, 10);
+            let mut finder = crate::find::Finder::new();
+            finder.set_query("match");
+            finder.search(&guard, crate::find::viewport_anchor(&guard));
+            let matches: Vec<_> = finder
+                .visible(i64::MIN, i64::MAX)
+                .map(|(_, s)| *s)
+                .collect();
+            (
+                output,
+                snap.rows
+                    .iter()
+                    .map(|row| row.cells.clone())
+                    .collect::<Vec<_>>(),
+                matches,
+            )
+        };
+
+        assert_eq!(after_output, before_output);
+        assert_eq!(after_snap, before_snap);
+        assert_eq!(after_matches, before_matches);
+    }
+
+    #[test]
+    fn parser_flood_compacts_periodically_without_losing_lines() {
+        let mut r = rig();
+        // Send > 2,000 lines so parse_batch hits COMPACT_SCROLL_INTERVAL automatically.
+        let mut payload = String::new();
+        for i in 0..2_500 {
+            payload.push_str(&format!("line {i:04}\r\n"));
+        }
+        r.send(&payload);
+        settle(&mut r);
+
+        let guard = r.term.term.lock();
+        assert!(guard.grid().scrolled_lines() >= 2_400);
+        // History lines have been compacted below full width (40 cols).
+        let history = guard.grid().history_size();
+        assert!(history > 0);
+        let any_compacted = (-(history as i32)..0)
+            .any(|l| guard.grid()[alacritty_terminal::index::Line(l)].len() < 40);
+        assert!(
+            any_compacted,
+            "expected flood compaction to shrink short scrollback rows"
+        );
     }
 }

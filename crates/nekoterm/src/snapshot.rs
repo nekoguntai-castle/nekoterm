@@ -336,6 +336,7 @@ impl Snapshot {
         let content = term.renderable_content();
         let colors = content.colors;
         let blank_cell = blank(theme);
+        let default_view = cell_view(&Cell::DEFAULT, theme, colors, contrast.as_mut());
         let mut refreshed = 0;
         for (r, row_dirty) in self.dirty.iter().enumerate() {
             if !*row_dirty {
@@ -351,10 +352,12 @@ impl Snapshot {
             row.zw.clear();
             row.links.clear();
             let grid_cols = term.grid().columns();
-            row.wrapped =
-                grid_cols > 0 && src[Column(grid_cols - 1)].flags.contains(Flags::WRAPLINE);
+            row.wrapped = grid_cols > 0
+                && src.len() >= grid_cols
+                && src[Column(grid_cols - 1)].flags.contains(Flags::WRAPLINE);
             let n = cols.min(grid_cols);
-            for c in 0..n {
+            let stored = n.min(src.len());
+            for c in 0..stored {
                 let cell = &src[Column(c)];
                 let mut v = cell_view(cell, theme, colors, contrast.as_mut());
                 if let Some(zw) = cell.zerowidth().filter(|z| !z.is_empty()) {
@@ -367,6 +370,9 @@ impl Snapshot {
                     v.link = intern_row_link(&mut row.links, hl.uri());
                 }
                 row.cells.push(v);
+            }
+            if stored < n {
+                row.cells.resize(n, default_view);
             }
             row.cells.resize(cols, blank_cell);
         }
@@ -958,5 +964,31 @@ mod tests {
         let c = r.snap.cursor.expect("cursor");
         assert_eq!(c.shape, CursorShape::Beam);
         assert!(!c.blinking);
+    }
+
+    #[test]
+    fn snapshot_matches_byte_for_byte_after_scrollback_compaction() {
+        let mut r = Rig::new(80, 6);
+        for i in 0..50 {
+            if i % 3 == 0 {
+                r.feed("\r\n");
+            } else if i % 3 == 1 {
+                r.feed(&format!("\x1b[32mline {i:02}\x1b[0m\r\n"));
+            } else {
+                r.feed(&format!("plain {i:02}\x1b[41m \x1b[0m\r\n"));
+            }
+        }
+        r.term.scroll_display(Scroll::Top);
+        r.update();
+        let rows_before: Vec<Vec<CellView>> =
+            r.snap.rows.iter().map(|row| row.cells.clone()).collect();
+
+        assert!(r.term.grid_mut().compact_scrollback() > 0);
+
+        let mut after = Snapshot::default();
+        after.update(&mut r.term, &r.theme, 80, 6);
+        let rows_after: Vec<Vec<CellView>> =
+            after.rows.iter().map(|row| row.cells.clone()).collect();
+        assert_eq!(rows_after, rows_before);
     }
 }

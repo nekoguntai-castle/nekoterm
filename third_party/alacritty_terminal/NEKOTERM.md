@@ -8,16 +8,31 @@ bare `cargo update` cannot move it away from what is patched here.
 
 ## What the patch adds
 
-### `src/grid/mod.rs`
+Each addition is marked "NekoTerm patch":
 
-Each marked "NekoTerm patch": two counters on `Grid` and their accessors.
+1. **Grid scroll/reset counters (`src/grid/mod.rs`)**:
+   - `scrolled_lines()`: lines that moved from the scrolling region into history since the grid was
+     created. It keeps counting when the history limit drops the oldest lines. `scrolled_lines() + line`
+     is a number for a row that does not change while the row scrolls, which command marks (shell
+     integration) need: the emulator offers no other way to know how far the content moved once the
+     history is full.
+   - `epoch()`: bumped when the grid is reset (RIS), so the numbers taken before it are void.
 
-- `scrolled_lines()`: lines that moved from the scrolling region into history since the grid was
-  created. It keeps counting when the history limit drops the oldest lines. `scrolled_lines() + line`
-  is a number for a row that does not change while the row scrolls, which command marks (shell
-  integration) need: the emulator offers no other way to know how far the content moved once the
-  history is full.
-- `epoch()`: bumped when the whole grid is reset (RIS), so numbers taken before it are void.
+2. **Opt-in lossless scrollback row compaction (`src/grid/mod.rs`, `src/grid/row.rs`, `src/grid/storage.rs`, `src/grid/resize.rs`, `src/term/cell.rs`, `src/term/mod.rs`)**:
+   - `Term::compact_scrollback(&mut self) -> usize` and `Grid::compact_scrollback(&mut self) -> usize`:
+     compacts trailing default cells (`*cell == *T::default_cell()`) from scrollback history rows
+     (`Line < 0`) across both primary and inactive (alt-screen) grids via `Row::compact`, and trims
+     excess unused resize-cache rows beyond `len + 64` (plus oversized outer `Vec` capacity) via
+     `Storage::trim_unused_cache`. `Row<T>` retains its 4-`usize` (32-byte) layout required by
+     `Storage::swap`.
+   - `GridCell::default_cell() -> &'static Self` and `Cell::DEFAULT`: transparent out-of-bounds
+     read fallback in `Index<Column> for Row<T>`, with `PartialEq for Row<T>` treating trailing
+     default cells as equal, and guards in `LineLength::line_length`, `Row::reset`,
+     `Row::reset_to_len` (used in `Grid::scroll_up` and `Grid::scroll_down`), `Grid::grow_lines`,
+     `Grid::grow_columns`, and `Term::write_at_cursor`.
+   - Never relies on `Row::occ` or `Cell::is_empty()` for trimming, so BCE colored backgrounds,
+     tabs, SGR flags, `WRAPLINE`, `LEADING_WIDE_CHAR_SPACER`, and `CellExtra` (hyperlinks,
+     underline color, zerowidth) are preserved losslessly.
 
 Marks inside a synchronized update (mode 2026) need nothing from this crate: they use `vte`'s own
 public `Processor::stop_sync` and `sync_bytes_count` (see `feed` in

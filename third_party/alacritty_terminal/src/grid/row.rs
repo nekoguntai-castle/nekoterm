@@ -24,9 +24,15 @@ pub struct Row<T> {
     pub(crate) occ: usize,
 }
 
-impl<T: PartialEq> PartialEq for Row<T> {
+impl<T: PartialEq + GridCell> PartialEq for Row<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        let min_len = min(self.inner.len(), other.inner.len());
+        if self.inner[..min_len] != other.inner[..min_len] {
+            return false;
+        }
+        let default = T::default_cell();
+        self.inner[min_len..].iter().all(|c| c == default)
+            && other.inner[min_len..].iter().all(|c| c == default)
     }
 }
 
@@ -93,10 +99,13 @@ impl<T: Default> Row<T> {
         T: ResetDiscriminant<D> + GridCell,
         D: PartialEq,
     {
-        debug_assert!(!self.inner.is_empty());
+        let len = self.inner.len();
+        if len == 0 {
+            self.occ = 0;
+            return;
+        }
 
         // Mark all cells as dirty if template cell changed.
-        let len = self.inner.len();
         if self.inner[len - 1].discriminant() != template.discriminant() {
             self.occ = len;
         }
@@ -106,6 +115,33 @@ impl<T: Default> Row<T> {
             item.reset(template);
         }
 
+        self.occ = 0;
+    }
+
+    /// NekoTerm patch: reset all cells to `template` and ensure the row has `columns` cells
+    /// (used when a compacted scrollback row is recycled into the visible viewport).
+    #[inline]
+    pub fn reset_to_len<D>(&mut self, columns: usize, template: &T)
+    where
+        T: ResetDiscriminant<D> + GridCell,
+        D: PartialEq,
+    {
+        if self.inner.len() == columns {
+            self.reset(template);
+            return;
+        }
+
+        self.occ = min(self.occ, self.inner.len());
+        self.reset(template);
+        if self.inner.len() < columns {
+            self.inner.resize_with(columns, || {
+                let mut cell = T::default();
+                cell.reset(template);
+                cell
+            });
+        } else {
+            self.inner.truncate(columns);
+        }
         self.occ = 0;
     }
 }
@@ -160,6 +196,57 @@ impl<T> Row<T> {
     }
 
     #[inline]
+    pub(crate) fn capacity_bytes(&self, cell_size: usize) -> usize {
+        self.inner.capacity() * cell_size
+    }
+
+    /// NekoTerm patch: compact trailing default cells from a scrollback row, returning the
+    /// approximate number of heap bytes freed.
+    pub fn compact(&mut self) -> usize
+    where
+        T: GridCell + PartialEq,
+    {
+        let old_cap = self.inner.capacity();
+        if old_cap == 0 {
+            return 0;
+        }
+
+        let default = T::default_cell();
+        let len = self.inner.len();
+        if self.inner.last().is_some_and(|c| c != default)
+            && (len * 4 > old_cap * 3 || old_cap - len < 16)
+        {
+            return 0;
+        }
+
+        let mut used = len;
+        while used > 0 && &self.inner[used - 1] == default {
+            used -= 1;
+        }
+
+        let cell_size = std::mem::size_of::<T>();
+        if used == 0 {
+            self.inner = Vec::new();
+            self.occ = 0;
+            return old_cap * cell_size;
+        }
+
+        if used * 4 <= old_cap * 3 && old_cap - used >= 16 {
+            self.inner.truncate(used);
+            self.inner.shrink_to_fit();
+            self.occ = min(self.occ, used);
+            return old_cap.saturating_sub(self.inner.capacity()) * cell_size;
+        }
+
+        if used < len {
+            self.inner.truncate(used);
+            self.occ = min(self.occ, used);
+        }
+
+        0
+    }
+
+    #[inline]
     pub fn front_split_off(&mut self, at: usize) -> Vec<T> {
         self.occ = self.occ.saturating_sub(at);
 
@@ -190,16 +277,19 @@ impl<'a, T> IntoIterator for &'a mut Row<T> {
     }
 }
 
-impl<T> Index<Column> for Row<T> {
+impl<T: GridCell> Index<Column> for Row<T> {
     type Output = T;
 
     #[inline]
     fn index(&self, index: Column) -> &T {
-        &self.inner[index.0]
+        match self.inner.get(index.0) {
+            Some(cell) => cell,
+            None => T::default_cell(),
+        }
     }
 }
 
-impl<T> IndexMut<Column> for Row<T> {
+impl<T: GridCell> IndexMut<Column> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Column) -> &mut T {
         self.occ = max(self.occ, *index + 1);

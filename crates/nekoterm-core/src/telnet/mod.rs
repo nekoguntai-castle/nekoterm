@@ -312,7 +312,6 @@ impl Source for TcpSource {
 /// What the connect step needs once it has a socket.
 struct Launch {
     shared: Arc<Shared>,
-    input_rx: mpsc::Receiver<Chunk>,
     out_tx: mpsc::Sender<SessionEvent>,
     machine: Arc<Mutex<Machine>>,
     sock_slot: Arc<Mutex<Option<TcpStream>>>,
@@ -320,7 +319,7 @@ struct Launch {
 }
 
 impl Launch {
-    /// Socket options, the offers, the writer threads; the session becomes `Running`. On error
+    /// Socket options, the offers, the writer thread; the session becomes `Running`. On error
     /// the session did not start and the error is how it ends.
     fn attach(&mut self, sock: TcpStream) -> Result<TcpSource, SessionEnd> {
         let _ = sock.set_nodelay(true);
@@ -354,12 +353,8 @@ impl Launch {
         if !self.shared.life.opened() {
             return Err(SessionEnd::ClosedLocally);
         }
-        let (dummy_tx, dummy_rx) = mpsc::channel(1);
-        drop(dummy_tx);
-        let input_rx = std::mem::replace(&mut self.input_rx, dummy_rx);
         stream::spawn_writer(
             self.shared.clone(),
-            input_rx,
             write_half,
             TelnetEncoder(self.machine.clone()),
         )
@@ -523,14 +518,9 @@ impl TelnetSession {
                 sock: s_backend,
             })
         });
-        let Parts {
-            shared,
-            input_rx,
-            out_tx,
-        } = parts;
+        let Parts { shared, out_tx } = parts;
         let launch = Launch {
             shared,
-            input_rx,
             out_tx,
             machine: machine.clone(),
             sock_slot,

@@ -9,7 +9,9 @@
 
 use super::coalesce::{FrameSink, Out, Stop};
 use super::unix_spawn as spawn;
-use super::{CLOSE_GRACE, Event, IN_CHANNEL, OUT_CHANNEL, SpawnOptions, State};
+use super::{
+    CLOSE_GRACE, Event, EventSink, IN_CHANNEL, OUT_CHANNEL, SpawnOptions, State, TrySendEventError,
+};
 use crate::spec::SpawnSpec;
 use bytes::{Bytes, BytesMut};
 use std::future::Future;
@@ -354,6 +356,31 @@ impl Session {
         spec: SpawnSpec,
         opts: SpawnOptions,
     ) -> Result<(Session, mpsc::Receiver<Event>), String> {
+        let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
+        let session = Self::spawn_inner(name, spec, opts, EventSink::Pty(out_tx))?;
+        Ok((session, out_rx))
+    }
+
+    pub(crate) fn spawn_stream(
+        name: &str,
+        spec: SpawnSpec,
+    ) -> Result<(Session, mpsc::Receiver<crate::stream::SessionEvent>), String> {
+        let (out_tx, out_rx) = mpsc::channel(crate::stream::OUT_CHANNEL);
+        let session = Self::spawn_inner(
+            name,
+            spec,
+            SpawnOptions::default(),
+            EventSink::Stream(out_tx),
+        )?;
+        Ok((session, out_rx))
+    }
+
+    fn spawn_inner(
+        name: &str,
+        spec: SpawnSpec,
+        opts: SpawnOptions,
+        out_tx: EventSink,
+    ) -> Result<Session, String> {
         let spawned = spawn::spawn(&spec)?;
         let pid = spawned.pid;
         let master = spawned.master;
@@ -392,7 +419,6 @@ impl Session {
             reader_wake: reader_wake.clone(),
             writer_wake: writer_wake.clone(),
         });
-        let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
         let (input_tx, input_rx) = mpsc::channel(IN_CHANNEL);
 
         let sink = Sink::new(out_tx, core.clone());
@@ -411,14 +437,11 @@ impl Session {
                 format!("thread spawn failed: {e}")
             })?;
 
-        Ok((
-            Session {
-                core,
-                master,
-                input_tx,
-            },
-            out_rx,
-        ))
+        Ok(Session {
+            core,
+            master,
+            input_tx,
+        })
     }
 
     /// Process id of the child (valid to signal only while the session is running).
@@ -500,7 +523,7 @@ impl Drop for Session {
 // ---------------------------------------------------------------------------
 
 struct Sink {
-    tx: mpsc::Sender<Event>,
+    tx: EventSink,
     core: Arc<Core>,
     waker: Waker,
     /// Completes when the receiver is dropped. Polled with the wake-pipe waker,
@@ -510,7 +533,7 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(tx: mpsc::Sender<Event>, core: Arc<Core>) -> Sink {
+    fn new(tx: EventSink, core: Arc<Core>) -> Sink {
         let waker = Waker::from(core.reader_wake.clone());
         let tx2 = tx.clone();
         Sink {
@@ -537,11 +560,11 @@ impl Sink {
         // Fast path: room in the channel.
         let ev = match self.tx.try_send(ev) {
             Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(TrySendEventError::Closed) => {
                 self.gone = true;
                 return Err(Stop::Gone);
             }
-            Err(mpsc::error::TrySendError::Full(ev)) => ev,
+            Err(TrySendEventError::Full(ev)) => ev,
         };
         let tx = self.tx.clone();
         let mut fut = std::pin::pin!(tx.reserve());
@@ -552,7 +575,7 @@ impl Sink {
                     permit.send(ev);
                     return Ok(());
                 }
-                Poll::Ready(Err(_)) => {
+                Poll::Ready(Err(())) => {
                     self.gone = true;
                     return Err(Stop::Gone);
                 }
@@ -908,7 +931,7 @@ mod tests {
     #[test]
     fn a_full_channel_blocks_the_send_until_the_consumer_reads() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut sink = Sink::new(tx, core());
+        let mut sink = Sink::new(EventSink::Pty(tx), core());
         assert!(sink.send_data(data(b"a")).is_ok());
         let h = std::thread::spawn(move || sink.send_data(data(b"b")).is_ok());
         std::thread::sleep(Duration::from_millis(100));
@@ -924,7 +947,7 @@ mod tests {
     #[test]
     fn a_blocked_send_ends_when_the_receiver_goes_away() {
         let (tx, rx) = mpsc::channel(1);
-        let mut sink = Sink::new(tx, core());
+        let mut sink = Sink::new(EventSink::Pty(tx), core());
         assert!(sink.send_data(data(b"a")).is_ok());
         let h = std::thread::spawn(move || matches!(sink.send_data(data(b"b")), Err(Stop::Gone)));
         std::thread::sleep(Duration::from_millis(50));
@@ -936,7 +959,7 @@ mod tests {
     fn a_blocked_data_send_gives_up_when_the_session_starts_closing_but_the_final_event_waits() {
         let (tx, mut rx) = mpsc::channel(1);
         let c = core();
-        let mut sink = Sink::new(tx, c.clone());
+        let mut sink = Sink::new(EventSink::Pty(tx), c.clone());
         assert!(sink.send_data(data(b"a")).is_ok());
         let c2 = c.clone();
         let h = std::thread::spawn(move || {
@@ -963,7 +986,7 @@ mod tests {
     #[test]
     fn coalesced_frames_go_through_the_real_sink_in_order() {
         let (tx, mut rx) = mpsc::channel(2);
-        let mut out = Out::new(Sink::new(tx, core()));
+        let mut out = Out::new(Sink::new(EventSink::Pty(tx), core()));
         let t0 = Instant::now();
         out.pending.extend_from_slice(b"one");
         assert!(out.after_read(t0).is_ok());
