@@ -9,6 +9,7 @@
 use crate::ui::menu::MenuItem;
 use gpui::{Pixels, Point};
 use nekoterm_store::settings::AppSettings;
+use std::ops::RangeInclusive;
 
 /// The stored choice, under the generic `ui.*` settings keys (absent means the menu).
 pub const KEY: &str = "ui.right_click";
@@ -109,6 +110,8 @@ pub struct MenuState {
 /// The shortcut text for the entries that close or zoom a pane; `None` when unbound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneKeys {
+    pub copy: Option<String>,
+    pub paste: Option<String>,
     pub zoom: Option<String>,
     pub float_pane: Option<String>,
     pub close_pane: Option<String>,
@@ -117,6 +120,25 @@ pub struct PaneKeys {
     pub last_output: Option<String>,
     pub previous_prompt: Option<String>,
     pub next_prompt: Option<String>,
+}
+
+impl PaneKeys {
+    /// Collect live shortcut labels from `keymap` (and terminal clipboard chords).
+    pub fn from_keymap(keymap: &crate::actions::Keymap) -> Self {
+        use crate::actions::Action;
+        Self {
+            copy: Some(COPY_SHORTCUT.to_string()),
+            paste: Some(PASTE_SHORTCUT.to_string()),
+            zoom: keymap.label(&Action::ToggleZoom),
+            float_pane: keymap.label(&Action::ToggleFloatPane),
+            close_pane: keymap.label(&Action::ClosePane),
+            close_tab: keymap.label(&Action::CloseTab),
+            find: keymap.label(&Action::FindInTerminal),
+            last_output: keymap.label(&Action::CopyLastOutput),
+            previous_prompt: keymap.label(&Action::PreviousPrompt),
+            next_prompt: keymap.label(&Action::NextPrompt),
+        }
+    }
 }
 
 /// What a menu entry does.
@@ -133,8 +155,10 @@ pub enum Cmd {
     SplitDown,
     ZoomPane,
     FloatPane,
+    DetachPane,
     ClosePane,
     OpenFiles,
+    PortForwards,
     CopyLastOutput,
     SelectCommandOutput,
     CopyCommandOutput,
@@ -156,8 +180,10 @@ const IDS: &[(&str, Cmd)] = &[
     ("split_down", Cmd::SplitDown),
     ("zoom_pane", Cmd::ZoomPane),
     ("float_pane", Cmd::FloatPane),
+    ("detach_pane", Cmd::DetachPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
+    ("port_forwards", Cmd::PortForwards),
     ("copy_last_output", Cmd::CopyLastOutput),
     ("select_command_output", Cmd::SelectCommandOutput),
     ("copy_command_output", Cmd::CopyCommandOutput),
@@ -180,16 +206,37 @@ const LABEL_CHARS: usize = 24;
 /// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
 /// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
 /// (A link under the cursor with no selection also gets Open link, on top.)
+#[cfg(target_os = "macos")]
+const COPY_SHORTCUT: &str = "Cmd+C";
+#[cfg(not(target_os = "macos"))]
+const COPY_SHORTCUT: &str = "Ctrl+Shift+C";
+
+#[cfg(target_os = "macos")]
+const PASTE_SHORTCUT: &str = "Cmd+V";
+#[cfg(not(target_os = "macos"))]
+const PASTE_SHORTCUT: &str = "Ctrl+Shift+V";
+
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();
     if has_sel {
-        v.push(MenuItem::new("copy", "Copy").shortcut("Ctrl+Shift+C"));
+        let mut copy = MenuItem::new("copy", "Copy");
+        if let Some(k) = &st.keys.copy {
+            copy = copy.shortcut(k.clone());
+        }
+        v.push(copy);
     } else if st.url.is_some() {
         v.push(MenuItem::new("open_link", "Open link"));
     }
-    v.push(MenuItem::new("paste", "Paste").shortcut("Ctrl+Shift+V"));
-    v.push(MenuItem::new("select_all", "Select all"));
+    let mut paste = MenuItem::new("paste", "Paste");
+    if let Some(k) = &st.keys.paste {
+        paste = paste.shortcut(k.clone());
+    }
+    v.push(paste);
+    let select_all = MenuItem::new("select_all", "Select all");
+    #[cfg(target_os = "macos")]
+    let select_all = select_all.shortcut("Cmd+A");
+    v.push(select_all);
     let mut find = MenuItem::new("find", "Find in terminal");
     if let Some(k) = &st.keys.find {
         find = find.shortcut(k.clone());
@@ -226,6 +273,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
                 z = z.shortcut(k.clone());
             }
             v.push(z);
+            v.push(MenuItem::new("detach_pane", "Detach pane to new tab"));
         }
         let float_label = if st.floating {
             "Dock pane"
@@ -239,6 +287,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         v.push(fl);
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
+            v.push(MenuItem::new("port_forwards", "Port forwards..."));
         }
         if st.has_block {
             v.push(MenuItem::new("select_command_output", "Select command output").separator());
@@ -401,30 +450,217 @@ pub fn as_http_url(s: &str) -> Option<String> {
     parse_link(s).map(|l| l.href)
 }
 
+/// Maximum number of soft-wrapped rows joined when resolving a single link.
+pub(crate) const MAX_WRAP_ROWS: usize = 32;
+
+/// A resolved link under a terminal cell, together with the viewport/grid spans it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedLink {
+    pub link: Link,
+    /// `(row_index, start_col..=end_col)` in the row slice passed to [`link_at`].
+    pub spans: Vec<(usize, RangeInclusive<usize>)>,
+}
+
+/// One row of terminal cells for [`link_at`].
+pub trait LinkRowSource {
+    fn cols(&self) -> usize;
+    fn wrapped(&self) -> bool;
+    /// Character at `col`, or `'\0'` for a wide-character trailing spacer cell.
+    fn cell_char(&self, col: usize) -> char;
+    /// OSC 8 hyperlink URI attached to `col`, if any.
+    fn cell_hyperlink(&self, col: usize) -> Option<&str>;
+}
+
+fn is_link_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\0')
+}
+
+fn is_link_edge(c: char) -> bool {
+    c != '\0' && is_link_stop(c)
+}
+
+/// Resolve an OSC 8 hyperlink or (possibly soft-wrapped) plain HTTP(S) URL at `(target_row, target_col)`.
+pub fn link_at<R: LinkRowSource>(
+    rows: &[R],
+    target_row: usize,
+    target_col: usize,
+) -> Option<ResolvedLink> {
+    let row = rows.get(target_row)?;
+    if target_col >= row.cols() {
+        return None;
+    }
+
+    if let Some(uri) = row.cell_hyperlink(target_col) {
+        let link = parse_link(uri)?;
+        let mut start_r = target_row;
+        let mut start_c = target_col;
+        loop {
+            while start_c > 0 && rows[start_r].cell_hyperlink(start_c - 1) == Some(uri) {
+                start_c -= 1;
+            }
+            if start_c == 0
+                && start_r > 0
+                && target_row - start_r < MAX_WRAP_ROWS
+                && rows[start_r - 1].wrapped()
+            {
+                let prev_cols = rows[start_r - 1].cols();
+                if prev_cols > 0 && rows[start_r - 1].cell_hyperlink(prev_cols - 1) == Some(uri) {
+                    start_r -= 1;
+                    start_c = prev_cols - 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let mut end_r = target_row;
+        let mut end_c = target_col;
+        loop {
+            let cols = rows[end_r].cols();
+            while end_c + 1 < cols && rows[end_r].cell_hyperlink(end_c + 1) == Some(uri) {
+                end_c += 1;
+            }
+            if end_c + 1 == cols
+                && rows[end_r].wrapped()
+                && end_r + 1 < rows.len()
+                && end_r - start_r < MAX_WRAP_ROWS
+                && rows[end_r + 1].cols() > 0
+                && rows[end_r + 1].cell_hyperlink(0) == Some(uri)
+            {
+                end_r += 1;
+                end_c = 0;
+                continue;
+            }
+            break;
+        }
+
+        let mut spans = Vec::with_capacity(end_r - start_r + 1);
+        for (r_idx, r) in rows.iter().enumerate().take(end_r + 1).skip(start_r) {
+            let cols = r.cols();
+            if cols == 0 {
+                continue;
+            }
+            let s = if r_idx == start_r { start_c } else { 0 };
+            let e = if r_idx == end_r { end_c } else { cols - 1 };
+            if s <= e {
+                spans.push((r_idx, s..=e));
+            }
+        }
+        return (!spans.is_empty()).then_some(ResolvedLink { link, spans });
+    }
+
+    // Plain URL (possibly spanning soft-wrapped rows).
+    let mut start_row = target_row;
+    while start_row > 0 && target_row - start_row < MAX_WRAP_ROWS && rows[start_row - 1].wrapped() {
+        start_row -= 1;
+    }
+    let mut end_row = target_row;
+    while end_row + 1 < rows.len() && end_row - start_row < MAX_WRAP_ROWS && rows[end_row].wrapped()
+    {
+        end_row += 1;
+    }
+
+    let mut flat: Vec<(usize, usize, char)> = Vec::new();
+    let mut target_idx = None;
+    for (r_idx, r) in rows.iter().enumerate().take(end_row + 1).skip(start_row) {
+        for c_idx in 0..r.cols() {
+            if r_idx == target_row && c_idx == target_col {
+                target_idx = Some(flat.len());
+            }
+            flat.push((r_idx, c_idx, r.cell_char(c_idx)));
+        }
+    }
+    let target_idx = target_idx?;
+    if is_link_edge(flat[target_idx].2) {
+        return None;
+    }
+
+    let mut a = target_idx;
+    while a > 0 && !is_link_edge(flat[a - 1].2) {
+        a -= 1;
+    }
+    let mut b = target_idx;
+    while b + 1 < flat.len() && !is_link_edge(flat[b + 1].2) {
+        b += 1;
+    }
+
+    let raw: String = flat[a..=b]
+        .iter()
+        .map(|(_, _, ch)| *ch)
+        .filter(|c| *c != '\0')
+        .collect();
+    let trimmed = trim_link(&raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let front_bytes = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
+    let front_chars = raw[..front_bytes].chars().count();
+    let keep_chars = trimmed.chars().count();
+
+    let mut trimmed_a = a;
+    let mut skipped = 0;
+    while trimmed_a <= b && (skipped < front_chars || flat[trimmed_a].2 == '\0') {
+        if flat[trimmed_a].2 != '\0' {
+            skipped += 1;
+        }
+        trimmed_a += 1;
+    }
+
+    let mut trimmed_b = trimmed_a;
+    let mut kept = 0;
+    while trimmed_b <= b {
+        if flat[trimmed_b].2 != '\0' {
+            if kept == keep_chars {
+                break;
+            }
+            kept += 1;
+        }
+        trimmed_b += 1;
+    }
+    if kept != keep_chars || trimmed_b == 0 {
+        return None;
+    }
+    trimmed_b -= 1;
+
+    if target_idx < trimmed_a || target_idx > trimmed_b {
+        return None;
+    }
+
+    let link = parse_link(trimmed)?;
+    let mut spans: Vec<(usize, RangeInclusive<usize>)> = Vec::new();
+    for &(r_idx, c_idx, _) in &flat[trimmed_a..=trimmed_b] {
+        match spans.last_mut() {
+            Some((last_r, range)) if *last_r == r_idx && *range.end() + 1 == c_idx => {
+                *range = *range.start()..=c_idx;
+            }
+            _ => spans.push((r_idx, c_idx..=c_idx)),
+        }
+    }
+    (!spans.is_empty()).then_some(ResolvedLink { link, spans })
+}
+
 /// The link under column `col` of a row of text (one char per cell), if the word there is one.
 /// A word is what lies between white space and the quote and bracket characters that never end
 /// up inside a link; sentence punctuation and a closing bracket at the end are not part of it.
+#[cfg(test)]
 pub fn url_in_row(row: &[char], col: usize) -> Option<String> {
-    if col >= row.len() {
-        return None;
+    struct SliceRow<'a>(&'a [char]);
+    impl LinkRowSource for SliceRow<'_> {
+        fn cols(&self) -> usize {
+            self.0.len()
+        }
+        fn wrapped(&self) -> bool {
+            false
+        }
+        fn cell_char(&self, col: usize) -> char {
+            self.0[col]
+        }
+        fn cell_hyperlink(&self, _col: usize) -> Option<&str> {
+            None
+        }
     }
-    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\0');
-    // A cell that holds the second half of a wide character is `\0` in the caller's row; it is
-    // part of the word, never its edge.
-    let edge = |c: char| c != '\0' && stop(c);
-    if edge(row[col]) {
-        return None;
-    }
-    let mut a = col;
-    while a > 0 && !edge(row[a - 1]) {
-        a -= 1;
-    }
-    let mut b = col;
-    while b + 1 < row.len() && !edge(row[b + 1]) {
-        b += 1;
-    }
-    let word: String = row[a..=b].iter().filter(|c| **c != '\0').collect();
-    as_http_url(trim_link(&word))
+    link_at(&[SliceRow(row)], 0, col).map(|r| r.link.href)
 }
 
 /// A link as it is usually written inside a sentence: no opening bracket in front, no sentence
@@ -615,6 +851,7 @@ mod tests {
                 "split_down",
                 "float_pane",
                 "open_files",
+                "port_forwards",
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
@@ -632,6 +869,15 @@ mod tests {
             entry(&with_block, "toggle_asciinema_record").map(|i| i.label),
             Some("Stop recording (.cast)".into())
         );
+    }
+
+    #[test]
+    fn port_forwards_is_offered_only_on_running_ssh_panes_without_selection() {
+        assert!(ids(&st(None, None, true)).contains(&"port_forwards".to_string()));
+        assert!(!ids(&st(None, None, false)).contains(&"port_forwards".to_string()));
+        assert!(!ids(&st(Some("ls"), None, true)).contains(&"port_forwards".to_string()));
+        let item = entry(&st(None, None, true), "port_forwards").expect("port_forwards");
+        assert_eq!(item.label, "Port forwards...");
     }
 
     fn multi(panes: usize, zoomed: bool) -> MenuState {
@@ -688,6 +934,8 @@ mod tests {
         s.ssh = true;
         assert_eq!(ids(&s).last().map(String::as_str), Some("close_pane"));
         assert!(ids(&s).contains(&"zoom_pane".to_string()));
+        assert!(ids(&s).contains(&"detach_pane".to_string()));
+        assert!(!ids(&multi(1, false)).contains(&"detach_pane".to_string()));
     }
 
     #[test]
@@ -1061,5 +1309,137 @@ mod tests {
         let r = row("https://a.example/\u{3042}\0b end");
         assert_eq!(url_in_row(&r, 2).as_deref(), Some(want));
         assert_eq!(url_in_row(&r, 19).as_deref(), Some(want));
+    }
+
+    #[test]
+    fn copy_and_paste_menu_items_use_keys_from_state() {
+        let mut s = st(Some("hello"), None, false);
+        s.keys = PaneKeys {
+            copy: Some("Alt+C".into()),
+            paste: Some("Alt+V".into()),
+            ..PaneKeys::default()
+        };
+        assert_eq!(
+            entry(&s, "copy").expect("copy").shortcut.as_deref(),
+            Some("Alt+C")
+        );
+        assert_eq!(
+            entry(&s, "paste").expect("paste").shortcut.as_deref(),
+            Some("Alt+V")
+        );
+
+        s.keys = PaneKeys::default();
+        assert_eq!(entry(&s, "copy").expect("copy").shortcut, None);
+        assert_eq!(entry(&s, "paste").expect("paste").shortcut, None);
+
+        let km = crate::actions::Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let from_km = PaneKeys::from_keymap(&km);
+        assert_eq!(from_km.copy.as_deref(), Some(COPY_SHORTCUT));
+        assert_eq!(from_km.paste.as_deref(), Some(PASTE_SHORTCUT));
+    }
+
+    struct MockRow {
+        chars: Vec<char>,
+        links: Vec<Option<String>>,
+        wrapped: bool,
+    }
+
+    impl MockRow {
+        fn plain(s: &str, wrapped: bool) -> Self {
+            let chars: Vec<char> = s.chars().collect();
+            let links = vec![None; chars.len()];
+            Self {
+                chars,
+                links,
+                wrapped,
+            }
+        }
+
+        fn osc8(s: &str, range: RangeInclusive<usize>, uri: &str, wrapped: bool) -> Self {
+            let chars: Vec<char> = s.chars().collect();
+            let mut links = vec![None; chars.len()];
+            for i in range {
+                if let Some(slot) = links.get_mut(i) {
+                    *slot = Some(uri.to_string());
+                }
+            }
+            Self {
+                chars,
+                links,
+                wrapped,
+            }
+        }
+    }
+
+    impl LinkRowSource for MockRow {
+        fn cols(&self) -> usize {
+            self.chars.len()
+        }
+        fn wrapped(&self) -> bool {
+            self.wrapped
+        }
+        fn cell_char(&self, col: usize) -> char {
+            self.chars[col]
+        }
+        fn cell_hyperlink(&self, col: usize) -> Option<&str> {
+            self.links[col].as_deref()
+        }
+    }
+
+    #[test]
+    fn wrapped_plain_url_is_reconstructed_across_soft_wrapped_rows() {
+        let rows = [
+            MockRow::plain("see (https://example.", true),
+            MockRow::plain("com/path/to/page?a=1", true),
+            MockRow::plain("&b=2). next", false),
+        ];
+        // Hovering on the second row reconstructs the full URL and covers all 3 rows.
+        let resolved = link_at(&rows, 1, 5).expect("wrapped link");
+        assert_eq!(
+            resolved.link.href,
+            "https://example.com/path/to/page?a=1&b=2"
+        );
+        assert_eq!(resolved.spans, vec![(0, 5..=20), (1, 0..=19), (2, 0..=3)]);
+        // Hovering the surrounding opening paren or trailing `).` is not part of the link.
+        assert_eq!(link_at(&rows, 0, 4), None);
+        assert_eq!(link_at(&rows, 2, 4), None);
+        assert_eq!(link_at(&rows, 2, 5), None);
+    }
+
+    #[test]
+    fn hard_newline_does_not_join_plain_urls_across_rows() {
+        let rows = [
+            MockRow::plain("https://example.", false),
+            MockRow::plain("com/path", false),
+        ];
+        assert_eq!(link_at(&rows, 1, 2), None);
+        // `https://example.` trims the trailing dot and parses `example`.
+        let first = link_at(&rows, 0, 2).expect("first row url");
+        assert_eq!(first.link.href, "https://example/");
+        assert_eq!(first.spans, vec![(0, 0..=14)]);
+    }
+
+    #[test]
+    fn osc8_hyperlink_resolves_across_wrapped_rows_and_rejects_unsafe_schemes() {
+        let rows = [
+            MockRow::osc8("open click ", 5..=10, "https://example.com/docs", true),
+            MockRow::osc8("here please", 0..=3, "https://example.com/docs", false),
+        ];
+        let resolved = link_at(&rows, 1, 2).expect("osc8 link");
+        assert_eq!(resolved.link.href, "https://example.com/docs");
+        assert_eq!(resolved.spans, vec![(0, 5..=10), (1, 0..=3)]);
+        assert_eq!(link_at(&rows, 0, 0), None);
+        assert_eq!(link_at(&rows, 1, 5), None);
+
+        // Unsafe schemes and control characters are rejected even inside OSC 8.
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://good.example@evil.example/",
+            "https://example.com/\x1b[31m",
+        ] {
+            let bad_rows = [MockRow::osc8("click", 0..=4, bad, false)];
+            assert_eq!(link_at(&bad_rows, 0, 1), None, "{bad:?}");
+        }
     }
 }

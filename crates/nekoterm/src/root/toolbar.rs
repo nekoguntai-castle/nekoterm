@@ -183,7 +183,7 @@ impl Root {
         let st = Arc::make_mut(&mut self.settings);
         toolbar::save_to_settings(st, &cfg);
         binding_trust::apply(st, &trust_records);
-        cx.set_global(SettingsGlobal(self.settings.clone()));
+        cx.set_global(crate::app::SettingsGlobal(self.settings.clone()));
         self.measured.set(None);
         self.apply_sizes(window, cx);
         cx.notify();
@@ -1024,7 +1024,7 @@ mod tests {
     fn test_root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
         let store = Store::open_in_memory().unwrap();
         let (root, cx): (_, &mut VisualTestContext) =
-            cx.add_window_view(|window, cx| Root::new_for_test(store, window, cx));
+            cx.add_window_view(|window, cx| Root::new_in_memory_for_test(store, window, cx));
         cx.simulate_resize(size(px(1000.0), px(640.0)));
         cx.run_until_parked();
         (root, cx)
@@ -1238,6 +1238,7 @@ mod tests {
                     None,
                     Default::default(),
                     Default::default(),
+                    None,
                     sub,
                     Placement::NewTab,
                     window,
@@ -1278,6 +1279,7 @@ mod tests {
                     None,
                     Default::default(),
                     Default::default(),
+                    None,
                     sub,
                     Placement::NewTab,
                     window,

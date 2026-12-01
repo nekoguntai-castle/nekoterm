@@ -6,14 +6,40 @@ use crate::ui::arrange::ArrangeMode;
 use crate::ui::dock::{Docked, PaneDropZone};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::panes::PaneMoveResult;
-use crate::ui::tab_drag::{self, DropTarget, PaneDropTarget, TabHooks};
+use crate::ui::tab_drag::{self, DropTarget, PaneDropTarget, TabDrag, TabHooks};
 use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
-use gpui::Point;
+use gpui::{Point, WindowId};
 
-/// The open menu: which tab it is for (by id: the strip may change while it is open).
+/// The open shell-picker menu (`tab-new-menu` or right-click on `+`): holds the profile
+/// snapshot it was built from so an async refresh cannot shift indices underneath a click.
+pub(super) struct ShellMenu {
+    plan: crate::shell_picker::ShellMenuPlan,
+    menu: Entity<ContextMenu>,
+    _sub: Subscription,
+}
+
+impl ShellMenu {
+    pub(super) fn element(&self) -> Entity<ContextMenu> {
+        self.menu.clone()
+    }
+}
+
+/// How long discovered shells stay fresh before re-probing in the background on menu open.
+const SHELL_REFRESH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What an open tab-bar menu is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuKind {
+    Tab(u64),
+    Picker,
+}
+
+/// The open menu: which tab it is for (by id: the strip may change while it is open) or the
+/// overflowing tab-picker dropdown, and where it opened so "Move tab to window..." opens there.
 pub(super) struct TabMenu {
-    tab_id: u64,
+    kind: TabMenuKind,
+    at: Point<gpui::Pixels>,
     menu: Entity<ContextMenu>,
     _sub: Subscription,
 }
@@ -29,10 +55,12 @@ impl TabMenu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TabDragHover {
     Strip {
+        source_window: WindowId,
         tab_id: u64,
         slot: usize,
     },
     Dock {
+        source_window: WindowId,
         tab_id: u64,
         pane: PaneId,
         dir: Dir,
@@ -59,33 +87,94 @@ pub(super) enum PaneDragHover {
     },
 }
 
-/// The strip slot hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
-fn strip_drop_slot(hover: Option<TabDragHover>, id: u64) -> Option<usize> {
+/// The strip slot hovered by `(source_window, id)`, or `None` if nothing or a different tab/zone is hovered.
+fn strip_drop_slot(hover: Option<TabDragHover>, source_window: WindowId, id: u64) -> Option<usize> {
     match hover {
-        Some(TabDragHover::Strip { tab_id, slot }) if tab_id == id => Some(slot),
+        Some(TabDragHover::Strip {
+            source_window: sw,
+            tab_id,
+            slot,
+        }) if sw == source_window && tab_id == id => Some(slot),
         _ => None,
     }
 }
 
-/// The dock zone hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
-fn dock_drop_target(hover: Option<TabDragHover>, id: u64) -> Option<(PaneId, Dir)> {
+/// The dock zone hovered by `(source_window, id)`, or `None` if nothing or a different tab/zone is hovered.
+fn dock_drop_target(
+    hover: Option<TabDragHover>,
+    source_window: WindowId,
+    id: u64,
+) -> Option<(PaneId, Dir)> {
     match hover {
         Some(TabDragHover::Dock {
-            tab_id, pane, dir, ..
-        }) if tab_id == id => Some((pane, dir)),
+            source_window: sw,
+            tab_id,
+            pane,
+            dir,
+            ..
+        }) if sw == source_window && tab_id == id => Some((pane, dir)),
         _ => None,
     }
 }
 
-/// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
-fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
-    vec![
-        MenuItem::new("move_left", "Move tab left")
-            .shortcut("Ctrl+Alt+PageUp")
-            .enabled(tab_drag::step(idx, false, len).is_some()),
-        MenuItem::new("move_right", "Move tab right")
-            .shortcut("Ctrl+Alt+PageDown")
-            .enabled(tab_drag::step(idx, true, len).is_some()),
+/// Tab IDs to close for "Close other tabs", keeping `keep_tab_id`.
+pub(super) fn other_tab_ids(tab_ids: &[u64], keep_tab_id: u64) -> Vec<u64> {
+    tab_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != keep_tab_id)
+        .collect()
+}
+
+/// Tab IDs to close for "Close tabs to the right" of `anchor_tab_id`.
+pub(super) fn right_tab_ids(tab_ids: &[u64], anchor_tab_id: u64) -> Vec<u64> {
+    match tab_ids.iter().position(|&id| id == anchor_tab_id) {
+        Some(i) => tab_ids[i + 1..].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), window moves,
+/// layout arrangements, rename, duplicate/reconnect, save layout, and close operations.
+fn menu_items(
+    idx: usize,
+    len: usize,
+    other_windows: usize,
+    can_reconnect: bool,
+    can_duplicate: bool,
+    keymap: &Keymap,
+) -> Vec<MenuItem> {
+    let mut left = MenuItem::new("move_left", "Move tab left")
+        .enabled(tab_drag::step(idx, false, len).is_some());
+    if let Some(k) = keymap.label(&Action::MoveTab {
+        direction: crate::actions::TabMove::Left,
+    }) {
+        left = left.shortcut(k);
+    }
+    let mut right = MenuItem::new("move_right", "Move tab right")
+        .enabled(tab_drag::step(idx, true, len).is_some());
+    if let Some(k) = keymap.label(&Action::MoveTab {
+        direction: crate::actions::TabMove::Right,
+    }) {
+        right = right.shortcut(k);
+    }
+    let mut move_new = MenuItem::new("move_new_window", "Move tab to new window")
+        .separator()
+        .enabled(len > 1);
+    if let Some(sc) = keymap
+        .label(&Action::MoveTabToNewWindow)
+        .filter(|s| !s.is_empty())
+    {
+        move_new = move_new.shortcut(sc);
+    }
+    let mut items = vec![left, right, move_new];
+    if other_windows > 0 {
+        items.push(MenuItem::new(
+            "move_to_window",
+            "Move tab to window\u{2026}",
+        ));
+    }
+    items.extend([
         MenuItem::new("arrange_columns", "Arrange: Even columns").separator(),
         MenuItem::new("arrange_rows", "Arrange: Even rows"),
         MenuItem::new("arrange_grid", "Arrange: Grid"),
@@ -93,8 +182,37 @@ fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
         MenuItem::new("arrange_cascade", "Arrange: Cascade"),
         MenuItem::new("arrange_tile", "Arrange: Tile all"),
         MenuItem::new("rename", "Rename tab").separator(),
-        MenuItem::new("close", "Close tab"),
-    ]
+        MenuItem::new("duplicate", "Duplicate tab").enabled(can_duplicate),
+        MenuItem::new("reconnect", "Reconnect").enabled(can_reconnect),
+        MenuItem::new("save_layout", "Save tab as layout"),
+        MenuItem::new("close", "Close tab").separator(),
+        MenuItem::new("close_others", "Close other tabs").enabled(len > 1),
+        MenuItem::new("close_right", "Close tabs to the right").enabled(idx + 1 < len),
+    ]);
+    items
+}
+
+fn append_layout_items(
+    items: &mut Vec<MenuItem>,
+    layouts: &[nekoterm_store::layouts::SavedLayout],
+) {
+    let mut first = true;
+    for l in layouts {
+        let mut item = MenuItem::new(
+            format!("layout:{}", l.id),
+            format!("Layout: {}", crate::ui::display::display_text(&l.name, 48)),
+        );
+        if first && !items.is_empty() {
+            item = item.separator();
+        }
+        first = false;
+        items.push(item);
+    }
+    let mut save = MenuItem::new("save_current", "Save current tab as layout...");
+    if !items.is_empty() {
+        save = save.separator();
+    }
+    items.push(save);
 }
 
 impl Root {
@@ -102,6 +220,7 @@ impl Root {
     pub(super) fn tab_hooks(
         &mut self,
         titlebar: crate::ui::titlebar::TitlebarLayout,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> TabHooks {
         // The place is only meaningful while a drag is on: a drag that ended elsewhere (outside
@@ -109,12 +228,24 @@ impl Root {
         if !cx.has_active_drag() {
             self.tab_drag_hover = None;
             self.pane_drag_hover = None;
+            self.active_tab_drag = None;
+            self.tab_tear_off_hint.set(false);
         }
+        let window_id = window.window_handle().window_id();
         let indicator = match self.tab_drag_hover {
-            Some(TabDragHover::Strip { tab_id, slot }) => {
-                let from = self.ws.tab_index_by_id(tab_id);
-                from.and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
-                    .map(|_| slot)
+            Some(TabDragHover::Strip {
+                source_window,
+                tab_id,
+                slot,
+            }) => {
+                if source_window == window_id {
+                    self.ws
+                        .tab_index_by_id(tab_id)
+                        .and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
+                        .map(|_| slot)
+                } else {
+                    (slot <= self.ws.tabs.len()).then_some(slot)
+                }
             }
             _ => None,
         };
@@ -147,7 +278,9 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d) = (
+        let (a, b_strip, b_dock, p_hover, p_tab, p_new, p_dock, c, d, e_picker, e_new) = (
+            cx.entity(),
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -159,6 +292,7 @@ impl Root {
             cx.entity(),
         );
         TabHooks {
+            window_id,
             indicator,
             dock,
             pane_tab_highlight,
@@ -167,16 +301,22 @@ impl Root {
             content,
             numbers: tab_number::enabled(&self.settings),
             titlebar,
-            on_hover: Rc::new(move |id, target, window, cx| {
+            tear_off_hint: self.tab_tear_off_hint.clone(),
+            on_hover: Rc::new(move |drag, target, window, cx| {
+                let drag = drag.clone();
                 a.update(cx, |r, cx| {
+                    r.active_tab_drag = Some(drag.clone());
                     let next = match target {
-                        Some(DropTarget::Slot(slot)) => {
-                            Some(TabDragHover::Strip { tab_id: id, slot })
-                        }
+                        Some(DropTarget::Slot(slot)) => Some(TabDragHover::Strip {
+                            source_window: drag.source_window,
+                            tab_id: drag.tab_id,
+                            slot,
+                        }),
                         Some(DropTarget::Dock { pane, dir }) => {
-                            let allowed = r.dock_allowed(id, pane, dir, window, cx);
+                            let allowed = r.dock_allowed(&drag, pane, dir, window, cx);
                             Some(TabDragHover::Dock {
-                                tab_id: id,
+                                source_window: drag.source_window,
+                                tab_id: drag.tab_id,
                                 pane,
                                 dir,
                                 allowed,
@@ -184,17 +324,22 @@ impl Root {
                         }
                         None => None,
                     };
+                    if next.is_some() {
+                        r.tab_tear_off_hint.set(false);
+                    }
                     if r.tab_drag_hover != next {
                         r.tab_drag_hover = next;
                         cx.notify();
                     }
                 })
             }),
-            on_strip_drop: Rc::new(move |id, window, cx| {
-                b_strip.update(cx, |r, cx| r.drop_on_strip(id, window, cx))
+            on_strip_drop: Rc::new(move |drag, window, cx| {
+                let drag = drag.clone();
+                b_strip.update(cx, |r, cx| r.drop_on_strip(&drag, window, cx))
             }),
-            on_dock_drop: Rc::new(move |id, window, cx| {
-                b_dock.update(cx, |r, cx| r.drop_on_dock(id, window, cx))
+            on_dock_drop: Rc::new(move |drag, window, cx| {
+                let drag = drag.clone();
+                b_dock.update(cx, |r, cx| r.drop_on_dock(&drag, window, cx))
             }),
             on_pane_hover: Rc::new(move |pane, target, window, cx| {
                 p_hover.update(cx, |r, cx| {
@@ -236,37 +381,84 @@ impl Root {
                     }
                 })
             }),
+            on_picker: Rc::new(move |at, window, cx| {
+                e_picker.update(cx, |r, cx| r.open_tab_picker(at, window, cx))
+            }),
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
+            }),
+            on_new_menu: Rc::new(move |at, window, cx| {
+                e_new.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
             }),
             new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
         }
     }
 
-    /// A dragged tab was released over the strip: move it only if the active hover is a strip slot
-    /// for this tab.
-    fn drop_on_strip(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slot) = strip_drop_slot(self.tab_drag_hover.take(), id) else {
+    /// A dragged tab was released over the strip: move it within this window or transfer it from
+    /// another window when the active hover is a strip slot for this drag.
+    fn drop_on_strip(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab_drag = None;
+        self.tab_tear_off_hint.set(false);
+        let Some(slot) =
+            strip_drop_slot(self.tab_drag_hover.take(), drag.source_window, drag.tab_id)
+        else {
             cx.notify();
             return;
         };
-        if let Some(from) = self.ws.tab_index_by_id(id)
-            && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
-        {
-            self.move_tab_to(from, to, window, cx);
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
+        let here = window.window_handle().window_id();
+        if drag.source_window == here {
+            if let Some(from) = self.ws.tab_index_by_id(drag.tab_id)
+                && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
+            {
+                self.move_tab_to(from, to, window, cx);
+            }
+        } else {
+            let tab_id = drag.tab_id;
+            let src = drag.source_window;
+            cx.defer(move |cx| {
+                crate::window_hub::transfer_tab_to_window(src, tab_id, here, Some(slot), None, cx);
+            });
         }
         cx.notify();
     }
 
-    /// A dragged tab was released over the terminal dock area: dock it only if the active hover is
-    /// a dock target for this tab.
-    fn drop_on_dock(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((pane, dir)) = dock_drop_target(self.tab_drag_hover.take(), id) else {
+    /// A dragged tab was released over the terminal dock area: dock it within this window or
+    /// transfer and dock it from another window when the active hover is a dock target for it.
+    fn drop_on_dock(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab_drag = None;
+        self.tab_tear_off_hint.set(false);
+        let Some((pane, dir)) =
+            dock_drop_target(self.tab_drag_hover.take(), drag.source_window, drag.tab_id)
+        else {
             cx.notify();
             return;
         };
-        self.dock_tab_onto(id, pane, dir, window, cx);
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
+        let here = window.window_handle().window_id();
+        if drag.source_window == here {
+            self.dock_tab_onto(drag.tab_id, pane, dir, window, cx);
+        } else {
+            let tab_id = drag.tab_id;
+            let src = drag.source_window;
+            cx.defer(move |cx| {
+                crate::window_hub::transfer_tab_to_window(
+                    src,
+                    tab_id,
+                    here,
+                    None,
+                    Some((pane, dir)),
+                    cx,
+                );
+            });
+        }
         cx.notify();
     }
 
@@ -332,9 +524,8 @@ impl Root {
             .pane(pane)
             .map(|p| p.title.clone())
             .unwrap_or_else(|| "Shell".into());
-        let id = self.next_id;
+        let id = panes::alloc_tab_id();
         if self.ws.detach_pane_to_new_tab(pane, id, title).is_some() {
-            self.next_id += 1;
             self.finish_pane_move(window, cx);
         }
         cx.notify();
@@ -378,34 +569,69 @@ impl Root {
 
     /// The strip a pane gets above it once its tab is split, for every pane: what a dock or pane
     /// split must leave room for (`ui/mark_bar.rs`).
-    fn dock_headers(&self, _cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
+    pub(super) fn dock_headers(&self, _cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
         self.ws
             .panes()
-            .map(|(id, _)| (id, crate::ui::mark_bar::PANE_HEADER_HEIGHT))
+            .map(|(id, _)| (id, crate::ui::mark_bar::header_height(true)))
             .collect()
     }
 
-    /// Would docking the tab `id` on that side of `pane` be accepted (the overlay shows a refused
-    /// side as not allowed)?
+    /// Header heights that each pane of `tab_id` will need once docked into a multi-pane split.
+    pub(crate) fn tab_dock_headers(
+        &self,
+        tab_id: u64,
+        _cx: &gpui::App,
+    ) -> std::collections::HashMap<PaneId, f32> {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return std::collections::HashMap::new();
+        };
+        self.ws.tabs[idx]
+            .all_panes()
+            .into_iter()
+            .map(|id| (id, crate::ui::mark_bar::header_height(true)))
+            .collect()
+    }
+
+    /// Would docking the dragged tab on that side of `pane` be accepted (the overlay shows a
+    /// refused side as not allowed)?
     fn dock_allowed(
         &self,
-        id: u64,
+        drag: &TabDrag,
         pane: PaneId,
         dir: Dir,
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        let heads = self.dock_headers(cx);
-        let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
-        self.ws
-            .dock_refusal(id, pane, dir, self.tile_box(window), &header)
-            .is_none()
+        if drag.source_window == window.window_handle().window_id() {
+            let heads = self.dock_headers(cx);
+            let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+            self.ws
+                .dock_refusal(drag.tab_id, pane, dir, self.tile_box(window), &header)
+                .is_none()
+        } else {
+            let Some((src_layout, src_headers)) =
+                crate::window_hub::tab_layout_and_headers_in_window(
+                    drag.source_window,
+                    drag.tab_id,
+                    cx,
+                )
+            else {
+                return false;
+            };
+            self.can_accept_transferred_tab(
+                &src_layout,
+                &src_headers,
+                Some((pane, dir)),
+                window,
+                cx,
+            )
+        }
     }
 
     /// Move all panes of the tab `id` into the shown tab as a split on the `dir` side of `pane`.
     /// A zoomed target is unzoomed (by the move); with no room nothing changes and a toast says
     /// so. Sessions are not touched: only the layout moves, then every pane gets its new size.
-    fn dock_tab_onto(
+    pub(super) fn dock_tab_onto(
         &mut self,
         id: u64,
         pane: PaneId,
@@ -426,6 +652,7 @@ impl Root {
                 // theme): the window and every pane follow the panes it has now, as on a tab switch.
                 self.apply_to_panes(window, cx);
                 self.refresh_titles(window, cx);
+                self.schedule_session_save(cx);
             }
             Docked::NoRoom => self.toast(
                 ToastLevel::Info,
@@ -449,6 +676,7 @@ impl Root {
         if self.ws.move_tab(from, to) {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -515,6 +743,7 @@ impl Root {
         let name = crate::tab_label::name_to_store(answer, &auto);
         if self.ws.set_tab_name(tab_id, name) {
             self.refresh_titles(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -531,20 +760,40 @@ impl Root {
         }
     }
 
-    fn open_tab_menu(
+    fn tab_menu_caps(&self, idx: usize, cx: &gpui::App) -> (bool, bool) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return (false, false);
+        };
+        let Some(ps) = self.ws.pane(t.active) else {
+            return (false, false);
+        };
+        let can_reconnect = matches!(ps.view, Pane::Ssh(_) | Pane::Stream(_));
+        let can_duplicate = match &ps.view {
+            Pane::Local(_) => true,
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                !ps.private && !ps.is_edited(cx) && ps.bookmark_id.is_some()
+            }
+            Pane::Ssh(_) | Pane::Stream(_) => {
+                !ps.private
+                    && !ps.is_edited(cx)
+                    && (ps.bookmark_id.is_some() || ps.quick_text.is_some())
+            }
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+        };
+        (can_reconnect, can_duplicate)
+    }
+
+    fn show_tab_popup(
         &mut self,
-        tab_id: u64,
+        kind: TabMenuKind,
+        items: Vec<MenuItem>,
         at: Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_state(window, cx).blocks_content() {
+        if items.is_empty() || self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
-            return;
-        };
-        let items = menu_items(idx, self.ws.tabs.len());
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
@@ -565,17 +814,87 @@ impl Root {
             }
             this.sync_focus(window, cx);
             if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.tab_menu_chosen(id, open.tab_id, window, cx);
+                this.tab_popup_chosen(id, open.kind, open.at, window, cx);
             }
             cx.notify();
         });
         self.active_menu = Some(ActiveMenu::Tab(TabMenu {
-            tab_id,
+            kind,
+            at,
             menu,
             _sub: sub,
         }));
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    fn open_tab_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let other_windows =
+            crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
+        let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
+        let items = menu_items(
+            idx,
+            self.ws.tabs.len(),
+            other_windows,
+            can_reconnect,
+            can_duplicate,
+            &self.keymap,
+        );
+        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+    }
+
+    fn open_move_to_window_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let others = crate::window_hub::other_windows(window.window_handle().window_id(), cx);
+        if others.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "There are no other open windows to move this tab to.".into(),
+                cx,
+            );
+            return;
+        }
+        let items: Vec<MenuItem> = others
+            .iter()
+            .map(|w| {
+                MenuItem::new(
+                    format!("win:{}", w.id.as_u64()),
+                    crate::window_hub::format_window_label(w),
+                )
+            })
+            .collect();
+        self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+    }
+
+    pub(super) fn open_tab_picker(
+        &mut self,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
+            return;
+        }
+        let specs = self.tab_specs(cx);
+        let items = crate::ui::tabs::tab_picker_items(&specs, self.ws.active);
+        self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }
 
     /// Close the menu without an answer when what it was for is gone: the window lost focus, a
@@ -584,10 +903,14 @@ impl Root {
         let Some(ActiveMenu::Tab(open)) = &self.active_menu else {
             return;
         };
+        let missing = match open.kind {
+            TabMenuKind::Tab(tab_id) => self.ws.tab_index_by_id(tab_id).is_none(),
+            TabMenuKind::Picker => self.ws.tabs.is_empty(),
+        };
         let stale = !window.is_window_active()
             || self.palette_view.is_some()
             || !self.modals.is_empty()
-            || self.ws.tab_index_by_id(open.tab_id).is_none();
+            || missing;
         if stale {
             self.active_menu = None;
             let this = cx.entity();
@@ -601,13 +924,40 @@ impl Root {
         }
     }
 
+    fn tab_popup_chosen(
+        &mut self,
+        id: &str,
+        kind: TabMenuKind,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            TabMenuKind::Picker => {
+                if let Some(tab_id) = id
+                    .strip_prefix("pick_tab:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && let Some(idx) = self.ws.tab_index_by_id(tab_id)
+                {
+                    self.select(idx, window, cx);
+                    self.tab_reveal = TAB_REVEAL_FRAMES;
+                }
+            }
+            TabMenuKind::Tab(tab_id) => self.tab_menu_chosen(id, tab_id, at, window, cx),
+        }
+    }
+
     fn tab_menu_chosen(
         &mut self,
         id: &str,
         tab_id: u64,
+        at: Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            return;
+        }
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
@@ -617,6 +967,8 @@ impl Root {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
+            "move_new_window" => self.tear_off_tab_by_id(tab_id, window, cx),
+            "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
             "arrange_columns" => self.arrange_tab(idx, ArrangeMode::EvenColumns, window, cx),
             "arrange_rows" => self.arrange_tab(idx, ArrangeMode::EvenRows, window, cx),
             "arrange_grid" => self.arrange_tab(idx, ArrangeMode::Grid, window, cx),
@@ -624,10 +976,480 @@ impl Root {
             "arrange_cascade" => self.arrange_tab(idx, ArrangeMode::Cascade, window, cx),
             "arrange_tile" => self.arrange_tab(idx, ArrangeMode::Tile, window, cx),
             "rename" => self.rename_tab_prompt(idx, window, cx),
+            "save_layout" => self.save_tab_as_layout(Some(idx), window, cx),
+            "duplicate" => self.duplicate_tab(idx, window, cx),
+            "reconnect" => self.reconnect_tab(idx, window, cx),
             "close" => self.request_close_tab(idx, window, cx),
+            "close_others" => {
+                let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+                let targets = other_tab_ids(&ids, tab_id);
+                self.request_close_tabs(tab_id, targets, "Close other tabs", window, cx);
+            }
+            "close_right" => {
+                let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+                let targets = right_tab_ids(&ids, tab_id);
+                self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
+            }
+            other => {
+                if let Some(raw) = other
+                    .strip_prefix("win:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && let Some(dest) =
+                        crate::window_hub::other_windows(window.window_handle().window_id(), cx)
+                            .into_iter()
+                            .find(|w| w.id.as_u64() == raw)
+                {
+                    let src = window.window_handle().window_id();
+                    let dest_id = dest.id;
+                    cx.defer(move |cx| {
+                        crate::window_hub::transfer_tab_to_window(
+                            src, tab_id, dest_id, None, None, cx,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    /// Re-probe shells in the background when empty or past [`SHELL_REFRESH_TTL`].
+    pub(super) fn ensure_shells_fresh(&mut self, cx: &mut Context<Self>) {
+        let stale = self.discovered_shells.is_empty()
+            || self
+                .shells_refreshed_at
+                .is_none_or(|t| t.elapsed() >= SHELL_REFRESH_TTL);
+        if stale {
+            self.refresh_shells(cx);
+        }
+    }
+
+    /// Discover available shells off the UI thread (once at startup, and on menu/palette open when stale).
+    pub(super) fn refresh_shells(&mut self, cx: &mut Context<Self>) {
+        if self.shells_discovering {
+            return;
+        }
+        self.shells_discovering = true;
+        self.shells_gen = self.shells_gen.wrapping_add(1);
+        let generation = self.shells_gen;
+        app::bg(
+            cx,
+            nekoterm_core::shell::discover,
+            move |this, profiles, cx| {
+                if generation != this.shells_gen {
+                    return;
+                }
+                this.apply_discovered_shells(profiles, cx);
+            },
+        );
+    }
+
+    pub(super) fn apply_discovered_shells(
+        &mut self,
+        profiles: Vec<nekoterm_core::shell::ShellProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shells_discovering = false;
+        self.shells_refreshed_at = Some(std::time::Instant::now());
+        self.discovered_shells = profiles.clone();
+        if let Some((p, _)) = &self.palette_view {
+            p.update(cx, |p, cx| p.set_shells(profiles.clone(), cx));
+        }
+        let layouts = self.layouts.clone();
+        if let Some(ActiveMenu::Shell(sm)) = &mut self.active_menu {
+            let qc_tip = self.keymap.label(&Action::QuickConnect);
+            let new_plan = crate::shell_picker::build_menu(&profiles, qc_tip.as_deref());
+            if sm.plan != new_plan {
+                let mut items = new_plan.items.clone();
+                append_layout_items(&mut items, &layouts);
+                sm.plan = new_plan;
+                sm.menu.update(cx, |m, cx| m.set_items(items, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the new-tab shell picker menu at `at`, never blocking the UI thread.
+    /// If the menu is already open (or was just dismissed by clicking the `▾` toggle), closes it
+    /// instead of re-opening.
+    pub(super) fn open_shell_menu(
+        &mut self,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
+            self.active_menu = None;
+            self.intent = Some(Intent::ActivePane);
+            self.sync_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some((when, pos)) = self.shell_menu_dismissed.take()
+            && when.elapsed() < std::time::Duration::from_millis(500)
+            && (pos.x - at.x).abs() <= px(24.0)
+            && (pos.y - at.y).abs() <= px(32.0)
+        {
+            return;
+        }
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        self.ensure_shells_fresh(cx);
+        let fallback;
+        let profiles = if self.discovered_shells.is_empty() {
+            fallback = vec![nekoterm_core::shell::default_profile()];
+            &fallback[..]
+        } else {
+            &self.discovered_shells[..]
+        };
+        let qc_tip = self.keymap.label(&Action::QuickConnect);
+        let plan = crate::shell_picker::build_menu(profiles, qc_tip.as_deref());
+        let mut items = plan.items.clone();
+        append_layout_items(&mut items, &self.layouts);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let open = match this.active_menu.take() {
+                Some(ActiveMenu::Shell(open)) => Some(open),
+                other => {
+                    this.active_menu = other;
+                    None
+                }
+            };
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    if let Some(pos) = m.read(cx).dismissed_outside_at() {
+                        this.shell_menu_dismissed = Some((std::time::Instant::now(), pos));
+                    }
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
+                this.intent = Some(Intent::ActivePane);
+            }
+            this.sync_focus(window, cx);
+            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
+                this.shell_menu_chosen(id, &open.plan, window, cx);
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::Shell(ShellMenu {
+            plan,
+            menu,
+            _sub: sub,
+        }));
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn check_shell_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
+            return;
+        }
+        let stale =
+            !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty();
+        if stale {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
+    }
+
+    fn shell_menu_chosen(
+        &mut self,
+        id: &str,
+        plan: &crate::shell_picker::ShellMenuPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == crate::shell_picker::QUICK_CONNECT_ID {
+            self.open_quick_connect(None, window, cx);
+            return;
+        }
+        if id == "save_current" {
+            self.save_tab_as_layout(None, window, cx);
+            return;
+        }
+        if let Some(layout_id) = id.strip_prefix("layout:") {
+            self.open_layout_by_id(layout_id.to_string(), window, cx);
+            return;
+        }
+        if let Some(profile) = crate::shell_picker::chosen_profile(plan, id) {
+            self.new_local_tab_with_profile(profile, window, cx);
+        }
+    }
+
+    fn duplicate_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return;
+        };
+        let Some(ps) = self.ws.pane(t.active) else {
+            return;
+        };
+        let bookmark_id = ps.bookmark_id.clone();
+        let quick_text = ps.quick_text.clone();
+        let private = ps.private;
+        let edited = ps.is_edited(cx);
+        match &ps.view {
+            Pane::Local(v) => {
+                if let Some(bm) = bookmark_id {
+                    self.connect_bookmark(bm, Dest::NewTab, window, cx);
+                } else {
+                    let start_dir = if crate::shell_ui::new_in_cwd(&self.settings) {
+                        v.read(cx).start_dir().map(|d| d.into_path())
+                    } else {
+                        None
+                    };
+                    self.new_local_with(
+                        None,
+                        None,
+                        Layers::default(),
+                        None,
+                        None,
+                        start_dir,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                if !private
+                    && !edited
+                    && let Some(bm) = bookmark_id
+                {
+                    self.connect_bookmark(bm, Dest::Files(Placement::NewTab), window, cx);
+                }
+            }
+            Pane::Ssh(_) | Pane::Stream(_) if !private && !edited => {
+                if let Some(bm) = bookmark_id {
+                    self.connect_bookmark(bm, Dest::NewTab, window, cx);
+                } else if let Some(qt) = quick_text
+                    && let Err(r) = self.connect_quick_text(&qt, false, false, window, cx)
+                {
+                    self.toast(ToastLevel::Warning, r.message, cx);
+                }
+            }
             _ => {}
         }
     }
+
+    fn reconnect_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return;
+        };
+        self.reconnect_pane(t.active, window, cx);
+    }
+
+    pub(super) fn reconnect_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
+        if !matches!(
+            ps.view,
+            Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_)
+        ) {
+            return;
+        }
+        let title = ps.title.clone();
+        let (is_files_pane, files_failed_or_ended, term_live) = match &ps.view {
+            Pane::Ssh(v) => {
+                let s = v.read(cx);
+                (
+                    s.is_files_pane(),
+                    s.is_failed_or_ended(),
+                    ps.view.is_live(cx),
+                )
+            }
+            Pane::Stream(_) | Pane::RemoteDesktop(_) => (false, true, ps.view.is_live(cx)),
+            Pane::Local(_) | Pane::Notice(_) => return,
+        };
+        let transfers = self.transfers_note(&[pane], cx);
+        let needs_confirm = pane_needs_reconnect_confirm(
+            is_files_pane,
+            files_failed_or_ended,
+            term_live,
+            transfers.is_some(),
+        );
+        if needs_confirm {
+            let live = if is_files_pane {
+                !files_failed_or_ended
+            } else {
+                term_live
+            };
+            let message = reconnect_confirm_message(&title, live, transfers.as_deref())
+                .unwrap_or_else(|| format!("\"{title}\": Reconnecting ends the current session."));
+            let this = cx.entity();
+            let spec = app::ConfirmSpec {
+                title: "Reconnect?".into(),
+                message,
+                confirm_label: "Reconnect".into(),
+                danger: true,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: Vec::new(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| r.connect_pane_again(pane, false, window, cx))
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.connect_pane_again(pane, false, window, cx);
+        }
+    }
+
+    pub(super) fn request_close_tabs(
+        &mut self,
+        keep_tab_id: u64,
+        tab_ids: Vec<u64>,
+        confirm_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.tab_index_by_id(keep_tab_id).is_none() {
+            return;
+        }
+        let mut existing = 0usize;
+        let mut all_panes = Vec::new();
+        let mut live = Vec::new();
+        for &tid in &tab_ids {
+            if tid == keep_tab_id {
+                continue;
+            }
+            let Some(idx) = self.ws.tab_index_by_id(tid) else {
+                continue;
+            };
+            existing += 1;
+            all_panes.extend(self.ws.tabs[idx].all_panes());
+            for (_, p) in self.ws.panes_of(idx) {
+                if p.view.needs_close_question(cx) {
+                    live.push(p.title.clone());
+                }
+            }
+        }
+        if existing == 0 {
+            return;
+        }
+        let transfers = self.transfers_note(&all_panes, cx);
+        if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
+            let this = cx.entity();
+            let noun = if existing == 1 { "tab" } else { "tabs" };
+            let mut message = if live.is_empty() {
+                format!("Closing {existing} {noun}.")
+            } else if live.len() == 1 {
+                format!("Closing {existing} {noun}; 1 session is still running. Closing ends it.")
+            } else {
+                format!(
+                    "Closing {existing} {noun}; {} sessions are still running. Closing ends them.",
+                    live.len()
+                )
+            };
+            if let Some(note) = &transfers {
+                message = format!("{message} {note}");
+            }
+            let spec = app::ConfirmSpec {
+                title: format!("Close {existing} {noun}?"),
+                message,
+                confirm_label: confirm_label.into(),
+                danger: true,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: live
+                    .into_iter()
+                    .take(8)
+                    .map(|t| crate::binding_trust::DetailLine {
+                        label: "Running".into(),
+                        text: t,
+                        danger: false,
+                    })
+                    .collect(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| {
+                        r.close_tabs_by_id(keep_tab_id, &tab_ids, window, cx)
+                    })
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.close_tabs_by_id(keep_tab_id, &tab_ids, window, cx);
+        }
+    }
+
+    fn close_tabs_by_id(
+        &mut self,
+        keep_tab_id: u64,
+        tab_ids: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        if !can_batch_close(&current, keep_tab_id, tab_ids) {
+            self.toast(
+                ToastLevel::Info,
+                "That tab closed before confirmation; remaining tabs were kept.".into(),
+                cx,
+            );
+            return;
+        }
+        if let Some(keep_idx) = self.ws.tab_index_by_id(keep_tab_id)
+            && self.ws.active != keep_idx
+        {
+            self.select(keep_idx, window, cx);
+        }
+        for &tid in tab_ids.iter().rev() {
+            if tid != keep_tab_id
+                && let Some(i) = self.ws.tab_index_by_id(tid)
+            {
+                self.close_tab(i, window, cx);
+            }
+        }
+    }
+}
+
+pub(super) fn pane_needs_reconnect_confirm(
+    is_files_pane: bool,
+    files_failed_or_ended: bool,
+    term_live: bool,
+    has_transfers: bool,
+) -> bool {
+    let live = if is_files_pane {
+        !files_failed_or_ended
+    } else {
+        term_live
+    };
+    reconnect_asks(live) || has_transfers
+}
+
+pub(super) fn reconnect_confirm_message(
+    title: &str,
+    live: bool,
+    transfers_note: Option<&str>,
+) -> Option<String> {
+    match (live, transfers_note) {
+        (false, None) => None,
+        (true, None) => Some(format!(
+            "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
+        )),
+        (true, Some(note)) => Some(format!(
+            "\"{title}\" still has a running session. Reconnecting ends it and starts a new one. {note}"
+        )),
+        (false, Some(note)) => Some(format!("\"{title}\": {note}")),
+    }
+}
+
+pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets: &[u64]) -> bool {
+    current_tab_ids.contains(&keep_tab_id) && current_tab_ids.iter().any(|id| !targets.contains(id))
 }
 
 #[cfg(test)]
@@ -636,33 +1458,52 @@ mod tests {
 
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
-        let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let enabled = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
+        // [move_left, move_right, move_new_window, arrange_*(6), rename, duplicate, reconnect, save_layout, close, close_others, close_right]
         assert_eq!(
-            on(&menu_items(0, 3)),
-            [false, true, true, true, true, true, true, true, true, true]
+            enabled(&menu_items(0, 3, 0, true, true, &km)),
+            [
+                false, true, true, true, true, true, true, true, true, true, true, true, true,
+                true, true, true
+            ]
         );
         assert_eq!(
-            on(&menu_items(1, 3)),
-            [true, true, true, true, true, true, true, true, true, true]
+            enabled(&menu_items(1, 3, 0, false, true, &km)),
+            [
+                true, true, true, true, true, true, true, true, true, true, true, false, true,
+                true, true, true
+            ]
         );
         assert_eq!(
-            on(&menu_items(2, 3)),
-            [true, false, true, true, true, true, true, true, true, true]
+            enabled(&menu_items(2, 3, 0, true, false, &km)),
+            [
+                true, false, true, true, true, true, true, true, true, true, false, true, true,
+                true, true, false
+            ]
         );
         assert_eq!(
-            on(&menu_items(0, 1)),
-            [false, false, true, true, true, true, true, true, true, true]
+            enabled(&menu_items(0, 1, 0, false, true, &km)),
+            [
+                false, false, false, true, true, true, true, true, true, true, true, false, true,
+                true, false, false
+            ]
         );
     }
 
     #[test]
-    fn the_menu_offers_rename_before_close() {
-        let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
+    fn the_menu_lists_all_entries_in_expected_order() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let single_win: Vec<String> = menu_items(0, 2, 0, true, true, &km)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(
-            ids,
+            single_win,
             [
                 "move_left",
                 "move_right",
+                "move_new_window",
                 "arrange_columns",
                 "arrange_rows",
                 "arrange_grid",
@@ -670,29 +1511,283 @@ mod tests {
                 "arrange_cascade",
                 "arrange_tile",
                 "rename",
+                "duplicate",
+                "reconnect",
+                "save_layout",
                 "close",
+                "close_others",
+                "close_right",
+            ]
+        );
+
+        let multi_win: Vec<String> = menu_items(0, 2, 1, true, true, &km)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            multi_win,
+            [
+                "move_left",
+                "move_right",
+                "move_new_window",
+                "move_to_window",
+                "arrange_columns",
+                "arrange_rows",
+                "arrange_grid",
+                "arrange_main_stack",
+                "arrange_cascade",
+                "arrange_tile",
+                "rename",
+                "duplicate",
+                "reconnect",
+                "save_layout",
+                "close",
+                "close_others",
+                "close_right",
             ]
         );
     }
 
     #[test]
+    fn close_others_and_close_right_select_expected_tab_ids() {
+        let ids = [10, 20, 30, 40];
+        assert_eq!(other_tab_ids(&ids, 20), vec![10, 30, 40]);
+        assert_eq!(other_tab_ids(&[10], 10), Vec::<u64>::new());
+        assert_eq!(right_tab_ids(&ids, 20), vec![30, 40]);
+        assert_eq!(right_tab_ids(&ids, 40), Vec::<u64>::new());
+        assert_eq!(right_tab_ids(&ids, 99), Vec::<u64>::new());
+    }
+
+    #[test]
     fn drop_helpers_enforce_zone_and_tab_id() {
+        let w1 = WindowId::from(1);
+        let w2 = WindowId::from(2);
         let pane = PaneId::alloc();
-        let strip = Some(TabDragHover::Strip { tab_id: 7, slot: 2 });
+        let strip = Some(TabDragHover::Strip {
+            source_window: w1,
+            tab_id: 7,
+            slot: 2,
+        });
         let dock = Some(TabDragHover::Dock {
+            source_window: w1,
             tab_id: 7,
             pane,
             dir: Dir::Right,
             allowed: true,
         });
-        assert_eq!(strip_drop_slot(strip, 7), Some(2));
-        assert_eq!(strip_drop_slot(strip, 8), None);
-        assert_eq!(strip_drop_slot(dock, 7), None);
-        assert_eq!(strip_drop_slot(None, 7), None);
+        assert_eq!(strip_drop_slot(strip, w1, 7), Some(2));
+        assert_eq!(strip_drop_slot(strip, w2, 7), None);
+        assert_eq!(strip_drop_slot(strip, w1, 8), None);
+        assert_eq!(strip_drop_slot(dock, w1, 7), None);
+        assert_eq!(strip_drop_slot(None, w1, 7), None);
 
-        assert_eq!(dock_drop_target(dock, 7), Some((pane, Dir::Right)));
-        assert_eq!(dock_drop_target(dock, 8), None);
-        assert_eq!(dock_drop_target(strip, 7), None);
-        assert_eq!(dock_drop_target(None, 7), None);
+        assert_eq!(dock_drop_target(dock, w1, 7), Some((pane, Dir::Right)));
+        assert_eq!(dock_drop_target(dock, w2, 7), None);
+        assert_eq!(dock_drop_target(dock, w1, 8), None);
+        assert_eq!(dock_drop_target(strip, w1, 7), None);
+        assert_eq!(dock_drop_target(None, w1, 7), None);
+    }
+
+    #[test]
+    fn move_items_use_custom_keybindings_and_omit_when_unbound() {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("move_tab_left".to_string(), "ctrl-alt-h".to_string());
+        overrides.insert("move_tab_right".to_string(), "ctrl-alt-l".to_string());
+        let custom = Keymap::from_overrides(&overrides);
+        let items = menu_items(1, 3, 0, true, true, &custom);
+        assert_eq!(items[0].shortcut.as_deref(), Some("Ctrl+Alt+H"));
+        assert_eq!(items[1].shortcut.as_deref(), Some("Ctrl+Alt+L"));
+
+        let mut unbound_map = std::collections::BTreeMap::new();
+        unbound_map.insert("move_tab_left".to_string(), String::new());
+        unbound_map.insert("move_tab_right".to_string(), String::new());
+        let unbound = Keymap::from_overrides(&unbound_map);
+        let items = menu_items(1, 3, 0, true, true, &unbound);
+        assert_eq!(items[0].shortcut, None);
+        assert_eq!(items[1].shortcut, None);
+    }
+
+    #[test]
+    fn reconnect_confirm_covers_files_panes_and_transfers() {
+        assert!(pane_needs_reconnect_confirm(true, false, false, false));
+        assert!(pane_needs_reconnect_confirm(true, true, false, true));
+        assert!(pane_needs_reconnect_confirm(true, false, false, true));
+        assert!(!pane_needs_reconnect_confirm(true, true, false, false));
+
+        let msg_live = reconnect_confirm_message("files", true, Some("2 transfers running."))
+            .expect("live with transfers");
+        assert!(msg_live.contains("running session"));
+        assert!(msg_live.contains("2 transfers running."));
+
+        let msg_dead_transfers =
+            reconnect_confirm_message("files", false, Some("1 transfer running."))
+                .expect("disconnected with transfers");
+        assert!(msg_dead_transfers.contains("1 transfer running."));
+
+        assert_eq!(reconnect_confirm_message("files", false, None), None);
+    }
+
+    #[test]
+    fn batch_close_aborts_if_anchor_gone_or_all_tabs_would_close() {
+        assert!(can_batch_close(&[1, 2, 3], 1, &[2, 3]));
+        assert!(!can_batch_close(&[2, 3], 1, &[2, 3]));
+        assert!(!can_batch_close(&[1, 2], 1, &[1, 2]));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use nekoterm_core::shell::{ShellKind, ShellProfile};
+
+    #[gpui::test]
+    fn shell_menu_gates_terminal_clicks_on_open_and_restores_on_escape(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+
+        // Initially terminal accepts clicks.
+        assert!(vcx.read(crate::ui::focus::terminal_accepts_click));
+
+        // Open shell_menu via Action::NewTabWithShell.
+        root.update_in(vcx, |r, window, cx| {
+            r.run_action(Action::NewTabWithShell, window, cx);
+        });
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
+        assert!(
+            !vcx.read(crate::ui::focus::terminal_accepts_click),
+            "terminal_accepts_click must be false while shell_menu is open"
+        );
+
+        // Render so ContextMenu takes focus, then dismiss with Escape.
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
+        assert!(
+            vcx.read(crate::ui::focus::terminal_accepts_click),
+            "terminal_accepts_click must be true after Escape dismisses shell_menu"
+        );
+    }
+
+    #[gpui::test]
+    fn open_shell_menu_updates_when_discovery_results_arrive(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+
+        // Open shell menu while discovered_shells is empty (uses fallback profile).
+        root.update_in(vcx, |r, window, cx| {
+            r.shells_discovering = true;
+            r.open_shell_menu(gpui::point(gpui::px(200.0), gpui::px(30.0)), window, cx);
+        });
+        let initial_len = root.read_with(vcx, |r, _| match &r.active_menu {
+            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.len(),
+            _ => panic!("expected shell menu open"),
+        });
+        assert_eq!(initial_len, 1);
+
+        // Simulate background shell discovery arriving while the menu is still open.
+        let discovered = vec![
+            ShellProfile {
+                id: "shell".into(),
+                name: "zsh".into(),
+                exec: "/bin/zsh".into(),
+                args: vec![],
+                kind: ShellKind::Posix,
+            },
+            ShellProfile {
+                id: "unix:/opt/fish".into(),
+                name: "fish".into(),
+                exec: "/opt/fish".into(),
+                args: vec![],
+                kind: ShellKind::Posix,
+            },
+        ];
+        root.update(vcx, |r, cx| {
+            r.apply_discovered_shells(discovered, cx);
+        });
+        vcx.run_until_parked();
+
+        let ids: Vec<String> = root.read_with(vcx, |r, _| match &r.active_menu {
+            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.iter().map(|p| p.id.clone()).collect(),
+            _ => panic!("expected shell menu still open"),
+        });
+        assert_eq!(ids, vec!["shell", "unix:/opt/fish"]);
+    }
+
+    #[gpui::test]
+    fn clicking_chevron_while_shell_menu_is_open_closes_instead_of_reopening(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let chev = vcx
+            .debug_bounds("tab-new-menu")
+            .expect("tab-new-menu rendered");
+
+        // First click opens shell_menu.
+        vcx.simulate_mouse_move(chev.center(), None, gpui::Modifiers::default());
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
+
+        // Second click on chevron toggles it closed rather than reopening.
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
+
+        // Third click on chevron re-opens it.
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
     }
 }

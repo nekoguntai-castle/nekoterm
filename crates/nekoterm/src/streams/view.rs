@@ -54,6 +54,10 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 pub enum StreamEvent {
     /// A right click in the terminal opened its menu (the root draws and runs it).
     ContextMenu(crate::term_menu::MenuRequest),
+    /// The user `Ctrl/Cmd+Click`ed an HTTP(S) link in the terminal.
+    OpenLink(String),
+    /// The emulator emitted `TermEvent::Bell`.
+    Bell,
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -88,6 +92,8 @@ pub enum StreamEvent {
         title: String,
         body: String,
     },
+    /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
+    ScrollChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +190,8 @@ pub struct StreamView {
     /// Bounded opt-in auto-reconnect state and countdown task (Telnet only).
     auto_reconnect: crate::reconnect::AutoReconnect,
     _auto_reconnect_task: Option<gpui::Task<()>>,
+    /// The OS window whose focus-in subscription is currently registered.
+    bound_window: Option<gpui::WindowId>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -251,18 +259,25 @@ impl StreamView {
             answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            bound_window: None,
         };
-        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
-        let dialog = v.dialog_focus.clone();
-        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
-            this.banner_shown_again();
-        }));
+        v.rebind_window_subs(window, cx);
         let first = std::mem::take(&mut v.notices);
         for n in first {
             v.note(n, false, cx);
         }
         v.start(window, cx);
         v
+    }
+
+    /// Register focus-in listeners on `window` (and re-register if moved to a different OS window).
+    fn rebind_window_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bound_window = Some(window.window_handle().window_id());
+        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
+        let dialog = self.dialog_focus.clone();
+        self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
+            this.banner_shown_again();
+        }));
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
@@ -315,6 +330,7 @@ impl StreamView {
             answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
+            bound_window: None,
         }
     }
     pub fn is_ended(&self) -> bool {
@@ -333,6 +349,16 @@ impl StreamView {
     /// The host or port this tab is pointed at now, as a label.
     pub fn current_label(&self) -> String {
         self.plan.host()
+    }
+
+    /// Protocol label for display ("Telnet" or "Serial").
+    pub fn protocol_label(&self) -> &'static str {
+        self.plan.kind().label()
+    }
+
+    /// Destination string for display (host/port or serial port).
+    pub fn target_display(&self) -> String {
+        self.plan.target()
     }
 
     pub fn title(&self, cx: &App) -> String {
@@ -589,7 +615,12 @@ impl StreamView {
                 Flavour::Serial,
             ),
         };
-        let connected = match adapter::connected(pair.0, pair.1, flavour) {
+        let connected = match adapter::connected_with_detect(
+            pair.0,
+            pair.1,
+            flavour,
+            self.settings.inband_transfers,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.ended = Some(SessionEnd::Failed(e));
@@ -613,6 +644,8 @@ impl StreamView {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
                 ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
                 ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
+                ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
+                ViewEvent::Bell => cx.emit(StreamEvent::Bell),
                 ViewEvent::PasteRequested { text, hidden } => {
                     cx.emit(StreamEvent::PasteRequested {
                         text: text.clone(),
@@ -627,6 +660,7 @@ impl StreamView {
                     title: title.clone(),
                     body: body.clone(),
                 }),
+                ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
@@ -1885,7 +1919,10 @@ impl StreamView {
 }
 
 impl Render for StreamView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bound_window != Some(window.window_handle().window_id()) {
+            self.rebind_window_subs(window, cx);
+        }
         let pal = palette::current(cx);
         let t = self.theme.clone();
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);

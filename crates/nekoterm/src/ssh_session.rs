@@ -11,9 +11,10 @@ use nekoterm_core::ssh::{SharedSshLease, ShellOptions};
 pub async fn open_leased(
     lease: SharedSshLease,
     opts: &ShellOptions,
+    detect_inband: bool,
 ) -> Result<Connected, nekoterm_core::ssh::SshError> {
     let (shell, rx) = lease.into_open_shell(opts).await?;
     let (byte, events) = nekoterm_core::stream::adopt_ssh_shell(shell, rx);
-    adapter::connected(byte, events, Flavour::Ssh)
+    adapter::connected_with_detect(byte, events, Flavour::Ssh, detect_inband)
         .map_err(nekoterm_core::ssh::SshError::ConnectionLost)
 }

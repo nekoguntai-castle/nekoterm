@@ -164,6 +164,11 @@ pub fn local_hostname() -> String {
     os::hostname().unwrap_or_default()
 }
 
+/// Play the platform's system alert beep for an audible terminal bell when supported.
+pub fn bell() {
+    os::bell();
+}
+
 /// A directory the operating system says a local process is in. This is the only kind of
 /// directory the app starts a shell in (see the rule at the top of `shell_integration`): it is
 /// built here, from the OS, and never from text a terminal printed. A reported directory
@@ -204,11 +209,11 @@ pub struct Foreground {
     pub cwd: OsDir,
 }
 
-/// The foreground of the local shell `shell_pid`'s terminal, from the OS. Linux and Windows can tell
-/// (Windows: see `win_foreground`): `None` elsewhere (new tabs and splits then start in the default directory, and a
-/// reported directory is shown as it is). The caller makes sure the process is still the one
-/// it started (a pid can be reused after it ends). Reads `/proc`: cheap, and it never touches
-/// the directory it names.
+/// The foreground of the local shell `shell_pid`'s terminal, from the OS. Linux (`/proc`), macOS
+/// (`libproc`), and Windows (see `win_foreground`) can tell; `None` elsewhere (new tabs and splits
+/// then start in the default directory, and a reported directory is shown as it is). The caller
+/// makes sure the process is still the one it started (a pid can be reused after it ends). Cheap,
+/// and it never touches the directory it names.
 pub fn foreground(shell_pid: u32) -> Option<Foreground> {
     os::foreground(shell_pid)
 }
@@ -234,8 +239,9 @@ pub enum SessionProcs {
     Unknown,
 }
 
-/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and counts every live
-/// descendant of the shell, on any console (a GUI program, a `Start-Job` worker); elsewhere `Unknown`.
+/// See [`SessionProcs`]. Linux reads `/proc`; macOS queries `libproc` (`PROC_TTY_ONLY` /
+/// `proc_listchildpids`); Windows has no sessions and counts every live descendant of the shell, on
+/// any console (a GUI program, a `Start-Job` worker); elsewhere `Unknown`.
 pub fn session_procs(shell_pid: u32) -> SessionProcs {
     os::session_procs(shell_pid)
 }

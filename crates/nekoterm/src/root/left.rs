@@ -218,9 +218,9 @@ impl Root {
                     }
                 });
             },
-            |root: &mut Root, _, _| {
+            |root: &mut Root, _, cx| {
                 root.panel_pending_writes = root.panel_pending_writes.saturating_sub(1);
-                root.panel_written_gen = root.read_gen;
+                root.panel_written_gen = crate::window_hub::current_read_gen(cx);
             },
         );
     }
@@ -492,7 +492,8 @@ impl Root {
             quick_text: None,
             open_label: title,
             activity: Default::default(),
-            _sub: sub,
+            history_target: None,
+            _sub: Some(sub),
         };
         self.docks.push(Dock { id, host, state });
         cx.notify();
@@ -583,8 +584,16 @@ impl Root {
             }
             SshEvent::LeaveFiles => self.leave_dock(window, cx),
             SshEvent::FilesMenu(m) => self.open_files_menu(m.clone(), window, cx),
+            SshEvent::PortForwards => {
+                if let Some(v) = self.dock_view(id) {
+                    self.open_port_forwards_for(&v, window, cx);
+                }
+            }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
+            SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -795,9 +804,41 @@ impl Root {
         }
     }
 
-    /// A command of the toolbar, on the side it acts on.
-    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
-        match self.acting_side() {
+    /// Which docked file browser currently holds keyboard focus (`Local` or `Remote`), if any.
+    pub(super) fn focused_dock_side(&self, window: &Window, cx: &gpui::App) -> Option<Which> {
+        let (show_local, show_remote) = self.dock_shown_sides();
+        let in_local = show_local
+            && self.local.as_ref().is_some_and(|(l, _)| {
+                l.read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx))
+            });
+        if in_local {
+            return Some(Which::Local);
+        }
+        let in_remote = show_remote
+            && self.shown_remote(cx).is_some_and(|(_, f)| {
+                f.read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx))
+            });
+        if in_remote {
+            return Some(Which::Remote);
+        }
+        None
+    }
+
+    /// Run a command of the toolbar on a specific docked side.
+    pub(super) fn bar_act_on(
+        &mut self,
+        side: Which,
+        a: BarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match side {
             Which::Local => {
                 if let Some((l, _)) = &self.local {
                     let l = l.clone();
@@ -811,6 +852,11 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    /// A command of the toolbar, on the side it acts on.
+    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.bar_act_on(self.acting_side(), a, window, cx);
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
@@ -1078,8 +1124,20 @@ impl Root {
                 "Show hidden files"
             },
         ));
-        items.push(MenuItem::new("bar-filter", "Filter this folder").shortcut("Ctrl+F"));
-        items.push(MenuItem::new("bar-path", "Type a path").shortcut("Ctrl+L"));
+        items.push(MenuItem::new("bar-filter", "Filter this folder").shortcut(
+            if cfg!(target_os = "macos") {
+                "Cmd+F"
+            } else {
+                "Ctrl+F"
+            },
+        ));
+        items.push(MenuItem::new("bar-path", "Type a path").shortcut(
+            if cfg!(target_os = "macos") {
+                "Cmd+L"
+            } else {
+                "Ctrl+L"
+            },
+        ));
         if self.panel.side == FilesSide::Both {
             let item = match self.panel.arrange {
                 Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack local above remote"),

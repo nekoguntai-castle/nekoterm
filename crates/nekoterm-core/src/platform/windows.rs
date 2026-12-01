@@ -34,6 +34,13 @@ pub(super) fn system_locale() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(super) fn bell() {
+    // SAFETY: standard Win32 sound call with a constant flag and no pointers.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0);
+    }
+}
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }

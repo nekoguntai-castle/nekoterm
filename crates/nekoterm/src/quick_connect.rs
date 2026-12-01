@@ -14,9 +14,9 @@ use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented_fit};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
 pub enum QuickEvent {
@@ -26,6 +26,23 @@ pub enum QuickEvent {
         private: bool,
     },
     Cancel,
+}
+
+/// Turn a history entry (`[user@]host[:port]`, `telnet://...`, `serial:...`) into form fields
+/// so the user can inspect or adjust them before connecting.
+pub fn fields_from_suggestion(text: &str) -> Fields {
+    let t = text.trim();
+    if let Some(f) = quick_form::absorb(t, &Fields::default()) {
+        return f;
+    }
+    let (user, host, port) = nekoterm_core::ssh::parse_target(t);
+    Fields {
+        protocol: Protocol::Ssh,
+        host: if host.is_empty() { t.to_string() } else { host },
+        port: port.map(|p| p.to_string()).unwrap_or_default(),
+        user: user.unwrap_or_default(),
+        baud: String::new(),
+    }
 }
 
 /// History entries that start with (or contain) what was typed, most recent first, capped.
@@ -49,6 +66,101 @@ pub fn suggestions(history: &[String], typed: &str, max: usize) -> Vec<String> {
     starts
 }
 
+/// One autocomplete suggestion in Quick Connect: either a recent entry or an alias from
+/// `~/.ssh/config`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Suggestion {
+    History(String),
+    SshConfig {
+        /// Raw alias passed to quick-connect when selected.
+        alias: String,
+        /// Sanitized alias for display.
+        label: String,
+        /// Sanitized `user@hostname:port` hint.
+        detail: String,
+    },
+}
+
+impl Suggestion {
+    pub fn connect_text(&self) -> &str {
+        match self {
+            Suggestion::History(s) => s,
+            Suggestion::SshConfig { alias, .. } => alias,
+        }
+    }
+}
+
+fn history_matches_alias(entry: &str, alias: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.eq_ignore_ascii_case(alias) {
+        return true;
+    }
+    let stripped = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("SSH://"))
+        .unwrap_or(trimmed);
+    let (_, host, _) = nekoterm_core::ssh::parse_target(stripped);
+    !host.is_empty() && host.eq_ignore_ascii_case(alias)
+}
+
+/// Merge recent history suggestions with discovered `~/.ssh/config` hosts, capped at `max`.
+///
+/// - Recent history items appear first (exact behavior of [`suggestions`]).
+/// - `~/.ssh/config` hosts whose alias already appears in `history` are skipped.
+/// - Query filtering matches `alias`, `hostname`, or `user` (case-insensitive), ranking alias
+///   prefix matches before substring matches.
+/// - Selecting an SSH config item connects using its alias.
+pub fn merge_suggestions(
+    history: &[String],
+    ssh_hosts: &[nekoterm_core::ssh::HostSummary],
+    typed: &str,
+    max: usize,
+) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = suggestions(history, typed, max)
+        .into_iter()
+        .map(Suggestion::History)
+        .collect();
+    if out.len() >= max || ssh_hosts.is_empty() {
+        return out;
+    }
+    let t = typed.trim().to_lowercase();
+    let mut seen_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut starts: Vec<Suggestion> = Vec::new();
+    let mut contains: Vec<Suggestion> = Vec::new();
+
+    for h in ssh_hosts {
+        let alias_lower = h.alias.to_lowercase();
+        if alias_lower.is_empty() || !seen_aliases.insert(alias_lower.clone()) {
+            continue;
+        }
+        if history.iter().any(|e| history_matches_alias(e, &h.alias)) {
+            continue;
+        }
+        if alias_lower == t {
+            continue;
+        }
+        let host_lower = h.hostname.to_lowercase();
+        let user_lower = h.user.as_deref().unwrap_or("").to_lowercase();
+        let item = Suggestion::SshConfig {
+            alias: h.alias.clone(),
+            label: crate::ui::display::title_text(&h.alias, "(unnamed)"),
+            detail: crate::ssh_import::format_endpoint(&h.hostname, h.user.as_deref(), h.port),
+        };
+        if t.is_empty() || alias_lower.starts_with(&t) {
+            starts.push(item);
+        } else if alias_lower.contains(&t) || host_lower.contains(&t) || user_lower.contains(&t) {
+            contains.push(item);
+        }
+    }
+    for s in starts.into_iter().chain(contains) {
+        if out.len() >= max {
+            break;
+        }
+        out.push(s);
+    }
+    out
+}
+
 pub struct QuickConnect {
     /// The layer's focus handle (`focus_handle`): focus anywhere inside the bar is "inside". When
     /// it is given focus itself it passes it to the address field.
@@ -60,7 +172,8 @@ pub struct QuickConnect {
     protocol: Protocol,
     private: bool,
     history: Vec<String>,
-    shown: Vec<String>,
+    ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
+    shown: Vec<Suggestion>,
     selected: Option<usize>,
     error: Option<String>,
     _subs: Vec<Subscription>,
@@ -128,13 +241,27 @@ impl QuickConnect {
             protocol: Protocol::Ssh,
             private: false,
             history: Vec::new(),
+            ssh_hosts: Vec::new(),
             shown: Vec::new(),
             selected: None,
             error: None,
             _subs: subs,
         };
         q.load_history(cx);
+        q.load_ssh_hosts(cx);
         q
+    }
+
+    fn refresh_suggestions(&mut self, cx: &mut gpui::App) {
+        let prev = self.selected.and_then(|i| self.shown.get(i).cloned());
+        let typed = self.host.read(cx).text().to_string();
+        let hosts = if self.protocol == Protocol::Ssh {
+            &self.ssh_hosts[..]
+        } else {
+            &[]
+        };
+        self.shown = merge_suggestions(&self.history, hosts, &typed, 6);
+        self.selected = prev.and_then(|p| self.shown.iter().position(|s| *s == p));
     }
 
     /// What was typed in the address field: suggestions, and the protocol follows a typed
@@ -143,8 +270,7 @@ impl QuickConnect {
         if let Some(f) = quick_form::absorb(typed, &self.fields(cx)) {
             self.apply(&f, cx);
         }
-        let typed = self.host.read(cx).text().to_string();
-        self.shown = suggestions(&self.history, &typed, 6);
+        self.refresh_suggestions(cx);
         self.selected = None;
     }
 
@@ -170,6 +296,7 @@ impl QuickConnect {
     }
 
     fn set_protocol(&mut self, p: Protocol, cx: &mut Context<Self>) {
+        self.selected = None;
         let old = self.protocol;
         self.protocol = p;
         self.selected = None;
@@ -187,6 +314,7 @@ impl QuickConnect {
         self.host.update(cx, |t, cx| t.set_placeholder(hint, cx));
         let dp = p.default_port().map(|p| p.to_string()).unwrap_or_default();
         self.port.update(cx, |t, cx| t.set_placeholder(dp, cx));
+        self.refresh_suggestions(cx);
         cx.notify();
     }
 
@@ -212,9 +340,23 @@ impl QuickConnect {
             },
             |this, h, cx| {
                 this.history = h.unwrap_or_default();
-                let typed = this.host.read(cx).text().to_string();
-                this.shown = suggestions(&this.history, &typed, 6);
-                this.selected = None;
+                this.refresh_suggestions(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn load_ssh_hosts(&mut self, cx: &mut Context<Self>) {
+        app::bg(
+            cx,
+            || {
+                nekoterm_core::ssh::SshConfig::load_default_cached()
+                    .map(|c| c.list_hosts())
+                    .unwrap_or_default()
+            },
+            |this, hosts, cx| {
+                this.ssh_hosts = hosts;
+                this.refresh_suggestions(cx);
                 cx.notify();
             },
         );
@@ -233,8 +375,19 @@ impl QuickConnect {
             Some(f) => self.apply(&f, cx),
             None => self.host.update(cx, |f, cx| f.set_text(t, cx)),
         }
-        let typed = self.host.read(cx).text().to_string();
-        self.shown = suggestions(&self.history, &typed, 6);
+        self.refresh_suggestions(cx);
+        self.selected = None;
+        cx.notify();
+    }
+
+    /// Populate all form fields from a history suggestion without connecting.
+    fn fill_suggestion(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let f = fields_from_suggestion(text);
+        self.apply(&f, cx);
+        self.error = None;
+        self.refresh_suggestions(cx);
+        self.selected = None;
+        self.host.update(cx, |t, _| t.focus(window));
         cx.notify();
     }
 
@@ -243,7 +396,7 @@ impl QuickConnect {
         let private = self.private;
         if let Some(s) = self.selected.and_then(|i| self.shown.get(i)) {
             cx.emit(QuickEvent::Connect {
-                text: s.clone(),
+                text: s.connect_text().to_string(),
                 private,
             });
             return;
@@ -389,44 +542,135 @@ impl Render for QuickConnect {
                             .child("Quick connect"),
                     )
                     .child(div().flex_1().child(self.host.clone()))
-                    .child(button(
-                        "qc-save",
-                        "Save as bookmark",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| {
-                            let f = this.fields(cx);
-                            if f.host.trim().is_empty() {
-                                return;
-                            }
-                            match quick_form::compose(&f) {
-                                Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
-                                Err(e) => this.compose_failed(e, cx),
-                            }
-                        }),
-                    )),
+                    .child(
+                        button(
+                            "qc-save",
+                            "Save as bookmark",
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                            cx.listener(|this, _e, _w, cx| {
+                                let f = this.fields(cx);
+                                if f.host.trim().is_empty() {
+                                    return;
+                                }
+                                match quick_form::compose(&f) {
+                                    Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
+                                    Err(e) => this.compose_failed(e, cx),
+                                }
+                            }),
+                        )
+                        .debug_selector(|| "qc-save".to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("qc-close")
+                            .debug_selector(|| "qc-close".to_string())
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_color(hsla(p.text_dim))
+                            .hover({
+                                let (hover, text) = (p.hover, p.text);
+                                move |s| s.bg(hsla(hover)).text_color(hsla(text))
+                            })
+                            .tooltip(crate::ui::tooltip::tooltip("Close (Esc)", p))
+                            .child("\u{00d7}")
+                            .on_click(cx.listener(|_this, _e, _w, cx| cx.emit(QuickEvent::Cancel))),
+                    ),
             )
             .child(options);
         for (i, s) in self.shown.iter().enumerate() {
             let sel = self.selected == Some(i);
-            let text = s.clone();
-            col = col.child(
+            let connect_text = s.connect_text().to_string();
+            let fill_text = connect_text.clone();
+            let fill_hover = p.hover;
+            let fill_text_color = p.text;
+            let mut row = div()
+                .id(("qc-suggest", i))
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .bg(hsla(if sel { p.selected } else { p.raised }))
+                .text_color(hsla(if sel { p.selected_text } else { p.text_dim }));
+            match s {
+                Suggestion::History(text) => {
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(crate::ui::display::display_text(text, 80)),
+                    );
+                }
+                Suggestion::SshConfig { label, detail, .. } => {
+                    row = row
+                        .child(
+                            div()
+                                .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(hsla(p.border))
+                                .text_size(px(10.0))
+                                .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                                .child("ssh_config"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .child(detail.clone()),
+                        );
+                }
+            }
+            row = row.child(
                 div()
-                    .id(("qc-suggest", i))
-                    .px(px(8.0))
-                    .py(px(2.0))
+                    .id(("qc-suggest-fill", i))
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(1.0))
                     .rounded(px(3.0))
-                    .cursor_pointer()
-                    .bg(hsla(if sel { p.selected } else { p.raised }))
+                    .text_size(px(11.0))
                     .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
-                    .child(s.clone())
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        cx.emit(QuickEvent::Connect {
-                            text: text.clone(),
-                            private: this.private,
-                        })
+                    .hover(move |st| st.bg(hsla(fill_hover)).text_color(hsla(fill_text_color)))
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Populate fields without connecting (or Shift+click)",
+                        p,
+                    ))
+                    .child("Fill")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _e: &ClickEvent, w, cx| {
+                        cx.stop_propagation();
+                        this.fill_suggestion(&fill_text, w, cx);
                     })),
+            );
+            col = col.child(
+                row.on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                    if ev.modifiers().shift {
+                        this.fill_suggestion(&connect_text, w, cx);
+                    } else {
+                        cx.emit(QuickEvent::Connect {
+                            text: connect_text.clone(),
+                            private: this.private,
+                        });
+                    }
+                })),
             );
         }
         if let Some(e) = &self.error {
@@ -471,5 +715,171 @@ mod tests {
         assert!(suggestions(&h(), "WEB-STAGING", 6).is_empty());
         assert_eq!(suggestions(&h(), "ROOT", 6), vec!["root@10.0.0.5"]);
         assert!(suggestions(&h(), "zzz", 6).is_empty());
+    }
+
+    #[test]
+    fn fields_from_suggestion_parses_ssh_telnet_and_serial_targets() {
+        assert_eq!(
+            fields_from_suggestion("deploy@app.example.com:2222"),
+            Fields {
+                protocol: Protocol::Ssh,
+                host: "app.example.com".into(),
+                port: "2222".into(),
+                user: "deploy".into(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("web-staging"),
+            Fields {
+                protocol: Protocol::Ssh,
+                host: "web-staging".into(),
+                port: String::new(),
+                user: String::new(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("telnet://switch.local:2323"),
+            Fields {
+                protocol: Protocol::Telnet,
+                host: "switch.local".into(),
+                port: "2323".into(),
+                user: String::new(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("serial:/dev/ttyUSB0?baud=115200"),
+            Fields {
+                protocol: Protocol::Serial,
+                host: "/dev/ttyUSB0".into(),
+                port: String::new(),
+                user: String::new(),
+                baud: "115200".into(),
+            }
+        );
+    }
+
+    fn ssh_host(
+        alias: &str,
+        hostname: &str,
+        user: Option<&str>,
+        port: u16,
+    ) -> nekoterm_core::ssh::HostSummary {
+        nekoterm_core::ssh::HostSummary {
+            alias: alias.into(),
+            hostname: hostname.into(),
+            user: user.map(str::to_string),
+            port,
+            identity_files: Vec::new(),
+            proxy_jump: None,
+            proxy_command: None,
+            jumps: Vec::new(),
+            forward_x11: false,
+            forward_x11_trusted: false,
+            source: std::path::PathBuf::from("config"),
+            line: 1,
+        }
+    }
+
+    #[test]
+    fn ssh_config_suggestions_merge_dedup_and_match_alias_host_and_user() {
+        let hist = vec!["alice@web-prod".to_string(), "db-staging".to_string()];
+        let hosts = vec![
+            ssh_host("web-prod", "10.0.0.10", Some("alice"), 22),
+            ssh_host("db-staging", "10.0.0.20", Some("pg"), 5432),
+            ssh_host("bastion", "gw.example.com", Some("ops"), 2222),
+            ssh_host("analytics", "10.0.9.8", Some("dataeng"), 22),
+        ];
+
+        // Deduplicates web-prod and db-staging already in history.
+        let all = merge_suggestions(&hist, &hosts, "", 6);
+        let texts: Vec<&str> = all.iter().map(Suggestion::connect_text).collect();
+        assert_eq!(
+            texts,
+            vec!["alice@web-prod", "db-staging", "bastion", "analytics"]
+        );
+        assert!(matches!(
+            &all[2],
+            Suggestion::SshConfig { alias, detail, .. }
+                if alias == "bastion" && detail == "ops@gw.example.com:2222"
+        ));
+
+        // Matches by hostname ("gw.example") and connects with the alias ("bastion").
+        let by_host = merge_suggestions(&hist, &hosts, "gw.example", 6);
+        assert_eq!(by_host.len(), 1);
+        assert_eq!(by_host[0].connect_text(), "bastion");
+
+        // Matches by user ("dataeng") and connects with the alias ("analytics").
+        let by_user = merge_suggestions(&hist, &hosts, "DATAENG", 6);
+        assert_eq!(by_user.len(), 1);
+        assert_eq!(by_user[0].connect_text(), "analytics");
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, size};
+
+    fn host(alias: &str, hostname: &str) -> nekoterm_core::ssh::HostSummary {
+        nekoterm_core::ssh::HostSummary {
+            alias: alias.into(),
+            hostname: hostname.into(),
+            user: Some("ops".into()),
+            port: 22,
+            identity_files: vec![],
+            proxy_jump: None,
+            proxy_command: None,
+            jumps: vec![],
+            forward_x11: false,
+            forward_x11_trusted: false,
+            source: std::path::PathBuf::from("config"),
+            line: 1,
+        }
+    }
+
+    #[gpui::test]
+    fn selection_preserved_across_async_history_arrival_and_cleared_on_protocol_change(
+        cx: &mut TestAppContext,
+    ) {
+        let (qc, vcx): (_, &mut VisualTestContext) = cx.add_window_view(QuickConnect::new);
+        vcx.simulate_resize(size(gpui::px(700.0), gpui::px(300.0)));
+        vcx.run_until_parked();
+
+        // Simulate SSH hosts arriving before history, and user selecting item 0 ("bastion").
+        qc.update(vcx, |q, cx| {
+            q.history.clear();
+            q.ssh_hosts = vec![host("bastion", "10.0.0.1"), host("db", "10.0.0.2")];
+            q.refresh_suggestions(cx);
+            q.selected = Some(0);
+            assert_eq!(q.shown[0].connect_text(), "bastion");
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Simulate async load_history arriving afterward: "bastion" moves from index 0 to index 1,
+        // so selection must follow "bastion" rather than staying at stale index 0.
+        qc.update(vcx, |q, cx| {
+            q.history = vec!["alice@web.example".into()];
+            q.refresh_suggestions(cx);
+            assert_eq!(q.selected, Some(1));
+            assert_eq!(q.shown[1].connect_text(), "bastion");
+        });
+
+        // If 6 history entries push "bastion" out of the capped list, selection clears to None.
+        qc.update(vcx, |q, cx| {
+            q.history = (1..=6).map(|i| format!("h{i}@example.com")).collect();
+            q.refresh_suggestions(cx);
+            assert_eq!(q.selected, None);
+        });
+
+        // Re-select a history item, then switch protocol: selection must clear to None.
+        qc.update(vcx, |q, cx| {
+            q.selected = Some(0);
+            q.set_protocol(Protocol::Telnet, cx);
+            assert_eq!(q.selected, None);
+        });
     }
 }

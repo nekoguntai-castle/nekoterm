@@ -548,6 +548,21 @@ const LOG_MODES: &[Choice] = &[
     },
 ];
 
+const STARTUP_RESTORE_CHOICES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "last_session",
+        label: "Last session",
+    },
+    Choice {
+        value: "layout",
+        label: "Saved layout",
+    },
+];
+
 /// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
 /// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
 const BACKDROPS: &[Choice] = &[
@@ -744,6 +759,21 @@ const NOTIFICATION_MODES: &[Choice] = &[
     },
 ];
 
+const BELL_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "visual",
+        label: "Visual",
+    },
+    Choice {
+        value: "audible",
+        label: "Audible",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -912,6 +942,39 @@ static REGISTRY: &[SettingInfo] = &[
         "widgets",
         "icons",
         "labels",
+    ]),
+    row(
+        "ui.startup_restore",
+        Kind::Choice(STARTUP_RESTORE_CHOICES),
+        DefaultValue::Absent(&DefaultValue::Text("off")),
+        Some(Page::General),
+        "Restore on start",
+        "Opt-in: Off opens one fresh local shell; Last session restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
+    )
+    .keywords(&["startup", "restore", "last session", "reopen", "layout", "start"]),
+    row(
+        "ui.startup_layout_id",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Startup layout",
+        "The saved layout opened at startup when Restore on start is set to Saved layout",
+    ),
+    row(
+        "ui.status_bar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Show bottom status bar",
+        "a slim bar along the bottom showing protocol, destination, terminal size, scrollback, recording, broadcast and active SFTP transfers. Absent means off",
+    )
+    .keywords(&[
+        "status bar",
+        "footer",
+        "dimensions",
+        "scrollback",
+        "recording",
+        "transfers",
     ]),
     row(
         "check_updates",
@@ -1311,6 +1374,17 @@ static REGISTRY: &[SettingInfo] = &[
         "background",
     ]),
     row(
+        "ui.bell",
+        Kind::Choice(BELL_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("visual")),
+        Some(Page::Terminal),
+        "Bell",
+        "What happens when a program rings the terminal bell (BEL). Visual flashes the pane; Audible plays the system alert sound where supported. Absent means visual",
+    )
+    .keywords(&[
+        "bell", "beep", "alert", "flash", "visual", "audible", "sound", "chime",
+    ]),
+    row(
         "ui.paste_confirm",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
@@ -1319,6 +1393,15 @@ static REGISTRY: &[SettingInfo] = &[
         "A paste of two or more lines into one pane first shows the text and asks, so a copied block cannot run commands unseen. A paste to several panes under broadcast always asks. Absent means on",
     )
     .keywords(&["paste", "confirm", "multi-line", "lines", "clipboard", "ask", "warning"]),
+    row(
+        "ui.inband_transfers",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+        "Detect ZMODEM and trzsz transfer offers in terminal output and prompt before receiving or sending files. Absent means on",
+    )
+    .keywords(&["zmodem", "xmodem", "ymodem", "trzsz", "rz", "sz", "transfer", "file"]),
     row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
@@ -1731,6 +1814,25 @@ mod tests {
         assert_eq!(s.default.effective_json(), Value::Bool(true));
         assert_eq!(s.page, Some(Page::Terminal));
         assert!(!s.title.is_empty() && s.description.contains("line"));
+    }
+
+    #[test]
+    fn the_bell_setting_is_registered_with_valid_choices() {
+        let s = find("ui.bell").expect("registered");
+        assert_eq!(s.default.effective_json(), json!("visual"));
+        assert_eq!(s.default.to_json(), Value::Null);
+        assert_eq!(s.page, Some(Page::Terminal));
+        let Kind::Choice(choices) = &s.kind else {
+            panic!("ui.bell must be a Choice");
+        };
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, ["off", "visual", "audible"]);
+        assert!(s.check_value(&Value::Null));
+        assert!(s.check_value(&json!("off")));
+        assert!(s.check_value(&json!("visual")));
+        assert!(s.check_value(&json!("audible")));
+        assert!(!s.check_value(&json!("loud")));
+        assert!(!s.check_value(&json!(42)));
     }
 
     #[test]

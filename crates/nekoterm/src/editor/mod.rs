@@ -278,6 +278,15 @@ enum TestState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SaveRetry {
+    #[default]
+    None,
+    AfterUnlock {
+        connect: bool,
+    },
+}
+
 /// What the background half of "Test connection" hands back: options, secrets, notes, whether the
 /// vault was locked, and the store with the lock token the secrets were decrypted under.
 type TestPrep = (
@@ -598,7 +607,7 @@ pub struct BookmarkEditor {
     remove_passphrase: bool,
     remove_proxy_password: bool,
     save_error: Option<String>,
-    save_needs_unlock: bool,
+    save_retry: SaveRetry,
     saving: bool,
     test: TestState,
     /// The running connection test: dropping it (the editor closes, a new test starts) aborts it.
@@ -765,7 +774,7 @@ impl BookmarkEditor {
             remove_passphrase: false,
             remove_proxy_password: false,
             save_error: None,
-            save_needs_unlock: false,
+            save_retry: SaveRetry::None,
             saving: false,
             test: TestState::Idle,
             test_guard: None,
@@ -1121,7 +1130,7 @@ impl BookmarkEditor {
     fn on_changed(&mut self, cx: &mut Context<Self>) {
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
         self.revalidate(cx);
         self.refresh_config_hint(cx);
         cx.notify();
@@ -1208,7 +1217,7 @@ impl BookmarkEditor {
         self.rebuild(window, cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
     }
 
     /// Abort any in-flight SSH connection test and clear its state.
@@ -1274,7 +1283,7 @@ impl BookmarkEditor {
         if changed {
             self.abort_test();
             self.save_error = None;
-            self.save_needs_unlock = false;
+            self.save_retry = SaveRetry::None;
             self.config_hint = None;
             self.hint_key = None;
             self.hint_checks.next();
@@ -1374,10 +1383,9 @@ impl BookmarkEditor {
         self.status.unlock = false;
         self.test_needs_unlock = false;
         self.status_checks.next();
-        if self.save_needs_unlock {
+        if let SaveRetry::AfterUnlock { connect } = std::mem::take(&mut self.save_retry) {
             self.save_error = None;
-            self.save_needs_unlock = false;
-            self.try_save(window, cx);
+            self.try_save_with(window, cx, connect);
             if !self.saving && self.base.is_some() {
                 self.refresh_secret_status(window, cx);
             }
@@ -1388,6 +1396,10 @@ impl BookmarkEditor {
     }
 
     fn try_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.try_save_with(window, cx, false);
+    }
+
+    fn try_save_with(&mut self, window: &mut Window, cx: &mut Context<Self>, connect: bool) {
         self.attempted = true;
         self.revalidate(cx);
         self.folds.extend(form::folds_with_errors(&self.errors));
@@ -1399,10 +1411,10 @@ impl BookmarkEditor {
             cx.notify();
             return;
         }
-        self.save(window, cx);
+        self.save(connect, window, cx);
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
         let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
@@ -1416,7 +1428,7 @@ impl BookmarkEditor {
         let svc = app::services(cx);
         self.saving = true;
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
         cx.notify();
         bg_in(
             window,
@@ -1436,6 +1448,7 @@ impl BookmarkEditor {
                 this.saving = false;
                 match r {
                     Ok((saved, lost, left_behind)) => {
+                        let id = saved.id.clone();
                         let title = saved.title.clone();
                         if chosen_profile.is_some() && saved.profile_id != chosen_profile {
                             cx.emit(AppRequest::Toast(
@@ -1466,6 +1479,12 @@ impl BookmarkEditor {
                                 format!("Saved \"{title}\""),
                             ));
                         }
+                        if connect {
+                            cx.emit(AppRequest::Connect {
+                                bookmark_id: id,
+                                new_tab: true,
+                            });
+                        }
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
@@ -1477,8 +1496,12 @@ impl BookmarkEditor {
                             this.base = Some(saved);
                             cx.emit(AppRequest::BookmarksChanged);
                         }
+                        this.save_retry = if e.unlock {
+                            SaveRetry::AfterUnlock { connect }
+                        } else {
+                            SaveRetry::None
+                        };
                         this.save_error = Some(e.message);
-                        this.save_needs_unlock = e.unlock;
                         if !e.unlock
                             && this.base.is_some()
                             && this.status.password == Saved::Unknown
@@ -3205,7 +3228,7 @@ impl Render for BookmarkEditor {
                 .items_center()
                 .gap(px(8.0))
                 .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
-            if self.save_needs_unlock {
+            if matches!(self.save_retry, SaveRetry::AfterUnlock { .. }) {
                 r = r.child(button(
                     "unlock-save",
                     "Unlock...",
@@ -3275,6 +3298,14 @@ impl Render for BookmarkEditor {
                     !self.saving && !self.loading,
                     &p,
                     cx.listener(|this, _e, w, cx| this.try_save(w, cx)),
+                ))
+                .child(button(
+                    "editor-save-connect",
+                    "Save & Connect",
+                    ButtonKind::Secondary,
+                    !self.saving && !self.loading,
+                    &p,
+                    cx.listener(|this, _e, w, cx| this.try_save_with(w, cx, true)),
                 ))
             })
             .into_any_element();
@@ -3623,5 +3654,138 @@ mod tests {
         t.remove_env(0);
         let pos = t.positional_set();
         assert!(!pos.contains("env.0.k") && !t.is_touched("env.0.k"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{Subscription, TestAppContext, VisualTestContext};
+
+    struct ModalHost {
+        editor: Entity<BookmarkEditor>,
+        sub: Option<Subscription>,
+        events: Vec<AppRequest>,
+    }
+
+    impl ModalHost {
+        fn new(target: EditTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let editor = cx.new(|cx| BookmarkEditor::new(target, window, cx));
+            let sub = cx.subscribe_in(&editor, window, |this, _, req: &AppRequest, _, _| {
+                this.events.push(req.clone());
+                if matches!(req, AppRequest::CloseDialog) {
+                    // Mirror Root::push_modal: closing removes the modal entry and drops its Subscription.
+                    this.sub = None;
+                }
+            });
+            Self {
+                editor,
+                sub: Some(sub),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Render for ModalHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.editor.clone()
+        }
+    }
+
+    fn open_editor(
+        cx: &mut TestAppContext,
+        locked_vault: bool,
+    ) -> (Entity<ModalHost>, &mut VisualTestContext) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        if locked_vault {
+            let v = store
+                .vault()
+                .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+            v.init("correct horse battery").expect("init");
+            v.lock();
+        }
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc);
+        });
+        let target = EditTarget::New {
+            group_id: None,
+            prefill: Some(Box::new(Bookmark::ssh("web", "web.example.com", "deploy"))),
+        };
+        let (host, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| ModalHost::new(target, window, cx));
+        cx.run_until_parked();
+        (host, cx)
+    }
+
+    #[gpui::test]
+    fn save_and_connect_emits_connect_before_close_dialog(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, false);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| ed.try_save_with(window, cx, true));
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert!(h.sub.is_none(), "CloseDialog should drop the subscription");
+            let connect_idx = h
+                .events
+                .iter()
+                .position(|r| matches!(r, AppRequest::Connect { new_tab: true, .. }))
+                .expect("Connect must be observed before subscription is dropped");
+            let close_idx = h
+                .events
+                .iter()
+                .position(|r| matches!(r, AppRequest::CloseDialog))
+                .expect("CloseDialog must be observed");
+            assert!(connect_idx < close_idx);
+        });
+    }
+
+    #[gpui::test]
+    fn duplicate_try_save_in_flight_does_not_cancel_save_and_connect(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, false);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.try_save_with(window, cx, true);
+                assert!(ed.saving, "save should be in flight");
+                // Simulate a duplicate Enter / Save while Save & Connect is still running.
+                ed.try_save(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert!(
+                h.events
+                    .iter()
+                    .any(|r| matches!(r, AppRequest::Connect { new_tab: true, .. })),
+                "Connect must still be emitted after duplicate try_save while saving"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn editing_form_after_locked_save_and_connect_clears_retry_state(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, true);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.password.update(cx, |f, cx| f.set_text("secret-pw", cx));
+                ed.try_save_with(window, cx, true);
+            });
+        });
+        cx.run_until_parked();
+        editor.update(cx, |ed, cx| {
+            assert_eq!(ed.save_retry, SaveRetry::AfterUnlock { connect: true });
+            ed.fields
+                .get("title")
+                .expect("title field")
+                .update(cx, |f, cx| f.insert_text("-edited", cx));
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(ed.save_retry, SaveRetry::None);
+        });
     }
 }

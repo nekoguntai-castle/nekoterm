@@ -24,6 +24,8 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::ImportExport
             | DialogKind::Sync
             | DialogKind::Triggers
+            | DialogKind::SaveLayout(_)
+            | DialogKind::SshConfigImport { .. }
             | DialogKind::Unlock { .. }
             | DialogKind::McpServers
     );
@@ -41,6 +43,8 @@ pub fn open(
     if !can_open(&kind, root.services_ready(), root.is_temporary_session(cx)) {
         return;
     }
+    let dismissable = crate::ui::modal::backdrop_dismisses(&kind);
+    let mut settings_dismiss = None;
     match kind {
         DialogKind::Editor(t) => {
             let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
@@ -56,6 +60,7 @@ pub fn open(
                 d.attach_update(ctl, cx);
                 d
             });
+            settings_dismiss = Some(d.clone());
             root.push_modal(d, ModalRole::Settings, prev, window, cx);
         }
         DialogKind::SettingsQuickNew => {
@@ -98,6 +103,11 @@ pub fn open(
                 d2.update(cx, |d, cx| d.vault_locked(cx))
             }));
         }
+        DialogKind::SshConfigImport { preselect } => {
+            let d =
+                cx.new(|cx| crate::ssh_import::SshConfigImportDialog::new(preselect, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Unlock { reason } => {
             let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
@@ -115,6 +125,10 @@ pub fn open(
                 cx.new(|cx| crate::agent_fwd_dialog::AgentFwdTrustDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx);
         }
+        DialogKind::PortForwards(spec) => {
+            let d = cx.new(|cx| crate::forwards_dialog::PortForwardsDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::PortForwards, prev, window, cx);
+        }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
@@ -126,6 +140,32 @@ pub fn open(
         }
         DialogKind::Prompt(spec) => {
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::SaveLayout(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::SaveLayoutDialog::new(
+                    spec.initial_name,
+                    spec.tree,
+                    spec.stats,
+                    window,
+                    cx,
+                )
+            });
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::LayoutParams(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::LayoutParamsDialog::new(
+                    spec.layout_name,
+                    spec.params,
+                    spec.has_commands,
+                    spec.danger,
+                    spec.on_submit,
+                    window,
+                    cx,
+                )
+            });
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::ShellSetup => {
@@ -168,6 +208,15 @@ pub fn open(
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
+    }
+    if dismissable {
+        if let Some(d) = settings_dismiss {
+            root.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.close_from_backdrop(cx));
+            }));
+        } else {
+            root.allow_backdrop_dismiss_for_top(cx);
+        }
     }
 }
 

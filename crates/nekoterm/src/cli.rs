@@ -22,7 +22,10 @@ pub enum Cli {
     /// Run a headless read-only stdio MCP JSON-RPC 2.0 server (`nekoterm --mcp`).
     Mcp,
     /// Start (or hand over to the running instance) with at most one thing to open.
-    Run(Option<Open>),
+    Run {
+        open: Option<Open>,
+        new_window: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,9 +55,9 @@ impl fmt::Display for CliError {
 }
 
 pub const HELP: &str = "\
-usage: nekoterm [URL]
-       nekoterm --bookmark <name-or-id>
-       nekoterm --connect <user@host[:port]>
+usage: nekoterm [--new-window] [URL]
+       nekoterm [--new-window] --bookmark <name-or-id>
+       nekoterm [--new-window] --connect <user@host[:port]>
        nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
        nekoterm telnet <host[:port]>
        nekoterm serial <port> [baud]
@@ -64,6 +67,7 @@ usage: nekoterm [URL]
   URL                  ssh://[user@]host[:port], telnet://host[:port], rdp://[user@]host[:port],
                        or vnc://host[:port]. A link comes from outside NekoTerm, so the window asks
                        before it connects (default: Cancel).
+  --new-window         open a new NekoTerm window instead of reusing an existing one
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
   --mcp                run a read-only stdio MCP server (no GUI, zero secrets)
@@ -75,7 +79,7 @@ usage: nekoterm [URL]
 
 Passwords, key passphrases, commands to run and proxy commands cannot be given on the command
 line or in a link; NekoTerm asks for them itself. If NekoTerm is already running for this
-profile, the request is handed to that window.
+profile, the request is handed to that window (or opens a new window with --new-window).
 ";
 
 pub fn version_text() -> String {
@@ -135,6 +139,7 @@ where
     let mut it = args.into_iter();
     let mut open: Option<Open> = None;
     let mut mcp = false;
+    let mut new_window = false;
     let set = |o: Open, open: &mut Option<Open>, mcp: bool| -> Result<(), CliError> {
         if mcp || open.is_some() {
             return Err(CliError::OnlyOne);
@@ -166,6 +171,7 @@ where
                 }
                 mcp = true;
             }
+            "--new-window" if inline.is_none() => new_window = true,
             "--bookmark" => {
                 let v = match inline {
                     Some(v) => v,
@@ -198,7 +204,7 @@ where
     if mcp {
         Ok(Cli::Mcp)
     } else {
-        Ok(Cli::Run(open))
+        Ok(Cli::Run { open, new_window })
     }
 }
 
@@ -221,9 +227,22 @@ mod tests {
         }
     }
 
+    fn run(open: Option<Open>, new_window: bool) -> Cli {
+        Cli::Run { open, new_window }
+    }
+
     #[test]
     fn accepted_forms() {
-        assert_eq!(p(&[]), Ok(Cli::Run(None)));
+        assert_eq!(p(&[]), Ok(run(None, false)));
+        assert_eq!(p(&["--new-window"]), Ok(run(None, true)));
+        assert_eq!(
+            p(&["--new-window", "ssh://u@h:22"]),
+            Ok(run(Some(Open::Url("ssh://u@h:22".into())), true))
+        );
+        assert_eq!(
+            p(&["--bookmark", "My server", "--new-window"]),
+            Ok(run(Some(Open::Bookmark("My server".into())), true))
+        );
         assert_eq!(p(&["--help"]), Ok(Cli::Help));
         assert_eq!(p(&["-h"]), Ok(Cli::Help));
         assert_eq!(p(&["--version"]), Ok(Cli::Version));
@@ -233,39 +252,44 @@ mod tests {
         assert_eq!(p(&["--mcp"]), Ok(Cli::Mcp));
         assert_eq!(
             p(&["ssh://u@h:22"]),
-            Ok(Cli::Run(Some(Open::Url("ssh://u@h:22".into()))))
+            Ok(run(Some(Open::Url("ssh://u@h:22".into())), false))
         );
         assert_eq!(
             p(&["telnet://h"]),
-            Ok(Cli::Run(Some(Open::Url("telnet://h".into()))))
+            Ok(run(Some(Open::Url("telnet://h".into())), false))
         );
         assert_eq!(
             p(&["--bookmark", "My server"]),
-            Ok(Cli::Run(Some(Open::Bookmark("My server".into()))))
+            Ok(run(Some(Open::Bookmark("My server".into())), false))
         );
         assert_eq!(
             p(&["--bookmark=abc"]),
-            Ok(Cli::Run(Some(Open::Bookmark("abc".into()))))
+            Ok(run(Some(Open::Bookmark("abc".into())), false))
         );
         assert_eq!(
             p(&["--connect", "u@h:2200"]),
-            Ok(Cli::Run(Some(Open::Connect("u@h:2200".into()))))
+            Ok(run(Some(Open::Connect("u@h:2200".into())), false))
         );
         assert_eq!(
             p(&["--connect=h"]),
-            Ok(Cli::Run(Some(Open::Connect("h".into()))))
+            Ok(run(Some(Open::Connect("h".into())), false))
         );
         // `--` ends options: what follows is a link even if it looked like an option.
         assert_eq!(
             p(&["--", "ssh://h"]),
-            Ok(Cli::Run(Some(Open::Url("ssh://h".into()))))
+            Ok(run(Some(Open::Url("ssh://h".into())), false))
         );
         // Help after the options still wins when it comes before `--`.
         assert_eq!(p(&["--help", "--bogus"]), Ok(Cli::Help));
+        assert_eq!(p(&["--new-window", "--help"]), Ok(Cli::Help));
     }
 
     #[test]
     fn refused_forms() {
+        assert_eq!(
+            refused(&["--new-window=1"]),
+            CliError::UnknownOption(Some("--new-window".into()))
+        );
         assert_eq!(
             refused(&["--bogus"]),
             CliError::UnknownOption(Some("--bogus".into()))
@@ -356,7 +380,10 @@ mod tests {
     #[test]
     fn help_and_version_text() {
         assert!(
-            HELP.contains("--bookmark") && HELP.contains("--connect") && HELP.contains("--version")
+            HELP.contains("--bookmark")
+                && HELP.contains("--connect")
+                && HELP.contains("--version")
+                && HELP.contains("--new-window")
         );
         assert!(version_text().starts_with("nekoterm "));
         assert!(

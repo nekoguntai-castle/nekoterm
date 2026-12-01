@@ -191,6 +191,21 @@ impl TrustKey {
         format!("{FP_PREFIX}{hex}")
     }
 
+    /// Keyed fingerprint of a saved layout's content (`content` is the store's own
+    /// fingerprint of its normalized tree) for the layout `id`.
+    pub fn layout_fingerprint(&self, id: &str, content: &str) -> String {
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
+            return "h2:invalid".into();
+        };
+        m.update(b"nekoterm-binding-trust-v2\0layout\0");
+        m.update(id.as_bytes());
+        m.update(b"\0");
+        m.update(content.as_bytes());
+        let tag = m.finalize().into_bytes();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{FP_PREFIX}{hex}")
+    }
+
     /// A keyed tag (hex) over `data`, separated from every other use of the key by `domain`.
     pub fn mac(&self, domain: &[u8], data: &[u8]) -> String {
         let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
