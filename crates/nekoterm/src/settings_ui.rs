@@ -2569,6 +2569,26 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::inband_ui::SETTING_KEY,
+                checkbox(
+                    "inband-transfers",
+                    "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+                    crate::inband_ui::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::inband_ui::enabled(&this.s);
+                        this.queue(
+                            crate::inband_ui::SETTING_KEY,
+                            move |s| crate::inband_ui::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(

@@ -227,6 +227,10 @@ pub enum Action {
     ShowShortcuts,
     /// Show the About dialog: version, build, update channel and the last check.
     ShowAbout,
+    /// Open the in-pane file sender for XMODEM / YMODEM / ZMODEM (manual start).
+    InbandSendFile,
+    /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
+    InbandReceiveFile,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -720,6 +724,16 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-/", "ctrl-?"],
     ),
     plain("show_about", "About NekoTerm", &[]),
+    plain(
+        "inband_send_file",
+        "Send file (XMODEM / YMODEM / ZMODEM)\u{2026}",
+        &[],
+    ),
+    plain(
+        "inband_receive_file",
+        "Receive file (XMODEM / YMODEM)\u{2026}",
+        &[],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1035,6 +1049,8 @@ impl Action {
             Action::ReportProblem => ("report_problem", vec![]),
             Action::ShowShortcuts => ("show_shortcuts", vec![]),
             Action::ShowAbout => ("show_about", vec![]),
+            Action::InbandSendFile => ("inband_send_file", vec![]),
+            Action::InbandReceiveFile => ("inband_receive_file", vec![]),
         }
     }
 
@@ -1412,6 +1428,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "report_problem" => Action::ReportProblem,
         "show_shortcuts" => Action::ShowShortcuts,
         "show_about" => Action::ShowAbout,
+        "inband_send_file" => Action::InbandSendFile,
+        "inband_receive_file" => Action::InbandReceiveFile,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -3380,7 +3398,7 @@ mod tests {
                 Action::ShowShellIntegration => 42,
                 Action::FindInTerminal => 53,
                 Action::OpenFiles => 43,
-                Action::PortForwards => 55,
+                Action::PortForwards => 57,
                 Action::RunQuickCommand { .. } => 44,
                 Action::CheckForUpdates => 45,
                 Action::OpenProfiles => 46,
@@ -3390,9 +3408,11 @@ mod tests {
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
                 Action::FilesArrangement => 54,
+                Action::InbandSendFile => 58,
+                Action::InbandReceiveFile => 59,
             }
         }
-        const VARIANTS: usize = 56;
+        const VARIANTS: usize = 59;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3724,6 +3744,8 @@ mod tests {
                 | Action::ReportProblem
                 | Action::ShowShortcuts
                 | Action::ShowAbout
+                | Action::InbandSendFile
+                | Action::InbandReceiveFile
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }

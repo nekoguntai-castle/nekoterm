@@ -520,7 +520,12 @@ impl StreamView {
                 Flavour::Serial,
             ),
         };
-        let connected = match adapter::connected(pair.0, pair.1, flavour) {
+        let connected = match adapter::connected_with_detect(
+            pair.0,
+            pair.1,
+            flavour,
+            self.settings.inband_transfers,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.ended = Some(SessionEnd::Failed(e));

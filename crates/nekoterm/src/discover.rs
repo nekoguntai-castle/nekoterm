@@ -69,7 +69,9 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
-        | Action::RunQuickCommand { .. } => Group::Terminal,
+        | Action::RunQuickCommand { .. }
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile => Group::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect

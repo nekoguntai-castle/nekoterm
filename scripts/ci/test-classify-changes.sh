@@ -88,7 +88,7 @@ check_case "nekoterm-seed" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2
 check_case "core telnet" "lint,rust_test,need_gui_bin,cross_windows,docker,e2e_mixed" $'crates/nekoterm-core/src/telnet/mod.rs\n'
 check_case "core serial" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2e_mixed" $'crates/nekoterm-core/src/serial/mod.rs\n'
 check_case "core update" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui" $'crates/nekoterm-core/src/update/mod.rs\n'
-check_case "inband engine + fixture + runner" "lint,rust_test,cross_windows,docker" $'crates/nekoterm-core/src/inband/zmodem.rs\ncrates/nekoterm-core/tests/inband_interop.rs\ncrates/nekoterm-core/tests/fixture/inband/Dockerfile\ncrates/nekoterm-core/tests/fixture/inband-fixture.sh\nscripts/ci/inband-tests.sh\n'
+check_case "inband engine + fixture + runner" "lint,rust_test,need_gui_bin,cross_windows,docker,e2e_gui" $'crates/nekoterm-core/src/inband/zmodem.rs\ncrates/nekoterm-core/tests/inband_interop.rs\ncrates/nekoterm-core/tests/fixture/inband/Dockerfile\ncrates/nekoterm-core/tests/fixture/inband-fixture.sh\nscripts/ci/inband-tests.sh\n'
 check_case "ssh/sftp/telnet integration tests" "lint,rust_test,cross_windows,docker" $'crates/nekoterm-core/tests/ssh_session.rs\ncrates/nekoterm-core/tests/sftp_suite/main.rs\ncrates/nekoterm-core/tests/telnet_docker.rs\nscripts/ci/ssh-tests.sh\nscripts/ci/telnet-tests.sh\n'
 check_case "telnet fixture" "need_gui_bin,docker,e2e_mixed" $'crates/nekoterm-core/tests/fixture/telnet/Dockerfile\ncrates/nekoterm-core/tests/fixture/telnet-fixture.sh\n'
 check_case "ssh fixture" "need_gui_bin,docker,e2e_ssh1,e2e_ssh2,e2e_mixed" $'crates/nekoterm-core/tests/fixture/Dockerfile\ncrates/nekoterm-core/tests/fixture/fixture.sh\n'

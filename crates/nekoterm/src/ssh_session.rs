@@ -8,16 +8,17 @@ use nekoterm_core::ssh::SshConnection;
 use std::sync::Arc;
 
 /// Open the login shell on an established connection.
-pub async fn open(
+pub async fn open_with(
     conn: &Arc<SshConnection>,
     cols: u16,
     rows: u16,
+    detect_inband: bool,
 ) -> Result<Connected, nekoterm_core::ssh::SshError> {
     let mut opts = conn.shell_defaults();
     opts.cols = cols;
     opts.rows = rows;
     let (shell, rx) = conn.open_shell_owned(&opts).await?;
     let (byte, events) = nekoterm_core::stream::adopt_ssh_shell(shell, rx);
-    adapter::connected(byte, events, Flavour::Ssh)
+    adapter::connected_with_detect(byte, events, Flavour::Ssh, detect_inband)
         .map_err(nekoterm_core::ssh::SshError::ConnectionLost)
 }

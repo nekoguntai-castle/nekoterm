@@ -119,6 +119,8 @@ pub struct InbandOptions {
     /// At most one offer per this long unless the previous one was accepted; signatures that
     /// arrive sooner are shown as ordinary output.
     pub min_offer_interval: Duration,
+    /// Whether automatic signature detection starts enabled.
+    pub detect_on: bool,
 }
 
 impl Default for InbandOptions {
@@ -130,6 +132,7 @@ impl Default for InbandOptions {
             offer_timeout: Duration::from_secs(30),
             quiet_after_decline: Duration::from_secs(5),
             min_offer_interval: Duration::from_secs(2),
+            detect_on: true,
         }
     }
 }
@@ -427,6 +430,7 @@ impl Task {
         opts: InbandOptions,
         ids: Arc<AtomicU64>,
     ) -> Task {
+        let detect_on = opts.detect_on;
         Task {
             det: Detector::new(opts.detector.clone()),
             session,
@@ -435,7 +439,7 @@ impl Task {
             st: St::Idle,
             cur_id: None,
             ids,
-            detect_on: true,
+            detect_on,
             link_down: false,
             suppress_until: None,
             last_offer: None,
