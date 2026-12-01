@@ -642,6 +642,9 @@ pub struct SettingsDialog {
     args_err: Option<String>,
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
+    sync_path: Entity<TextField>,
+    sync_status: Option<nekoterm_store::sync::SyncStatus>,
+    sync_msg: Option<String>,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -796,6 +799,17 @@ impl SettingsDialog {
         });
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
+        let sync_path_init = crate::sync_ui::sync_path_of(&s);
+        let sync_disabled = crate::sync_ui::is_sync_disabled(cx);
+        let sync_path = cx.new(|cx| {
+            let mut f = TextField::new("settings-sync-path", cx)
+                .placeholder("Path to .nekosync file (OneDrive, iCloud, Dropbox, Syncthing, Git)")
+                .with_text(&sync_path_init);
+            if sync_disabled {
+                f.set_enabled(false, cx);
+            }
+            f
+        });
 
         // The font family: a combo (installed fonts to pick from, free text accepted).
         subs.push(
@@ -935,6 +949,30 @@ impl SettingsDialog {
                 FieldEvent::Changed => {}
             }),
         );
+        subs.push(
+            cx.subscribe(&sync_path, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.sync_msg = None;
+                    this.queue(
+                        crate::sync_ui::SYNC_PATH_KEY,
+                        move |s| {
+                            if t.is_empty() {
+                                s.extra.remove(crate::sync_ui::SYNC_PATH_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::sync_ui::SYNC_PATH_KEY.to_string(),
+                                    t.clone().into(),
+                                );
+                            }
+                        },
+                        cx,
+                    );
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
 
         let search = cx.new(|cx| {
             TextField::new("settings-search", cx)
@@ -948,9 +986,12 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.escape(cx),
             }),
         );
-        // An import (or another window) changed the settings: the label rows follow.
+        // An import (or another window) changed the settings: the label rows and sync status follow.
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
-            |this: &mut SettingsDialog, cx| this.env_resync(cx),
+            |this: &mut SettingsDialog, cx| {
+                this.env_resync(cx);
+                this.sync_resync(cx);
+            },
         ));
         // The root ended the preview by itself (another tab came to the front): the theme shown
         // as chosen goes with it.
@@ -996,6 +1037,9 @@ impl SettingsDialog {
             args_err: None,
             import_path,
             export_path,
+            sync_path,
+            sync_status: None,
+            sync_msg: None,
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -1025,7 +1069,83 @@ impl SettingsDialog {
             _subs: subs,
         };
         dialog.load_bookmark_info(cx);
+        dialog.load_sync_status(cx);
         dialog
+    }
+
+    fn load_sync_status(&mut self, cx: &mut Context<Self>) {
+        if crate::sync_ui::is_sync_disabled(cx) {
+            self.sync_status = None;
+            return;
+        }
+        with_store(
+            cx,
+            |svc| {
+                let dir = crate::sync_ui::state_dir_for(svc)?;
+                nekoterm_store::sync::load_sync_status(&dir)
+            },
+            |this, r, cx| {
+                if let Some(status) = r {
+                    this.sync_status = status;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn sync_resync(&mut self, cx: &mut Context<Self>) {
+        self.load_sync_status(cx);
+        if self.writes.is_busy() {
+            return;
+        }
+        let mut changed = false;
+        if !self.pending.contains_key(crate::sync_ui::SYNC_PATH_KEY) {
+            let fresh = crate::app::settings(cx)
+                .extra
+                .get(crate::sync_ui::SYNC_PATH_KEY)
+                .cloned();
+            let fresh_str = fresh
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let cur_str = crate::sync_ui::sync_path_of(&self.s);
+            if fresh_str != cur_str {
+                match fresh {
+                    Some(v) => {
+                        self.s
+                            .extra
+                            .insert(crate::sync_ui::SYNC_PATH_KEY.to_string(), v);
+                    }
+                    None => {
+                        self.s.extra.remove(crate::sync_ui::SYNC_PATH_KEY);
+                    }
+                }
+                self.sync_path
+                    .update(cx, |f, cx| f.set_text(&fresh_str, cx));
+                changed = true;
+            }
+        }
+        if !self
+            .pending
+            .contains_key(crate::sync_ui::SYNC_AUTO_CHECK_KEY)
+        {
+            let fresh_auto = crate::sync_ui::sync_auto_check_of(&crate::app::settings(cx));
+            let cur_auto = crate::sync_ui::sync_auto_check_of(&self.s);
+            if fresh_auto != cur_auto {
+                if fresh_auto {
+                    self.s
+                        .extra
+                        .insert(crate::sync_ui::SYNC_AUTO_CHECK_KEY.to_string(), true.into());
+                } else {
+                    self.s.extra.remove(crate::sync_ui::SYNC_AUTO_CHECK_KEY);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Read the bookmarks the keybindings open, to show their titles instead of bare ids.
@@ -1806,6 +1926,7 @@ impl SettingsDialog {
             &self.shell_args,
             &self.import_path,
             &self.export_path,
+            &self.sync_path,
             &self.bg.path,
             &self.search,
         ] {
@@ -2100,7 +2221,259 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
+            .child(self.render_sync_section(p, cx))
             .child(self.render_env_labels(p, cx))
+    }
+
+    fn browse_sync_path(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose sync file or folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let msg = match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.into_iter().next() {
+                        let chosen = if p.is_dir() {
+                            p.join("nekoterm.nekosync")
+                        } else {
+                            p
+                        };
+                        let s = chosen.to_string_lossy().to_string();
+                        let _ = this.update(cx, |d, cx| {
+                            d.sync_msg = None;
+                            d.sync_path.update(cx, |f, cx| f.set_text(&s, cx));
+                            let s_val = s.clone();
+                            d.queue(
+                                crate::sync_ui::SYNC_PATH_KEY,
+                                move |st| {
+                                    st.extra.insert(
+                                        crate::sync_ui::SYNC_PATH_KEY.to_string(),
+                                        s_val.clone().into(),
+                                    );
+                                },
+                                cx,
+                            );
+                            d.flush(cx);
+                        });
+                    }
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    format!("The system file picker is not available ({e}). Type the path instead.")
+                }
+                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+            };
+            let _ = this.update(cx, |d, cx| {
+                d.sync_msg = Some(msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_sync(&mut self, cx: &mut Context<Self>) {
+        if crate::sync_ui::is_sync_disabled(cx) {
+            return;
+        }
+        self.sync_msg = None;
+        self.sync_path.update(cx, |f, cx| f.set_text("", cx));
+        self.queue(
+            crate::sync_ui::SYNC_PATH_KEY,
+            |s| {
+                s.extra.remove(crate::sync_ui::SYNC_PATH_KEY);
+            },
+            cx,
+        );
+        self.flush(cx);
+        with_store(
+            cx,
+            |svc| {
+                let Some(dir) = crate::sync_ui::state_dir_for(svc) else {
+                    return (None, false);
+                };
+                let _ = nekoterm_store::sync::clear_sync_state(&dir);
+                let mut passphrase_locked = false;
+                match crate::sync_ui::open_secret_store(svc) {
+                    Ok(sec) => match sec.state() {
+                        Ok(nekoterm_store::secrets::BackendState::Ready) => {
+                            if let Ok(pid) = svc.store().profile_id() {
+                                let key = nekoterm_store::sync::sync_passphrase_key(&pid);
+                                if let Err(e) = sec.delete(&key)
+                                    && matches!(
+                                        e,
+                                        nekoterm_store::Error::VaultLocked
+                                            | nekoterm_store::Error::VaultNotInitialised
+                                            | nekoterm_store::Error::VaultChanged
+                                    )
+                                {
+                                    passphrase_locked = true;
+                                }
+                            }
+                        }
+                        Ok(nekoterm_store::secrets::BackendState::Locked)
+                        | Err(
+                            nekoterm_store::Error::VaultLocked
+                            | nekoterm_store::Error::VaultChanged,
+                        ) => {
+                            passphrase_locked = true;
+                        }
+                        _ => {}
+                    },
+                    Err(
+                        nekoterm_store::Error::VaultLocked | nekoterm_store::Error::VaultChanged,
+                    ) => {
+                        passphrase_locked = true;
+                    }
+                    Err(_) => {}
+                }
+                (
+                    nekoterm_store::sync::load_sync_status(&dir),
+                    passphrase_locked,
+                )
+            },
+            |this, r, cx| {
+                if let Some((status, locked)) = r {
+                    this.sync_status = status;
+                    if locked {
+                        this.toast(
+                            ToastLevel::Warning,
+                            "Disconnected sync. Unlock the vault to remove the remembered passphrase.",
+                            cx,
+                        );
+                    } else {
+                        this.toast(ToastLevel::Info, "Sync disconnected", cx);
+                    }
+                } else {
+                    this.toast(ToastLevel::Info, "Sync disconnected", cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn render_sync_section(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let sync_disabled = crate::sync_ui::is_sync_disabled(cx);
+        let sync_auto = crate::sync_ui::sync_auto_check_of(&self.s);
+        let has_path = !crate::sync_ui::sync_path_of(&self.s).is_empty();
+        let has_state = self
+            .sync_status
+            .as_ref()
+            .is_some_and(|st| st.last_synced_revision > 0);
+        let status_line = if sync_disabled {
+            "Sync is disabled in temporary sessions.".to_string()
+        } else {
+            crate::sync_ui::sync_status_line(self.sync_status.as_ref())
+        };
+
+        let mut path_col = div().flex().flex_col().gap(px(4.0)).w_full().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(div().flex_1().min_w(px(0.0)).child(self.sync_path.clone()))
+                .child(button(
+                    "sync-browse",
+                    "Browse...",
+                    ButtonKind::Secondary,
+                    !sync_disabled,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.browse_sync_path(cx)),
+                )),
+        );
+        if let Some(msg) = &self.sync_msg {
+            path_col = path_col.child(message(msg.clone(), p.danger));
+        }
+
+        let mut actions_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .py(px(4.0))
+            .child(button(
+                "sync-now-open",
+                "Sync now...",
+                ButtonKind::Primary,
+                !sync_disabled,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    if crate::sync_ui::is_sync_disabled(cx) {
+                        return;
+                    }
+                    this.flush(cx);
+                    cx.emit(AppRequest::Open(DialogKind::Sync));
+                }),
+            ))
+            .child(button(
+                "sync-disconnect",
+                "Disconnect sync",
+                ButtonKind::Secondary,
+                !sync_disabled && (has_path || has_state),
+                p,
+                cx.listener(|this, _e, _w, cx| this.disconnect_sync(cx)),
+            ));
+        actions_row = actions_row.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(hsla(p.text_dim))
+                .child(status_line),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Sync", p))
+            .child(self.setting_row_stacked(
+                crate::sync_ui::SYNC_PATH_KEY,
+                form_row_stacked(
+                    "Sync file",
+                    Some("Path to an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or a Git folder. Stays on this computer.".into()),
+                    path_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::sync_ui::SYNC_AUTO_CHECK_KEY,
+                checkbox(
+                    "sync-auto-check",
+                    "Check for sync updates automatically",
+                    sync_auto,
+                    !sync_disabled,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        if crate::sync_ui::is_sync_disabled(cx) {
+                            return;
+                        }
+                        let on = !sync_auto;
+                        this.queue(
+                            crate::sync_ui::SYNC_AUTO_CHECK_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.insert(
+                                        crate::sync_ui::SYNC_AUTO_CHECK_KEY.to_string(),
+                                        true.into(),
+                                    );
+                                } else {
+                                    s.extra.remove(crate::sync_ui::SYNC_AUTO_CHECK_KEY);
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(actions_row)
     }
 
     fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {

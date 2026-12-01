@@ -849,6 +849,9 @@ pub struct Root {
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
     lock_task: Option<Task<()>>,
+    sync_check_task: Option<Task<()>>,
+    sync_noticed: Option<(u64, [u8; 32])>,
+    sync_check_gen: u64,
     /// A keychain wait has lasted long enough to be shown (see `keychain::waiting_for`): the
     /// service answers and is probably showing its own unlock dialog.
     keychain_waiting: bool,
@@ -1195,6 +1198,9 @@ impl Root {
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
+            sync_check_task: None,
+            sync_noticed: None,
+            sync_check_gen: 0,
             keychain_waiting: false,
             _subs: Vec::new(),
             _tasks: Vec::new(),
@@ -2068,6 +2074,21 @@ impl Root {
         self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
         self.schedule_auto_lock(cx);
+        let path_changed =
+            crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
+        let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
+            != crate::sync_ui::sync_auto_check_of(&settings);
+        if path_changed {
+            self.sync_noticed = None;
+        }
+        if path_changed
+            || auto_changed
+            || (self.sync_check_task.is_none()
+                && crate::sync_ui::sync_auto_check_of(&settings)
+                && !crate::sync_ui::sync_path_of(&settings).is_empty())
+        {
+            self.schedule_sync_check(cx);
+        }
         cx.notify();
     }
 
@@ -4305,6 +4326,78 @@ impl Root {
         }));
     }
 
+    // -------------------------------------------------------- sync auto-check
+
+    pub(crate) fn is_temporary_session(&self, cx: &gpui::App) -> bool {
+        self.temporary
+            || app::is_temporary(cx)
+            || app::services(cx).is_some_and(|s| crate::sync_ui::state_dir_for(&s).is_none())
+    }
+
+    fn schedule_sync_check(&mut self, cx: &mut Context<Self>) {
+        self.sync_check_gen = self.sync_check_gen.wrapping_add(1);
+        self.sync_check_task = None;
+        if !matches!(self.phase, Phase::Ready)
+            || self.is_temporary_session(cx)
+            || !crate::sync_ui::sync_auto_check_of(&self.settings)
+        {
+            return;
+        }
+        let path_str = crate::sync_ui::sync_path_of(&self.settings);
+        if path_str.is_empty() {
+            return;
+        }
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        let Some(state_dir) = crate::sync_ui::state_dir_for(&svc) else {
+            return;
+        };
+        let check_gen = self.sync_check_gen;
+        let path = std::path::PathBuf::from(path_str);
+        self.sync_check_task = Some(cx.spawn(async move |this, cx| {
+            // Brief startup delay so initial window setup finishes first.
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            loop {
+                let p = path.clone();
+                let sd = state_dir.clone();
+                let res = cx
+                    .background_spawn(async move {
+                        nekoterm_store::sync::check_remote_update(&p, &sd)
+                    })
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        if root.sync_check_gen != check_gen {
+                            return false;
+                        }
+                        if let Ok(Some(notice)) = res {
+                            let stamp = (notice.revision, notice.sha256);
+                            if root.sync_noticed != Some(stamp) {
+                                root.sync_noticed = Some(stamp);
+                                root.toast(
+                                    ToastLevel::Info,
+                                    format!(
+                                        "Sync updates available (revision {}). Open Sync to review.",
+                                        notice.revision
+                                    ),
+                                    cx,
+                                );
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(300))
+                    .await;
+            }
+        }));
+    }
+
     // -------------------------------------------------------- requests
 
     /// `source`: the modal that sent the request (None: the sidebar, the palette, the quick bar).
@@ -4632,7 +4725,15 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        if !crate::dialogs::can_open(&kind, self.services_ready()) {
+        let temp = self.is_temporary_session(cx);
+        if !crate::dialogs::can_open(&kind, self.services_ready(), temp) {
+            if temp && matches!(kind, DialogKind::Sync) {
+                self.toast(
+                    ToastLevel::Info,
+                    "Sync is disabled in temporary sessions.".to_string(),
+                    cx,
+                );
+            }
             return None;
         }
         let prev = self.take_modal_prev(window, cx);
@@ -5156,6 +5257,7 @@ impl Root {
                 FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
             },
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
+            Action::SyncNow => self.open_dialog(DialogKind::Sync, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),

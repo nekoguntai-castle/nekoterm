@@ -832,6 +832,25 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["recent", "limit", "history"]),
+    row(
+        "ui.sync_path",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::General),
+        "Sync file",
+        "Path to an encrypted .nekosync file in a synced folder (OneDrive, iCloud Drive, Dropbox, Syncthing, or Git). Stays on this computer",
+    )
+    .local_path()
+    .keywords(&["sync", "cloud", "onedrive", "icloud", "dropbox", "syncthing", "git", "backup"]),
+    row(
+        "ui.sync_auto_check",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Check for sync updates automatically",
+        "Checks on startup and periodically whether the sync file has a newer revision, and notifies without overwriting local data",
+    )
+    .keywords(&["sync", "auto", "check", "update", "cloud"]),
     // Terminal page
     row(
         "font_family",

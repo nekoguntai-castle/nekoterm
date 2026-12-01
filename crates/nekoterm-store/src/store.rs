@@ -368,28 +368,28 @@ fn open_conn(path: &Path) -> Result<Connection> {
 }
 
 #[cfg(unix)]
-fn restrict_dir(p: &Path) {
+pub(crate) fn restrict_dir(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
 }
 #[cfg(windows)]
-fn restrict_dir(p: &Path) {
+pub(crate) fn restrict_dir(p: &Path) {
     winacl::restrict_dir(p);
 }
 #[cfg(not(any(unix, windows)))]
-fn restrict_dir(_: &Path) {}
+pub(crate) fn restrict_dir(_: &Path) {}
 
 #[cfg(unix)]
-fn restrict_file(p: &Path) {
+pub(crate) fn restrict_file(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
 }
 #[cfg(windows)]
-fn restrict_file(p: &Path) {
+pub(crate) fn restrict_file(p: &Path) {
     winacl::restrict_file(p);
 }
 #[cfg(not(any(unix, windows)))]
-fn restrict_file(_: &Path) {}
+pub(crate) fn restrict_file(_: &Path) {}
 
 #[cfg(windows)]
 #[path = "winacl.rs"]
