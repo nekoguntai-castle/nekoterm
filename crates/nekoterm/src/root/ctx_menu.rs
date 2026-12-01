@@ -48,15 +48,7 @@ impl Root {
             same_host,
             panes: tab.map_or(1, |t| t.layout.leaves().len()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
-            keys: term_menu::PaneKeys {
-                zoom: self.keymap.label(&Action::ToggleZoom),
-                close_pane: self.keymap.label(&Action::ClosePane),
-                close_tab: self.keymap.label(&Action::CloseTab),
-                find: self.keymap.label(&Action::FindInTerminal),
-                last_output: self.keymap.label(&Action::CopyLastOutput),
-                previous_prompt: self.keymap.label(&Action::PreviousPrompt),
-                next_prompt: self.keymap.label(&Action::NextPrompt),
-            },
+            keys: term_menu::PaneKeys::from_keymap(&self.keymap),
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
@@ -138,7 +130,7 @@ impl Root {
         };
         // Zoom and Close mean what the menu said when it opened: if the tab's pane count or zoom
         // changed meanwhile (the other pane exited), the choice is dropped.
-        if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
+        if matches!(cmd, Cmd::ZoomPane | Cmd::DetachPane | Cmd::ClosePane) {
             let tab = self.ws.tabs.get(self.ws.active);
             let panes = tab.map_or(1, |t| t.layout.leaves().len());
             let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
@@ -201,8 +193,10 @@ impl Root {
             // The keys' own actions: Close pane asks about a running session or transfers, and
             // with one pane it is the tab's own close question.
             Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
+            Cmd::DetachPane => self.run_action(Action::DetachPane, window, cx),
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
+            Cmd::PortForwards => self.run_action(Action::PortForwards, window, cx),
             Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
             Cmd::PreviousPrompt => self.run_action(Action::PreviousPrompt, window, cx),
             Cmd::NextPrompt => self.run_action(Action::NextPrompt, window, cx),
@@ -211,7 +205,12 @@ impl Root {
 
     /// Ask before a link from the terminal opens in the browser. The text came from a program or
     /// a server, so the dialog shows the whole address, neutralised.
-    fn confirm_open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_open_link(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(link) = term_menu::parse_link(&url) else {
             return;
         };

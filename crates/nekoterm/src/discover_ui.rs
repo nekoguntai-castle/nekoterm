@@ -236,6 +236,10 @@ impl Render for AboutDialog {
                 &p,
                 cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    cx.emit(AppRequest::Toast(
+                        crate::ui::toast::ToastLevel::Success,
+                        "Copied to clipboard".into(),
+                    ));
                 }),
             ))
             .child(button(

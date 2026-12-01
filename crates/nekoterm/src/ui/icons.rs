@@ -174,24 +174,44 @@ pub const NEW_WINDOW: &[Seg] = &[
     ((5.7, 9.5), (10.3, 9.5)),
 ];
 
+/// Zoom / expand pane: outward corners.
+pub const PANE_ZOOM: &[Seg] = &[
+    ((2.5, 6.0), (2.5, 2.5)),
+    ((2.5, 2.5), (6.0, 2.5)),
+    ((10.0, 2.5), (13.5, 2.5)),
+    ((13.5, 2.5), (13.5, 6.0)),
+    ((2.5, 10.0), (2.5, 13.5)),
+    ((2.5, 13.5), (6.0, 13.5)),
+    ((10.0, 13.5), (13.5, 13.5)),
+    ((13.5, 13.5), (13.5, 10.0)),
+];
+
+/// Close pane: small X.
+pub const PANE_CLOSE: &[Seg] = &[((3.5, 3.5), (12.5, 12.5)), ((12.5, 3.5), (3.5, 12.5))];
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
+    icon_sized(segs, color, SIZE)
+}
+
+/// An icon of `segs` in `color`, scaled to `size` x `size` pixels.
+pub fn icon_sized(segs: &'static [Seg], color: Hsla, size: f32) -> Canvas<()> {
+    let scale = size / SIZE;
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let o = bounds.origin;
             for ((x0, y0), (x1, y1)) in segs {
-                let mut b = PathBuilder::stroke(px(1.4));
-                b.move_to(point(o.x + px(*x0), o.y + px(*y0)));
-                b.line_to(point(o.x + px(*x1), o.y + px(*y1)));
+                let mut b = PathBuilder::stroke(px(1.3));
+                b.move_to(point(o.x + px(*x0 * scale), o.y + px(*y0 * scale)));
+                b.line_to(point(o.x + px(*x1 * scale), o.y + px(*y1 * scale)));
                 if let Ok(path) = b.build() {
                     window.paint_path(path, color);
                 }
             }
         },
     )
-    .w(px(SIZE))
-    .h(px(SIZE))
+    .w(px(size))
+    .h(px(size))
 }
 
 #[cfg(test)]
@@ -211,6 +231,8 @@ mod tests {
             ("new folder", NEW_FOLDER),
             ("more", MORE),
             ("new window", NEW_WINDOW),
+            ("pane zoom", PANE_ZOOM),
+            ("pane close", PANE_CLOSE),
             ("gear", GEAR),
             ("bell", BELL),
         ] {

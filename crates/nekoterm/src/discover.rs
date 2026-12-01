@@ -48,6 +48,7 @@ pub fn group_of(a: &Action) -> Group {
     match a {
         Action::NewTab
         | Action::MoveTabToNewWindow
+        | Action::NewTabWithShell
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
@@ -58,6 +59,7 @@ pub fn group_of(a: &Action) -> Group {
         Action::SplitPane { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane
+        | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom
@@ -71,11 +73,14 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
-        | Action::RunQuickCommand { .. } => Group::Terminal,
+        | Action::RunQuickCommand { .. }
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile => Group::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
         | Action::OpenFiles
+        | Action::PortForwards
         | Action::FilesArrangement
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
@@ -94,7 +99,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport
-        | Action::SyncNow => Group::Vault,
+        | Action::SyncNow
+        | Action::ImportSshConfig => Group::Vault,
         Action::Settings
         | Action::NewWindow
         | Action::CommandPalette

@@ -1716,7 +1716,28 @@ impl Render for ImportExportDialog {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().flex().child(tabs))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(tabs)
+                    .child(button(
+                        "import-ssh-config",
+                        "Import from ~/.ssh/config...",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|_t, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                                preselect: None,
+                            }))
+                        }),
+                    )),
+            )
             .child({
                 // The Import tab has a fixed height so that the buttons in the footer, which belong to it,
                 // stay where they are while a preview appears; Export is short and takes what it needs.

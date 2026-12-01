@@ -476,6 +476,14 @@ impl<S> DetachedTab<S> {
     }
 }
 
+/// What detaching a pane into a new tab did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetachedPane {
+    pub source_tab: usize,
+    pub source_active: PaneId,
+    pub new_tab: usize,
+}
+
 /// The tabs, the active tab, and the map of every pane's state.
 pub struct Workspace<S> {
     pub tabs: Vec<Tab>,
@@ -862,6 +870,60 @@ impl<S> Workspace<S> {
         self.active = idx;
         self.debug_check();
         idx
+    }
+
+    /// Move `pane` out of a multi-pane tab into its own new tab with id `new_tab_id` and
+    /// `title`, keeping the pane's live session state in `self.panes` untouched.
+    ///
+    /// Refuses (returns `None` without mutating anything) when `pane` does not exist, when its
+    /// tab has only one pane, or when `new_tab_id` is already used by another tab.
+    pub fn detach_pane(
+        &mut self,
+        pane: PaneId,
+        new_tab_id: u64,
+        title: String,
+    ) -> Option<DetachedPane> {
+        if !self.panes.contains_key(&pane) || self.tab_index_by_id(new_tab_id).is_some() {
+            return None;
+        }
+        let source_tab = self.tab_index_of(pane)?;
+        if self.tabs[source_tab].layout.leaf_count() < 2 {
+            return None;
+        }
+        let next = self.tabs[source_tab].layout.neighbour_of(pane);
+        if self.tabs[source_tab].layout.remove(pane) != Removed::Done {
+            return None;
+        }
+        let source_active = {
+            let src = &mut self.tabs[source_tab];
+            if src.origin == pane {
+                src.origin = src.layout.first_leaf();
+            }
+            if src.active == pane {
+                src.active = next.unwrap_or_else(|| src.layout.first_leaf());
+            }
+            if src.zoomed == Some(pane) || src.layout.leaf_count() < 2 {
+                src.zoomed = None;
+            }
+            src.active
+        };
+        self.tabs.push(Tab {
+            id: new_tab_id,
+            title,
+            origin: pane,
+            name: None,
+            layout: Layout::Leaf(pane),
+            active: pane,
+            zoomed: None,
+        });
+        let new_tab = self.tabs.len() - 1;
+        self.active = new_tab;
+        self.debug_check();
+        Some(DetachedPane {
+            source_tab,
+            source_active,
+            new_tab,
+        })
     }
 
     /// Every pane's rectangle in `area` (each tab laid out on its own, in the same area): what a
@@ -2292,5 +2354,88 @@ mod tests {
         assert_eq!(dst.pane(p0).map(|s| s.title.as_str()), Some("p0"));
         assert_eq!(dst.pane(p1).map(|s| s.title.as_str()), Some("p1"));
         assert_eq!(dst.pane(p2).map(|s| s.title.as_str()), Some("p2"));
+    }
+
+    #[test]
+    fn detaching_a_pane_preserves_state_collapses_split_and_focuses_new_tab() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "one".into(), p[0], fake("one"));
+        // Single-pane tab refuses to detach.
+        assert_eq!(ws.detach_pane(p[0], 2, "x".into()), None);
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.active, 0);
+
+        // Nested split [p0 | [p1 / p2]]: detaching p1 collapses the inner vertical split.
+        assert!(
+            ws.split_pane(p[0], Axis::Horizontal, p[1], fake("two"))
+                .is_some()
+        );
+        assert!(
+            ws.split_pane(p[1], Axis::Vertical, p[2], fake("three"))
+                .is_some()
+        );
+        assert!(
+            ws.deliver(p[1], |s| s.notices.push("kept".into()))
+                .is_some()
+        );
+        ws.activate_pane(p[1]);
+        ws.toggle_zoom(0);
+
+        let detached = ws
+            .detach_pane(p[1], 10, "two".into())
+            .expect("detaches from multi-pane tab");
+        assert_eq!(
+            detached,
+            DetachedPane {
+                source_tab: 0,
+                source_active: p[2],
+                new_tab: 1,
+            }
+        );
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.active_pane_id(), Some(p[1]));
+        assert_eq!(ws.tabs[0].layout.leaves(), vec![p[0], p[2]]);
+        assert!(matches!(
+            &ws.tabs[0].layout,
+            Layout::Split { axis: Axis::Horizontal, children } if children.len() == 2
+        ));
+        assert_eq!(ws.tabs[0].zoomed, None, "zoom on detached pane ends");
+        assert_eq!(ws.tabs[1].id, 10);
+        assert_eq!(ws.tabs[1].layout, Layout::Leaf(p[1]));
+        assert_eq!(ws.tabs[1].origin, p[1]);
+        assert_eq!(
+            ws.pane(p[1]).map(|s| s.notices.as_slice()),
+            Some(&["kept".into()][..])
+        );
+        ws.check().expect("consistent");
+
+        // Duplicate new_tab_id or missing pane refuses cleanly.
+        assert_eq!(ws.detach_pane(p[0], 10, "dup-id".into()), None);
+        assert_eq!(ws.detach_pane(PaneId::alloc(), 11, "missing".into()), None);
+        // Detaching the second pane from a 2-pane tab collapses source back to a single leaf.
+        let second = ws.detach_pane(p[0], 11, "one".into()).expect("detaches");
+        assert_eq!(second.new_tab, 2);
+        assert_eq!(ws.tabs[0].layout, Layout::Leaf(p[2]));
+        assert_eq!(ws.tabs[0].origin, p[2]);
+        assert_eq!(ws.tabs[0].active, p[2]);
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn detaching_the_origin_pane_updates_source_origin_for_title_refresh() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "alpha".into(), p[0], fake("alpha"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("beta"));
+        ws.activate_pane(p[0]);
+        let detached = ws.detach_pane(p[0], 2, "alpha".into()).expect("detaches");
+        assert_eq!(detached.source_active, p[1]);
+        assert_eq!(ws.tabs[0].origin, p[1]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "beta");
+        assert_eq!(ws.tabs[1].title, "alpha");
+        ws.check().expect("consistent");
     }
 }

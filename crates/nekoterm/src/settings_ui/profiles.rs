@@ -135,6 +135,7 @@ pub fn describe_value(
     info: &SettingInfo,
     v: &Value,
     theme_name: &dyn Fn(&str) -> Result<String, String>,
+    env_label_name: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let text = match (info.kind, v) {
         (Kind::Bool, Value::Bool(b)) => (if *b { "On" } else { "Off" }).to_string(),
@@ -159,10 +160,14 @@ pub fn describe_value(
             "ui.bg_image" | "ui.tab_tint" | "ui.env_label" if s.trim().is_empty() => {
                 "none".to_string()
             }
-            "ui.env_label" => nekoterm_store::env_label::builtins()
-                .into_iter()
-                .find(|l| l.id == *s)
-                .map_or_else(|| "one of your own labels".to_string(), |l| l.name),
+            "ui.env_label" => env_label_name(s)
+                .or_else(|| {
+                    nekoterm_store::env_label::builtins()
+                        .into_iter()
+                        .find(|l| l.id == *s)
+                        .map(|l| l.name)
+                })
+                .unwrap_or_else(|| format!("Unknown label ({s})")),
             "font_family" if s.trim().is_empty() || s == "monospace" => {
                 "automatic (best installed monospace)".to_string()
             }
@@ -178,8 +183,9 @@ pub fn status_text(
     info: &SettingInfo,
     state: &RowState,
     theme_name: &dyn Fn(&str) -> Result<String, String>,
+    env_label_name: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    let shown = describe_value(info, state.effective(), theme_name);
+    let shown = describe_value(info, state.effective(), theme_name, env_label_name);
     match state {
         RowState::Set(v) => {
             let missing =
@@ -1469,7 +1475,12 @@ impl SettingsDialog {
             _ => div().into_any_element(),
         };
         let names = Self::pf_theme_name(cx);
-        let status = status_text(info, &state, &names);
+        let labels = nekoterm_store::env_label::labels(
+            global.extra.get(nekoterm_store::env_label::SETTING_KEY),
+        );
+        let env_names =
+            |id: &str| nekoterm_store::env_label::find(&labels, id).map(|l| l.name.clone());
+        let status = status_text(info, &state, &names, &env_names);
         let mut col = div().flex().flex_col().gap(px(3.0)).child(control);
         let mut line = div().flex().flex_row().items_center().gap(px(8.0)).child(
             div()
@@ -1528,6 +1539,10 @@ mod tests {
 
     fn no_themes(_: &str) -> Result<String, String> {
         Err("NekoTerm Dark".to_string())
+    }
+
+    fn no_env_labels(_: &str) -> Option<String> {
+        None
     }
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -1610,18 +1625,21 @@ mod tests {
         let i = info("font_size");
         let inh = row_state(i, &profile(json!({})), &g);
         assert_eq!(
-            status_text(i, &inh, &no_themes),
+            status_text(i, &inh, &no_themes, &no_env_labels),
             "Inherited from Settings: 17 pt"
         );
         let set = row_state(i, &profile(json!({"font_size": 20.0})), &g);
-        assert_eq!(status_text(i, &set, &no_themes), "Set by this profile");
+        assert_eq!(
+            status_text(i, &set, &no_themes, &no_env_labels),
+            "Set by this profile"
+        );
         let bad = row_state(i, &profile(json!({"font_size": 1e9})), &g);
-        assert!(status_text(i, &bad, &no_themes).contains("not valid here"));
+        assert!(status_text(i, &bad, &no_themes, &no_env_labels).contains("not valid here"));
     }
 
     #[test]
     fn values_read_as_a_person_would() {
-        let d = |k: &str, v: Value| describe_value(info(k), &v, &no_themes);
+        let d = |k: &str, v: Value| describe_value(info(k), &v, &no_themes, &no_env_labels);
         assert_eq!(d("cursor_style", json!("beam")), "Beam");
         assert_eq!(d("cursor_blink", json!(true)), "On");
         assert_eq!(d("copy_on_select", json!(false)), "Off");
@@ -1640,13 +1658,61 @@ mod tests {
             }
         };
         assert_eq!(
-            describe_value(info("theme_id"), &json!("t1"), &names),
+            describe_value(info("theme_id"), &json!("t1"), &names, &no_env_labels),
             "Nord"
         );
         assert_eq!(
-            describe_value(info("theme_id"), &json!("gone"), &names),
+            describe_value(info("theme_id"), &json!("gone"), &names, &no_env_labels),
             "Theme not found (uses Dark)",
             "an unknown theme says so and names the fallback"
+        );
+    }
+
+    #[test]
+    fn custom_env_label_names_resolve_instead_of_generic_text() {
+        let labels = nekoterm_store::env_label::labels(Some(&json!([
+            {"id": "c-qa", "name": "QA Cluster", "short": "QA", "color": "#22c55e", "badge": true}
+        ])));
+        let env_names =
+            |id: &str| nekoterm_store::env_label::find(&labels, id).map(|l| l.name.clone());
+        assert_eq!(
+            describe_value(info("ui.env_label"), &json!("c-qa"), &no_themes, &env_names),
+            "QA Cluster"
+        );
+        assert_eq!(
+            describe_value(
+                info("ui.env_label"),
+                &json!("production"),
+                &no_themes,
+                &env_names
+            ),
+            "Production"
+        );
+        assert_eq!(
+            describe_value(info("ui.env_label"), &json!(""), &no_themes, &env_names),
+            "none"
+        );
+        let unknown = describe_value(
+            info("ui.env_label"),
+            &json!("c-missing"),
+            &no_themes,
+            &env_names,
+        );
+        assert_ne!(unknown, "one of your own labels");
+        assert!(unknown.contains("c-missing"), "{unknown}");
+
+        let mut g = AppSettings::default();
+        g.extra.insert(
+            nekoterm_store::env_label::SETTING_KEY.into(),
+            json!([
+                {"id": "c-qa", "name": "QA Cluster", "short": "QA", "color": "#22c55e", "badge": true}
+            ]),
+        );
+        g.extra.insert("ui.env_label".into(), json!("c-qa"));
+        let inh = row_state(info("ui.env_label"), &profile(json!({})), &g);
+        assert_eq!(
+            status_text(info("ui.env_label"), &inh, &no_themes, &env_names),
+            "Inherited from Settings: QA Cluster"
         );
     }
 
@@ -1743,7 +1809,7 @@ mod tests {
         let i = info("theme_id");
         let g = AppSettings::default();
         let set = row_state(i, &profile(json!({"theme_id": "gone"})), &g);
-        let s = status_text(i, &set, &no_themes);
+        let s = status_text(i, &set, &no_themes, &no_env_labels);
         assert!(s.starts_with("Set by this profile."), "{s}");
         assert!(s.contains("Theme not found (uses NekoTerm Dark)"), "{s}");
         let inh = row_state(
@@ -1754,7 +1820,7 @@ mod tests {
                 ..AppSettings::default()
             },
         );
-        assert!(status_text(i, &inh, &no_themes).contains("Theme not found"));
+        assert!(status_text(i, &inh, &no_themes, &no_env_labels).contains("Theme not found"));
     }
     #[test]
     fn moving_a_profile_swaps_it_with_its_neighbour() {

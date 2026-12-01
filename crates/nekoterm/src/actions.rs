@@ -115,6 +115,7 @@ pub enum Action {
     NewWindow,
     /// Move the active tab into a new OS window.
     MoveTabToNewWindow,
+    NewTabWithShell,
     CloseTab,
     CycleTab {
         direction: TabDirection,
@@ -137,6 +138,7 @@ pub enum Action {
     },
     ImportExport,
     SyncNow,
+    ImportSshConfig,
     Secrets,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
@@ -186,10 +188,14 @@ pub enum Action {
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Manage live SSH port forwards (-L/-R/-D) on the active SSH session.
+    PortForwards,
     /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
     FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
+    /// Detach the active pane from a multi-pane tab into a brand-new tab.
+    DetachPane,
     /// Move the keyboard to another pane of the tab.
     FocusPane {
         target: FocusTarget,
@@ -234,6 +240,10 @@ pub enum Action {
     ShowShortcuts,
     /// Show the About dialog: version, build, update channel and the last check.
     ShowAbout,
+    /// Open the in-pane file sender for XMODEM / YMODEM / ZMODEM (manual start).
+    InbandSendFile,
+    /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
+    InbandReceiveFile,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -355,6 +365,7 @@ const fn plain(
 /// Registry order is the order of the palette and the keybindings list.
 pub const KINDS: &[KindInfo] = &[
     plain("new_tab", "New local tab", os_defaults::NEW_TAB),
+    plain("new_tab_with_shell", "New tab with shell...", &[]),
     plain("close_tab", "Close tab", os_defaults::CLOSE_TAB),
     KindInfo {
         id: "cycle_tab",
@@ -462,6 +473,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain("import_export", "Import / export", &[]),
     plain("sync_now", "Sync now", &[]),
+    plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
     plain("secrets", "Saved passwords", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
@@ -592,7 +604,9 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
+    plain("port_forwards", "Port forwards", &[]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
+    plain("detach_pane", "Detach pane to new tab", &[]),
     KindInfo {
         id: "focus_pane",
         title: "Focus pane {target}",
@@ -786,6 +800,16 @@ pub const KINDS: &[KindInfo] = &[
     plain("show_about", "About NekoTerm", &[]),
     plain("new_window", "New window", &["ctrl-alt-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
+    plain(
+        "inband_send_file",
+        "Send file (XMODEM / YMODEM / ZMODEM)\u{2026}",
+        &[],
+    ),
+    plain(
+        "inband_receive_file",
+        "Receive file (XMODEM / YMODEM)\u{2026}",
+        &[],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1045,6 +1069,7 @@ impl Action {
             Action::NewTab => ("new_tab", vec![]),
             Action::NewWindow => ("new_window", vec![]),
             Action::MoveTabToNewWindow => ("move_tab_to_new_window", vec![]),
+            Action::NewTabWithShell => ("new_tab_with_shell", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
@@ -1068,6 +1093,7 @@ impl Action {
             ),
             Action::ImportExport => ("import_export", vec![]),
             Action::SyncNow => ("sync_now", vec![]),
+            Action::ImportSshConfig => ("import_ssh_config", vec![]),
             Action::Secrets => ("secrets", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
@@ -1098,8 +1124,10 @@ impl Action {
             Action::SaveLayout => ("save_layout", vec![]),
             Action::OpenLayout { id } => ("open_layout", vec![("id", id.clone())]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
+            Action::DetachPane => ("detach_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
                 vec![("target", word_of(FOCUS_TARGETS, *target))],
@@ -1128,6 +1156,8 @@ impl Action {
             Action::ReportProblem => ("report_problem", vec![]),
             Action::ShowShortcuts => ("show_shortcuts", vec![]),
             Action::ShowAbout => ("show_about", vec![]),
+            Action::InbandSendFile => ("inband_send_file", vec![]),
+            Action::InbandReceiveFile => ("inband_receive_file", vec![]),
         }
     }
 
@@ -1151,6 +1181,7 @@ impl Action {
                 | Action::Reconnect
                 | Action::RenameTab
                 | Action::SaveLayout
+                | Action::PortForwards
         )
     }
 
@@ -1432,6 +1463,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "new_tab" => Action::NewTab,
         "new_window" => Action::NewWindow,
         "move_tab_to_new_window" => Action::MoveTabToNewWindow,
+        "new_tab_with_shell" => Action::NewTabWithShell,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
@@ -1452,6 +1484,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "import_export" => Action::ImportExport,
         "sync_now" => Action::SyncNow,
+        "import_ssh_config" => Action::ImportSshConfig,
         "secrets" => Action::Secrets,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
@@ -1489,8 +1522,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             id: get("id")?.to_string(),
         },
         "open_files" => Action::OpenFiles,
+        "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
+        "detach_pane" => Action::DetachPane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
         },
@@ -1519,6 +1554,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "report_problem" => Action::ReportProblem,
         "show_shortcuts" => Action::ShowShortcuts,
         "show_about" => Action::ShowAbout,
+        "inband_send_file" => Action::InbandSendFile,
+        "inband_receive_file" => Action::InbandReceiveFile,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2528,6 +2565,11 @@ impl Keymap {
             self.bound.insert(action.clone(), d);
         }
         self.changed(action);
+    }
+
+    /// Reset all keybindings (and clear custom, retired and unparsed overrides) to defaults.
+    pub fn reset_all(&mut self) {
+        *self = Self::from_overrides(&BTreeMap::new());
     }
 
     /// The overrides map to store: only what differs from the defaults, plus every stored
@@ -3574,6 +3616,7 @@ mod tests {
                 Action::NewTab => 0,
                 Action::NewWindow => 58,
                 Action::MoveTabToNewWindow => 59,
+                Action::NewTabWithShell => 60,
                 Action::CloseTab => 1,
                 Action::CycleTab { .. } => 2,
                 Action::MoveTab { .. } => 47,
@@ -3588,6 +3631,7 @@ mod tests {
                 Action::ChangeFontSize { .. } => 11,
                 Action::ImportExport => 12,
                 Action::SyncNow => 55,
+                Action::ImportSshConfig => 61,
                 Action::Secrets => 13,
                 Action::LockVault => 14,
                 Action::Themes => 15,
@@ -3619,6 +3663,7 @@ mod tests {
                 Action::ShowShellIntegration => 42,
                 Action::FindInTerminal => 53,
                 Action::OpenFiles => 43,
+                Action::PortForwards => 62,
                 Action::RunQuickCommand { .. } => 44,
                 Action::CheckForUpdates => 45,
                 Action::OpenProfiles => 46,
@@ -3630,9 +3675,12 @@ mod tests {
                 Action::FilesArrangement => 54,
                 Action::SaveLayout => 56,
                 Action::OpenLayout { .. } => 57,
+                Action::DetachPane => 63,
+                Action::InbandSendFile => 64,
+                Action::InbandReceiveFile => 65,
             }
         }
-        const VARIANTS: usize = 59;
+        const VARIANTS: usize = 65;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3913,6 +3961,7 @@ mod tests {
             match a {
                 Action::NewTab
                 | Action::MoveTabToNewWindow
+                | Action::NewTabWithShell
                 | Action::CloseTab
                 | Action::CycleTab { .. }
                 | Action::MoveTab { .. }
@@ -3928,6 +3977,7 @@ mod tests {
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
                 | Action::SyncNow
+                | Action::ImportSshConfig
                 | Action::Secrets
                 | Action::LockVault
                 | Action::CancelKeychainWait
@@ -3948,8 +3998,10 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::PortForwards
                 | Action::FilesArrangement
                 | Action::ClosePane
+                | Action::DetachPane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
@@ -3965,6 +4017,8 @@ mod tests {
                 | Action::ShowShortcuts
                 | Action::ShowAbout
                 | Action::SaveLayout
+                | Action::InbandSendFile
+                | Action::InbandReceiveFile
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
@@ -4596,5 +4650,26 @@ mod tests {
         assert!(!k.check_held("r", ca, ms(1000), false, false));
         k.clear();
         assert!(!k.check_held("r", ca, ms(1100), false, false));
+    }
+
+    #[test]
+    fn reset_all_restores_defaults_and_clears_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("new_tab".to_string(), "ctrl-alt-j".to_string());
+        overrides.insert("open_bookmark:id=bm1".to_string(), "ctrl-alt-b".to_string());
+        overrides.insert("bogus_action".to_string(), "ctrl-alt-z".to_string());
+        let mut km = Keymap::from_overrides(&overrides);
+        assert!(!km.overrides().is_empty());
+        assert!(!km.problems().is_empty());
+
+        km.reset_all();
+        assert!(km.overrides().is_empty());
+        assert!(km.problems().is_empty());
+        assert!(km.conflicts().is_empty());
+        #[cfg(target_os = "macos")]
+        assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Cmd+T"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Ctrl+Shift+T"));
+        assert_eq!(km.lookup(&chord("ctrl-alt-j")), None);
     }
 }

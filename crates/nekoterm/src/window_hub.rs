@@ -968,6 +968,21 @@ pub fn touch_activity(cx: &mut App) {
     }
 }
 
+#[cfg(all(test, not(windows)))]
+pub(crate) fn set_idle_state_for_test(last_activity: Instant, idle_locked: bool, cx: &mut App) {
+    ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.last_activity = last_activity;
+        rt.idle_locked = idle_locked;
+    });
+}
+
+#[cfg(all(test, not(windows)))]
+pub(crate) fn idle_state_for_test(cx: &App) -> (Instant, bool) {
+    let rt = cx.global::<AppRuntime>();
+    (rt.last_activity, rt.idle_locked)
+}
+
 pub fn schedule_auto_lock(cx: &mut App) {
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;

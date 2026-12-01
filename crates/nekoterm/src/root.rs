@@ -12,7 +12,7 @@
 mod external;
 pub use external::{MAX_OPEN_URL_BATCHES, OpenUrlBatch, OpenUrlSendError, enqueue_open_url_batch};
 
-use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
+use crate::actions::{Action, Chord, Keymap, TabDirection, TabMove};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, Services, SettingsSection,
 };
@@ -165,18 +165,30 @@ impl Pane {
         }
     }
     /// The pane's session is live and the keyboard reaches its program: not ended, not
-    /// connecting, and no prompt of the app (password, passphrase, host key, keyboard-interactive,
-    /// telnet login automation) is showing. Only such a pane can receive broadcast typing.
+    /// connecting, not showing an in-band transfer/offer/picker banner, and no prompt of the app
+    /// (password, passphrase, host key, keyboard-interactive, telnet login automation) is showing.
+    /// Only such a pane can receive broadcast typing or quick commands.
     fn at_terminal(&self, cx: &gpui::App) -> bool {
         match self {
-            Pane::Local(v) => v.read(cx).session_live(),
+            Pane::Local(v) => {
+                let tv = v.read(cx);
+                tv.session_live() && !tv.inband_blocks_batch()
+            }
             Pane::Ssh(v) => {
                 let s = v.read(cx);
-                !s.has_prompt() && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
+                !s.has_prompt()
+                    && s.terminal_view().is_some_and(|t| {
+                        let tv = t.read(cx);
+                        tv.session_live() && !tv.inband_blocks_batch()
+                    })
             }
             Pane::Stream(v) => {
                 let s = v.read(cx);
-                s.at_terminal(cx) && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
+                s.at_terminal(cx)
+                    && s.terminal_view().is_some_and(|t| {
+                        let tv = t.read(cx);
+                        tv.session_live() && !tv.inband_blocks_batch()
+                    })
             }
             Pane::Notice(_) => false,
         }
@@ -421,6 +433,7 @@ pub(crate) enum ModalRole {
     Settings,
     Link,
     X11Trust,
+    PortForwards,
     UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
     ShortcutTrust(String),
 }
@@ -436,6 +449,8 @@ struct ModalEntry {
     on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
     /// Called when the vault was unlocked (dialogs that list secrets reload).
     on_unlock: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    /// Called when the dimmed backdrop outside this modal is clicked (only set for non-destructive modals).
+    dismiss: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     _sub: Option<Subscription>,
 }
 
@@ -685,10 +700,7 @@ impl PendingQueue {
 enum ActiveMenu {
     Term(Box<ctx_menu::TermMenu>),
     Tab(tab_menu::TabMenu),
-    NewTab {
-        menu: Entity<crate::ui::menu::ContextMenu>,
-        _sub: Subscription,
-    },
+    Shell(tab_menu::ShellMenu),
     Files {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
@@ -700,9 +712,8 @@ impl ActiveMenu {
         match self {
             ActiveMenu::Term(m) => m.element().into_any_element(),
             ActiveMenu::Tab(m) => m.element().into_any_element(),
-            ActiveMenu::NewTab { menu, .. } | ActiveMenu::Files { menu, .. } => {
-                menu.clone().into_any_element()
-            }
+            ActiveMenu::Shell(m) => m.element().into_any_element(),
+            ActiveMenu::Files { menu, .. } => menu.clone().into_any_element(),
         }
     }
 }
@@ -825,10 +836,22 @@ pub struct Root {
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
-    /// The one root-owned context menu open at a time (terminal, tab strip, or files).
+    /// The one root-owned context menu open at a time (terminal, tab strip, shell picker, or files).
     active_menu: Option<ActiveMenu>,
+    /// Timestamp + cursor position when `ShellMenu` was dismissed by an outside click, so
+    /// clicking the `▾` toggle while open closes it instead of immediately reopening on mouse-up.
+    shell_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// Discovered local shells (loaded off the UI thread; never blocks render).
+    discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
+    shells_refreshed_at: Option<Instant>,
+    shells_discovering: bool,
+    shells_gen: u64,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
+    /// Tab strip overflow state as last laid out, and whether overflow just turned on and needs
+    /// one layout pass before `reveal_active_tab` measures the shrunk strip.
+    tab_overflow: bool,
+    tab_overflow_settling: bool,
     /// The tab strip last drawn for: (active tab id, active tab index, tab count). A change means:
     /// reveal the active tab.
     tab_seen: (u64, usize, usize),
@@ -1067,6 +1090,7 @@ fn prefetch_usable(s: &AppSettings) -> bool {
         .as_deref()
         .is_none_or(|x| x.trim().is_empty())
         && s.default_shell_args.is_empty()
+        && crate::inband_ui::enabled(s)
 }
 
 /// The prefetched value if it is usable; otherwise it is dropped here and there is none.
@@ -1128,6 +1152,7 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
         let mut root = Self::new_shell_init(window, cx);
+        root.refresh_shells(cx);
         let phase = cx
             .global::<crate::window_hub::AppRuntime>()
             .store_phase
@@ -1156,6 +1181,7 @@ impl Root {
         x11_asks: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
     ) -> Root {
         let mut root = Self::new_shell_init(window, cx);
+        root.refresh_shells(cx);
         let phase = cx
             .global::<crate::window_hub::AppRuntime>()
             .store_phase
@@ -1288,7 +1314,14 @@ impl Root {
             palette_prev: None,
             palette_view: None,
             active_menu: None,
+            shell_menu_dismissed: None,
+            discovered_shells: Vec::new(),
+            shells_refreshed_at: None,
+            shells_discovering: false,
+            shells_gen: 0,
             tab_scroll: gpui::ScrollHandle::new(),
+            tab_overflow: false,
+            tab_overflow_settling: false,
             tab_seen: (0, 0, 0),
             tab_reveal: 0,
             headed: Vec::new(),
@@ -1420,9 +1453,20 @@ impl Root {
         root
     }
 
+    /// Construct a `Root` backed by an in-memory store without touching disk, the OS keychain,
+    /// or spawning a startup shell / background shell discovery.
     #[cfg(all(test, not(windows)))]
     pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Root {
-        Self::new_shell_init(window, cx)
+        if cx.try_global::<Services>().is_none() {
+            let store = Store::open_in_memory().expect("in-memory store");
+            let services = Services::new(store);
+            cx.set_global(services);
+        }
+        let mut root = Self::new_shell_init(window, cx);
+        root.phase = Phase::Ready;
+        root.temporary = true;
+        root.sidebar_visible = false;
+        root
     }
 
     /// Open what the command line (or a later launch for the same profile) asked for.
@@ -1822,6 +1866,8 @@ impl Root {
                     ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
                     ViewEvent::Typed(t) => this.typed_in(id, t, cx),
                     ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    ViewEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+                    ViewEvent::Bell => {}
                     ViewEvent::PasteRequested { text, hidden } => {
                         this.paste_in(id, text.clone(), *hidden, window, cx)
                     }
@@ -1832,6 +1878,11 @@ impl Root {
                     ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
                     ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                    ViewEvent::ScrollChanged => {
+                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                            cx.notify();
+                        }
+                    }
                 })
             }
             Pane::Ssh(view) => {
@@ -1843,6 +1894,8 @@ impl Root {
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+                    SshEvent::Bell => {}
                     SshEvent::PasteRequested { text, hidden } => {
                         this.paste_in(id, text.clone(), *hidden, window, cx)
                     }
@@ -1911,9 +1964,20 @@ impl Root {
                         this.sync_unlock_dialog(window, cx);
                     }
                     SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
+                    SshEvent::PortForwards => this.open_port_forwards_for(v, window, cx),
                     // The file browser inside asks for a dialog or a toast.
                     SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
                     SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                    SshEvent::ScrollChanged => {
+                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                            cx.notify();
+                        }
+                    }
+                    SshEvent::TransfersChanged => {
+                        if crate::status_bar::enabled(&this.settings) {
+                            cx.notify();
+                        }
+                    }
                 })
             }
             Pane::Stream(view) => {
@@ -1922,6 +1986,8 @@ impl Root {
                     StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
                     StreamEvent::Typed(t) => this.typed_in(id, t, cx),
                     StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    StreamEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
+                    StreamEvent::Bell => {}
                     StreamEvent::PasteRequested { text, hidden } => {
                         this.paste_in(id, text.clone(), *hidden, window, cx)
                     }
@@ -1955,6 +2021,11 @@ impl Root {
                     StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
                     StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
                     StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                    StreamEvent::ScrollChanged => {
+                        if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
+                            cx.notify();
+                        }
+                    }
                     StreamEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
                             this.intent = Some(Intent::ActivePane);
@@ -2317,6 +2388,9 @@ impl Root {
         }
         self.refresh_palette(window, cx);
         self.apply_to_panes(window, cx);
+        if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
+            self.resize_all(window, cx);
+        }
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
@@ -2502,6 +2576,14 @@ impl Root {
         self.ws.active_pane()?.1.view.terminal(cx)
     }
 
+    fn status_bar_height(&self) -> f32 {
+        if crate::status_bar::enabled(&self.settings) {
+            crate::status_bar::HEIGHT
+        } else {
+            0.0
+        }
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
         let side = if self.sidebar_visible {
@@ -2511,8 +2593,78 @@ impl Root {
         };
         gpui::size(
             (vp.width - px(side)).max(px(1.0)),
-            (vp.height - px(TAB_BAR_HEIGHT)).max(px(1.0)),
+            (vp.height - px(TAB_BAR_HEIGHT + self.status_bar_height())).max(px(1.0)),
         )
+    }
+
+    fn build_status_bar(&self, cx: &gpui::App) -> Option<gpui::Stateful<gpui::Div>> {
+        let model = self.status_bar_model(cx)?;
+        Some(crate::status_bar::render_status_bar(&model, &self.palette))
+    }
+
+    fn status_bar_model(&self, cx: &gpui::App) -> Option<crate::status_bar::StatusBarModel> {
+        if !crate::status_bar::enabled(&self.settings) {
+            return None;
+        }
+        let (protocol, destination, grid, scrollback, logging) =
+            if let Some((_, ps)) = self.ws.active_pane() {
+                let (protocol, destination) = match &ps.view {
+                    Pane::Local(_) => {
+                        let dest = if ps.open_label.is_empty() {
+                            ps.title.clone()
+                        } else {
+                            ps.open_label.clone()
+                        };
+                        ("Local".to_string(), dest)
+                    }
+                    Pane::Ssh(v) => {
+                        let vr = v.read(cx);
+                        let proto = if vr.is_files_pane() { "Files" } else { "SSH" };
+                        (proto.to_string(), vr.target_display())
+                    }
+                    Pane::Stream(v) => {
+                        let vr = v.read(cx);
+                        (vr.protocol_label().to_string(), vr.target_display())
+                    }
+                    Pane::Notice(_) => ("Notice".to_string(), ps.title.clone()),
+                };
+                let (grid, scrollback, logging) = match ps.view.terminal(cx) {
+                    Some(tv) => {
+                        let tr = tv.read(cx);
+                        (
+                            tr.grid_size(),
+                            tr.scrollback_offset(),
+                            tr.log_status().badge().is_some(),
+                        )
+                    }
+                    None => (None, 0, false),
+                };
+                (protocol, destination, grid, scrollback, logging)
+            } else {
+                (String::new(), String::new(), None, 0, false)
+            };
+        let mut active_transfers = 0usize;
+        for (id, _) in self.ws.panes() {
+            if let Some(f) = self.files_of_id(id, cx) {
+                active_transfers += f.read(cx).unfinished_transfers();
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = self.files_of_id(d.id, cx) {
+                active_transfers += f.read(cx).unfinished_transfers();
+            }
+        }
+        Some(crate::status_bar::StatusBarModel::build(
+            crate::status_bar::StatusBarInput {
+                protocol,
+                destination,
+                grid,
+                scrollback,
+                logging,
+                broadcast: self.broadcast.scope(),
+                active_transfers,
+            },
+        ))
     }
 
     /// The tiled area in window coordinates: as last painted, else estimated from the window.
@@ -2704,6 +2856,26 @@ impl Root {
         let start_dir = self.start_dir_for_new_shell(cx);
         self.new_local_with(
             None,
+            None,
+            Layers::default(),
+            None,
+            None,
+            start_dir,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn new_local_tab_with_profile(
+        &mut self,
+        profile: &nekoterm_core::shell::ShellProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self.start_dir_for_new_shell(cx);
+        let local = crate::shell_picker::local_session_for(profile);
+        self.new_local_with(
+            Some(local),
             None,
             Layers::default(),
             None,
@@ -4040,7 +4212,7 @@ impl Root {
         !self.closing_window && self.modals.is_empty()
     }
 
-    /// Cancel file transfers in this window and return their bounded cleanup receivers.
+    /// Cancel file transfers and in-band sessions in this window and return their bounded cleanup receivers.
     pub(crate) fn begin_window_shutdown(
         &mut self,
         cx: &mut Context<Self>,
@@ -4048,6 +4220,7 @@ impl Root {
         self.closing_window = true;
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
+        cancel_panes_inband(&self.ws, &ids, cx);
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
@@ -4423,19 +4596,53 @@ impl Root {
         (tab_id, view)
     }
 
-    /// What closing `panes` does to unfinished transfers of their file browsers, and to the partly
-    /// copied files of failed ones, as sentences (None when there is nothing to say).
+    /// What closing `panes` does to unfinished transfers of their file browsers or in-band
+    /// sessions, and to the partly copied files of failed ones, as sentences (None when there is
+    /// nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
         let all = panes.iter().filter_map(|id| {
             self.files_of_id(*id, cx)
                 .map(|f| f.read(cx).close_decision())
         });
-        match board::CloseDecision::merge(all) {
+        let sftp_note = match board::CloseDecision::merge(all) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
+        };
+        let inband_count = count_active_inband_transfers(&self.ws, panes, cx);
+        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(inband_count);
+        match (sftp_note, inband_note) {
+            (Some(s), Some(i)) => Some(format!("{s} {i}")),
+            (Some(s), None) => Some(s),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
         }
     }
+}
 
+fn count_active_inband_transfers(
+    ws: &Workspace<PaneState>,
+    panes: &[PaneId],
+    cx: &gpui::App,
+) -> usize {
+    panes
+        .iter()
+        .filter(|id| {
+            ws.pane(**id)
+                .and_then(|p| p.view.terminal(cx))
+                .is_some_and(|t| t.read(cx).has_active_inband_transfer())
+        })
+        .count()
+}
+
+fn cancel_panes_inband(ws: &Workspace<PaneState>, ids: &[PaneId], cx: &mut gpui::App) {
+    for id in ids {
+        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+            tv.update(cx, |tv, cx| tv.cancel_inband(cx));
+        }
+    }
+}
+
+impl Root {
     /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
@@ -4962,16 +5169,21 @@ impl Root {
             AppRequest::Connect {
                 bookmark_id,
                 new_tab,
-            } => self.connect_bookmark(
-                bookmark_id,
-                if new_tab {
-                    Dest::NewTab
-                } else {
-                    Dest::ActiveIfDead
-                },
-                window,
-                cx,
-            ),
+            } => {
+                if self.quick.is_some() {
+                    self.close_quick_connect(window, cx);
+                }
+                self.connect_bookmark(
+                    bookmark_id,
+                    if new_tab {
+                        Dest::NewTab
+                    } else {
+                        Dest::ActiveIfDead
+                    },
+                    window,
+                    cx,
+                );
+            }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::BookmarksChanged => {
@@ -5022,6 +5234,15 @@ impl Root {
             }
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
             AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
+            AppRequest::OpenShellProfile(profile) => {
+                self.new_local_tab_with_profile(&profile, window, cx)
+            }
+            AppRequest::SelectTab(tab_id) => {
+                if let Some(i) = self.ws.tab_index_by_id(tab_id) {
+                    self.select(i, window, cx);
+                    self.tab_reveal = TAB_REVEAL_FRAMES;
+                }
+            }
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -5046,6 +5267,12 @@ impl Root {
         if let Some(m) = self.modals.iter_mut().find(|m| m.id == id) {
             m.role = role;
         }
+    }
+
+    fn has_port_forwards_modal(&self) -> bool {
+        self.modals
+            .iter()
+            .any(|m| matches!(m.role, ModalRole::PortForwards))
     }
 
     /// Tell Settings which theme the active tab really uses when that is not the saved one.
@@ -5099,6 +5326,7 @@ impl Root {
             ModalRole::General
             | ModalRole::Settings
             | ModalRole::X11Trust
+            | ModalRole::PortForwards
             | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
@@ -5342,6 +5570,7 @@ impl Root {
             prev,
             on_lock: None,
             on_unlock: None,
+            dismiss: None,
             _sub: Some(sub),
         });
     }
@@ -5363,6 +5592,27 @@ impl Root {
         }
     }
 
+    /// Register what happens when the dimmed backdrop outside the topmost modal is clicked.
+    pub(crate) fn on_backdrop_dismiss_for_top(
+        &mut self,
+        f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    ) {
+        if let Some(m) = self.modals.last_mut() {
+            m.dismiss = Some(f);
+        }
+    }
+
+    /// Allow clicking the dimmed backdrop outside the topmost modal to close it.
+    pub(crate) fn allow_backdrop_dismiss_for_top(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.modals.last().map(|m| m.id) else {
+            return;
+        };
+        let me = cx.entity();
+        self.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |window, cx| {
+            me.update(cx, |r, cx| r.remove_modal(id, window, cx));
+        }));
+    }
+
     /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
     pub(crate) fn push_custom_modal(
         &mut self,
@@ -5380,6 +5630,7 @@ impl Root {
             prev,
             on_lock: None,
             on_unlock: None,
+            dismiss: None,
             _sub: None,
         });
     }
@@ -5745,6 +5996,13 @@ impl Root {
                     self.tear_off_tab_by_id(id, window, cx);
                 }
             }
+            Action::NewTabWithShell => {
+                let anchor = gpui::point(
+                    (window.viewport_size().width - px(220.0)).max(px(16.0)),
+                    px(TAB_BAR_HEIGHT),
+                );
+                self.open_shell_menu(anchor, window, cx);
+            }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
             Action::MoveTab { direction } => {
                 self.move_active_tab(direction == TabMove::Right, window, cx)
@@ -5775,12 +6033,14 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files(None, window, cx),
+            Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
                 }
             }
+            Action::DetachPane => self.detach_active_pane(window, cx),
             Action::FocusPane { target } => self.focus_pane_move(target, window, cx),
             Action::ResizePane { direction, step } => {
                 self.resize_active(direction, step, window, cx)
@@ -5802,6 +6062,12 @@ impl Root {
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
             Action::ShowAbout => self.open_dialog(DialogKind::About, window, cx),
+            Action::InbandSendFile => {
+                self.open_inband_picker(nekoterm_core::inband::Direction::Upload, cx)
+            }
+            Action::InbandReceiveFile => {
+                self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -5836,13 +6102,16 @@ impl Root {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
             Action::CommandPalette => self.open_palette(window, cx),
-            Action::ChangeFontSize { change } => match change {
-                FontChange::Increase => self.change_font_size(1.0, cx),
-                FontChange::Decrease => self.change_font_size(-1.0, cx),
-                FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
-            },
+            Action::ChangeFontSize { change } => {
+                if let Some(tv) = self.active_view(cx) {
+                    tv.update(cx, |v, cx| v.zoom(change, window, cx));
+                }
+            }
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::SyncNow => self.open_dialog(DialogKind::Sync, window, cx),
+            Action::ImportSshConfig => {
+                self.open_dialog(DialogKind::SshConfigImport { preselect: None }, window, cx)
+            }
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => {
                 cx.defer(|cx| {
@@ -5867,36 +6136,29 @@ impl Root {
                 });
             }
             Action::Reconnect => {
-                let target = self
-                    .ws
-                    .active_pane()
-                    .filter(|(_, p)| matches!(p.view, Pane::Ssh(_) | Pane::Stream(_)))
-                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
-                if let Some((id, title, live)) = target {
-                    // Reconnecting a live session ends it: ask first, like closing the tab does.
-                    if reconnect_asks(live) {
-                        let this = cx.entity();
-                        let spec = app::ConfirmSpec {
-                            title: "Reconnect?".into(),
-                            message: format!(
-                                "\"{title}\" still has a running session. Reconnecting ends it and starts a new one."
-                            ),
-                            confirm_label: "Reconnect".into(),
-                            danger: true,
-                            unattended: false,
-                            quiet_period: false,
-                            alt: None,
-                            details: Vec::new(),
-                            then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
-                            }),
-                        };
-                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
-                    } else {
-                        self.connect_pane_again(id, window, cx);
-                    }
+                if let Some((id, _)) = self.ws.active_pane() {
+                    self.reconnect_pane(id, window, cx);
                 }
             }
+        }
+    }
+
+    fn open_inband_picker(
+        &mut self,
+        direction: nekoterm_core::inband::Direction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.active_view(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no live terminal session in this pane.".into(),
+                cx,
+            );
+            return;
+        };
+        let res = v.update(cx, |tv, cx| tv.open_inband_picker(direction, cx));
+        if let Err(msg) = res {
+            self.toast(ToastLevel::Info, msg.into(), cx);
         }
     }
 
@@ -6019,6 +6281,50 @@ impl Root {
             ),
         };
         self.toast(level, text.into(), cx);
+    }
+
+    /// Open the live port-forwards dialog for the active SSH pane (or explain why it cannot open).
+    fn open_port_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ssh_view = self.ws.active_pane().and_then(|(_, ps)| match &ps.view {
+            Pane::Ssh(v) => Some(v.clone()),
+            _ => None,
+        });
+        match ssh_view {
+            Some(v) => self.open_port_forwards_for(&v, window, cx),
+            None => self.toast(
+                ToastLevel::Info,
+                "Port forwards are available on a running SSH pane.".into(),
+                cx,
+            ),
+        }
+    }
+
+    /// Open the live port-forwards dialog for a specific SSH pane.
+    pub(super) fn open_port_forwards_for(
+        &mut self,
+        view: &Entity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_port_forwards_modal() || self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(backend) = view.read(cx).forwards_backend() else {
+            self.toast(
+                ToastLevel::Info,
+                "Port forwards are available once the SSH session is connected.".into(),
+                cx,
+            );
+            return;
+        };
+        let weak = view.downgrade();
+        let spec = app::PortForwardsSpec {
+            backend,
+            on_change: Some(std::rc::Rc::new(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })),
+        };
+        self.open_dialog(DialogKind::PortForwards(spec), window, cx);
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -6935,6 +7241,29 @@ impl Root {
         }
     }
 
+    fn detach_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((pane, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let title = ps.title.clone();
+        let tab_id = panes::alloc_tab_id();
+        if self.ws.detach_pane(pane, tab_id, title).is_none() {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has one pane: there is nothing to detach.".into(),
+                cx,
+            );
+            return;
+        }
+        self.intent = Some(Intent::ActivePane);
+        self.broadcast_reconcile(true, cx);
+        self.apply_sizes(window, cx);
+        self.apply_to_panes(window, cx);
+        self.refresh_titles(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
     /// The pointer moved the divider between panes `before` and `after` of tab `tab_id`. A divider
     /// that no longer exists (the tree changed during the drag), a tab that is not shown and a
     /// zoomed tab ignore it.
@@ -6977,19 +7306,6 @@ impl Root {
             return;
         }
         self.focus_pane(id, window, cx);
-    }
-
-    fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let v = appearance::step_font_size(self.settings.font_size, delta);
-        self.set_font_size(v, cx);
-    }
-
-    fn set_font_size(&mut self, v: f32, cx: &mut Context<Self>) {
-        app::with_store(
-            cx,
-            move |s| s.store().update_settings(|st| st.font_size = v).ok(),
-            |_, _, _| {},
-        );
     }
 
     /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
@@ -7053,6 +7369,28 @@ impl Root {
         cx.notify();
     }
 
+    fn tab_protocol(&self, t: &panes::Tab, cx: &gpui::App) -> String {
+        let Some(ps) = self
+            .ws
+            .pane(t.active)
+            .or_else(|| self.ws.pane(t.label_pane()))
+        else {
+            return String::new();
+        };
+        match &ps.view {
+            Pane::Local(_) => "Local".into(),
+            Pane::Ssh(v) => {
+                if v.read(cx).is_files_pane() {
+                    "Files".into()
+                } else {
+                    "SSH".into()
+                }
+            }
+            Pane::Stream(v) => v.read(cx).protocol_label().into(),
+            Pane::Notice(_) => "Notice".into(),
+        }
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_view.is_some() {
             self.close_palette(window, cx);
@@ -7064,9 +7402,31 @@ impl Root {
             .active_pane()
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
-        let p = cx.new(|cx| CommandPalette::new(window, log_ended, cx));
+        let tab_entries: Vec<crate::palette_view::TabEntry> = self
+            .ws
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::palette_view::TabEntry {
+                tab_id: t.id,
+                index: i,
+                title: t.title.clone(),
+                protocol: self.tab_protocol(t, cx),
+            })
+            .collect();
+        let p = cx.new(|cx| {
+            let mut pal = CommandPalette::new(window, log_ended, cx);
+            pal.set_tabs(tab_entries, cx);
+            pal
+        });
         let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
-            if matches!(req, AppRequest::CloseDialog | AppRequest::Run(_)) {
+            if matches!(
+                req,
+                AppRequest::CloseDialog
+                    | AppRequest::Run(_)
+                    | AppRequest::OpenShellProfile(_)
+                    | AppRequest::SelectTab(_)
+            ) {
                 this.close_palette(window, cx);
             }
             if !matches!(req, AppRequest::CloseDialog) {
@@ -7074,19 +7434,25 @@ impl Root {
             }
         });
         let weak = p.downgrade();
+        if !self.discovered_shells.is_empty() {
+            let shells = self.discovered_shells.clone();
+            p.update(cx, |p, cx| p.set_shells(shells, cx));
+        }
+        self.ensure_shells_fresh(cx);
         self.palette_view = Some((p, sub));
-        // The quick commands are read off the UI thread and added to the open palette when they
-        // arrive; the palette is usable meanwhile. Guarded by the palette's weak handle so a
-        // closed-and-reopened palette never receives a stale load.
+        // Quick commands and saved bookmarks are read off the UI thread and added to the open
+        // palette when they arrive; the palette is usable meanwhile. Guarded by the palette's weak
+        // handle so a closed-and-reopened palette never receives a stale load.
         app::with_store(
             cx,
             |svc| {
-                let quick = svc.store().list_quick_commands().ok();
+                let quick = svc.store().list_quick_commands().ok().unwrap_or_default();
                 let layouts = svc.store().list_layouts().ok();
-                (quick, layouts)
+                let bookmarks = svc.store().list_bookmarks().ok().unwrap_or_default();
+                (quick, layouts, bookmarks)
             },
             move |root: &mut Root, res, cx| {
-                let Some((quick_opt, layouts_opt)) = res else {
+                let Some((quick_list, layouts_opt, bm_list)) = res else {
                     return;
                 };
                 let Some(target) = weak.upgrade() else { return };
@@ -7096,17 +7462,6 @@ impl Root {
                     .is_some_and(|(cur, _)| *cur == target)
                 {
                     return;
-                }
-                if let Some(list) = quick_opt {
-                    let entries = list
-                        .into_iter()
-                        .map(|q| crate::palette_view::QuickEntry {
-                            id: q.id,
-                            name: q.name,
-                            description: q.description,
-                        })
-                        .collect();
-                    target.update(cx, |p, cx| p.set_quick(entries, cx));
                 }
                 if let Some(layouts) = layouts_opt {
                     root.layouts = layouts.clone();
@@ -7120,12 +7475,59 @@ impl Root {
                         .collect();
                     target.update(cx, |p, cx| p.set_layouts(entries, cx));
                 }
+                let quick = quick_list
+                    .into_iter()
+                    .map(|q| crate::palette_view::QuickEntry {
+                        id: q.id,
+                        name: q.name,
+                        description: q.description,
+                    })
+                    .collect();
+                let bookmarks = bm_list
+                    .into_iter()
+                    .filter(|b| crate::sidebar::kind_available(&b.kind_str()))
+                    .map(|b| crate::palette_view::BookmarkEntry {
+                        destination: palette_bookmark_hint(&b),
+                        id: b.id,
+                        title: b.title,
+                    })
+                    .collect();
+                target.update(cx, |p, cx| p.set_store_entries(quick, bookmarks, cx));
             },
         );
         self.sync_focus(window, cx);
         cx.notify();
     }
+}
 
+fn palette_bookmark_hint(b: &nekoterm_store::Bookmark) -> String {
+    use nekoterm_store::model::Session;
+    match &b.session {
+        Session::Ssh(s) => {
+            let mut out = if s.username.is_empty() {
+                s.host.clone()
+            } else {
+                format!("{}@{}", s.username, s.host)
+            };
+            if s.port != 22 {
+                out.push_str(&format!(":{}", s.port));
+            }
+            out
+        }
+        Session::Telnet(t) => {
+            if t.port != 23 {
+                format!("{}:{}", t.host, t.port)
+            } else {
+                t.host.clone()
+            }
+        }
+        Session::Serial(sr) => format!("{} ({})", sr.port, sr.baud),
+        Session::Local(_) => "Local shell".into(),
+        Session::Unknown(_) => String::new(),
+    }
+}
+
+impl Root {
     // ---------------------------------------------------------- quick connect
 
     fn open_quick_connect(
@@ -8218,6 +8620,8 @@ impl Root {
             broadcast::COLOUR.1,
             broadcast::COLOUR.2,
         );
+        let zoom_tip = crate::discover::action_tip(&self.keymap, "Zoom pane", &Action::ToggleZoom);
+        let close_tip = crate::discover::action_tip(&self.keymap, "Close pane", &Action::ClosePane);
         let mut headed: Vec<PaneId> = Vec::new();
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
@@ -8226,7 +8630,7 @@ impl Root {
             } else {
                 None
             };
-            let header = crate::ui::mark_bar::header_height(several, chip.is_some());
+            let header = crate::ui::mark_bar::header_height(several);
             if header > 0.0 {
                 headed.push(id);
             }
@@ -8238,13 +8642,17 @@ impl Root {
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
                     .child(view)
                     .into_any_element()
             } else {
                 view
             };
-            // A press anywhere on the pane (capture phase: a pane's own prompt may swallow it)
-            // makes it the active one.
+            // A press on the pane content or header title (capture phase: a pane's own prompt may
+            // swallow it) makes it the active one; header zoom/close buttons stay outside the
+            // capture target so clicking them does not steal focus.
             let mut cell = div()
                 .id(("pane", id.raw()))
                 .absolute()
@@ -8252,9 +8660,11 @@ impl Root {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h))
-                .capture_any_mouse_down(
-                    cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
-                )
+                .when(header == 0.0, |d| {
+                    d.capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
+                })
                 .child(body);
             // The active pane has the accent border while the keyboard is in the panes, and the
             // same border, quieter, while it is in the sidebar or a layer above (exactly one area
@@ -8275,25 +8685,158 @@ impl Root {
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
-            // In a split every pane says what kind of session it holds (the tab's own mark
-            // follows the active pane): its mark in a strip above the pane, which the pane's
-            // view and size (`pane_header`) leave free, so the chip covers nothing.
-            if header > 0.0
-                && let Some(chip) = chip
-            {
-                cell = cell.child(
+            // In a split, every pane shows a slim 22 px header strip with active dot, optional
+            // mark chip, truncated title, and compact Zoom & Close buttons. Single-pane and zoomed
+            // tabs stay header-free (`header == 0.0`).
+            if header > 0.0 {
+                let is_active = id == active;
+                let dot_color = if is_active {
+                    if keyboard_in_panes {
+                        p.pane_active
+                    } else {
+                        p.pane_active_quiet
+                    }
+                } else {
+                    p.text_dim
+                };
+                let title_color = if is_active { p.text } else { p.text_dim };
+                let pane_title = crate::ui::display::display_text(&ps.title, 48);
+                let hover = p.hover;
+                let text_col = p.text;
+                let (t_zoom, t_close) = (this.clone(), this.clone());
+                let mut title_part = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .capture_any_mouse_down(
+                        cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_none()
+                            .rounded(px(3.0))
+                            .bg(hsla(dot_color)),
+                    );
+                if let Some(chip) = chip {
+                    title_part = title_part.child(chip);
+                }
+                title_part = title_part.child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(header))
-                        .flex()
-                        .items_center()
-                        .px(px(4.0))
-                        .bg(hsla(p.panel))
-                        .child(chip),
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(hsla(title_color))
+                        .child(pane_title),
                 );
+                let hdr = div()
+                    .id(("pane-header", id.raw()))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(header))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .pr(px(6.0))
+                    .bg(hsla(p.panel))
+                    .border_b_1()
+                    .border_color(hsla(p.border))
+                    .child(title_part)
+                    .child(
+                        div()
+                            .id(("pane-zoom", id.raw()))
+                            .debug_selector(move || format!("pane-zoom-{}", id.raw()))
+                            .w(px(18.0))
+                            .h(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(zoom_tip.clone(), p))
+                            .child(crate::ui::icons::icon_sized(
+                                crate::ui::icons::PANE_ZOOM,
+                                hsla(p.text_dim),
+                                11.0,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_zoom.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content()
+                                        || r.ws.tab_index_of(id) != Some(r.ws.active)
+                                    {
+                                        return;
+                                    }
+                                    if r.ws
+                                        .tabs
+                                        .get(r.ws.active)
+                                        .is_some_and(|t| t.zoomed.is_none())
+                                        && panes::zooming_would_hide_prompt(
+                                            id,
+                                            &r.prompt_panes(r.ws.active, cx),
+                                        )
+                                    {
+                                        r.toast(
+                                            ToastLevel::Info,
+                                            "Another pane is waiting for an answer. Answer it first, then zoom."
+                                                .into(),
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    r.pane_clicked(id, window, cx);
+                                    r.toggle_zoom(window, cx);
+                                })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("pane-close", id.raw()))
+                            .debug_selector(move || format!("pane-close-{}", id.raw()))
+                            .w(px(18.0))
+                            .h(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(close_tip.clone(), p))
+                            .child(crate::ui::icons::icon_sized(
+                                crate::ui::icons::PANE_CLOSE,
+                                hsla(p.text_dim),
+                                11.0,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_close.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content()
+                                        || r.ws.tab_index_of(id) != Some(r.ws.active)
+                                    {
+                                        return;
+                                    }
+                                    r.request_close_pane(id, window, cx);
+                                })
+                            }),
+                    );
+                cell = cell.child(hdr);
             }
             let receiving = broadcast::shows_receiving(&active_bc, id, Some(active), &eligible);
             if let Some(color) = mark {
@@ -8311,7 +8854,7 @@ impl Root {
                 cell = cell.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
+                        .top(px(header + 2.0))
                         .left(px(2.0))
                         .px(px(6.0))
                         .py(px(1.0))
@@ -8344,7 +8887,7 @@ impl Root {
                 cell = cell.child(
                     div()
                         .absolute()
-                        .top(px(4.0))
+                        .top(px(header + 4.0))
                         .right(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
@@ -8509,6 +9052,12 @@ impl Root {
             self.tab_seen = seen;
             self.tab_reveal = TAB_REVEAL_FRAMES;
         }
+        if self.tab_overflow_settling {
+            self.tab_overflow_settling = false;
+            self.tab_reveal = self.tab_reveal.max(TAB_REVEAL_FRAMES);
+            cx.notify();
+            return;
+        }
         if self.tab_reveal == 0 {
             return;
         }
@@ -8539,17 +9088,18 @@ impl Root {
 }
 
 impl Root {
-    /// The height of the strip above `pane` that holds its mark chip: only a marked pane of a
-    /// tab with several panes (and not the zoomed one) has it. Both the drawing in `layout_view`
-    /// and the size given to the pane in `apply_sizes` use this, so they agree.
-    fn pane_header(&self, pane: PaneId, cx: &gpui::App) -> f32 {
+    /// The height of the strip above `pane`: every pane of a tab with several panes (and not the
+    /// zoomed one) has the 22 px header strip. Both `layout_view` and `apply_sizes` use this, so
+    /// they agree.
+    fn pane_header(&self, pane: PaneId, _cx: &gpui::App) -> f32 {
         let several = self
             .ws
             .tab_index_of(pane)
             .and_then(|i| self.ws.tabs.get(i))
             .is_some_and(|t| t.layout.leaf_count() > 1 && t.zoomed != Some(pane));
-        crate::ui::mark_bar::header_height(several, self.pane_marking(pane, cx).0.is_shown())
+        crate::ui::mark_bar::header_height(several)
     }
+
     fn check_sidebar_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.sidebar.read(cx).menu_open() {
             return;
@@ -8573,9 +9123,8 @@ impl Root {
             });
         }
     }
-}
 
-impl Root {
+    /// Remove the duplicate inline `impl Render for Root` that came from the merge conflict.
     fn finish_tab_drag_release(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
@@ -8655,79 +9204,9 @@ impl Root {
         }
         cx.notify();
     }
-}
 
-impl Render for Root {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.check_term_menu(window, cx);
-        self.check_tab_menu(window, cx);
-        self.check_files_menu(window, cx);
-        self.check_sidebar_menu(window, cx);
-        self.track_window_question(window, cx);
-        let owns_globals = self.owns_window_globals(window, cx);
-        let gate_owner = self.focus_state(window, cx).owner();
-        if owns_globals {
-            KeyboardGate::set(cx, gate_owner);
-        }
-        // A window resized across the narrow limit shows or hides the left panel (once, after this
-        // frame: the layout of the panes follows).
-        let width = f32::from(window.viewport_size().width);
-        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
-            != self.sidebar_visible
-            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
-        {
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
-            });
-        }
-        let p = self.palette;
-        // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
-        // somewhere the owner does not accept, fix it once this frame has been drawn.
-        if !self.focus_check_pending && self.focus_needs_attention(window, cx) {
-            self.focus_check_pending = true;
-            let this = cx.entity();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |r, cx| {
-                    r.focus_check_pending = false;
-                    r.sync_focus_with(true, window, cx);
-                });
-            });
-        }
-        let modal_open = !self.modals.is_empty();
-        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
-        // that were showing (their element is now covered, and gpui keeps such a tooltip).
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open());
-        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
-            crate::ui::tooltip::modal_opened(cx);
-        }
-        self.layers_seen = layers;
-        if owns_globals {
-            let dialog_open = layers > 0;
-            if cx
-                .try_global::<crate::ui::tooltip::DialogOpen>()
-                .is_none_or(|d| d.0 != dialog_open)
-            {
-                cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
-            }
-            if cx
-                .try_global::<crate::files::ModalsOpen>()
-                .is_none_or(|m| m.0 != modal_open)
-            {
-                cx.set_global(crate::files::ModalsOpen(modal_open));
-            }
-        }
-        let keychain_waiting = crate::window_hub::keychain_waiting(cx);
-        self.toasts.update(cx, |t, _| {
-            t.set_palette(p);
-            t.set_top(crate::ui::toast::toast_top(keychain_waiting));
-        });
-        self.settle_activity();
-        let specs: Vec<TabSpec> = self
-            .ws
+    pub(super) fn tab_specs(&self, cx: &gpui::App) -> Vec<TabSpec> {
+        self.ws
             .tabs
             .iter()
             .enumerate()
@@ -8800,7 +9279,81 @@ impl Render for Root {
                     }),
                 }
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_term_menu(window, cx);
+        self.check_tab_menu(window, cx);
+        self.check_shell_menu(window, cx);
+        self.check_files_menu(window, cx);
+        self.check_sidebar_menu(window, cx);
+        self.track_window_question(window, cx);
+        let gate_owner = self.focus_state(window, cx).owner();
+        let owns_globals = self.owns_window_globals(window, cx);
+        if owns_globals {
+            KeyboardGate::set(cx, gate_owner);
+        }
+        // A window resized across the narrow limit shows or hides the left panel (once, after this
+        // frame: the layout of the panes follows).
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            != self.sidebar_visible
+            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
+        {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
+            });
+        }
+        let p = self.palette;
+        // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
+        // somewhere the owner does not accept, fix it once this frame has been drawn.
+        if !self.focus_check_pending && self.focus_needs_attention(window, cx) {
+            self.focus_check_pending = true;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.focus_check_pending = false;
+                    r.sync_focus_with(true, window, cx);
+                });
+            });
+        }
+        let modal_open = !self.modals.is_empty();
+        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
+        // that were showing (their element is now covered, and gpui keeps such a tooltip).
+        let layers = self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.active_menu.is_some())
+            + usize::from(self.sidebar.read(cx).menu_open());
+        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
+            crate::ui::tooltip::modal_opened(cx);
+        }
+        self.layers_seen = layers;
+        if owns_globals {
+            let dialog_open = layers > 0;
+            if cx
+                .try_global::<crate::ui::tooltip::DialogOpen>()
+                .is_none_or(|d| d.0 != dialog_open)
+            {
+                cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
+            }
+            if cx
+                .try_global::<crate::files::ModalsOpen>()
+                .is_none_or(|m| m.0 != modal_open)
+            {
+                cx.set_global(crate::files::ModalsOpen(modal_open));
+            }
+        }
+        let keychain_waiting = crate::window_hub::keychain_waiting(cx);
+        self.toasts.update(cx, |t, _| {
+            t.set_palette(p);
+            t.set_top(crate::ui::toast::toast_top(keychain_waiting));
+        });
+        self.settle_activity();
+        let specs = self.tab_specs(cx);
         let this = cx.entity();
         self.reveal_active_tab(cx);
         let tab_hooks = self.tab_hooks(window, cx);
@@ -8833,7 +9386,8 @@ impl Render for Root {
                 );
             self.tab_tear_off_hint.set(tear);
         }
-        let (t_sel, t_close, t_new, t_new_win, t_side, t_set) = (
+        let (t_sel, t_close, t_new, t_new_win, t_side, t_set, t_ov) = (
+            this.clone(),
             this.clone(),
             this.clone(),
             this.clone(),
@@ -8878,6 +9432,8 @@ impl Render for Root {
         let new_win_tip = tip("New window", &Action::NewWindow);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
+        let hover = p.hover;
+        let text_hover = p.text;
         let tab_bar = div()
             .flex()
             .flex_row()
@@ -8905,6 +9461,7 @@ impl Render for Root {
                     .when(self.sidebar_visible, |d| {
                         d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
                     })
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child("\u{2630}")
                     .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
@@ -8936,6 +9493,25 @@ impl Render for Root {
                 move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
                 &tab_hooks,
                 &self.tab_scroll,
+                self.tab_overflow,
+                move |next, window, cx| {
+                    let t_ov = t_ov.clone();
+                    window.defer(cx, move |_window, cx| {
+                        t_ov.update(cx, |r, cx| {
+                            if r.tab_overflow != next {
+                                r.tab_overflow = next;
+                                if next {
+                                    r.tab_overflow_settling = true;
+                                    r.tab_reveal = TAB_REVEAL_FRAMES;
+                                } else {
+                                    let y = r.tab_scroll.offset().y;
+                                    r.tab_scroll.set_offset(gpui::point(px(0.0), y));
+                                }
+                                cx.notify();
+                            }
+                        })
+                    });
+                },
             )))
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
@@ -8968,6 +9544,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::KEYBOARD,
                         hsla(p.text_dim),
@@ -8986,6 +9563,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::PALETTE,
                         hsla(p.text_dim),
@@ -9004,6 +9582,7 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_hover)))
                     .child(crate::ui::icons::icon(
                         crate::ui::icons::GEAR,
                         hsla(p.text_dim),
@@ -9079,6 +9658,39 @@ impl Render for Root {
                 .text_size(px(12.0))
                 .child("Temporary profile: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
         });
+        let touch_capture = this.clone();
+        let activity_capture = gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let touch_down = touch_capture.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && matches!(
+                            ev.button,
+                            gpui::MouseButton::Left | gpui::MouseButton::Right
+                        )
+                    {
+                        touch_down.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+                let touch_move = touch_capture.clone();
+                window.on_mouse_event(move |_ev: &gpui::MouseMoveEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        touch_move.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+                let touch_scroll = touch_capture.clone();
+                window.on_mouse_event(move |_ev: &gpui::ScrollWheelEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        touch_scroll.update(cx, |r, cx| r.touch(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0();
         let mut root = div()
             .id("root")
             .size_full()
@@ -9152,6 +9764,7 @@ impl Render for Root {
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
             }))
+            .child(activity_capture)
             .child(tab_bar);
         if let Some(b) = temp_banner {
             root = root.child(b);
@@ -9168,6 +9781,9 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some(bar) = self.build_status_bar(cx) {
+            root = root.child(bar);
+        }
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
@@ -9176,8 +9792,14 @@ impl Render for Root {
         if let Some(layer) = self.window_question_layer(window, cx) {
             root = root.child(layer);
         }
+        let top_modal = self.modals.len().saturating_sub(1);
         for (depth, m) in self.modals.iter().enumerate() {
-            root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
+            let on_dismiss = (depth == top_modal).then(|| m.dismiss.clone()).flatten();
+            root = root.child(crate::ui::modal::backdrop_dismissable(
+                m.view.clone(),
+                depth,
+                on_dismiss,
+            ));
         }
         let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
         if keychain_waiting {
@@ -9217,6 +9839,7 @@ impl Render for Root {
             );
         }
         if let Some((pv, _)) = &self.palette_view {
+            let close_pal = this.clone();
             root = root.child(
                 div()
                     .id("palette-backdrop")
@@ -9230,7 +9853,18 @@ impl Render for Root {
                     .pt(px(crate::palette_view::PALETTE_TOP))
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
                     .occlude()
-                    .child(pv.clone()),
+                    .on_click(move |_e, w, cx| {
+                        close_pal.update(cx, |r, cx| r.close_palette(w, cx));
+                    })
+                    .child(
+                        div()
+                            .id("palette-dialog-wrap")
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(pv.clone()),
+                    ),
             );
         }
         root.child(self.toasts.clone())
@@ -9377,6 +10011,9 @@ mod tests {
         assert!(!prefetch_usable(&s));
         s.default_shell = None;
         s.default_shell_args = vec!["-l".into()];
+        assert!(!prefetch_usable(&s));
+        let mut s = AppSettings::default();
+        crate::inband_ui::set_enabled(&mut s, false);
         assert!(!prefetch_usable(&s));
     }
 
@@ -9860,7 +10497,7 @@ mod tests {
         ));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(test, not(windows)))]
     mod cmd_f_routing_tests {
         use super::super::*;
         use crate::session::{EventSource, Session, SessionEvent};
@@ -10070,6 +10707,1001 @@ mod tests {
                     "Find in a terminal tab must still open terminal Find"
                 );
             });
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    mod gpui_regressions {
+        use super::*;
+        use crate::app::{KeymapGlobal, ProfilesGlobal, SettingsGlobal, ThemesGlobal};
+        use crate::session::{EventSource, Session, SessionEvent};
+        use alacritty_terminal::grid::Dimensions;
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        struct NullSession;
+        impl Session for NullSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+
+        struct Events(Receiver<SessionEvent>);
+        impl EventSource for Events {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        fn make_test_root(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<Root>, &mut gpui::VisualTestContext) {
+            let store = nekoterm_store::Store::open_in_memory().expect("in-memory store");
+            let services = Services::new(store);
+            let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+            let palette = Palette::from_theme(&themes[0]);
+            cx.update(|cx| {
+                cx.set_global(services);
+                cx.set_global(palette);
+                cx.set_global(SettingsGlobal(Arc::new(AppSettings::default())));
+                cx.set_global(ThemesGlobal(themes.clone()));
+                cx.set_global(ProfilesGlobal(Arc::new(Vec::new())));
+                cx.set_global(KeymapGlobal(Keymap::default()));
+            });
+            let (root, vcx): (Entity<Root>, &mut gpui::VisualTestContext) =
+                cx.add_window_view(Root::new_for_test);
+            vcx.simulate_resize(gpui::size(px(1000.0), px(640.0)));
+            vcx.update(|w, _| w.activate_window());
+            vcx.run_until_parked();
+            (root, vcx)
+        }
+
+        fn add_null_terminal_tab(
+            root: &Entity<Root>,
+            vcx: &mut gpui::VisualTestContext,
+            title: &str,
+        ) -> (PaneId, Entity<TerminalView>, Sender<SessionEvent>) {
+            let (tx, rx) = channel();
+            let mut term_out = None;
+            let pane_id = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let settings = r.term_settings(&Layers::default(), cx);
+                let theme = r.renderer_theme(&r.settings.theme_id.clone(), settings.min_contrast);
+                let view = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        settings,
+                        theme,
+                        title.into(),
+                        crate::session::Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                term_out = Some(view.clone());
+                let sub =
+                    cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
+                        ViewEvent::TitleChanged => this.pane_title_changed(pane_id, window, cx),
+                        ViewEvent::ScrollChanged
+                            if this.ws.is_active(pane_id)
+                                && crate::status_bar::enabled(&this.settings) =>
+                        {
+                            cx.notify();
+                        }
+                        _ => {}
+                    });
+                r.push_tab(
+                    pane_id,
+                    Pane::Local(view),
+                    title.into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    None,
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+            });
+            (pane_id, term_out.expect("term"), tx)
+        }
+
+        fn split_null_terminal_pane(
+            root: &Entity<Root>,
+            vcx: &mut gpui::VisualTestContext,
+            target: PaneId,
+            title: &str,
+        ) -> (PaneId, Sender<SessionEvent>) {
+            let (tx, rx) = channel();
+            let pane_id = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let settings = r.term_settings(&Layers::default(), cx);
+                let theme = r.renderer_theme(&r.settings.theme_id.clone(), settings.min_contrast);
+                let view = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        settings,
+                        theme,
+                        title.into(),
+                        crate::session::Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                let sub = cx.subscribe_in(&view, window, move |_this, _v, _ev, _w, _cx| {});
+                r.push_tab(
+                    pane_id,
+                    Pane::Local(view),
+                    title.into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    None,
+                    sub,
+                    Placement::Split {
+                        target,
+                        axis: Axis::Horizontal,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            (pane_id, tx)
+        }
+
+        #[gpui::test]
+        fn pane_close_on_unfocused_pane_in_broadcast_keeps_active_and_broadcast(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (root, vcx) = make_test_root(cx);
+            let (a, _, _tx_a) = add_null_terminal_tab(&root, vcx, "A");
+            let (b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "B");
+            let (c, _tx_c) = split_null_terminal_pane(&root, vcx, b, "C");
+            root.update_in(vcx, |r, window, cx| {
+                r.pane_clicked(a, window, cx);
+                r.toggle_broadcast(crate::ui::broadcast::Scope::Tab, window, cx);
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+                assert_eq!(r.broadcast.scope(), Some(crate::ui::broadcast::Scope::Tab));
+                // Disable confirm_on_close so clicking pane-close closes B directly.
+                let mut s = (*r.settings).clone();
+                s.confirm_on_close = false;
+                r.settings = Arc::new(s);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            let close_b = vcx
+                .debug_bounds(Box::leak(
+                    format!("pane-close-{}", b.raw()).into_boxed_str(),
+                ))
+                .expect("pane-close button bounds for B");
+            vcx.simulate_click(close_b.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert!(r.ws.pane(b).is_none(), "pane B should be closed");
+                assert!(r.ws.pane(c).is_some(), "pane C should remain");
+                assert_eq!(
+                    r.ws.active_pane_id(),
+                    Some(a),
+                    "active pane A must not lose focus when closing unfocused B"
+                );
+                assert_eq!(
+                    r.broadcast.scope(),
+                    Some(crate::ui::broadcast::Scope::Tab),
+                    "broadcast must remain running"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn pane_zoom_on_unfocused_pane_while_prompt_active_refuses_without_stealing_focus(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (root, vcx) = make_test_root(cx);
+            let a = PaneId::alloc();
+            root.update_in(vcx, |r, window, cx| {
+                let ssh = cx.new(|cx| SshView::new_with_prompt_for_test("host-a", window, cx));
+                let sub = cx.subscribe_in(&ssh, window, |_, _, _, _, _| {});
+                r.push_tab(
+                    a,
+                    Pane::Ssh(ssh),
+                    "A".into(),
+                    None,
+                    Layers::default(),
+                    LogMeta::default(),
+                    None,
+                    sub,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+            });
+            let (b, _tx_b) = split_null_terminal_pane(&root, vcx, a, "B");
+            root.update_in(vcx, |r, window, cx| {
+                r.pane_clicked(a, window, cx);
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            let zoom_b = vcx
+                .debug_bounds(Box::leak(format!("pane-zoom-{}", b.raw()).into_boxed_str()))
+                .expect("pane-zoom button bounds for B");
+            vcx.simulate_click(zoom_b.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert_eq!(
+                    r.ws.active_pane_id(),
+                    Some(a),
+                    "refused zoom on B must not steal focus from prompt pane A"
+                );
+                assert_eq!(r.ws.tabs[r.ws.active].zoomed, None);
+            });
+        }
+
+        #[gpui::test]
+        fn tab_picker_updates_keyboard_gate_on_open_and_escape(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(crate::ui::focus::terminal_accepts_input(cx));
+                assert!(crate::ui::focus::terminal_accepts_click(cx));
+            });
+
+            root.update_in(vcx, |r, window, cx| {
+                r.open_tab_picker(gpui::point(px(20.0), px(20.0)), window, cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(
+                    !crate::ui::focus::terminal_accepts_click(cx),
+                    "terminal must not accept clicks while tab picker is open"
+                );
+            });
+
+            vcx.simulate_keystrokes("escape");
+            vcx.run_until_parked();
+
+            vcx.read(|cx| {
+                assert!(
+                    crate::ui::focus::terminal_accepts_input(cx),
+                    "terminal must accept input immediately after Escape closes tab picker"
+                );
+                assert!(
+                    crate::ui::focus::terminal_accepts_click(cx),
+                    "terminal must accept clicks immediately after Escape closes tab picker"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn status_bar_updates_scrollback_and_clears_on_bottom(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (id, term, tx) = add_null_terminal_tab(&root, vcx, "scroll");
+            root.update_in(vcx, |r, window, cx| {
+                let mut s = (*r.settings).clone();
+                crate::status_bar::set_enabled(&mut s, true);
+                r.settings = Arc::new(s);
+                r.pane_clicked(id, window, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            // Feed enough lines so the terminal builds scrollback history.
+            let mut payload = String::new();
+            for i in 0..80 {
+                payload.push_str(&format!("line {i}\r\n"));
+            }
+            let _ = tx.send(SessionEvent::Output(payload.into_bytes().into()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = term.read_with(vcx, |t, _| {
+                    t.terminal()
+                        .is_some_and(|tv| tv.term.lock().grid().history_size() >= 20)
+                });
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "scrollback history did not arrive"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                vcx.run_until_parked();
+            }
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(m.scrollback, None);
+            });
+            assert!(vcx.debug_bounds("sb-scrollback").is_none());
+
+            // Scroll up via Shift+PageUp -> ViewEvent::ScrollChanged triggers status bar update
+            // without any manual refresh.
+            vcx.simulate_keystrokes("shift-pageup");
+            vcx.run_until_parked();
+
+            let off = term.read_with(vcx, |t, _| t.scrollback_offset());
+            assert!(off > 0, "expected positive scrollback offset, got {off}");
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(
+                    m.scrollback.as_deref(),
+                    Some(format!("\u{2191}{off}").as_str())
+                );
+            });
+            assert!(
+                vcx.debug_bounds("sb-scrollback").is_some(),
+                "scrollback badge must render in status bar after scrolling up"
+            );
+
+            // Return to bottom by sending a key -> scrollback badge clears.
+            vcx.simulate_keystrokes("a");
+            vcx.run_until_parked();
+
+            assert_eq!(term.read_with(vcx, |t, _| t.scrollback_offset()), 0);
+            root.read_with(vcx, |r, cx| {
+                let m = r.status_bar_model(cx).expect("status bar enabled");
+                assert_eq!(m.scrollback, None);
+            });
+        }
+
+        #[gpui::test]
+        fn batch_close_aborts_when_anchor_tab_closes_before_confirm(cx: &mut gpui::TestAppContext) {
+            let (root, vcx) = make_test_root(cx);
+            let (_p1, _, _tx1) = add_null_terminal_tab(&root, vcx, "T1");
+            let (_p2, _, _tx2) = add_null_terminal_tab(&root, vcx, "T2");
+            let (_p3, _, _tx3) = add_null_terminal_tab(&root, vcx, "T3");
+
+            let t1_id = root.read_with(vcx, |r, _| r.ws.tabs[0].id);
+            let t2_id = root.read_with(vcx, |r, _| r.ws.tabs[1].id);
+            let t3_id = root.read_with(vcx, |r, _| r.ws.tabs[2].id);
+
+            // Open confirm dialog for closing others while keeping T1.
+            root.update_in(vcx, |r, window, cx| {
+                r.request_close_tabs(t1_id, vec![t2_id, t3_id], "Close other tabs", window, cx);
+                assert_eq!(r.modals.len(), 1);
+                // T1 closes before user confirms.
+                r.close_tab(0, window, cx);
+                assert_eq!(r.ws.tabs.len(), 2);
+            });
+            vcx.run_until_parked();
+
+            // User confirms the stale dialog (Enter confirms the ConfirmDialog).
+            vcx.simulate_keystrokes("enter");
+            vcx.run_until_parked();
+
+            root.read_with(vcx, |r, _| {
+                assert_eq!(
+                    r.ws.tabs.len(),
+                    2,
+                    "remaining tabs must not be closed if anchor tab T1 vanished"
+                );
+            });
+            vcx.read(|cx| {
+                assert!(!crate::window_hub::is_quitting(cx), "app must not quit");
+            });
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{MouseButton, TestAppContext, VisualTestContext, point, size};
+
+    fn open_test_root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_shell_init);
+        let store = Store::open_in_memory().expect("store");
+        let svc = Services::new(store);
+        cx.update(|window, app| {
+            app.set_global(svc);
+            root.update(app, |r, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn dialogs_open_matches_backdrop_dismisses_policy(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let confirm = DialogKind::Confirm(app::ConfirmSpec {
+            title: "Confirm".into(),
+            message: "Proceed?".into(),
+            confirm_label: "OK".into(),
+            danger: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: Rc::new(|_, _| {}),
+        });
+        let unlock = DialogKind::Unlock {
+            reason: "Unlock".into(),
+        };
+        let editor = DialogKind::Editor(EditTarget::New {
+            group_id: None,
+            prefill: None,
+        });
+        let about = DialogKind::About;
+        let settings = DialogKind::Settings(SettingsSection::General);
+
+        for (label, expected, kind) in [
+            (
+                "confirm",
+                crate::ui::modal::backdrop_dismisses(&confirm),
+                confirm,
+            ),
+            (
+                "unlock",
+                crate::ui::modal::backdrop_dismisses(&unlock),
+                unlock,
+            ),
+            (
+                "editor",
+                crate::ui::modal::backdrop_dismisses(&editor),
+                editor,
+            ),
+            ("about", crate::ui::modal::backdrop_dismisses(&about), about),
+            (
+                "settings",
+                crate::ui::modal::backdrop_dismisses(&settings),
+                settings,
+            ),
+        ] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.open_dialog(kind, window, cx);
+                    let top = r.modals.last().expect(label);
+                    assert_eq!(
+                        top.dismiss.is_some(),
+                        expected,
+                        "{label} dismiss hook mismatch"
+                    );
+                    let id = top.id;
+                    r.remove_modal(id, window, cx);
+                });
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn left_click_inside_dismissable_modal_touches_idle_timer(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::About, window, cx);
+            });
+            crate::window_hub::set_idle_state_for_test(
+                Instant::now() - Duration::from_secs(120),
+                true,
+                app,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Click near the center of the 1000x640 window (inside modal-dialog-wrap, which calls stop_propagation).
+        cx.simulate_mouse_down(
+            point(px(500.0), px(320.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(px(500.0), px(320.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let (last_activity, idle_locked) = crate::window_hub::idle_state_for_test(app);
+            assert!(!idle_locked, "left click inside modal must call touch()");
+            assert!(
+                last_activity.elapsed() < Duration::from_secs(5),
+                "last_activity must be refreshed"
+            );
+        });
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.modals.len(),
+                1,
+                "click inside modal wrap must not dismiss modal"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn connect_request_closes_quick_connect_underneath(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_quick_connect(None, window, cx);
+                assert!(r.quick.is_some());
+                r.open_dialog(
+                    DialogKind::Editor(EditTarget::New {
+                        group_id: None,
+                        prefill: None,
+                    }),
+                    window,
+                    cx,
+                );
+                r.handle_request(
+                    AppRequest::Connect {
+                        bookmark_id: "nonexistent".into(),
+                        new_tab: true,
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+                r.handle_request(AppRequest::CloseDialog, None, window, cx);
+                assert!(
+                    r.quick.is_none(),
+                    "Quick Connect underneath must close on Connect"
+                );
+                assert_ne!(
+                    r.focus_state(window, cx).owner(),
+                    Layer::QuickConnect,
+                    "Quick Connect must no longer own focus"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn e2e_paths_click_coordinates_hit_targets_at_1000x640(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx);
+            });
+        });
+        refresh(cx);
+        let kb = cx.debug_bounds("sec-Keybindings").expect("sec-Keybindings");
+        assert!(kb.contains(&point(px(173.0), px(292.0))));
+
+        cx.simulate_click(point(px(173.0), px(292.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let chg_new_tab = cx
+            .debug_bounds("key-change-new_tab")
+            .expect("key-change-new_tab");
+        assert!(chg_new_tab.contains(&point(px(756.0), px(288.0))));
+
+        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("ctrl-shift-w");
+        refresh(cx);
+        let keep = cx.debug_bounds("key-keep").expect("key-keep");
+        assert!(keep.contains(&point(px(577.0), px(223.0))));
+        cx.simulate_click(point(px(577.0), px(223.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let chg_new_tab2 = cx
+            .debug_bounds("key-change-new_tab")
+            .expect("key-change-new_tab after keep");
+        assert!(chg_new_tab2.contains(&point(px(756.0), px(288.0))));
+        cx.simulate_click(point(px(756.0), px(288.0)), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("alt-x");
+        refresh(cx);
+        let anyway = cx.debug_bounds("key-anyway").expect("key-anyway");
+        assert!(anyway.contains(&point(px(327.0), px(242.0))));
+        cx.simulate_click(point(px(327.0), px(242.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let reset = cx
+            .debug_bounds("key-reset-new_tab")
+            .expect("key-reset-new_tab");
+        assert!(reset.contains(&point(px(833.0), px(313.0))));
+        cx.simulate_click(point(px(833.0), px(313.0)), gpui::Modifiers::none());
+        refresh(cx);
+
+        let wheel_pos = point(px(560.0), px(400.0));
+        for _ in 0..60 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: wheel_pos,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+        refresh(cx);
+        let chg_settings = cx
+            .debug_bounds("key-change-settings")
+            .expect("key-change-settings");
+        assert!(chg_settings.size.width > px(0.0) && chg_settings.size.height > px(0.0));
+        cx.simulate_click(chg_settings.center(), gpui::Modifiers::none());
+        refresh(cx);
+        cx.simulate_keystrokes("backspace");
+        refresh(cx);
+        for _ in 0..60 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: wheel_pos,
+                delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+        }
+        refresh(cx);
+        let chg_palette = cx
+            .debug_bounds("key-change-command_palette")
+            .expect("key-change-command_palette");
+        assert!(chg_palette.size.width > px(0.0) && chg_palette.size.height > px(0.0));
+
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                if let Some(id) = r.modals.last().map(|m| m.id) {
+                    r.remove_modal(id, window, cx);
+                }
+                if let Some(svc) = app::services(cx) {
+                    let _ = svc.store().record_quick_connect("tester@127.0.0.1:2201");
+                }
+                r.open_quick_connect(None, window, cx);
+            });
+        });
+        refresh(cx);
+        let qc_save = cx.debug_bounds("qc-save").expect("qc-save");
+        let qc_close = cx.debug_bounds("qc-close").expect("qc-close");
+        assert!(qc_save.contains(&point(px(887.0), px(52.0))));
+        assert!(qc_save.contains(&point(px(925.0), px(51.0))));
+        assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod port_forwards_modal_tests {
+    use super::*;
+    use crate::ssh_view::{LiveSshConn, TestLiveConn};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn open_port_forwards_for_does_not_stack_duplicates_and_reopens_after_close(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, cx) = cx.add_window_view(Root::new_for_test);
+        let ssh_view = root.update_in(cx, |_r, window, cx| {
+            let live: Arc<dyn LiveSshConn> = TestLiveConn::new(Vec::new());
+            cx.new(|cx| SshView::new_running_for_test(live, window, cx))
+        });
+
+        root.update_in(cx, |r, window, cx| {
+            r.open_port_forwards_for(&ssh_view, window, cx);
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+
+        let modal_id = root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.len(), 1, "second open must not stack a duplicate");
+            assert!(r.has_port_forwards_modal());
+            r.modals[0].id
+        });
+
+        root.update_in(cx, |r, window, cx| {
+            r.remove_modal(modal_id, window, cx);
+        });
+        root.read_with(cx, |r, _| {
+            assert!(r.modals.is_empty());
+            assert!(!r.has_port_forwards_modal());
+        });
+
+        // Reopening after close works cleanly.
+        root.update_in(cx, |r, window, cx| {
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+        let reopened_id = root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.len(), 1);
+            assert!(r.has_port_forwards_modal());
+            r.modals[0].id
+        });
+        assert_ne!(reopened_id, modal_id);
+
+        // Close and open another modal: blocks_content() prevents opening PortForwards on top.
+        root.update_in(cx, |r, window, cx| {
+            r.remove_modal(reopened_id, window, cx);
+            r.open_dialog(DialogKind::About, window, cx);
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.modals.len(),
+                1,
+                "PortForwards must not stack over another modal"
+            );
+            assert!(!r.has_port_forwards_modal());
+        });
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod inband_root_tests {
+    use super::*;
+    use crate::inband_ui::InbandPaneState;
+    use crate::session::InbandMsg;
+    use crate::view::TermSettings;
+    use bytes::Bytes;
+    use gpui::TestAppContext;
+    use nekoterm_core::inband::{
+        DEFAULT_ASK_TIMEOUT, DirSink, Direction, FileMeta, FileSink, Offer, OfferSource, Protocol,
+        Role, SinkOpen, TransferEvent,
+    };
+    use nekoterm_core::stream::{
+        BoxFuture, ByteSession, SessionEvent as CoreEvent, SessionKind, SessionState,
+    };
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    struct MockByte {
+        written: Mutex<Vec<u8>>,
+        state: Mutex<SessionState>,
+    }
+
+    impl MockByte {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                written: Mutex::new(Vec::new()),
+                state: Mutex::new(SessionState::Running),
+            })
+        }
+        fn written_snapshot(&self) -> Vec<u8> {
+            self.written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    struct WrapByte(Arc<MockByte>);
+
+    impl ByteSession for WrapByte {
+        fn kind(&self) -> SessionKind {
+            SessionKind::Pty
+        }
+        fn state(&self) -> SessionState {
+            self.0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+        fn try_write(&self, data: Bytes) -> bool {
+            self.0
+                .written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(&data);
+            true
+        }
+        fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+            self.try_write(data);
+            Box::pin(async { true })
+        }
+        fn write_blocking(&self, data: Bytes) -> bool {
+            self.try_write(data)
+        }
+        fn resize(&self, _c: u16, _r: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) {
+            *self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                SessionState::Ended(nekoterm_core::stream::SessionEnd::ClosedLocally);
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn make_pane(
+        app: &mut gpui::App,
+    ) -> (
+        Entity<TerminalView>,
+        Arc<MockByte>,
+        tokio::sync::mpsc::Sender<CoreEvent>,
+    ) {
+        let byte = MockByte::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let connected = crate::streams::adapter::connected(
+            Box::new(WrapByte(byte.clone())),
+            rx,
+            crate::streams::adapter::Flavour::Local,
+        )
+        .expect("connected");
+        let tv = app.new(|cx| {
+            TerminalView::from_connected_with(
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                "root-inband".into(),
+                connected,
+                None,
+                80,
+                24,
+                cx,
+            )
+        });
+        (tv, byte, tx)
+    }
+
+    #[gpui::test]
+    fn transfers_note_singular_plural_at_terminal_and_quit_cancels_inband(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("dup.txt"), b"old").expect("write");
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        let mut sink = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh = std::thread::spawn(move || {
+            let meta = FileMeta::file("dup.txt", Some(4));
+            sink.open(&meta).expect("open")
+        });
+        let req = ask_rx.recv().expect("ask request");
+
+        let (p1, p2) = (PaneId::alloc(), PaneId::alloc());
+        let (tv1, b1, _tx1, tv2, b2, _tx2) = cx.update(|app| {
+            let (tv1, b1, tx1) = make_pane(app);
+            let (tv2, b2, tx2) = make_pane(app);
+            (tv1, b1, tx1, tv2, b2, tx2)
+        });
+
+        // Use add_window_view to obtain real Subscription values for PaneState.
+        let (sub1, sub2) = {
+            let t1 = tv1.clone();
+            let t2 = tv2.clone();
+            let (_, vcx) = cx.add_window_view(|_w, _cx| gpui::Empty);
+            vcx.update(|_w, app| (app.observe(&t1, |_, _| {}), app.observe(&t2, |_, _| {})))
+        };
+
+        cx.update(|app| {
+            let pane_state = |tv: Entity<TerminalView>, sub: gpui::Subscription| PaneState {
+                view: Pane::Local(tv),
+                title: "t".into(),
+                osc: String::new(),
+                bookmark_id: None,
+                fingerprint: None,
+                layers: Layers::default(),
+                log: LogMeta::default(),
+                private: false,
+                quick_text: None,
+                open_label: "t".into(),
+                activity: Default::default(),
+                history_target: None,
+                _sub: Some(sub),
+            };
+            let mut ws: Workspace<PaneState> = Workspace::default();
+            ws.push_tab(1, "t1".into(), p1, pane_state(tv1.clone(), sub1));
+            ws.push_tab(2, "t2".into(), p2, pane_state(tv2.clone(), sub2));
+            let ids = [p1, p2];
+
+            // Idle: at_terminal is true, count is 0.
+            assert!(ws.pane(p1).expect("p1").view.at_terminal(app));
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 0);
+            assert_eq!(InbandPaneState::close_warning_for_count(0), None);
+
+            // Offered excludes pane from broadcast/quick commands.
+            tv1.update(app, |tv, cx| {
+                tv.handle_inband_msg(
+                    InbandMsg::Transfer {
+                        id: 1,
+                        event: TransferEvent::Offered(Offer {
+                            direction: Direction::Download,
+                            protocol: Protocol::Zmodem,
+                            files: vec![],
+                            source: OfferSource::Detected,
+                        }),
+                    },
+                    cx,
+                );
+            });
+            assert!(!ws.pane(p1).expect("p1").view.at_terminal(app));
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 0);
+
+            // ManualPicker also excludes pane from broadcast/quick commands.
+            tv1.update(app, |tv, cx| tv.decline_inband(cx));
+            tv1.update(app, |tv, cx| {
+                tv.open_inband_picker(Direction::Download, cx)
+                    .expect("picker");
+            });
+            assert!(!ws.pane(p1).expect("p1").view.at_terminal(app));
+
+            // Start active transfers on both panes -> singular then plural wording.
+            tv1.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl1");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start1");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    Some(dir.path().to_path_buf()),
+                );
+                tv.terminal().expect("term1").shared.push_inband_ask(req);
+                cx.notify();
+            });
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 1);
+            assert_eq!(
+                InbandPaneState::close_warning_for_count(1).as_deref(),
+                Some("An in-band file transfer is still running. Closing cancels it.")
+            );
+
+            tv2.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl2");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start2");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    Some(dir.path().to_path_buf()),
+                );
+                cx.notify();
+            });
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 2);
+            assert_eq!(
+                InbandPaneState::close_warning_for_count(2).as_deref(),
+                Some("2 in-band file transfers are still running. Closing cancels them.")
+            );
+
+            // Quit cancellation cancels both transfers and drains queued Ask with Skip.
+            cancel_panes_inband(&ws, &ids, app);
+        });
+
+        assert_eq!(jh.join().expect("sink thread"), SinkOpen::Skip);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !(b1.written_snapshot().contains(&0x18) && b2.written_snapshot().contains(&0x18)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected CAN abort bytes on both panes"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }

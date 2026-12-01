@@ -468,6 +468,72 @@ pub fn theme_preview_model(t: &Theme) -> ThemePreviewModel {
     }
 }
 
+/// Responsive height for the Settings nav + scroll pane from the window viewport height.
+/// Matches `400.0` at the 640 px default E2E window height so existing E2E click positions hold,
+/// shrinks cleanly for `640x480`, and expands on taller windows.
+pub fn pane_body_height(viewport_height: f32) -> f32 {
+    (viewport_height * 0.92 - 188.8).max(240.0)
+}
+
+/// Safe suggested file name for exporting `theme_name` as `.nekotheme`.
+pub fn theme_export_suggested_name(theme_name: &str) -> String {
+    let mut stem: String = theme_name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    stem = stem.trim_matches(['.', ' ', '-']).to_string();
+    if stem.is_empty() {
+        stem = "theme".to_string();
+    }
+    format!("{stem}.nekotheme")
+}
+
+/// Group keymap rows by `discover::Group` in `Group::ORDER`, filtered by whitespace-separated
+/// query terms matching action title, resolved bookmark title, action id, pretty chords, or group
+/// title (case-insensitive).
+pub fn grouped_keybinding_rows(
+    keymap: &Keymap,
+    query: &str,
+    bookmark_title: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(crate::discover::Group, Vec<Action>)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut buckets: Vec<(crate::discover::Group, Vec<Action>)> = crate::discover::Group::ORDER
+        .iter()
+        .map(|g| (*g, Vec::new()))
+        .collect();
+    for a in keymap.rows() {
+        let group = crate::discover::group_of(&a);
+        if !words.is_empty() {
+            let title = a
+                .bookmark_id()
+                .and_then(bookmark_title)
+                .unwrap_or_else(|| a.title());
+            let chords = keymap
+                .chords(&a)
+                .iter()
+                .map(Chord::pretty)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hay = format!("{title} {} {chords} {}", a.text(), group.title()).to_lowercase();
+            if !words.iter().all(|w| hay.contains(w.as_str())) {
+                continue;
+            }
+        }
+        if let Some((_, list)) = buckets.iter_mut().find(|(g, _)| *g == group) {
+            list.push(a);
+        }
+    }
+    buckets.retain(|(_, list)| !list.is_empty());
+    buckets
+}
+
 /// Result of looking at a key press while capturing a shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Capture {
@@ -684,6 +750,7 @@ pub struct SettingsDialog {
     // keybindings
     keymap: Keymap,
     key_edit: KeyEdit,
+    kb_filter: Entity<TextField>,
     key_msg: Option<String>,
     /// What the bookmarks named by the keybindings are (title, what they run), once read.
     /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
@@ -1023,6 +1090,30 @@ impl SettingsDialog {
                 .placeholder("Search settings")
                 .with_padding(search::ICON_ROOM, search::HINT_ROOM)
         });
+        let kb_filter =
+            cx.new(|cx| TextField::new("settings-kb-filter", cx).placeholder("Filter shortcuts"));
+        subs.push(
+            cx.subscribe(&kb_filter, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    this.clear_key_edit();
+                    this.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                FieldEvent::Cancel => {
+                    if matches!(this.key_edit, KeyEdit::Capturing(_)) {
+                        this.key_edit = KeyEdit::Idle;
+                        this.key_msg = None;
+                        cx.notify();
+                    } else if !this.kb_filter.read(cx).text().is_empty() {
+                        this.kb_filter.update(cx, |f, cx| f.clear(cx));
+                        cx.notify();
+                    } else {
+                        this.escape(cx);
+                    }
+                }
+                FieldEvent::Submit => {}
+            }),
+        );
         subs.push(
             cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => this.search_changed(cx),
@@ -1100,6 +1191,7 @@ impl SettingsDialog {
             env: Default::default(),
             keymap,
             key_edit: KeyEdit::Idle,
+            kb_filter,
             key_msg: None,
             bookmarks: None,
             kb_base,
@@ -1430,6 +1522,23 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    pub(crate) fn close_from_backdrop(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.key_edit, KeyEdit::Capturing(_)) {
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
+            cx.notify();
+            return;
+        }
+        if self.quick.editing.is_some()
+            || self.pf.editing.is_some()
+            || self.te.draft.as_ref().is_some_and(|d| d.is_dirty())
+            || self.theme_op.is_running()
+        {
+            return;
+        }
+        self.close(cx);
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.pf_flush(cx);
         self.flush(cx);
@@ -1631,17 +1740,66 @@ impl SettingsDialog {
         .detach();
     }
 
+    fn browse_export(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
+            return;
+        };
+        let text = t.to_text();
+        let cur = self.export_path.read(cx).text().trim().to_string();
+        let dir = Path::new(&cur)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(nekoterm_store::default_export_dir);
+        let suggested = theme_export_suggested_name(&t.name);
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        self.spawn_browse_export(rx, text, cx);
+    }
+
+    fn spawn_browse_export(
+        &mut self,
+        rx: futures::channel::oneshot::Receiver<gpui::Result<Option<std::path::PathBuf>>>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let msg = match rx.await {
+                Ok(Ok(Some(p))) => {
+                    let _ = this.update(cx, |d, cx| {
+                        let s = p.to_string_lossy().to_string();
+                        d.export_path.update(cx, |f, cx| f.set_text(&s, cx));
+                        d.export_theme_text(s.trim().to_string(), text, cx);
+                    });
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    format!("The system file picker is not available ({e}). Type the path instead.")
+                }
+                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+            };
+            let _ = this.update(cx, |d, cx| {
+                d.themes_msg = Some((false, msg));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn export_selected(&mut self, cx: &mut Context<Self>) {
         let path = self.export_path.read(cx).text().trim().to_string();
         let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
+        self.export_theme_text(path, t.to_text(), cx);
+    }
+
+    fn export_theme_text(&mut self, path: String, text: String, cx: &mut Context<Self>) {
         if path.is_empty() {
             self.themes_msg = Some((false, "Enter a file path to write the theme to.".into()));
             cx.notify();
             return;
         }
-        let text = t.to_text();
         let p2 = path.clone();
         crate::app::bg(
             cx,
@@ -1959,6 +2117,38 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
+        self.clear_key_edit();
+        self.kb_filter.update(cx, |f, cx| f.clear(cx));
+        self.keymap.reset_all();
+        self.kb_base.clear();
+        self.key_msg = Some("All shortcuts were reset to their defaults.".into());
+        self.queue("keybindings", clear_all_keybindings, cx);
+        self.flush(cx);
+        self.show_key_message(cx);
+    }
+
+    fn ask_reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.key_edit, KeyEdit::Capturing(_)) {
+            self.key_edit = KeyEdit::Idle;
+            cx.notify();
+        }
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Reset all shortcuts?".into(),
+            message: "Reset all keyboard shortcuts to their defaults? Custom shortcuts and unbound actions will be lost.".into(),
+            confirm_label: "Reset all".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |_w, cx| {
+                me.update(cx, |d, cx| d.reset_all_keybindings(cx));
+            }),
+        })));
+    }
+
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::Conflict(c) = std::mem::take(&mut self.key_edit) {
             if let Err(e) = self.keymap.unbind(&c.other) {
@@ -2005,6 +2195,7 @@ impl SettingsDialog {
             &self.sync_path,
             &self.bg.path,
             &self.search,
+            &self.kb_filter,
         ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
@@ -2238,6 +2429,26 @@ impl SettingsDialog {
                                         .insert(crate::tab_activity::KEY.to_string(), false.into());
                                 }
                             },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::status_bar::KEY,
+                checkbox(
+                    "status-bar",
+                    "Show bottom status bar",
+                    crate::status_bar::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::status_bar::enabled(&this.s);
+                        this.queue(
+                            crate::status_bar::KEY,
+                            move |s| crate::status_bar::set_enabled(s, on),
                             cx,
                         )
                     }),
@@ -2733,6 +2944,44 @@ impl SettingsDialog {
                 cx,
             ),
         ];
+        let bell_chosen = crate::view::bell_chosen(&self.s);
+        let bell_seg = |id: &'static str,
+                        label: &'static str,
+                        v: crate::view::BellMode,
+                        cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                bell_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::view::BELL_KEY,
+                        move |s| {
+                            if v == crate::view::BellMode::Visual {
+                                s.extra.remove(crate::view::BELL_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::view::BELL_KEY.to_string(),
+                                    crate::view::serialize_bell(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let bell_segs: Vec<crate::ui::widgets::Seg> = vec![
+            bell_seg("bell-off", "Off", crate::view::BellMode::Off, cx),
+            bell_seg("bell-visual", "Visual", crate::view::BellMode::Visual, cx),
+            bell_seg(
+                "bell-audible",
+                "Audible",
+                crate::view::BellMode::Audible,
+                cx,
+            ),
+        ];
         let mut font_col = div()
             .flex()
             .flex_col()
@@ -2878,12 +3127,43 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::inband_ui::SETTING_KEY,
+                checkbox(
+                    "inband-transfers",
+                    "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+                    crate::inband_ui::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::inband_ui::enabled(&this.s);
+                        this.queue(
+                            crate::inband_ui::SETTING_KEY,
+                            move |s| crate::inband_ui::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
                     "Right-click",
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                "ui.bell",
+                form_row_stacked(
+                    "Bell",
+                    Some("Visual flashes the pane; Audible plays the system alert sound where supported".into()),
+                    segmented("bell-mode", p, bell_segs),
                     p,
                 ),
                 p,
@@ -3191,7 +3471,20 @@ impl SettingsDialog {
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(div().flex_1().child(self.export_path.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(self.export_path.clone()),
+                        )
+                        .child(button(
+                            "theme-export-browse",
+                            "Browse...",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.browse_export(cx)),
+                        ))
                         .child(button(
                             "theme-export",
                             "Export",
@@ -3276,14 +3569,17 @@ impl SettingsDialog {
                     .flex()
                     .gap(px(8.0))
                     .py(px(4.0))
-                    .child(button(
-                        "key-anyway",
-                        "Bind anyway",
-                        ButtonKind::Danger,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.bind_anyway(cx)),
-                    ))
+                    .child(
+                        button(
+                            "key-anyway",
+                            "Bind anyway",
+                            ButtonKind::Danger,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.bind_anyway(cx)),
+                        )
+                        .debug_selector(|| "key-anyway".to_string()),
+                    )
                     .child(button(
                         "key-cancel-warn",
                         "Cancel",
@@ -3313,18 +3609,21 @@ impl SettingsDialog {
                         p,
                         cx.listener(|this, _e, _w, cx| this.replace_conflict(cx)),
                     ))
-                    .child(button(
-                        "key-keep",
-                        "Keep old",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.key_edit = KeyEdit::Idle;
-                            this.key_msg = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        button(
+                            "key-keep",
+                            "Keep old",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.key_edit = KeyEdit::Idle;
+                                this.key_msg = None;
+                                cx.notify();
+                            }),
+                        )
+                        .debug_selector(|| "key-keep".to_string()),
+                    ),
             );
         }
         for (i, pr) in self.keymap.problems().iter().enumerate() {
@@ -3387,56 +3686,98 @@ impl SettingsDialog {
             ));
         }
         let overrides = self.keymap.overrides();
-        for a in self.keymap.rows() {
-            let id = a.text();
-            let capturing = self.key_edit.is_capturing(&a);
-            let label = if capturing {
-                "Press keys...".to_string()
-            } else {
-                self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
-            };
-            let changed = overrides.contains_key(&id);
-            let (a_change, a_reset) = (a.clone(), a.clone());
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(2.0))
-                    .child(self.row_title(&a, p))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
-                            .child(label),
-                    )
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-change-{id}").into()),
-                        if capturing { "Cancel" } else { "Change" },
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.key_edit.toggle_capture(a_change.clone());
-                            this.key_msg = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-reset-{id}").into()),
-                        "Reset",
-                        ButtonKind::Ghost,
-                        changed,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.keymap.reset(&a_reset);
-                            this.key_edit = KeyEdit::Idle;
-                            this.key_msg = None;
-                            this.persist_keymap(None, cx);
-                        }),
-                    )),
-            );
+        let has_overrides = !overrides.is_empty();
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .child(div().flex_1().min_w(px(0.0)).child(self.kb_filter.clone()))
+                .child(button(
+                    "key-reset-all",
+                    "Reset all to defaults",
+                    ButtonKind::Secondary,
+                    has_overrides,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.ask_reset_all_keybindings(cx)),
+                )),
+        );
+        let query = self.kb_filter.read(cx).text().to_string();
+        let groups = grouped_keybinding_rows(&self.keymap, &query, &|id| {
+            self.bookmarks
+                .as_ref()
+                .and_then(|m| m.get(id))
+                .and_then(|entry| entry.as_ref())
+                .map(|trust| trust.title.clone())
+        });
+        if groups.is_empty() {
+            col = col.child(message("No shortcuts match.", p.text_dim));
+        }
+        for (group, actions) in groups {
+            col = col.child(section_title(group.title(), p));
+            for a in actions {
+                let id = a.text();
+                let capturing = self.key_edit.is_capturing(&a);
+                let label = if capturing {
+                    "Press keys...".to_string()
+                } else {
+                    self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
+                };
+                let changed = overrides.contains_key(&id);
+                let (a_change, a_reset) = (a.clone(), a.clone());
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .py(px(2.0))
+                        .child(self.row_title(&a, p))
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
+                                .child(label),
+                        )
+                        .child(
+                            button(
+                                gpui::ElementId::Name(format!("key-change-{id}").into()),
+                                if capturing { "Cancel" } else { "Change" },
+                                ButtonKind::Secondary,
+                                true,
+                                p,
+                                cx.listener(move |this, _e, w, cx| {
+                                    w.focus(&this.focus);
+                                    this.key_edit.toggle_capture(a_change.clone());
+                                    this.key_msg = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("key-change-{id}")
+                            }),
+                        )
+                        .child(
+                            button(
+                                gpui::ElementId::Name(format!("key-reset-{id}").into()),
+                                "Reset",
+                                ButtonKind::Ghost,
+                                changed,
+                                p,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    this.keymap.reset(&a_reset);
+                                    this.key_edit = KeyEdit::Idle;
+                                    this.key_msg = None;
+                                    this.persist_keymap(None, cx);
+                                }),
+                            )
+                            .debug_selector(move || format!("key-reset-{id}")),
+                        ),
+                );
+            }
         }
         col
     }
@@ -3572,6 +3913,12 @@ impl SettingsDialog {
 
 use gpui::Div;
 
+/// Reset all stored keybindings and clear any recorded external-binding trust entries.
+pub fn clear_all_keybindings(s: &mut AppSettings) {
+    s.keybindings.clear();
+    binding_trust::apply(s, &[]);
+}
+
 /// The stored keybindings after a save: what is stored now (`current`) with only the changes the
 /// dialog made applied (`new` against `base`, the bindings the dialog last knew). With nothing
 /// changed elsewhere this is `new`; a binding added or changed elsewhere meanwhile survives.
@@ -3637,7 +3984,8 @@ impl Render for SettingsDialog {
                     cx.notify();
                     let _ = window;
                 }))
-                .child(*name);
+                .child(*name)
+                .debug_selector(move || format!("sec-{name}"));
             nav = nav.child(crate::ui::widgets::focus_ring_edge(item, &p));
         }
         let right = scroll_container("settings-pane", &self.scroll, &p)
@@ -3665,6 +4013,7 @@ impl Render for SettingsDialog {
             window.focus(&h);
         }
         let header = self.render_header(&p, cx);
+        let pane_h = pane_body_height(f32::from(window.viewport_size().height));
         let body = div()
             .flex()
             .flex_col()
@@ -3675,7 +4024,7 @@ impl Render for SettingsDialog {
                     .flex()
                     .flex_row()
                     .gap(px(14.0))
-                    .h(px(400.0))
+                    .h(px(pane_h))
                     // In a short window the dialog is capped in height: this area gives way
                     // (the page scrolls) instead of running out of the frame over the footer.
                     .flex_shrink()
@@ -4143,6 +4492,55 @@ mod tests {
         assert_eq!(names.get(6), Some(&"Quick commands"));
         assert_eq!(names.get(7), Some(&"Profiles"));
     }
+
+    #[test]
+    fn pane_body_height_fits_small_windows_keeps_e2e_baseline_and_grows_on_large_windows() {
+        assert!((pane_body_height(640.0) - 400.0).abs() < 0.01);
+        assert!(pane_body_height(480.0) >= 240.0 && pane_body_height(480.0) < 280.0);
+        assert!(pane_body_height(1080.0) > 700.0);
+    }
+
+    #[test]
+    fn theme_export_suggested_name_sanitizes_and_adds_extension() {
+        assert_eq!(
+            theme_export_suggested_name("NekoTerm Dark"),
+            "NekoTerm Dark.nekotheme"
+        );
+        assert_eq!(theme_export_suggested_name("a/b:c*d"), "a-b-c-d.nekotheme");
+        assert_eq!(theme_export_suggested_name("..."), "theme.nekotheme");
+    }
+
+    #[test]
+    fn keybindings_are_grouped_and_filtered() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("open_bookmark:id=bm1".to_string(), "ctrl-alt-j".to_string());
+        let km = Keymap::from_overrides(&overrides);
+        let groups = grouped_keybinding_rows(&km, "", &|id| {
+            (id == "bm1").then(|| "Staging Web".to_string())
+        });
+        assert!(!groups.is_empty());
+        let order: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+
+        let filtered = grouped_keybinding_rows(&km, "staging", &|id| {
+            (id == "bm1").then(|| "Staging Web".to_string())
+        });
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, crate::discover::Group::Connections);
+        assert_eq!(
+            filtered[0].1,
+            vec![Action::OpenBookmark {
+                id: "bm1".to_string()
+            }]
+        );
+
+        let by_chord = grouped_keybinding_rows(&km, "ctrl+shift+t", &|_| None);
+        assert!(by_chord.iter().any(|(_, v)| v.contains(&Action::NewTab)));
+
+        assert!(grouped_keybinding_rows(&km, "no-such-xyz", &|_| None).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -4173,5 +4571,15 @@ mod merge_tests {
         assert_eq!(merge_keybindings(&base, &new, &base), new);
         // A reset in the dialog removes the stored entry.
         assert!(!merge_keybindings(&new, &base, &new).contains_key("close_tab"));
+    }
+
+    #[test]
+    fn clear_all_keybindings_wipes_externally_added_entries_outside_kb_base() {
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        s.keybindings.insert("new_tab".into(), "alt-1".into());
+        s.keybindings
+            .insert("open_bookmark:id=ext".into(), "ctrl-alt-k".into());
+        super::clear_all_keybindings(&mut s);
+        assert!(s.keybindings.is_empty());
     }
 }
