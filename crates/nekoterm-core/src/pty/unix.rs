@@ -236,18 +236,99 @@ fn dup_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(n) })
 }
 
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: i32) -> Option<OwnedFd> {
-    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
-    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    // SAFETY: a non-negative result is a fresh descriptor we own.
-    (r >= 0).then(|| unsafe { OwnedFd::from_raw_fd(r as RawFd) })
+enum ExitWatch {
+    /// An OS descriptor (`pidfd` on Linux, `kqueue` on macOS/BSD) that becomes `POLLIN` when the
+    /// child exits.
+    Fd(OwnedFd),
+    /// The child had already exited before the watch was registered (`ESRCH`).
+    #[cfg_attr(
+        not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )),
+        allow(dead_code)
+    )]
+    AlreadyExited,
+    /// No OS exit-watch fd available (or `opts.poll_fallback`); fall back to `FALLBACK_TICK_MS`.
+    PollFallback,
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_pidfd(_pid: i32) -> Option<OwnedFd> {
-    // kqueue EVFILT_PROC would do on macOS; the 100 ms waitpid tick is used instead (untested there).
-    None
+#[cfg(target_os = "linux")]
+fn open_exit_watch(pid: i32) -> ExitWatch {
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if r >= 0 {
+        // SAFETY: a non-negative result is a fresh descriptor we own.
+        ExitWatch::Fd(unsafe { OwnedFd::from_raw_fd(r as RawFd) })
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        ExitWatch::AlreadyExited
+    } else {
+        ExitWatch::PollFallback
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn open_exit_watch(pid: i32) -> ExitWatch {
+    // SAFETY: kqueue() allocates a new kernel event queue descriptor or returns -1.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return ExitWatch::PollFallback;
+    }
+    // SAFETY: kq is a fresh descriptor we exclusively own.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    // SAFETY: flag update on a descriptor we own.
+    unsafe {
+        let fl = libc::fcntl(kq.as_raw_fd(), libc::F_GETFD);
+        if fl < 0 || libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, fl | libc::FD_CLOEXEC) < 0 {
+            return ExitWatch::PollFallback;
+        }
+    }
+    // SAFETY: kevent is plain C data; zero-initialised then populated with the fields we use.
+    let mut kev: libc::kevent = unsafe { std::mem::zeroed() };
+    kev.ident = pid as _;
+    kev.filter = libc::EVFILT_PROC;
+    kev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    kev.fflags = libc::NOTE_EXIT;
+    loop {
+        // SAFETY: registering one changelist entry on our kqueue descriptor; no eventlist output.
+        let r = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &kev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if r >= 0 {
+            return ExitWatch::Fd(kq);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ESRCH) => return ExitWatch::AlreadyExited,
+            _ => return ExitWatch::PollFallback,
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn open_exit_watch(_pid: i32) -> ExitWatch {
+    ExitWatch::PollFallback
 }
 
 /// A worker thread could not start: do not leave an unattended shell behind.
@@ -300,10 +381,10 @@ impl Session {
                 return Err(e);
             }
         };
-        let pidfd = if opts.poll_fallback {
-            None
+        let exit_watch = if opts.poll_fallback {
+            ExitWatch::PollFallback
         } else {
-            open_pidfd(pid)
+            open_exit_watch(pid)
         };
         let core = Arc::new(Core {
             pid,
@@ -317,7 +398,7 @@ impl Session {
         let sink = Sink::new(out_tx, core.clone());
         std::thread::Builder::new()
             .name(format!("pty-read-{name}"))
-            .spawn(move || reader_main(read_fd, sink, pidfd))
+            .spawn(move || reader_main(read_fd, sink, exit_watch))
             .map_err(|e| abort_spawn(pid, &e))?;
         let c = core.clone();
         std::thread::Builder::new()
@@ -518,18 +599,18 @@ fn read_into(fd: RawFd, buf: &mut BytesMut) -> std::io::Result<usize> {
 struct Reader {
     fd: OwnedFd,
     out: Out<Sink>,
-    pidfd: Option<OwnedFd>,
+    exit_watch: ExitWatch,
 }
 
 fn ms_until(d: Instant, now: Instant) -> i32 {
     i32::try_from(d.saturating_duration_since(now).as_millis() + 1).unwrap_or(i32::MAX)
 }
 
-fn reader_main(fd: OwnedFd, sink: Sink, pidfd: Option<OwnedFd>) {
+fn reader_main(fd: OwnedFd, sink: Sink, exit_watch: ExitWatch) {
     let mut r = Reader {
         fd,
         out: Out::new(sink),
-        pidfd,
+        exit_watch,
     };
     let end = r.run();
     if matches!(end, State::Closed | State::Failed(_)) {
@@ -543,8 +624,15 @@ impl Reader {
         self.out.sink.core.clone()
     }
 
-    fn pidfd_raw(&self) -> RawFd {
-        self.pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    fn exit_fd_raw(&self) -> RawFd {
+        match &self.exit_watch {
+            ExitWatch::Fd(fd) => fd.as_raw_fd(),
+            ExitWatch::AlreadyExited | ExitWatch::PollFallback => -1,
+        }
+    }
+
+    fn has_exit_fd(&self) -> bool {
+        matches!(self.exit_watch, ExitWatch::Fd(_))
     }
 
     /// Main loop. Returns the final state (already recorded in `Core`).
@@ -554,6 +642,7 @@ impl Reader {
         let mut eof = false;
         let mut exit: Option<(State, Instant)> = None;
         let mut last_check = Instant::now();
+        let mut checked_already_exited = false;
 
         loop {
             if core.is_closing() {
@@ -574,14 +663,22 @@ impl Reader {
             }
             if exit.is_some() {
                 lim(20);
-            } else if self.pidfd.is_none() {
-                lim(FALLBACK_TICK_MS);
+            } else {
+                match self.exit_watch {
+                    ExitWatch::Fd(_) => {}
+                    ExitWatch::AlreadyExited => lim(if checked_already_exited { 5 } else { 0 }),
+                    ExitWatch::PollFallback => lim(FALLBACK_TICK_MS),
+                }
             }
             let mut fds = [
                 pollfd(if eof { -1 } else { raw }, libc::POLLIN),
                 pollfd(core.reader_wake.fd(), libc::POLLIN),
                 pollfd(
-                    if exit.is_some() { -1 } else { self.pidfd_raw() },
+                    if exit.is_some() {
+                        -1
+                    } else {
+                        self.exit_fd_raw()
+                    },
                     libc::POLLIN,
                 ),
             ];
@@ -624,13 +721,18 @@ impl Reader {
                 continue;
             }
 
-            // Watch for the child exiting (pidfd readiness, or the fallback tick).
+            // Watch for the child exiting (OS exit fd readiness, immediate check, or fallback tick).
             if exit.is_none() {
-                let due = if self.pidfd.is_some() {
-                    fds[2].revents != 0
-                } else {
-                    !got || now.duration_since(last_check)
-                        >= Duration::from_millis(FALLBACK_TICK_MS as u64)
+                let due = match self.exit_watch {
+                    ExitWatch::Fd(_) => fds[2].revents != 0,
+                    ExitWatch::AlreadyExited => {
+                        checked_already_exited = true;
+                        true
+                    }
+                    ExitWatch::PollFallback => {
+                        !got || now.duration_since(last_check)
+                            >= Duration::from_millis(FALLBACK_TICK_MS as u64)
+                    }
                 };
                 if due {
                     last_check = now;
@@ -705,14 +807,14 @@ impl Reader {
             }
             let wait = if killed {
                 50
-            } else if self.pidfd.is_some() {
+            } else if self.has_exit_fd() {
                 ms_until(start + CLOSE_GRACE, Instant::now())
             } else {
                 20
             };
             let mut fds = [
                 pollfd(if master_done { -1 } else { raw }, libc::POLLIN),
-                pollfd(self.pidfd_raw(), libc::POLLIN),
+                pollfd(self.exit_fd_raw(), libc::POLLIN),
             ];
             poll_fds(&mut fds, wait);
         }
@@ -920,5 +1022,63 @@ mod tests {
         assert!(hidden_after("stty -echo; sleep 4", true));
         // A line editor (readline, zle) or a full-screen program: echo off but raw mode, typing is shown.
         assert!(hidden_after("stty -echo -icanon; sleep 4", false));
+    }
+
+    fn run_exit_case(script: &str, poll_fallback: bool) -> State {
+        let spec = SpawnSpec {
+            exec: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cols: 80,
+            rows: 24,
+        };
+        let (_s, mut rx) =
+            Session::spawn_with("t-exit", spec, SpawnOptions { poll_fallback }).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(Event::Exit(state)) => return state,
+                Ok(Event::Data(_)) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("event channel closed before Event::Exit");
+                }
+            }
+        }
+        panic!("timed out waiting for Event::Exit (poll_fallback={poll_fallback})");
+    }
+
+    #[test]
+    fn pty_exit_reaps_with_os_watch_and_poll_fallback() {
+        for poll_fallback in [false, true] {
+            assert_eq!(run_exit_case("exit 7", poll_fallback), State::Exited(7));
+        }
+    }
+
+    #[test]
+    fn fast_exiting_pty_children_never_miss_exit_watch() {
+        for _ in 0..8 {
+            assert_eq!(run_exit_case("true", false), State::Exited(0));
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn kqueue_exit_watch_handles_already_exited_pid_with_esrch() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "true"])
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id() as i32;
+        let _ = child.wait().expect("reap child");
+        assert!(matches!(open_exit_watch(pid), ExitWatch::AlreadyExited));
     }
 }

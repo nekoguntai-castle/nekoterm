@@ -715,7 +715,7 @@ impl SettingsDialog {
         let s: AppSettings = (*crate::app::settings(cx)).clone();
         let kb_base = s.keybindings.clone();
         let p = palette::current(cx);
-        let fonts = order_fonts(&window.text_system().all_font_names());
+        let fonts = order_fonts(&crate::app::all_fonts(cx));
         let mut subs: Vec<Subscription> = Vec::new();
 
         // The list offers only the families that measure as monospace (any name can still be

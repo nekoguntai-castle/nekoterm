@@ -31,8 +31,6 @@ pub const RC_INTERVAL_SECS: u64 = 4 * 60 * 60;
 pub const RETRY_SECS: u64 = 60 * 60;
 /// How long after start-up the first automatic check waits.
 pub const START_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
-/// How often the schedule looks at the clock while the app runs.
-pub const TICK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Is an automatic check due? `last` is the stored time of the last completed check (seconds
 /// since the epoch). A time in the future (the clock was set back) counts as due.
@@ -725,6 +723,28 @@ pub fn auto_check_now(
         && phase == Phase::Idle
         && now >= retry_after
         && due(now, last, interval_for(channel))
+}
+
+/// Duration to sleep before checking again while automatic updates are eligible, clamped to
+/// `[60s, 3600s]`.
+pub fn next_check_wait(
+    now: u64,
+    last: Option<u64>,
+    retry_after: u64,
+    channel: Channel,
+) -> std::time::Duration {
+    let interval = interval_for(channel);
+    let due_remaining = match last {
+        None => 0,
+        Some(l) if l > now => 0,
+        Some(l) => interval.saturating_sub(now - l),
+    };
+    let retry_remaining = retry_after.saturating_sub(now);
+    let remaining = due_remaining.max(retry_remaining);
+    std::time::Duration::from_secs(remaining).clamp(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(3600),
+    )
 }
 
 #[cfg(test)]
@@ -1640,5 +1660,41 @@ mod tests {
             .expect("report");
         assert!(rep.announce);
         assert!(rep.open_details);
+    }
+
+    #[test]
+    fn next_check_wait_clamps_remaining_time_to_one_minute_and_one_hour() {
+        use std::time::Duration;
+        let now = 1_000_000;
+        // 24h away -> capped at 3600s.
+        assert_eq!(
+            next_check_wait(now, Some(now), 0, Channel::Stable),
+            Duration::from_secs(3600)
+        );
+        // 30m away on Stable -> 1800s.
+        assert_eq!(
+            next_check_wait(now, Some(now - (INTERVAL_SECS - 1800)), 0, Channel::Stable),
+            Duration::from_secs(1800)
+        );
+        // Due right now -> floored at 60s.
+        assert_eq!(
+            next_check_wait(now, None, 0, Channel::Stable),
+            Duration::from_secs(60)
+        );
+        // Failed check retry_after 900s in the future -> 900s.
+        assert_eq!(
+            next_check_wait(now, None, now + 900, Channel::Stable),
+            Duration::from_secs(900)
+        );
+        // RC channel 4h interval: 20m remaining -> 1200s.
+        assert_eq!(
+            next_check_wait(
+                now,
+                Some(now - (RC_INTERVAL_SECS - 1200)),
+                0,
+                Channel::ReleaseCandidates
+            ),
+            Duration::from_secs(1200)
+        );
     }
 }

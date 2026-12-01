@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 /// What a server without `limits@openssh.com` is assumed to accept: the size OpenSSH has
@@ -211,6 +211,7 @@ impl RequestClass {
 struct Shared {
     tx: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<u32, Slot>>,
+    pending_notify: Arc<Notify>,
     next_id: AtomicU32,
     failed: Mutex<Option<SftpError>>,
     sem: Arc<Semaphore>,
@@ -273,6 +274,7 @@ impl Shared {
         if let Some(h) = lock(&self.handle_sem).as_ref() {
             h.close();
         }
+        self.pending_notify.notify_one();
         for a in lock(&self.aborts).drain(..) {
             a.abort();
         }
@@ -288,6 +290,7 @@ struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.sh.closed.store(true, Ordering::Release);
+        self.sh.pending_notify.notify_one();
         self.sh.fail(SftpError::SessionClosed);
     }
 }
@@ -392,6 +395,7 @@ impl SftpClient {
         let sh = Arc::new(Shared {
             tx,
             pending: Mutex::new(HashMap::new()),
+            pending_notify: Arc::new(Notify::new()),
             next_id: AtomicU32::new(1),
             failed: Mutex::new(None),
             sem: Arc::new(Semaphore::new(opts.max_inflight.max(1))),
@@ -504,10 +508,22 @@ impl SftpClient {
             }
         });
 
-        // Watchdog.
+        // Watchdog: parks on `pending_notify` when no request is in flight, and checks
+        // timeouts every 500 ms while `pending` is non-empty.
         let shd = Arc::downgrade(&sh);
         let dog = tokio::spawn(async move {
             loop {
+                let Some(sh) = shd.upgrade() else { return };
+                if sh.closed.load(Ordering::Acquire) || sh.failure().is_some() {
+                    return;
+                }
+                if lock(&sh.pending).is_empty() {
+                    let notify = sh.pending_notify.clone();
+                    drop(sh);
+                    notify.notified().await;
+                    continue;
+                }
+                drop(sh);
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(sh) = shd.upgrade() else { return };
                 let (waiting, stuck) = {
@@ -641,12 +657,13 @@ impl SftpClient {
             .map_err(|_| sh.failure().unwrap_or(SftpError::SessionClosed))?;
         let id = sh.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        {
+        let was_empty = {
             let mut p = lock(&sh.pending);
             if let Some(e) = sh.failure() {
                 return Err(e);
             }
-            if p.is_empty() {
+            let was_empty = p.is_empty();
+            if was_empty {
                 sh.touch_rx();
             }
             let seq = sh.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -660,6 +677,10 @@ impl SftpClient {
                     class,
                 },
             );
+            was_empty
+        };
+        if was_empty {
+            sh.pending_notify.notify_one();
         }
         let mut guard = RemoveOnDrop {
             sh,
@@ -1748,5 +1769,47 @@ impl DirReader {
 impl Drop for DirReader {
     fn drop(&mut self) {
         close_in_background(&self.client, &self.handle, &self.closed, &self.permit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watchdog_parks_when_idle_and_times_out_hung_request() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let _server = tokio::spawn(async move {
+            let mut init = [0u8; 9];
+            let _ = b.read_exact(&mut init).await;
+            // SFTP v3 version reply (no extensions).
+            let ver = [0u8, 0, 0, 5, 2, 0, 0, 0, 3];
+            let _ = b.write_all(&ver).await;
+            // Read requests and stay silent to trigger request timeout.
+            let mut buf = [0u8; 256];
+            while let Ok(n) = b.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let opts = SftpOptions {
+            handshake_timeout: Duration::from_millis(500),
+            request_timeout: Duration::from_millis(120),
+            ..SftpOptions::default()
+        };
+        let client = SftpClient::from_stream(a, opts).await.unwrap();
+        // Idle longer than request_timeout + watchdog tick: session stays alive.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!client.is_closed(), "idle session must not time out");
+        assert!(lock(&client.sh().pending).is_empty());
+
+        // Now issue a request that the server never answers: watchdog wakes and times it out.
+        let r = client.stat(&RemotePath::new(b"/x")).await;
+        assert!(
+            matches!(r, Err(SftpError::Timeout { op: "request" })),
+            "expected request timeout, got {r:?}"
+        );
+        assert!(client.is_closed());
     }
 }

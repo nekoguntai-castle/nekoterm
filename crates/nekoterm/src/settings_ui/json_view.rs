@@ -23,6 +23,7 @@ use crate::ui::widgets::{ButtonKind, button};
 use gpui::{Context, Div, ParentElement, Styled, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// File name inside the data folder.
@@ -130,12 +131,26 @@ pub fn classify_read(r: Result<String, String>) -> ReadOutcome {
 }
 
 #[derive(Default)]
+struct WatchShared {
+    path: Option<PathBuf>,
+    handled: Option<Stamp>,
+    busy: bool,
+    epoch: u64,
+}
+
+struct BgCancel(Arc<AtomicBool>);
+
+impl Drop for BgCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
 pub struct JsonView {
     path: Option<PathBuf>,
     /// The version of the file already handled (written by us, or imported).
     handled: Option<Stamp>,
-    /// The version the previous tick saw and waits to see unchanged.
-    seen: Option<Stamp>,
     /// The file text as last written or last imported; empty before the first write.
     baseline: String,
     /// Consecutive reads that gave nothing usable.
@@ -143,13 +158,30 @@ pub struct JsonView {
     /// The button's work (read, import, write, open) is running: the poll stays out of the way,
     /// so it can never take our own write for an edit.
     busy: bool,
-    /// Polls every second while the dialog lives; dropped with it.
+    /// Monotonic generation bumped on every state transition so stale background reads are dropped.
+    epoch: u64,
+    /// Receives `Step::Read` events on the UI thread (zero wakeups when the file is unchanged).
     watch: Option<Task<()>>,
-    /// A stat or a read in progress, so a slow disk never stacks them.
-    working: Option<Task<()>>,
-    /// Bumped whenever `open_json` starts or finishes writing so an in-flight watcher stat/read
-    /// cannot deliver stale file contents after the button rewrites `settings.json`.
-    watch_checks: crate::bg_image::Latest,
+    /// Runs the 1 s poll timer and metadata checks strictly on `BackgroundExecutor`.
+    bg_watch: Option<Task<()>>,
+    bg_cancel: Option<BgCancel>,
+    /// State shared with the background watcher so unchanged polls avoid the UI thread.
+    shared: Arc<std::sync::Mutex<WatchShared>>,
+}
+
+impl JsonView {
+    fn bump_sync_watch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.path = self.path.clone();
+        g.handled = self.handled;
+        g.busy = self.busy;
+        g.epoch = self.epoch;
+    }
+
+    fn accept_read(&self, epoch: u64) -> bool {
+        !self.busy && epoch == self.epoch
+    }
 }
 
 pub fn stamp_of(path: &Path) -> Option<Stamp> {
@@ -235,10 +267,7 @@ impl SettingsDialog {
             return;
         }
         self.json.busy = true;
-        // Cancel any in-flight watcher stat/read and invalidate its token so it cannot apply
-        // stale file contents after we rewrite settings.json.
-        self.json.working = None;
-        self.json.watch_checks.next();
+        self.json.bump_sync_watch();
         // Settings still waiting in the debounce queue belong in the file.
         self.flush(cx);
         with_store(
@@ -258,9 +287,13 @@ impl SettingsDialog {
                 Some(Ok(found)) => this.json_found(found, cx),
                 Some(Err(e)) => {
                     this.json.busy = false;
+                    this.json.bump_sync_watch();
                     this.toast(ToastLevel::Error, e, cx);
                 }
-                None => this.json.busy = false,
+                None => {
+                    this.json.busy = false;
+                    this.json.bump_sync_watch();
+                }
             },
         );
     }
@@ -285,6 +318,7 @@ impl SettingsDialog {
             }
             Some(Err(e)) => {
                 self.json.busy = false;
+                self.json.bump_sync_watch();
                 self.toast(
                     ToastLevel::Error,
                     format!(
@@ -331,9 +365,8 @@ impl SettingsDialog {
                         this.json.path = Some(path.clone());
                         this.json.baseline = written;
                         this.json.handled = stamp;
-                        this.json.seen = None;
                         this.json.retries = 0;
-                        this.json.watch_checks.next();
+                        this.json.bump_sync_watch();
                         this.start_json_watch(cx);
                         let mut msg = match open_err {
                             None => "Opened the settings file. Save it to apply changes; \
@@ -346,8 +379,11 @@ impl SettingsDialog {
                         }
                         this.toast(ToastLevel::Info, msg, cx);
                     }
-                    Some(Err(e)) => this.toast(ToastLevel::Error, e, cx),
-                    None => {}
+                    Some(Err(e)) => {
+                        this.json.bump_sync_watch();
+                        this.toast(ToastLevel::Error, e, cx);
+                    }
+                    None => this.json.bump_sync_watch(),
                 }
             },
         );
@@ -357,66 +393,88 @@ impl SettingsDialog {
         if self.json.watch.is_some() {
             return;
         }
-        self.json.watch = Some(cx.spawn(async move |this, cx| {
+        let shared = self.json.shared.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let bg = cx.background_executor().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Stamp, Result<String, String>)>(2);
+        self.json.bg_cancel = Some(BgCancel(cancel));
+        self.json.bg_watch = Some(cx.background_executor().spawn(async move {
+            let mut seen: Option<Stamp> = None;
+            let mut last_epoch = u64::MAX;
             loop {
-                cx.background_executor().timer(POLL).await;
-                if this.update(cx, |d, cx| d.json_poll(cx)).is_err() {
+                bg.timer(POLL).await;
+                if cancel_bg.load(Ordering::Acquire) || tx.is_closed() {
+                    break;
+                }
+                let (path, handled, busy, epoch) = {
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.path.clone(), g.handled, g.busy, g.epoch)
+                };
+                if epoch != last_epoch {
+                    seen = None;
+                    last_epoch = epoch;
+                }
+                if busy {
+                    seen = None;
+                    continue;
+                }
+                let Some(path) = path else {
+                    seen = None;
+                    continue;
+                };
+                let now = stamp_of(&path);
+                {
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.busy || g.epoch != epoch {
+                        seen = None;
+                        last_epoch = g.epoch;
+                        continue;
+                    }
+                }
+                let (step, next_seen) = poll_step(handled, seen, now);
+                seen = next_seen;
+                let (Step::Read, Some(stamp)) = (step, now) else {
+                    continue;
+                };
+                let read = read_limited(&path);
+                {
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.busy || g.epoch != epoch {
+                        seen = None;
+                        last_epoch = g.epoch;
+                        continue;
+                    }
+                }
+                if tx.send((epoch, stamp, read)).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        self.json.watch = Some(cx.spawn(async move |this, cx| {
+            while let Some((epoch, stamp, read)) = rx.recv().await {
+                if this
+                    .update(cx, |d, cx| d.json_read_checked(epoch, stamp, read, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
         }));
     }
 
-    /// One tick: look at the file on a background thread, then decide on the UI thread.
-    fn json_poll(&mut self, cx: &mut Context<Self>) {
-        if self.json.busy || self.json.working.is_some() {
-            return;
-        }
-        let Some(path) = self.json.path.clone() else {
-            return;
-        };
-        let token = self.json.watch_checks.current();
-        self.json.working = Some(cx.spawn(async move |this, cx| {
-            let now = cx
-                .background_executor()
-                .spawn(async move { (stamp_of(&path), path) })
-                .await;
-            let _ = this.update(cx, |d, cx| {
-                d.json.working = None;
-                if d.json.watch_checks.is_current(token) {
-                    d.json_polled(token, now.0, now.1, cx);
-                }
-            });
-        }));
-    }
-
-    fn json_polled(
+    fn json_read_checked(
         &mut self,
-        token: u64,
-        now: Option<Stamp>,
-        path: PathBuf,
+        epoch: u64,
+        stamp: Stamp,
+        read: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.json.busy || !self.json.watch_checks.is_current(token) {
+        if !self.json.accept_read(epoch) {
             return;
         }
-        let (step, seen) = poll_step(self.json.handled, self.json.seen, now);
-        self.json.seen = seen;
-        let (Step::Read, Some(stamp)) = (step, now) else {
-            return;
-        };
-        self.json.working = Some(cx.spawn(async move |this, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move { read_limited(&path) })
-                .await;
-            let _ = this.update(cx, |d, cx| {
-                d.json.working = None;
-                if d.json.watch_checks.is_current(token) {
-                    d.json_read(stamp, r, cx);
-                }
-            });
-        }));
+        self.json_read(stamp, read, cx);
+        self.json.bump_sync_watch();
     }
 
     /// The file was read. The version counts as handled only when it was usable, or after enough
@@ -697,5 +755,22 @@ mod tests {
         std::fs::write(&path, &big).unwrap();
         let t = read_limited(&path).unwrap();
         assert_eq!(t.len(), nekoterm_store::settings_json::MAX_BYTES + 1);
+    }
+
+    #[test]
+    fn stale_generation_json_read_is_ignored() {
+        let mut j = JsonView::default();
+        let g0 = j.epoch;
+        assert!(j.accept_read(g0));
+        j.busy = true;
+        j.bump_sync_watch();
+        assert!(!j.accept_read(g0), "busy + old generation rejected");
+        j.busy = false;
+        j.bump_sync_watch();
+        assert!(
+            !j.accept_read(g0),
+            "stale generation rejected after busy clears"
+        );
+        assert!(j.accept_read(j.epoch), "current generation accepted");
     }
 }

@@ -261,8 +261,8 @@ impl UpdateController {
                 }
                 None => self.dir_ready = true,
             }
-            self.start_schedule(cx);
         }
+        self.sync_schedule(cx);
         cx.notify();
     }
 
@@ -293,15 +293,45 @@ impl UpdateController {
         );
     }
 
+    fn sync_schedule(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_eligible(cx) {
+            self._schedule = None;
+            return;
+        }
+        if self._schedule.is_none() {
+            self.start_schedule(cx);
+        }
+    }
+
     fn start_schedule(&mut self, cx: &mut Context<Self>) {
         self._schedule = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hooks::start_delay()).await;
             loop {
-                let alive = this.update(cx, |c, cx| c.tick(cx)).is_ok();
-                if !alive {
-                    return;
+                let next = this.update(cx, |c, cx| {
+                    if !c.auto_eligible(cx) {
+                        return None;
+                    }
+                    c.tick(cx);
+                    let wait = state::next_check_wait(
+                        now_secs(),
+                        c.m.record().last_check(),
+                        c.retry_after,
+                        c.m.channel(),
+                    );
+                    if c.m.phase() == Phase::Started {
+                        Some(wait.min(Duration::from_secs(state::INSTALLER_WAIT_SECS)))
+                    } else {
+                        Some(wait)
+                    }
+                });
+                match next {
+                    Ok(Some(wait)) => cx.background_executor().timer(wait).await,
+                    Ok(None) => {
+                        let _ = this.update(cx, |c, _| c._schedule = None);
+                        return;
+                    }
+                    Err(_) => return,
                 }
-                cx.background_executor().timer(state::TICK).await;
             }
         }));
     }
@@ -707,6 +737,16 @@ impl UpdateController {
         match update::platform::start_installer(&path) {
             Ok(()) => {
                 self.m.installer_started(self.mono());
+                // If the process stays alive past the 70-second guard (for example when the
+                // installer exits or auto-checks are off), settle `Started` back to `Idle` once
+                // the guard elapses so any pending channel recheck runs promptly.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(state::INSTALLER_WAIT_SECS + 1))
+                        .await;
+                    let _ = this.update(cx, |c, cx| c.tick(cx));
+                })
+                .detach();
                 eprintln!("nekoterm: update: installer started");
                 Ok(())
             }
