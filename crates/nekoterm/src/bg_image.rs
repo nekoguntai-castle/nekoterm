@@ -214,6 +214,9 @@ impl Latest {
         self.0 = self.0.wrapping_add(1);
         self.0
     }
+    pub fn current(&self) -> u64 {
+        self.0
+    }
     pub fn is_current(&self, id: u64) -> bool {
         self.0 == id
     }
@@ -390,20 +393,24 @@ pub fn stamp_of(path: &Path) -> Stamp {
 pub type StatFn = Arc<dyn Fn(&Path) -> Stamp + Send + Sync>;
 
 #[derive(Clone, Debug)]
-pub enum State {
-    Loading,
+pub enum EntryState {
+    /// Invalidated (file changed or retry requested): no load is running yet; the next lookup
+    /// transitions to `Loading` and starts one.
+    PendingReload,
+    /// A background load with this monotonic generation token is in flight.
+    Loading {
+        generation: u64,
+    },
     Ready(Arc<RenderImage>),
     Failed(String),
 }
 
 struct Entry {
-    /// The stamp the picture was read at (none while the first load runs).
+    /// The stamp the picture was read at (none before a load completes).
     stamp: Option<Stamp>,
-    state: State,
+    state: EntryState,
     /// Last time a pane asked for it (a counter, not a clock).
     used: u64,
-    /// The file changed: the next lookup starts a new load.
-    restart: bool,
 }
 
 /// What the root keeps: one decoded picture per path. Nothing here reads the disk; a file that
@@ -411,14 +418,15 @@ struct Entry {
 pub struct Cache {
     map: HashMap<PathBuf, Entry>,
     tick: u64,
+    next_gen: u64,
     stat: StatFn,
 }
 
 impl Entry {
-    /// A load is running. An entry waiting for a restart is `Loading` too but nothing runs for
-    /// it until a pane asks again, so it can be forgotten.
+    /// A background load is actively running (a `PendingReload` entry is not loading and may be
+    /// evicted if unused).
     fn loading(&self) -> bool {
-        matches!(self.state, State::Loading) && !self.restart
+        matches!(self.state, EntryState::Loading { .. })
     }
 }
 
@@ -428,9 +436,10 @@ impl Default for Cache {
     }
 }
 
-/// What a lookup found; `Start` means the caller must begin the load (the entry is `Loading`).
+/// What a lookup found; `Start(gen)` means the caller must begin the load and pass `gen` to
+/// [`Cache::finish`].
 pub enum Lookup {
-    Start,
+    Start(u64),
     Loading,
     Ready,
     Failed(String),
@@ -444,8 +453,14 @@ impl Cache {
         Cache {
             map: HashMap::new(),
             tick: 0,
+            next_gen: 0,
             stat,
         }
+    }
+
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.next_gen
     }
 
     /// The function the background tasks use to read a stamp.
@@ -457,59 +472,65 @@ impl Cache {
     pub fn lookup(&mut self, path: &Path) -> Lookup {
         self.tick += 1;
         let tick = self.tick;
-        match self.map.get_mut(path) {
+        let needs_start = match self.map.get_mut(path) {
             Some(e) => {
                 e.used = tick;
-                if e.restart {
-                    e.restart = false;
-                    return Lookup::Start;
-                }
                 match &e.state {
-                    State::Ready(_) => Lookup::Ready,
-                    State::Failed(m) => Lookup::Failed(m.clone()),
-                    State::Loading => Lookup::Loading,
+                    EntryState::PendingReload => true,
+                    EntryState::Ready(_) => return Lookup::Ready,
+                    EntryState::Failed(m) => return Lookup::Failed(m.clone()),
+                    EntryState::Loading { .. } => return Lookup::Loading,
                 }
             }
-            None => {
-                self.map.insert(
-                    path.to_path_buf(),
-                    Entry {
-                        stamp: None,
-                        state: State::Loading,
-                        used: tick,
-                        restart: false,
-                    },
-                );
-                Lookup::Start
+            None => false,
+        };
+        let generation = self.alloc_gen();
+        if needs_start {
+            if let Some(e) = self.map.get_mut(path) {
+                e.state = EntryState::Loading { generation };
             }
+        } else {
+            self.map.insert(
+                path.to_path_buf(),
+                Entry {
+                    stamp: None,
+                    state: EntryState::Loading { generation },
+                    used: tick,
+                },
+            );
         }
+        Lookup::Start(generation)
     }
 
-    /// A load ended. Returns a picture this replaced, which the caller drops from the window.
-    /// An entry that is gone meanwhile is not brought back.
+    /// A load ended. Returns `true` if `generation` matched the active load and the result was
+    /// stored, or `false` if the completion was stale (entry evicted, invalidated, or superseded
+    /// by a newer load).
     pub fn finish(
         &mut self,
         path: &Path,
+        generation: u64,
         stamp: Stamp,
         result: Result<Arc<RenderImage>, String>,
-    ) -> Option<Arc<RenderImage>> {
-        let e = self.map.get_mut(path)?;
-        let state = match result {
-            Ok(i) => State::Ready(i),
-            Err(msg) => State::Failed(msg),
+    ) -> bool {
+        let Some(e) = self.map.get_mut(path) else {
+            return false;
         };
-        e.stamp = Some(stamp);
-        match std::mem::replace(&mut e.state, state) {
-            State::Ready(old) => Some(old),
-            _ => None,
+        if !matches!(e.state, EntryState::Loading { generation: cur } if cur == generation) {
+            return false;
         }
+        e.stamp = Some(stamp);
+        e.state = match result {
+            Ok(i) => EntryState::Ready(i),
+            Err(msg) => EntryState::Failed(msg),
+        };
+        true
     }
 
     /// The decoded picture for this file, if it is loaded. No disk access.
     pub fn ready(&self, path: &Path) -> Option<Arc<RenderImage>> {
         match self.map.get(path) {
             Some(Entry {
-                state: State::Ready(i),
+                state: EntryState::Ready(i),
                 ..
             }) => Some(i.clone()),
             _ => None,
@@ -522,20 +543,24 @@ impl Cache {
     pub fn retry_failed(&mut self) -> bool {
         let mut any = false;
         for e in self.map.values_mut() {
-            if matches!(e.state, State::Failed(_)) {
-                e.restart = true;
-                e.state = State::Loading;
+            if matches!(e.state, EntryState::Failed(_)) {
+                e.state = EntryState::PendingReload;
                 any = true;
             }
         }
         any
     }
 
-    /// Paths worth re-checking on disk (those not being loaded right now).
+    /// Paths worth re-checking on disk (those not being loaded or awaiting reload right now).
     pub fn to_check(&self) -> Vec<PathBuf> {
         self.map
             .iter()
-            .filter(|(_, e)| !matches!(e.state, State::Loading))
+            .filter(|(_, e)| {
+                !matches!(
+                    e.state,
+                    EntryState::Loading { .. } | EntryState::PendingReload
+                )
+            })
             .map(|(p, _)| p.clone())
             .collect()
     }
@@ -547,12 +572,15 @@ impl Cache {
         let Some(e) = self.map.get_mut(path) else {
             return (false, None);
         };
-        if matches!(e.state, State::Loading) || e.stamp.as_ref() == Some(&stamp) {
+        if matches!(
+            e.state,
+            EntryState::Loading { .. } | EntryState::PendingReload
+        ) || e.stamp.as_ref() == Some(&stamp)
+        {
             return (false, None);
         }
-        e.restart = true;
-        let old = match std::mem::replace(&mut e.state, State::Loading) {
-            State::Ready(i) => Some(i),
+        let old = match std::mem::replace(&mut e.state, EntryState::PendingReload) {
+            EntryState::Ready(i) => Some(i),
             _ => None,
         };
         (true, old)
@@ -571,7 +599,7 @@ impl Cache {
                 .map(|(p, _)| p.clone());
             let Some(p) = victim else { break };
             if let Some(Entry {
-                state: State::Ready(i),
+                state: EntryState::Ready(i),
                 ..
             }) = self.map.remove(&p)
             {
@@ -1016,31 +1044,39 @@ mod tests {
 
     /// Asks for each path, finishing the load of those in `ready` (with this picture).
     fn load_into(c: &mut Cache, p: &Path, ok: Option<Arc<RenderImage>>) {
-        assert!(matches!(c.lookup(p), Lookup::Start));
-        match ok {
-            Some(i) => c.finish(p, stamp(p, 1), Ok(i)),
-            None => None,
+        let Lookup::Start(generation) = c.lookup(p) else {
+            panic!("expected Start");
         };
+        if let Some(i) = ok {
+            assert!(c.finish(p, generation, stamp(p, 1), Ok(i)));
+        }
     }
 
     #[test]
     fn a_failed_picture_is_tried_again_when_asked_even_if_the_file_is_unchanged() {
         let p = PathBuf::from("/pics/a.png");
         let mut c = Cache::default();
-        assert!(matches!(c.lookup(&p), Lookup::Start));
-        c.finish(&p, stamp(&p, 1), Err("share offline".into()));
+        let Lookup::Start(g1) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
+        c.finish(&p, g1, stamp(&p, 1), Err("share offline".into()));
         assert!(matches!(c.lookup(&p), Lookup::Failed(_)));
         assert!(
             !c.note_stamp(&p, stamp(&p, 1)).0,
             "same stamp: no retry by stamp"
         );
         assert!(c.retry_failed());
-        assert!(matches!(c.lookup(&p), Lookup::Start), "starts a new load");
+        assert!(
+            matches!(c.lookup(&p), Lookup::Start(_)),
+            "starts a new load"
+        );
         assert!(matches!(c.lookup(&p), Lookup::Loading));
         assert!(!c.retry_failed(), "nothing failed now");
         let q = PathBuf::from("/pics/b.png");
-        assert!(matches!(c.lookup(&q), Lookup::Start));
-        c.finish(&q, stamp(&q, 1), Ok(img()));
+        let Lookup::Start(g2) = c.lookup(&q) else {
+            panic!("expected Start");
+        };
+        c.finish(&q, g2, stamp(&q, 1), Ok(img()));
         assert!(!c.retry_failed(), "a good picture is not reloaded");
         assert!(matches!(c.lookup(&q), Lookup::Ready));
     }
@@ -1049,16 +1085,18 @@ mod tests {
     fn the_cache_loads_once_and_notices_a_changed_file() {
         let p = PathBuf::from("/pics/a.png");
         let mut c = Cache::default();
-        assert!(matches!(c.lookup(&p), Lookup::Start));
+        let Lookup::Start(g1) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
         assert!(matches!(c.lookup(&p), Lookup::Loading));
-        c.finish(&p, stamp(&p, 1), Err("bad".into()));
+        c.finish(&p, g1, stamp(&p, 1), Err("bad".into()));
         assert!(matches!(c.lookup(&p), Lookup::Failed(e) if e == "bad"));
         // The same stamp again: nothing to do.
         assert!(!c.note_stamp(&p, stamp(&p, 1)).0);
         assert!(matches!(c.lookup(&p), Lookup::Failed(_)));
         // The file changed: the next lookup starts a load, once.
         assert!(c.note_stamp(&p, stamp(&p, 2)).0);
-        assert!(matches!(c.lookup(&p), Lookup::Start));
+        assert!(matches!(c.lookup(&p), Lookup::Start(_)));
         assert!(matches!(c.lookup(&p), Lookup::Loading));
         assert_eq!(c.len(), 1);
         // While loading a stamp is not looked at.
@@ -1089,11 +1127,13 @@ mod tests {
             match i {
                 3 => {
                     // Still loading.
-                    assert!(matches!(c.lookup(p), Lookup::Start));
+                    assert!(matches!(c.lookup(p), Lookup::Start(_)));
                 }
                 2 => {
-                    assert!(matches!(c.lookup(p), Lookup::Start));
-                    c.finish(p, stamp(p, 1), Err("bad".into()));
+                    let Lookup::Start(g) = c.lookup(p) else {
+                        panic!("expected Start");
+                    };
+                    c.finish(p, g, stamp(p, 1), Err("bad".into()));
                 }
                 _ => load_into(&mut c, p, Some(imgs[i].clone())),
             }
@@ -1142,15 +1182,41 @@ mod tests {
         assert!(changed);
         assert!(Arc::ptr_eq(&old.unwrap(), &first));
         assert!(c.ready(&p).is_none());
-        assert!(matches!(c.lookup(&p), Lookup::Start));
-        // The result of the new load: nothing older to drop.
-        assert!(c.finish(&p, stamp(&p, 9), Ok(img())).is_none());
+        let Lookup::Start(g2) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
+        // The result of the new load is accepted.
+        assert!(c.finish(&p, g2, stamp(&p, 9), Ok(img())));
         // A result for an entry that is gone brings nothing back.
-        assert!(
-            c.finish(Path::new("/gone.png"), stamp(&p, 1), Ok(img()))
-                .is_none()
-        );
+        assert!(!c.finish(Path::new("/gone.png"), 999, stamp(&p, 1), Ok(img())));
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn stale_load_completion_cannot_overwrite_newer_load_or_ready_entry() {
+        let p = PathBuf::from("/pics/a.png");
+        let mut c = Cache::default();
+        let Lookup::Start(g1) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
+        let first = img();
+        assert!(c.finish(&p, g1, stamp(&p, 1), Ok(first.clone())));
+        // File changed, starting a second load with a newer generation.
+        assert!(c.note_stamp(&p, stamp(&p, 2)).0);
+        let Lookup::Start(g2) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
+        assert_ne!(g1, g2);
+        // A stale completion from g1 must be ignored while g2 is loading.
+        assert!(!c.finish(&p, g1, stamp(&p, 1), Err("stale".into())));
+        assert!(matches!(c.lookup(&p), Lookup::Loading));
+        // Completing g2 installs the newer image.
+        let second = img();
+        assert!(c.finish(&p, g2, stamp(&p, 2), Ok(second.clone())));
+        assert!(Arc::ptr_eq(&c.ready(&p).unwrap(), &second));
+        // Even after g2 completes, a late g1 completion cannot overwrite Ready.
+        assert!(!c.finish(&p, g1, stamp(&p, 1), Ok(first)));
+        assert!(Arc::ptr_eq(&c.ready(&p).unwrap(), &second));
     }
 
     #[test]
@@ -1163,11 +1229,14 @@ mod tests {
             stamp(p, 1)
         }));
         let p = PathBuf::from("/pics/a.png");
+        let Lookup::Start(g) = c.lookup(&p) else {
+            panic!("expected Start");
+        };
         for _ in 0..3 {
             let _ = c.lookup(&p);
             let _ = c.ready(&p);
         }
-        c.finish(&p, stamp(&p, 1), Ok(img()));
+        c.finish(&p, g, stamp(&p, 1), Ok(img()));
         for _ in 0..3 {
             let _ = c.lookup(&p);
             let _ = c.ready(&p);

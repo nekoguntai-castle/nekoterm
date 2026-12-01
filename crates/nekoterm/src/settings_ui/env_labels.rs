@@ -38,6 +38,16 @@ pub struct EnvUi {
     pub badges: HashMap<String, bool>,
 }
 
+impl EnvUi {
+    pub fn push_palette(&self, p: Palette, cx: &mut Context<SettingsDialog>) {
+        for r in &self.rows {
+            r.name.update(cx, |f, _| f.set_palette(p));
+            r.short.update(cx, |f, _| f.set_palette(p));
+            r.color.update(cx, |f, _| f.set_palette(p));
+        }
+    }
+}
+
 /// The stored entry for a row's texts, and whether it is usable (the store's own check).
 fn entry(id: &str, name: &str, short: &str, color: &str, badge: bool) -> (Value, bool) {
     let v = json!({
@@ -287,14 +297,34 @@ impl SettingsDialog {
     }
 
     /// The saved list changed under an open page (an import): take it over unless an edit of
-    /// ours is still waiting to be written, and add a row for each label that has none.
+    /// ours is still waiting to be written or in flight, and add a row for each label that has none.
     pub(super) fn env_resync(&mut self, cx: &mut Context<Self>) {
-        let waiting = self.pending.contains_key(SETTING_KEY);
+        let waiting = self.pending.contains_key(SETTING_KEY) || self.writes.is_busy();
         settle_badges(waiting, &mut self.env.badges);
         if waiting {
             return;
         }
         let fresh = crate::app::settings(cx).extra.get(SETTING_KEY).cloned();
+        self.env_apply_stored(fresh, cx);
+    }
+
+    /// Settle built-in badge overrides and deleted-id tombstones once our own settings write has
+    /// finished persisting, reconciling against the exact persisted snapshot returned by the store.
+    pub(super) fn env_settle_after_write(
+        &mut self,
+        saved: &nekoterm_store::settings::AppSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = self.pending.contains_key(SETTING_KEY) || self.writes.is_busy();
+        settle_badges(waiting, &mut self.env.badges);
+        if waiting {
+            return;
+        }
+        let fresh = saved.extra.get(SETTING_KEY).cloned();
+        self.env_apply_stored(fresh, cx);
+    }
+
+    fn env_apply_stored(&mut self, fresh: Option<Value>, cx: &mut Context<Self>) {
         match &fresh {
             Some(v) => {
                 self.s.extra.insert(SETTING_KEY.to_string(), v.clone());
@@ -325,6 +355,43 @@ impl SettingsDialog {
             }
         }
         cx.notify();
+    }
+
+    /// Reconcile the open rows completely against `self.s` (after reset, revert, JSON import, or
+    /// write rollback): add missing rows, update changed rows, and drop removed rows.
+    pub(super) fn env_sync_from_settings(&mut self, cx: &mut Context<Self>) {
+        self.env.deleted.clear();
+        self.env.badges.clear();
+        if !self.env.opened {
+            return;
+        }
+        let customs: Vec<EnvLabel> = self
+            .env_labels_now()
+            .into_iter()
+            .filter(|l| !l.builtin)
+            .collect();
+        let mut existing: HashMap<String, EnvRow> =
+            self.env.rows.drain(..).map(|r| (r.id.clone(), r)).collect();
+        let mut next = Vec::with_capacity(customs.len());
+        for l in customs {
+            let hex = l.color.to_hex();
+            if let Some(mut row) = existing.remove(&l.id) {
+                row.name.update(cx, |f, cx| {
+                    f.set_text(&l.name, cx);
+                    f.set_invalid(false, cx);
+                });
+                row.short.update(cx, |f, cx| f.set_text(&l.short, cx));
+                row.color.update(cx, |f, cx| {
+                    f.set_text(&hex, cx);
+                    f.set_invalid(false, cx);
+                });
+                row.badge = l.badge;
+                next.push(row);
+            } else {
+                next.push(self.env_row(l.id, &l.name, &l.short, &hex, l.badge, cx));
+            }
+        }
+        self.env.rows = next;
     }
 
     fn env_toggle_builtin(&mut self, id: String, badge: bool, cx: &mut Context<Self>) {

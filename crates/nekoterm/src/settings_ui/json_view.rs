@@ -78,6 +78,50 @@ pub enum ReadOutcome {
     Import(String),
 }
 
+/// Outcome of importing the JSON file, used by `json_found` to decide whether the existing file
+/// must be backed up before rewriting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonImportOutcome {
+    /// Parsed cleanly with no rejected values or unknown keys.
+    Clean,
+    /// Parsed cleanly, but at least one key was rejected or unknown.
+    Problems,
+    /// The file could not be imported at all (syntax error, wrong shape, oversized).
+    Failed,
+}
+
+/// Baseline after an import attempt:
+/// - A failed import (parse error, non-object, cross-field error) keeps `previous` unchanged.
+/// - Rejected keys keep their `previous` baseline value (or are removed if absent in `previous`)
+///   so rejected edits are not baked into the baseline as if they had been accepted.
+pub fn next_baseline(previous: &str, text: &str, failed: bool, rejected_keys: &[&str]) -> String {
+    if failed {
+        return previous.to_string();
+    }
+    if rejected_keys.is_empty() {
+        return text.to_string();
+    }
+    let Ok(serde_json::Value::Object(mut doc)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return previous.to_string();
+    };
+    let prev_map = match serde_json::from_str::<serde_json::Value>(previous) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    for &key in rejected_keys {
+        match prev_map.get(key) {
+            Some(v) => {
+                doc.insert(key.to_string(), v.clone());
+            }
+            None => {
+                doc.remove(key);
+            }
+        }
+    }
+    serde_json::to_string(&serde_json::Value::Object(doc)).unwrap_or_else(|_| previous.to_string())
+}
+
 pub fn classify_read(r: Result<String, String>) -> ReadOutcome {
     match r {
         Ok(t) if !t.trim().is_empty() => ReadOutcome::Import(t),
@@ -103,6 +147,9 @@ pub struct JsonView {
     watch: Option<Task<()>>,
     /// A stat or a read in progress, so a slow disk never stacks them.
     working: Option<Task<()>>,
+    /// Bumped whenever `open_json` starts or finishes writing so an in-flight watcher stat/read
+    /// cannot deliver stale file contents after the button rewrites `settings.json`.
+    watch_checks: crate::bg_image::Latest,
 }
 
 pub fn stamp_of(path: &Path) -> Option<Stamp> {
@@ -188,6 +235,10 @@ impl SettingsDialog {
             return;
         }
         self.json.busy = true;
+        // Cancel any in-flight watcher stat/read and invalidate its token so it cannot apply
+        // stale file contents after we rewrite settings.json.
+        self.json.working = None;
+        self.json.watch_checks.next();
         // Settings still waiting in the debounce queue belong in the file.
         self.flush(cx);
         with_store(
@@ -226,13 +277,10 @@ impl SettingsDialog {
                     if text != nekoterm_store::settings_json::export(&self.s) {
                         backup = Some(text);
                     }
-                } else {
-                    // Edits saved but not imported yet: import them before the file is rewritten.
-                    // If the file has a syntax error or rejected edits, preserve it as a backup so
-                    // rewriting `settings.json` never silently discards the user's broken draft.
-                    if !self.json_import(&text, cx) {
-                        backup = Some(text);
-                    }
+                } else if self.json_import(&text, cx) != JsonImportOutcome::Clean {
+                    // The file had a syntax error, wrong shape, rejected values, or unknown keys:
+                    // keep it as a backup before rewriting so the user's edits are not lost.
+                    backup = Some(text);
                 }
             }
             Some(Err(e)) => {
@@ -285,6 +333,7 @@ impl SettingsDialog {
                         this.json.handled = stamp;
                         this.json.seen = None;
                         this.json.retries = 0;
+                        this.json.watch_checks.next();
                         this.start_json_watch(cx);
                         let mut msg = match open_err {
                             None => "Opened the settings file. Save it to apply changes; \
@@ -326,6 +375,7 @@ impl SettingsDialog {
         let Some(path) = self.json.path.clone() else {
             return;
         };
+        let token = self.json.watch_checks.current();
         self.json.working = Some(cx.spawn(async move |this, cx| {
             let now = cx
                 .background_executor()
@@ -333,13 +383,21 @@ impl SettingsDialog {
                 .await;
             let _ = this.update(cx, |d, cx| {
                 d.json.working = None;
-                d.json_polled(now.0, now.1, cx)
+                if d.json.watch_checks.is_current(token) {
+                    d.json_polled(token, now.0, now.1, cx);
+                }
             });
         }));
     }
 
-    fn json_polled(&mut self, now: Option<Stamp>, path: PathBuf, cx: &mut Context<Self>) {
-        if self.json.busy {
+    fn json_polled(
+        &mut self,
+        token: u64,
+        now: Option<Stamp>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.json.busy || !self.json.watch_checks.is_current(token) {
             return;
         }
         let (step, seen) = poll_step(self.json.handled, self.json.seen, now);
@@ -354,7 +412,9 @@ impl SettingsDialog {
                 .await;
             let _ = this.update(cx, |d, cx| {
                 d.json.working = None;
-                d.json_read(stamp, r, cx)
+                if d.json.watch_checks.is_current(token) {
+                    d.json_read(stamp, r, cx);
+                }
             });
         }));
     }
@@ -390,17 +450,12 @@ impl SettingsDialog {
     }
 
     /// Import `text` against the baseline and apply what it changes, then advance the baseline
-    /// only if `text` parsed cleanly. Returns `true` when there were no parse errors or rejections.
-    fn json_import(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// for accepted keys while keeping rejected keys and failed parses out of the baseline.
+    fn json_import(&mut self, text: &str, cx: &mut Context<Self>) -> JsonImportOutcome {
         // Compare against what the dialog holds now, edits still queued included.
         self.flush(cx);
         let mut imp =
             nekoterm_store::settings_json::import_since(&self.s, text, &self.json.baseline);
-        // Only advance the baseline when `text` actually parsed; otherwise a syntax error would
-        // poison `baseline` and cause the next save to treat every key as edited, clobbering UI changes.
-        if imp.report.failed.is_none() {
-            self.json.baseline = text.to_string();
-        }
         // The registry checks type and range; the installed themes are known here.
         let known_theme = crate::app::themes(cx)
             .iter()
@@ -409,8 +464,21 @@ impl SettingsDialog {
             let cur = self.s.clone();
             imp.reject_applied(&cur, "theme_id", "no theme has this id");
         }
-        let clean = imp.report.failed.is_none() && imp.report.rejected.is_empty();
+        let rejected_keys: Vec<&str> = imp.report.rejected.iter().map(|r| r.key.as_str()).collect();
+        self.json.baseline = next_baseline(
+            &self.json.baseline,
+            text,
+            imp.report.failed.is_some(),
+            &rejected_keys,
+        );
         let report = &imp.report;
+        let outcome = if report.failed.is_some() {
+            JsonImportOutcome::Failed
+        } else if report.has_problems() {
+            JsonImportOutcome::Problems
+        } else {
+            JsonImportOutcome::Clean
+        };
         let level = if report.failed.is_some() {
             ToastLevel::Error
         } else if report.has_problems() {
@@ -433,9 +501,7 @@ impl SettingsDialog {
                 self.keymap = crate::actions::Keymap::from_overrides(&self.s.keybindings);
                 self.kb_base = self.s.keybindings.clone();
                 // Anything half-done in the shortcut list refers to the old bindings.
-                self.capture = None;
-                self.pending_warn = None;
-                self.conflict = None;
+                self.key_edit = super::KeyEdit::Idle;
                 self.key_msg = None;
             }
             self.write_all(vec![w], cx);
@@ -444,7 +510,7 @@ impl SettingsDialog {
         }
         cx.emit(AppRequest::Toast(level, summary));
         cx.notify();
-        clean
+        outcome
     }
 }
 
@@ -520,6 +586,60 @@ mod tests {
         let imp = import_since(&now, &edited, &file);
         assert_eq!(imp.settings.scrollback_lines, 123);
         assert!(imp.settings.cursor_blink);
+    }
+
+    #[test]
+    fn failed_import_preserves_the_previous_valid_baseline() {
+        use nekoterm_store::settings::AppSettings;
+        use nekoterm_store::settings_json::{export, import_since};
+
+        let base = export(&AppSettings::default());
+        // User makes a UI edit after opening JSON.
+        let now = AppSettings {
+            scrollback_lines: 4321,
+            ..AppSettings::default()
+        };
+        // User saves malformed JSON in the external editor.
+        let broken = "{ \"cursor_blink\": ";
+        let bad = import_since(&now, broken, &base);
+        assert!(bad.report.failed.is_some());
+        let kept = next_baseline(&base, broken, bad.report.failed.is_some(), &[]);
+        assert_eq!(kept, base, "malformed text must not replace the baseline");
+
+        // User fixes the syntax error and saves. Because the valid baseline was kept, the
+        // untouched scrollback_lines in the file does NOT overwrite the UI change.
+        let fixed = base.replace("\"cursor_blink\": false", "\"cursor_blink\": true");
+        let imp = import_since(&now, &fixed, &kept);
+        assert!(imp.report.failed.is_none());
+        assert_eq!(imp.settings.scrollback_lines, 4321);
+        assert!(imp.settings.cursor_blink);
+        assert_eq!(next_baseline(&kept, &fixed, false, &[]), fixed);
+    }
+
+    #[test]
+    fn rejected_keys_are_not_baked_into_the_baseline() {
+        use nekoterm_store::settings::AppSettings;
+        use nekoterm_store::settings_json::{export, import_since};
+
+        let cur = AppSettings::default();
+        let base = export(&cur);
+        // Edit both cursor_blink (valid) and theme_id (rejected by caller as unknown theme).
+        let edited = base
+            .replace("\"cursor_blink\": false", "\"cursor_blink\": true")
+            .replace(
+                &format!("\"theme_id\": \"{}\"", cur.theme_id),
+                "\"theme_id\": \"not-yet-installed\"",
+            );
+        let mut imp = import_since(&cur, &edited, &base);
+        imp.reject_applied(&cur, "theme_id", "no theme has this id");
+        let rejected: Vec<&str> = imp.report.rejected.iter().map(|r| r.key.as_str()).collect();
+        let next = next_baseline(&base, &edited, false, &rejected);
+        // cursor_blink advanced in baseline, so re-importing does not re-apply it,
+        // while theme_id stayed at its previous baseline value so once the theme is installed
+        // the next save still sees theme_id as changed and applies it.
+        let later = import_since(&imp.settings, &edited, &next);
+        assert_eq!(later.report.applied, vec!["theme_id"]);
+        assert!(later.report.unchanged.is_empty());
     }
 
     #[test]

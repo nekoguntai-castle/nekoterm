@@ -380,8 +380,6 @@ pub fn may_refill(force: bool, focused: bool, parses: bool, waiting: bool) -> bo
 pub struct ProfilesUi {
     pub selected: Option<String>,
     pub editing: Option<NameEdit>,
-    pub edit_gen: u64,
-    pub saving_name: crate::ui::in_flight::InFlight,
     pub edit_err: Option<String>,
     pub msg: Option<(bool, String)>,
     pub name: Entity<TextField>,
@@ -398,6 +396,13 @@ pub struct ProfilesUi {
     /// The (id, name) pairs the theme choice was built from.
     theme_opts: Vec<(String, String)>,
     flush_task: Option<Task<()>>,
+    /// Guards profile create/rename/duplicate store writes against duplicate submissions.
+    pub saving_name: crate::ui::in_flight::InFlight,
+    /// Numbers name-editor sessions so a save completing after Cancel/reopen cannot corrupt a newer edit.
+    pub edit_checks: crate::bg_image::Latest,
+    /// Numbers profile picture picker/check requests so stale results cannot apply to another
+    /// profile or overwrite a newer choice.
+    pub image_checks: crate::bg_image::Latest,
     pub _subs: Vec<Subscription>,
 }
 
@@ -550,8 +555,6 @@ impl ProfilesUi {
         ProfilesUi {
             selected: None,
             editing: None,
-            edit_gen: 0,
-            saving_name: crate::ui::in_flight::InFlight::default(),
             edit_err: None,
             msg: None,
             name,
@@ -565,6 +568,9 @@ impl ProfilesUi {
             pending: Pending::default(),
             theme_opts: Vec::new(),
             flush_task: None,
+            saving_name: Default::default(),
+            edit_checks: Default::default(),
+            image_checks: Default::default(),
             _subs: subs,
         }
     }
@@ -603,7 +609,11 @@ impl SettingsDialog {
     /// Keep the selection valid and the value widgets in step with the list.
     pub(super) fn pf_list_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let list = self.pf_list(cx);
-        self.pf.selected = selection_after_reload(self.pf.selected.as_deref(), &list);
+        let next = selection_after_reload(self.pf.selected.as_deref(), &list);
+        if next != self.pf.selected {
+            self.pf.image_checks.next();
+            self.pf.selected = next;
+        }
         self.pf_sync_widgets(false, Some(window), cx);
         cx.notify();
     }
@@ -691,8 +701,13 @@ impl SettingsDialog {
     /// Select a profile. A name edit in progress is for the profile that was selected, so it ends.
     fn pf_select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.pf_flush(cx);
+        if self.pf.selected != id {
+            self.pf.image_checks.next();
+        }
+        if self.pf.editing.take().is_some() {
+            self.pf.edit_checks.next();
+        }
         self.pf.selected = id;
-        self.pf.editing = None;
         self.pf.edit_err = None;
         self.pf.msg = None;
         self.pf.synced_for = None;
@@ -772,6 +787,9 @@ impl SettingsDialog {
 
     /// "Use global value": remove the profile's own value.
     fn pf_use_global(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if key == crate::bg_image::KEY {
+            self.pf.image_checks.next();
+        }
         self.pf_queue(key, None, true, cx);
         // Show the Settings value in the widget now (the list follows with the event).
         let Some(profile) = self.pf_selected_profile(cx) else {
@@ -854,7 +872,7 @@ impl SettingsDialog {
             f.set_text(&text, cx);
             f.select_all(cx);
         });
-        self.pf.edit_gen = self.pf.edit_gen.wrapping_add(1);
+        self.pf.edit_checks.next();
         self.pf.editing = Some(what);
         self.pf.edit_err = None;
         self.pf.msg = None;
@@ -864,7 +882,7 @@ impl SettingsDialog {
 
     pub(super) fn pf_cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.pf.editing.take().is_some() {
-            self.pf.edit_gen = self.pf.edit_gen.wrapping_add(1);
+            self.pf.edit_checks.next();
             self.pf.edit_err = None;
             cx.notify();
         }
@@ -885,6 +903,11 @@ impl SettingsDialog {
         let Some(what) = self.pf.editing.clone() else {
             return;
         };
+        if !self.pf.saving_name.begin() {
+            return;
+        }
+        cx.notify();
+        let edit_tok = self.pf.edit_checks.current();
         let name = self.pf.name.read(cx).text().to_string();
         let list = self.pf_list(cx);
         let source_values = match &what {
@@ -894,10 +917,6 @@ impl SettingsDialog {
                 .map(|p| copy_values(&p.values)),
             _ => None,
         };
-        if !self.pf.saving_name.begin() {
-            return;
-        }
-        let edit_gen = self.pf.edit_gen;
         with_store(
             cx,
             move |svc| {
@@ -913,22 +932,31 @@ impl SettingsDialog {
             },
             move |this, r, cx| {
                 this.pf.saving_name.finish();
+                let same_edit = this.pf.edit_checks.is_current(edit_tok);
                 match r {
                     Some(Ok(p)) => {
-                        if this.pf.edit_gen == edit_gen {
+                        if same_edit {
                             this.pf.editing = None;
                             this.pf.edit_err = None;
+                            this.pf.msg = Some((true, "Saved.".into()));
+                            this.pf_select(Some(p.id), cx);
+                        } else {
+                            cx.notify();
                         }
-                        this.pf.msg = Some((true, "Saved.".into()));
-                        this.pf_select(Some(p.id), cx);
                     }
                     Some(Err(e)) => {
-                        if this.pf.edit_gen == edit_gen {
+                        if same_edit && this.pf.editing.is_some() {
                             this.pf.edit_err = Some(e);
+                        } else {
+                            this.toast(
+                                crate::ui::toast::ToastLevel::Error,
+                                format!("Could not save profile: {e}"),
+                                cx,
+                            );
                         }
                         cx.notify();
                     }
-                    None => {}
+                    None => cx.notify(),
                 }
             },
         );
@@ -1111,6 +1139,7 @@ impl SettingsDialog {
         // The selection follows the list (the first render, or after a change elsewhere).
         let sel = selection_after_reload(self.pf.selected.as_deref(), &list);
         if sel != self.pf.selected {
+            self.pf.image_checks.next();
             self.pf.selected = sel;
             self.pf.synced_for = None;
         }
@@ -1369,7 +1398,7 @@ impl SettingsDialog {
                     "profile-name-save",
                     "Save",
                     ButtonKind::Primary,
-                    true,
+                    !self.pf.saving_name.is_running(),
                     p,
                     cx.listener(|this, _e, _w, cx| this.pf_save_name(cx)),
                 ))
