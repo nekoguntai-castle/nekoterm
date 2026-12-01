@@ -51,6 +51,18 @@ scripts/windows/release.ps1 -ConptyDir <extracted ConPTY package> -Arch arm64 -O
 `release.ps1` writes `NekoTerm-Setup-<version>-<arch>.exe`, `NekoTerm-portable-<version>-<arch>.exe` and
 `NekoTerm-<version>-windows-<arch>.zip`, each with a `.sha256`. `-Arch` takes `arm64`, `x64` or `all`.
 
+### macOS
+
+macOS packaging and release workflow details (Xcode Metal toolchain, `.app` bundle, `.dmg` creation,
+optional Developer ID signing and notarization) are in [macos.md](macos.md).
+
+```bash
+cargo build --release -p nekoterm
+
+# build and package NekoTerm-<version>-macos-<arch>.dmg (arm64, x64, or all):
+scripts/macos/release.sh --arch arm64 --out-dir dist --verify-dmg
+```
+
 ### The xattr patch
 
 `xattr` 0.2.3 (a gpui dependency) does not compile against current `libc` on
