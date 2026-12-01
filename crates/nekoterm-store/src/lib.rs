@@ -34,6 +34,8 @@ pub mod settings_json;
 pub mod settings_registry;
 pub mod store;
 pub mod stream_model;
+pub mod sync;
+mod sync_fs;
 pub mod theme;
 pub mod util;
 pub mod vault;

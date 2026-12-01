@@ -132,6 +132,7 @@ pub enum Action {
         change: FontChange,
     },
     ImportExport,
+    SyncNow,
     Secrets,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
@@ -409,6 +410,7 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("import_export", "Import / export", &[]),
+    plain("sync_now", "Sync now", &[]),
     plain("secrets", "Saved passwords", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
@@ -967,6 +969,7 @@ impl Action {
                 vec![("change", word_of(FONT_CHANGES, *change))],
             ),
             Action::ImportExport => ("import_export", vec![]),
+            Action::SyncNow => ("sync_now", vec![]),
             Action::Secrets => ("secrets", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
@@ -1335,6 +1338,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             change: value_of(FONT_CHANGES, "change", get("change")?)?,
         },
         "import_export" => Action::ImportExport,
+        "sync_now" => Action::SyncNow,
         "secrets" => Action::Secrets,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
@@ -3328,6 +3332,7 @@ mod tests {
                 Action::CommandPalette => 10,
                 Action::ChangeFontSize { .. } => 11,
                 Action::ImportExport => 12,
+                Action::SyncNow => 55,
                 Action::Secrets => 13,
                 Action::LockVault => 14,
                 Action::Themes => 15,
@@ -3370,7 +3375,7 @@ mod tests {
                 Action::FilesArrangement => 54,
             }
         }
-        const VARIANTS: usize = 54;
+        const VARIANTS: usize = 55;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3663,6 +3668,7 @@ mod tests {
                 | Action::CommandPalette
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
+                | Action::SyncNow
                 | Action::Secrets
                 | Action::LockVault
                 | Action::CancelKeychainWait

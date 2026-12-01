@@ -68,7 +68,7 @@ fn entry_aad(owner: &str, slot: &str, dest: Option<&str>) -> Vec<u8> {
 
 /// One secret read from a document: where it goes, its value, the destination the file says it
 /// was bound to.
-type Imported = (SecretKey, SecretString, Option<String>);
+pub(crate) type Imported = (SecretKey, SecretString, Option<String>);
 
 /// Secrets section: everything is base64; nothing here is plaintext.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -353,7 +353,7 @@ impl ImportReport {
 
 /// `name (copy)`, or `name (copy 2)`, `name (copy 3)`, ... : the first one no row of `table`
 /// carries yet. Used for the copies an import with Duplicate makes, so they can be told apart.
-fn copy_name(tx: &Connection, table: &str, column: &str, name: &str) -> Result<String> {
+pub(crate) fn copy_name(tx: &Connection, table: &str, column: &str, name: &str) -> Result<String> {
     let taken = |candidate: &str| -> Result<bool> {
         let n: i64 = tx.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
@@ -379,7 +379,7 @@ fn copy_name(tx: &Connection, table: &str, column: &str, name: &str) -> Result<S
 // Secret enumeration and encryption
 // ---------------------------------------------------------------------------
 
-fn encrypt_secrets(
+pub(crate) fn encrypt_secrets(
     items: &[Imported],
     passphrase: &str,
     kdf: KdfParams,
@@ -415,7 +415,7 @@ fn encrypt_secrets(
     })
 }
 
-fn decrypt_secrets(enc: &EncryptedSecrets, passphrase: &str) -> Result<Vec<Imported>> {
+pub(crate) fn decrypt_secrets(enc: &EncryptedSecrets, passphrase: &str) -> Result<Vec<Imported>> {
     if enc.cipher != "xchacha20poly1305" {
         return Err(Error::BadExport(format!(
             "unsupported secrets cipher {:?}",
@@ -865,7 +865,7 @@ impl Store {
 /// values were kept in memory (zeroised on drop) for this. A second pass retries what failed for a
 /// reason other than the keychain not answering; once it is not answering (or the user cancelled
 /// the wait) nothing more is asked of it. Returns the keys that could not be restored.
-fn restore_external_secrets(
+pub(crate) fn restore_external_secrets(
     store: &dyn SecretStore,
     undo: Vec<(SecretKey, Option<SecretString>)>,
 ) -> Vec<SecretKey> {
@@ -901,20 +901,20 @@ fn restore_external_secrets(
 }
 
 #[derive(Default)]
-struct Plan {
+pub(crate) struct Plan {
     /// document bookmark id -> id it has in the database (only written ones).
-    bookmark_ids: HashMap<String, String>,
+    pub(crate) bookmark_ids: HashMap<String, String>,
     /// Ids that phase 0 chose for the bookmarks `Duplicate` copies (document id -> new id): phase 2
     /// uses the same ones, so both phases plan the same keys for the secrets.
-    chosen_copy_ids: HashMap<String, String>,
-    settings_changed: Vec<String>,
+    pub(crate) chosen_copy_ids: HashMap<String, String>,
+    pub(crate) settings_changed: Vec<String>,
     /// Ids of the profiles an import wrote (one change event after the commit).
-    profiles_changed: Vec<String>,
+    pub(crate) profiles_changed: Vec<String>,
     /// Keys whose destination changed (the vault rows are already deleted).
-    unbound: Vec<SecretKey>,
+    pub(crate) unbound: Vec<SecretKey>,
     /// Subset of `unbound` that were actually present in `vault_secrets` before deletion; reported
     /// as dropped only if the import does not bring an accepted replacement.
-    vault_unbound: Vec<SecretKey>,
+    pub(crate) vault_unbound: Vec<SecretKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -982,7 +982,7 @@ pub fn scrub_map(m: &mut Map<String, Value>, label: &str, path: &str, warnings: 
     }
 }
 
-fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
+pub(crate) fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
     let label = format!("bookmark {:?}", b.title);
     scrub_map(&mut b.extra, &label, "", warnings);
     scrub_map(&mut b.overrides, &label, "overrides", warnings);
@@ -1444,7 +1444,7 @@ fn apply(
 
 /// `name (copy)`, `name (copy 2)`, ...: the first one no profile has (names compare without
 /// regard to case), cut to fit the name limit.
-fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
+pub(crate) fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
     for n in 1..10_000 {
         let suffix = if n == 1 {
             " (copy)".to_string()
@@ -1773,7 +1773,7 @@ fn keybinding_details(
 
 /// An Overwrite changed where a bookmark (or an inline hop) points: report it, and delete the
 /// saved secrets bound to the old destination so they cannot be sent to the new one.
-fn unbind_changed_destination(
+pub(crate) fn unbind_changed_destination(
     tx: &Connection,
     old: &Bookmark,
     new: &Bookmark,

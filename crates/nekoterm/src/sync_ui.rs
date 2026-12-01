@@ -1,0 +1,2070 @@
+//! Encrypted sync dialog (`DialogKind::Sync`) and shared sync UI helpers.
+//!
+//! Two-step workflow:
+//! 1. Passphrase & file entry (creates a new `.nekosync` file with confirm-passphrase, or opens an
+//!    existing one; optional "Include saved passwords" and "Remember sync passphrase").
+//! 2. Three-way diff & conflict preview (`Push`, `Pull`, `Delete`, and interactive per-conflict
+//!    resolution: `Keep local`, `Keep remote`, `Keep both` + `All local` / `All remote` shortcuts).
+//!
+//! Security & state invariants:
+//! * Passphrases live only inside `Zeroizing<String>` (and masked `TextField`s), cleared on vault
+//!   lock, completion, cancel, and drop.
+//! * Background tasks carry a generation counter (`op_gen`) so stale results after closing,
+//!   changing options, or vault lock are dropped cleanly.
+//! * `Focusable::focus_handle` returns the container `self.focus`, never a child input.
+
+use crate::app::{AppRequest, DialogKind, Services, describe_store_error, services};
+use crate::import_export::keybinding_notes;
+use crate::ui::display::{display_text, message_text};
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scroll::scroll_container;
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{ButtonKind, button, checkbox, message, segment, segmented_fit};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, Styled, Subscription, Window, div, px,
+};
+use nekoterm_store::crypto::KdfParams;
+use nekoterm_store::secrets::BackendState;
+use nekoterm_store::settings::AppSettings;
+use nekoterm_store::sync::{
+    ConflictChoice, SyncAction, SyncError, SyncHeader, SyncOptions, SyncOutcome, SyncPlan,
+    SyncStatus, apply_sync, inspect_sync_header, prepare_sync, sync_passphrase_key,
+};
+use nekoterm_store::{Error as StoreError, SecretStore, SecretString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub const SYNC_PATH_KEY: &str = "ui.sync_path";
+pub const SYNC_AUTO_CHECK_KEY: &str = "ui.sync_auto_check";
+const MIN_NEW_PASSPHRASE_CHARS: usize = 8;
+
+pub fn sync_path_of(s: &AppSettings) -> String {
+    s.extra
+        .get(SYNC_PATH_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+pub fn sync_auto_check_of(s: &AppSettings) -> bool {
+    s.extra
+        .get(SYNC_AUTO_CHECK_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Returns the directory holding `sync-state.json` for a persistent store, or `None` for
+/// in-memory / temporary stores (never falling back to `default_data_dir()`).
+pub fn state_dir_for(svc: &Services) -> Option<PathBuf> {
+    svc.store().path().and_then(|p| p.parent()).map(|d| {
+        if d.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            d.to_path_buf()
+        }
+    })
+}
+
+pub fn is_sync_disabled(cx: &gpui::App) -> bool {
+    crate::app::is_temporary(cx) || services(cx).is_some_and(|s| state_dir_for(&s).is_none())
+}
+
+pub(crate) fn open_secret_store(svc: &Services) -> Result<Arc<dyn SecretStore>, StoreError> {
+    match svc.secret_store() {
+        Err(StoreError::BackendChanged) => {
+            svc.forget_secret_store();
+            svc.secret_store()
+        }
+        r => r,
+    }
+}
+
+pub fn format_relative_age(ts_ms: i64, now_ms: i64) -> String {
+    if ts_ms <= 0 || now_ms < ts_ms {
+        return "just now".into();
+    }
+    let secs = (now_ms - ts_ms) / 1000;
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        format!("{mins} min ago")
+    } else if secs < 86_400 {
+        let hrs = secs / 3600;
+        if hrs == 1 {
+            "1 hour ago".into()
+        } else {
+            format!("{hrs} hours ago")
+        }
+    } else {
+        let days = secs / 86_400;
+        if days == 1 {
+            "1 day ago".into()
+        } else {
+            format!("{days} days ago")
+        }
+    }
+}
+
+pub fn sync_status_line(status: Option<&SyncStatus>) -> String {
+    let Some(st) = status.filter(|s| s.last_synced_revision > 0) else {
+        return "Not synced yet.".into();
+    };
+    let now = nekoterm_store::util::now_ms();
+    let age = format_relative_age(st.last_synced_at_ms, now);
+    format!("Last synced: revision {} ({age})", st.last_synced_revision)
+}
+
+pub fn describe_sync_error(e: &SyncError) -> (String, bool, bool) {
+    let (raw, locked, can_reload) = match e {
+        SyncError::EmptyPath => ("Choose a sync file path first.".into(), false, false),
+        SyncError::LiveDatabase => (
+            "That is the NekoTerm database itself. Choose another file.".into(),
+            false,
+            false,
+        ),
+        SyncError::RemoteNotFound => ("Sync file does not exist yet.".into(), false, false),
+        SyncError::FileTooLarge => (
+            "That sync file is larger than 16 MiB and was refused.".into(),
+            false,
+            false,
+        ),
+        SyncError::InvalidFile(m) => (format!("Invalid sync file: {m}"), false, false),
+        SyncError::WrongPassphrase => (
+            "Wrong sync passphrase. Check it and try again.".into(),
+            false,
+            false,
+        ),
+        SyncError::Tampered => (
+            "The sync file failed authentication (it was corrupted or modified).".into(),
+            false,
+            false,
+        ),
+        SyncError::RemoteChangedDuringReview => (
+            "The sync file changed while you were reviewing conflicts. Reload and review again."
+                .into(),
+            false,
+            true,
+        ),
+        SyncError::LocalChangedDuringReview => (
+            "Local data changed while you were reviewing sync changes. Reload and review again."
+                .into(),
+            false,
+            true,
+        ),
+        SyncError::EmptyPassphrase => ("Enter your sync passphrase.".into(), false, false),
+        SyncError::Store(se) => {
+            let locked = matches!(
+                se,
+                StoreError::VaultLocked
+                    | StoreError::VaultNotInitialised
+                    | StoreError::VaultChanged
+            );
+            (describe_store_error(se), locked, false)
+        }
+    };
+    (message_text(&raw), locked, can_reload)
+}
+
+/// Pure validation of passphrase input before kicking off `prepare_sync`.
+pub fn validate_passphrase_inputs(
+    path: &str,
+    is_new_file: bool,
+    passphrase: &str,
+    confirm: &str,
+) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Choose a sync file path first.".into());
+    }
+    if passphrase.is_empty() {
+        return Err("Enter a sync passphrase.".into());
+    }
+    if is_new_file {
+        if passphrase.chars().count() < MIN_NEW_PASSPHRASE_CHARS {
+            return Err(format!(
+                "The sync passphrase needs at least {MIN_NEW_PASSPHRASE_CHARS} characters."
+            ));
+        }
+        if passphrase != confirm {
+            return Err("The two passphrase entries do not match.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_toast_text(o: &SyncOutcome) -> String {
+    let mut parts = Vec::new();
+    if o.pushed > 0 {
+        parts.push(format!("{} pushed", o.pushed));
+    }
+    if o.pulled > 0 {
+        parts.push(format!("{} pulled", o.pulled));
+    }
+    if o.deleted_local + o.deleted_remote > 0 {
+        parts.push(format!("{} deleted", o.deleted_local + o.deleted_remote));
+    }
+    if o.conflicts_resolved > 0 {
+        parts.push(format!("{} conflict(s) resolved", o.conflicts_resolved));
+    }
+    if parts.is_empty() {
+        format!("Sync complete (revision {})", o.revision)
+    } else {
+        format!("Synced (rev {}): {}", o.revision, parts.join(", "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    Empty,
+    Checking,
+    NewFile,
+    Existing(SyncHeader),
+    Invalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncStage {
+    Passphrase,
+    Checking,
+    Preview,
+    Applying,
+    Done(SyncOutcome),
+    Failed {
+        message: String,
+        locked: bool,
+        remote_changed: bool,
+    },
+}
+
+fn inspect_target(path: &Path) -> TargetKind {
+    if path.as_os_str().is_empty() {
+        return TargetKind::Empty;
+    }
+    match inspect_sync_header(path) {
+        Ok((header, _)) => TargetKind::Existing(header),
+        Err(SyncError::RemoteNotFound) => TargetKind::NewFile,
+        Err(e) => TargetKind::Invalid(describe_sync_error(&e).0),
+    }
+}
+
+pub struct SyncDialog {
+    path_field: Entity<TextField>,
+    pass_field: Entity<TextField>,
+    confirm_field: Entity<TextField>,
+    temporary: bool,
+    include_secrets: bool,
+    remember_passphrase: bool,
+    remembered_loaded: bool,
+    pass_from_remembered: bool,
+    target: TargetKind,
+    inspected_path: Option<String>,
+    inspecting_path: Option<String>,
+    pending_check: bool,
+    stage: SyncStage,
+    plan: Option<Arc<SyncPlan>>,
+    preview_entered_at: Option<std::time::Instant>,
+    key_notes: Vec<String>,
+    active_passphrase: Zeroizing<String>,
+    error: Option<(String, bool)>,
+    op_gen: u64,
+    inspect_gen: u64,
+    _inspect_task: Option<gpui::Task<()>>,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    kdf: KdfParams,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<AppRequest> for SyncDialog {}
+
+impl Focusable for SyncDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Drop for SyncDialog {
+    fn drop(&mut self) {
+        self.active_passphrase = Zeroizing::new(String::new());
+    }
+}
+
+impl SyncDialog {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let temporary = is_sync_disabled(cx);
+        let init_path = sync_path_of(&crate::app::settings(cx));
+        let path_field = cx.new(|cx| {
+            let mut f = TextField::new("sync-path", cx)
+                .placeholder("Path to .nekosync file (OneDrive, iCloud, Dropbox, Syncthing, Git)")
+                .with_text(&init_path);
+            if temporary {
+                f.set_enabled(false, cx);
+            }
+            f
+        });
+        let pass_field = cx.new(|cx| {
+            let mut f = TextField::new("sync-passphrase", cx)
+                .masked()
+                .placeholder("Sync passphrase");
+            if temporary {
+                f.set_enabled(false, cx);
+            }
+            f
+        });
+        let confirm_field = cx.new(|cx| {
+            let mut f = TextField::new("sync-passphrase-confirm", cx)
+                .masked()
+                .placeholder("Confirm sync passphrase");
+            if temporary {
+                f.set_enabled(false, cx);
+            }
+            f
+        });
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &path_field,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => {
+                    this.on_path_edited(window, cx);
+                }
+                FieldEvent::Submit => this.start_check(window, cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &pass_field,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => {
+                    this.pass_from_remembered = false;
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.start_check(window, cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &confirm_field,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => {
+                    this.error = None;
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.start_check(window, cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
+
+        let kdf = if cfg!(test) {
+            KdfParams::weak_for_tests()
+        } else {
+            KdfParams::default()
+        };
+
+        let mut dialog = Self {
+            path_field,
+            pass_field,
+            confirm_field,
+            temporary,
+            include_secrets: false,
+            remember_passphrase: false,
+            remembered_loaded: false,
+            pass_from_remembered: false,
+            target: TargetKind::Empty,
+            inspected_path: None,
+            inspecting_path: None,
+            pending_check: false,
+            stage: SyncStage::Passphrase,
+            plan: None,
+            preview_entered_at: None,
+            key_notes: Vec::new(),
+            active_passphrase: Zeroizing::new(String::new()),
+            error: None,
+            op_gen: 0,
+            inspect_gen: 0,
+            _inspect_task: None,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            kdf,
+            _subs: subs,
+        };
+        if !temporary {
+            if init_path.is_empty() {
+                dialog.path_field.update(cx, |f, _| f.focus(window));
+            } else {
+                dialog.pass_field.update(cx, |f, _| f.focus(window));
+                dialog.inspect_now(window, cx);
+            }
+            dialog.load_remembered_passphrase(cx);
+        }
+        dialog
+    }
+
+    fn load_remembered_passphrase(&mut self, cx: &mut Context<Self>) {
+        if self.temporary {
+            return;
+        }
+        let Some(svc) = services(cx) else {
+            return;
+        };
+        if state_dir_for(&svc).is_none() {
+            return;
+        }
+        let op_gen = self.op_gen;
+        let lock_tok = svc.store().lock_token();
+        crate::app::bg(
+            cx,
+            move || {
+                let sec = open_secret_store(&svc).ok()?;
+                if sec.state().ok()? != BackendState::Ready {
+                    return None;
+                }
+                let pid = svc.store().profile_id().ok()?;
+                let key = sync_passphrase_key(&pid);
+                let secret = sec.get(&key).ok().flatten()?;
+                if !lock_tok.is_current() {
+                    return None;
+                }
+                Some((secret, lock_tok))
+            },
+            move |this, r, cx| {
+                if this.op_gen != op_gen || !matches!(this.stage, SyncStage::Passphrase) {
+                    return;
+                }
+                if let Some((secret, tok)) = r {
+                    if !tok.is_current() {
+                        return;
+                    }
+                    this.remember_passphrase = true;
+                    this.remembered_loaded = true;
+                    // Never overwrite a passphrase the user already typed.
+                    if this.pass_field.read(cx).text().is_empty() {
+                        this.pass_from_remembered = true;
+                        this.pass_field
+                            .update(cx, |f, cx| f.set_text(secret.expose(), cx));
+                        if matches!(this.target, TargetKind::NewFile)
+                            && this.confirm_field.read(cx).text().is_empty()
+                        {
+                            this.confirm_field
+                                .update(cx, |f, cx| f.set_text(secret.expose(), cx));
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn clear_passphrases(&mut self, cx: &mut Context<Self>) {
+        self.active_passphrase = Zeroizing::new(String::new());
+        self.pass_field
+            .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        self.confirm_field
+            .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        self.remembered_loaded = false;
+        self.pass_from_remembered = false;
+    }
+
+    pub fn vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        if matches!(self.stage, SyncStage::Failed { locked: true, .. }) {
+            self.stage = SyncStage::Passphrase;
+        }
+        if self.pass_field.read(cx).text().is_empty() {
+            self.load_remembered_passphrase(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.op_gen = self.op_gen.wrapping_add(1);
+        self.pending_check = false;
+        self.clear_passphrases(cx);
+        if matches!(
+            self.stage,
+            SyncStage::Checking | SyncStage::Applying | SyncStage::Preview
+        ) {
+            self.plan = None;
+            self.preview_entered_at = None;
+            self.key_notes.clear();
+            self.stage = SyncStage::Passphrase;
+        }
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.op_gen = self.op_gen.wrapping_add(1);
+        self.pending_check = false;
+        self.clear_passphrases(cx);
+        self.plan = None;
+        self.preview_entered_at = None;
+        cx.emit(AppRequest::CloseDialog);
+    }
+
+    fn on_path_edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.pending_check = false;
+        self.inspected_path = None;
+        self.inspecting_path = None;
+        let empty = self.path_field.read(cx).text().trim().is_empty();
+        self.target = if empty {
+            TargetKind::Empty
+        } else {
+            TargetKind::Checking
+        };
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
+        let g = self.inspect_gen;
+        if empty {
+            self._inspect_task = None;
+        } else {
+            self._inspect_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let _ = this.update_in(cx, |d, window, cx| {
+                    if d.inspect_gen == g {
+                        d.inspect_now(window, cx);
+                    }
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn inspect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._inspect_task = None;
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
+        let g = self.inspect_gen;
+        let path_str = self.path_field.read(cx).text().trim().to_string();
+        if path_str.is_empty() {
+            self.target = TargetKind::Empty;
+            self.inspected_path = Some(String::new());
+            self.inspecting_path = None;
+            cx.notify();
+            return;
+        }
+        self.target = TargetKind::Checking;
+        self.inspecting_path = Some(path_str.clone());
+        let path = PathBuf::from(&path_str);
+        crate::app::bg_in(
+            window,
+            cx,
+            move || inspect_target(&path),
+            move |this, res, window, cx| {
+                if this.inspect_gen != g {
+                    return;
+                }
+                this.inspecting_path = None;
+                this.inspected_path = Some(path_str);
+                this.target = res;
+                if matches!(this.target, TargetKind::NewFile)
+                    && this.pass_from_remembered
+                    && this.confirm_field.read(cx).text().is_empty()
+                {
+                    let remembered = Zeroizing::new(this.pass_field.read(cx).text().to_string());
+                    if !remembered.is_empty() {
+                        this.confirm_field
+                            .update(cx, |f, cx| f.set_text(&remembered, cx));
+                    }
+                }
+                if this.pending_check {
+                    this.pending_check = false;
+                    this.continue_check(window, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.temporary || matches!(self.stage, SyncStage::Checking | SyncStage::Applying) {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose sync file or folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                let chosen = if p.is_dir() {
+                    p.join("nekoterm.nekosync")
+                } else {
+                    p
+                };
+                let s = chosen.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |d, window, cx| {
+                    d.path_field.update(cx, |f, cx| f.set_text(&s, cx));
+                    d.error = None;
+                    d.pending_check = false;
+                    d.inspect_now(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.stage, SyncStage::Checking | SyncStage::Applying) {
+            return;
+        }
+        if self.temporary {
+            self.error = Some(("Sync is disabled in temporary sessions.".into(), false));
+            cx.notify();
+            return;
+        }
+        let path_str = self.path_field.read(cx).text().trim().to_string();
+        if path_str.is_empty() {
+            self.error = Some(("Choose a sync file path first.".into(), false));
+            cx.notify();
+            return;
+        }
+        // Never validate before debounce/inspection completes for the current path, otherwise
+        // pressing Enter within 300 ms could bypass NewFile passphrase length & confirm rules.
+        if self._inspect_task.is_some()
+            || matches!(self.target, TargetKind::Checking)
+            || self.inspected_path.as_deref() != Some(path_str.as_str())
+        {
+            self.pending_check = true;
+            if self.inspecting_path.as_deref() != Some(path_str.as_str()) {
+                self.inspect_now(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.continue_check(window, cx);
+    }
+
+    fn continue_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.stage, SyncStage::Checking | SyncStage::Applying) {
+            return;
+        }
+        if self.temporary {
+            self.error = Some(("Sync is disabled in temporary sessions.".into(), false));
+            cx.notify();
+            return;
+        }
+        let path_str = self.path_field.read(cx).text().trim().to_string();
+        let pass = Zeroizing::new(self.pass_field.read(cx).text().to_string());
+        let confirm = Zeroizing::new(self.confirm_field.read(cx).text().to_string());
+        let is_new = matches!(self.target, TargetKind::NewFile);
+
+        if let Err(msg) = validate_passphrase_inputs(&path_str, is_new, &pass, &confirm) {
+            self.error = Some((msg, false));
+            cx.notify();
+            return;
+        }
+        let Some(svc) = services(cx) else {
+            self.error = Some(("The data store is not open.".into(), false));
+            cx.notify();
+            return;
+        };
+        let Some(state_dir) = state_dir_for(&svc) else {
+            self.error = Some(("Sync is disabled in temporary sessions.".into(), false));
+            cx.notify();
+            return;
+        };
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let op_gen = self.op_gen;
+        self.error = None;
+        self.plan = None;
+        self.preview_entered_at = None;
+        self.key_notes.clear();
+        self.active_passphrase = pass.clone();
+        self.stage = SyncStage::Checking;
+
+        let path = PathBuf::from(&path_str);
+        let include_secrets = self.include_secrets;
+        let kdf = self.kdf;
+        crate::app::bg_in(
+            window,
+            cx,
+            move || {
+                let sec = if include_secrets {
+                    Some(open_secret_store(&svc)?)
+                } else {
+                    None
+                };
+                let plan = prepare_sync(
+                    svc.store(),
+                    &SyncOptions {
+                        sync_path: &path,
+                        state_dir: &state_dir,
+                        passphrase: &pass,
+                        include_secrets,
+                        secret_store: sec.as_deref(),
+                        kdf,
+                    },
+                )?;
+                Ok::<_, SyncError>(plan)
+            },
+            move |this, res, _w, cx| {
+                if this.op_gen != op_gen {
+                    return;
+                }
+                match res {
+                    Ok(plan) => {
+                        this.enter_preview(plan, cx);
+                    }
+                    Err(e) => {
+                        let (msg, locked, remote_changed) = describe_sync_error(&e);
+                        this.active_passphrase = Zeroizing::new(String::new());
+                        this.stage = SyncStage::Failed {
+                            message: msg.clone(),
+                            locked,
+                            remote_changed,
+                        };
+                        this.error = Some((msg, locked));
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn enter_preview(&mut self, plan: SyncPlan, _cx: &mut Context<Self>) {
+        self.key_notes = plan
+            .keybindings_after()
+            .as_ref()
+            .map(keybinding_notes)
+            .unwrap_or_default();
+        self.plan = Some(Arc::new(plan));
+        self.preview_entered_at = Some(std::time::Instant::now());
+        self.stage = SyncStage::Preview;
+    }
+
+    fn start_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.stage, SyncStage::Preview) {
+            return;
+        }
+        let Some(plan) = self.plan.clone() else {
+            return;
+        };
+        if plan.is_dangerous()
+            && self.preview_entered_at.is_some_and(|t| {
+                crate::confirm::confirm_click_in_grace(true, t, std::time::Instant::now())
+            })
+        {
+            return;
+        }
+        let Some(svc) = services(cx) else {
+            self.error = Some(("The data store is not open.".into(), false));
+            cx.notify();
+            return;
+        };
+        if self.temporary || state_dir_for(&svc).is_none() {
+            self.error = Some(("Sync is disabled in temporary sessions.".into(), false));
+            cx.notify();
+            return;
+        }
+        let pass = self.active_passphrase.clone();
+        if pass.is_empty() {
+            self.stage = SyncStage::Passphrase;
+            self.error = Some(("Enter your sync passphrase.".into(), false));
+            cx.notify();
+            return;
+        }
+
+        let lock_tok = plan.include_secrets.then(|| svc.store().lock_token());
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let op_gen = self.op_gen;
+        self.stage = SyncStage::Applying;
+        self.error = None;
+        let remember = self.remember_passphrase;
+        let path_str = plan.sync_path.to_string_lossy().to_string();
+
+        crate::app::bg_in(
+            window,
+            cx,
+            move || {
+                let sec = if plan.include_secrets {
+                    Some(open_secret_store(&svc)?)
+                } else {
+                    open_secret_store(&svc).ok()
+                };
+                let outcome = apply_sync(svc.store(), &plan, &pass, sec.as_deref(), lock_tok)?;
+                // Persist sync_path & prune stale shortcut trust records.
+                let _ = svc.store().update_settings(|st| {
+                    st.extra
+                        .insert(SYNC_PATH_KEY.to_string(), path_str.clone().into());
+                    crate::binding_trust::apply(st, &[]);
+                });
+                // Optionally save or remove remembered sync passphrase in SecretStore.
+                let rem_tok = svc.store().lock_token();
+                if let Some(store) = sec.as_deref()
+                    && store.state().ok() == Some(BackendState::Ready)
+                    && rem_tok.is_current()
+                    && let Ok(pid) = svc.store().profile_id()
+                {
+                    let key = sync_passphrase_key(&pid);
+                    if remember {
+                        let _ = store.set(&key, &SecretString::new(pass.as_str()));
+                    } else {
+                        let _ = store.delete(&key);
+                    }
+                }
+                Ok::<_, SyncError>(outcome)
+            },
+            move |this, res, _w, cx| {
+                if this.op_gen != op_gen {
+                    return;
+                }
+                match res {
+                    Ok(outcome) => {
+                        this.clear_passphrases(cx);
+                        cx.emit(AppRequest::BookmarksChanged);
+                        cx.emit(AppRequest::ThemesChanged);
+                        cx.emit(AppRequest::Toast(
+                            ToastLevel::Success,
+                            sync_toast_text(&outcome),
+                        ));
+                        this.stage = SyncStage::Done(outcome);
+                    }
+                    Err(e) => {
+                        let (msg, locked, remote_changed) = describe_sync_error(&e);
+                        if !remote_changed {
+                            this.clear_passphrases(cx);
+                        }
+                        this.stage = SyncStage::Failed {
+                            message: msg.clone(),
+                            locked,
+                            remote_changed,
+                        };
+                        this.error = Some((msg, locked));
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn set_conflict(&mut self, idx: usize, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if let Some(plan) = self.plan.as_mut() {
+            let plan = Arc::make_mut(plan);
+            plan.set_conflict_resolution(idx, choice);
+            self.key_notes = plan
+                .keybindings_after()
+                .as_ref()
+                .map(keybinding_notes)
+                .unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    fn set_all_conflicts(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if let Some(plan) = self.plan.as_mut() {
+            let plan = Arc::make_mut(plan);
+            plan.set_all_conflicts(choice);
+            self.key_notes = plan
+                .keybindings_after()
+                .as_ref()
+                .map(keybinding_notes)
+                .unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    fn back_to_passphrase(&mut self, cx: &mut Context<Self>) {
+        self.op_gen = self.op_gen.wrapping_add(1);
+        self.plan = None;
+        self.preview_entered_at = None;
+        self.key_notes.clear();
+        self.error = None;
+        self.active_passphrase = Zeroizing::new(String::new());
+        self.stage = SyncStage::Passphrase;
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.stage, SyncStage::Preview)
+            && self.plan.as_ref().is_some_and(|p| p.is_dangerous())
+            && self.preview_entered_at.is_some_and(|t| {
+                crate::confirm::key_in_grace(
+                    true,
+                    false,
+                    &ev.keystroke.key,
+                    t,
+                    std::time::Instant::now(),
+                )
+            })
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.close(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    // ------------------------------------------------------------------ rendering
+
+    fn render_passphrase_step(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let busy = matches!(self.stage, SyncStage::Checking);
+        let disabled = self.temporary || busy;
+        let is_new = matches!(self.target, TargetKind::NewFile);
+        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+
+        col = col
+            .child(div().text_color(hsla(p.text_dim)).child(
+                "Sync bookmarks, groups, profiles, themes, quick commands, and portable settings through an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or Git.",
+            ));
+        if self.temporary {
+            col = col.child(message("Sync is disabled in temporary sessions.", p.warn));
+        }
+        col = col
+            .child(div().text_size(px(12.0)).child("Sync file"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(div().flex_1().min_w(px(0.0)).child(self.path_field.clone()))
+                    .child(button(
+                        "sync-dialog-browse",
+                        "Browse...",
+                        ButtonKind::Secondary,
+                        !disabled,
+                        p,
+                        cx.listener(|this, _e, window, cx| this.browse(window, cx)),
+                    )),
+            );
+
+        match &self.target {
+            TargetKind::Empty => {}
+            TargetKind::Checking => {
+                col = col.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child("Checking sync file..."),
+                );
+            }
+            TargetKind::NewFile => {
+                col = col.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.accent_fg))
+                        .child("New sync file: choose a strong passphrase to encrypt it."),
+                );
+            }
+            TargetKind::Existing(h) => {
+                let age = format_relative_age(h.updated_at_ms, nekoterm_store::util::now_ms());
+                col = col.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(format!(
+                            "Existing sync file (revision {}, updated {age}).",
+                            h.revision
+                        )),
+                );
+            }
+            TargetKind::Invalid(msg) => {
+                col = col.child(message(message_text(msg), p.danger));
+            }
+        }
+
+        col = col
+            .child(div().text_size(px(12.0)).child("Sync passphrase"))
+            .child(div().w_full().child(self.pass_field.clone()));
+
+        if is_new {
+            col = col
+                .child(div().text_size(px(12.0)).child("Confirm passphrase"))
+                .child(div().w_full().child(self.confirm_field.clone()));
+        }
+
+        col = col
+            .child(checkbox(
+                "sync-include-secrets",
+                "Include saved passwords (encrypted with this passphrase; vault must be unlocked)",
+                self.include_secrets,
+                !disabled,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    if this.temporary {
+                        return;
+                    }
+                    this.include_secrets = !this.include_secrets;
+                    this.error = None;
+                    cx.notify();
+                }),
+            ))
+            .child(checkbox(
+                "sync-remember-pass",
+                "Remember sync passphrase in secret storage",
+                self.remember_passphrase,
+                !disabled,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    if this.temporary {
+                        return;
+                    }
+                    this.remember_passphrase = !this.remember_passphrase;
+                    cx.notify();
+                }),
+            ));
+
+        if let Some((err, locked)) = &self.error {
+            col = col.child(message(message_text(err), p.danger));
+            if *locked {
+                col = col.child(div().flex().child(button(
+                    "sync-unlock",
+                    "Unlock vault...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Unlock {
+                            reason: "Unlock the password vault to sync saved passwords.".into(),
+                        }));
+                    }),
+                )));
+            }
+        }
+        if busy {
+            col = col.child(
+                div()
+                    .text_color(hsla(p.accent_fg))
+                    .child("Decrypting and comparing changes..."),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn render_preview_step(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(plan) = &self.plan else {
+            return div().into_any_element();
+        };
+        let applying = matches!(self.stage, SyncStage::Applying);
+        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+
+        let summary = format!(
+            "Push: {}  ·  Pull: {}  ·  Delete local: {}  ·  Delete remote: {}  ·  Conflicts: {}",
+            plan.push_count(),
+            plan.pull_count(),
+            plan.delete_local_count(),
+            plan.delete_remote_count(),
+            plan.conflict_count(),
+        );
+        col = col.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.panel))
+                .text_size(px(12.0))
+                .child(summary),
+        );
+
+        if plan.remote_had_secrets && !plan.include_secrets {
+            col = col.child(message(
+                "The remote sync file contains encrypted passwords, which will be preserved untouched because \"Include saved passwords\" is unchecked.",
+                p.warn,
+            ));
+        }
+
+        if !plan.risk_warnings.is_empty() {
+            let mut risk_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.danger))
+                .bg(hsla(p.panel))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hsla(p.danger))
+                        .child("Review before applying:"),
+                );
+            for w in &plan.risk_warnings {
+                risk_box = risk_box.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.warn))
+                        .child(display_text(w, 200)),
+                );
+            }
+            col = col.child(risk_box);
+        }
+
+        if !plan.conflicts.is_empty() {
+            let header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("Conflicts ({})", plan.conflicts.len())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(button(
+                            "sync-all-local",
+                            "All local",
+                            ButtonKind::Secondary,
+                            !applying,
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.set_all_conflicts(ConflictChoice::KeepLocal, cx)
+                            }),
+                        ))
+                        .child(button(
+                            "sync-all-remote",
+                            "All remote",
+                            ButtonKind::Secondary,
+                            !applying,
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.set_all_conflicts(ConflictChoice::KeepRemote, cx)
+                            }),
+                        )),
+                );
+            col = col.child(header);
+
+            let mut clist = div().flex().flex_col().gap(px(6.0));
+            for (idx, c) in plan.conflicts.iter().enumerate() {
+                let mut segs = vec![
+                    segment(
+                        ("c-loc", idx),
+                        "Keep local",
+                        c.resolution == ConflictChoice::KeepLocal,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.set_conflict(idx, ConflictChoice::KeepLocal, cx)
+                        }),
+                    ),
+                    segment(
+                        ("c-rem", idx),
+                        "Keep remote",
+                        c.resolution == ConflictChoice::KeepRemote,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.set_conflict(idx, ConflictChoice::KeepRemote, cx)
+                        }),
+                    ),
+                ];
+                if c.supports_keep_both() {
+                    segs.push(segment(
+                        ("c-both", idx),
+                        "Keep both",
+                        c.resolution == ConflictChoice::KeepBoth,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.set_conflict(idx, ConflictChoice::KeepBoth, cx)
+                        }),
+                    ));
+                }
+                let row = div()
+                    .p(px(8.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .bg(hsla(p.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "[{}] {}",
+                                        c.kind.label(),
+                                        display_text(&c.label, 80)
+                                    )),
+                            )
+                            .child(segmented_fit(("c-seg", idx), p, segs)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(format!("Local: {}", display_text(&c.local_summary, 100))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(format!("Remote: {}", display_text(&c.remote_summary, 100))),
+                    );
+                clist = clist.child(row);
+            }
+            col = col.child(clist);
+        }
+
+        if !plan.actions.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(format!("Changes ({})", plan.actions.len())),
+            );
+            let mut alist = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.panel));
+            for a in plan.actions.iter().take(200) {
+                let (verb, color, kind, label) = match a {
+                    SyncAction::PushToRemote { kind, label, .. } => {
+                        ("push", p.accent_fg, kind.label(), label)
+                    }
+                    SyncAction::PullToLocal { kind, label, .. } => {
+                        ("pull", p.ok, kind.label(), label)
+                    }
+                    SyncAction::DeleteLocal { kind, label, .. } => {
+                        ("del local", p.danger, kind.label(), label)
+                    }
+                    SyncAction::DeleteRemote { kind, label, .. } => {
+                        ("del remote", p.warn, kind.label(), label)
+                    }
+                };
+                alist = alist.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .child(
+                            div()
+                                .w(px(76.0))
+                                .flex_none()
+                                .text_color(hsla(color))
+                                .child(verb),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .flex_none()
+                                .text_color(hsla(p.text_dim))
+                                .child(kind),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(display_text(label, 80)),
+                        ),
+                );
+            }
+            if plan.actions.len() > 200 {
+                alist = alist.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(format!("... and {} more", plan.actions.len() - 200)),
+                );
+            }
+            col = col.child(alist);
+        } else if plan.conflicts.is_empty() {
+            let status_msg = if plan.remote_doc_missing() {
+                "Ready to initialize the remote sync file."
+            } else if plan.secrets_push_count() > 0 || plan.secrets_pull_count() > 0 {
+                "Saved passwords differ and will be synced."
+            } else {
+                "Everything is already in sync."
+            };
+            col = col.child(message(status_msg, p.ok));
+        }
+
+        if !self.key_notes.is_empty() {
+            let mut notes = div().flex().flex_col().gap(px(2.0));
+            for n in &self.key_notes {
+                notes = notes.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.warn))
+                        .child(display_text(n, 200)),
+                );
+            }
+            col = col.child(notes);
+        }
+
+        if applying {
+            col = col.child(
+                div()
+                    .text_color(hsla(p.accent_fg))
+                    .child("Applying sync changes..."),
+            );
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_done_step(
+        &self,
+        outcome: &SyncOutcome,
+        p: &Palette,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut col = div().flex().flex_col().w_full().gap(px(6.0));
+        col = col.child(message(sync_toast_text(outcome), p.ok));
+        if outcome.secrets_imported > 0 || outcome.secrets_exported > 0 {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!(
+                        "Secrets synced: {} imported, {} exported.",
+                        outcome.secrets_imported, outcome.secrets_exported
+                    )),
+            );
+        }
+        if outcome.quick_unreviewed > 0 {
+            col = col.child(message(
+                format!(
+                    "{} quick command(s) came from sync and will ask for review before their first run.",
+                    outcome.quick_unreviewed
+                ),
+                p.warn,
+            ));
+        }
+        for w in &outcome.warnings {
+            col = col.child(message(display_text(w, 200), p.warn));
+        }
+        col.into_any_element()
+    }
+
+    fn render_failed_step(
+        &self,
+        msg: &str,
+        locked: bool,
+        remote_changed: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+        col = col.child(message(message_text(msg), p.danger));
+        if locked {
+            col = col.child(div().flex().child(button(
+                "sync-fail-unlock",
+                "Unlock vault...",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|_this, _e, _w, cx| {
+                    cx.emit(AppRequest::Open(DialogKind::Unlock {
+                        reason: "Unlock the password vault to continue syncing.".into(),
+                    }));
+                }),
+            )));
+        }
+        if remote_changed {
+            col = col.child(div().flex().child(button(
+                "sync-reload-review",
+                "Reload & review again",
+                ButtonKind::Primary,
+                true,
+                p,
+                cx.listener(|this, _e, window, cx| this.start_check(window, cx)),
+            )));
+        }
+        col.into_any_element()
+    }
+}
+
+trait PlanExt {
+    fn remote_doc_missing(&self) -> bool;
+}
+impl PlanExt for SyncPlan {
+    fn remote_doc_missing(&self) -> bool {
+        self.remote_header.is_none()
+    }
+}
+
+impl Render for SyncDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        for f in [&self.path_field, &self.pass_field, &self.confirm_field] {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+
+        let step_body = match &self.stage {
+            SyncStage::Passphrase | SyncStage::Checking => self.render_passphrase_step(&p, cx),
+            SyncStage::Preview | SyncStage::Applying => self.render_preview_step(&p, cx),
+            SyncStage::Done(outcome) => self.render_done_step(outcome, &p, cx),
+            SyncStage::Failed {
+                message,
+                locked,
+                remote_changed,
+            } => self.render_failed_step(message, *locked, *remote_changed, &p, cx),
+        };
+        let body = scroll_container("sync-body-scroll", &self.scroll, &p)
+            .debug_selector(|| "sync-body-scroll".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pr(px(12.0))
+            .child(step_body)
+            .into_any_element();
+
+        let footer = match &self.stage {
+            SyncStage::Passphrase | SyncStage::Checking => {
+                let busy = matches!(self.stage, SyncStage::Checking);
+                div()
+                    .debug_selector(|| "sync-modal-footer".to_string())
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(button(
+                        "sync-cancel",
+                        "Cancel",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.close(cx)),
+                    ))
+                    .child(button(
+                        "sync-check",
+                        if busy {
+                            "Checking..."
+                        } else {
+                            "Check & preview"
+                        },
+                        ButtonKind::Primary,
+                        !busy && !self.temporary,
+                        &p,
+                        cx.listener(|this, _e, window, cx| this.start_check(window, cx)),
+                    ))
+                    .into_any_element()
+            }
+            SyncStage::Preview | SyncStage::Applying => {
+                let applying = matches!(self.stage, SyncStage::Applying);
+                let has_changes = self.plan.as_ref().is_some_and(|pl| pl.has_changes());
+                let dangerous = self.plan.as_ref().is_some_and(|pl| pl.is_dangerous());
+                let mut f = div()
+                    .debug_selector(|| "sync-modal-footer".to_string())
+                    .flex()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(button(
+                        "sync-back",
+                        "Back",
+                        ButtonKind::Secondary,
+                        !applying,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx)),
+                    ));
+                let mut right = div().flex().gap(px(8.0)).child(button(
+                    "sync-cancel-preview",
+                    "Cancel",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.close(cx)),
+                ));
+                if has_changes {
+                    right = right.child(button(
+                        "sync-apply",
+                        if applying {
+                            "Applying..."
+                        } else {
+                            "Apply sync"
+                        },
+                        if dangerous {
+                            ButtonKind::Danger
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        !applying,
+                        &p,
+                        cx.listener(|this, _e, window, cx| this.start_apply(window, cx)),
+                    ));
+                }
+                f = f.child(right);
+                f.into_any_element()
+            }
+            SyncStage::Done(_) => div()
+                .debug_selector(|| "sync-modal-footer".to_string())
+                .flex()
+                .justify_end()
+                .child(button(
+                    "sync-done-close",
+                    "Done",
+                    ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.close(cx)),
+                ))
+                .into_any_element(),
+            SyncStage::Failed { .. } => div()
+                .debug_selector(|| "sync-modal-footer".to_string())
+                .flex()
+                .justify_between()
+                .gap(px(8.0))
+                .child(button(
+                    "sync-fail-back",
+                    "Back",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx)),
+                ))
+                .child(button(
+                    "sync-fail-close",
+                    "Close",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.close(cx)),
+                ))
+                .into_any_element(),
+        };
+
+        div()
+            .id("sync-dialog-root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(
+                modal_frame(&p, window, "Encrypted Sync", 680.0, body, Some(footer))
+                    .debug_selector(|| "sync-modal-frame".to_string()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_validation_covers_empty_short_mismatch_and_existing() {
+        assert!(validate_passphrase_inputs("", true, "longenough", "longenough").is_err());
+        assert!(validate_passphrase_inputs("/tmp/a.nekosync", true, "", "").is_err());
+        assert!(validate_passphrase_inputs("/tmp/a.nekosync", true, "short", "short").is_err());
+        assert!(
+            validate_passphrase_inputs("/tmp/a.nekosync", true, "longenough", "different").is_err()
+        );
+        assert!(
+            validate_passphrase_inputs("/tmp/a.nekosync", true, "longenough", "longenough").is_ok()
+        );
+        // Existing files don't use confirm field.
+        assert!(validate_passphrase_inputs("/tmp/a.nekosync", false, "pw", "").is_ok());
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use crate::ui::modal::backdrop;
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use nekoterm_store::Store;
+    use nekoterm_store::model::Bookmark;
+
+    struct Host {
+        dialog: Entity<SyncDialog>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(backdrop(self.dialog.clone(), 0))
+        }
+    }
+
+    #[gpui::test]
+    fn focus_handle_invariant_and_conflict_toggles(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("test.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Server", "a.example", "u"))
+            .unwrap();
+        store_a.update_settings(|s| s.font_size = 16.0).unwrap();
+        let p_a = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pass-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_a, "sync-pass-1", None, None).unwrap();
+
+        let store_b = Store::open_in_memory().unwrap();
+        let mut bm_b = bm.clone();
+        bm_b.title = "Server Local".into();
+        store_b.create_bookmark(bm_b).unwrap();
+        store_b.update_settings(|s| s.font_size = 18.0).unwrap();
+        let plan_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pass-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update(vcx, |d, cx| {
+            // Focus invariant: dialog's focus_handle must be container `d.focus`, not a child field.
+            let container_focus = d.focus_handle(cx);
+            assert_eq!(container_focus, d.focus);
+            assert_ne!(container_focus, d.path_field.read(cx).focus_handle(cx));
+            assert_ne!(container_focus, d.pass_field.read(cx).focus_handle(cx));
+            assert_ne!(container_focus, d.confirm_field.read(cx).focus_handle(cx));
+
+            d.plan = Some(Arc::new(plan_b));
+            d.stage = SyncStage::Preview;
+            d.active_passphrase = Zeroizing::new("sync-pass-1".into());
+            assert_eq!(d.plan.as_ref().unwrap().conflicts.len(), 2);
+
+            // Toggle first conflict (bookmark) to KeepBoth, second (setting) ignores KeepBoth.
+            let bm_idx = d
+                .plan
+                .as_ref()
+                .unwrap()
+                .conflicts
+                .iter()
+                .position(|c| c.kind == nekoterm_store::sync::SyncEntityKind::Bookmark)
+                .unwrap();
+            let set_idx = d
+                .plan
+                .as_ref()
+                .unwrap()
+                .conflicts
+                .iter()
+                .position(|c| c.kind == nekoterm_store::sync::SyncEntityKind::Setting)
+                .unwrap();
+
+            d.set_conflict(bm_idx, ConflictChoice::KeepBoth, cx);
+            d.set_conflict(set_idx, ConflictChoice::KeepBoth, cx);
+            assert_eq!(
+                d.plan.as_ref().unwrap().conflicts[bm_idx].resolution,
+                ConflictChoice::KeepBoth
+            );
+            assert_eq!(
+                d.plan.as_ref().unwrap().conflicts[set_idx].resolution,
+                ConflictChoice::KeepLocal
+            );
+
+            d.set_all_conflicts(ConflictChoice::KeepRemote, cx);
+            assert_eq!(
+                d.plan.as_ref().unwrap().conflicts[bm_idx].resolution,
+                ConflictChoice::KeepRemote
+            );
+            assert_eq!(
+                d.plan.as_ref().unwrap().conflicts[set_idx].resolution,
+                ConflictChoice::KeepRemote
+            );
+
+            // Vault lock clears passphrases and exits Preview cleanly.
+            d.vault_locked(cx);
+            assert!(d.active_passphrase.is_empty());
+            assert!(d.pass_field.read(cx).text().is_empty());
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(d.plan.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn dialog_stages_and_error_mappings_render_cleanly(cx: &mut TestAppContext) {
+        let (_msg, locked, remote_changed) =
+            describe_sync_error(&SyncError::RemoteChangedDuringReview);
+        assert!(!locked);
+        assert!(remote_changed);
+
+        let (_msg, locked, remote_changed) =
+            describe_sync_error(&SyncError::Store(StoreError::VaultLocked));
+        assert!(locked);
+        assert!(!remote_changed);
+
+        let (wp_msg, locked, remote_changed) = describe_sync_error(&SyncError::WrongPassphrase);
+        assert!(!locked);
+        assert!(!remote_changed);
+        assert!(!wp_msg.contains("secret"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("stages.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let store_a = Store::open_in_memory().unwrap();
+        store_a
+            .create_bookmark(Bookmark::ssh("Alpha", "a.example", "u"))
+            .unwrap();
+        let plan = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pass-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        for stage in [
+            SyncStage::Passphrase,
+            SyncStage::Checking,
+            SyncStage::Preview,
+            SyncStage::Applying,
+            SyncStage::Done(SyncOutcome {
+                revision: 3,
+                pushed: 2,
+                pulled: 1,
+                deleted_local: 0,
+                deleted_remote: 0,
+                conflicts_resolved: 1,
+                duplicated: 0,
+                secrets_imported: 0,
+                secrets_exported: 0,
+                quick_unreviewed: 1,
+                remote_written: true,
+                warnings: vec!["one warning".into()],
+            }),
+            SyncStage::Failed {
+                message: "Vault is locked.".into(),
+                locked: true,
+                remote_changed: false,
+            },
+            SyncStage::Failed {
+                message: "Remote changed during review.".into(),
+                locked: false,
+                remote_changed: true,
+            },
+        ] {
+            let plan_clone = Arc::new(plan.clone());
+            dialog.update(vcx, |d, cx| {
+                d.plan = Some(plan_clone);
+                d.stage = stage;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        }
+
+        dialog.update(vcx, |d, cx| {
+            d.stage = SyncStage::Failed {
+                message: "Vault is locked.".into(),
+                locked: true,
+                remote_changed: false,
+            };
+            d.vault_unlocked(cx);
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+
+            d.stage = SyncStage::Failed {
+                message: "Remote changed.".into(),
+                locked: false,
+                remote_changed: true,
+            };
+            d.back_to_passphrase(cx);
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(d.plan.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn temporary_store_has_no_state_dir_and_disables_sync_dialog(cx: &mut TestAppContext) {
+        let mem_store = Store::open_in_memory().unwrap();
+        let svc = Services::new(mem_store);
+        assert_eq!(state_dir_for(&svc), None);
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let disk_store = Store::open_in_dir(tmp_dir.path()).unwrap();
+        let disk_svc = Services::new(disk_store);
+        assert_eq!(state_dir_for(&disk_svc), Some(tmp_dir.path().to_path_buf()));
+
+        cx.update(|cx| {
+            cx.set_global(crate::app::TemporaryProfile);
+            cx.set_global(svc);
+        });
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.run_until_parked();
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update_in(vcx, |d, window, cx| {
+            assert!(d.temporary);
+            d.start_check(window, cx);
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(d.error.is_some());
+        });
+    }
+
+    #[test]
+    fn describe_sync_error_sanitizes_bidi_and_control_characters() {
+        let crafted = SyncError::InvalidFile("bad\u{202E}file\x07\x1b[31mname".into());
+        let (msg, _, _) = describe_sync_error(&crafted);
+        assert!(!msg.contains('\u{202E}'));
+        assert!(!msg.contains('\x07'));
+        assert!(!msg.contains('\x1b'));
+        assert!(msg.contains("badfile"));
+    }
+
+    #[gpui::test]
+    fn start_apply_keeps_plan_intact_and_enforces_danger_grace(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("apply.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        // Create a remote bookmark with ProxyCommand so plan.is_dangerous() == true.
+        let store_a = Store::open_in_dir(&dir_a).unwrap();
+        let mut bm = Bookmark::ssh("Risky", "risky.example", "ops");
+        if let nekoterm_store::model::Session::Ssh(ref mut s) = bm.session {
+            s.proxy = Some(nekoterm_store::model::Proxy::Command {
+                command: "nc %h %p".into(),
+            });
+        }
+        store_a.create_bookmark(bm).unwrap();
+        let pa = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pass-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa, "sync-pass-1", None, None).unwrap();
+
+        let store_b = Store::open_in_dir(&dir_b).unwrap();
+        let plan_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pass-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        assert!(plan_b.is_dangerous());
+
+        cx.update(|cx| cx.set_global(Services::new(store_b.clone())));
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update_in(vcx, |d, window, cx| {
+            d.active_passphrase = Zeroizing::new("sync-pass-1".into());
+            d.enter_preview(plan_b, cx);
+            // Within DANGER_GRACE (0ms elapsed), start_apply must be blocked!
+            d.start_apply(window, cx);
+            assert!(matches!(d.stage, SyncStage::Preview));
+            assert!(d.plan.is_some());
+
+            // Advance past DANGER_GRACE: start_apply enters Applying AND keeps self.plan Some!
+            d.preview_entered_at = Some(
+                std::time::Instant::now()
+                    - crate::confirm::DANGER_GRACE
+                    - std::time::Duration::from_millis(10),
+            );
+            d.start_apply(window, cx);
+            assert!(matches!(d.stage, SyncStage::Applying));
+            assert!(d.plan.is_some(), "SyncStage::Applying must keep self.plan");
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn submitting_before_debounce_does_not_bypass_new_file_validation(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_sync = tmp.path().join("brand-new.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let store_a = Store::open_in_dir(&dir_a).unwrap();
+        cx.update(|cx| cx.set_global(Services::new(store_a)));
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update_in(vcx, |d, window, cx| {
+            d.path_field.update(cx, |f, cx| {
+                f.set_text(&new_sync.to_string_lossy(), cx);
+            });
+            d.on_path_edited(window, cx);
+            // Type a too-short 3-char passphrase and submit IMMEDIATELY before 300ms debounce!
+            d.pass_field.update(cx, |f, cx| f.set_text("abc", cx));
+            d.start_check(window, cx);
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+        });
+        vcx.run_until_parked();
+        dialog.read_with(vcx, |d, _| {
+            assert!(matches!(d.target, TargetKind::NewFile));
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(d.error.is_some(), "short passphrase must be rejected");
+            assert!(
+                !new_sync.exists(),
+                "must not create file with short passphrase"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn twenty_conflicts_fit_and_scroll_inside_640x480_without_overflow(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("many.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        for i in 0..20 {
+            let mut bm = Bookmark::ssh(format!("Host {i}"), format!("h{i}.example"), "u");
+            bm.description = "A".into();
+            let bm = store_a.create_bookmark(bm).unwrap();
+            let mut bm_b = bm.clone();
+            bm_b.description = "B".into();
+            store_b.create_bookmark(bm_b).unwrap();
+        }
+        let pa = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa, "pw", None, None).unwrap();
+
+        let plan_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_b.conflicts.len(), 20);
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.simulate_resize(size(px(640.0), px(480.0)));
+        vcx.run_until_parked();
+
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update(vcx, |d, cx| {
+            d.enter_preview(plan_b, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        let frame = vcx
+            .debug_bounds("sync-modal-frame")
+            .expect("frame laid out");
+        let scroll = vcx
+            .debug_bounds("sync-body-scroll")
+            .expect("scroll laid out");
+        let footer = vcx
+            .debug_bounds("sync-modal-footer")
+            .expect("footer laid out");
+        assert!(
+            frame.top() >= px(-0.5) && frame.bottom() <= px(480.5),
+            "frame vertical overflow: {frame:?}"
+        );
+        assert!(
+            frame.left() >= px(-0.5) && frame.right() <= px(640.5),
+            "frame horizontal overflow: {frame:?}"
+        );
+        assert!(
+            footer.bottom() <= frame.bottom() + px(0.5),
+            "footer clipped: {footer:?} vs {frame:?}"
+        );
+        assert!(footer.size.height > px(20.0), "footer squeezed: {footer:?}");
+        assert!(
+            scroll.bottom() <= footer.top() + px(12.0),
+            "scroll overlapped footer: {scroll:?} vs {footer:?}"
+        );
+    }
+}

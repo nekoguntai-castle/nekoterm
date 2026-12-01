@@ -295,6 +295,7 @@ pub enum DialogKind {
     Settings(SettingsSection),
     SecretsManager,
     ImportExport,
+    Sync,
     /// Ask for the vault master password (or create one when the vault is new).
     Unlock {
         reason: String,
