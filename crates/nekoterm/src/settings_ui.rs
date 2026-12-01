@@ -2942,7 +2942,65 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::appearance::TERMINAL_GRAPHICS_KEY,
+                checkbox(
+                    "terminal-graphics",
+                    "Show inline terminal images (Kitty, iTerm2, Sixel)",
+                    crate::appearance::terminal_graphics(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::appearance::terminal_graphics(&this.s);
+                        this.queue(
+                            crate::appearance::TERMINAL_GRAPHICS_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::appearance::TERMINAL_GRAPHICS_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::appearance::TERMINAL_GRAPHICS_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(section_title("Shell integration", p))
+            .child(self.check_row(
+                crate::appearance::STICKY_PROMPT_KEY,
+                checkbox(
+                    "sticky-prompt",
+                    "Show sticky prompt header when scrolled inside a command block",
+                    crate::appearance::sticky_prompt(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::appearance::sticky_prompt(&this.s);
+                        this.queue(
+                            crate::appearance::STICKY_PROMPT_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::appearance::STICKY_PROMPT_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.check_row("ui.shell_new_in_cwd", checkbox(
                     "shell-new-in-cwd",
                     "New tab and split open in the pane's working directory",

@@ -385,7 +385,7 @@ impl Root {
 
     /// Whether a pane belongs to a private tab (some pane of its tab is a private quick connect),
     /// which shows the private style of the mark instead of the dashed bar or a label.
-    fn pane_is_private(&self, pane: PaneId) -> bool {
+    pub(super) fn pane_is_private(&self, pane: PaneId) -> bool {
         pane_in_private_tab(&self.ws, pane, |p| p.private)
     }
 

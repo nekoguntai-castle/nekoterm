@@ -251,6 +251,10 @@ pub enum Action {
     ShowShortcuts,
     /// Show the About dialog: version, build, update channel and the last check.
     ShowAbout,
+    /// Start or stop asciinema `.cast` recording for the active pane.
+    ToggleAsciinemaRecord,
+    /// Export the active terminal buffer snapshot as an asciinema `.cast` v2 file.
+    ExportAsciinema,
 }
 
 /// What an argument may hold.
@@ -932,6 +936,8 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-/", "ctrl-?"],
     ),
     plain("show_about", "About NekoTerm", &[]),
+    plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
+    plain("export_asciinema", "Export recording (.cast)...", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1303,6 +1309,8 @@ impl Action {
             Action::ReportProblem => ("report_problem", vec![]),
             Action::ShowShortcuts => ("show_shortcuts", vec![]),
             Action::ShowAbout => ("show_about", vec![]),
+            Action::ToggleAsciinemaRecord => ("toggle_asciinema_record", vec![]),
+            Action::ExportAsciinema => ("export_asciinema", vec![]),
         }
     }
 
@@ -1325,6 +1333,8 @@ impl Action {
                 | Action::RenameTab
                 | Action::CustomizeToolbar
                 | Action::ToggleToolbar
+                | Action::ToggleAsciinemaRecord
+                | Action::ExportAsciinema
         )
     }
 
@@ -1695,6 +1705,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "report_problem" => Action::ReportProblem,
         "show_shortcuts" => Action::ShowShortcuts,
         "show_about" => Action::ShowAbout,
+        "toggle_asciinema_record" => Action::ToggleAsciinemaRecord,
+        "export_asciinema" => Action::ExportAsciinema,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -3699,9 +3711,11 @@ mod tests {
                 Action::SendText { .. } => 56,
                 Action::CustomizeToolbar => 57,
                 Action::ToggleToolbar => 58,
+                Action::ToggleAsciinemaRecord => 62,
+                Action::ExportAsciinema => 63,
             }
         }
-        const VARIANTS: usize = 61;
+        const VARIANTS: usize = 63;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4046,7 +4060,9 @@ mod tests {
                 | Action::ShowAbout
                 | Action::SwitchToTab { .. }
                 | Action::CustomizeToolbar
-                | Action::ToggleToolbar => false,
+                | Action::ToggleToolbar
+                | Action::ToggleAsciinemaRecord
+                | Action::ExportAsciinema => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

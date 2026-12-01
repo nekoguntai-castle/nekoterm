@@ -17,14 +17,17 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, ShapedLine,
-    Size, StrikethroughStyle, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
-    fill, outline, point, px, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollWheelEvent, ShapedLine, Size, StrikethroughStyle, Styled, TextRun, UTF16Selection,
+    UnderlineStyle, Window, canvas, div, fill, outline, point, px, size,
 };
 use nekoterm_core::shell_integration::WorkingDir;
+use nekoterm_core::shell_integration::marks::LineId;
+use nekoterm_core::terminal::graphics::Placement;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -62,6 +65,10 @@ pub struct TermSettings {
     pub copy_on_select: bool,
     /// What a right click does (`ui.right_click`).
     pub right_click: crate::term_menu::RightClick,
+    /// Render inline terminal graphics (`ui.terminal_graphics`).
+    pub terminal_graphics: bool,
+    /// Show sticky prompt header when scrolled inside a command block (`ui.sticky_prompt`).
+    pub sticky_prompt: bool,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -82,6 +89,8 @@ impl Default for TermSettings {
             cursor_blink: false,
             copy_on_select: false,
             right_click: crate::term_menu::RightClick::Menu,
+            terminal_graphics: true,
+            sticky_prompt: true,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
@@ -396,11 +405,15 @@ struct CursorGlyph {
 struct Frame {
     snap: Snapshot,
     shapes: Vec<RowShape>,
-    gutter: Vec<(usize, bool)>,
+    gutter: Vec<crate::shell_state::GutterMark>,
     snap_gen: u64,
     snap_grid_gen: u64,
     sel_gen: u64,
     cursor_glyph: Option<CursorGlyph>,
+    gfx_gen: u64,
+    gfx_placements: Vec<(Placement, u32, u32)>,
+    image_cache: HashMap<u64, Arc<RenderImage>>,
+    stale_images: Vec<Arc<RenderImage>>,
 }
 
 /// How a local tab starts its shell: builds the spawn spec for a grid size, and optionally
@@ -563,6 +576,8 @@ pub struct TerminalView {
     visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
+    /// Cached sticky prompt state keyed by `(content_gen, sticky_prompt_enabled)`.
+    sticky_cache: Option<(u64, bool, Option<crate::shell_state::StickyPrompt>)>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -599,6 +614,7 @@ impl TerminalView {
             broadcast_active: false,
             visible: true,
             local_launch: None,
+            sticky_cache: None,
             _subs: Vec::new(),
         }
     }
@@ -646,7 +662,16 @@ impl TerminalView {
         // The settings as they are when this session starts (`TermSettings::log`); opening the file
         // happens on the log's writer thread, so nothing here can wait on a disk.
         let log = self.settings.log.as_ref().map(|s| s.open());
-        Terminal::start_carrying(c, cols, rows, theme, emu, log, carry)
+        Terminal::start_carrying_with_graphics(
+            c,
+            cols,
+            rows,
+            theme,
+            emu,
+            log,
+            carry,
+            self.settings.terminal_graphics,
+        )
     }
 
     /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
@@ -854,6 +879,175 @@ impl TerminalView {
         Some(cut)
     }
 
+    /// Select the output of the finished command block whose prompt is at `prompt_line`.
+    pub fn select_block_output(&mut self, prompt_line: LineId, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.lifecycle.terminal() else {
+            return false;
+        };
+        let mut term = t.term.lock();
+        let span = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .block_output_at_prompt(&term, prompt_line);
+        let Some((start, end)) = span else {
+            return false;
+        };
+        let Some(sel) = crate::shell_state::block_selection(&term, start, end) else {
+            return false;
+        };
+        term.selection = Some(sel);
+        t.shared.bump_selection(&term);
+        drop(term);
+        cx.notify();
+        true
+    }
+
+    /// Copy the output of the finished command block whose prompt is at `prompt_line`.
+    pub fn copy_block_output(
+        &mut self,
+        prompt_line: LineId,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        let mut shell = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, end) = shell.block_output_at_prompt(&term, prompt_line)?;
+        let (text, cut) = shell.block_output_text(&term, start, end)?;
+        drop(shell);
+        drop(term);
+        if text.is_empty() {
+            return None;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        Some(cut)
+    }
+
+    /// Scroll so stable line `line_id` sits at the top of the viewport.
+    pub fn jump_to_line(&mut self, line_id: LineId, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.lifecycle.terminal() else {
+            return false;
+        };
+        let mut term = t.term.lock();
+        let moved = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jump_to_line(&mut term, line_id);
+        if moved {
+            t.shared.bump_scroll(&term);
+        }
+        drop(term);
+        if moved {
+            cx.notify();
+        }
+        moved
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.is_casting())
+    }
+
+    pub fn start_asciinema(&self, title: Option<&str>) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.start_asciinema(title))
+    }
+
+    pub fn stop_asciinema(&self) -> Option<Vec<u8>> {
+        self.lifecycle
+            .terminal()
+            .and_then(|t| t.shared.stop_asciinema())
+    }
+
+    pub fn discard_asciinema(&self) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.discard_asciinema())
+    }
+
+    pub fn export_asciinema_snapshot(&self, title: Option<&str>) -> Option<Vec<u8>> {
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        Some(t.shared.export_asciinema_snapshot(&term, title))
+    }
+
+    fn current_sticky_prompt(&mut self) -> Option<crate::shell_state::StickyPrompt> {
+        if !self.settings.sticky_prompt {
+            return None;
+        }
+        let t = self.lifecycle.terminal()?;
+        let content_gen = t
+            .shared
+            .content_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some((cached_gen, cached_en, ref cached)) = self.sticky_cache
+            && cached_gen == content_gen
+            && cached_en
+        {
+            return cached.clone();
+        }
+        let meta = {
+            let term = t.term.lock();
+            crate::shell_state::GridMeta::from_term(&term)
+        };
+        let sticky = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sticky_prompt_for(meta, true);
+        self.sticky_cache = Some((content_gen, true, sticky.clone()));
+        sticky
+    }
+
+    fn block_at_pos(&self, pos: Point<Pixels>) -> Option<LineId> {
+        let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
+        let (_, row, _) = l.cell_at(pos);
+        let line_id = self.frame.snap.first_stable_row.saturating_add(row as i64);
+        let term = t.term.lock();
+        t.shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .block_at_line(&term, line_id)
+            .map(|(p, _, _)| p)
+    }
+
+    /// Drain cached and stale GPU `RenderImage` textures through `window.drop_image`.
+    pub fn drop_gpu_images(&mut self, window: &mut Window) {
+        for (_, img) in self.frame.image_cache.drain() {
+            let _ = window.drop_image(img);
+        }
+        for img in self.frame.stale_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
+        self.frame.gfx_gen = 0;
+    }
+
+    fn reset_frame(&mut self, window: Option<&mut Window>) {
+        if let Some(w) = window {
+            self.drop_gpu_images(w);
+            self.frame = Frame::default();
+        } else {
+            let stale: Vec<_> = self.frame.image_cache.drain().map(|(_, v)| v).collect();
+            let mut prev = std::mem::take(&mut self.frame.stale_images);
+            prev.extend(stale);
+            self.frame = Frame {
+                stale_images: prev,
+                ..Frame::default()
+            };
+        }
+    }
+
     /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
     pub fn start_logging(
         &mut self,
@@ -924,11 +1118,19 @@ impl TerminalView {
         let font_changed = settings.font != self.font || settings.font_size != self.font_size;
         let theme_changed = *theme != *self.theme;
         let emu_changed = settings.emu() != self.settings.emu();
+        let prev_graphics = self.settings.terminal_graphics;
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
         // how the *next* session of this view starts; the log of the running one is left alone.
         self.settings = settings.clone();
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.set_terminal_graphics(settings.terminal_graphics);
+        }
+        if prev_graphics && !settings.terminal_graphics {
+            self.drop_gpu_images(window);
+            self.frame.gfx_placements.clear();
+        }
         if theme_changed {
             self.theme = theme.clone();
             if let Some(t) = self.lifecycle.terminal() {
@@ -945,7 +1147,7 @@ impl TerminalView {
         }
         if font_changed || theme_changed {
             // Colours and glyph shapes are resolved when a row is snapshotted: start over.
-            self.frame = Frame::default();
+            self.reset_frame(Some(window));
         }
         if let Some(s) = self.lifecycle.running_mut() {
             s.blink_restart = true;
@@ -1128,9 +1330,15 @@ impl TerminalView {
     /// Measure the cell size now if it has not been done yet.
     pub fn ensure_metrics(&mut self, window: &Window) -> Metrics {
         let (font, size) = (&self.font, self.font_size);
-        *self
+        let m = *self
             .metrics
-            .get_or_insert_with(|| Metrics::measure(window, font, size))
+            .get_or_insert_with(|| Metrics::measure(window, font, size));
+        if let Some(t) = self.lifecycle.terminal() {
+            let cw = f32::from(m.cw).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            let lh = f32::from(m.lh).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            t.shared.set_cell_px(cw, lh);
+        }
+        m
     }
 
     /// The area the view occupies changed (painted, or the window was resized
@@ -1300,7 +1508,8 @@ impl TerminalView {
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
         // tasks, selection/mouse/scroll/IME state) by construction.
         self.lifecycle = ViewLifecycle::Empty;
-        self.frame = Frame::default();
+        self.reset_frame(None);
+        self.sticky_cache = None;
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
         let started = match self.spawn_local(cols, rows) {
@@ -1648,10 +1857,16 @@ impl TerminalView {
                     .as_deref()
                     .and_then(as_http_url)
                     .or_else(|| self.url_at(ev.position).filter(|_| selection.is_none()));
+                let block_prompt_line = if selection.is_none() {
+                    self.block_at_pos(ev.position)
+                } else {
+                    None
+                };
                 cx.emit(ViewEvent::ContextMenu(MenuRequest {
                     at: ev.position,
                     selection,
                     url,
+                    block_prompt_line,
                 }));
             }
             Decision::CopyAndClear => {
@@ -1782,6 +1997,25 @@ impl TerminalView {
         let Some(l) = self.layout() else {
             return;
         };
+        if let Some(b) = self.bounds
+            && ev.position.x <= b.origin.x + px(PADDING + 1.0)
+        {
+            let (_, row, _) = l.cell_at(ev.position);
+            if let Some(prompt_line) = self
+                .frame
+                .gutter
+                .iter()
+                .find(|g| g.row == row && g.finished)
+                .map(|g| g.prompt_line)
+                && self.select_block_output(prompt_line, cx)
+            {
+                if ev.click_count >= 2 || self.settings.copy_on_select {
+                    let _ = self.copy_block_output(prompt_line, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         let Some(t) = self.lifecycle.terminal() else {
             return;
         };
@@ -2144,6 +2378,7 @@ impl Render for TerminalView {
                     color,
                 )
             });
+        let sticky = self.render_sticky_prompt(cx);
         let mut root = div()
             .id("terminal")
             .overflow_hidden()
@@ -2173,6 +2408,9 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             );
+        if let Some(sp) = sticky {
+            root = root.child(sp);
+        }
         if let Some(b) = banner {
             root = root.child(b);
         }
@@ -2180,6 +2418,88 @@ impl Render for TerminalView {
             root = root.child(bar);
         }
         root.into_any_element()
+    }
+}
+
+fn sticky_prompt_allowed(find_open: bool, mode: TermMode) -> bool {
+    !find_open && !mouse::reporting(mode, false)
+}
+
+impl TerminalView {
+    fn render_sticky_prompt(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !sticky_prompt_allowed(self.find.is_some(), self.mode()) {
+            return None;
+        }
+        let sp = self.current_sticky_prompt()?;
+        let prompt_line = sp.prompt_line;
+        let bg = with_alpha(hsla(self.theme.tab_bar_bg), 0.92);
+        let border = with_alpha(hsla(self.theme.foreground), 0.14);
+        let fg = hsla(self.theme.foreground);
+        let dim = with_alpha(fg, 0.65);
+        let status_color = if sp.failed {
+            hsla(self.theme.indexed(9))
+        } else if sp.finished {
+            hsla(self.theme.indexed(10))
+        } else {
+            hsla(self.theme.indexed(11))
+        };
+        let status_text = if sp.failed {
+            format!("\u{2717} {}", sp.exit.unwrap_or(1))
+        } else if sp.finished {
+            "\u{2713}".to_string()
+        } else {
+            "\u{25cf}".to_string()
+        };
+        let cmd = crate::ui::display::display_text(&sp.command, 160);
+        let mut row = div()
+            .id("sticky-prompt-header")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .font(self.font.clone())
+            .text_size(px((self.font_size - 1.5).max(10.0)))
+            .text_color(fg)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _ev, _w, cx| {
+                    v.jump_to_line(prompt_line, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(status_color)
+                    .child(status_text),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(cmd));
+        if let Some(dur) = sp.duration {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(with_alpha(fg, 0.08))
+                    .text_color(dim)
+                    .child(dur),
+            );
+        }
+        Some(
+            row.child(div().flex_none().text_color(dim).child("\u{2191}"))
+                .into_any_element(),
+        )
     }
 }
 
@@ -2324,9 +2644,9 @@ fn paint_grid(
 ) {
     use std::sync::atomic::Ordering;
     stats::note_paint();
-    let (bg_alpha, bg_image) = {
+    let (bg_alpha, bg_image, terminal_graphics) = {
         let s = &view.read(cx).settings;
-        (s.bg_alpha, s.bg_image.clone())
+        (s.bg_alpha, s.bg_image.clone(), s.terminal_graphics)
     };
     let (
         font,
@@ -2367,6 +2687,9 @@ fn paint_grid(
     window.paint_quad(fill(bounds, with_alpha(theme_bg, bg_alpha)));
     if let Some(img) = &bg_image {
         crate::bg_image::paint(window, bounds, img, theme_bg);
+    }
+    for old in frame.stale_images.drain(..) {
+        let _ = window.drop_image(old);
     }
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);
@@ -2422,7 +2745,34 @@ fn paint_grid(
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .gutter_for(meta);
+            .gutter_blocks_for(meta);
+        let (gfx_gen, vis) = shared.graphics_visible(meta);
+        if gfx_gen != frame.gfx_gen {
+            frame.gfx_gen = gfx_gen;
+            let dropped: Vec<Arc<RenderImage>> = {
+                let g = shared
+                    .graphics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let gone: Vec<u64> = frame
+                    .image_cache
+                    .keys()
+                    .copied()
+                    .filter(|id| !g.contains_image(*id))
+                    .collect();
+                gone.into_iter()
+                    .filter_map(|id| frame.image_cache.remove(&id))
+                    .collect()
+            };
+            for old in dropped {
+                let _ = window.drop_image(old);
+            }
+        }
+        frame.gfx_placements = vis;
+    }
+
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        ensure_cached_render_images(&shared, &mut frame.image_cache, &frame.gfx_placements);
     }
 
     let marks = view.read(cx).find_marks(
@@ -2432,6 +2782,17 @@ fn paint_grid(
     );
     let ts = window.text_system().clone();
     let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        paint_placements(
+            window,
+            bounds,
+            &layout,
+            frame.snap.first_stable_row,
+            &frame.gfx_placements,
+            &frame.image_cache,
+            true,
+        );
+    }
     frame
         .shapes
         .resize_with(frame.snap.rows.len(), RowShape::default);
@@ -2487,22 +2848,77 @@ fn paint_grid(
         }
     }
 
-    // A thin mark in the left margin at each prompt line; red when the command failed.
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        paint_placements(
+            window,
+            bounds,
+            &layout,
+            frame.snap.first_stable_row,
+            &frame.gfx_placements,
+            &frame.image_cache,
+            false,
+        );
+    }
+
+    // A thin mark in the left margin at each prompt line (red when failed) plus optional
+    // right-aligned duration + exit-status pill when >= 1.0s and non-obstructing.
     let gutter_failed_color = with_alpha(hsla(theme.indexed(9)), 0.95);
     let gutter_ok_color = with_alpha(hsla(theme.foreground), 0.4);
-    for &(row, failed) in &frame.gutter {
+    let pill_font_size = px((font_size - 2.0).max(9.0));
+    for gm in &frame.gutter {
+        let row_y = origin.y + lh * gm.row as f32;
         let b = Bounds::new(
-            point(bounds.origin.x, origin.y + lh * row as f32 + px(1.0)),
+            point(bounds.origin.x, row_y + px(1.0)),
             size(px(2.0), (lh - px(2.0)).max(px(1.0))),
         );
         window.paint_quad(fill(
             b,
-            if failed {
+            if gm.failed {
                 gutter_failed_color
             } else {
                 gutter_ok_color
             },
         ));
+        if let Some(dur) = &gm.duration_badge {
+            let label = duration_pill_text(gm.failed, gm.exit, dur);
+            let cols_needed = label.chars().count() + 1;
+            if let Some(start_col) = can_place_duration_badge(
+                frame.snap.rows.get(gm.row).map(|r| r.cells.as_slice()),
+                frame.snap.cursor,
+                gm.row,
+                frame.snap.cols,
+                cols_needed,
+            ) {
+                let pill_w = cw * (cols_needed as f32);
+                let pill_x = origin.x + cw * (start_col as f32);
+                let pill_bounds = Bounds::new(
+                    point(pill_x, row_y + px(1.0)),
+                    size(pill_w, (lh - px(2.0)).max(px(1.0))),
+                );
+                let pill_bg = if gm.failed {
+                    with_alpha(hsla(theme.indexed(9)), 0.16)
+                } else {
+                    with_alpha(hsla(theme.foreground), 0.08)
+                };
+                let pill_fg = if gm.failed {
+                    with_alpha(hsla(theme.indexed(9)), 0.92)
+                } else {
+                    with_alpha(hsla(theme.foreground), 0.6)
+                };
+                window.paint_quad(fill(pill_bounds, pill_bg));
+                let run = TextRun {
+                    len: label.len(),
+                    font: font.clone(),
+                    color: pill_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = ts.shape_line(label.into(), pill_font_size, &[run], None);
+                let text_x = pill_x + ((pill_w - shaped.width) * 0.5).max(px(2.0));
+                let _ = shaped.paint(point(text_x, row_y + px(1.0)), lh, window, cx);
+            }
+        }
     }
 
     let cursor_shown = !blinking || blink_on;
@@ -2606,6 +3022,108 @@ fn paint_grid(
         // The frame knows whether the cursor is visible now: start or stop the blink timer.
         v.sync_blink(window, cx);
     });
+}
+
+fn ensure_cached_render_images(
+    shared: &crate::terminal::Shared,
+    cache: &mut HashMap<u64, Arc<RenderImage>>,
+    placements: &[(Placement, u32, u32)],
+) {
+    let missing: Vec<u64> = placements
+        .iter()
+        .map(|(p, _, _)| p.image_id)
+        .filter(|id| !cache.contains_key(id))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let g = shared
+        .graphics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for id in missing {
+        if cache.contains_key(&id) {
+            continue;
+        }
+        if let Some(img) = g.image(id)
+            && let Some(ri) = rgba_to_render_image(img.width, img.height, &img.rgba)
+        {
+            cache.insert(id, Arc::new(ri));
+        }
+    }
+}
+
+fn rgba_to_render_image(width: u32, height: u32, rgba: &[u8]) -> Option<RenderImage> {
+    let mut bgra = rgba.to_vec();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(width, height, bgra)?;
+    let frame = image::Frame::new(img);
+    Some(RenderImage::new(vec![frame]))
+}
+
+fn paint_placements(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    layout: &GridLayout,
+    first_stable_row: i64,
+    placements: &[(Placement, u32, u32)],
+    cache: &HashMap<u64, Arc<RenderImage>>,
+    underlay: bool,
+) {
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for &(p, _, _) in placements {
+            if (p.z_index < 0) != underlay {
+                continue;
+            }
+            let Some(img) = cache.get(&p.image_id) else {
+                continue;
+            };
+            let rel_row = p.anchor_line.saturating_sub(first_stable_row);
+            let x = layout.origin.x + layout.cw * (p.anchor_col as f32) + px(f32::from(p.offset_x));
+            let y = layout.origin.y + layout.lh * (rel_row as f32) + px(f32::from(p.offset_y));
+            let w = layout.cw * f32::from(p.cols);
+            let h = layout.lh * f32::from(p.rows);
+            let b = Bounds::new(point(x, y), size(w, h));
+            let _ = window.paint_image(b, Corners::default(), img.clone(), 0, false);
+        }
+    });
+}
+
+fn duration_pill_text(failed: bool, exit: Option<i32>, dur: &str) -> String {
+    if failed {
+        format!("\u{2717} {} \u{00b7} {dur}", exit.unwrap_or(1))
+    } else {
+        format!("\u{2713} {dur}")
+    }
+}
+
+/// Returns the starting column for a right-aligned duration badge of `cols_needed` width on
+/// `row` if it does not collide with non-blank terminal cells or the cursor.
+fn can_place_duration_badge(
+    cells: Option<&[CellView]>,
+    cursor: Option<crate::snapshot::CursorView>,
+    row: usize,
+    total_cols: usize,
+    cols_needed: usize,
+) -> Option<usize> {
+    let cells = cells?;
+    if total_cols <= cols_needed + 2 {
+        return None;
+    }
+    let start_col = total_cols - cols_needed;
+    if let Some(c) = cursor
+        && c.row == row
+        && c.col + c.cols > start_col
+    {
+        return None;
+    }
+    let tail = cells.get(start_col..)?;
+    if tail.iter().any(|c| c.ch != ' ' || c.zw_len != 0) {
+        return None;
+    }
+    Some(start_col)
 }
 
 #[cfg(test)]
@@ -2997,5 +3515,52 @@ mod tests {
         assert!(frame.shapes.is_empty());
         assert_eq!(frame.snap.rows.len(), 1);
         assert_eq!(frame.snap.rows[0].generation, 7);
+    }
+
+    #[test]
+    fn duration_pill_avoids_text_and_cursor_collision() {
+        use crate::runs::{TextStyle, Underline};
+        use crate::snapshot::CursorView;
+        use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+        let style = TextStyle {
+            fg: Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let blank = CellView::new(' ', 1, style, Rgb { r: 0, g: 0, b: 0 });
+        let mut row = vec![blank; 40];
+        assert_eq!(
+            can_place_duration_badge(Some(&row), None, 0, 40, 8),
+            Some(32)
+        );
+        // Cursor overlapping the pill area suppresses the badge.
+        let cur = Some(CursorView {
+            row: 0,
+            col: 33,
+            cols: 1,
+            shape: CursorShape::Block,
+        });
+        assert_eq!(can_place_duration_badge(Some(&row), cur, 0, 40, 8), None);
+        // Non-blank text in the right columns suppresses the badge.
+        row[35].ch = 'x';
+        assert_eq!(can_place_duration_badge(Some(&row), None, 0, 40, 8), None);
+        assert_eq!(duration_pill_text(false, Some(0), "1.2s"), "✓ 1.2s");
+        assert_eq!(duration_pill_text(true, Some(2), "3.4s"), "✗ 2 · 3.4s");
+    }
+
+    #[test]
+    fn sticky_prompt_hides_when_find_open_or_mouse_reporting_active() {
+        assert!(sticky_prompt_allowed(false, TermMode::NONE));
+        assert!(!sticky_prompt_allowed(true, TermMode::NONE));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_REPORT_CLICK));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_DRAG));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_MOTION));
     }
 }
