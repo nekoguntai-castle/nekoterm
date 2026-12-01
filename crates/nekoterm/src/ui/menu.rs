@@ -170,9 +170,11 @@ pub struct ContextMenu {
     anchor: Point<Pixels>,
     palette: Palette,
     focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
     prev_focus: Option<FocusHandle>,
     focused_once: bool,
     done: bool,
+    dismissed_outside_at: Option<Point<Pixels>>,
     /// Keeps tooltips away while the menu is open (`tooltip::MenuOpenGuard`); dropped when it
     /// finishes, even if the owner keeps the entity a little longer.
     tooltips_off: Option<crate::ui::tooltip::MenuOpenGuard>,
@@ -200,15 +202,43 @@ impl ContextMenu {
             anchor,
             palette,
             focus: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
             prev_focus: None,
             focused_once: false,
             done: false,
+            dismissed_outside_at: None,
             tooltips_off: Some(crate::ui::tooltip::MenuOpenGuard::new()),
         }
     }
 
     pub fn set_palette(&mut self, p: Palette) {
         self.palette = p;
+    }
+
+    /// Update the menu's items in place (used when async shell discovery completes while open),
+    /// preserving the highlighted item by id when still present and enabled.
+    pub fn set_items(&mut self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        if self.done {
+            return;
+        }
+        let prev_id = self
+            .nav
+            .selected()
+            .and_then(|i| self.items.get(i))
+            .map(|it| it.id.clone());
+        self.items = items;
+        self.nav = MenuNav::new(&self.items);
+        if let Some(id) = prev_id
+            && let Some(idx) = self.items.iter().position(|it| it.id == id && it.enabled)
+        {
+            self.nav.select(idx);
+        }
+        cx.notify();
+    }
+
+    /// Position of the outside mouse-down that dismissed this menu, if dismissed by clicking outside.
+    pub fn dismissed_outside_at(&self) -> Option<Point<Pixels>> {
+        self.dismissed_outside_at
     }
 
     fn finish(&mut self, ev: MenuEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,6 +259,20 @@ impl ContextMenu {
             let id = item.id.clone();
             self.finish(MenuEvent::Chosen(id), window, cx);
         }
+    }
+
+    fn child_index(&self, item_ix: usize) -> usize {
+        let mut child = 0;
+        for (i, item) in self.items.iter().enumerate() {
+            if item.separator_before && i > 0 {
+                child += 1;
+            }
+            if i == item_ix {
+                return child;
+            }
+            child += 1;
+        }
+        child
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -256,6 +300,9 @@ impl ContextMenu {
                 }
             }
         }
+        if let Some(i) = self.nav.selected() {
+            self.scroll.scroll_to_item(self.child_index(i));
+        }
         cx.notify();
     }
 }
@@ -268,16 +315,22 @@ impl Render for ContextMenu {
             window.focus(&self.focus);
         }
         let p = self.palette;
+        let max_h = px(420.0).min(window.viewport_size().height * 0.8);
         let mut menu = div()
             .id("context-menu")
+            .debug_selector(|| "context-menu".to_string())
             .track_focus(&self.focus)
             .key_context("ContextMenu")
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.finish(MenuEvent::Dismissed, window, cx)),
-            )
+            .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                this.dismissed_outside_at = Some(ev.position);
+                this.finish(MenuEvent::Dismissed, window, cx);
+            }))
             .occlude()
             .min_w(px(160.0))
+            .max_h(max_h)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .py_1()
             .bg(hsla(p.raised))
             .border_1()
@@ -294,7 +347,7 @@ impl Render for ContextMenu {
         }
         for (i, item) in self.items.iter().enumerate() {
             if item.separator_before && i > 0 {
-                menu = menu.child(div().h(px(1.0)).my_1().bg(hsla(p.border)));
+                menu = menu.child(div().flex_none().h(px(1.0)).my_1().bg(hsla(p.border)));
             }
             let selected = self.nav.selected() == Some(i);
             let color = if !item.enabled {
@@ -308,6 +361,7 @@ impl Render for ContextMenu {
             };
             let mut row = div()
                 .id(("menu-item", i))
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -454,5 +508,36 @@ mod tests {
         let b = estimate_menu_size(&items()[..2]);
         assert!(a.height > b.height);
         assert!(a.width >= px(160.0));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_long_context_menu_caps_height_and_scrolls(cx: &mut gpui::TestAppContext) {
+        let themes = nekoterm_store::theme::builtin_themes();
+        let palette = Palette::from_theme(&themes[0]);
+        let long: Vec<MenuItem> = (0..30)
+            .map(|i| MenuItem::new(format!("t:{i}"), format!("Tab {i}")))
+            .collect();
+        let (menu, vcx): (gpui::Entity<ContextMenu>, &mut gpui::VisualTestContext) = cx
+            .add_window_view(|_w, cx| {
+                ContextMenu::new(long, point(px(10.0), px(10.0)), palette, cx)
+            });
+        vcx.simulate_resize(size(px(800.0), px(600.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let bounds = vcx
+            .debug_bounds("context-menu")
+            .expect("context-menu debug bounds");
+        assert!(
+            bounds.size.height <= px(420.5),
+            "menu height should cap at 420px: {bounds:?}"
+        );
+        menu.read_with(vcx, |m, _| {
+            assert!(
+                f32::from(m.scroll.max_offset().height) > 100.0,
+                "30-item menu should scroll vertically"
+            );
+        });
     }
 }

@@ -51,6 +51,7 @@ type DropFn = Rc<dyn Fn(&TabDrag, &mut Window, &mut App)>;
 type TabIdFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 type MenuFn = Rc<dyn Fn(u64, Point<Pixels>, &mut Window, &mut App)>;
 type NewMenuFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+type PickerFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// What the strip needs from the window, bundled so the strip's own code stays small.
 #[derive(Clone)]
@@ -79,10 +80,12 @@ pub struct TabHooks {
     pub on_dock_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
-    /// Right click on the `+` new-tab button, at this window position.
+    /// Open the new-tab shell picker menu at this window position (right-click `+` or click `▾`).
     pub on_new_menu: NewMenuFn,
     /// Double click on the tab with this id: rename it.
     pub on_rename: TabIdFn,
+    /// Open the overflowing tab-picker dropdown at this window position.
+    pub on_picker: PickerFn,
     /// Tooltip of the new-tab button and of a tab's close button (with their shortcuts).
     pub new_tip: String,
     pub close_tip: String,

@@ -14,6 +14,74 @@ pub const TAB_BAR_HEIGHT: f32 = 30.0;
 pub const TAB_BASIS: f32 = 160.0;
 pub const TAB_MIN: f32 = 110.0;
 pub const TAB_MAX: f32 = 280.0;
+/// Horizontal scroll distance per `<` / `>` click when the tab strip overflows.
+pub const TAB_SCROLL_STEP: f32 = 180.0;
+
+pub fn is_overflowing(max_offset_width: f32) -> bool {
+    max_offset_width > 0.5
+}
+
+/// Compute whether the tab strip overflows its unshrunk width (the width available to the tab row
+/// when overflow controls are absent) from the laid-out row width and scroll `max_offset`.
+///
+/// When `was_overflowing` is false, `row_width == unshrunk_width`, so `max_offset_width > 0.5`
+/// indicates overflow. When `was_overflowing` is true, the overflow controls shrink `row_width`
+/// while `row_width + max_offset_width == content_width` (when `max_offset_width > 0`), so
+/// comparing `content_width > unshrunk_width + 0.5` uses the exact same threshold with zero
+/// hysteresis.
+pub fn strip_overflowing(
+    was_overflowing: bool,
+    unshrunk_width: f32,
+    row_width: f32,
+    max_offset_width: f32,
+) -> bool {
+    if unshrunk_width <= 0.5 || row_width <= 0.5 {
+        return is_overflowing(max_offset_width);
+    }
+    if !was_overflowing {
+        is_overflowing(max_offset_width)
+    } else if max_offset_width <= 0.5 {
+        false
+    } else {
+        row_width + max_offset_width > unshrunk_width + 0.5
+    }
+}
+
+pub fn can_scroll_left(offset_x: f32) -> bool {
+    offset_x < -0.5
+}
+
+pub fn can_scroll_right(offset_x: f32, max_offset_width: f32) -> bool {
+    max_offset_width > 0.5 && offset_x > -(max_offset_width - 0.5)
+}
+
+pub fn step_scroll_offset(current_x: f32, delta_x: f32, max_offset_width: f32) -> f32 {
+    (current_x + delta_x).clamp(-max_offset_width.max(0.0), 0.0)
+}
+
+/// Build the `ContextMenu` items for the overflowing tab-picker dropdown.
+pub fn tab_picker_items(tabs: &[TabSpec], active: usize) -> Vec<crate::ui::menu::MenuItem> {
+    use crate::tab_activity::Activity;
+    use crate::ui::menu::MenuItem;
+    tabs.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mark = if i == active { "\u{2713} " } else { "  " };
+            let clean = crate::ui::display::title_text(&t.title, "tab");
+            let mut label = format!("{mark}{clean}");
+            if t.attention {
+                label.push_str(" [!]");
+            } else {
+                match t.activity {
+                    Activity::Bell => label.push_str(" [bell]"),
+                    Activity::Output => label.push_str(" \u{2022}"),
+                    Activity::None => {}
+                }
+            }
+            MenuItem::new(format!("pick_tab:{}", t.id), label).shortcut(format!("#{}", i + 1))
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSpec {
@@ -179,6 +247,8 @@ pub fn tab_strip(
     on_new: impl Fn(&mut Window, &mut App) + 'static,
     hooks: &TabHooks,
     scroll: &gpui::ScrollHandle,
+    overflow: bool,
+    on_overflow: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let p = *p;
     // An open tooltip says what the tab says now (the marks change while the pointer rests).
@@ -402,8 +472,28 @@ pub fn tab_strip(
         row.child(tab_drag::trailing_space(tabs.len(), hooks)),
         hooks,
     );
-    let on_new_menu = hooks.on_new_menu.clone();
-    div()
+    let new_menu_right = hooks.on_new_menu.clone();
+    let new_menu_drop = hooks.on_new_menu.clone();
+    let max_off = f32::from(scroll.max_offset().width);
+    let cur_x = f32::from(scroll.offset().x);
+    let cur_y = scroll.offset().y;
+    let scroll_measure = scroll.clone();
+    let measure = gpui::canvas(
+        move |bounds, _, _| bounds,
+        move |bounds, _, window, cx| {
+            let unshrunk = (f32::from(bounds.size.width) - TAB_BAR_HEIGHT - 18.0).max(0.0);
+            let row_w = f32::from(scroll_measure.bounds().size.width);
+            let max_off_now = f32::from(scroll_measure.max_offset().width);
+            let next = strip_overflowing(overflow, unshrunk, row_w, max_off_now);
+            if next != overflow {
+                on_overflow(next, window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    let mut strip = div()
+        .relative()
         .flex()
         .flex_row()
         .w_full()
@@ -411,10 +501,88 @@ pub fn tab_strip(
         .flex_none()
         .items_end()
         .bg(hsla(p.panel))
-        .child(row)
+        .child(measure)
+        .child(row);
+    if overflow {
+        let left_ok = can_scroll_left(cur_x);
+        let right_ok = can_scroll_right(cur_x, max_off);
+        let (scroll_l, scroll_r) = (scroll.clone(), scroll.clone());
+        let on_picker = hooks.on_picker.clone();
+        let nav_btn =
+            |btn_id: &'static str, label: &'static str, enabled: bool, tip: &'static str| {
+                let mut b = div()
+                    .id(btn_id)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(TAB_BAR_HEIGHT - 2.0))
+                    .text_size(px(12.0))
+                    .text_color(hsla(if enabled { p.text_dim } else { p.disabled_fg }))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
+                    .child(label);
+                if enabled {
+                    b = b
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)));
+                }
+                b
+            };
+        strip = strip
+            .child(
+                nav_btn("tab-scroll-left", "\u{2039}", left_ok, "Scroll tabs left").on_click(
+                    move |_, w, _| {
+                        if left_ok {
+                            let next = step_scroll_offset(cur_x, TAB_SCROLL_STEP, max_off);
+                            scroll_l.set_offset(gpui::point(px(next), cur_y));
+                            w.refresh();
+                        }
+                    },
+                ),
+            )
+            .child(
+                nav_btn(
+                    "tab-scroll-right",
+                    "\u{203a}",
+                    right_ok,
+                    "Scroll tabs right",
+                )
+                .on_click(move |_, w, _| {
+                    if right_ok {
+                        let next = step_scroll_offset(cur_x, -TAB_SCROLL_STEP, max_off);
+                        scroll_r.set_offset(gpui::point(px(next), cur_y));
+                        w.refresh();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("tab-picker")
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .px(px(6.0))
+                    .h(px(TAB_BAR_HEIGHT - 2.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip("All open tabs", p))
+                    .child(format!("{} \u{25be}", tabs.len()))
+                    .on_click(move |e: &ClickEvent, w, cx| {
+                        on_picker(e.position(), w, cx);
+                    }),
+            );
+    }
+    strip
         .child(
             div()
                 .id("tab-new")
+                .debug_selector(|| "tab-new".to_string())
                 .flex_none()
                 .flex()
                 .items_center()
@@ -427,11 +595,36 @@ pub fn tab_strip(
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("+")
                 .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
-                .on_mouse_down(MouseButton::Right, move |e, w, cx| {
+                .on_click(move |_, w, cx| on_new(w, cx))
+                .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                    new_menu_right(ev.position, w, cx);
                     cx.stop_propagation();
-                    on_new_menu(e.position, w, cx);
-                })
-                .on_click(move |_, w, cx| on_new(w, cx)),
+                }),
+        )
+        .child(
+            div()
+                .id("tab-new-menu")
+                .debug_selector(|| "tab-new-menu".to_string())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(TAB_BAR_HEIGHT - 2.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child("\u{25be}")
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    "New tab with shell".to_string(),
+                    p,
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev: &ClickEvent, w, cx| {
+                    new_menu_drop(gpui::point(ev.position().x, px(TAB_BAR_HEIGHT)), w, cx);
+                    cx.stop_propagation();
+                }),
         )
 }
 
@@ -574,7 +767,7 @@ pub fn reveal_offset(
 
 #[cfg(test)]
 mod reveal_tests {
-    use super::reveal_offset;
+    use super::*;
 
     // A view 100..400 (300 wide); tabs 100 wide laid out from 100: 100..200, 200..300, ...
     fn reveal(item: usize, current: f32) -> f32 {
@@ -622,5 +815,84 @@ mod reveal_tests {
             reveal_offset(100.0, 200.0, 300.0, 450.0, 0.0, 1000.0),
             -200.0
         );
+    }
+
+    #[test]
+    fn overflow_scroll_helpers_clamp_and_track_edges() {
+        assert!(!is_overflowing(0.0));
+        assert!(!is_overflowing(0.4));
+        assert!(is_overflowing(12.0));
+
+        assert!(!can_scroll_left(0.0));
+        assert!(can_scroll_left(-10.0));
+        assert!(can_scroll_right(0.0, 200.0));
+        assert!(!can_scroll_right(-200.0, 200.0));
+        assert!(!can_scroll_right(0.0, 0.0));
+
+        assert_eq!(step_scroll_offset(0.0, -180.0, 300.0), -180.0);
+        assert_eq!(step_scroll_offset(-180.0, -180.0, 300.0), -300.0);
+        assert_eq!(step_scroll_offset(-100.0, 180.0, 300.0), 0.0);
+    }
+
+    #[test]
+    fn strip_overflow_flips_without_hysteresis() {
+        let content_width = 600.0f32;
+        let controls_width = 84.0f32;
+
+        // At exact fit (unshrunk == 600.0): false -> false
+        assert!(!strip_overflowing(false, 600.0, 600.0, 0.0));
+        // Narrow by 1px (599.0): false -> true
+        assert!(strip_overflowing(false, 599.0, 599.0, 1.0));
+        // Now controls are rendered (84px): row_width = 599 - 84 = 515, max_off = 85 -> stays true
+        assert!(strip_overflowing(true, 599.0, 515.0, 85.0));
+        // Widen back by 1px to 600.0 (controls still rendered on this frame: row_width = 516, max_off = 84):
+        // flips back to false at the EXACT same 600.0 threshold!
+        assert!(!strip_overflowing(true, 600.0, 516.0, 84.0));
+        // Even with 10px of controls width removed (row_width = 516, content < 600): false
+        assert!(!strip_overflowing(
+            true,
+            content_width,
+            content_width - controls_width,
+            controls_width - 10.0
+        ));
+        assert!(!strip_overflowing(true, 700.0, 616.0, 0.0));
+    }
+
+    #[test]
+    fn tab_picker_items_mark_active_and_activity_and_use_stable_tab_ids() {
+        use crate::tab_activity::Activity;
+        let mk = |id: u64, title: &str, attention: bool, activity: Activity| TabSpec {
+            id,
+            title: title.into(),
+            tooltip: title.into(),
+            secondary: None,
+            modified: false,
+            kind_icon: None,
+            attention,
+            zoomed: false,
+            activity,
+            tint: None,
+            mark: crate::tab_mark::Mark::NONE,
+            private: false,
+        };
+        let specs = vec![
+            mk(10, "bash", false, Activity::None),
+            mk(20, "prod\n\u{202e}web", false, Activity::Bell),
+            mk(30, "db", true, Activity::Output),
+            mk(40, "logs", false, Activity::Output),
+        ];
+        let items = tab_picker_items(&specs, 1);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].id, "pick_tab:10");
+        assert!(items[0].label.starts_with("  bash"));
+        assert_eq!(items[0].shortcut.as_deref(), Some("#1"));
+        assert_eq!(items[1].id, "pick_tab:20");
+        assert!(items[1].label.starts_with("\u{2713} "));
+        assert!(items[1].label.contains("[bell]"));
+        assert!(!items[1].label.contains('\n') && !items[1].label.contains('\u{202e}'));
+        assert_eq!(items[2].id, "pick_tab:30");
+        assert!(items[2].label.contains("[!]"));
+        assert_eq!(items[3].id, "pick_tab:40");
+        assert!(items[3].label.contains('\u{2022}'));
     }
 }

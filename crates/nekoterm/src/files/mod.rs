@@ -36,8 +36,9 @@ use futures::future::BoxFuture;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Task, UniformListScrollHandle, Window, div, px,
+    MouseButton, ParentElement, PathPromptOptions, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    px,
 };
 use model::{
     FileEntry, Layout, Listing, LoadState, Mods, OpFolder, Selection, SortKey, TypeFind,
@@ -124,6 +125,8 @@ pub enum FilesEvent {
     Leave,
     /// A right click on a row: the window draws the menu.
     Menu(menu::MenuRequest),
+    /// Unfinished transfer count (`unfinished_transfers()`) changed.
+    TransfersChanged,
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -282,6 +285,7 @@ pub struct FilesView {
     _events: Task<()>,
     path_field: Entity<TextField>,
     _path_sub: Subscription,
+    _path_blur: Option<Subscription>,
     /// The filter box above the list.
     filter_field: Entity<TextField>,
     _filter_sub: Subscription,
@@ -289,6 +293,7 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     panel_scroll: ScrollHandle,
     board: Board,
+    last_unfinished: usize,
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
@@ -421,12 +426,14 @@ impl FilesView {
             _events: events_task,
             path_field,
             _path_sub: sub,
+            _path_blur: None,
             filter_field,
             _filter_sub: filter_sub,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             board: Board::default(),
+            last_unfinished: 0,
             panel_open: false,
             batch_seq: 0,
             batch_of: HashMap::new(),
@@ -484,6 +491,10 @@ impl FilesView {
         if link != Link::Up {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
             self.home_task = None;
+            if self.editing_path {
+                self.editing_path = false;
+                self.reset_path_text(cx);
+            }
             self.slot.set(None);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
@@ -561,7 +572,8 @@ impl FilesView {
                 cx.notify();
             }
             BarAction::EditPath => {
-                self.editing_path = self.docked.is_some();
+                self.ensure_path_blur(window, cx);
+                self.editing_path = true;
                 let f = self.path_field.clone();
                 f.update(cx, |f, cx| {
                     f.select_all(cx);
@@ -595,6 +607,18 @@ impl FilesView {
     }
 
     /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
+    pub fn unfinished_transfers(&self) -> usize {
+        self.board.unfinished()
+    }
+
+    fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
+        let n = self.board.unfinished();
+        if n != self.last_unfinished {
+            self.last_unfinished = n;
+            cx.emit(FilesEvent::TransfersChanged);
+        }
+    }
+
     pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
         self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
     }
@@ -924,6 +948,10 @@ impl FilesView {
 
     /// Show the folder `path` (it is made canonical by the server first).
     pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+        }
         self.start_list(path, true, cx);
     }
 
@@ -953,12 +981,22 @@ impl FilesView {
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+            cx.notify();
+        }
         if let Some(p) = self.cwd.parent() {
             self.go(p, cx);
         }
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+            cx.notify();
+        }
         match self.home.clone() {
             Some(h) => self.go(h, cx),
             None => self.say("The home folder is not known yet.".into(), true),
@@ -1004,6 +1042,20 @@ impl FilesView {
             Some(t) => self.go(t, cx),
             None => self.say("The home folder is not known yet.".into(), true),
         }
+    }
+
+    fn ensure_path_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._path_blur.is_some() {
+            return;
+        }
+        let handle = self.path_field.read(cx).focus_handle(cx);
+        self._path_blur = Some(cx.on_blur(&handle, window, |this, _window, cx| {
+            if this.editing_path {
+                this.editing_path = false;
+                this.reset_path_text(cx);
+                cx.notify();
+            }
+        }));
     }
 
     fn reset_path_text(&mut self, cx: &mut Context<Self>) {
@@ -1638,6 +1690,7 @@ impl FilesView {
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
                 self.panel_open = true;
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -2008,6 +2061,7 @@ impl FilesView {
                     self.dests.insert(new, d);
                 }
                 self.queue.forget(id);
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -2226,7 +2280,10 @@ impl FilesView {
             if may_finish_history {
                 self.prune_finished_history();
             }
+            self.sync_transfers_event(cx);
             self.schedule_repaint(cx);
+        } else {
+            self.sync_transfers_event(cx);
         }
     }
 
@@ -2277,6 +2334,7 @@ impl FilesView {
             self.close_conflict_dialog(cx);
         }
         self.show_next_conflict(cx);
+        self.sync_transfers_event(cx);
         if outcome.changed {
             self.schedule_repaint(cx);
         }
@@ -2575,10 +2633,6 @@ impl FilesView {
             .focus_handle(cx)
             .is_focused(window);
         let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
-        if self.editing_path && !self.path_field.read(cx).focus_handle(cx).is_focused(window) {
-            self.editing_path = false;
-            self.reset_path_text(cx);
-        }
         let field: Option<AnyElement> = if self.editing_path {
             Some(self.path_field.clone().into_any_element())
         } else if filtering {
@@ -3101,6 +3155,57 @@ impl Render for FilesView {
             None
         };
 
+        let path_or_crumbs: AnyElement = if self.editing_path {
+            self.path_field.clone().into_any_element()
+        } else {
+            let hover = p.hover;
+            let mut bar = div()
+                .id("files-path-bar")
+                .min_h(px(26.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.input_bg))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .text_size(px(13.0))
+                .cursor_text()
+                .on_click(cx.listener(|this, _e: &ClickEvent, w, cx| {
+                    this.bar(BarAction::EditPath, w, cx);
+                }));
+            if self.cwd.is_empty() {
+                bar = bar.child(div().text_color(hsla(p.text_dim)).child("/"));
+            } else {
+                for (i, (text, raw)) in breadcrumbs(self.cwd.as_bytes()).into_iter().enumerate() {
+                    let target = RemotePath::new(raw);
+                    bar = bar.child(
+                        div()
+                            .id(("files-crumb", i))
+                            .cursor_pointer()
+                            .px(px(2.0))
+                            .rounded(px(2.0))
+                            .text_color(hsla(p.accent_fg))
+                            .hover(move |s| s.bg(hsla(hover)))
+                            .child(if i == 0 {
+                                "/".to_string()
+                            } else {
+                                format!("{text}/")
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.go(target.clone(), cx);
+                            })),
+                    );
+                }
+            }
+            bar.into_any_element()
+        };
+
         let nav = div()
             .flex()
             .flex_wrap()
@@ -3131,12 +3236,7 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
             ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .child(self.path_field.clone()),
-            );
+            .child(div().flex_1().min_w(px(140.0)).child(path_or_crumbs));
 
         let actions = div()
             .flex()
@@ -3206,37 +3306,6 @@ impl Render for FilesView {
                     cx.notify();
                 }),
             ));
-
-        // Breadcrumbs: each part goes to its folder (the real bytes, not the drawn text).
-        let mut crumbs = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .px(px(8.0))
-            .pb(px(2.0))
-            .flex_none()
-            .text_size(px(12.0));
-        for (i, (text, raw)) in breadcrumbs(self.cwd.as_bytes()).into_iter().enumerate() {
-            if !self.cwd.is_empty() {
-                let target = RemotePath::new(raw);
-                crumbs = crumbs.child(
-                    div()
-                        .id(("files-crumb", i))
-                        .cursor_pointer()
-                        .px(px(2.0))
-                        .text_color(hsla(p.accent_fg))
-                        .child(if i == 0 {
-                            "/".to_string()
-                        } else {
-                            format!("{text}/")
-                        })
-                        .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
-                            this.go(target.clone(), cx)
-                        })),
-                );
-            }
-        }
 
         let mut header = div()
             .flex()
@@ -3398,7 +3467,7 @@ impl Render for FilesView {
         let view = match head {
             // Docked: one path line; the buttons are the panel's shared toolbar.
             Some(head) => view.overflow_hidden().child(head),
-            None => view.child(nav).child(actions).child(crumbs).child(
+            None => view.child(nav).child(actions).child(
                 div()
                     .px(px(6.0))
                     .pb(px(3.0))
@@ -3592,7 +3661,8 @@ mod focus_tests {
                 FilesEvent::App(_) => events_in.borrow_mut().push("app".into()),
                 FilesEvent::Leave => events_in.borrow_mut().push("leave".into()),
                 FilesEvent::Menu(_) => events_in.borrow_mut().push("menu".into()),
-                FilesEvent::TitleChanged | FilesEvent::Attention => {}
+                FilesEvent::TitleChanged | FilesEvent::Attention | FilesEvent::TransfersChanged => {
+                }
             })
             .detach();
             view.update(cx, |v, _cx| {
@@ -3659,5 +3729,68 @@ mod focus_tests {
             5,
             "unhandled Cmd keys must propagate without stop_propagation"
         );
+    }
+
+    #[gpui::test]
+    fn standalone_edit_path_toggles_editing_and_focuses_path_field(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.editing_path);
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                assert!(v.path_field.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn standalone_editing_path_exits_on_blur_and_navigation(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        cx.simulate_resize(gpui::size(px(800.0), px(400.0)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::Filter, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.editing_path,
+                "moving focus to filter_field must exit editing_path via on_blur"
+            );
+        });
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                v.go_up(cx);
+                assert!(!v.editing_path, "go_up must exit editing_path");
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                v.set_link(Link::Connecting, cx);
+                assert!(!v.editing_path, "disconnect must exit editing_path");
+            });
+        });
     }
 }

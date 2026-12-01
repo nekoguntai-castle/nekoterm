@@ -108,12 +108,13 @@ pub struct FindBar {
 }
 
 impl TerminalView {
-    /// Every focus handle of this view: the terminal, and the find field while the bar is open.
+    /// Every focus handle of this view: the terminal, the find field, and any in-band path field.
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.focus.clone()];
         if let Some(f) = &self.find {
             v.push(f.field.focus_handle(cx));
         }
+        v.extend(self.inband_handles(cx));
         v
     }
 
@@ -261,7 +262,7 @@ impl TerminalView {
                 }
             }));
         } else if scroll {
-            self.find_scroll_to_current();
+            self.find_scroll_to_current(cx);
         }
         cx.notify();
     }
@@ -280,7 +281,7 @@ impl TerminalView {
         }
         f.scan_task = None;
         if f.scroll_after {
-            self.find_scroll_to_current();
+            self.find_scroll_to_current(cx);
         }
         cx.notify();
         false
@@ -333,7 +334,7 @@ impl TerminalView {
     }
 
     /// Bring the current match into view (centred when it was out of sight).
-    fn find_scroll_to_current(&mut self) {
+    fn find_scroll_to_current(&mut self, cx: &mut Context<Self>) {
         let (Some(f), Some(t)) = (self.find.as_ref(), self.lifecycle.terminal()) else {
             return;
         };
@@ -355,6 +356,8 @@ impl TerminalView {
             term.scroll_display(Scroll::Delta(new as i32 - offset as i32));
             t.shared.bump_scroll(&term);
         }
+        drop(term);
+        self.sync_scroll_event(cx);
     }
 
     /// Go to the next or previous match and show it.
@@ -370,7 +373,7 @@ impl TerminalView {
             f.finder.previous()
         };
         if step != Step::None {
-            self.find_scroll_to_current();
+            self.find_scroll_to_current(cx);
         }
         cx.notify();
     }

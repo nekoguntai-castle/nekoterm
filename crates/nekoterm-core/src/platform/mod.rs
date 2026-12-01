@@ -159,6 +159,11 @@ pub fn local_hostname() -> String {
     os::hostname().unwrap_or_default()
 }
 
+/// Play the platform's system alert beep for an audible terminal bell when supported.
+pub fn bell() {
+    os::bell();
+}
+
 /// A directory the operating system says a local process is in. This is the only kind of
 /// directory the app starts a shell in (see the rule at the top of `shell_integration`): it is
 /// built here, from the OS, and never from text a terminal printed. A reported directory

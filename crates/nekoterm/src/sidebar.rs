@@ -57,6 +57,22 @@ pub enum NodeInfo {
     Bookmark(BookmarkSummary),
 }
 
+/// Filter `~/.ssh/config` hosts against the loaded sidebar index so hosts already saved as
+/// SSH bookmarks are omitted from the discovery section.
+pub fn unbookmarked_from_index(
+    hosts: &[nekoterm_core::ssh::HostSummary],
+    index: &HashMap<String, NodeInfo>,
+) -> Vec<nekoterm_core::ssh::HostSummary> {
+    let existing: Vec<BookmarkSummary> = index
+        .values()
+        .filter_map(|n| match n {
+            NodeInfo::Bookmark(b) => Some(b.clone()),
+            NodeInfo::Group { .. } => None,
+        })
+        .collect();
+    crate::ssh_import::unbookmarked_hosts(hosts, &existing)
+}
+
 /// What the sidebar knows about a bookmark's environment: its own label, its colour tag and the
 /// labels of its folders (nearest first). Read again at every draw, so an edit shows at once.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -313,6 +329,181 @@ pub fn kind_glyph(kind: &str) -> &'static str {
         "serial" => "#",
         _ => "?",
     }
+}
+
+/// Protocol filter in the sidebar header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolFilter {
+    #[default]
+    All,
+    Ssh,
+    Telnet,
+    Serial,
+    Local,
+}
+
+impl ProtocolFilter {
+    pub const ALL: [ProtocolFilter; 5] = [
+        ProtocolFilter::All,
+        ProtocolFilter::Ssh,
+        ProtocolFilter::Telnet,
+        ProtocolFilter::Serial,
+        ProtocolFilter::Local,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProtocolFilter::All => "All",
+            ProtocolFilter::Ssh => "SSH",
+            ProtocolFilter::Telnet => "Telnet",
+            ProtocolFilter::Serial => "Serial",
+            ProtocolFilter::Local => "Local",
+        }
+    }
+
+    pub fn matches_kind(self, kind: &str) -> bool {
+        match self {
+            ProtocolFilter::All => true,
+            ProtocolFilter::Ssh => kind == "ssh",
+            ProtocolFilter::Telnet => kind == "telnet",
+            ProtocolFilter::Serial => kind == "serial",
+            ProtocolFilter::Local => kind == "local",
+        }
+    }
+}
+
+/// Sidebar display sort order (purely visual; never mutates stored `sort_order`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortMode {
+    #[default]
+    Manual,
+    Name,
+    Recent,
+}
+
+impl SortMode {
+    pub const ALL: [SortMode; 3] = [SortMode::Manual, SortMode::Name, SortMode::Recent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Manual => "Manual",
+            SortMode::Name => "Name",
+            SortMode::Recent => "Recent",
+        }
+    }
+}
+
+/// Maximum number of tag chips shown inline on a single sidebar row.
+pub const MAX_ROW_TAGS: usize = 2;
+
+/// Sanitized, deduplicated tag `(canonical_key, display_label)` pairs (`<= MAX_ROW_TAGS`) and
+/// hidden overflow count for a row.
+pub fn row_tags(tags: &[String]) -> (Vec<(String, String)>, usize) {
+    let mut clean: Vec<(String, String)> = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        let canonical = trimmed.to_lowercase();
+        let label = crate::ui::display::display_text(trimmed, 20);
+        if !canonical.is_empty() && !label.is_empty() && !clean.iter().any(|(k, _)| k == &canonical)
+        {
+            clean.push((canonical, label));
+        }
+    }
+    if clean.len() > MAX_ROW_TAGS {
+        let extra = clean.len() - MAX_ROW_TAGS;
+        clean.truncate(MAX_ROW_TAGS);
+        (clean, extra)
+    } else {
+        (clean, 0)
+    }
+}
+
+/// Whether `b` passes the active protocol and optional tag filters.
+pub fn bookmark_matches(b: &BookmarkSummary, protocol: ProtocolFilter, tag: Option<&str>) -> bool {
+    if !protocol.matches_kind(&b.kind) {
+        return false;
+    }
+    if let Some(want) = tag {
+        let want_lower = want.trim().to_lowercase();
+        if !b.tags.iter().any(|t| t.trim().to_lowercase() == want_lower) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Combine optional text-search bookmark IDs with protocol and tag filters. Returns `None` when
+/// no filter is active so empty groups remain visible.
+pub fn combined_filter(
+    index: &HashMap<String, NodeInfo>,
+    text_hits: Option<&HashSet<String>>,
+    protocol: ProtocolFilter,
+    tag: Option<&str>,
+) -> Option<HashSet<String>> {
+    if text_hits.is_none() && protocol == ProtocolFilter::All && tag.is_none() {
+        return None;
+    }
+    let mut out = HashSet::new();
+    for (id, info) in index {
+        let NodeInfo::Bookmark(b) = info else {
+            continue;
+        };
+        if text_hits.is_some_and(|hits| !hits.contains(id)) {
+            continue;
+        }
+        if bookmark_matches(b, protocol, tag) {
+            out.insert(id.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Visually sort `nodes` recursively according to `mode` without mutating stored `sort_order`.
+/// Keeps groups before bookmarks at each level.
+pub fn sort_tree_nodes(
+    nodes: &[TreeNode],
+    index: &HashMap<String, NodeInfo>,
+    mode: SortMode,
+) -> Vec<TreeNode> {
+    if mode == SortMode::Manual {
+        return nodes.to_vec();
+    }
+    let mut groups: Vec<TreeNode> = Vec::new();
+    let mut items: Vec<TreeNode> = Vec::new();
+    for n in nodes {
+        if n.is_group {
+            let mut g = n.clone();
+            g.children = sort_tree_nodes(&n.children, index, mode);
+            groups.push(g);
+        } else {
+            items.push(n.clone());
+        }
+    }
+    match mode {
+        SortMode::Manual => {}
+        SortMode::Name => {
+            groups.sort_by_key(|g| match index.get(&g.key) {
+                Some(NodeInfo::Group { name, .. }) => (name.to_lowercase(), g.key.clone()),
+                _ => (String::new(), g.key.clone()),
+            });
+            items.sort_by_key(|it| match index.get(&it.key) {
+                Some(NodeInfo::Bookmark(b)) => (b.title.to_lowercase(), b.id.clone()),
+                _ => (String::new(), it.key.clone()),
+            });
+        }
+        SortMode::Recent => {
+            items.sort_by_key(|it| match index.get(&it.key) {
+                Some(NodeInfo::Bookmark(b)) => (
+                    std::cmp::Reverse(b.last_used_at),
+                    b.title.to_lowercase(),
+                    b.id.clone(),
+                ),
+                _ => (std::cmp::Reverse(None), String::new(), it.key.clone()),
+            });
+        }
+    }
+    groups.extend(items);
+    groups
 }
 
 /// Turn the store's tree into tree-widget nodes plus a key -> info index, consuming the tree
@@ -614,12 +805,15 @@ struct Loaded {
     merged_recents: Vec<recent::Item>,
     history_on: bool,
     layouts: Vec<SavedLayout>,
+    /// Discovered `~/.ssh/config` hosts not yet saved as bookmarks.
+    ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
 }
 
 #[derive(Clone)]
 enum MenuTarget {
     Bookmark(String),
     Group(String),
+    SshConfig(nekoterm_core::ssh::HostSummary),
 }
 
 #[derive(Clone)]
@@ -666,7 +860,11 @@ pub struct Sidebar {
     expanded_save_gen: u64,
     query: String,
     search_gen: u64,
-    filter: Option<HashSet<String>>,
+    search_hits: Option<HashSet<String>>,
+    filter_bar_open: bool,
+    protocol_filter: ProtocolFilter,
+    tag_filter: Option<String>,
+    sort_mode: SortMode,
     rows: Arc<Vec<FlatRow>>,
     selected_key: Option<String>,
     scroll: UniformListScrollHandle,
@@ -679,6 +877,8 @@ pub struct Sidebar {
     recent_timer: Option<gpui::Task<()>>,
     /// The saved Layouts section is expanded.
     layouts_open: bool,
+    /// The discovered SSH Config section is expanded (collapsed by default).
+    ssh_config_open: bool,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
     /// Cached parsed environment labels keyed by the `AppSettings` Arc so `virtual_list`
@@ -726,7 +926,11 @@ impl Sidebar {
             expanded_save_gen: 0,
             query: String::new(),
             search_gen: 0,
-            filter: None,
+            search_hits: None,
+            filter_bar_open: false,
+            protocol_filter: ProtocolFilter::All,
+            tag_filter: None,
+            sort_mode: SortMode::Manual,
             rows: Arc::new(Vec::new()),
             selected_key: None,
             scroll: UniformListScrollHandle::new(),
@@ -736,6 +940,7 @@ impl Sidebar {
             recent_open: true,
             recent_timer: None,
             layouts_open: true,
+            ssh_config_open: false,
             compact: false,
             label_cache: None,
         };
@@ -824,14 +1029,18 @@ impl Sidebar {
                     Vec::new()
                 };
                 let layouts = svc.store().list_layouts()?;
-                Ok((nodes, index, merged_recents, history_on, layouts))
+                let raw_ssh_hosts = nekoterm_core::ssh::SshConfig::load_default_cached()
+                    .map(|c| c.list_hosts())
+                    .unwrap_or_default();
+                let ssh_hosts = unbookmarked_from_index(&raw_ssh_hosts, &index);
+                Ok((nodes, index, merged_recents, history_on, layouts, ssh_hosts))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((nodes, index, merged_recents, history_on, layouts))) => {
+                    Some(Ok((nodes, index, merged_recents, history_on, layouts, ssh_hosts))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -848,6 +1057,7 @@ impl Sidebar {
                             merged_recents,
                             history_on,
                             layouts,
+                            ssh_hosts,
                         });
                         this.rebuild(cx);
                         this.schedule_recent_tick(cx);
@@ -865,9 +1075,80 @@ impl Sidebar {
         );
     }
 
+    fn has_active_filter(&self) -> bool {
+        self.protocol_filter != ProtocolFilter::All || self.tag_filter.is_some()
+    }
+
+    fn reordering_disabled(&self) -> bool {
+        self.search_hits.is_some() || self.has_active_filter() || self.sort_mode != SortMode::Manual
+    }
+
+    fn show_filter_bar(&self) -> bool {
+        self.filter_bar_open || self.has_active_filter()
+    }
+
+    fn toggle_filter_bar(&mut self, cx: &mut Context<Self>) {
+        if self.show_filter_bar() {
+            self.filter_bar_open = false;
+            if self.has_active_filter() {
+                self.protocol_filter = ProtocolFilter::All;
+                self.tag_filter = None;
+                self.rebuild(cx);
+                return;
+            }
+        } else {
+            self.filter_bar_open = true;
+        }
+        cx.notify();
+    }
+
+    fn set_protocol_filter(&mut self, filter: ProtocolFilter, cx: &mut Context<Self>) {
+        if self.protocol_filter != filter {
+            self.protocol_filter = filter;
+            self.rebuild(cx);
+        }
+    }
+
+    fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
+        let key = tag.trim().to_lowercase();
+        if key.is_empty()
+            || self
+                .tag_filter
+                .as_deref()
+                .is_some_and(|cur| cur.trim().to_lowercase() == key)
+        {
+            self.tag_filter = None;
+        } else {
+            self.tag_filter = Some(key);
+        }
+        self.rebuild(cx);
+    }
+
+    fn set_sort_mode(&mut self, mode: SortMode, cx: &mut Context<Self>) {
+        if self.sort_mode != mode {
+            self.sort_mode = mode;
+            self.rebuild(cx);
+        }
+    }
+
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.protocol_filter = ProtocolFilter::All;
+        self.tag_filter = None;
+        self.sort_mode = SortMode::Manual;
+        self.rebuild(cx);
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         let Some(l) = &self.loaded else { return };
-        let rows = rebuild_rows(&l.nodes, &self.expanded, self.filter.as_ref());
+        let nodes = sort_tree_nodes(&l.nodes, &l.index, self.sort_mode);
+        let eff_filter = combined_filter(
+            &l.index,
+            self.search_hits.as_ref(),
+            self.protocol_filter,
+            self.tag_filter.as_deref(),
+        );
+        let rows = rebuild_rows(&nodes, &self.expanded, eff_filter.as_ref());
         if let Some(i) = restore_selection(&rows, self.selected_key.as_deref()) {
             let _ = i;
         } else {
@@ -886,7 +1167,7 @@ impl Sidebar {
         self.query = q;
         if self.query.is_empty() {
             self.search_gen += 1;
-            self.filter = None;
+            self.search_hits = None;
             self.rebuild(cx);
         } else {
             self.run_search(cx);
@@ -907,7 +1188,7 @@ impl Sidebar {
                 }
                 match r {
                     Some(Ok(ids)) => {
-                        this.filter = Some(filter_set(&ids));
+                        this.search_hits = Some(filter_set(&ids));
                         this.rebuild(cx);
                     }
                     Some(Err(e)) => cx.emit(AppRequest::Toast(
@@ -1218,6 +1499,36 @@ impl Sidebar {
         cx.notify();
     }
 
+    fn open_ssh_menu(
+        &mut self,
+        host: nekoterm_core::ssh::HostSummary,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = vec![
+            MenuItem::new("ssh_connect", "Connect"),
+            MenuItem::new("ssh_import_one", "Import as bookmark..."),
+        ];
+        let p = palette::current(cx);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                let target = this.menu.as_ref().map(|m| m.1.clone());
+                this.menu = None;
+                window.focus(&this.focus);
+                if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
+                    this.menu_chosen(id, t, window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.menu = Some((menu, MenuTarget::SshConfig(host), sub));
+        cx.notify();
+    }
+
     fn menu_chosen(
         &mut self,
         id: &str,
@@ -1255,6 +1566,14 @@ impl Sidebar {
             ("down", t) => self.move_step(t, 1, cx),
             ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
+            ("ssh_connect", MenuTarget::SshConfig(h)) => {
+                cx.emit(AppRequest::ConnectQuick(h.alias));
+            }
+            ("ssh_import_one", MenuTarget::SshConfig(h)) => {
+                cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                    preselect: Some(h.alias),
+                }));
+            }
             _ => {}
         }
     }
@@ -1498,6 +1817,7 @@ impl Sidebar {
                     ),
                 }
             }
+            MenuTarget::SshConfig(_) => {}
         }
     }
 
@@ -1578,6 +1898,7 @@ impl Sidebar {
                 ),
                 _ => return,
             },
+            MenuTarget::SshConfig(_) => return,
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
@@ -1604,6 +1925,7 @@ impl Sidebar {
                             |s, _, cx| s.changed(cx),
                         );
                     }
+                    MenuTarget::SshConfig(_) => {}
                 });
             });
         let p = palette::current(cx);
@@ -1643,7 +1965,7 @@ impl Sidebar {
         );
         let new = hit.and_then(|(ix, frac)| {
             let row = self.rows.get(ix)?;
-            if self.filter.is_some() {
+            if self.reordering_disabled() {
                 return None;
             }
             let target = drop_target(&self.rows, ix, frac, dragged_key)?;
@@ -1660,6 +1982,12 @@ impl Sidebar {
     }
 
     fn dropped(&mut self, payload: &DragPayload, cx: &mut Context<Self>) {
+        if self.reordering_disabled() {
+            if self.hint.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         let Some(hint) = self.hint.take() else { return };
         cx.notify();
         let Some(l) = &self.loaded else { return };
@@ -1727,6 +2055,7 @@ fn purge_keychain(svc: &Services, keys: &[nekoterm_store::SecretKey]) -> Option<
 // ====================================================================== rendering
 
 impl Sidebar {
+    #[allow(clippy::too_many_arguments)]
     fn row_element(
         ix: usize,
         row: &FlatRow,
@@ -1735,44 +2064,54 @@ impl Sidebar {
         list_focused: bool,
         hint: Option<&DropHint>,
         dragging: bool,
+        reorderable: bool,
         dot: Option<nekoterm_store::Color>,
+        active_tag: Option<&str>,
         p: Palette,
         me: &Entity<Sidebar>,
     ) -> AnyElement {
         let key = row.key.clone();
-        let (label, sub, glyph, _color, available, kind) = match (row.key.as_str(), info) {
-            (_, Some(NodeInfo::Group { name, color, .. })) => (
-                name.clone(),
-                String::new(),
-                "",
-                color.clone(),
-                true,
-                String::new(),
-            ),
-            (_, Some(NodeInfo::Bookmark(b))) => {
-                let sub = match (b.username.is_empty(), b.host.is_empty()) {
-                    (true, true) => String::new(),
-                    (true, false) => b.host.clone(),
-                    (false, _) => format!("{}@{}", b.username, b.host),
-                };
-                (
-                    b.title.clone(),
-                    sub,
-                    kind_glyph(&b.kind),
-                    b.color.clone(),
-                    kind_available(&b.kind),
-                    b.kind.clone(),
-                )
-            }
-            _ => (
-                row.key.clone(),
-                String::new(),
-                "?",
-                None,
-                true,
-                String::new(),
-            ),
-        };
+        let (label, sub, glyph, _color, available, kind, tags, extra_tags) =
+            match (row.key.as_str(), info) {
+                (_, Some(NodeInfo::Group { name, color, .. })) => (
+                    name.clone(),
+                    String::new(),
+                    "",
+                    color.clone(),
+                    true,
+                    String::new(),
+                    Vec::new(),
+                    0usize,
+                ),
+                (_, Some(NodeInfo::Bookmark(b))) => {
+                    let sub = match (b.username.is_empty(), b.host.is_empty()) {
+                        (true, true) => String::new(),
+                        (true, false) => b.host.clone(),
+                        (false, _) => format!("{}@{}", b.username, b.host),
+                    };
+                    let (tags, extra) = row_tags(&b.tags);
+                    (
+                        b.title.clone(),
+                        sub,
+                        kind_glyph(&b.kind),
+                        b.color.clone(),
+                        kind_available(&b.kind),
+                        b.kind.clone(),
+                        tags,
+                        extra,
+                    )
+                }
+                _ => (
+                    row.key.clone(),
+                    String::new(),
+                    "?",
+                    None,
+                    true,
+                    String::new(),
+                    Vec::new(),
+                    0usize,
+                ),
+            };
         // Titles, group names, hosts and users can come from an imported file: sanitised and capped.
         let label = crate::ui::display::title_text(&label, "(untitled)");
         let sub = crate::ui::display::display_text(&sub, 100);
@@ -1856,22 +2195,76 @@ impl Sidebar {
                 el = el.child(
                     div()
                         .flex_none()
-                        .max_w(px(150.0))
+                        .max_w(px(140.0))
                         .truncate()
                         .child(label.clone()),
                 );
+                let dim_color = if selected && list_focused {
+                    p.selected_text
+                } else {
+                    p.text_dim
+                };
                 if !sub.is_empty() {
                     el = el.child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .truncate()
                             .text_size(px(11.0))
-                            .text_color(hsla(if selected && list_focused {
-                                p.selected_text
-                            } else {
-                                p.text_dim
-                            }))
+                            .text_color(hsla(dim_color))
                             .child(sub),
+                    );
+                } else if !tags.is_empty() {
+                    el = el.child(div().flex_1().min_w(px(0.0)));
+                }
+                for (ti, (tag_key, tag_label)) in tags.into_iter().enumerate() {
+                    let is_active =
+                        active_tag.is_some_and(|cur| cur.trim().to_lowercase() == tag_key);
+                    let (chip_bg, chip_fg, chip_border) = if is_active {
+                        (p.accent, p.accent_text, p.accent)
+                    } else if selected && list_focused {
+                        (p.selected, p.selected_text, p.selected_text)
+                    } else {
+                        (p.raised, p.text_dim, p.border)
+                    };
+                    let m_tag = me.clone();
+                    let tag_val = tag_key;
+                    el = el.child(
+                        div()
+                            .id(("sb-tag", ix * 8 + ti))
+                            .flex_none()
+                            .max_w(px(64.0))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(hsla(chip_border))
+                            .bg(hsla(chip_bg))
+                            .text_size(px(10.0))
+                            .text_color(hsla(chip_fg))
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_active {
+                                    s
+                                } else {
+                                    s.bg(hsla(p.hover)).text_color(hsla(p.text))
+                                }
+                            })
+                            .child(tag_label)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_e, _w, cx| {
+                                cx.stop_propagation();
+                                m_tag.update(cx, |s, cx| s.toggle_tag_filter(tag_val.clone(), cx));
+                            }),
+                    );
+                }
+                if extra_tags > 0 {
+                    el = el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(hsla(dim_color))
+                            .child(format!("+{extra_tags}")),
                     );
                 }
             }
@@ -1890,19 +2283,21 @@ impl Sidebar {
             });
             cx.stop_propagation();
         });
-        let m3 = me.clone();
-        let payload = DragPayload {
-            key: key.clone(),
-            label: label.clone(),
-        };
-        el = el.on_drag(payload, move |pl, _pos, _w, cx| {
-            m3.update(cx, |s, _| s.hint = None);
-            let (label, pal) = (pl.label.clone(), p);
-            cx.new(|_| DragGhost {
-                label,
-                palette: pal,
-            })
-        });
+        if reorderable {
+            let m3 = me.clone();
+            let payload = DragPayload {
+                key: key.clone(),
+                label: label.clone(),
+            };
+            el = el.on_drag(payload, move |pl, _pos, _w, cx| {
+                m3.update(cx, |s, _| s.hint = None);
+                let (label, pal) = (pl.label.clone(), p);
+                cx.new(|_| DragGhost {
+                    label,
+                    palette: pal,
+                })
+            });
+        }
         let el: AnyElement = if available || kind.is_empty() {
             el.into_any_element()
         } else {
@@ -2011,14 +2406,14 @@ impl Sidebar {
     /// About how high everything the list has to show is (search row, rows or welcome, the
     /// Recent section): the bookmark half of the panel never gets more than this.
     pub fn content_height(&self) -> f32 {
-        let head = 40.0;
+        let head = if self.show_filter_bar() { 78.0 } else { 40.0 };
         let body = match &self.loaded {
             None => 40.0,
             Some(l)
                 if body_kind(
                     l.nodes.is_empty(),
                     self.rows.is_empty(),
-                    self.query.is_empty(),
+                    self.query.is_empty() && !self.has_active_filter(),
                 ) == BodyKind::Welcome =>
             {
                 if self.compact {
@@ -2046,7 +2441,17 @@ impl Sidebar {
             }
             None => 0.0,
         };
-        head + body + layouts_h + recent
+        let ssh_cfg = match &self.loaded {
+            Some(l) if !l.ssh_hosts.is_empty() => {
+                if self.ssh_config_open {
+                    (26.0 + l.ssh_hosts.len() as f32 * 24.0).min(210.0)
+                } else {
+                    26.0
+                }
+            }
+            _ => 0.0,
+        };
+        head + body + layouts_h + recent + ssh_cfg
     }
 
     fn ask_delete_layout(&self, id: String, name: String, cx: &mut Context<Self>) {
@@ -2327,13 +2732,16 @@ impl Sidebar {
                 .flex_col()
                 .overflow_y_scroll();
             if rows.is_empty() {
+                let quick_key = cx
+                    .try_global::<crate::app::KeymapGlobal>()
+                    .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
                 list = list.child(
                     div()
                         .px(px(10.0))
                         .py(px(6.0))
                         .text_size(px(12.0))
                         .text_color(hsla(p.text_dim))
-                        .child("Nothing yet. Bookmarks you open and connections made with Quick connect (Ctrl+Shift+N) appear here, unless you tick Private."),
+                        .child(quick_connect_recent_empty_text(quick_key.as_deref())),
                 );
             }
             for (i, r) in rows.iter().enumerate() {
@@ -2419,6 +2827,117 @@ impl Sidebar {
         Some(col.into_any_element())
     }
 
+    fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let l = self.loaded.as_ref()?;
+        if l.ssh_hosts.is_empty() {
+            return None;
+        }
+        let open = self.ssh_config_open;
+        let count = l.ssh_hosts.len();
+        let header = div()
+            .id("sb-ssh-config-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim))
+            .on_click(cx.listener(|s, _e, _w, cx| {
+                s.ssh_config_open = !s.ssh_config_open;
+                cx.notify();
+            }))
+            .child(if open { "\u{25be}" } else { "\u{25b8}" })
+            .child(div().flex_1().child(format!("SSH Config ({count})")))
+            .child(
+                div()
+                    .id("sb-ssh-config-import")
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("Import...")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_s, _e, _w, cx| {
+                        cx.stop_propagation();
+                        cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                            preselect: None,
+                        }));
+                    })),
+            );
+        let mut col = div()
+            .id("sb-ssh-config")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(210.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .child(header);
+        if open {
+            let me = cx.entity();
+            let mut list = div()
+                .id("sb-ssh-config-list")
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+            for (i, h) in l.ssh_hosts.iter().enumerate() {
+                let alias = h.alias.clone();
+                let label = crate::ui::display::title_text(&h.alias, "(unnamed)");
+                let detail =
+                    crate::ssh_import::format_endpoint(&h.hostname, h.user.as_deref(), h.port);
+                let host_for_menu = h.clone();
+                let me_menu = me.clone();
+                list = list.child(
+                    div()
+                        .id(("sb-ssh-row", i))
+                        .h(px(24.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)))
+                        .on_click(cx.listener(move |_s, _e, _w, cx| {
+                            cx.emit(AppRequest::ConnectQuick(alias.clone()));
+                        }))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            let pos = ev.position;
+                            let h = host_for_menu.clone();
+                            me_menu.update(cx, |s, cx| {
+                                window.focus(&s.focus);
+                                s.open_ssh_menu(h, pos, window, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(div().w(px(12.0)).text_color(hsla(p.accent_fg)).child("@"))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(130.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.text))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(detail),
+                        ),
+                );
+            }
+            col = col.child(list);
+        }
+        Some(col.into_any_element())
+    }
+
     fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         if self.compact {
             // Above the Files view: one line, so the files keep the room.
@@ -2465,6 +2984,9 @@ impl Sidebar {
         let files_key = cx
             .try_global::<crate::app::KeymapGlobal>()
             .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
+        let quick_key = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
         div()
             .id("sb-welcome")
             .size_full()
@@ -2511,7 +3033,7 @@ impl Sidebar {
                 div()
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
-                    .child("Tip: Quick connect (Ctrl+Shift+N) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."),
+                    .child(quick_connect_empty_tip(quick_key.as_deref())),
             )
             .child(
                 div()
@@ -2558,51 +3080,158 @@ impl Render for Sidebar {
         let app_profiles = crate::app::profiles(cx);
         let labels = self.env_labels_cached(&app_settings);
 
+        let quick_tip = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .map(|k| {
+                crate::discover::action_tip(
+                    &k.0,
+                    "Quick connect",
+                    &crate::actions::Action::QuickConnect,
+                )
+            })
+            .unwrap_or_else(|| "Quick connect".to_string());
+        let header_btn = |id: &'static str, label: &'static str, active: bool| {
+            let (bg, fg, border) = if active {
+                (p.accent, p.accent_text, p.accent)
+            } else {
+                (p.raised, p.text, p.border)
+            };
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .flex_none()
+                .h(px(26.0))
+                .px(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(border))
+                .bg(hsla(bg))
+                .text_size(px(11.0))
+                .text_color(hsla(fg))
+                .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s.bg(hsla(p.accent.mix(p.text, 0.12)))
+                    } else {
+                        s.bg(hsla(p.hover))
+                    }
+                })
+                .child(label)
+        };
+        let filter_active = self.show_filter_bar() || self.sort_mode != SortMode::Manual;
         let header = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .p(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
             .child(with_tooltip(
-                button(
-                    "sb-quick-connect",
-                    ">_",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_s, _e, _w, cx| {
-                        cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
-                    }),
-                ),
-                "Quick connect (Ctrl+Shift+N)",
+                header_btn("sb-filter-toggle", "\u{2261}", filter_active)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.toggle_filter_bar(cx))),
+                "Filter & sort bookmarks",
                 p,
             ))
             .child(with_tooltip(
-                button(
-                    "sb-new-bookmark",
-                    "+",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
-                ),
+                header_btn("sb-quick-connect", ">_", false).on_click(cx.listener(
+                    |_s, _e, _w, cx| cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect)),
+                )),
+                quick_tip,
+                p,
+            ))
+            .child(with_tooltip(
+                header_btn("sb-new-bookmark", "+", false)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx))),
                 "New bookmark",
                 p,
             ))
             .child(with_tooltip(
-                button(
-                    "sb-new-group",
-                    "\u{25a3}",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx)),
-                ),
+                header_btn("sb-new-group", "\u{25a3}", false)
+                    .on_click(cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx))),
                 "New group",
                 p,
             ));
+
+        let filter_strip = self.show_filter_bar().then(|| {
+            let chip_btn = |id: (&'static str, usize), label: String, active: bool| {
+                let (bg, fg, border) = if active {
+                    (p.accent, p.accent_text, p.accent)
+                } else {
+                    (p.raised, p.text_dim, p.border)
+                };
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(border))
+                    .bg(hsla(bg))
+                    .text_size(px(10.5))
+                    .text_color(hsla(fg))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(hsla(p.hover)).text_color(hsla(p.text))
+                        }
+                    })
+                    .child(label)
+            };
+            let mut proto_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(3.0));
+            for (i, pf) in ProtocolFilter::ALL.into_iter().enumerate() {
+                proto_row = proto_row.child(
+                    chip_btn(
+                        ("sb-proto", i),
+                        pf.label().into(),
+                        self.protocol_filter == pf,
+                    )
+                    .on_click(cx.listener(move |s, _e, _w, cx| s.set_protocol_filter(pf, cx))),
+                );
+            }
+            if let Some(tag) = &self.tag_filter {
+                let tag_disp = crate::ui::display::display_text(tag, 18);
+                let tag_c = tag.clone();
+                proto_row = proto_row.child(
+                    chip_btn(("sb-tag-clear", 0), format!("#{tag_disp} \u{00d7}"), true).on_click(
+                        cx.listener(move |s, _e, _w, cx| s.toggle_tag_filter(tag_c.clone(), cx)),
+                    ),
+                );
+            }
+            let mut sort_row = div().flex().flex_row().items_center().gap(px(3.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(hsla(p.text_dim))
+                    .child("Sort:"),
+            );
+            for (i, sm) in SortMode::ALL.into_iter().enumerate() {
+                sort_row = sort_row.child(
+                    chip_btn(("sb-sort", i), sm.label().into(), self.sort_mode == sm)
+                        .on_click(cx.listener(move |s, _e, _w, cx| s.set_sort_mode(sm, cx))),
+                );
+            }
+            div()
+                .id("sb-filter-strip")
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(6.0))
+                .pb(px(5.0))
+                .border_b_1()
+                .border_color(hsla(p.border))
+                .child(proto_row)
+                .child(sort_row)
+        });
 
         let body: AnyElement = match &self.loaded {
             None => {
@@ -2619,30 +3248,49 @@ impl Render for Sidebar {
                 if body_kind(
                     l.nodes.is_empty(),
                     self.rows.is_empty(),
-                    self.query.is_empty(),
+                    self.query.is_empty() && !self.has_active_filter(),
                 ) == BodyKind::Welcome =>
             {
                 self.render_empty(p, cx)
             }
-            Some(_) if self.rows.is_empty() => div()
-                .p(px(14.0))
-                .text_color(hsla(p.text_dim))
-                .child(if !self.query.is_empty() {
-                    format!(
-                        "No matches for \"{}\"",
-                        crate::ui::display::title_text(&self.query, "")
-                    )
-                } else {
-                    "Nothing to show".to_string()
-                })
-                .into_any_element(),
+            Some(_) if self.rows.is_empty() => {
+                let mut empty = div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(if !self.query.is_empty() {
+                        format!(
+                            "No matches for \"{}\"",
+                            crate::ui::display::title_text(&self.query, "")
+                        )
+                    } else if self.has_active_filter() {
+                        "No matching bookmarks".to_string()
+                    } else {
+                        "Nothing to show".to_string()
+                    });
+                if self.has_active_filter() {
+                    empty = empty.child(button(
+                        "sb-clear-filters",
+                        "Clear filters",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|s, _e, _w, cx| s.clear_filters(cx)),
+                    ));
+                }
+                empty.into_any_element()
+            }
             Some(l) => {
                 let rows = self.rows.clone();
                 let index = l.index.clone();
                 let selected = self.selected_key.clone();
                 let hint = self.hint.clone();
+                let active_tag = self.tag_filter.clone();
                 let me2 = me.clone();
                 let dragging = cx.has_active_drag();
+                let reorderable = !self.reordering_disabled();
                 let list = virtual_list(
                     "sb-list",
                     rows.len(),
@@ -2664,7 +3312,9 @@ impl Render for Sidebar {
                                     focused,
                                     hint.as_ref(),
                                     dragging,
+                                    reorderable,
                                     row_dot(info, &index, &labels, &profile_env, &p),
+                                    active_tag.as_deref(),
                                     p,
                                     &me2,
                                 ))
@@ -2703,6 +3353,7 @@ impl Render for Sidebar {
 
         let mut root = div()
             .id("sidebar")
+            .debug_selector(|| "sidebar".to_string())
             .size_full()
             .flex()
             .flex_col()
@@ -2717,6 +3368,7 @@ impl Render for Sidebar {
                 }
             }))
             .child(header)
+            .children(filter_strip)
             .child({
                 let mut b = div()
                     .id("sb-body")
@@ -2738,6 +3390,9 @@ impl Render for Sidebar {
         }
         if let Some(r) = self.render_recents(p, cx) {
             root = root.child(r);
+        }
+        if let Some(s) = self.render_ssh_config(p, cx) {
+            root = root.child(s);
         }
         if let Some((m, _, _)) = &self.menu {
             m.update(cx, |m, _| m.set_palette(p));
@@ -3682,6 +4337,390 @@ mod tests {
             26.0 + 3.0 * 38.0
         );
     }
+
+    #[test]
+    fn ssh_config_discovery_filters_existing_bookmarks() {
+        let mut index = HashMap::new();
+        index.insert(
+            "b1".to_string(),
+            NodeInfo::Bookmark(BookmarkSummary {
+                id: "b1".into(),
+                title: "prod-web".into(),
+                group_id: None,
+                kind: "ssh".into(),
+                host: "10.0.0.1".into(),
+                username: "deploy".into(),
+                tags: vec![],
+                color: None,
+                env_label: None,
+                profile_id: None,
+                sort_order: 0,
+                last_used_at: None,
+                use_count: 0,
+            }),
+        );
+        let mk =
+            |alias: &str, hostname: &str, user: Option<&str>| nekoterm_core::ssh::HostSummary {
+                alias: alias.into(),
+                hostname: hostname.into(),
+                user: user.map(str::to_string),
+                port: 22,
+                identity_files: vec![],
+                proxy_jump: None,
+                proxy_command: None,
+                jumps: vec![],
+                forward_x11: false,
+                forward_x11_trusted: false,
+                source: std::path::PathBuf::from("config"),
+                line: 1,
+            };
+        let hosts = vec![
+            mk("prod-web", "10.0.0.1", Some("deploy")),
+            mk("staging", "10.0.0.2", Some("ops")),
+        ];
+        let filtered = unbookmarked_from_index(&hosts, &index);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].alias, "staging");
+    }
+
+    #[test]
+    fn row_tags_sanitizes_deduplicates_and_caps() {
+        let (chips, extra) = row_tags(&[
+            "  prod\u{202e}\n ".into(),
+            "eu-west".into(),
+            "EU-WEST".into(),
+            "critical".into(),
+            "   ".into(),
+        ]);
+        assert_eq!(
+            chips,
+            vec![
+                ("prod\u{202e}".to_string(), "prod".to_string()),
+                ("eu-west".to_string(), "eu-west".to_string()),
+            ]
+        );
+        assert_eq!(extra, 1);
+    }
+
+    #[test]
+    fn combined_filter_intersects_protocol_tag_and_text_search() {
+        let mut b1 = bm("b1", None, 10, Some(100));
+        b1.kind = "ssh".into();
+        b1.tags = vec!["prod".into(), "web".into()];
+
+        let mut b2 = bm("b2", None, 20, Some(200));
+        b2.kind = "telnet".into();
+        b2.tags = vec!["prod".into()];
+
+        let mut b3 = bm("b3", None, 30, None);
+        b3.kind = "local".into();
+        b3.tags = vec!["dev".into()];
+
+        let tree = build_tree(vec![grp("g1", None, 0)], vec![b1, b2, b3]);
+        let (_, index) = build_nodes(tree);
+
+        // No filters active => None (keeps all groups visible).
+        assert_eq!(
+            combined_filter(&index, None, ProtocolFilter::All, None),
+            None
+        );
+
+        // Protocol filter only.
+        let ssh_only = combined_filter(&index, None, ProtocolFilter::Ssh, None).unwrap();
+        assert_eq!(ssh_only, HashSet::from(["b1".to_string()]));
+
+        // Case-insensitive tag filter only.
+        let prod = combined_filter(&index, None, ProtocolFilter::All, Some("PROD")).unwrap();
+        assert_eq!(prod, HashSet::from(["b1".to_string(), "b2".to_string()]));
+
+        // Intersected with text hits and protocol.
+        let text_hits = HashSet::from(["b1".to_string(), "b2".to_string(), "b3".to_string()]);
+        let both = combined_filter(
+            &index,
+            Some(&text_hits),
+            ProtocolFilter::Telnet,
+            Some("prod"),
+        )
+        .unwrap();
+        assert_eq!(both, HashSet::from(["b2".to_string()]));
+    }
+
+    #[test]
+    fn sort_tree_nodes_orders_without_mutating_stored_sort_order() {
+        let g_z = grp("gz", None, 0);
+        let g_a = grp("ga", None, 1);
+
+        let mut bm_c = bm("c", Some("ga"), 0, Some(50));
+        bm_c.title = "Charlie".into();
+        let mut bm_a = bm("a", Some("ga"), 1, Some(300));
+        bm_a.title = "alpha".into();
+        let mut bm_b = bm("b", None, 0, Some(150));
+        bm_b.title = "Bravo".into();
+        let mut bm_d = bm("d", None, 1, None);
+        bm_d.title = "Delta".into();
+
+        let tree = build_tree(vec![g_z, g_a], vec![bm_c, bm_a, bm_b, bm_d]);
+        let (nodes, index) = build_nodes(tree);
+
+        // Manual preserves input/sort_order order verbatim.
+        let manual = sort_tree_nodes(&nodes, &index, SortMode::Manual);
+        assert_eq!(
+            manual.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["gz", "ga", "b", "d"]
+        );
+
+        // Name sorts groups alphabetically before bookmarks alphabetically (recursively).
+        let by_name = sort_tree_nodes(&nodes, &index, SortMode::Name);
+        assert_eq!(
+            by_name.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["ga", "gz", "b", "d"]
+        );
+        let ga_children: Vec<&str> = by_name[0].children.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(ga_children, vec!["a", "c"]);
+
+        // Recent orders most recently used first, None last.
+        let by_recent = sort_tree_nodes(&nodes, &index, SortMode::Recent);
+        assert_eq!(
+            by_recent.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+            vec!["gz", "ga", "b", "d"]
+        );
+        let ga_recent: Vec<&str> = by_recent[1]
+            .children
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(ga_recent, vec!["a", "c"]);
+
+        // Stored sort_order in index is completely untouched.
+        let order_of = |k: &str| match index.get(k) {
+            Some(NodeInfo::Bookmark(b)) => b.sort_order,
+            _ => -1,
+        };
+        assert_eq!(
+            (order_of("c"), order_of("a"), order_of("b"), order_of("d")),
+            (0, 1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn row_tags_handles_long_and_unicode_case_tags_consistently() {
+        let long = "production-us-east-1-cluster".to_string();
+        let (chips, extra) = row_tags(&[long.clone(), "Übung".into(), "übung".into()]);
+        assert_eq!(extra, 0);
+        assert_eq!(
+            chips.len(),
+            2,
+            "Unicode case variants deduplicate: {chips:?}"
+        );
+        assert_eq!(chips[0].0, long);
+        assert!(chips[0].1.chars().count() <= 20);
+        assert_ne!(chips[0].0, chips[0].1);
+        assert_eq!(chips[1].0, "übung");
+
+        let mut b1 = bm("b1", None, 0, None);
+        b1.tags = vec![long];
+        let mut b2 = bm("b2", None, 1, None);
+        b2.tags = vec!["Übung".into()];
+        assert!(bookmark_matches(
+            &b1,
+            ProtocolFilter::All,
+            Some(&chips[0].0)
+        ));
+        assert!(bookmark_matches(
+            &b2,
+            ProtocolFilter::All,
+            Some(&chips[1].0)
+        ));
+        assert!(bookmark_matches(&b2, ProtocolFilter::All, Some("ÜBUNG")));
+    }
+
+    #[test]
+    fn empty_sidebar_with_sort_name_still_shows_welcome() {
+        assert_eq!(body_kind(true, true, true), BodyKind::Welcome);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_filter_toggle_welcome_tags_and_dnd_guards(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut b1 = nekoterm_store::Bookmark::ssh("alpha", "10.0.0.1", "ops");
+        b1.tags = vec!["production-us-east-1-cluster".into(), "Übung".into()];
+        let b1_id = store.create_bookmark(b1).unwrap().id;
+        let mut b2 = nekoterm_store::Bookmark::ssh("beta", "10.0.0.2", "ops");
+        b2.tags = vec!["übung".into()];
+        let b2_id = store.create_bookmark(b2).unwrap().id;
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        vcx.run_until_parked();
+
+        // Toggling filter bar while SortMode::Name is active cleanly shows/hides without
+        // inverting invisibly, and has_active_filter stays false for sort-only mode.
+        sb.update(vcx, |s, cx| {
+            s.set_sort_mode(SortMode::Name, cx);
+            assert!(!s.has_active_filter());
+            assert!(s.reordering_disabled());
+            assert!(!s.show_filter_bar());
+            s.toggle_filter_bar(cx);
+            assert!(s.show_filter_bar());
+            s.toggle_filter_bar(cx);
+            assert!(!s.show_filter_bar());
+        });
+
+        // Empty nodes + SortMode::Name still computes BodyKind::Welcome.
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(
+                body_kind(true, true, s.query.is_empty() && !s.has_active_filter()),
+                BodyKind::Welcome
+            );
+        });
+
+        // Long tag & Unicode case-variant filtering via toggle_tag_filter.
+        sb.update(vcx, |s, cx| {
+            s.toggle_tag_filter("production-us-east-1-cluster".into(), cx);
+        });
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+                vec![b1_id.as_str()]
+            );
+            assert!(s.show_filter_bar());
+        });
+        // Clicking filter toggle while filter bar is shown solely by active filter clears it & hides.
+        sb.update(vcx, |s, cx| {
+            assert!(!s.filter_bar_open);
+            s.toggle_filter_bar(cx);
+            assert!(!s.show_filter_bar());
+            assert!(!s.has_active_filter());
+            s.toggle_tag_filter("übung".into(), cx);
+        });
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 2, "both Übung and übung match");
+        });
+
+        // dropped() is a no-op when SortMode != Manual or any filter is active, even with stale hint.
+        sb.update(vcx, |s, cx| {
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.dropped(
+                &DragPayload {
+                    key: b1_id.clone(),
+                    label: "alpha".into(),
+                },
+                cx,
+            );
+            assert!(s.hint.is_none(), "stale hint cleared");
+            s.clear_filters(cx);
+            assert!(!s.reordering_disabled());
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.set_sort_mode(SortMode::Name, cx);
+            assert!(s.hint.is_none(), "rebuild clears stale hint");
+            s.hint = Some(DropHint {
+                index: 1,
+                zone: Zone::After,
+                target: DropTarget {
+                    parent: None,
+                    before: Some(b2_id.clone()),
+                },
+            });
+            s.dropped(
+                &DragPayload {
+                    key: b1_id.clone(),
+                    label: "alpha".into(),
+                },
+                cx,
+            );
+            assert!(s.hint.is_none());
+        });
+        vcx.run_until_parked();
+        let tree = store.tree().unwrap();
+        assert_eq!(tree.bookmarks[0].id, b1_id);
+        assert_eq!(tree.bookmarks[1].id, b2_id);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_header_fits_at_min_and_default_widths(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let services = crate::app::Services::new(store);
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (_sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        for width in [180.0f32, 260.0f32] {
+            vcx.simulate_resize(gpui::size(px(width), px(480.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let sb_bounds = vcx.debug_bounds("sidebar").expect("sidebar debug bounds");
+            let mut prev_right: Option<Pixels> = None;
+            for id in [
+                "sb-filter-toggle",
+                "sb-quick-connect",
+                "sb-new-bookmark",
+                "sb-new-group",
+            ] {
+                let b = vcx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("{id} missing at width {width}"));
+                assert!(
+                    b.size.width > px(0.0) && b.size.height > px(0.0),
+                    "{id} zero-sized at {width}: {b:?}"
+                );
+                assert!(
+                    b.left() >= sb_bounds.left() - px(0.5)
+                        && b.right() <= sb_bounds.right() + px(0.5),
+                    "{id} clipped outside sidebar {sb_bounds:?} at {width}: {b:?}"
+                );
+                if let Some(pr) = prev_right {
+                    assert!(
+                        b.left() >= pr - px(0.5),
+                        "{id} overlaps previous button at {width}: prev_right={pr:?} cur={b:?}"
+                    );
+                }
+                prev_right = Some(b.right());
+            }
+            assert!(
+                vcx.debug_bounds("sb-sort-mode").is_none(),
+                "redundant sb-sort-mode button should be removed"
+            );
+        }
+    }
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
@@ -3723,9 +4762,29 @@ pub(crate) fn next_age_tick(
         .min()
 }
 
+fn quick_connect_empty_tip(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!(
+            "Tip: Quick connect ({k}) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."
+        ),
+        None => "Tip: Quick connect reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace.".to_string(),
+    }
+}
+
+fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!(
+            "Nothing yet. Bookmarks you open and connections made with Quick connect ({k}) appear here, unless you tick Private."
+        ),
+        None => "Nothing yet. Bookmarks you open and connections made with Quick connect appear here, unless you tick Private.".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod files_tip_tests {
-    use super::{files_tip, next_age_tick};
+    use super::{
+        files_tip, next_age_tick, quick_connect_empty_tip, quick_connect_recent_empty_text,
+    };
     use std::time::Duration;
 
     #[test]
@@ -3794,5 +4853,85 @@ mod files_tip_tests {
             Some(Duration::from_millis(i64::MAX as u64))
         );
         assert!(next_age_tick(i64::MAX, [i64::MIN]).is_some());
+    }
+
+    #[test]
+    fn quick_connect_hints_and_tooltip_use_custom_keybindings() {
+        let mut o = std::collections::BTreeMap::new();
+        o.insert("quick_connect".to_string(), "ctrl-alt-q".to_string());
+        let km = crate::actions::Keymap::from_overrides(&o);
+        let tip = crate::discover::action_tip(
+            &km,
+            "Quick connect",
+            &crate::actions::Action::QuickConnect,
+        );
+        assert_eq!(tip, "Quick connect (Ctrl+Alt+Q)");
+        let key = km.label(&crate::actions::Action::QuickConnect);
+        assert!(quick_connect_empty_tip(key.as_deref()).contains("(Ctrl+Alt+Q)"));
+        assert!(!quick_connect_empty_tip(key.as_deref()).contains("Ctrl+Shift+N"));
+        assert!(quick_connect_recent_empty_text(key.as_deref()).contains("(Ctrl+Alt+Q)"));
+        assert!(!quick_connect_recent_empty_text(key.as_deref()).contains("Ctrl+Shift+N"));
+
+        o.insert("quick_connect".to_string(), String::new());
+        let unbound = crate::actions::Keymap::from_overrides(&o);
+        assert_eq!(
+            crate::discover::action_tip(
+                &unbound,
+                "Quick connect",
+                &crate::actions::Action::QuickConnect
+            ),
+            "Quick connect"
+        );
+        assert!(!quick_connect_empty_tip(None).contains('('));
+        assert!(!quick_connect_recent_empty_text(None).contains('('));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn sidebar_import_one_opens_import_dialog_with_preselect(cx: &mut TestAppContext) {
+        let emitted: std::rc::Rc<std::cell::RefCell<Vec<AppRequest>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let emitted_cb = emitted.clone();
+
+        let (sb, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Sidebar::new);
+        vcx.update(|_w, cx| {
+            cx.subscribe(&sb, move |_s, req: &AppRequest, _cx| {
+                emitted_cb.borrow_mut().push(req.clone());
+            })
+            .detach();
+        });
+
+        let host = nekoterm_core::ssh::HostSummary {
+            alias: "bastion-tun".into(),
+            hostname: "10.0.0.1".into(),
+            user: Some("ops".into()),
+            port: 22,
+            identity_files: vec![],
+            proxy_jump: None,
+            proxy_command: Some("nc %h %p".into()),
+            jumps: vec![],
+            forward_x11: false,
+            forward_x11_trusted: false,
+            source: std::path::PathBuf::from("config"),
+            line: 1,
+        };
+        sb.update_in(vcx, |s, window, cx| {
+            s.menu_chosen("ssh_import_one", MenuTarget::SshConfig(host), window, cx);
+        });
+        vcx.run_until_parked();
+
+        let reqs = emitted.borrow();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(
+            &reqs[0],
+            AppRequest::Open(DialogKind::SshConfigImport {
+                preselect: Some(alias)
+            }) if alias == "bastion-tun"
+        ));
     }
 }

@@ -21,10 +21,15 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermDamage};
 use alacritty_terminal::vte::ansi::CursorShape;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// Zero-width characters kept per cell. A hostile stream can attach any number
 /// to one cell; more than this is never useful.
 const MAX_ZEROWIDTH_PER_CELL: usize = 8;
+/// Most distinct OSC 8 hyperlink URIs kept per row.
+const MAX_LINKS_PER_ROW: usize = 64;
+/// Longest OSC 8 hyperlink URI kept per cell (matches `term_menu::URL_MAX`).
+const MAX_LINK_URI_BYTES: usize = 2048;
 
 /// One row of the visible grid.
 #[derive(Default, Clone)]
@@ -32,8 +37,53 @@ pub struct RowView {
     pub cells: Vec<CellView>,
     /// Zero-width characters of this row's cells (see [`CellView::zerowidth`]).
     pub zw: Vec<char>,
+    /// Deduplicated OSC 8 hyperlink URIs referenced by [`CellView::link`] (1-based).
+    pub links: Vec<Arc<str>>,
+    /// Whether this row soft-wrapped onto the following row (`Flags::WRAPLINE`).
+    pub wrapped: bool,
     /// Bumped each time the row is copied again from the emulator.
     pub generation: u64,
+}
+
+impl RowView {
+    /// OSC 8 hyperlink URI attached to cell `col`, if any.
+    pub fn hyperlink(&self, col: usize) -> Option<&str> {
+        let cell = self.cells.get(col)?;
+        let idx = if cell.link != 0 {
+            cell.link
+        } else if cell.width == 0 && col > 0 {
+            self.cells.get(col - 1)?.link
+        } else {
+            0
+        };
+        if idx == 0 {
+            None
+        } else {
+            self.links.get(idx as usize - 1).map(|s| &**s)
+        }
+    }
+}
+
+impl crate::term_menu::LinkRowSource for RowView {
+    fn cols(&self) -> usize {
+        self.cells.len()
+    }
+
+    fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    fn cell_char(&self, col: usize) -> char {
+        match self.cells.get(col) {
+            Some(c) if c.width == 0 => '\0',
+            Some(c) => c.ch,
+            None => ' ',
+        }
+    }
+
+    fn cell_hyperlink(&self, col: usize) -> Option<&str> {
+        self.hyperlink(col)
+    }
 }
 
 /// Where the cursor is and what it looks like, in viewport coordinates.
@@ -44,6 +94,8 @@ pub struct CursorView {
     /// 2 when the cursor sits on a wide character (leading cell and spacer), else 1.
     pub cols: usize,
     pub shape: CursorShape,
+    /// Whether the emulator wants the cursor to blink (DECSCUSR / DEC mode 12).
+    pub blinking: bool,
 }
 
 /// How much work the last [`Snapshot::update`] did.
@@ -61,6 +113,7 @@ pub struct Snapshot {
     pub cursor: Option<CursorView>,
     pub selection: Option<SelectionRange>,
     pub display_offset: usize,
+    pub history_size: usize,
     pub first_stable_row: i64,
     grid_epoch: u64,
     dirty: Vec<bool>,
@@ -160,6 +213,23 @@ fn blank(theme: &Theme) -> CellView {
     )
 }
 
+fn intern_row_link(links: &mut Vec<Arc<str>>, uri: &str) -> u16 {
+    if uri.is_empty() || uri.len() > MAX_LINK_URI_BYTES {
+        return 0;
+    }
+    if links.last().is_some_and(|s| &**s == uri) {
+        return links.len() as u16;
+    }
+    if let Some(pos) = links.iter().position(|s| &**s == uri) {
+        return (pos + 1) as u16;
+    }
+    if links.len() >= MAX_LINKS_PER_ROW {
+        return 0;
+    }
+    links.push(Arc::from(uri));
+    links.len() as u16
+}
+
 impl Snapshot {
     /// Update only the selection range without touching rows or resetting damage.
     pub fn sync_selection<T>(&mut self, term: &Term<T>) {
@@ -254,9 +324,11 @@ impl Snapshot {
         }
         self.cols = cols;
         self.display_offset = offset;
+        self.history_size = term.grid().history_size();
         self.first_stable_row = first_stable_row;
         self.grid_epoch = grid_epoch;
 
+        let cursor_blinking = term.cursor_style().blinking;
         let any_dirty = self.dirty.iter().any(|&d| d);
         let mut contrast = (theme.min_contrast > 1.0 && any_dirty)
             .then(|| crate::readable::ContrastCache::new(theme.min_contrast));
@@ -277,7 +349,11 @@ impl Snapshot {
             row.generation = self.next_generation;
             row.cells.clear();
             row.zw.clear();
-            let n = cols.min(term.grid().columns());
+            row.links.clear();
+            let grid_cols = term.grid().columns();
+            row.wrapped =
+                grid_cols > 0 && src[Column(grid_cols - 1)].flags.contains(Flags::WRAPLINE);
+            let n = cols.min(grid_cols);
             for c in 0..n {
                 let cell = &src[Column(c)];
                 let mut v = cell_view(cell, theme, colors, contrast.as_mut());
@@ -286,6 +362,9 @@ impl Snapshot {
                     let take = zw.len().min(MAX_ZEROWIDTH_PER_CELL);
                     v.zw_len = take as u8;
                     row.zw.extend_from_slice(&zw[..take]);
+                }
+                if let Some(hl) = cell.hyperlink() {
+                    v.link = intern_row_link(&mut row.links, hl.uri());
                 }
                 row.cells.push(v);
             }
@@ -311,6 +390,7 @@ impl Snapshot {
                 col,
                 cols: width,
                 shape,
+                blinking: cursor_blinking,
             });
         }
         Refreshed {
@@ -824,5 +904,59 @@ mod tests {
             .update_incremental(&mut r.term, &r.theme, 12, 6, false);
         assert!(u_clear.full);
         assert_eq!(u_clear.rows, 6);
+    }
+
+    #[test]
+    fn osc8_hyperlinks_are_extracted_deduplicated_and_capped() {
+        let mut r = Rig::new(30, 4);
+        r.feed("go \x1b]8;;https://example.com/a\x07link\x1b]8;;\x07 end");
+        r.update();
+        let row = &r.snap.rows[0];
+        assert_eq!(row.hyperlink(2), None);
+        for col in 3..=6 {
+            assert_eq!(row.hyperlink(col), Some("https://example.com/a"));
+        }
+        assert_eq!(row.hyperlink(7), None);
+        // Contiguous cells share a single interned URI entry in the row.
+        assert_eq!(row.links.len(), 1);
+
+        // Overlong URIs are safely dropped instead of bloating memory.
+        let mut r2 = Rig::new(20, 2);
+        let huge = format!(
+            "https://example.com/{}",
+            "x".repeat(MAX_LINK_URI_BYTES + 10)
+        );
+        r2.feed(&format!("\x1b]8;;{huge}\x07big\x1b]8;;\x07"));
+        r2.update();
+        assert_eq!(r2.snap.rows[0].hyperlink(0), None);
+        assert!(r2.snap.rows[0].links.is_empty());
+    }
+
+    #[test]
+    fn snapshot_tracks_wrapline_history_size_and_cursor_blinking() {
+        let mut r = Rig::new(10, 3);
+        r.feed("0123456789abc\r\n");
+        r.update();
+        assert!(r.snap.rows[0].wrapped, "row 0 soft-wrapped onto row 1");
+        assert!(!r.snap.rows[1].wrapped, "row 1 ended with CR LF");
+        assert_eq!(r.snap.history_size, 0);
+
+        for i in 0..10 {
+            r.feed(&format!("line{i}\r\n"));
+        }
+        r.update();
+        assert!(r.snap.history_size > 0);
+
+        // DECSCUSR 5 = blinking beam, DECSCUSR 6 = steady beam.
+        r.feed("\x1b[5 q");
+        r.update();
+        let c = r.snap.cursor.expect("cursor");
+        assert_eq!(c.shape, CursorShape::Beam);
+        assert!(c.blinking);
+        r.feed("\x1b[6 q");
+        r.update();
+        let c = r.snap.cursor.expect("cursor");
+        assert_eq!(c.shape, CursorShape::Beam);
+        assert!(!c.blinking);
     }
 }

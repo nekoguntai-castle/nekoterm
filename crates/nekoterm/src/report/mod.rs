@@ -29,6 +29,7 @@ pub const SETTINGS: &[&str] = &[
     "ui.window_opacity",
     "ui.window_backdrop",
     "ui.right_click",
+    "ui.bell",
     "ui.shell_new_in_cwd",
     "update_channel",
     "check_updates",

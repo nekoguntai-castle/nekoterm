@@ -224,6 +224,10 @@ impl Select {
         self.placeholder = p.into();
     }
 
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     pub fn set_disabled(&mut self, d: bool, cx: &mut Context<Self>) {
         self.disabled = d;
         if d {

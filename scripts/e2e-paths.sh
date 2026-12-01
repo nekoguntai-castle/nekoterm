@@ -89,17 +89,17 @@ click 159 327; shot 05-settings-secrets
 key Escape 0.8
 
 # --- 2. keybinding capture
-key ctrl+comma 1.0; click 173 257
-click 762 179 0.4; shot 06-capturing
+key ctrl+comma 1.0; click 173 292
+click 756 288 0.4; shot 06-capturing
 key ctrl+shift+w 0.6; shot 07-conflict
-click 514 202; shot 08-kept-old-binding
-click 762 179 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
-click 320 221; shot 10-bound-anyway
-click 835 205; shot 11-reset-restores-default
-$XI move $((WX+560)) $((WY+400)); $XI wheel down 6; sleep 0.6; shot 12-scrolled-to-settings-row
-click 762 194 0.4; key BackSpace 0.8; shot 13-cannot-unbind-settings
-$XI move $((WX+560)) $((WY+400)); $XI wheel down 6; sleep 0.6
-click 762 230 0.4; key BackSpace 0.8; shot 14-cannot-unbind-palette
+click 577 223; shot 08-kept-old-binding
+click 756 288 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
+click 327 242; shot 10-bound-anyway
+click 833 313; shot 11-reset-restores-default
+$XI move $((WX+560)) $((WY+400)); $XI wheel down 60; sleep 0.6; shot 12-scrolled-to-settings-row
+click 756 232 0.4; key BackSpace 0.8; shot 13-cannot-unbind-settings
+$XI move $((WX+560)) $((WY+400)); $XI wheel down 60; sleep 0.6
+click 756 267 0.4; key BackSpace 0.8; shot 14-cannot-unbind-palette
 key Escape 0.8
 shot 15-settings-closed
 
@@ -112,7 +112,7 @@ key ctrl+shift+n 1.0
 shot 17-quick-connect-suggestions
 $XI type "tes"; sleep 0.5
 shot 18-suggestions-filtered
-click 925 51 1.2
+click 887 52 1.2
 shot 19-save-as-bookmark-prefilled-editor
 key Escape 1.0
 shot 20-editor-closed

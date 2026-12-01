@@ -40,6 +40,8 @@ pub struct CellView {
     /// variation selectors): `zw_len` chars starting at `zw_start` in the row's pool.
     pub zw_start: u32,
     pub zw_len: u8,
+    /// 1-based index into `RowView::links` when this cell carries an OSC 8 hyperlink; 0 = none.
+    pub link: u16,
 }
 
 impl CellView {
@@ -52,6 +54,7 @@ impl CellView {
             bg,
             zw_start: 0,
             zw_len: 0,
+            link: 0,
         }
     }
 

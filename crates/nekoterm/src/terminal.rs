@@ -3,7 +3,7 @@
 //! term lock briefly (to snapshot the visible grid, resize, scroll or change
 //! the selection); all byte parsing happens on the parser thread.
 
-use crate::session::{Connected, Session, SessionEnd, SessionEvent};
+use crate::session::{Connected, InbandMsg, Session, SessionEnd, SessionEvent};
 use crate::theme::Theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -62,6 +62,12 @@ impl Notifier {
     }
 }
 
+/// An in-band transfer event or collision question queued for the UI thread, in causal order.
+pub enum SharedInband {
+    Msg(InbandMsg),
+    Ask(nekoterm_core::inband::AskRequest),
+}
+
 /// State the parser thread shares with the UI.
 pub struct Shared {
     /// Change signal to the UI (see [`Notifier`]).
@@ -91,6 +97,10 @@ pub struct Shared {
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
+    /// In-band transfer events and collision questions waiting for the UI thread, in causal order.
+    pub inband_queue: Mutex<std::collections::VecDeque<SharedInband>>,
+    /// True once `Terminal` has dropped so late `on_ask` callbacks answer `Skip`.
+    inband_closed: AtomicBool,
     /// The active session log and which trouble notices have already been shown for it. Kept
     /// together under one mutex so `attach_log`/`detach_log` and `tell_log_trouble` are atomic.
     log: Mutex<Option<ActiveLog>>,
@@ -102,6 +112,8 @@ pub struct Shared {
     gate: crate::streams::gate::InputGate,
     /// True once the current log has stopped on an error and its notice was recorded.
     log_stopped: AtomicBool,
+    /// Monotonic counter bumped whenever the emulator emits `TermEvent::Bell`.
+    pub bell_seq: AtomicU64,
     cols: AtomicU16,
     rows: AtomicU16,
     /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
@@ -157,11 +169,14 @@ impl Shared {
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
+            inband_queue: Mutex::new(std::collections::VecDeque::new()),
+            inband_closed: AtomicBool::new(false),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
             gate: Default::default(),
             log_stopped: AtomicBool::new(false),
+            bell_seq: AtomicU64::new(0),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             activity: AtomicBool::new(false),
@@ -211,6 +226,11 @@ impl Shared {
         self.has_selection
             .store(term.selection.is_some(), Ordering::Relaxed);
         self.selection_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(wake: UnboundedSender<()>) -> Shared {
+        Shared::new(80, 24, wake)
     }
 
     /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
@@ -341,6 +361,39 @@ impl Shared {
         self.stream_dirty.store(true, Ordering::SeqCst);
         self.notify.mark();
     }
+
+    /// Queue a file-collision question from `DirSink::on_ask` and wake the UI.
+    pub fn push_inband_ask(&self, req: nekoterm_core::inband::AskRequest) {
+        if self.inband_closed.load(Ordering::SeqCst) {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+            return;
+        }
+        lock(&self.inband_queue).push_back(SharedInband::Ask(req));
+        if self.inband_closed.load(Ordering::SeqCst) {
+            self.skip_pending_inband_asks();
+            return;
+        }
+        self.notify.mark();
+    }
+
+    /// Answer any queued collision questions with `Skip` while preserving queued transfer events.
+    pub fn skip_pending_inband_asks(&self) {
+        let mut asks = Vec::new();
+        {
+            let mut q = lock(&self.inband_queue);
+            let mut kept = std::collections::VecDeque::with_capacity(q.len());
+            for item in q.drain(..) {
+                match item {
+                    SharedInband::Ask(req) => asks.push(req),
+                    msg @ SharedInband::Msg(_) => kept.push_back(msg),
+                }
+            }
+            *q = kept;
+        }
+        for req in asks {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+        }
+    }
 }
 
 /// Receives events from the emulator (called on the parser thread).
@@ -388,10 +441,13 @@ impl EventListener for Listener {
             }
             TermEvent::Bell => {
                 self.shared.bell.store(true, Ordering::SeqCst);
+                self.shared.bell_seq.fetch_add(1, Ordering::SeqCst);
                 self.mark_dirty();
             }
-            // Clipboard access from the shell (OSC 52), cursor blink and
-            // mouse-cursor hints are not acted on yet.
+            TermEvent::CursorBlinkingChange => {
+                self.mark_dirty();
+            }
+            // Clipboard access from the shell (OSC 52) and mouse-cursor hints are not acted on yet.
             _ => {}
         }
     }
@@ -442,6 +498,7 @@ pub struct Terminal {
 pub struct EmuOptions {
     pub scrollback_lines: usize,
     pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
 }
 
 impl Default for EmuOptions {
@@ -449,6 +506,7 @@ impl Default for EmuOptions {
         EmuOptions {
             scrollback_lines: SCROLLBACK_LINES,
             cursor_shape: CursorShape::Block,
+            cursor_blink: false,
         }
     }
 }
@@ -460,7 +518,7 @@ impl EmuOptions {
             scrolling_history: self.scrollback_lines.min(1_000_000),
             default_cursor_style: CursorStyle {
                 shape: self.cursor_shape,
-                blinking: false,
+                blinking: self.cursor_blink,
             },
             ..Config::default()
         }
@@ -684,6 +742,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.shared.inband_closed.store(true, Ordering::SeqCst);
+        self.shared.skip_pending_inband_asks();
         self.session.close();
     }
 }
@@ -809,6 +869,11 @@ fn take_event(
         SessionEvent::State(sc) => {
             lock(&shared.stream).apply(&sc);
             shared.stream_dirty.store(true, Ordering::SeqCst);
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::Inband(msg) => {
+            lock(&shared.inband_queue).push_back(SharedInband::Msg(msg));
             shared.notify.mark();
             0
         }
@@ -2091,5 +2156,47 @@ mod tests {
         r.send("\x1b[?1l");
         settle(&mut r);
         assert!(!r.term.mode().contains(TermMode::APP_CURSOR));
+    }
+
+    #[test]
+    fn bell_event_increments_counter_and_wakes_ui() {
+        let mut r = rig();
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 0);
+        r.send("\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 1);
+        r.send("hi\x07\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn decscusr_overrides_cursor_shape_and_resets_to_default() {
+        let mut r = rig();
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
+        // DECSCUSR 6 = steady beam
+        r.send("\x1b[6 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Beam,
+                blinking: false
+            }
+        );
+        // DECSCUSR 3 = blinking underline
+        r.send("\x1b[3 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Underline,
+                blinking: true
+            }
+        );
+        // DECSCUSR 0 = reset to user default
+        r.send("\x1b[0 q");
+        settle(&mut r);
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
     }
 }
