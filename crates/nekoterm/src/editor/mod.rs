@@ -2458,6 +2458,18 @@ impl BookmarkEditor {
                 );
             }
         }
+        c = c.child(form_row(
+            "Agent forwarding",
+            Some(crate::agent_fwd::EDITOR_NOTE.into()),
+            self.check(
+                "agent-forwarding".into(),
+                "Forward local SSH agent keys to this host",
+                m.agent_forwarding,
+                cx,
+                |m, v| m.agent_forwarding = v,
+            ),
+            &p,
+        ));
         c = c.child(self.row("Terminal type", "term", None));
         c = c.child(section_title("Startup", &p));
         c = c.child(self.row(

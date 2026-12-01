@@ -81,6 +81,11 @@ pub fn open(
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::X11Trust, prev, window, cx);
         }
+        DialogKind::AgentFwdTrust(spec) => {
+            let d =
+                cx.new(|cx| crate::agent_fwd_dialog::AgentFwdTrustDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx);
+        }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);

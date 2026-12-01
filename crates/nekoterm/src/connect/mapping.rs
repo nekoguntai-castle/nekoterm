@@ -260,6 +260,9 @@ pub struct ConnectPlan {
     /// stays off in the plan: the tab switches it on at connect time, when it knows whether
     /// there is a local display, and decides trusted or restricted once the host key is known.
     pub x11: crate::x11::Plan,
+    /// SSH agent forwarding this connection asks for and where that came from. `options.forward_agent`
+    /// stays off in the plan: the tab checks endpoint availability and host-key consent first.
+    pub agent_forwarding: crate::agent_fwd::Plan,
 }
 
 impl ConnectPlan {
@@ -775,6 +778,8 @@ pub fn plan_from_bookmark(
     // once the host key is known.
     let x11_plan = crate::x11::Plan::for_bookmark(s.x11);
     force_x11_off(&mut opts);
+    let agent_fwd_plan = crate::agent_fwd::Plan::for_bookmark(s.agent_forwarding);
+    force_agent_forward_off(&mut opts);
     let config_jumps = std::mem::take(&mut opts.jumps);
     let config_proxy = opts.proxy.take();
     opts.target = Endpoint::default();
@@ -932,6 +937,7 @@ pub fn plan_from_bookmark(
         hops: hop_refs,
         proxy_owner,
         x11: x11_plan,
+        agent_forwarding: agent_fwd_plan,
     })
 }
 
@@ -987,6 +993,12 @@ pub fn forward_failures(infos: &[ForwardInfo]) -> Vec<String> {
 pub fn force_x11_off(opts: &mut ConnectOptions) {
     opts.forward_x11 = false;
     opts.forward_x11_trusted = false;
+}
+
+/// Plans and resolved options leave with SSH agent forwarding off whatever ssh_config says:
+/// whether it is requested is decided by the tab (`crate::agent_fwd`) after host-key consent.
+pub fn force_agent_forward_off(opts: &mut ConnectOptions) {
+    opts.forward_agent = false;
 }
 
 #[cfg(test)]
@@ -1694,6 +1706,50 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(p.x11, crate::x11::Plan::for_bookmark(X11Mode::Off));
+    }
+
+    #[test]
+    fn an_off_bookmark_never_forwards_agent_whatever_ssh_config_says() {
+        for text in [
+            "Host *\n  ForwardAgent yes\n",
+            "Host prod\n  ForwardAgent yes\n",
+        ] {
+            let c = cfg(text);
+            assert!(
+                c.resolve("prod", None, None)
+                    .expect("ok")
+                    .options
+                    .forward_agent
+            );
+            let d = PlanDefaults::from_config(&c);
+            for host in ["web.example", "prod"] {
+                let p = plan_from_bookmark(&ssh("t", host, "me"), &none, &d).expect("plan");
+                assert!(!p.options.forward_agent, "{host} {text}");
+                assert_eq!(
+                    p.agent_forwarding,
+                    crate::agent_fwd::Plan::for_bookmark(false),
+                    "{host} {text}"
+                );
+                assert_eq!(
+                    crate::agent_fwd::decide(
+                        p.agent_forwarding.enabled,
+                        true,
+                        &[],
+                        Some("SHA256:k")
+                    ),
+                    crate::agent_fwd::Decision::Off
+                );
+
+                let mut own = ssh("t", host, "me");
+                s_mut(&mut own).agent_forwarding = true;
+                let p = plan_from_bookmark(&own, &none, &d).expect("plan");
+                assert_eq!(
+                    p.agent_forwarding,
+                    crate::agent_fwd::Plan::for_bookmark(true)
+                );
+                assert!(!p.options.forward_agent);
+            }
+        }
     }
 
     #[test]

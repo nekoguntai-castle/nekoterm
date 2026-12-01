@@ -712,6 +712,23 @@ pub(super) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn s
     Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
 }
 
+#[cfg(feature = "ssh")]
+pub(super) async fn connect_agent_stream(
+    endpoint: &super::AgentEndpoint,
+) -> std::io::Result<Box<dyn super::LocalIo>> {
+    match endpoint {
+        super::AgentEndpoint::UnixSocket(path) => {
+            Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+        }
+        super::AgentEndpoint::NamedPipe(_) | super::AgentEndpoint::Pageant => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this SSH agent endpoint is not supported on Unix",
+            ))
+        }
+    }
+}
+
 /// Open for reading without waiting: a FIFO (or a device) at the path must not block the caller
 /// in `open`.
 #[cfg(feature = "ssh")]

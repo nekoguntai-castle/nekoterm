@@ -105,9 +105,10 @@ pub(crate) fn resolve_in(
     // Nobody said who to log in as (no `user@`, no User field, no `User` in ssh_config): the tab asks,
     // after the host key and before any login. `target.user` stays the local account name, the hint.
     opts.target.ask_user = !user_known;
-    // Quick connect has no X11 option in this version: off whatever ssh_config says
-    // (`Host * / ForwardX11 yes` is common). A bookmark can ask for it (`crate::x11`).
+    // Quick connect has no X11 or agent forwarding option in this version: off whatever ssh_config
+    // says (`Host * / ForwardX11 yes`, `ForwardAgent yes`). A bookmark can ask for them (`crate::x11`, `crate::agent_fwd`).
     crate::connect::mapping::force_x11_off(&mut opts);
+    crate::connect::mapping::force_agent_forward_off(&mut opts);
     if !args.identity_files.is_empty() {
         opts.target.identity_files = args.identity_files.clone();
     }
@@ -140,6 +141,8 @@ pub struct SshStart {
     pub notices: Vec<String>,
     /// X11 forwarding this connection asks for (before display and host are looked at).
     pub x11: crate::x11::Plan,
+    /// SSH agent forwarding this connection asks for (before endpoint and host are looked at).
+    pub agent_forwarding: crate::agent_fwd::Plan,
     /// Open the file browser (SFTP) on this connection instead of a shell. Only read when the
     /// view is made: a view keeps its kind through reconnects.
     pub files: bool,
@@ -184,12 +187,14 @@ impl SshStart {
         o.forwards.clear();
         o.forward_x11 = false;
         o.forward_x11_trusted = false;
+        o.forward_agent = false;
         o.env.clear();
         if matches!(o.strict_host_key_checking, Strict::AcceptNew | Strict::No) {
             o.strict_host_key_checking = Strict::Ask;
         }
         self.post_login = None;
         self.x11 = crate::x11::Plan::QUICK;
+        self.agent_forwarding = crate::agent_fwd::Plan::QUICK;
         self.destination = None;
         self.label = format!("{}@{}", t.user, t.host);
     }
@@ -233,6 +238,7 @@ impl SshStart {
             destination: None,
             notices: Vec::new(),
             x11: crate::x11::Plan::QUICK,
+            agent_forwarding: crate::agent_fwd::Plan::QUICK,
             files: false,
             private: false,
             pending_history: None,
@@ -280,6 +286,16 @@ enum UiMsg {
     X11Decided(crate::x11::Outcome, std::sync::Weak<SshConnection>),
     /// The engine's latest status (sent at most once per throttle window).
     X11Status(Box<nekoterm_core::ssh::X11Status>),
+    /// Connected and signed in, about to open the shell: may this host receive agent forwarding?
+    AgentFwdAsk(crate::agent_fwd::AskRequest),
+    /// How the agent forwarding decision came out, and the connection to stop it on.
+    AgentFwdDecided(
+        crate::agent_fwd::Outcome,
+        std::sync::Weak<SshConnection>,
+        Box<nekoterm_core::ssh::AgentForwardStatus>,
+    ),
+    /// The engine's latest agent-forwarding status (sent at most once per throttle window).
+    AgentFwdStatus(Box<nekoterm_core::ssh::AgentForwardStatus>),
     Connected(
         Result<crate::session::Connected, SshError>,
         u16,
@@ -345,6 +361,25 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Which forwarding popover is currently open in the bottom-right corner of the pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ForwardingPopover {
+    #[default]
+    None,
+    X11,
+    Agent,
+}
+
+impl ForwardingPopover {
+    fn toggle(&mut self, which: ForwardingPopover) {
+        *self = if *self == which {
+            ForwardingPopover::None
+        } else {
+            which
+        };
     }
 }
 
@@ -524,6 +559,9 @@ pub enum SshEvent {
     /// The connection wants trusted X11 forwarding for a host key. The root answers it (from the
     /// remembered hosts, or with a dialog, one at a time) through the request's reply.
     X11Ask(crate::x11::AskRequest),
+    /// The connection wants SSH agent forwarding for a host key. The root answers it (from the
+    /// remembered hosts, or with a consent dialog) through the request's reply.
+    AgentFwdAsk(crate::agent_fwd::AskRequest),
     /// A request from the file browser inside (a dialog, a toast).
     App(crate::app::AppRequest),
     /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
@@ -593,9 +631,14 @@ pub struct SshView {
     /// The connection forwarding runs on, for "Stop forwarding". Weak: the tab never keeps a
     /// connection alive.
     x11_conn: Option<std::sync::Weak<SshConnection>>,
-    x11_popover: bool,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
+    /// What this connection does about SSH agent forwarding and how it stands; reset per attempt.
+    agent_fwd: crate::agent_fwd::PaneAgentFwd,
+    agent_fwd_conn:
+        Option<std::sync::Weak<dyn crate::agent_fwd::StopAgentForwarding + Send + Sync>>,
+    agent_fwd_waiting: bool,
+    forwarding_popover: ForwardingPopover,
     /// A Files pane (the view's kind never changes after it is made).
     files_mode: bool,
     /// The file browser and the exact destination it was created for; stays through reconnects to
@@ -755,7 +798,80 @@ fn spawn_x11_pump(
     });
 }
 
+fn spawn_agent_fwd_pump(
+    conn: std::sync::Weak<SshConnection>,
+    mut events: tokio::sync::broadcast::Receiver<nekoterm_core::ssh::AgentForwardEvent>,
+    tx: mpsc::UnboundedSender<UiMsg>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    let _ = runtime::spawn(async move {
+        let mut throttle = crate::agent_fwd::Throttle::new(X11_UPDATE_EVERY);
+        loop {
+            match events.recv().await {
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+            let wait = throttle.wait(std::time::Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            loop {
+                match events.try_recv() {
+                    Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Closed) => return,
+                }
+            }
+            let Some(st) = conn.upgrade().map(|c| c.agent_forward_status()) else {
+                break;
+            };
+            if tx
+                .unbounded_send(UiMsg::AgentFwdStatus(Box::new(st)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
 impl SshView {
+    /// "Stop agent forwarding for this session": closes open forwarded agent channels and refuses
+    /// future requests while keeping the shell running.
+    pub fn stop_agent_fwd(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = self
+            .agent_fwd_conn
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            c.stop_agent_forwarding();
+            if let Some(st) = c.agent_forward_status() {
+                self.agent_fwd.status = Some(st);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_agent_fwd_waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if waiting && !self.agent_fwd_waiting {
+            self.log_ours(crate::agent_fwd::WAITING_TEXT);
+            cx.notify();
+        }
+        self.agent_fwd_waiting = waiting;
+    }
+
+    fn stop_agent_fwd_on_end(&mut self) {
+        crate::agent_fwd::stop_on_end(self.agent_fwd_conn.as_ref());
+        if let Some(c) = self
+            .agent_fwd_conn
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            && let Some(st) = c.agent_forward_status()
+        {
+            self.agent_fwd.status = Some(st);
+        }
+    }
+
     /// "Stop forwarding for this session": the open X11 channels are closed and later ones
     /// refused; the shell keeps running. Reconnecting decides again.
     pub fn stop_x11(&mut self, cx: &mut Context<Self>) {
@@ -797,16 +913,8 @@ impl SshView {
             return None;
         }
         let edge = if attention { pal.warn } else { pal.border };
-        let mut col = div()
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .p_2()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_1();
-        if self.x11_popover {
+        let mut col = div().flex().flex_col().items_end().gap_1();
+        if self.forwarding_popover == ForwardingPopover::X11 {
             let mut pop = div()
                 .id("x11-popover")
                 .max_w(px(460.0))
@@ -848,11 +956,93 @@ impl SshView {
                 .text_size(px(11.0))
                 .child(crate::ui::display::display_text(&text, 80))
                 .on_click(cx.listener(|this, _e, _w, cx| {
-                    this.x11_popover = !this.x11_popover;
+                    this.forwarding_popover.toggle(ForwardingPopover::X11);
                     cx.notify();
                 })),
         );
         Some(col.into_any_element())
+    }
+
+    /// The Agent forwarding chip and popover (bottom right of the pane).
+    fn agent_fwd_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.state, State::Running) || !self.agent_fwd.shows_chip() {
+            return None;
+        }
+        let (text, attention) = self.agent_fwd.chip();
+        if text.is_empty() {
+            return None;
+        }
+        let edge = if attention { pal.warn } else { pal.border };
+        let mut col = div().flex().flex_col().items_end().gap_1();
+        if self.forwarding_popover == ForwardingPopover::Agent {
+            let mut pop = div()
+                .id("agent-fwd-popover")
+                .max_w(px(460.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.0))
+                .bg(hsla(pal.raised))
+                .border_1()
+                .border_color(hsla(edge))
+                .text_color(hsla(pal.text))
+                .text_size(px(12.0));
+            for l in self.agent_fwd.popover_lines() {
+                pop = pop.child(div().child(crate::ui::display::display_text(&l, 400)));
+            }
+            let can_stop = self.agent_fwd.can_stop();
+            pop = pop.child(crate::ui::widgets::button(
+                "agent-fwd-stop",
+                "Stop agent forwarding for this session",
+                crate::ui::widgets::ButtonKind::Secondary,
+                can_stop,
+                pal,
+                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| this.stop_agent_fwd(cx)),
+            ));
+            col = col.child(pop);
+        }
+        col = col.child(
+            div()
+                .id("agent-fwd-chip")
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .rounded(px(10.0))
+                .bg(hsla(pal.raised))
+                .border_1()
+                .border_color(hsla(edge))
+                .text_color(hsla(if attention { pal.warn } else { pal.text_dim }))
+                .text_size(px(11.0))
+                .child(crate::ui::display::display_text(&text, 80))
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.forwarding_popover.toggle(ForwardingPopover::Agent);
+                    cx.notify();
+                })),
+        );
+        Some(col.into_any_element())
+    }
+
+    fn forwarding_chips(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let x11 = self.x11_chip(pal, cx);
+        let agent = self.agent_fwd_chip(pal, cx);
+        if x11.is_none() && agent.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .p_2()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap_2()
+                .children(x11)
+                .children(agent)
+                .into_any_element(),
+        )
     }
 
     pub fn new(
@@ -871,12 +1061,16 @@ impl SshView {
             .map(|n| crate::ui::display::message_text(n))
             .collect();
         let x11 = crate::x11::PaneX11::new(start.x11);
+        let agent_fwd = crate::agent_fwd::PaneAgentFwd::new(start.agent_forwarding);
         let mut v = SshView {
             x11,
             x11_conn: None,
-            x11_popover: false,
             kept: None,
             x11_waiting: false,
+            agent_fwd,
+            agent_fwd_conn: None,
+            agent_fwd_waiting: false,
+            forwarding_popover: ForwardingPopover::None,
             pane_size,
             restart_guard: Default::default(),
             start,
@@ -1334,6 +1528,9 @@ impl SshView {
     }
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_agent_fwd_on_end();
+        self.agent_fwd_conn = None;
+        self.forwarding_popover = ForwardingPopover::None;
         self.restart_guard.new_attempt();
         self.edit = None;
         self.gate = None;
@@ -1395,7 +1592,6 @@ impl SshView {
         let plan = x11_plan_for(self.files_mode, self.start.x11);
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
-        self.x11_popover = false;
         self.x11_waiting = false;
         self.x11.display = crate::x11::display_name();
         // No host key yet and nothing remembered: restricted goes ahead, trusted will ask.
@@ -1420,8 +1616,40 @@ impl SshView {
         opts.forward_x11 = forward;
         opts.forward_x11_trusted = false;
         let want_trusted = before == crate::x11::Decision::Ask;
+
+        // SSH agent forwarding: never forwarded unless enabled by bookmark and confirmed after the
+        // host key is verified. Files panes never forward agent.
+        let agent_plan = agent_fwd_plan_for(self.files_mode, self.start.agent_forwarding);
+        self.agent_fwd = crate::agent_fwd::PaneAgentFwd::new(agent_plan);
+        self.agent_fwd_conn = None;
+        self.agent_fwd_waiting = false;
+        opts.forward_agent = false;
+        let agent_endpoint = if agent_plan.enabled {
+            let ep_res = crate::agent_fwd::endpoint_available(opts.target.agent_socket.as_deref());
+            match crate::agent_fwd::decide(agent_plan.enabled, ep_res.is_ok(), &[], None) {
+                crate::agent_fwd::Decision::Ask | crate::agent_fwd::Decision::Allowed => {
+                    if let Ok(ep) = ep_res {
+                        self.agent_fwd.endpoint = Some(ep.clone());
+                        Some(ep)
+                    } else {
+                        None
+                    }
+                }
+                crate::agent_fwd::Decision::NoAgent => {
+                    self.agent_fwd.outcome = crate::agent_fwd::Outcome::NoAgent;
+                    self.agent_fwd.no_agent_reason = ep_res.err();
+                    None
+                }
+                crate::agent_fwd::Decision::Off => None,
+            }
+        } else {
+            None
+        };
+
         let host_label = format!("{}:{}", opts.target.host, opts.target.port);
         let title = self.start.label.clone();
+        let agent_title = title.clone();
+        let agent_host_label = host_label.clone();
         let post_login = self.start.post_login.clone();
         let files_mode = self.files_mode;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
@@ -1507,6 +1735,64 @@ impl SshView {
                     let _ = tx.unbounded_send(UiMsg::X11Decided(outcome, Arc::downgrade(&conn)));
                     if let Some(events) = events {
                         spawn_x11_pump(Arc::downgrade(&conn), events, tx.clone());
+                    }
+                }
+                if let Some(endpoint) = agent_endpoint {
+                    let events = conn.agent_forward_events();
+                    let outcome = match conn.host_key_fingerprint() {
+                        // Never enable agent forwarding without a verified host key to bind to.
+                        None => crate::agent_fwd::Outcome::Skipped,
+                        Some(key) => {
+                            let (reply, answer) = oneshot::channel();
+                            let ask = crate::agent_fwd::AskRequest {
+                                key: key.to_string(),
+                                title: agent_title,
+                                label: agent_host_label,
+                                endpoint,
+                                reply: crate::agent_fwd::AskReply::new(reply),
+                            };
+                            if tx.unbounded_send(UiMsg::AgentFwdAsk(ask)).is_err() {
+                                return Err(SshError::Cancelled);
+                            }
+                            match answer.await {
+                                Ok(crate::agent_fwd::Answer::Remembered) => {
+                                    if conn.enable_agent_forward() {
+                                        crate::agent_fwd::Outcome::Remembered
+                                    } else {
+                                        crate::agent_fwd::Outcome::Skipped
+                                    }
+                                }
+                                Ok(crate::agent_fwd::Answer::AllowOnce) => {
+                                    if conn.enable_agent_forward() {
+                                        crate::agent_fwd::Outcome::AllowOnce
+                                    } else {
+                                        crate::agent_fwd::Outcome::Skipped
+                                    }
+                                }
+                                Ok(crate::agent_fwd::Answer::RememberForHost) => {
+                                    if conn.enable_agent_forward() {
+                                        crate::agent_fwd::Outcome::RememberForHost
+                                    } else {
+                                        crate::agent_fwd::Outcome::Skipped
+                                    }
+                                }
+                                Ok(crate::agent_fwd::Answer::SkipForwarding) => {
+                                    crate::agent_fwd::Outcome::Skipped
+                                }
+                                Ok(crate::agent_fwd::Answer::Cancel) | Err(_) => {
+                                    return Err(SshError::Cancelled);
+                                }
+                            }
+                        }
+                    };
+                    let status = conn.agent_forward_status();
+                    let _ = tx.unbounded_send(UiMsg::AgentFwdDecided(
+                        outcome,
+                        Arc::downgrade(&conn),
+                        Box::new(status),
+                    ));
+                    if outcome.is_forwarding() {
+                        spawn_agent_fwd_pump(Arc::downgrade(&conn), events, tx.clone());
                     }
                 }
                 let c = ssh_session::open(&conn, cols, rows).await?;
@@ -1759,6 +2045,22 @@ impl SshView {
                 self.x11.status = Some(*st);
                 cx.notify();
             }
+            UiMsg::AgentFwdAsk(ask) => {
+                self.agent_fwd_waiting = false;
+                self.log_ours("Waiting for your answer about SSH agent forwarding...");
+                cx.emit(SshEvent::AgentFwdAsk(ask));
+                cx.notify();
+            }
+            UiMsg::AgentFwdDecided(outcome, conn, st) => {
+                self.agent_fwd.outcome = outcome;
+                self.agent_fwd_conn = Some(conn);
+                self.agent_fwd.status = Some(*st);
+                cx.notify();
+            }
+            UiMsg::AgentFwdStatus(st) => {
+                self.agent_fwd.status = Some(*st);
+                cx.notify();
+            }
             UiMsg::Connected(Ok(connected), cols, rows, failures) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
@@ -1925,6 +2227,7 @@ impl SshView {
             return;
         }
         self.halt_x11_on_end();
+        self.stop_agent_fwd_on_end();
         if end.is_clean() {
             self.state = State::Closed;
             cx.emit(SshEvent::Close);
@@ -1996,6 +2299,9 @@ impl SshView {
     }
 
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        self.stop_agent_fwd_on_end();
+        self.agent_fwd_conn = None;
+        self.forwarding_popover = ForwardingPopover::None;
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
@@ -3247,7 +3553,7 @@ impl Render for SshView {
         if let Some(o) = self.offer_bar(&pal, cx) {
             root = root.child(o);
         }
-        if let Some(c) = self.x11_chip(&pal, cx) {
+        if let Some(c) = self.forwarding_chips(&pal, cx) {
             root = root.child(c);
         }
         root
@@ -3258,6 +3564,7 @@ impl Drop for SshView {
     fn drop(&mut self) {
         // The prompt's own drop answers "no" through its reply channels (senders drop).
         self.prompt = None;
+        self.stop_agent_fwd_on_end();
     }
 }
 
@@ -3267,6 +3574,18 @@ fn x11_plan_for(files_mode: bool, wanted: crate::x11::Plan) -> crate::x11::Plan 
     if files_mode {
         crate::x11::Plan {
             mode: nekoterm_store::model::X11Mode::Off,
+            source: wanted.source,
+        }
+    } else {
+        wanted
+    }
+}
+
+/// The agent-forwarding plan for a view: a Files pane (SFTP only, no shell) never forwards.
+fn agent_fwd_plan_for(files_mode: bool, wanted: crate::agent_fwd::Plan) -> crate::agent_fwd::Plan {
+    if files_mode {
+        crate::agent_fwd::Plan {
+            enabled: false,
             source: wanted.source,
         }
     } else {
@@ -3298,6 +3617,9 @@ mod tests {
             });
         s.opts.forward_x11 = true;
         s.opts.forward_x11_trusted = true;
+        s.opts.forward_agent = true;
+        s.x11 = crate::x11::Plan::for_bookmark(nekoterm_store::model::X11Mode::Restricted);
+        s.agent_forwarding = crate::agent_fwd::Plan::for_bookmark(true);
         s.opts.env.push(("SECRET".into(), "v".into()));
         s.opts.target.host_key_alias = Some("alias.example".into());
         s.opts.target.identity_files = vec![PathBuf::from("id_ed25519")];
@@ -3332,10 +3654,12 @@ mod tests {
         assert_eq!(o.startup_command, None);
         assert!(o.forwards.is_empty(), "no forward, remote ones included");
         assert!(!o.forward_x11 && !o.forward_x11_trusted);
+        assert!(!o.forward_agent);
         assert!(o.env.is_empty());
         assert_eq!(o.target.host_key_alias, None);
         assert_eq!(s.post_login, None);
         assert_eq!(s.x11, crate::x11::Plan::QUICK);
+        assert_eq!(s.agent_forwarding, crate::agent_fwd::Plan::QUICK);
         assert!(s.destination.is_none(), "no saved password, no save offer");
         assert_eq!(s.label, "eve@new.example");
     }
@@ -3430,6 +3754,15 @@ mod tests {
             let wanted = crate::x11::Plan::for_bookmark(mode);
             assert_eq!(x11_plan_for(true, wanted).mode, X11Mode::Off);
             assert_eq!(x11_plan_for(false, wanted).mode, mode);
+        }
+    }
+
+    #[test]
+    fn a_files_pane_never_forwards_agent_whatever_the_bookmark_says() {
+        for enabled in [false, true] {
+            let wanted = crate::agent_fwd::Plan::for_bookmark(enabled);
+            assert!(!agent_fwd_plan_for(true, wanted).enabled);
+            assert_eq!(agent_fwd_plan_for(false, wanted).enabled, enabled);
         }
     }
 
@@ -3640,6 +3973,30 @@ mod tests {
     }
 
     #[test]
+    fn ssh_config_cannot_switch_agent_forwarding_on_for_quick_connect() {
+        let cfg = Arc::new(SshConfig::parse(
+            "Host *\n  ForwardAgent yes\n",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        assert!(
+            cfg.resolve("h", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        let (o, _) = resolve_in(
+            &SshArgs {
+                target: "u@h".into(),
+                ..SshArgs::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .expect("resolve");
+        assert!(!o.forward_agent);
+    }
+
+    #[test]
     fn target_syntax_resolves_without_a_config_file() {
         // Point the config at a file that does not exist: plain host specs still resolve.
         let dir = std::env::temp_dir().join("nekoterm-test-no-config");
@@ -3753,6 +4110,95 @@ mod tests {
         for t in ["", "  ", "y", "n", "nope", "yes please", "maybe"] {
             assert_eq!(host_key_answer(t), None, "{t:?}");
         }
+    }
+
+    #[test]
+    fn forwarding_popover_toggle_closes_other_popover() {
+        let mut p = ForwardingPopover::None;
+        p.toggle(ForwardingPopover::X11);
+        assert_eq!(p, ForwardingPopover::X11);
+        p.toggle(ForwardingPopover::Agent);
+        assert_eq!(p, ForwardingPopover::Agent);
+        p.toggle(ForwardingPopover::X11);
+        assert_eq!(p, ForwardingPopover::X11);
+        p.toggle(ForwardingPopover::X11);
+        assert_eq!(p, ForwardingPopover::None);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn reconnect_and_cancel_stop_previous_agent_forward_synchronously(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeConn(AtomicUsize);
+        impl crate::agent_fwd::StopAgentForwarding for FakeConn {
+            fn stop_agent_forwarding(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let start = SshStart {
+            opts: ConnectOptions::new("", 22, "tester"),
+            label: "empty".into(),
+            post_login: None,
+            bookmark_id: None,
+            destination: None,
+            notices: Vec::new(),
+            x11: crate::x11::Plan::QUICK,
+            agent_forwarding: crate::agent_fwd::Plan::QUICK,
+            files: false,
+            private: false,
+            pending_history: None,
+            typed_user: false,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new(
+                start,
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        // 1. Cancel synchronously stops a held connection via Weak<dyn StopAgentForwarding>.
+        let held_cancel = Arc::new(FakeConn(AtomicUsize::new(0)));
+        let held_cancel_dyn: Arc<dyn crate::agent_fwd::StopAgentForwarding + Send + Sync> =
+            held_cancel.clone();
+        let weak_cancel = Arc::downgrade(&held_cancel_dyn);
+        view.update(cx, |v, cx| {
+            v.agent_fwd_conn = Some(weak_cancel);
+            v.cancel_connect(cx);
+            assert_eq!(
+                held_cancel.0.load(Ordering::SeqCst),
+                1,
+                "cancel_connect must stop agent forwarding synchronously even while Arc is held"
+            );
+            assert!(v.agent_fwd_conn.is_none());
+        });
+
+        // 2. Reconnect (`start_connect`) synchronously stops a held connection as well.
+        let held_reconnect = Arc::new(FakeConn(AtomicUsize::new(0)));
+        let held_reconnect_dyn: Arc<dyn crate::agent_fwd::StopAgentForwarding + Send + Sync> =
+            held_reconnect.clone();
+        let weak_reconnect = Arc::downgrade(&held_reconnect_dyn);
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.agent_fwd_conn = Some(weak_reconnect);
+                v.start_connect(SavedSecrets::default(), window, cx);
+                assert_eq!(
+                    held_reconnect.0.load(Ordering::SeqCst),
+                    1,
+                    "start_connect must stop previous agent forwarding synchronously even while Arc is held"
+                );
+                assert!(v.agent_fwd_conn.is_none());
+            });
+        });
     }
 }
 

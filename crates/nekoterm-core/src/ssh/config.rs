@@ -793,6 +793,7 @@ impl SshConfig {
             opts.known_hosts = Some(expand_tilde(&expand(&v)));
         }
         opts.hash_known_hosts = first("hashknownhosts").is_some_and(|v| yes(&v));
+        opts.forward_agent = first("forwardagent").is_some_and(|v| yes(&v));
         opts.forward_x11 = first("forwardx11").is_some_and(|v| yes(&v));
         opts.forward_x11_trusted = first("forwardx11trusted").is_some_and(|v| yes(&v));
         if let Some(v) = first("forwardx11timeout") {
@@ -1416,6 +1417,39 @@ mod tests {
         assert_eq!(y.options.forward_x11_timeout_secs, None);
         assert!(y.warnings.iter().any(|w| w.contains("ForwardX11Timeout")));
         assert!(!c.resolve("z", None, None).expect("ok").options.forward_x11);
+    }
+
+    #[test]
+    fn forward_agent_option_is_read() {
+        let c = cfg(
+            "Host a\n  ForwardAgent yes\nHost b\n  ForwardAgent no\nHost c\n  User alice\nHost *\n  ForwardAgent yes\n",
+        );
+        assert!(
+            c.resolve("a", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            !c.resolve("b", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            c.resolve("c", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        let plain = cfg("Host d\n  User bob\n");
+        assert!(
+            !plain
+                .resolve("d", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
     }
 
     #[test]

@@ -1234,6 +1234,12 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::revoke(&mut self.s, &fingerprint);
+        cx.emit(AppRequest::RevokeAgentFwdHost(fingerprint));
+        cx.notify();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.pf_flush(cx);
         self.flush(cx);
@@ -2984,12 +2990,56 @@ impl SettingsDialog {
                     )),
             );
         }
+        let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
+        let agent_recs = crate::agent_fwd::records(&self.s, trust_key);
+        if agent_recs.is_empty() {
+            agent_hosts = agent_hosts.child(message(
+                "None. NekoTerm asks before forwarding your SSH agent to a new host.",
+                p.text_dim,
+            ));
+        }
+        for (i, r) in agent_recs.iter().enumerate() {
+            let Some((fp, label)) = crate::agent_fwd::parse_record(trust_key, r) else {
+                continue;
+            };
+            let fp = fp.to_string();
+            agent_hosts = agent_hosts.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(p.text))
+                            .child(format!(
+                                "{}  ({})",
+                                display_text(label, 80),
+                                display_text(&fp, 80)
+                            )),
+                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("agent-fwd-revoke-{i}").into()),
+                        "Revoke",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.revoke_agent_fwd_host(fp.clone(), cx)
+                        }),
+                    )),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .child(section_title("Trusted X11 hosts", p))
             .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
+            .child(section_title("Trusted SSH agent hosts", p))
+            .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
+            .child(agent_hosts)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))

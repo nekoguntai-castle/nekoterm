@@ -10,6 +10,7 @@
 //! other shells, forwards, keystrokes and keepalives keep working. Input, resize and
 //! close use their own queues and are never behind output.
 
+use super::agent_forward::AgentForward;
 use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::x11::X11Forwarder;
@@ -182,6 +183,7 @@ pub(crate) async fn start(
     opts: &ShellOptions,
     loss: watch::Receiver<Option<SshError>>,
     x11: Option<&X11Forwarder>,
+    agent_forward: Option<&AgentForward>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     use russh::Pty;
     if opts.pty {
@@ -202,6 +204,12 @@ pub(crate) async fn start(
     // X11 forwarding is requested after the pty and before the shell or command, as OpenSSH does.
     // A refusal by the server is a notice (events and status), not an error.
     let x11_grant = match x11 {
+        Some(f) => f.begin_session(&mut channel).await?,
+        None => None,
+    };
+    // Agent forwarding is requested only when explicitly enabled for the connection; a refusal or
+    // unavailable local agent records a notice and never fails the shell.
+    let agent_grant = match agent_forward {
         Some(f) => f.begin_session(&mut channel).await?,
         None => None,
     };
@@ -284,6 +292,7 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         // Forwarding stays on for as long as this session does.
         let _x11 = x11_grant;
+        let _agent = agent_grant;
         let mut code: Option<i32> = None;
         let mut signal: Option<String> = None;
         let mut consumer_gone = false;

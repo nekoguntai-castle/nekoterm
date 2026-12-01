@@ -12,6 +12,7 @@
 //! All connections run on one shared tokio runtime ([`runtime`]), so callers
 //! without their own runtime can `runtime::spawn` and talk over channels.
 
+pub mod agent_forward;
 pub mod algorithms;
 mod auth;
 mod channel;
@@ -33,6 +34,9 @@ mod transport;
 mod util;
 pub mod x11;
 
+pub use agent_forward::{
+    AgentForwardEvent, AgentForwardState, AgentForwardStatus, MAX_AGENT_CHANNELS,
+};
 pub use channel::SessionChannel;
 pub use config::{HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked};
 pub use connection::SshConnection;
