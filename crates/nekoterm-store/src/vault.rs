@@ -171,7 +171,7 @@ impl Vault {
         conn: &Connection,
         key: &SecretKey,
         value: &SecretString,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let k = self.key_on(conn)?;
         let (nonce, ct) = crypto::seal(
             &k,
@@ -183,8 +183,7 @@ impl Vault {
              ON CONFLICT(owner, slot) DO UPDATE SET nonce = excluded.nonce, ct = excluded.ct, updated_at = excluded.updated_at",
             params![key.owner, key.slot, nonce.as_slice(), ct, now_ms()],
         )?;
-        crate::secrets::pin_vault_if_unresolved(conn)?;
-        Ok(())
+        crate::secrets::pin_vault_if_unresolved(conn)
     }
 
     pub(crate) fn get_on(
@@ -228,19 +227,29 @@ impl Vault {
         let salt = crypto::new_salt()?;
         let key = crypto::derive_key(master_password, &salt, self.params)?;
         let (nonce, ct) = crypto::seal(&key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
-        self.store.with_tx(|tx| {
-            if read_meta_on(tx)?.is_some() {
-                return Err(Error::VaultAlreadyInitialised);
-            }
-            tx.execute(
-                "INSERT INTO vault_meta(id, kdf_m_kib, kdf_t, kdf_p, salt, verifier_nonce, verifier_ct, created_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![self.params.m_kib, self.params.t, self.params.p, salt.as_slice(), nonce.as_slice(), ct, now_ms()],
-            )?;
-            crate::secrets::pin_vault_if_unresolved(tx)?;
-            Ok(())
-        })?;
-        self.set_cached(key, ident_of(&salt, &nonce));
+        let ident = ident_of(&salt, &nonce);
+        let pinned = self.store.with_tx_then(
+            |tx| {
+                if read_meta_on(tx)?.is_some() {
+                    return Err(Error::VaultAlreadyInitialised);
+                }
+                tx.execute(
+                    "INSERT INTO vault_meta(id, kdf_m_kib, kdf_t, kdf_p, salt, verifier_nonce, verifier_ct, created_at)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![self.params.m_kib, self.params.t, self.params.p, salt.as_slice(), nonce.as_slice(), ct, now_ms()],
+                )?;
+                crate::secrets::pin_vault_if_unresolved(tx)
+            },
+            |pinned| {
+                self.set_cached(key, ident);
+                pinned
+            },
+        )?;
+        if pinned {
+            self.store.notify(&crate::settings::SettingsChange {
+                keys: vec!["secret_backend_resolved".into()],
+            });
+        }
         Ok(())
     }
 
@@ -272,8 +281,19 @@ impl Vault {
             .with_conn(read_meta_on)?
             .ok_or(Error::VaultNotInitialised)?;
         let key = Self::verified_key(&meta, master_password)?;
-        self.set_cached(key, meta.ident());
-        Ok(())
+        let expected_ident = meta.ident();
+        self.store.with_conn(|c| {
+            let Some(current) = read_meta_on(c)? else {
+                self.clear_if(&expected_ident);
+                return Err(Error::VaultNotInitialised);
+            };
+            if current.ident() != expected_ident {
+                self.clear_if(&expected_ident);
+                return Err(Error::VaultChanged);
+            }
+            self.set_cached(key, expected_ident);
+            Ok(())
+        })
     }
 
     /// Forget the key (zeroised on drop).
@@ -313,44 +333,51 @@ impl Vault {
         let new_salt = crypto::new_salt()?;
         let new_key = crypto::derive_key(new, &new_salt, new_params)?;
         let (vn, vc) = crypto::seal(&new_key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
-        self.store.with_tx(|tx| {
-            let now_meta = read_meta_on(tx)?.ok_or(Error::VaultNotInitialised)?;
-            if now_meta.ident() != old_ident {
-                self.clear_if(&old_ident);
-                return Err(Error::VaultChanged);
-            }
-            let rows: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
-                let mut st = tx.prepare("SELECT owner, slot, nonce, ct FROM vault_secrets")?;
-                let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-                it.collect::<std::result::Result<_, _>>()?
-            };
-            let now = now_ms();
-            for (owner, slot, nonce, ct) in rows {
-                let aad = crypto::secret_aad(&owner, &slot);
-                let plain = crypto::open(&old_key, &aad, &nonce, &ct)?;
-                let (n2, c2) = crypto::seal(&new_key, &aad, &plain)?;
+        let new_ident = ident_of(&new_salt, &vn);
+        self.store.with_tx_then(
+            |tx| {
+                let Some(now_meta) = read_meta_on(tx)? else {
+                    self.clear_if(&old_ident);
+                    return Err(Error::VaultNotInitialised);
+                };
+                if now_meta.ident() != old_ident {
+                    self.clear_if(&old_ident);
+                    return Err(Error::VaultChanged);
+                }
+                let rows: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
+                    let mut st = tx.prepare("SELECT owner, slot, nonce, ct FROM vault_secrets")?;
+                    let it =
+                        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                    it.collect::<std::result::Result<_, _>>()?
+                };
+                let now = now_ms();
+                for (owner, slot, nonce, ct) in rows {
+                    let aad = crypto::secret_aad(&owner, &slot);
+                    let plain = crypto::open(&old_key, &aad, &nonce, &ct)?;
+                    let (n2, c2) = crypto::seal(&new_key, &aad, &plain)?;
+                    tx.execute(
+                        "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
+                        params![owner, slot, n2.as_slice(), c2, now],
+                    )?;
+                }
                 tx.execute(
-                    "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
-                    params![owner, slot, n2.as_slice(), c2, now],
+                    "UPDATE vault_meta SET kdf_m_kib = ?1, kdf_t = ?2, kdf_p = ?3, salt = ?4, verifier_nonce = ?5, verifier_ct = ?6 WHERE id = 1",
+                    params![new_params.m_kib, new_params.t, new_params.p, new_salt.as_slice(), vn.as_slice(), vc],
                 )?;
-            }
-            tx.execute(
-                "UPDATE vault_meta SET kdf_m_kib = ?1, kdf_t = ?2, kdf_p = ?3, salt = ?4, verifier_nonce = ?5, verifier_ct = ?6 WHERE id = 1",
-                params![new_params.m_kib, new_params.t, new_params.p, new_salt.as_slice(), vn.as_slice(), vc],
-            )?;
-            Ok(())
-        })?;
-        {
-            let mut g = self.slot();
-            let still_unlocked = g.as_ref().is_some_and(|c| c.ident == old_ident);
-            if still_unlocked || !was_unlocked {
-                *g = Some(CachedKey {
-                    key: new_key,
-                    ident: ident_of(&new_salt, &vn),
-                });
-            }
-            // else: locked while re-keying: the data is under the new password, the vault stays locked.
-        }
+                Ok(new_key)
+            },
+            |new_key| {
+                let mut g = self.slot();
+                let still_unlocked = g.as_ref().is_some_and(|c| c.ident == old_ident);
+                if still_unlocked || !was_unlocked {
+                    *g = Some(CachedKey {
+                        key: new_key,
+                        ident: new_ident,
+                    });
+                }
+                // else: locked while re-keying: the data is under the new password, the vault stays locked.
+            },
+        )?;
         self.store.checkpoint();
         Ok(())
     }
@@ -358,12 +385,18 @@ impl Vault {
     /// Destroy the vault and every secret in it (the "forgot master password"
     /// path). Irreversible. Leaves the vault uninitialised and locked.
     pub fn reset(&self) -> Result<()> {
-        self.store.with_tx(|tx| {
-            tx.execute("DELETE FROM vault_secrets", [])?;
-            tx.execute("DELETE FROM vault_meta", [])?;
-            Ok(())
-        })?;
-        self.lock();
+        self.store.with_tx_then(
+            |tx| {
+                tx.execute("DELETE FROM vault_secrets", [])?;
+                tx.execute("DELETE FROM vault_meta", [])?;
+                Ok(())
+            },
+            |()| {
+                if self.slot().take().is_some() {
+                    self.store.inner.lock_state.bump();
+                }
+            },
+        )?;
         self.store.checkpoint();
         Ok(())
     }
@@ -413,23 +446,36 @@ impl SecretStore for Vault {
     }
 
     fn state(&self) -> Result<BackendState> {
-        let meta = self.store.with_conn(read_meta_on)?;
-        Ok(match (meta, self.cached()) {
-            (None, _) => BackendState::NotInitialised,
-            (Some(m), Some(c)) if c.ident == m.ident() => BackendState::Ready,
-            (Some(_), Some(c)) => {
-                // Another handle or process re-keyed or reset the vault under the key this handle holds:
-                // drop it now and tell everyone who holds something decrypted (a lock like any other).
-                self.clear_if(&c.ident);
-                self.store.inner.lock_state.deliver();
-                BackendState::Locked
-            }
-            (Some(_), None) => BackendState::Locked,
+        self.store.with_conn(|conn| {
+            let meta = read_meta_on(conn)?;
+            Ok(match (meta, self.cached()) {
+                (None, Some(c)) => {
+                    // Another handle or process reset the vault under the key this handle holds:
+                    // drop it now; `with_conn` delivers to lock watchers once `conn` is released.
+                    self.clear_if(&c.ident);
+                    BackendState::NotInitialised
+                }
+                (None, None) => BackendState::NotInitialised,
+                (Some(m), Some(c)) if c.ident == m.ident() => BackendState::Ready,
+                (Some(_), Some(c)) => {
+                    // Another handle or process re-keyed the vault under the key this handle holds:
+                    // drop it now; `with_conn` delivers to lock watchers once `conn` is released.
+                    self.clear_if(&c.ident);
+                    BackendState::Locked
+                }
+                (Some(_), None) => BackendState::Locked,
+            })
         })
     }
 
     fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
-        self.store.with_tx(|tx| self.set_on(tx, key, value))
+        let pinned = self.store.with_tx(|tx| self.set_on(tx, key, value))?;
+        if pinned {
+            self.store.notify(&crate::settings::SettingsChange {
+                keys: vec!["secret_backend_resolved".into()],
+            });
+        }
+        Ok(())
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
@@ -879,6 +925,57 @@ mod tests {
             Err(Error::VaultLocked) | Err(Error::VaultNotInitialised)
         ));
         assert!(b.list_keys().unwrap().is_empty());
+    }
+
+    #[test]
+    fn state_after_external_reset_wipes_cached_key_and_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let sa = Store::open(&path).unwrap();
+        let sb = Store::open(&path).unwrap();
+        let a = sa.vault().with_params(KdfParams::weak_for_tests());
+        let b = sb.vault().with_params(KdfParams::weak_for_tests());
+        a.init("old").unwrap();
+        let tok = sa.lock_token();
+        let lease = sa.lease(tok.clone(), SecretString::new("top-secret"));
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = fired.clone();
+        let _watch = sa.watch_lock(&tok, move || {
+            f2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        b.reset().unwrap();
+        assert_eq!(a.state().unwrap(), BackendState::NotInitialised);
+        assert!(
+            !a.is_unlocked(),
+            "cached key must be wiped when state() observes an external reset"
+        );
+        assert!(
+            lease.with(|_| ()).is_none(),
+            "live leases must be invalidated when state() observes an external reset"
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "lock watchers must fire when state() observes an external reset"
+        );
+    }
+
+    #[test]
+    fn pin_vault_notifies_settings_subscribers() {
+        let s = Store::open_in_memory().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let _sub = s.subscribe_settings(move |ch| {
+            seen2.lock().unwrap().extend(ch.keys.clone());
+        });
+        let v = s.vault().with_params(KdfParams::weak_for_tests());
+        v.init("pw").unwrap();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|k| k == "secret_backend_resolved"),
+            "pinning secret_backend_resolved must notify settings subscribers"
+        );
     }
 
     #[test]

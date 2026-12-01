@@ -164,12 +164,23 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R>,
     ) -> Result<R> {
+        self.with_tx_then(f, |r| r)
+    }
+
+    /// Run `f` inside one write transaction, then run `after_commit` while still holding the
+    /// connection mutex (so in-memory caches stay atomic with the committed SQLite row with
+    /// lock order `conn -> cache`). Lock observers are delivered after releasing the mutex.
+    pub(crate) fn with_tx_then<R, Out>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R>,
+        after_commit: impl FnOnce(R) -> Out,
+    ) -> Result<Out> {
         let out = (|| {
             let mut guard = self.lock();
             let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
+            let r = f(&tx)?;
             tx.commit()?;
-            Ok(out)
+            Ok(after_commit(r))
         })();
         self.inner.lock_state.deliver();
         out

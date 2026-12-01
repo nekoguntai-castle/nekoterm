@@ -583,9 +583,10 @@ pub struct SshView {
     last_method: Option<&'static str>,
     /// "Save this password?" notice, shown inside the tab after a login with a typed password.
     offer: Option<SaveOffer>,
-    /// The password that logged in a quick-connect tab (no bookmark yet), leased like an offer and
-    /// dropped after the offer lifetime or when the vault locks. Only `adopt_bookmark` uses it.
-    quick_secret: Option<(Arc<Leased<Secret>>, Task<()>)>,
+    /// The password that logged in a quick-connect tab (no bookmark yet), bound to the exact
+    /// destination it authenticated against, leased like an offer and dropped on reconnect, after
+    /// the offer lifetime, or when the vault locks. Only `adopt_bookmark` uses it.
+    quick_secret: Option<(Destination, Arc<Leased<Secret>>, Task<()>)>,
     /// What this connection does about X11 and how it stands; reset by every connect attempt
     /// (a reconnect decides again and its counts start at zero).
     x11: crate::x11::PaneX11,
@@ -597,8 +598,9 @@ pub struct SshView {
     x11_waiting: bool,
     /// A Files pane (the view's kind never changes after it is made).
     files_mode: bool,
-    /// The file browser, once the first connection succeeded; it stays through reconnects.
-    files: Option<Entity<crate::files::FilesView>>,
+    /// The file browser and the exact destination it was created for; stays through reconnects to
+    /// the same destination and is dropped if the pane retargets to a different destination.
+    files: Option<(Destination, Entity<crate::files::FilesView>)>,
     _files_sub: Option<Subscription>,
     /// Waits for the connection under the browser to be lost.
     _watch: Option<AbortOnDrop>,
@@ -705,7 +707,7 @@ impl Focusable for SshView {
         }
         match (&self.term, &self.files) {
             (Some(t), _) => t.read(cx).focus_handle(cx),
-            (None, Some(f)) => f.read(cx).focus_handle(cx),
+            (None, Some((_, f))) => f.read(cx).focus_handle(cx),
             (None, None) => self.focus.clone(),
         }
     }
@@ -939,7 +941,11 @@ impl SshView {
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
-        self.start.bookmark_id.as_deref()
+        if self.edited {
+            None
+        } else {
+            self.start.bookmark_id.as_deref()
+        }
     }
 
     /// This view is a Files (SFTP) pane, not a shell.
@@ -1036,7 +1042,7 @@ impl SshView {
         if let Some(t) = &self.term {
             v.extend(t.read(cx).handles(cx));
         }
-        if let Some(f) = &self.files {
+        if let Some((_, f)) = &self.files {
             v.extend(f.read(cx).handles(cx));
         }
         if let Some(p) = &self.prompt {
@@ -1068,8 +1074,8 @@ impl SshView {
     }
 
     /// Hold the password of a quick-connect login (a lease: gone when the vault locks) until the
-    /// offer lifetime has passed.
-    fn keep_quick_secret(&mut self, secret: Secret, cx: &mut Context<Self>) {
+    /// offer lifetime has passed, bound to `dest` so a later retarget can never offer it elsewhere.
+    fn keep_quick_secret(&mut self, dest: Destination, secret: Secret, cx: &mut Context<Self>) {
         let Some(svc) = crate::app::services(cx) else {
             return;
         };
@@ -1078,29 +1084,30 @@ impl SshView {
             cx.background_executor().timer(offer_lifetime()).await;
             let _ = this.update(cx, |v, _| v.quick_secret = None);
         });
-        self.quick_secret = Some((lease, timer));
+        self.quick_secret = Some((dest, lease, timer));
     }
 
     /// The user saved a bookmark for the place this quick-connect tab went to: the tab belongs to
     /// it from now on (reconnects count as its uses), and a password typed for this login is offered
     /// for the vault through the ordinary "Save password" bar, for exactly this host, port and user.
     pub fn adopt_bookmark(&mut self, id: String, saved: Destination, cx: &mut Context<Self>) {
-        if self.start.bookmark_id.is_some() || self.start.private {
+        if self.start.bookmark_id.is_some() || self.edited || self.start.private {
             return;
         }
-        let t = &self.start.opts.target;
-        let login = Destination::new(&t.host, t.port, &t.user);
+        let login = self.current_target();
         self.start.bookmark_id = Some(id);
-        let secret = self
+        let quick = self
             .quick_secret
             .take()
-            .and_then(|(lease, _)| lease.with(|s| s.clone()));
-        // The password was typed for `login`: it is offered only when the saved bookmark goes to
-        // exactly that place, so "Save password" can never meet a bookmark that moved.
+            .and_then(|(dest, lease, _)| lease.with(|s| s.clone()).map(|secret| (dest, secret)));
+        // The password was typed for `dest`: it is offered only when the saved bookmark matches
+        // both the current login and the exact destination the password authenticated against.
         if offer_matches_login(&saved, &login) {
             self.start.destination = Some(login.clone());
-            if let Some(secret) = secret {
-                self.set_offer(secret, login, cx);
+            if let Some((secret_dest, secret)) = quick
+                && offer_matches_login(&saved, &secret_dest)
+            {
+                self.set_offer(secret, secret_dest, cx);
             }
         }
         cx.notify();
@@ -1243,7 +1250,7 @@ impl SshView {
         use crate::ui::display::title_text;
         if self.files_mode {
             return match &self.files {
-                Some(f) => f.read(cx).title(),
+                Some((_, f)) => f.read(cx).title(),
                 None => format!("Files \u{2014} {}", title_text(&self.start.label, "ssh")),
             };
         }
@@ -1285,29 +1292,24 @@ impl SshView {
         self.files_mode
     }
 
-    /// Which host this pane is for, as the Files toggle compares hosts: its bookmark, or else
-    /// its connection target (user, host, port).
+    fn current_target(&self) -> Destination {
+        let t = &self.start.opts.target;
+        Destination::new(&t.host, t.port, &t.user)
+    }
+
+    /// Which host this pane is for, as the Files toggle compares hosts: its bookmark (unless
+    /// retargeted via "Edit and retry"), or else its connection target (user, host, port).
     pub fn host_key(&self) -> crate::files_toggle::HostKey {
-        match &self.start.bookmark_id {
-            Some(b) => crate::files_toggle::HostKey::Bookmark(b.clone()),
-            None => crate::files_toggle::HostKey::Target {
-                user: self.start.opts.target.user.clone(),
-                host: self.start.opts.target.host.clone(),
-                port: self.start.opts.target.port,
-                private: self.start.private,
-            },
-        }
+        host_key_for(&self.start, self.edited)
     }
 
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
-        self.files.clone()
+        self.files.as_ref().map(|(_, f)| f.clone())
     }
 
     /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
     pub fn start_for_files(&self) -> SshStart {
-        let mut s = self.start.clone();
-        s.files = true;
-        s
+        start_for_files_of(&self.start, self.edited)
     }
 
     /// The pane's size changed (layout change); a later (re)start begins with it.
@@ -1348,8 +1350,16 @@ impl SshView {
         self.term = None;
         self._term_sub = None;
         self._watch = None;
-        if let Some(f) = &self.files {
-            f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
+        let target = self.current_target();
+        if let Some((files_dest, f)) = &self.files {
+            if *files_dest != target {
+                // Target changed (e.g. "Edit and retry" or bookmark retarget): drop the old
+                // browser so its Slot and TransferQueue can never upload to or delete on the new host.
+                self.files = None;
+                self._files_sub = None;
+            } else {
+                f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
+            }
         }
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
@@ -1358,9 +1368,10 @@ impl SshView {
         self.state = State::Connecting;
         self.last_method = None;
         self.drop_offer(cx);
-        if let Ok(mut c) = self.capture.lock() {
-            drop(c.take());
-        }
+        self.quick_secret = None;
+        // Fresh capture per attempt so an asynchronously aborting prior connect task can never
+        // deposit its typed secret into the new attempt's capture slot.
+        self.capture = Arc::new(Mutex::new(TypedCapture::default()));
         self.notices = self
             .start
             .notices
@@ -1807,7 +1818,7 @@ impl SshView {
                 // A quick connect has no bookmark yet: keep the password that logged in for a short while,
                 // in case the user saves one from the "Save as bookmark" bar (then it is offered for the vault).
                 let quick_pw = keeps_quick_password(
-                    self.start.bookmark_id.is_some(),
+                    self.start.bookmark_id.is_some() || self.edited,
                     self.start.private,
                     self.start.opts.jumps.len(),
                     self.last_method,
@@ -1818,7 +1829,7 @@ impl SshView {
                 // the core announced must be the one the password was typed for (a wrong password followed by a key or agent
                 // login is never offered), and the capture holds the last answer typed.
                 if should_offer_save(
-                    self.start.bookmark_id.is_some(),
+                    self.bookmark_id().is_some(),
                     self.last_method,
                     typed.offer_via(),
                 ) && let Some(pw) = typed.password
@@ -1827,7 +1838,8 @@ impl SshView {
                     self.set_offer(pw, dest, cx);
                 }
                 if let Some(pw) = quick_pw {
-                    self.keep_quick_secret(pw, cx);
+                    let dest = self.current_target();
+                    self.keep_quick_secret(dest, pw, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::Established);
@@ -1856,7 +1868,7 @@ impl SshView {
                     .map(|mut c| c.take())
                     .unwrap_or_default();
                 if should_offer_save(
-                    self.start.bookmark_id.is_some(),
+                    self.bookmark_id().is_some(),
                     self.last_method,
                     typed.offer_via(),
                 ) && let Some(pw) = typed.password
@@ -1924,14 +1936,14 @@ impl SshView {
 
     /// The browser inside learns that its connection is gone (or never came).
     fn files_down(&mut self, why: &str, cx: &mut Context<Self>) {
-        if let Some(f) = &self.files {
+        if let Some((_, f)) = &self.files {
             let why = why.to_string();
             f.update(cx, |f, cx| f.set_link(crate::files::Link::Down(why), cx));
         }
     }
 
-    /// A connection with an SFTP session is up: show it in the browser (made on the first one) and
-    /// watch the connection so that its loss is noticed.
+    /// A connection with an SFTP session is up: show it in the browser (made on the first one, or
+    /// replaced if the target changed) and watch the connection so that its loss is noticed.
     /// False when the browser could not be made (the state is then `Failed`).
     fn attach_files(
         &mut self,
@@ -1939,6 +1951,11 @@ impl SshView {
         sftp: SftpClient,
         cx: &mut Context<Self>,
     ) -> bool {
+        let target = self.current_target();
+        if self.files.as_ref().is_some_and(|(dest, _)| *dest != target) {
+            self.files = None;
+            self._files_sub = None;
+        }
         if self.files.is_none() {
             let host = self.start.opts.target.host.clone();
             let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());
@@ -1953,7 +1970,7 @@ impl SshView {
                             cx.emit(SshEvent::TitleChanged)
                         }
                     }));
-                    self.files = Some(view);
+                    self.files = Some((target, view));
                 }
                 Err(e) => {
                     self.state = State::Failed(Reason::Other(format!(
@@ -1963,7 +1980,7 @@ impl SshView {
                 }
             }
         }
-        if let Some(f) = &self.files {
+        if let Some((_, f)) = &self.files {
             f.update(cx, |f, cx| f.attach(sftp, cx));
         }
         if let Some(tx) = self.msg_tx.clone() {
@@ -1984,6 +2001,10 @@ impl SshView {
         }
         self._connect = None;
         self._pump = None;
+        if let Ok(mut c) = self.capture.lock() {
+            drop(c.take());
+        }
+        self.capture = Arc::new(Mutex::new(TypedCapture::default()));
         if self.files_mode {
             self.files_down("cancelled", cx);
         }
@@ -2012,6 +2033,17 @@ impl SshView {
         if self.edit_open() {
             return;
         }
+        // Banner letters, Enter-to-reconnect, Escape-to-cancel, and bringing back a set-aside
+        // banner only apply while the keyboard belongs to this layer (not while a modal, menu,
+        // palette, or quick-connect bar is open).
+        let accepts = if self.files_mode {
+            crate::ui::focus::files_view_accepts_input(cx)
+        } else {
+            crate::ui::focus::terminal_accepts_input(cx)
+        };
+        if !accepts {
+            return;
+        }
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
         // (review F2).
         if self.down()
@@ -2023,10 +2055,12 @@ impl SshView {
             return;
         }
         // The banner's letters, only while the session is down and the keyboard is in the panes.
-        let counts = self.press_gate(cx);
-        if disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting())
-            && crate::ui::focus::terminal_accepts_input(cx)
-        {
+        let counts = if self.down() {
+            self.press_gate(cx)
+        } else {
+            false
+        };
+        if disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
             let mods = Mods {
                 control: m.control,
                 alt: m.alt,
@@ -3025,6 +3059,33 @@ pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
     saved == login
 }
 
+/// Host identity of an SSH pane for the Files toggle: its bookmark while pointing at the bookmark,
+/// or its concrete target once retargeted via "Edit and retry" (or when opened without a bookmark).
+fn host_key_for(start: &SshStart, edited: bool) -> crate::files_toggle::HostKey {
+    match &start.bookmark_id {
+        Some(b) if !edited => crate::files_toggle::HostKey::Bookmark(b.clone()),
+        _ => crate::files_toggle::HostKey::Target {
+            user: start.opts.target.user.clone(),
+            host: start.opts.target.host.clone(),
+            port: start.opts.target.port,
+            private: start.private,
+        },
+    }
+}
+
+/// Starting options for opening a Files pane alongside an SSH shell pane. Once the shell pane has
+/// been retargeted via "Edit and retry", the Files pane must not inherit the original bookmark's id
+/// or saved-secret destination.
+fn start_for_files_of(start: &SshStart, edited: bool) -> SshStart {
+    let mut s = start.clone();
+    s.files = true;
+    if edited {
+        s.bookmark_id = None;
+        s.destination = None;
+    }
+    s
+}
+
 /// Offer to save a typed password only when it can be the one that logged in: the tab belongs to a
 /// bookmark, the user typed a password (`typed_via`: the method it was typed for, "password" or
 /// "keyboard-interactive" for one hidden password prompt), and the last authentication method the
@@ -3109,7 +3170,7 @@ impl Render for SshView {
             .capture_key_down(cx.listener(Self::on_key));
         match (&self.term, &self.files) {
             (Some(term), _) => root = root.child(div().size_full().child(term.clone())),
-            (None, Some(files)) => root = root.child(div().size_full().child(files.clone())),
+            (None, Some((_, files))) => root = root.child(div().size_full().child(files.clone())),
             (None, None) => {
                 let to_c = |c: alacritty_terminal::vte::ansi::Rgb| {
                     nekoterm_store::Color::new(c.r, c.g, c.b)
@@ -3302,6 +3363,31 @@ mod tests {
                 "never looser than it was"
             );
         }
+    }
+
+    #[test]
+    fn retargeted_pane_does_not_impersonate_original_bookmark_in_files_toggle_or_start() {
+        let mut s = loaded_start(Strict::Ask);
+        assert_eq!(
+            host_key_for(&s, false),
+            crate::files_toggle::HostKey::Bookmark("b1".into())
+        );
+        s.retarget(&edited());
+        assert_eq!(
+            host_key_for(&s, true),
+            crate::files_toggle::HostKey::Target {
+                user: "eve".into(),
+                host: "new.example".into(),
+                port: 2200,
+                private: false,
+            },
+            "edited retry must key Files by the edited target, not the original bookmark"
+        );
+        let fstart = start_for_files_of(&s, true);
+        assert!(fstart.files);
+        assert_eq!(fstart.bookmark_id, None);
+        assert_eq!(fstart.destination, None);
+        assert_eq!(fstart.opts.target.host, "new.example");
     }
 
     #[test]

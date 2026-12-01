@@ -91,17 +91,15 @@ pub struct Shared {
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
-    /// The session log of this tab, when logging. Output is handed to it from the parser thread
-    /// (it never blocks: a full queue drops and counts).
-    pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
+    /// The active session log and which trouble notices have already been shown for it. Kept
+    /// together under one mutex so `attach_log`/`detach_log` and `tell_log_trouble` are atomic.
+    log: Mutex<Option<ActiveLog>>,
     /// `log` holds a log (a cheap check for the parser thread, so a tab that does not log pays one atomic load).
     pub logging: AtomicBool,
     /// The log in `log` records typed input.
     log_input: AtomicBool,
     /// When typed input may be recorded (`streams::gate`).
     gate: crate::streams::gate::InputGate,
-    /// This log's trouble was already shown in the tab (once each, reset when a log starts).
-    log_told: Mutex<LogTold>,
     cols: AtomicU16,
     rows: AtomicU16,
     /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
@@ -117,6 +115,11 @@ pub struct Shared {
     /// A prompt mark (OSC 133;A or B) was parsed since the parser thread last looked: the
     /// session's start-up quiet time ends (`tab_activity::StartQuiet`).
     prompt_mark: AtomicBool,
+}
+
+struct ActiveLog {
+    log: nekoterm_core::log::SessionLog,
+    told: LogTold,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -144,7 +147,6 @@ impl Shared {
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
             gate: Default::default(),
-            log_told: Mutex::new(LogTold::default()),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             activity: AtomicBool::new(false),
@@ -165,35 +167,37 @@ impl Shared {
             }
         }));
         self.gate.reset();
-        *lock(&self.log_told) = LogTold::default();
-        self.log_input.store(log.logs_input(), Ordering::SeqCst);
-        *lock(&self.log) = Some(log);
-        self.logging.store(true, Ordering::SeqCst);
+        let logs_input = log.logs_input();
+        *lock(&self.log) = Some(ActiveLog {
+            log,
+            told: LogTold::default(),
+        });
+        // `log_input` is stored before `logging` (Release); readers load `logging` (Acquire) first.
+        self.log_input.store(logs_input, Ordering::Release);
+        self.logging.store(true, Ordering::Release);
     }
 
     /// Stop recording; the finished log is handed back to be flushed off the UI thread.
     pub fn detach_log(&self) -> Option<nekoterm_core::log::SessionLog> {
-        self.logging.store(false, Ordering::SeqCst);
-        self.log_input.store(false, Ordering::SeqCst);
-        lock(&self.log).take()
+        self.logging.store(false, Ordering::Release);
+        self.log_input.store(false, Ordering::Release);
+        lock(&self.log).take().map(|a| a.log)
     }
 
     /// The live log handle's file and state (`None`: not logging).
     pub fn log_snapshot(&self) -> Option<(std::path::PathBuf, nekoterm_core::log::LogState)> {
-        lock(&self.log).as_ref().map(|l| (l.path(), l.state()))
+        lock(&self.log)
+            .as_ref()
+            .map(|a| (a.log.path(), a.log.state()))
     }
 
-    /// Decide, before the input is sent (the terminal settings and the prompt are read as they are
-    /// now), whether what the user typed may be recorded (`streams::gate`).
-    fn decide_typed(
-        &self,
-        session: &dyn Session,
-        data: &[u8],
-    ) -> Option<crate::streams::gate::Decision> {
-        if !lock(&self.log).as_ref().is_some_and(|l| l.logs_input()) {
+    /// Read-only check, before the input is sent (the terminal settings and the prompt are read as
+    /// they are now), of whether typed input would be hidden if recorded (`streams::gate`).
+    fn peek_typed_hidden(&self, session: &dyn Session) -> Option<bool> {
+        if !lock(&self.log).as_ref().is_some_and(|a| a.log.logs_input()) {
             return None;
         }
-        Some(self.gate.decide(data, &self.facts(session)))
+        Some(self.gate.is_hidden(&self.facts(session)))
     }
 
     /// What is known about the session right now (the terminal settings and the telnet state).
@@ -224,7 +228,7 @@ impl Shared {
     fn log_typed(&self, decision: crate::streams::gate::Decision, data: &[u8]) {
         use crate::streams::gate::{Decision, MARKER};
         let guard = lock(&self.log);
-        let Some(l) = guard.as_ref().filter(|l| l.logs_input()) else {
+        let Some(l) = guard.as_ref().map(|a| &a.log).filter(|l| l.logs_input()) else {
             return;
         };
         match decision {
@@ -533,20 +537,23 @@ impl Terminal {
     /// log when it logs typed input (off unless the user asked, see `LogConfig::log_input`). Replies
     /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
     pub fn type_input(&self, data: &[u8]) {
-        // Decided first (the terminal settings change once the program reads the input), written only
-        // when the session took the input: refused input (connecting, queue full) never reaches the log.
-        let decision = (self.shared.logging.load(Ordering::Relaxed)
-            && self.shared.log_input.load(Ordering::Relaxed))
-        .then(|| self.shared.decide_typed(&*self.session, data))
+        // Snapshot the current output line and peek before sending (terminal settings change once
+        // the program reads the input), without mutating `InputGate`. Commit the gate state and
+        // write to the log only if the session accepted the input, and only against that same
+        // line generation so a fast password prompt arriving on `term-parse` is never wiped.
+        let snap = self.shared.gate.snapshot();
+        let hidden = (self.shared.logging.load(Ordering::Acquire)
+            && self.shared.log_input.load(Ordering::Acquire))
+        .then(|| self.shared.peek_typed_hidden(&*self.session))
         .flatten();
-        if decision.is_none() {
-            // No log decided (and so told the gate): Enter must still answer a password prompt.
-            self.shared.gate.typed(data);
-        }
-        if self.session.typed(data)
-            && let Some(d) = decision
-        {
-            self.shared.log_typed(d, data);
+        if self.session.typed(data) {
+            if let Some(hidden) = hidden {
+                let d = self.shared.gate.commit_at(hidden, data, snap);
+                self.shared.log_typed(d, data);
+            } else {
+                // No log decided (and so told the gate): Enter must still answer a password prompt.
+                self.shared.gate.typed_at(data, snap);
+            }
         }
     }
 
@@ -654,7 +661,7 @@ fn parse_loop(
                 None => break,
             }
         }
-        if shared.logging.load(Ordering::Relaxed) {
+        if shared.logging.load(Ordering::Acquire) {
             tell_log_trouble(&shared);
         }
         if !batch.is_empty() {
@@ -711,10 +718,10 @@ fn take_event(
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
             shared.gate.output(&b);
-            if shared.logging.load(Ordering::Relaxed)
-                && let Some(l) = lock(&shared.log).as_ref()
+            if shared.logging.load(Ordering::Acquire)
+                && let Some(a) = lock(&shared.log).as_ref()
             {
-                l.output(&b);
+                a.log.output(&b);
             }
             let n = b.len();
             batch.push(b);
@@ -791,19 +798,22 @@ fn log_notices(
 
 /// The log has a problem: say so, in the tab, as NekoTerm's own line (see [`log_notices`]).
 fn tell_log_trouble(shared: &Shared) {
-    if lock(&shared.log_told).stopped {
-        return;
-    }
-    let st = match lock(&shared.log).as_ref() {
-        Some(l) => l.stats(),
-        None => return,
+    let notices = {
+        let mut guard = lock(&shared.log);
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        if active.told.stopped {
+            return;
+        }
+        let st = active.log.stats();
+        log_notices(
+            &mut active.told,
+            st.error.as_deref(),
+            st.rotation_error.as_deref(),
+            st.dropped_bytes,
+        )
     };
-    let notices = log_notices(
-        &mut lock(&shared.log_told),
-        st.error.as_deref(),
-        st.rotation_error.as_deref(),
-        st.dropped_bytes,
-    );
     for n in notices {
         shared.push_notice(n);
     }
@@ -1712,7 +1722,10 @@ mod tests {
             .attach_log(nekoterm_core::log::SessionLog::open_background(
                 nekoterm_core::log::LogConfig::new(d2.path().join("ok.log")),
             ));
-        assert_eq!(*lock(&term.shared.log_told), LogTold::default());
+        assert_eq!(
+            lock(&term.shared.log).as_ref().map(|a| &a.told),
+            Some(&LogTold::default())
+        );
         finish(term);
     }
 
@@ -1777,7 +1790,7 @@ mod tests {
             let secs = t.elapsed().as_secs_f64();
             let dropped = lock(&term.shared.log)
                 .as_ref()
-                .map(|l| l.stats().dropped_bytes)
+                .map(|a| a.log.stats().dropped_bytes)
                 .unwrap_or(0);
             println!(
                 "log {name}: {:.1} MB/s through the parser, {dropped} bytes dropped by the log",
@@ -1931,6 +1944,54 @@ mod tests {
             r.activity_after("redraw after a round trip"),
             (false, false),
             "past the local quiet time, still inside the remote one"
+        );
+    }
+
+    #[test]
+    fn refused_enter_at_password_prompt_does_not_leak_subsequent_password_to_log() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("telnet.log");
+        let session = Arc::new(KindSession {
+            kind: nekoterm_core::stream::SessionKind::Telnet,
+            hidden: Mutex::new(None),
+            accepts: AtomicBool::new(true),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: session.clone(),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let cfg = nekoterm_core::log::LogConfig::new(&path).text().log_input();
+        let log = nekoterm_core::log::SessionLog::open_background(cfg);
+        let (term, _wake) = Terminal::start_logged(
+            connected,
+            80,
+            24,
+            Arc::new(Theme::default()),
+            EmuOptions::default(),
+            Some(log),
+        )
+        .expect("start");
+        out.send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+            .unwrap();
+        wait_bytes(&term, 10);
+
+        // Queue full: Enter is refused by the session, so the remote is still at "Password: ".
+        session.accepts.store(false, Ordering::SeqCst);
+        term.type_input(b"\r");
+        // Queue drains: user types their password and Enter.
+        session.accepts.store(true, Ordering::SeqCst);
+        term.type_input(b"supersecret\r");
+
+        finish(term);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("supersecret"),
+            "password must never be written to the session log after a refused Enter: {text:?}"
+        );
+        assert!(
+            text.contains(crate::streams::gate::MARKER),
+            "hidden marker must be written when the password is accepted: {text:?}"
         );
     }
 }

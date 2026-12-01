@@ -250,7 +250,11 @@ impl Root {
         }
         self.dock_opening
             .insert(host.clone(), std::time::Instant::now());
-        let (bookmark, overrides, view) = (ps.bookmark_id.clone(), ps.layers.clone(), v.clone());
+        let (bookmark, overrides, view) = (
+            v.read(cx).bookmark_id().map(str::to_string),
+            ps.layers.clone(),
+            v.clone(),
+        );
         match bookmark {
             Some(b) => self.connect_bookmark(b, Dest::Files(Placement::Dock), window, cx),
             None => {
@@ -411,7 +415,7 @@ impl Root {
             return;
         };
         let v = v.clone();
-        let bookmark = self.docks[i].state.bookmark_id.clone();
+        let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         // Only a request made now may restart this view if it is still alive when the answer comes.
         v.update(cx, |v, _| v.mark_reconnect());
         match bookmark {
