@@ -1,0 +1,2734 @@
+//! Application-global runtime and window registry (`docs/ui-design.md` section 2, item 16).
+//!
+//! Splits process-wide state (the single SQLite store, services, settings/themes/profiles/keymap
+//! snapshots, auto-lock idle timer, keychain watcher, update controller, cross-window broadcast
+//! state, and pending file-transfer cleanups) out of [`Root`] so any number of OS windows can
+//! share one store and stay synchronized without duplicate timers, sockets, or database handles.
+
+use crate::actions::Keymap;
+use crate::app::{
+    self, KeymapGlobal, ProfilesGlobal, Services, SettingsGlobal, TemporaryProfile, ThemesGlobal,
+};
+use crate::files::board;
+use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
+use crate::ssh_view::SshView;
+use crate::ui::broadcast::{self, Broadcast, Ended};
+use crate::ui::palette::Palette;
+use crate::ui::panes::{DetachedTab, Layout, PaneId};
+use crate::ui::tiles::Dir;
+use crate::ui::toast::ToastLevel;
+use futures::StreamExt;
+use gpui::{
+    AnyWindowHandle, App, AppContext, BorrowAppContext, Bounds, Entity, Global, Task, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, px, size,
+};
+use nekoterm_store::profiles::{Profile, ProfileChange};
+use nekoterm_store::settings::AppSettings;
+use nekoterm_store::{Store, Theme as StoreTheme};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Offset applied to newly opened windows when another window is already open, so stacked
+/// windows stay visibly distinct.
+const CASCADE_OFFSET: f32 = 28.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSummary {
+    pub id: WindowId,
+    pub number: usize,
+    pub title: String,
+    pub tab_count: usize,
+}
+
+/// Pure metadata registry of open windows (unit tested without a display server).
+#[derive(Default)]
+pub struct RegistryModel {
+    order: Vec<WindowId>,
+    entries: HashMap<WindowId, WindowSummary>,
+    active: Option<WindowId>,
+    next_number: usize,
+}
+
+impl RegistryModel {
+    /// Register a newly opened window, assigning it a sequential display number.
+    pub fn register(&mut self, id: WindowId, title: String, tab_count: usize) -> usize {
+        if let Some(existing) = self.entries.get(&id) {
+            return existing.number;
+        }
+        self.next_number += 1;
+        let number = self.next_number;
+        self.order.push(id);
+        self.entries.insert(
+            id,
+            WindowSummary {
+                id,
+                number,
+                title,
+                tab_count,
+            },
+        );
+        self.active = Some(id);
+        number
+    }
+
+    /// Remove a closed window; if it was the active one, fall back to the most recent remaining window.
+    pub fn unregister(&mut self, id: WindowId) {
+        self.order.retain(|w| *w != id);
+        self.entries.remove(&id);
+        if self.active == Some(id) {
+            self.active = self.order.last().copied();
+        }
+    }
+
+    pub fn set_active(&mut self, id: WindowId) {
+        if self.entries.contains_key(&id) {
+            self.active = Some(id);
+        }
+    }
+
+    pub fn update_summary(&mut self, id: WindowId, title: String, tab_count: usize) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.title = title;
+            e.tab_count = tab_count;
+        }
+    }
+
+    pub fn active(&self) -> Option<WindowId> {
+        self.active
+            .filter(|id| self.entries.contains_key(id))
+            .or_else(|| self.order.last().copied())
+    }
+
+    pub fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_last(&self, id: WindowId) -> bool {
+        self.order.len() <= 1 && self.entries.contains_key(&id)
+    }
+
+    pub fn ordered_ids(&self) -> Vec<WindowId> {
+        self.order.clone()
+    }
+
+    /// Other open windows in creation order, formatted for "Move tab to window...".
+    pub fn other_windows(&self, excluding: WindowId) -> Vec<WindowSummary> {
+        self.order
+            .iter()
+            .filter(|id| **id != excluding)
+            .filter_map(|id| self.entries.get(id).cloned())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn entry(&self, id: WindowId) -> Option<&WindowSummary> {
+        self.entries.get(&id)
+    }
+}
+
+/// Format a window summary for menus ("Window 2 — prod (3 tabs)").
+pub fn format_window_label(s: &WindowSummary) -> String {
+    let title = crate::ui::display::title_text(&s.title, "NekoTerm");
+    if s.tab_count == 1 {
+        format!("Window {} — {title}", s.number)
+    } else {
+        format!("Window {} — {title} ({} tabs)", s.number, s.tab_count)
+    }
+}
+
+#[derive(Clone)]
+pub enum StorePhase {
+    Opening,
+    Ready {
+        profile_existed: bool,
+        temporary: bool,
+    },
+    Failed(OpenFailure),
+}
+
+struct LiveWindow {
+    handle: AnyWindowHandle,
+    root: WeakEntity<Root>,
+    bounds: Bounds<gpui::Pixels>,
+}
+
+/// App-global runtime state stored as a GPUI `Global`.
+pub struct AppRuntime {
+    pub registry: RegistryModel,
+    windows: HashMap<WindowId, LiveWindow>,
+    pub store_phase: StorePhase,
+    pub settings: Arc<AppSettings>,
+    pub themes: Arc<Vec<StoreTheme>>,
+    pub profiles: Arc<Vec<Profile>>,
+    pub layouts: Vec<nekoterm_store::layouts::SavedLayout>,
+    pub keymap: Keymap,
+    pub palette: Palette,
+    read_gen: u64,
+    applied_gen: u64,
+    pending_restore: Option<(Option<PathBuf>, crate::update::restore::Taken)>,
+    initial_restore_taken: bool,
+    pub update: Option<Entity<crate::update::UpdateController>>,
+    pub global_broadcast: Broadcast,
+    last_activity: Instant,
+    idle_locked: bool,
+    lock_task: Option<Task<()>>,
+    pub keychain_waiting: bool,
+    pub quitting: bool,
+    cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
+    _subs: Vec<gpui::Subscription>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl Global for AppRuntime {}
+
+impl Default for AppRuntime {
+    fn default() -> Self {
+        let settings = Arc::new(AppSettings::default());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        let keymap = Keymap::from_overrides(&settings.keybindings);
+        AppRuntime {
+            registry: RegistryModel::default(),
+            windows: HashMap::new(),
+            store_phase: StorePhase::Opening,
+            settings,
+            themes,
+            profiles: Arc::new(Vec::new()),
+            layouts: Vec::new(),
+            keymap,
+            palette,
+            read_gen: 0,
+            applied_gen: 0,
+            pending_restore: None,
+            initial_restore_taken: false,
+            update: None,
+            global_broadcast: Broadcast::default(),
+            last_activity: Instant::now(),
+            idle_locked: false,
+            lock_task: None,
+            keychain_waiting: false,
+            quitting: false,
+            cleanups: Vec::new(),
+            _subs: Vec::new(),
+            _tasks: Vec::new(),
+        }
+    }
+}
+
+/// Ensure `AppRuntime` and base GPUI globals exist (safe to call from tests or `main`).
+pub fn ensure_runtime(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_some() {
+        return;
+    }
+    let mut rt = AppRuntime::default();
+    let update = cx.new(|_| crate::update::UpdateController::new());
+    let sub = cx.subscribe(&update, |_u, ev: &crate::update::UpdateEvent, cx| {
+        on_update_event(ev, cx);
+    });
+    rt._subs.push(sub);
+    rt.update = Some(update);
+    cx.set_global(rt.palette);
+    cx.set_global(SettingsGlobal(rt.settings.clone()));
+    cx.set_global(ThemesGlobal(rt.themes.clone()));
+    cx.set_global(ProfilesGlobal(rt.profiles.clone()));
+    cx.set_global(KeymapGlobal(rt.keymap.clone()));
+    cx.set_global(rt);
+}
+
+/// Initialize the app runtime from `main`, start watching the keychain and opening the store.
+pub fn init(cx: &mut App) {
+    ensure_runtime(cx);
+    watch_keychain(cx);
+    start_store_open(cx);
+}
+
+/// Initialize the app runtime in tests with an already-opened in-memory store (never touching disk
+/// or the OS keychain).
+#[cfg(all(test, not(windows)))]
+pub fn init_for_test(store: Store, cx: &mut App) {
+    let snap = store.load_startup_snapshot().expect("snapshot");
+    let layouts = store.list_layouts().unwrap_or_default();
+    let opened = Opened {
+        store,
+        settings: snap.settings,
+        themes: snap.themes,
+        profiles: snap.profiles,
+        layouts,
+        trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+        profile_existed: snap.profile_existed,
+        restore: (None, crate::update::restore::Taken::NoFile),
+    };
+    ensure_runtime(cx);
+    on_store_opened(Ok(opened), cx);
+}
+
+/// Take the startup restore snapshot once for the very first window only.
+pub fn take_startup_restore(
+    cx: &mut App,
+) -> Option<(Option<PathBuf>, crate::update::restore::Taken)> {
+    cx.try_global::<AppRuntime>()?;
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        if rt.initial_restore_taken {
+            None
+        } else {
+            rt.initial_restore_taken = true;
+            rt.pending_restore.take()
+        }
+    })
+}
+
+pub fn is_quitting(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>().is_some_and(|rt| rt.quitting)
+}
+
+pub fn keychain_waiting(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.keychain_waiting)
+}
+
+pub fn other_windows(excluding: WindowId, cx: &App) -> Vec<WindowSummary> {
+    cx.try_global::<AppRuntime>()
+        .map(|rt| rt.registry.other_windows(excluding))
+        .unwrap_or_default()
+}
+
+pub fn is_last_window(id: WindowId, cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_none_or(|rt| rt.registry.is_last(id))
+}
+
+pub fn active_window_id(cx: &App) -> Option<WindowId> {
+    cx.try_global::<AppRuntime>()?.registry.active()
+}
+
+pub fn active_window_handle(cx: &App) -> Option<AnyWindowHandle> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    let id = rt.registry.active()?;
+    rt.windows.get(&id).map(|w| w.handle)
+}
+
+pub fn current_read_gen(cx: &App) -> u64 {
+    cx.try_global::<AppRuntime>().map_or(0, |rt| rt.read_gen)
+}
+
+pub fn window_count(cx: &App) -> usize {
+    cx.try_global::<AppRuntime>()
+        .map_or(0, |rt| rt.registry.count())
+}
+
+/// Should `window` update single-instance GPUI globals (`KeyboardGate`, `DialogOpen`,
+/// `ModalsOpen`, `WindowStatus`, etc.)? Background windows redrawing (e.g. terminal output)
+/// must not overwrite globals owned by the active window.
+pub fn is_active_window_for_globals(window: &Window, cx: &App) -> bool {
+    if window.is_window_active() || window_count(cx) <= 1 {
+        return true;
+    }
+    active_window_id(cx) == Some(window.window_handle().window_id())
+}
+
+/// Keep `AppRuntime`'s cached settings and `SettingsGlobal` in sync after an optimistic local
+/// settings update (before the SQLite write event cycles back).
+pub fn update_settings_optimistic(settings: Arc<AppSettings>, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.settings = settings.clone();
+        });
+    }
+    cx.set_global(SettingsGlobal(settings));
+}
+
+/// Look up the split layout and pane header heights of `tab_id` inside `win_id` (used when
+/// checking cross-window dock drops).
+pub fn tab_layout_and_headers_in_window(
+    win_id: WindowId,
+    tab_id: u64,
+    cx: &App,
+) -> Option<(Layout, HashMap<PaneId, f32>)> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    let root = rt.windows.get(&win_id)?.root.upgrade()?;
+    root.read(cx).tab_layout_and_headers_if_movable(tab_id, cx)
+}
+
+fn live_windows(cx: &App) -> Vec<(WindowId, AnyWindowHandle, WeakEntity<Root>)> {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return Vec::new();
+    };
+    rt.registry
+        .ordered_ids()
+        .into_iter()
+        .filter_map(|id| rt.windows.get(&id).map(|w| (id, w.handle, w.root.clone())))
+        .collect()
+}
+
+/// Register a newly constructed `Root` window.
+pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
+    ensure_runtime(cx);
+    let handle = window.window_handle();
+    let id = handle.window_id();
+    let bounds = window.bounds();
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.registry.register(id, "NekoTerm".into(), 0);
+        rt.windows.insert(
+            id,
+            LiveWindow {
+                handle,
+                root,
+                bounds,
+            },
+        );
+    });
+}
+
+pub fn update_window_meta(window: &Window, title: String, tab_count: usize, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let bounds = window.bounds();
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.registry.update_summary(id, title, tab_count);
+        if let Some(w) = rt.windows.get_mut(&id) {
+            w.bounds = bounds;
+        }
+    });
+}
+
+pub fn update_window_bounds(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let bounds = window.bounds();
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        if let Some(w) = rt.windows.get_mut(&id) {
+            w.bounds = bounds;
+        }
+    });
+}
+
+pub fn note_window_activated(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let bounds = window.bounds();
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.registry.set_active(id);
+        if let Some(w) = rt.windows.get_mut(&id) {
+            w.bounds = bounds;
+        }
+    });
+}
+
+/// Remove closed windows from the registry (called from `cx.on_window_closed` and `Root` drop).
+pub fn prune_closed_windows(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let live_ids: std::collections::HashSet<WindowId> =
+        cx.windows().into_iter().map(|h| h.window_id()).collect();
+    let gone = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let gone: Vec<WindowId> = rt
+            .registry
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        for id in &gone {
+            rt.registry.unregister(*id);
+            rt.windows.remove(id);
+        }
+        gone
+    });
+    for id in &gone {
+        crate::ui::tooltip::clear_live_group_for_owner(id.as_u64());
+    }
+    if !gone.is_empty() {
+        reconcile_global_broadcast(cx);
+    }
+}
+
+/// Forward pending file-browser cleanup receivers from a closing non-last window so an app quit
+/// still waits for them.
+pub fn add_cleanups(cleanups: Vec<futures::channel::oneshot::Receiver<bool>>, cx: &mut App) {
+    if cleanups.is_empty() || cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.cleanups.extend(cleanups));
+}
+
+/// Open a brand-new OS window running `Root`.
+pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHandle<Root>> {
+    ensure_runtime(cx);
+    let mut bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+    if let Some(active) = active_window_handle(cx) {
+        let _ = active.update(cx, |_, window, _| {
+            let b = window.bounds();
+            bounds = Bounds::new(
+                gpui::point(
+                    b.origin.x + px(CASCADE_OFFSET),
+                    b.origin.y + px(CASCADE_OFFSET),
+                ),
+                b.size,
+            );
+        });
+    }
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| Root::new(window, cx, initial)),
+    );
+    match opened {
+        Ok(h) => {
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+            Some(h)
+        }
+        Err(e) => {
+            eprintln!("nekoterm: could not open a window: {e}");
+            None
+        }
+    }
+}
+
+/// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
+/// otherwise routes to the active (or first) open window.
+pub fn handle_handoff(req: crate::single_instance::Request, cx: &mut App) {
+    if req.new_window {
+        let initial = crate::root::initial_from_handoff(req);
+        open_new_window(initial, cx);
+        return;
+    }
+    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_handoff(req, window, cx));
+            }
+        });
+    } else {
+        let initial = crate::root::initial_from_handoff(req);
+        open_new_window(initial, cx);
+    }
+}
+
+/// Find another open NekoTerm window whose global bounds contain `global_pt`.
+pub fn window_at_global_point(
+    global_pt: gpui::Point<gpui::Pixels>,
+    excluding: WindowId,
+    cx: &App,
+) -> Option<WindowId> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    // Check in reverse order (most recently registered/activated on top first).
+    let active = rt.registry.active();
+    if let Some(id) = active
+        && id != excluding
+        && let Some(w) = rt.windows.get(&id)
+        && w.bounds.contains(&global_pt)
+    {
+        return Some(id);
+    }
+    rt.registry.ordered_ids().into_iter().rev().find(|id| {
+        *id != excluding
+            && rt
+                .windows
+                .get(id)
+                .is_some_and(|w| w.bounds.contains(&global_pt))
+    })
+}
+
+/// Show a toast on the active (or first) window.
+pub fn toast_active(level: ToastLevel, text: String, cx: &mut App) {
+    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.toast_public(level, text, cx));
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- store & global lifecycle
+
+pub fn start_store_open(cx: &mut App) {
+    ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.store_phase = StorePhase::Opening;
+    });
+    let mut rx = match take_prefetched_store() {
+        Some(rx) => rx,
+        None => match crate::root::spawn_store_open_public() {
+            Ok(rx) => rx,
+            Err(e) => {
+                on_store_opened(
+                    Err(OpenFailure {
+                        path: PathBuf::new(),
+                        message: format!("could not start the storage thread: {e}"),
+                        newer_version: false,
+                    }),
+                    cx,
+                );
+                return;
+            }
+        },
+    };
+    match rx.try_recv() {
+        Ok(Some(r)) => {
+            on_store_opened(r, cx);
+            return;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            on_store_opened(
+                Err(OpenFailure {
+                    path: PathBuf::new(),
+                    message: "the storage thread stopped".into(),
+                    newer_version: false,
+                }),
+                cx,
+            );
+            return;
+        }
+    }
+    let task = cx.spawn(async move |cx| {
+        let r = rx.await.unwrap_or_else(|_| {
+            Err(OpenFailure {
+                path: PathBuf::new(),
+                message: "the storage thread stopped".into(),
+                newer_version: false,
+            })
+        });
+        let _ = cx.update(|cx| on_store_opened(r, cx));
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| rt._tasks.push(task));
+}
+
+pub fn activate_temporary_profile(cx: &mut App) -> Result<(), String> {
+    let o = open_temporary()?;
+    cx.set_global(TemporaryProfile);
+    on_store_opened_with_temp(Ok(o), true, cx);
+    Ok(())
+}
+
+pub fn on_store_opened(r: Result<Opened, OpenFailure>, cx: &mut App) {
+    on_store_opened_with_temp(r, false, cx);
+}
+
+fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx: &mut App) {
+    crate::stats::trace("store-opened");
+    ensure_runtime(cx);
+    match r {
+        Err(f) => {
+            eprintln!(
+                "nekoterm: storage unavailable: {} ({})",
+                f.message,
+                f.path.display()
+            );
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.store_phase = StorePhase::Failed(f.clone());
+            });
+            for (_, handle, _) in live_windows(cx) {
+                let _ = handle.update(cx, |view, window, cx| {
+                    if let Ok(root) = view.downcast::<Root>() {
+                        root.update(cx, |r, cx| r.on_runtime_store_failed(f.clone(), window, cx));
+                    }
+                });
+            }
+        }
+        Ok(o) => {
+            let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
+            cx.set_global(services);
+
+            // Subscribe ONCE on the shared Store for settings, profiles, and vault lock.
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+            o.store.subscribe_settings(move |c| {
+                let _ = tx.unbounded_send(c.keys.clone());
+            });
+            let settings_task = cx.spawn(async move |cx| {
+                while let Some(keys) = rx.next().await {
+                    while rx.try_recv().is_ok() {}
+                    let _ = keys;
+                    let ok = cx.update(|cx| reload_all(true, None, cx));
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let (ptx, mut prx) = futures::channel::mpsc::unbounded::<ProfileChange>();
+            o.store.subscribe_profiles(move |c| {
+                let _ = ptx.unbounded_send(c.clone());
+            });
+            let profiles_task = cx.spawn(async move |cx| {
+                while let Some(change) = prx.next().await {
+                    let ok = cx.update(|cx| reload_all(false, Some(change), cx));
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let (ltx, mut lrx) = futures::channel::mpsc::unbounded::<bool>();
+            let store_for_lock = o.store.clone();
+            let lock_task = cx.spawn(async move |cx| {
+                let arm = |store: &Store| {
+                    let token = store.lock_token();
+                    let (tx, t2) = (ltx.clone(), token.clone());
+                    store.watch_lock(&token, move || {
+                        let _ = tx.unbounded_send(t2.lost_to_another_handle());
+                    })
+                };
+                let mut _watch = arm(&store_for_lock);
+                while let Some(changed) = lrx.next().await {
+                    while lrx.try_recv().is_ok() {}
+                    _watch = arm(&store_for_lock);
+                    let ok = cx.update(|cx| broadcast_vault_locked_by_store(changed, cx));
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let settings = Arc::new(o.settings);
+            let themes = Arc::new(o.themes);
+            let profiles = Arc::new(o.profiles);
+            let keymap = Keymap::from_overrides(&settings.keybindings);
+            let cid = crate::appearance::chrome_theme_id(&settings);
+            let palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
+
+            cx.set_global(SettingsGlobal(settings.clone()));
+            cx.set_global(ThemesGlobal(themes.clone()));
+            cx.set_global(ProfilesGlobal(profiles.clone()));
+            cx.set_global(KeymapGlobal(keymap.clone()));
+            cx.set_global(palette);
+
+            let update_ctl = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.store_phase = StorePhase::Ready {
+                    profile_existed: o.profile_existed,
+                    temporary,
+                };
+                rt.settings = settings.clone();
+                rt.themes = themes.clone();
+                rt.profiles = profiles.clone();
+                rt.layouts = o.layouts;
+                rt.keymap = keymap.clone();
+                rt.palette = palette;
+                rt.pending_restore = Some(o.restore);
+                rt._tasks.push(settings_task);
+                rt._tasks.push(profiles_task);
+                rt._tasks.push(lock_task);
+                rt.update.clone()
+            });
+
+            if let Some(u) = update_ctl {
+                u.update(cx, |u, cx| u.apply_settings(&settings, cx));
+            }
+            schedule_auto_lock(cx);
+
+            for (_, handle, _) in live_windows(cx) {
+                let _ = handle.update(cx, |view, window, cx| {
+                    if let Ok(root) = view.downcast::<Root>() {
+                        root.update(cx, |r, cx| r.on_runtime_store_ready(window, cx));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
+/// live window.
+pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) {
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let generation = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.read_gen += 1;
+        rt.read_gen
+    });
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_spawn(async move {
+                let st = svc.store().clone();
+                let settings = st.settings().ok()?;
+                let themes = st.list_themes().ok()?;
+                let profiles = match st.list_profiles() {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        crate::profile_events::log_read_failure(&e);
+                        None
+                    }
+                };
+                Some((settings, themes, profiles))
+            })
+            .await;
+        let Some((settings, themes, profiles)) = res else {
+            return;
+        };
+        let _ = cx.update(|cx| {
+            apply_reloaded(
+                full,
+                profile_change,
+                generation,
+                settings,
+                themes,
+                profiles,
+                cx,
+            );
+        });
+    })
+    .detach();
+}
+
+fn apply_reloaded(
+    full: bool,
+    profile_change: Option<ProfileChange>,
+    generation: u64,
+    settings: AppSettings,
+    themes: Vec<StoreTheme>,
+    profiles: Option<Vec<Profile>>,
+    cx: &mut App,
+) {
+    let settings = Arc::new(settings);
+    let themes = Arc::new(themes);
+
+    let (accepted, changed, keymap, palette, profiles_arc, update_ctl) = cx
+        .update_global::<AppRuntime, _>(|rt, _| {
+            if !crate::profile_events::accept_read(&mut rt.applied_gen, generation) {
+                return (
+                    false,
+                    false,
+                    rt.keymap.clone(),
+                    rt.palette,
+                    rt.profiles.clone(),
+                    rt.update.clone(),
+                );
+            }
+            let profiles_arc = profiles
+                .map(Arc::new)
+                .unwrap_or_else(|| rt.profiles.clone());
+            let changed = full || *settings != *rt.settings || *themes != *rt.themes;
+            if changed {
+                if settings.keybindings != rt.settings.keybindings
+                    || rt.keymap.overrides() != settings.keybindings
+                {
+                    rt.keymap = Keymap::from_overrides(&settings.keybindings);
+                }
+                let cid = crate::appearance::chrome_theme_id(&settings);
+                rt.palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
+                rt.settings = settings.clone();
+                rt.themes = themes.clone();
+            }
+            rt.profiles = profiles_arc.clone();
+            (
+                true,
+                changed,
+                rt.keymap.clone(),
+                rt.palette,
+                profiles_arc,
+                rt.update.clone(),
+            )
+        });
+
+    if accepted {
+        cx.set_global(ProfilesGlobal(profiles_arc.clone()));
+        if changed {
+            cx.set_global(SettingsGlobal(settings.clone()));
+            cx.set_global(ThemesGlobal(themes.clone()));
+            cx.set_global(KeymapGlobal(keymap));
+            cx.set_global(palette);
+            if let Some(u) = update_ctl {
+                u.update(cx, |u, cx| u.apply_settings(&settings, cx));
+            }
+            schedule_auto_lock(cx);
+        }
+    }
+
+    for (_, handle, _) in live_windows(cx) {
+        let pc = profile_change.clone();
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| {
+                    r.on_global_reloaded(accepted, changed, pc, Some(generation), window, cx);
+                });
+            }
+        });
+    }
+}
+
+pub fn broadcast_bookmarks_changed(cx: &mut App) {
+    for (_, handle, _) in live_windows(cx) {
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_bookmarks_changed(window, cx));
+            }
+        });
+    }
+}
+
+pub fn update_runtime_layouts(
+    layouts: Vec<nekoterm_store::layouts::SavedLayout>,
+    cx: &mut App,
+) {
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| rt.layouts = layouts);
+    }
+}
+
+pub fn broadcast_layouts_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_layouts_changed(cx));
+            }
+        });
+    }
+}
+
+pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.reload_sidebar_only(cx));
+            }
+        });
+    }
+}
+
+pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
+    for (_, handle, _) in live_windows(cx) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_vault_locked_global(cx));
+            }
+        });
+    }
+    if let Some(msg) = toast_msg {
+        toast_active(ToastLevel::Info, msg, cx);
+    }
+}
+
+fn broadcast_vault_locked_by_store(changed: bool, cx: &mut App) {
+    for (_, handle, _) in live_windows(cx) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_vault_locked_global(cx));
+            }
+        });
+    }
+    if changed {
+        toast_active(
+            ToastLevel::Warning,
+            "The password vault was locked: another NekoTerm window or process changed or reset it. Unlock it again with the current master password.".into(),
+            cx,
+        );
+    }
+}
+
+pub fn broadcast_vault_unlocked(source_window: WindowId, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.idle_locked = false;
+            rt.last_activity = Instant::now();
+        });
+        schedule_auto_lock(cx);
+    }
+    for (id, handle, _) in live_windows(cx) {
+        if id == source_window {
+            continue;
+        }
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_vault_unlocked_elsewhere(window, cx));
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- auto-lock & keychain
+
+pub fn touch_activity(cx: &mut App) {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return;
+    };
+    let need_reschedule = rt.idle_locked;
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.last_activity = Instant::now();
+        if rt.idle_locked {
+            rt.idle_locked = false;
+        }
+    });
+    if need_reschedule {
+        schedule_auto_lock(cx);
+    }
+}
+
+pub fn schedule_auto_lock(cx: &mut App) {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return;
+    };
+    let minutes = rt.settings.auto_lock_minutes.min(1440);
+    let ready = matches!(rt.store_phase, StorePhase::Ready { .. });
+    let idle_locked = rt.idle_locked;
+    if minutes == 0 || !ready || idle_locked {
+        cx.update_global::<AppRuntime, _>(|rt, _| rt.lock_task = None);
+        return;
+    }
+    let limit = Duration::from_secs(u64::from(minutes) * 60);
+    let task = cx.spawn(async move |cx| {
+        loop {
+            let state = cx.update(|cx| {
+                let rt = cx.try_global::<AppRuntime>()?;
+                Some((rt.last_activity.elapsed(), rt.idle_locked))
+            });
+            let Ok(Some((idle, locked))) = state else {
+                return;
+            };
+            if locked {
+                return;
+            }
+            if crate::secrets_ui::auto_lock_due(Instant::now() - idle, Instant::now(), minutes) {
+                let _ = cx.update(|cx| {
+                    cx.update_global::<AppRuntime, _>(|rt, _| rt.idle_locked = true);
+                    lock_vault_global(true, cx);
+                });
+                return;
+            }
+            cx.background_executor()
+                .timer(limit - idle + Duration::from_millis(50))
+                .await;
+        }
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.lock_task = Some(task));
+}
+
+pub fn lock_vault_global(idle: bool, cx: &mut App) {
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let was = cx
+            .background_spawn(async move {
+                let v = svc.store().vault();
+                let was = v.is_unlocked();
+                v.lock();
+                was
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if was {
+                let msg = if idle {
+                    "The password vault was locked after being idle."
+                } else {
+                    "The password vault is locked."
+                };
+                broadcast_vault_locked(Some(msg.into()), cx);
+            } else if !idle {
+                toast_active(
+                    ToastLevel::Info,
+                    "Nothing to lock: the password vault is not unlocked.".into(),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
+}
+
+fn watch_keychain(cx: &mut App) {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let weak = Arc::downgrade(&notify);
+    let hook = nekoterm_store::keychain::add_activity_hook(Arc::new(move || {
+        if let Some(n) = weak.upgrade() {
+            n.notify_one();
+        }
+    }));
+    let task = cx.spawn(async move |cx| {
+        let _hook = hook;
+        let mut last_waiting = false;
+        loop {
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
+            let waiting = nekoterm_store::keychain::waiting_for().is_some();
+            let late = nekoterm_store::keychain::take_late_notices();
+            if waiting != last_waiting || !late.is_empty() {
+                last_waiting = waiting;
+                let alive = cx.update(|cx| {
+                    if let Some(rt) = cx.try_global::<AppRuntime>() {
+                        let changed = rt.keychain_waiting != waiting;
+                        if changed {
+                            cx.update_global::<AppRuntime, _>(|rt, _| {
+                                rt.keychain_waiting = waiting;
+                            });
+                            for (_, handle, _) in live_windows(cx) {
+                                let _ = handle.update(cx, |view, _, cx| {
+                                    cx.notify(view.entity_id());
+                                });
+                            }
+                        }
+                        if !late.is_empty() {
+                            notify_late_keychain(late, cx);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+            if nekoterm_store::keychain::has_active_waits() {
+                futures::future::select(
+                    notified,
+                    std::pin::pin!(cx.background_executor().timer(Duration::from_millis(250))),
+                )
+                .await;
+            } else {
+                notified.await;
+            }
+        }
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| rt._tasks.push(task));
+}
+
+pub fn cancel_keychain_wait(excluding: Option<WindowId>, cx: &mut App) {
+    nekoterm_store::keychain::cancel_waiting();
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| rt.keychain_waiting = false);
+    }
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            cx.notify(view.entity_id());
+        });
+    }
+}
+
+fn notify_late_keychain(late: Vec<nekoterm_store::keychain::LateNotice>, cx: &mut App) {
+    let svc = app::services(cx);
+    cx.spawn(async move |cx| {
+        let msgs = cx
+            .background_spawn(async move {
+                late.into_iter()
+                    .map(|n| {
+                        let title = svc
+                            .as_ref()
+                            .and_then(|s| s.store().get_bookmark(&n.key.owner).ok())
+                            .map(|b| b.title)
+                            .unwrap_or_else(|| "a bookmark".into());
+                        let what = crate::secrets_ui::slot_kind(&n.key.slot);
+                        if n.unverified {
+                            format!("The system keychain answered late. The {what} for \"{title}\" could not be verified; enter it again.")
+                        } else {
+                            format!("The system keychain answered late, after the save was reported as failed. The {what} for \"{title}\" was not kept; enter it again.")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            for m in msgs {
+                toast_active(ToastLevel::Warning, m, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
+    use crate::update::UpdateEvent;
+    match ev {
+        UpdateEvent::Toast(level, text) => toast_active(*level, text.clone(), cx),
+        UpdateEvent::OpenDetails => {
+            if let Some(handle) =
+                active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
+            {
+                let _ = handle.update(cx, |view, window, cx| {
+                    if let Ok(root) = view.downcast::<Root>() {
+                        root.update(cx, |r, cx| r.open_update_details_public(window, cx));
+                    }
+                });
+            }
+        }
+        UpdateEvent::InstallNow => {
+            if let Some(handle) =
+                active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
+            {
+                request_app_quit(true, handle.window_id(), cx);
+            }
+        }
+        UpdateEvent::DownloadReady => {
+            let mut on_top_window = None;
+            for (id, handle, _) in live_windows(cx) {
+                let is_top = handle
+                    .update(cx, |view, _, cx| {
+                        view.downcast::<Root>()
+                            .ok()
+                            .is_some_and(|r| r.read(cx).update_dialog_is_top())
+                    })
+                    .unwrap_or(false);
+                if is_top {
+                    on_top_window = Some(id);
+                    break;
+                }
+            }
+            let quitting = is_quitting(cx);
+            if crate::update::state::proceed_after_download(on_top_window.is_some(), quitting)
+                && let Some(id) = on_top_window
+            {
+                request_app_quit(true, id, cx);
+            } else {
+                toast_active(
+                    ToastLevel::Info,
+                    "The update is downloaded and ready. Open Details and click Install and close."
+                        .into(),
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- app-wide quit
+
+pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
+    if is_quitting(cx) {
+        return;
+    }
+    let windows = live_windows(cx);
+    if windows.is_empty() {
+        cx.quit();
+        return;
+    }
+    let mut live_count = 0usize;
+    let mut decisions = Vec::new();
+    for (_, handle, _) in &windows {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                let r = root.read(cx);
+                live_count += r.live_session_count(cx);
+                decisions.extend(r.transfer_close_decisions(cx));
+            }
+        });
+    }
+    let transfers = match board::CloseDecision::merge(decisions) {
+        board::CloseDecision::Close => None,
+        ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
+    };
+    let confirm_on_close = cx
+        .try_global::<AppRuntime>()
+        .is_none_or(|rt| rt.settings.confirm_on_close);
+    let ask_for_sessions =
+        crate::update::state::ask_about_sessions(install, confirm_on_close, live_count);
+    if ask_for_sessions || transfers.is_some() {
+        let mut message = match live_count {
+            0 => String::new(),
+            1 => "One session is still running. Quitting ends it.".to_string(),
+            n => format!("{n} sessions are still running. Quitting ends them."),
+        };
+        if let Some(note) = &transfers {
+            message = format!("{message} {note}").trim().to_string();
+        }
+        let (title, confirm_label) = if install {
+            (
+                "Install the update and close NekoTerm?",
+                "Install and close",
+            )
+        } else {
+            ("Quit NekoTerm?", "Quit")
+        };
+        let target_handle = cx
+            .try_global::<AppRuntime>()
+            .and_then(|rt| rt.windows.get(&anchor_window).map(|w| w.handle))
+            .or_else(|| active_window_handle(cx))
+            .or_else(|| cx.windows().into_iter().next());
+        if let Some(handle) = target_handle {
+            let _ = handle.update(cx, |view, window, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| {
+                        r.open_quit_confirm(
+                            title.into(),
+                            message,
+                            confirm_label.into(),
+                            install,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            });
+        }
+    } else {
+        quit_now_all(install, cx);
+    }
+}
+
+pub fn quit_now_all(install: bool, cx: &mut App) {
+    if is_quitting(cx) {
+        return;
+    }
+    if install
+        && let Some(u) = cx
+            .try_global::<AppRuntime>()
+            .and_then(|rt| rt.update.clone())
+    {
+        let ok = u.update(cx, |u, cx| u.commit_install_quit(cx));
+        if let Err(why) = ok {
+            toast_active(ToastLevel::Error, why, cx);
+            return;
+        }
+    }
+    let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.quitting = true;
+        std::mem::take(&mut rt.cleanups)
+    });
+    // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
+    if let Some(handle) = active_window_handle(cx)
+        .or_else(|| live_windows(cx).into_iter().next().map(|(_, h, _)| h))
+    {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.write_session_snapshot_now(cx));
+            }
+        });
+    }
+    for (_, handle, _) in live_windows(cx) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| waits.extend(r.begin_window_shutdown(cx)));
+            }
+        });
+    }
+    if waits.is_empty() {
+        finish_app_quit(install, cx);
+        return;
+    }
+    let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
+    cx.spawn(async move |cx| {
+        let all = Box::pin(futures::future::join_all(waits));
+        let timer = Box::pin(cx.background_executor().timer(bound));
+        futures::future::select(all, timer).await;
+        let _ = cx.update(|cx| finish_app_quit(install, cx));
+    })
+    .detach();
+}
+
+fn finish_app_quit(install: bool, cx: &mut App) {
+    if install {
+        write_all_windows_restore_snapshot(cx);
+        if let Some(u) = cx
+            .try_global::<AppRuntime>()
+            .and_then(|rt| rt.update.clone())
+        {
+            let started = u.update(cx, |u, cx| u.start_installer(cx));
+            if let Err(why) = started {
+                if let Ok(dir) = nekoterm_store::default_data_dir() {
+                    crate::update::restore::remove(&dir);
+                }
+                toast_active(
+                    ToastLevel::Error,
+                    format!("{why} NekoTerm closes in a few seconds."),
+                    cx,
+                );
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+                return;
+            }
+        }
+    }
+    cx.quit();
+}
+
+fn write_all_windows_restore_snapshot(cx: &App) {
+    use crate::update::restore::{self, Snapshot};
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return;
+    };
+    if matches!(
+        rt.store_phase,
+        StorePhase::Ready {
+            temporary: true,
+            ..
+        }
+    ) || app::is_temporary(cx)
+    {
+        return;
+    }
+    let dir = match nekoterm_store::default_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("nekoterm: update: could not save the tabs for the restart: {e}");
+            return;
+        }
+    };
+    let mut tabs = Vec::new();
+    for id in rt.registry.ordered_ids() {
+        if let Some(w) = rt.windows.get(&id)
+            && let Some(root) = w.root.upgrade()
+        {
+            tabs.extend(root.read(cx).restore_records_public(cx));
+        }
+    }
+    let install_version = rt
+        .update
+        .as_ref()
+        .and_then(|u| u.read(cx).install_version());
+    let snap = match install_version {
+        Some(version) if rt.settings.reopen_tabs_after_update => Some((
+            version.clone(),
+            Snapshot::build(&version, tabs, crate::update::now_secs()),
+        )),
+        _ => None,
+    };
+    match restore::sync_file(&dir, snap.as_ref().map(|(_, s)| s)) {
+        Ok(()) => match &snap {
+            Some((version, s)) => eprintln!(
+                "nekoterm: update: saved {} tab(s) for the restart into {version}",
+                s.tab_count()
+            ),
+            None => eprintln!("nekoterm: update: no tabs are saved for the restart"),
+        },
+        Err(e) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------- cross-window tab transfer
+
+/// Tear a tab out of `source_win` into a brand-new OS window.
+/// Refuses single-tab windows or windows blocked by modals / shutdown.
+pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut App) -> bool {
+    if is_quitting(cx) {
+        return false;
+    }
+    let Some(src_handle) = cx
+        .try_global::<AppRuntime>()
+        .and_then(|rt| rt.windows.get(&source_win).map(|w| w.handle))
+    else {
+        return false;
+    };
+    let can_tear = src_handle
+        .update(cx, |view, _, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return false;
+            };
+            root.read(cx).can_tear_off_tab(tab_id)
+        })
+        .unwrap_or(false);
+    if !can_tear {
+        return false;
+    }
+
+    let extracted = src_handle
+        .update(cx, |view, window, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return None;
+            };
+            root.update(cx, |r, cx| r.detach_tab_for_transfer(tab_id, window, cx))
+        })
+        .ok()
+        .flatten();
+    let Some(((detached, quick_saves, x11_asks), _)) = extracted else {
+        return false;
+    };
+
+    let mut bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+    let _ = src_handle.update(cx, |_, window, _| {
+        let b = window.bounds();
+        bounds = Bounds::new(
+            gpui::point(
+                b.origin.x + px(CASCADE_OFFSET),
+                b.origin.y + px(CASCADE_OFFSET),
+            ),
+            b.size,
+        );
+    });
+
+    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some((
+        detached,
+        quick_saves,
+        x11_asks,
+    ))));
+    let payload_in = payload.clone();
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let (d, qs, x11) = payload_in
+                .borrow_mut()
+                .take()
+                .expect("open_window runs builder once");
+            cx.new(|cx| Root::new_with_detached(window, cx, d, qs, x11))
+        },
+    );
+    match opened {
+        Ok(h) => {
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+            reconcile_global_broadcast(cx);
+            sync_all_broadcast_views(None, cx);
+            true
+        }
+        Err(e) => {
+            eprintln!("nekoterm: could not open a tear-off window: {e}");
+            if let Some((d, qs, x11)) = payload.borrow_mut().take() {
+                let _ = src_handle.update(cx, |view, window, cx| {
+                    if let Ok(root) = view.downcast::<Root>() {
+                        root.update(cx, |r, cx| {
+                            r.adopt_detached_tab(d, qs, x11, None, window, cx)
+                        });
+                    }
+                });
+            }
+            false
+        }
+    }
+}
+
+/// Transfer `tab_id` from `source_win` into `dest_win` (either at strip `slot`, or docked beside
+/// `dock` pane/dir, or appended when both are `None`). Closes `source_win` cleanly if that was its
+/// last tab.
+pub fn transfer_tab_to_window(
+    source_win: WindowId,
+    tab_id: u64,
+    dest_win: WindowId,
+    slot: Option<usize>,
+    dock: Option<(PaneId, Dir)>,
+    cx: &mut App,
+) -> bool {
+    if source_win == dest_win || is_quitting(cx) {
+        return false;
+    }
+    let (src_handle, dst_handle) = {
+        let Some(rt) = cx.try_global::<AppRuntime>() else {
+            return false;
+        };
+        let (Some(s), Some(d)) = (rt.windows.get(&source_win), rt.windows.get(&dest_win)) else {
+            return false;
+        };
+        (s.handle, d.handle)
+    };
+
+    // Refuse moving the last tab out of a window that still has active docked SFTP transfers.
+    let blocked_by_docked_transfers = src_handle
+        .update(cx, |view, _, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return false;
+            };
+            let blocked = root.read(cx).has_active_docked_transfers_on_last_tab(cx);
+            if blocked {
+                root.update(cx, |r, cx| {
+                    r.toast_public(
+                        ToastLevel::Info,
+                        "Finish or cancel active file transfers before moving the last tab out of this window.".into(),
+                        cx,
+                    );
+                });
+            }
+            blocked
+        })
+        .unwrap_or(false);
+    if blocked_by_docked_transfers {
+        return false;
+    }
+
+    // Validate both windows are ready and not blocked by modals/shutdown.
+    let src_movable = src_handle
+        .update(cx, |view, _, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return None;
+            };
+            root.read(cx).tab_layout_and_headers_if_movable(tab_id, cx)
+        })
+        .ok()
+        .flatten();
+    let Some((src_layout, src_headers)) = src_movable else {
+        return false;
+    };
+
+    let dst_ok = dst_handle
+        .update(cx, |view, window, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return false;
+            };
+            root.update(cx, |r, cx| {
+                r.can_accept_transferred_tab(&src_layout, &src_headers, dock, window, cx)
+            })
+        })
+        .unwrap_or(false);
+    if !dst_ok {
+        return false;
+    }
+
+    let extracted = src_handle
+        .update(cx, |view, window, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return None;
+            };
+            root.update(cx, |r, cx| r.detach_tab_for_transfer(tab_id, window, cx))
+        })
+        .ok()
+        .flatten();
+    let Some((detached_payload, pending_toast)) = extracted else {
+        return false;
+    };
+
+    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some(detached_payload)));
+    let payload_in = payload.clone();
+    let adopted = dst_handle
+        .update(cx, |view, window, cx| {
+            let Ok(root) = view.downcast::<Root>() else {
+                return false;
+            };
+            root.update(cx, |r, cx| {
+                if !r.is_accepting_transfer() {
+                    return false;
+                }
+                let Some((detached, quick_saves, x11_asks)) = payload_in.borrow_mut().take() else {
+                    return false;
+                };
+                let moved_tab_id =
+                    r.adopt_detached_tab(detached, quick_saves, x11_asks, slot, window, cx);
+                if let Some((target_pane, dir)) = dock {
+                    r.dock_tab_onto_public(moved_tab_id, target_pane, dir, window, cx);
+                }
+                window.activate_window();
+                true
+            })
+        })
+        .unwrap_or(false);
+    if !adopted {
+        if let Some((d, qs, x11)) = payload.borrow_mut().take() {
+            let _ = src_handle.update(cx, |view, window, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| {
+                        r.adopt_detached_tab(d, qs, x11, None, window, cx);
+                    });
+                }
+            });
+        }
+        if let Some(msg) = pending_toast {
+            toast_active(ToastLevel::Info, msg, cx);
+        }
+        return false;
+    }
+
+    // If source became empty, close only that source window (never quitting the app since dest exists).
+    let _ = src_handle.update(cx, |view, window, cx| {
+        if let Ok(root) = view.downcast::<Root>() {
+            root.update(cx, |r, cx| {
+                if r.is_workspace_empty() {
+                    r.close_window_preserving_app(window, cx);
+                }
+            });
+        }
+    });
+
+    reconcile_global_broadcast(cx);
+    sync_all_broadcast_views(None, cx);
+    if let Some(msg) = pending_toast {
+        toast_active(ToastLevel::Info, msg, cx);
+    }
+    true
+}
+
+// ---------------------------------------------------------------- cross-window broadcast
+
+pub fn global_broadcast(cx: &App) -> Broadcast {
+    cx.try_global::<AppRuntime>()
+        .map(|rt| rt.global_broadcast.clone())
+        .unwrap_or_default()
+}
+
+/// All live panes across all open windows in window -> tab -> layout order.
+/// When `local` is `Some((win, panes))`, uses `panes` directly for `win` without re-reading its `Root`.
+pub fn all_panes_across_windows_with_local(
+    local: Option<(WindowId, &[PaneId])>,
+    cx: &App,
+) -> Vec<PaneId> {
+    let mut out = Vec::new();
+    for (id, _, root) in live_windows(cx) {
+        if let Some((local_id, local_panes)) = local
+            && id == local_id
+        {
+            out.extend_from_slice(local_panes);
+        } else if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).all_panes_public());
+        }
+    }
+    out
+}
+
+/// All eligible (`at_terminal`) panes across all open windows.
+pub fn eligible_panes_across_windows_with_local(
+    local: Option<(WindowId, &[PaneId])>,
+    cx: &App,
+) -> Vec<PaneId> {
+    let mut out = Vec::new();
+    for (id, _, root) in live_windows(cx) {
+        if let Some((local_id, local_eligible)) = local
+            && id == local_id
+        {
+            out.extend_from_slice(local_eligible);
+        } else if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).eligible_panes_public(cx));
+        }
+    }
+    out
+}
+
+/// Stop any per-window `Scope::Tab` broadcast across every window except `excluding`.
+pub fn stop_all_tab_broadcasts(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.stop_local_broadcast_quietly(cx));
+            }
+        });
+    }
+}
+
+pub fn toggle_global_broadcast_all(
+    origin_window: WindowId,
+    tab_id: u64,
+    shown_tab: &[PaneId],
+    local_all: &[PaneId],
+    local_eligible: &[PaneId],
+    cx: &mut App,
+) -> broadcast::Toggled {
+    stop_all_tab_broadcasts(Some(origin_window), cx);
+    let all = all_panes_across_windows_with_local(Some((origin_window, local_all)), cx);
+    let eligible =
+        eligible_panes_across_windows_with_local(Some((origin_window, local_eligible)), cx);
+    let res = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.global_broadcast
+            .toggle(broadcast::Scope::All, tab_id, shown_tab, &all, &eligible)
+    });
+    sync_all_broadcast_views(Some(origin_window), cx);
+    res
+}
+
+pub fn stop_global_broadcast(excluding: Option<WindowId>, cx: &mut App) -> bool {
+    let was = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.global_broadcast.is_on());
+    if !was {
+        return false;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.stop());
+    sync_all_broadcast_views(excluding, cx);
+    true
+}
+
+pub fn reconcile_global_broadcast(cx: &mut App) -> Option<Ended> {
+    reconcile_global_broadcast_with_local(None, cx)
+}
+
+pub fn reconcile_global_broadcast_with_local(
+    local: Option<(WindowId, &[PaneId], &[PaneId])>,
+    cx: &mut App,
+) -> Option<Ended> {
+    let is_on = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.global_broadcast.is_on());
+    if !is_on {
+        return None;
+    }
+    let excluding = local.map(|(w, _, _)| w);
+    let live = all_panes_across_windows_with_local(local.map(|(w, all, _)| (w, all)), cx);
+    let eligible =
+        eligible_panes_across_windows_with_local(local.map(|(w, _, elig)| (w, elig)), cx);
+    let ended = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.global_broadcast.reconcile(&live, &eligible, None)
+    });
+    sync_all_broadcast_views(excluding, cx);
+    if excluding.is_none()
+        && let Some(e) = ended
+    {
+        toast_active(ToastLevel::Info, e.message().into(), cx);
+    }
+    ended
+}
+
+pub fn global_broadcast_active_closed(
+    excluding: Option<WindowId>,
+    id: PaneId,
+    cx: &mut App,
+) -> Option<Ended> {
+    let is_on = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.global_broadcast.is_on());
+    if !is_on {
+        return None;
+    }
+    let ended = cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.active_closed(id));
+    if let Some(e) = ended {
+        sync_all_broadcast_views(excluding, cx);
+        if excluding.is_none() {
+            toast_active(ToastLevel::Info, e.message().into(), cx);
+        }
+    }
+    ended
+}
+
+pub fn global_broadcast_leave(
+    excluding: Option<WindowId>,
+    ids: &[PaneId],
+    cx: &mut App,
+) -> Option<Ended> {
+    let is_on = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.global_broadcast.is_on());
+    if !is_on || ids.is_empty() {
+        return None;
+    }
+    let ended = cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.leave(ids));
+    sync_all_broadcast_views(excluding, cx);
+    if excluding.is_none()
+        && let Some(e) = ended
+    {
+        toast_active(ToastLevel::Info, e.message().into(), cx);
+    }
+    ended
+}
+
+pub fn sync_all_broadcast_views(excluding: Option<WindowId>, cx: &mut App) {
+    let global = global_broadcast(cx);
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let g = global.clone();
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| {
+                    r.sync_broadcast_views_with(&g, cx);
+                    cx.notify();
+                });
+            }
+        });
+    }
+}
+
+pub fn echo_off_for_pane_excluding(excluding: Option<WindowId>, pane_id: PaneId, cx: &App) -> bool {
+    for (id, _, root) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        if let Some(r) = root.upgrade()
+            && let Some(h) = r.read(cx).pane_echo_off_public(pane_id, cx)
+        {
+            return h;
+        }
+    }
+    false
+}
+
+pub fn pane_input_hidden_any_excluding(
+    excluding: Option<WindowId>,
+    pane_id: PaneId,
+    cx: &App,
+) -> bool {
+    for (id, _, root) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        if let Some(r) = root.upgrade()
+            && let Some(h) = r.read(cx).pane_input_hidden_public(pane_id, cx)
+        {
+            return h;
+        }
+    }
+    false
+}
+
+pub fn quick_gate_any_excluding(
+    excluding: Option<WindowId>,
+    pane_id: PaneId,
+    cx: &App,
+) -> crate::quick_run::Gate {
+    for (id, _, root) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        if let Some(r) = root.upgrade()
+            && let Some(g) = r.read(cx).quick_gate_public(pane_id, cx)
+        {
+            return g;
+        }
+    }
+    crate::quick_run::Gate::NotAtTerminal
+}
+
+pub fn deliver_typed_to_panes(
+    excluding: Option<WindowId>,
+    ids: &[PaneId],
+    typed: &crate::view::Typed,
+    cx: &mut App,
+) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.deliver_typed_to_local(ids, typed, cx));
+            }
+        });
+    }
+}
+
+pub fn paste_into_panes(
+    excluding: Option<WindowId>,
+    ids: &[PaneId],
+    text: &str,
+    cx: &mut App,
+) -> usize {
+    let mut done = 0;
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        if let Ok(n) = handle.update(cx, |view, _, cx| {
+            view.downcast::<Root>()
+                .map(|r| r.update(cx, |r, cx| r.paste_into_local(ids, text, cx)))
+                .unwrap_or(0)
+        }) {
+            done += n;
+        }
+    }
+    done
+}
+
+pub fn run_quick_in_panes(
+    excluding: Option<WindowId>,
+    ids: &[PaneId],
+    text: &str,
+    enter: bool,
+    cx: &mut App,
+) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.run_quick_in_local(ids, text, enter, cx));
+            }
+        });
+    }
+}
+
+/// Transfer `DetachedTab` back into `Root` helper for rollback if window creation failed.
+pub type DetachedPayload = (
+    DetachedTab<crate::root::PaneState>,
+    Vec<(PaneId, crate::quick_save::TakenEntry)>,
+    Vec<(crate::x11::AskRequest, WeakEntity<SshView>)>,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_tracks_order_numbers_active_fallback_and_other_windows() {
+        let mut reg = RegistryModel::default();
+        let w1 = WindowId::from(1);
+        let w2 = WindowId::from(2);
+        let w3 = WindowId::from(3);
+
+        assert_eq!(reg.register(w1, "alpha".into(), 2), 1);
+        assert!(reg.is_last(w1));
+        assert_eq!(reg.active(), Some(w1));
+
+        assert_eq!(reg.register(w2, "beta".into(), 1), 2);
+        assert!(!reg.is_last(w1));
+        assert!(!reg.is_last(w2));
+        assert_eq!(reg.active(), Some(w2));
+
+        assert_eq!(reg.register(w3, "gamma".into(), 3), 3);
+        reg.set_active(w1);
+        assert_eq!(reg.active(), Some(w1));
+
+        let others = reg.other_windows(w1);
+        assert_eq!(others.len(), 2);
+        assert_eq!(format_window_label(&others[0]), "Window 2 — beta");
+        assert_eq!(format_window_label(&others[1]), "Window 3 — gamma (3 tabs)");
+
+        reg.update_summary(w2, "prod".into(), 4);
+        assert_eq!(
+            format_window_label(reg.entry(w2).unwrap()),
+            "Window 2 — prod (4 tabs)"
+        );
+
+        // Closing the active window falls back to the last remaining window.
+        reg.unregister(w1);
+        assert_eq!(reg.active(), Some(w3));
+        assert_eq!(reg.count(), 2);
+
+        reg.unregister(w3);
+        assert!(reg.is_last(w2));
+        assert_eq!(reg.active(), Some(w2));
+
+        reg.unregister(w2);
+        assert_eq!(reg.count(), 0);
+        assert_eq!(reg.active(), None);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use crate::actions::Action;
+    use crate::ui::broadcast::Scope;
+    use crate::ui::tiles::SplitDirection;
+    use gpui::{TestAppContext, WindowHandle};
+
+    fn setup_runtime(cx: &mut TestAppContext) -> Store {
+        let store = Store::open_in_memory().expect("in-memory store");
+        cx.update(|app| {
+            init_for_test(store.clone(), app);
+        });
+        store
+    }
+
+    fn open_win(cx: &mut TestAppContext) -> WindowHandle<Root> {
+        let h = cx
+            .update(|app| open_new_window(Vec::new(), app))
+            .expect("open window");
+        cx.run_until_parked();
+        h
+    }
+
+    #[gpui::test]
+    fn two_windows_share_store_and_receive_global_settings_and_vault_lock(cx: &mut TestAppContext) {
+        let store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+
+        cx.read(|app| {
+            assert_eq!(window_count(app), 2);
+            assert!(!is_last_window(w1.window_id(), app));
+            assert!(!is_last_window(w2.window_id(), app));
+            assert_eq!(other_windows(w1.window_id(), app).len(), 1);
+            assert_eq!(other_windows(w2.window_id(), app).len(), 1);
+            assert!(app::services(app).is_some());
+        });
+
+        // Settings update in store fans out to ALL open windows.
+        store
+            .update_settings(|s| {
+                s.font_size = 19.0;
+            })
+            .expect("update settings");
+        cx.update(|app| reload_all(true, None, app));
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let r2 = w2.entity(app).expect("r2").read(app);
+            assert_eq!(r1.settings_for_test().font_size, 19.0);
+            assert_eq!(r2.settings_for_test().font_size, 19.0);
+        });
+
+        // Locking the vault broadcasts to all windows and leaves modals/app intact.
+        cx.update(|app| broadcast_vault_locked(Some("Vault locked".into()), app));
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(window_count(app), 2);
+        });
+
+        // Closing non-last window 1 preserves window 2 and keeps the app running.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            assert_eq!(window_count(app), 1);
+            assert!(!is_quitting(app));
+            assert!(is_last_window(w2.window_id(), app));
+            assert!(other_windows(w2.window_id(), app).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn tab_tear_off_and_reattach_preserves_multi_pane_split_tree_and_subscriptions(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w1_id = w1.window_id();
+
+        // Single tab cannot be torn off.
+        let only_tab_id =
+            cx.read(|app| w1.entity(app).expect("r1").read(app).tab_ids_for_test()[0]);
+        assert!(!cx.update(|app| tear_off_tab_to_new_window(w1_id, only_tab_id, app)));
+        assert_eq!(cx.read(window_count), 1);
+
+        // Open a 2nd tab and split it horizontally so it holds 2 panes in a split layout.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            root.run_action_for_test(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (tab2_id, tab2_panes) = cx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let ids = r1.tab_ids_for_test();
+            assert_eq!(ids.len(), 2);
+            let t2 = ids[1];
+            (t2, r1.tab_pane_ids_for_test(t2))
+        });
+        assert_eq!(tab2_panes.len(), 2, "tab 2 has a 2-pane split");
+
+        // Tear off tab 2 into a new window.
+        assert!(cx.update(|app| tear_off_tab_to_new_window(w1_id, tab2_id, app)));
+        cx.run_until_parked();
+
+        let w2_id = cx.read(|app| {
+            assert_eq!(window_count(app), 2);
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(r1.tab_ids_for_test(), vec![only_tab_id]);
+            let others = other_windows(w1_id, app);
+            assert_eq!(others.len(), 1);
+            others[0].id
+        });
+        let w2_handle = cx
+            .read(|app| {
+                app.global::<AppRuntime>()
+                    .windows
+                    .get(&w2_id)
+                    .map(|w| w.handle)
+            })
+            .expect("w2 handle");
+
+        cx.read(|app| {
+            let root2 = cx_root(&w2_handle, app);
+            assert_eq!(root2.tab_ids_for_test(), vec![tab2_id]);
+            assert_eq!(root2.tab_pane_ids_for_test(tab2_id), tab2_panes);
+            assert!(
+                root2.all_panes_subscribed_for_test(),
+                "every transferred pane must be re-subscribed on destination Root"
+            );
+        });
+
+        // Transfer tab 2 back to Window 1 at slot 0; Window 2 should close automatically because
+        // that was its last tab, without quitting the app.
+        assert!(cx.update(|app| transfer_tab_to_window(w2_id, tab2_id, w1_id, Some(0), None, app)));
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            assert_eq!(window_count(app), 1);
+            assert!(!is_quitting(app));
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(r1.tab_ids_for_test(), vec![tab2_id, only_tab_id]);
+            assert_eq!(r1.tab_pane_ids_for_test(tab2_id), tab2_panes);
+            assert!(r1.all_panes_subscribed_for_test());
+        });
+    }
+
+    #[gpui::test]
+    fn cross_window_broadcast_all_late_window_exclusion_window_close_and_stop(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+
+        // Give w1 two panes (tab 1 split) and w2 one pane.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (p1_w1, p2_w1, p1_w2) = cx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app).all_panes_public();
+            let r2 = w2.entity(app).expect("r2").read(app).all_panes_public();
+            assert_eq!(r1.len(), 2);
+            assert_eq!(r2.len(), 1);
+            (r1[0], r1[1], r2[0])
+        });
+
+        // Start Scope::All broadcast from Window 1.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Open a 3rd window AFTER broadcast started: it must NEVER join.
+        let w3 = open_win(cx);
+        let p1_w3 = cx.read(|app| {
+            let bc = global_broadcast(app);
+            assert!(bc.is_on());
+            assert_eq!(bc.members(), &[p1_w1, p2_w1, p1_w2]);
+            let r3_panes = w3.entity(app).expect("r3").read(app).all_panes_public();
+            assert_eq!(r3_panes.len(), 1);
+            assert!(!bc.participates(&r3_panes));
+            r3_panes[0]
+        });
+
+        // Verify cross-window summary counts panes across windows.
+        // Note: `SplitPaneLocal` made `p2_w1` the active pane in Window 1.
+        cx.read(|app| {
+            let bc = global_broadcast(app);
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let sum1 = broadcast::summary_in_window(
+                &bc,
+                &r1.tab_pane_ids_for_test(r1.tab_ids_for_test()[0]),
+                &r1.all_panes_public(),
+                None,
+                &eligible_panes_across_windows_with_local(None, app),
+                Some(p2_w1),
+            );
+            assert_eq!(sum1.other_windows, 1);
+            assert_eq!(sum1.receiving, 3);
+        });
+
+        // Stopping from Window 2 stops the broadcast started in Window 1.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::StopBroadcast, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(!global_broadcast(app).is_on());
+        });
+
+        // Start Scope::All again, then type a hidden/password key in active pane `p2_w1` to
+        // prune non-hidden receivers (`p1_w1`, `p1_w2`) and end the broadcast cleanly.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+        let _ = w1.update(cx, |root, _, cx| {
+            let hidden_key = crate::view::Typed::Text {
+                text: "s".into(),
+                hidden: true,
+            };
+            root.deliver_or_type_for_test(p2_w1, &hidden_key, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(!global_broadcast(app).is_on());
+        });
+
+        // Start Scope::All again (with w1, w2, w3 open), then close Window 2: remaining panes in
+        // Window 1 and Window 3 keep going!
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            let bc = global_broadcast(app);
+            assert!(bc.is_on());
+            assert_eq!(bc.members(), &[p1_w1, p2_w1, p1_w2, p1_w3]);
+        });
+        let _ = w2.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let bc = global_broadcast(app);
+            assert!(bc.is_on());
+            assert_eq!(bc.members(), &[p1_w1, p2_w1, p1_w3]);
+        });
+
+        // Stop from Window 3 stops globally across all windows.
+        let _ = w3.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::StopBroadcast, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(!global_broadcast(app).is_on());
+        });
+    }
+
+    #[gpui::test]
+    fn scope_tab_broadcast_stops_cleanly_when_its_tab_tears_off(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w1_id = w1.window_id();
+
+        // Create tab 2 with 2 split panes and start Scope::Tab broadcast on it.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            root.run_action_for_test(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            );
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::Tab }, window, cx);
+        });
+        cx.run_until_parked();
+
+        let tab2_id = cx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let ids = r1.tab_ids_for_test();
+            assert!(r1.local_broadcast_is_on_for_test());
+            ids[1]
+        });
+
+        assert!(cx.update(|app| tear_off_tab_to_new_window(w1_id, tab2_id, app)));
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert!(!r1.local_broadcast_is_on_for_test());
+            assert!(!global_broadcast(app).is_on());
+        });
+    }
+
+    #[gpui::test]
+    fn move_tab_to_new_window_action_opens_second_window(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w1_id = w1.window_id();
+
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (t1, t2) = cx.read(|app| {
+            let ids = w1.entity(app).expect("r1").read(app).tab_ids_for_test();
+            assert_eq!(ids.len(), 2);
+            (ids[0], ids[1])
+        });
+
+        // Trigger Action::MoveTabToNewWindow through Root::run_action (must not hit Window::defer lease bug).
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::MoveTabToNewWindow, window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            assert_eq!(window_count(app), 2, "a second OS window must open");
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(r1.tab_ids_for_test(), vec![t1]);
+            let others = other_windows(w1_id, app);
+            assert_eq!(others.len(), 1);
+            let w2_handle = app.global::<AppRuntime>().windows[&others[0].id].handle;
+            let r2 = cx_root(&w2_handle, app);
+            assert_eq!(r2.tab_ids_for_test(), vec![t2]);
+        });
+    }
+
+    #[gpui::test]
+    fn quit_action_and_last_window_close_open_confirm_dialog_when_session_live(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+
+        // Action::Quit through Root must open the Quit confirmation dialog on w1.
+        let _ = w1.update(cx, |root, window, cx| {
+            assert_eq!(root.modal_count_for_test(), 0);
+            root.run_action_for_test(Action::Quit, window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            assert!(!is_quitting(app));
+            assert_eq!(window_count(app), 1);
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(
+                r1.modal_count_for_test(),
+                1,
+                "Action::Quit must open Quit confirm modal on the anchor window"
+            );
+        });
+
+        let _ = w1.update(cx, |root, window, cx| {
+            root.dismiss_top_modal_for_test(window, cx);
+            assert_eq!(root.modal_count_for_test(), 0);
+            root.request_close_window_for_test(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            assert!(!is_quitting(app));
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(
+                r1.modal_count_for_test(),
+                1,
+                "closing the last window must open Quit confirm modal on the anchor window"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn tab_to_split_dock_via_dock_catcher_works_with_second_window_behind(cx: &mut TestAppContext) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        let mut vcx = gpui::VisualTestContext::from_window(w1.into(), cx);
+        vcx.refresh().expect("draw");
+
+        let (tab1_center, drop_pt) = vcx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert_eq!(r1.tab_ids_for_test().len(), 2);
+            let tab1_b = r1.tab_bounds_for_test(0).expect("tab 0 bounds");
+            let tile = r1.measured_for_test().expect("tile area measured");
+            (
+                tab1_b.center(),
+                gpui::point(px(tile.x + tile.w - 30.0), px(tile.y + tile.h * 0.5)),
+            )
+        });
+
+        // Start dragging tab 1 (while tab 2 is active), move onto the right edge of tab 2's
+        // tile area so `#dock-catcher` renders, then release inside Window 1's bounds.
+        vcx.simulate_mouse_down(
+            tab1_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(
+            gpui::point(tab1_center.x + px(12.0), tab1_center.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(drop_pt, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.refresh().expect("draw");
+        vcx.simulate_mouse_up(drop_pt, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        vcx.read(|app| {
+            assert_eq!(window_count(app), 2);
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let ids = r1.tab_ids_for_test();
+            assert_eq!(ids.len(), 1, "tab 1 must dock into tab 2 as a split");
+            assert_eq!(r1.tab_pane_ids_for_test(ids[0]).len(), 2);
+            let r2 = w2.entity(app).expect("r2").read(app);
+            assert_eq!(
+                r2.tab_ids_for_test().len(),
+                1,
+                "Window 2 behind Window 1 must not hijack an in-window drop"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn in_window_drag_ignores_background_window_and_update_window_bounds_refreshes_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w2_id = w2.window_id();
+
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        // Update Window 2's size and push bounds into AppRuntime via update_window_bounds.
+        let _ = w2.update(cx, |_, window, cx| {
+            window.resize(size(px(820.0), px(520.0)));
+            update_window_bounds(window, cx);
+        });
+        cx.read(|app| {
+            let b = app.global::<AppRuntime>().windows[&w2_id].bounds;
+            assert_eq!(b.size, size(px(820.0), px(520.0)));
+        });
+
+        let mut vcx = gpui::VisualTestContext::from_window(w1.into(), cx);
+        vcx.refresh().expect("draw");
+
+        // Drag tab 1 below the strip over the left sidebar (inside Window 1 bounds, and ALSO
+        // overlapping Window 2's global bounds behind Window 1): Window 2 must NOT suppress the
+        // "New window" tear-off badge while the pointer is inside Window 1.
+        let (tab1_center, in_win_tear_pt) = vcx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            let tab1_b = r1.tab_bounds_for_test(0).expect("tab 0 bounds");
+            let tile = r1.measured_for_test().expect("tile area");
+            (
+                tab1_b.center(),
+                gpui::point(px((tile.x - 40.0).max(40.0)), px(tile.y + 90.0)),
+            )
+        });
+
+        vcx.simulate_mouse_down(
+            tab1_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(
+            gpui::point(tab1_center.x + px(12.0), tab1_center.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(
+            in_win_tear_pt,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.refresh().expect("draw");
+
+        vcx.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            assert!(
+                r1.tab_tear_off_hint_for_test(),
+                "tear-off badge must not be suppressed by a background window when inside Window 1"
+            );
+        });
+
+        // Clean up active drag.
+        vcx.simulate_mouse_up(
+            tab1_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn transferred_ssh_view_survives_source_window_close_and_delivers_events(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session::{EventSource, Session, SessionEvent};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        struct MockSession;
+        impl Session for MockSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct MockEvents(Receiver<SessionEvent>);
+        impl EventSource for MockEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        let (out, rx): (Sender<SessionEvent>, Receiver<SessionEvent>) = channel();
+        let connected = crate::session::Connected {
+            session: Arc::new(MockSession),
+            events: Box::new(MockEvents(rx)),
+        };
+
+        let (ssh_tab_id, ssh_entity) = w1
+            .update(cx, |root, window, cx| {
+                root.add_ssh_tab_for_test(connected, "initial-ssh".into(), window, cx)
+            })
+            .expect("add ssh tab");
+        cx.run_until_parked();
+
+        // Draw Window 1 so TerminalView and SshView bind to Window 1 first.
+        {
+            let mut vcx1 = gpui::VisualTestContext::from_window(w1.into(), cx);
+            vcx1.refresh().expect("draw");
+        }
+        let term_entity = cx.read(|app| {
+            let ssh = ssh_entity.read(app);
+            assert_eq!(ssh.bound_window_for_test(), Some(w1_id));
+            let term = ssh.term_for_test().expect("ssh terminal");
+            assert_eq!(term.read(app).bound_window_for_test(), Some(w1_id));
+            term
+        });
+
+        // Transfer the SSH tab to Window 2, then close Window 1 completely.
+        assert!(cx.update(|app| transfer_tab_to_window(w1_id, ssh_tab_id, w2_id, None, None, app)));
+        cx.run_until_parked();
+
+        let _ = w1.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.read(window_count), 1);
+
+        // Draw Window 2 so transferred SshView and TerminalView rebind to Window 2.
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(w2.into(), cx);
+            vcx2.refresh().expect("draw");
+        }
+
+        cx.read(|app| {
+            assert_eq!(ssh_entity.read(app).bound_window_for_test(), Some(w2_id));
+            assert_eq!(term_entity.read(app).bound_window_for_test(), Some(w2_id));
+        });
+
+        // 1) SshView::_pump must still deliver UiMsg after Window 1 closed.
+        let before_log = cx.read(|app| ssh_entity.read(app).log_len_for_test());
+        cx.read(|app| {
+            ssh_entity.read(app).push_test_warning("after-w1-close");
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                ssh_entity.read(app).log_len_for_test(),
+                before_log + 1,
+                "SshView::_pump must keep delivering messages after source window closes"
+            );
+        });
+
+        // 2) TerminalView -> SshView::_term_sub -> Root in Window 2 must still deliver ViewEvent.
+        out.send(SessionEvent::Output(
+            b"\x1b]0;ssh-after-close\x07".as_slice().into(),
+        ))
+        .expect("send osc title");
+        // Give the terminal reader thread a brief moment to process the OSC sequence.
+        for _ in 0..40 {
+            cx.run_until_parked();
+            let title = cx.read(|app| {
+                w2.entity(app)
+                    .expect("r2")
+                    .read(app)
+                    .tab_osc_for_test(ssh_tab_id)
+            });
+            if title.as_deref() == Some("ssh-after-close") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.read(|app| {
+            let r2 = w2.entity(app).expect("r2").read(app);
+            assert_eq!(
+                r2.tab_osc_for_test(ssh_tab_id).as_deref(),
+                Some("ssh-after-close"),
+                "TerminalView + SshView::_term_sub must still deliver TitleChanged after source window closes"
+            );
+        });
+
+        // 3) Find bar subscription on transferred TerminalView must survive source window close.
+        let _ = w2.update(cx, |_, window, cx| {
+            term_entity.update(cx, |t, cx| {
+                t.open_find(window, cx);
+                assert!(t.find_open_for_test());
+                t.cancel_find_field_for_test(cx);
+            });
+        });
+        cx.run_until_parked();
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(w2.into(), cx);
+            vcx2.refresh().expect("draw");
+        }
+        cx.read(|app| {
+            assert!(!term_entity.read(app).find_open_for_test());
+        });
+    }
+
+    #[gpui::test]
+    fn transfer_tab_to_window_rolls_back_on_modal_refusal_and_docks_using_real_id(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (w1_tabs_before, tab2_id) = cx.read(|app| {
+            let ids = w1.entity(app).expect("r1").read(app).tab_ids_for_test();
+            (ids.clone(), ids[1])
+        });
+
+        // Open a modal on Window 2 so Window 2 refuses adoption; transfer must not lose tab 2.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ShowAbout, window, cx);
+            assert_eq!(root.modal_count_for_test(), 1);
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|app| transfer_tab_to_window(w1_id, tab2_id, w2_id, None, None, app)));
+        cx.read(|app| {
+            assert_eq!(
+                w1.entity(app).expect("r1").read(app).tab_ids_for_test(),
+                w1_tabs_before
+            );
+        });
+
+        // Dismiss the modal on Window 2, then test docking transfer using real returned tab_id.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.dismiss_top_modal_for_test(window, cx);
+            assert_eq!(root.modal_count_for_test(), 0);
+        });
+        cx.run_until_parked();
+
+        let w2_pane = cx.read(|app| {
+            let r2 = w2.entity(app).expect("r2").read(app);
+            let w2_tab = r2.tab_ids_for_test()[0];
+            r2.tab_pane_ids_for_test(w2_tab)[0]
+        });
+
+        assert!(cx.update(|app| transfer_tab_to_window(
+            w1_id,
+            tab2_id,
+            w2_id,
+            None,
+            Some((w2_pane, Dir::Right)),
+            app,
+        )));
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let r2 = w2.entity(app).expect("r2").read(app);
+            let w2_tabs = r2.tab_ids_for_test();
+            assert_eq!(w2_tabs.len(), 1, "transferred tab must dock into w2's tab");
+            assert_eq!(r2.tab_pane_ids_for_test(w2_tabs[0]).len(), 2);
+        });
+    }
+
+    fn cx_root<'a>(handle: &AnyWindowHandle, app: &'a App) -> &'a Root {
+        let id = handle.window_id();
+        app.global::<AppRuntime>()
+            .windows
+            .get(&id)
+            .and_then(|w| w.root.upgrade())
+            .expect("root")
+            .read(app)
+    }
+}

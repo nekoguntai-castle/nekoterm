@@ -213,9 +213,9 @@ impl Root {
                     }
                 });
             },
-            |root: &mut Root, _, _| {
+            |root: &mut Root, _, cx| {
                 root.panel_pending_writes = root.panel_pending_writes.saturating_sub(1);
-                root.panel_written_gen = root.read_gen;
+                root.panel_written_gen = crate::window_hub::current_read_gen(cx);
             },
         );
     }
@@ -414,7 +414,8 @@ impl Root {
             quick_text: None,
             open_label: title,
             activity: Default::default(),
-            _sub: sub,
+            history_target: None,
+            _sub: Some(sub),
         };
         self.docks.push(Dock { id, host, state });
         cx.notify();

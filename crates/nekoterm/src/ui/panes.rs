@@ -51,6 +51,12 @@ impl PaneId {
     }
 }
 
+/// Allocate a process-wide unique tab id for strip and cross-window operations.
+pub fn alloc_tab_id() -> u64 {
+    static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Direction a split lays its children out in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -456,6 +462,20 @@ pub enum TabFate {
     Removed { tab: usize, tab_id: u64 },
 }
 
+/// A tab removed whole from one workspace to be inserted into another window's workspace,
+/// keeping its entire layout tree, ratios, zoom, origin, name, active pane, and all pane states.
+pub struct DetachedTab<S> {
+    pub tab: Tab,
+    pub panes: Vec<(PaneId, S)>,
+}
+
+impl<S> DetachedTab<S> {
+    /// Every pane id owned by this detached tab, in layout order.
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        self.panes.iter().map(|(id, _)| *id).collect()
+    }
+}
+
 /// The tabs, the active tab, and the map of every pane's state.
 pub struct Workspace<S> {
     pub tabs: Vec<Tab>,
@@ -808,6 +828,40 @@ impl<S> Workspace<S> {
             .collect();
         self.debug_check();
         out
+    }
+
+    /// Detach the tab at `tab` and every one of its pane states for transfer to another window.
+    /// Leaves the source workspace consistent and updates `active` atomically.
+    pub fn take_tab(&mut self, tab: usize) -> Option<DetachedTab<S>> {
+        if tab >= self.tabs.len() {
+            return None;
+        }
+        let t = self.tabs.remove(tab);
+        self.active = crate::ui::tabs::after_close(self.active, tab, self.tabs.len());
+        let panes = t
+            .layout
+            .leaves()
+            .into_iter()
+            .filter_map(|id| self.panes.remove(&id).map(|s| (id, s)))
+            .collect();
+        self.debug_check();
+        Some(DetachedTab { tab: t, panes })
+    }
+
+    /// Insert a detached tab and all of its pane states at `at` (or at the end when `None`),
+    /// returning its index. Ensures the tab id does not collide in this workspace.
+    pub fn insert_tab(&mut self, mut detached: DetachedTab<S>, at: Option<usize>) -> usize {
+        if self.tabs.iter().any(|t| t.id == detached.tab.id) {
+            detached.tab.id = alloc_tab_id();
+        }
+        let idx = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        for (id, state) in detached.panes {
+            self.panes.insert(id, state);
+        }
+        self.tabs.insert(idx, detached.tab);
+        self.active = idx;
+        self.debug_check();
+        idx
     }
 
     /// Every pane's rectangle in `area` (each tab laid out on its own, in the same area): what a
@@ -2192,5 +2246,51 @@ mod tests {
         assert!((children[0].1 - 0.3).abs() < 1e-5);
         assert!((children[1].1 - 0.7).abs() < 1e-5);
         ws.check().expect("workspace invariants hold");
+    }
+
+    #[test]
+    fn take_and_insert_tab_preserves_multi_pane_split_tree_and_all_states() {
+        let mut src: Workspace<Fake> = Workspace::default();
+        let (p0, p1, p2, other) = (
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+        );
+        let tab_id = alloc_tab_id();
+        src.push_tab(tab_id, "prod".into(), p0, fake("p0"));
+        assert_eq!(
+            src.split_pane(p0, Axis::Horizontal, p1, fake("p1")),
+            Some(0)
+        );
+        assert_eq!(src.split_pane(p1, Axis::Vertical, p2, fake("p2")), Some(0));
+        src.set_tab_name(tab_id, Some("custom".into()));
+        src.activate_pane(p1);
+        assert_eq!(src.toggle_zoom(0), Some(true));
+        src.push_tab(alloc_tab_id(), "other".into(), other, fake("other"));
+
+        let expected_layout = src.tabs[0].layout.clone();
+        let detached = src.take_tab(0).expect("tab exists");
+        assert_eq!(detached.pane_ids(), vec![p0, p1, p2]);
+        src.check().expect("source consistent after take");
+        assert_eq!(src.tabs.len(), 1);
+        assert_eq!(src.tabs[0].active, other);
+        assert!(src.pane(p0).is_none() && src.pane(p1).is_none() && src.pane(p2).is_none());
+
+        let mut dst: Workspace<Fake> = Workspace::default();
+        let dst_p = PaneId::alloc();
+        dst.push_tab(alloc_tab_id(), "dst".into(), dst_p, fake("dst"));
+        let idx = dst.insert_tab(detached, Some(0));
+        assert_eq!(idx, 0);
+        assert_eq!(dst.active, 0);
+        dst.check().expect("dest consistent after insert");
+        assert_eq!(dst.tabs[0].layout, expected_layout);
+        assert_eq!(dst.tabs[0].active, p1);
+        assert_eq!(dst.tabs[0].zoomed, Some(p1));
+        assert_eq!(dst.tabs[0].name.as_deref(), Some("custom"));
+        assert_eq!(dst.tabs[0].origin, p0);
+        assert_eq!(dst.pane(p0).map(|s| s.title.as_str()), Some("p0"));
+        assert_eq!(dst.pane(p1).map(|s| s.title.as_str()), Some("p1"));
+        assert_eq!(dst.pane(p2).map(|s| s.title.as_str()), Some("p2"));
     }
 }

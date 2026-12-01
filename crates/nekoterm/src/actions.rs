@@ -111,6 +111,10 @@ pub enum FontChange {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
+    /// Open a new OS window.
+    NewWindow,
+    /// Move the active tab into a new OS window.
+    MoveTabToNewWindow,
     CloseTab,
     CycleTab {
         direction: TabDirection,
@@ -734,6 +738,8 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-/", "ctrl-?"],
     ),
     plain("show_about", "About NekoTerm", &[]),
+    plain("new_window", "New window", &["ctrl-alt-n"]),
+    plain("move_tab_to_new_window", "Move tab to new window", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -966,6 +972,8 @@ impl Action {
     fn parts(&self) -> (&'static str, Vec<(&'static str, String)>) {
         match self {
             Action::NewTab => ("new_tab", vec![]),
+            Action::NewWindow => ("new_window", vec![]),
+            Action::MoveTabToNewWindow => ("move_tab_to_new_window", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
@@ -1065,7 +1073,9 @@ impl Action {
     fn once_per_press(&self) -> bool {
         matches!(
             self,
-            Action::SplitPane { .. }
+            Action::NewWindow
+                | Action::MoveTabToNewWindow
+                | Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
                 | Action::RenameTab
@@ -1349,6 +1359,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
     };
     let action = match kind.id {
         "new_tab" => Action::NewTab,
+        "new_window" => Action::NewWindow,
+        "move_tab_to_new_window" => Action::MoveTabToNewWindow,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
@@ -1815,6 +1827,7 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
         "ctrl-shift-f4",
     ),
     (Action::StopBroadcast, "ctrl-shift-f5"),
+    (Action::NewWindow, "ctrl-alt-n"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -3353,6 +3366,8 @@ mod tests {
         fn ordinal(a: &Action) -> usize {
             match a {
                 Action::NewTab => 0,
+                Action::NewWindow => 58,
+                Action::MoveTabToNewWindow => 59,
                 Action::CloseTab => 1,
                 Action::CycleTab { .. } => 2,
                 Action::MoveTab { .. } => 47,
@@ -3411,7 +3426,7 @@ mod tests {
                 Action::OpenLayout { .. } => 57,
             }
         }
-        const VARIANTS: usize = 57;
+        const VARIANTS: usize = 59;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3691,6 +3706,7 @@ mod tests {
         fn decided_external(a: &Action) -> bool {
             match a {
                 Action::NewTab
+                | Action::MoveTabToNewWindow
                 | Action::CloseTab
                 | Action::CycleTab { .. }
                 | Action::MoveTab { .. }
@@ -3701,6 +3717,7 @@ mod tests {
                 | Action::NewBookmark
                 | Action::NewGroup
                 | Action::Settings
+                | Action::NewWindow
                 | Action::CommandPalette
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport

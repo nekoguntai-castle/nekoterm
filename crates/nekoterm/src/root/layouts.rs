@@ -25,6 +25,7 @@ impl Root {
             |svc| svc.store().list_layouts().ok(),
             |root: &mut Root, list, cx| {
                 if let Some(Some(layouts)) = list {
+                    crate::window_hub::update_runtime_layouts(layouts.clone(), cx);
                     root.layouts = layouts;
                     cx.notify();
                 }
@@ -535,8 +536,7 @@ impl Root {
             entries.push((pane_id, state));
         }
 
-        let tab_id = self.next_id;
-        self.next_id += 1;
+        let tab_id = panes::alloc_tab_id();
         let tab_title = crate::ui::display::title_text(layout_name, "Layout");
         let idx =
             self.ws
@@ -637,8 +637,7 @@ impl Root {
             entries.push((pane_id, state));
         }
 
-        let tab_id = self.next_id;
-        self.next_id += 1;
+        let tab_id = panes::alloc_tab_id();
         let idx = self
             .ws
             .push_layout_tab(tab_id, tab.title, tab.name, layout, entries);
@@ -762,7 +761,7 @@ impl Root {
     }
 
     /// Write `session-restore.json` right away (used on app quit), or remove it if disabled.
-    pub(super) fn write_session_snapshot_now(&mut self, cx: &gpui::App) {
+    pub(crate) fn write_session_snapshot_now(&mut self, cx: &gpui::App) {
         if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
             return;
         }
@@ -787,7 +786,8 @@ impl Root {
             || self.temporary
             || app::is_temporary(cx)
             || !matches!(self.phase, Phase::Ready)
-            || self.quitting
+            || crate::window_hub::is_quitting(cx)
+            || self.closing_window
         {
             return;
         }
@@ -801,7 +801,8 @@ impl Root {
             let snap_opt = this
                 .update(cx, |root, cx| {
                     if root.session_save_gen != save_gen
-                        || root.quitting
+                        || crate::window_hub::is_quitting(cx)
+                        || root.closing_window
                         || root.temporary
                         || StartupRestoreMode::from_settings(&root.settings)
                             != StartupRestoreMode::LastSession

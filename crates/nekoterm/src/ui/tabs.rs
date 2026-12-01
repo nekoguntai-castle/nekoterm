@@ -182,8 +182,10 @@ pub fn tab_strip(
 ) -> impl IntoElement {
     let p = *p;
     // An open tooltip says what the tab says now (the marks change while the pointer rests).
-    crate::ui::tooltip::set_live_group(
+    let owner_id = hooks.window_id.as_u64();
+    crate::ui::tooltip::set_live_group_for_owner(
         LIVE_TAB,
+        owner_id,
         tabs.iter().map(|t| {
             (
                 t.id,
@@ -191,8 +193,9 @@ pub fn tab_strip(
             )
         }),
     );
-    crate::ui::tooltip::set_live_group(
+    crate::ui::tooltip::set_live_group_for_owner(
         LIVE_ACTIVITY,
+        owner_id,
         tabs.iter()
             .filter_map(|t| t.activity.tooltip().map(|a| (t.id, a.into()))),
     );
@@ -389,6 +392,7 @@ pub fn tab_strip(
                 }),
         );
         let drag = TabDrag {
+            source_window: hooks.window_id,
             tab_id: tid,
             title: t.title.clone(),
         };
