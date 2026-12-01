@@ -1475,25 +1475,50 @@ impl SftpFile {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let r = self.client.close_handle(&self.handle).await;
-        lock(&self.permit).take();
-        r
+        let permit = lock(&self.permit).take();
+        // Spawn a single task owning `permit` and sending at most one `FXP_CLOSE`. If this future
+        // is cancelled while awaiting the reply, the task detaches and still finishes closing and
+        // releases `permit` once the server replies — never sending a duplicate `FXP_CLOSE`.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (c, h) = (self.client.clone(), self.handle.clone());
+            let task = rt.spawn(async move {
+                let _permit = permit;
+                c.close_handle(&h).await
+            });
+            match task.await {
+                Ok(r) => r,
+                Err(_) => Ok(()),
+            }
+        } else {
+            let _permit = permit;
+            self.client.close_handle(&self.handle).await
+        }
     }
 }
 
 impl Drop for SftpFile {
     fn drop(&mut self) {
-        close_in_background(&self.client, &self.handle, &self.closed);
+        close_in_background(&self.client, &self.handle, &self.closed, &self.permit);
     }
 }
 
-fn close_in_background(client: &SftpClient, handle: &Arc<Vec<u8>>, closed: &Arc<AtomicBool>) {
-    if closed.swap(true, Ordering::AcqRel) || client.is_closed() {
+fn close_in_background(
+    client: &SftpClient,
+    handle: &Arc<Vec<u8>>,
+    closed: &Arc<AtomicBool>,
+    permit: &Mutex<Option<OwnedSemaphorePermit>>,
+) {
+    if closed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let permit = lock(permit).take();
+    if client.is_closed() {
         return;
     }
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let (c, h) = (client.clone(), handle.clone());
         rt.spawn(async move {
+            let _permit = permit;
             let _ = c.close_handle(&h).await;
         });
     }
@@ -1648,15 +1673,26 @@ impl DirReader {
     }
 
     pub async fn close(&mut self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let permit = lock(&self.permit).take();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (c, h) = (self.client.clone(), self.handle.clone());
+            let task = rt.spawn(async move {
+                let _permit = permit;
+                let _ = c.close_handle(&h).await;
+            });
+            let _ = task.await;
+        } else {
+            let _permit = permit;
             let _ = self.client.close_handle(&self.handle).await;
         }
-        lock(&self.permit).take();
     }
 }
 
 impl Drop for DirReader {
     fn drop(&mut self) {
-        close_in_background(&self.client, &self.handle, &self.closed);
+        close_in_background(&self.client, &self.handle, &self.closed, &self.permit);
     }
 }

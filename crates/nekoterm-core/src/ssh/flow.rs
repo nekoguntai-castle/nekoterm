@@ -255,6 +255,17 @@ fn push(st: &mut State, data: Bytes, ext: bool) {
 
 type WriteFuture = Pin<Box<dyn std::future::Future<Output = Result<usize, russh::Error>> + Send>>;
 
+struct PendingWrite {
+    bytes: Bytes,
+    fut: WriteFuture,
+}
+
+enum ShutdownState {
+    Open,
+    Closing(Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
+    Closed,
+}
+
 /// A channel as a byte stream (direct-tcpip, subsystem, jump tunnel). Reading returns window to
 /// the server; a reader that stops stops only this channel. Shutdown sends EOF, dropping closes.
 pub struct ChannelIo {
@@ -262,11 +273,11 @@ pub struct ChannelIo {
     write: Arc<ChannelWriteHalf<Msg>>,
     /// Data taken from the queue that did not fit the caller's buffer yet.
     rest: Bytes,
-    /// An EOF/close in flight.
-    closing: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    /// Explicit shutdown lifecycle so `poll_shutdown` never re-polls a completed future.
+    closing: ShutdownState,
     /// Keeps the connection alive while the stream exists.
     _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    out: Option<WriteFuture>,
+    out: Option<PendingWrite>,
 }
 
 impl ChannelIo {
@@ -280,9 +291,28 @@ impl ChannelIo {
             pipe: Pipe::start(read, write.clone()),
             write,
             rest: Bytes::new(),
-            closing: None,
+            closing: ShutdownState::Open,
             _keep: keep,
             out: None,
+        }
+    }
+
+    fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(pending) = self.out.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        match pending.fut.as_mut().poll(cx) {
+            Poll::Ready(r) => {
+                self.out = None;
+                match r {
+                    Ok(n) => Poll::Ready(Ok(n)),
+                    Err(e) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    ))),
+                }
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -335,45 +365,66 @@ impl AsyncWrite for ChannelIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        if let Some(pending) = &this.out {
+            // If a previous poll was cancelled and the caller now passes a different slice,
+            // drain the stale in-flight write first so we never return an `n` for the wrong bytes
+            // or larger than `data.len()`.
+            if pending.bytes.is_empty() || !data.starts_with(&pending.bytes) {
+                match this.poll_drain_out(cx) {
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
         if this.out.is_none() {
+            if data.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             let n = data.len().min(32 * 1024);
             let w = this.write.clone();
             let chunk = Bytes::copy_from_slice(&data[..n]);
-            this.out = Some(Box::pin(
-                async move { w.data_bytes(chunk).await.map(|()| n) },
-            ));
+            let sent = chunk.clone();
+            this.out = Some(PendingWrite {
+                bytes: sent,
+                fut: Box::pin(async move { w.data_bytes(chunk).await.map(|()| n) }),
+            });
         }
-        let Some(fut) = this.out.as_mut() else {
-            return Poll::Pending;
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(r) => {
-                this.out = None;
-                match r {
-                    Ok(n) => Poll::Ready(Ok(n)),
-                    Err(e) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        e.to_string(),
-                    ))),
-                }
-            }
+        this.poll_drain_out(cx)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_drain_out(cx) {
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if this.closing.is_none() {
-            let w = this.write.clone();
-            this.closing = Some(Box::pin(async move {
-                let _ = w.eof().await;
-            }));
+        if this.out.is_some() {
+            match this.poll_drain_out(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
         }
-        match this.closing.as_mut() {
-            Some(f) => f.as_mut().poll(cx).map(|()| Ok(())),
-            None => Poll::Ready(Ok(())),
+        loop {
+            match &mut this.closing {
+                ShutdownState::Open => {
+                    let w = this.write.clone();
+                    this.closing = ShutdownState::Closing(Box::pin(async move {
+                        let _ = w.eof().await;
+                    }));
+                }
+                ShutdownState::Closing(f) => match f.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        this.closing = ShutdownState::Closed;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                },
+                ShutdownState::Closed => return Poll::Ready(Ok(())),
+            }
         }
     }
 }

@@ -403,6 +403,9 @@ fn forward<T: Send + 'static>(
         .spawn(move || {
             let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
             let mut cx = Context::from_waker(&waker);
+            // Keep `closed` pinned across parks so its Notify waiter stays registered while the
+            // session is idle; dropping a temporary `tx.closed()` before `park()` unlinks the waker.
+            let mut closed = pin!(tx.closed());
             loop {
                 // Wait for the next source event, or for the consumer to go away: an idle shell
                 // must notice a dropped receiver too, not only when the next output arrives.
@@ -427,7 +430,7 @@ fn forward<T: Send + 'static>(
                     }
                     Poll::Pending => {}
                 }
-                if pin!(tx.closed()).poll(&mut cx).is_ready() {
+                if closed.as_mut().poll(&mut cx).is_ready() {
                     return;
                 }
                 std::thread::park();
@@ -660,5 +663,31 @@ mod exit_text_tests {
     fn extremes_do_not_panic() {
         assert_eq!(exit_status_text(i32::MAX), i32::MAX.to_string());
         assert_eq!(exit_status_text(i32::MIN), "-2147483648 (0x80000000)");
+    }
+
+    #[test]
+    fn forward_exits_promptly_when_receiver_dropped_while_idle() {
+        let (src_tx, src_rx) = mpsc::channel::<()>(4);
+        let (out_tx, out_rx) = mpsc::channel::<SessionEvent>(4);
+        forward(
+            "test-idle-forward",
+            src_rx,
+            out_tx,
+            |()| (SessionEvent::End(SessionEnd::ClosedLocally), true),
+            |_| {},
+        )
+        .unwrap();
+        // Give the forwarder thread a moment to park waiting on the idle channel.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(out_rx);
+        // Once the forwarder wakes and returns, it drops `src_rx`, closing `src_tx`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !src_tx.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            src_tx.is_closed(),
+            "forwarder thread must exit when consumer drops receiver while idle"
+        );
     }
 }

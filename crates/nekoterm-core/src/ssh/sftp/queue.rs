@@ -981,6 +981,9 @@ impl TransferQueue {
         let Some(e) = g.entries.get_mut(&id) else {
             return false;
         };
+        if e.cancel_requested {
+            return false;
+        }
         match e.state {
             TransferState::Queued => {
                 e.want_paused = true;
@@ -1278,8 +1281,8 @@ impl TransferQueue {
         }
         Ok((
             (*e.spec).clone(),
-            e.temps.clone(),
-            e.files.clone(),
+            e.temps.fork_ledger(!e.cleaning),
+            e.files.fork_skipped(),
             e.state == TransferState::Completed,
         ))
     }
