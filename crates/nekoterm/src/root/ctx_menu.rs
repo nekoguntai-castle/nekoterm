@@ -61,7 +61,13 @@ impl Root {
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open = this.term_menu.take();
+            let open = match this.active_menu.take() {
+                Some(ActiveMenu::Term(open)) => Some(*open),
+                other => {
+                    this.active_menu = other;
+                    None
+                }
+            };
             // A choice sends the keyboard back to the pane before its answer runs. A dismissal
             // does so only when focus is on nothing or on the menu itself: a click that moved
             // it to the sidebar (or anywhere else) keeps it there.
@@ -73,26 +79,29 @@ impl Root {
             };
             if back {
                 this.intent = Some(Intent::ActivePane);
-                this.sync_focus(window, cx);
             }
+            this.sync_focus(window, cx);
             if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
                 this.term_menu_chosen(id, open, window, cx);
             }
             cx.notify();
         });
-        self.term_menu = Some(TermMenu {
+        self.active_menu = Some(ActiveMenu::Term(Box::new(TermMenu {
             pane,
             state,
             menu,
             _sub: sub,
-        });
+        })));
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
     /// Close the menu without an answer when what it was for is gone: the window lost focus, the
     /// pane closed, or another pane or tab became the active one.
     pub(super) fn check_term_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(open) = &self.term_menu else { return };
+        let Some(ActiveMenu::Term(open)) = &self.active_menu else {
+            return;
+        };
         let stale = term_menu::menu_is_stale(
             window.is_window_active(),
             self.ws.is_active(open.pane),
@@ -100,7 +109,7 @@ impl Root {
             !self.modals.is_empty(),
         );
         if stale {
-            self.term_menu = None;
+            self.active_menu = None;
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
                 this.update(cx, |r, cx| {

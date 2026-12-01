@@ -187,6 +187,15 @@ pub fn restore_after_dismiss<T: PartialEq>(current: Option<T>, menu: T) -> bool 
     current.is_none_or(|c| c == menu)
 }
 
+/// Is a bookmark-sidebar context menu stale (must be dismissed so `Layer::Menu` does not lock the
+/// keyboard)? Stale when the bookmark list is not shown (sidebar hidden, switched to Files, or
+/// folded to a bar), or the palette or a dialog opened above it. Window deactivation is handled by
+/// `observe_window_activation` so opening a menu in an unfocused window does not dismiss it on
+/// its first frame.
+pub fn sidebar_menu_is_stale(bookmarks_shown: bool, palette_open: bool, modals_open: bool) -> bool {
+    !bookmarks_shown || palette_open || modals_open
+}
+
 /// Does focus have to move? `settled` is false right after a state change (a freshly built
 /// dialog's own first field is still `Unknown` and must be left alone) and true one frame
 /// later, when everything that exists has been drawn.
@@ -206,6 +215,8 @@ pub enum Intent {
     ActivePane,
     /// Focus the sidebar list.
     Sidebar,
+    /// Focus a currently shown browser in the docked Files view.
+    Dock(FocusHandle),
     /// Give focus back to what had it before an overlay opened. Used only when that handle
     /// still belongs to the owner.
     Restore(FocusHandle),
@@ -705,5 +716,13 @@ mod tests {
         // In the panes, the dialog has it.
         s.sidebar_active = false;
         assert_eq!(s.owner(), Layer::PaneQuestion);
+    }
+
+    #[test]
+    fn sidebar_menu_becomes_stale_when_bookmarks_hide_or_overlay_opens() {
+        assert!(!sidebar_menu_is_stale(true, false, false));
+        assert!(sidebar_menu_is_stale(false, false, false));
+        assert!(sidebar_menu_is_stale(true, true, false));
+        assert!(sidebar_menu_is_stale(true, false, true));
     }
 }

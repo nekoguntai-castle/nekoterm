@@ -348,7 +348,13 @@ impl Root {
         let items = menu_items(idx, self.ws.tabs.len());
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
-            let open = this.tab_menu.take();
+            let open = match this.active_menu.take() {
+                Some(ActiveMenu::Tab(open)) => Some(open),
+                other => {
+                    this.active_menu = other;
+                    None
+                }
+            };
             let back = match ev {
                 MenuEvent::Chosen(_) => true,
                 MenuEvent::Dismissed => {
@@ -357,31 +363,34 @@ impl Root {
             };
             if back {
                 this.intent = Some(Intent::ActivePane);
-                this.sync_focus(window, cx);
             }
+            this.sync_focus(window, cx);
             if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
                 this.tab_menu_chosen(id, open.tab_id, window, cx);
             }
             cx.notify();
         });
-        self.tab_menu = Some(TabMenu {
+        self.active_menu = Some(ActiveMenu::Tab(TabMenu {
             tab_id,
             menu,
             _sub: sub,
-        });
+        }));
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
     /// Close the menu without an answer when what it was for is gone: the window lost focus, a
     /// dialog or the palette opened, or its tab closed.
     pub(super) fn check_tab_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(open) = &self.tab_menu else { return };
+        let Some(ActiveMenu::Tab(open)) = &self.active_menu else {
+            return;
+        };
         let stale = !window.is_window_active()
             || self.palette_view.is_some()
             || !self.modals.is_empty()
             || self.ws.tab_index_by_id(open.tab_id).is_none();
         if stale {
-            self.tab_menu = None;
+            self.active_menu = None;
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
                 this.update(cx, |r, cx| {
