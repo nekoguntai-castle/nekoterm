@@ -99,6 +99,7 @@ impl QuickEntry {
 pub enum Entry {
     Action(Action),
     Quick(QuickEntry),
+    Shell(nekoterm_core::shell::ShellProfile),
 }
 
 impl Entry {
@@ -106,13 +107,15 @@ impl Entry {
         match self {
             Entry::Action(a) => a.title(),
             Entry::Quick(q) => q.title(),
+            Entry::Shell(s) => format!("New tab: {}", crate::shell_picker::shell_label(s)),
         }
     }
 
-    pub fn action(&self) -> Action {
+    pub fn request(&self) -> AppRequest {
         match self {
-            Entry::Action(a) => a.clone(),
-            Entry::Quick(q) => q.action(),
+            Entry::Action(a) => AppRequest::Run(a.clone()),
+            Entry::Quick(q) => AppRequest::Run(q.action()),
+            Entry::Shell(s) => AppRequest::OpenShellProfile(s.clone()),
         }
     }
 }
@@ -123,7 +126,17 @@ const DESCRIPTION_PENALTY: usize = 5000;
 /// Rows matching `query`: actions, then quick commands, each group in its own order when the
 /// scores tie. A quick command matches by its title ("Run quick command: name", so typing "run
 /// quick" lists them all) or by its description.
+#[cfg(test)]
 pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
+    filter_entries_with_shells(query, quick, &[])
+}
+
+/// Rows matching `query`: actions, then quick commands, then discovered shells.
+pub fn filter_entries_with_shells(
+    query: &str,
+    quick: &[QuickEntry],
+    shells: &[nekoterm_core::shell::ShellProfile],
+) -> Vec<Entry> {
     let mut v: Vec<(usize, usize, Entry)> = listed()
         .into_iter()
         .enumerate()
@@ -139,6 +152,14 @@ pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
         };
         if let Some(s) = by_name.into_iter().chain(by_description).min() {
             v.push((s, base + i, Entry::Quick(q.clone())));
+        }
+    }
+    let shell_base = base + quick.len();
+    for (i, sh) in shells.iter().enumerate() {
+        let entry = Entry::Shell(sh.clone());
+        let title = entry.title();
+        if let Some(s) = match_score(query, &title) {
+            v.push((s, shell_base + i, entry));
         }
     }
     v.sort_by_key(|(s, i, _)| (*s, *i));
@@ -197,6 +218,7 @@ pub struct CommandPalette {
     focus: FocusHandle,
     results: Vec<Entry>,
     quick: Vec<QuickEntry>,
+    shells: Vec<nekoterm_core::shell::ShellProfile>,
     selected: usize,
     /// The first row drawn (see [`scroll_into_view`]).
     first: usize,
@@ -222,7 +244,7 @@ impl CommandPalette {
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_entries(&q, &this.quick);
+                    this.results = filter_entries_with_shells(&q, &this.quick, &this.shells);
                     this.selected = 0;
                     this.first = 0;
                     cx.notify();
@@ -235,8 +257,9 @@ impl CommandPalette {
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_entries("", &[]),
+            results: filter_entries_with_shells("", &[], &[]),
             quick: Vec::new(),
+            shells: Vec::new(),
             selected: 0,
             first: 0,
             log_ended,
@@ -247,10 +270,24 @@ impl CommandPalette {
     /// The quick commands read from the store: listed from now on. The query typed meanwhile
     /// stays; the selection stays on the same row when that row is still there.
     pub fn set_quick(&mut self, quick: Vec<QuickEntry>, cx: &mut Context<Self>) {
-        let keep = self.results.get(self.selected).cloned();
         self.quick = quick;
+        self.refresh_results(cx);
+    }
+
+    /// Discovered local shells: listed as `"New tab: <shell>"` entries.
+    pub fn set_shells(
+        &mut self,
+        shells: Vec<nekoterm_core::shell::ShellProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shells = shells;
+        self.refresh_results(cx);
+    }
+
+    fn refresh_results(&mut self, cx: &mut Context<Self>) {
+        let keep = self.results.get(self.selected).cloned();
         let q = self.field.read(cx).text().to_string();
-        self.results = filter_entries(&q, &self.quick);
+        self.results = filter_entries_with_shells(&q, &self.quick, &self.shells);
         self.selected = keep
             .and_then(|k| self.results.iter().position(|r| *r == k))
             .unwrap_or(0);
@@ -262,9 +299,9 @@ impl CommandPalette {
         let Some(e) = self.results.get(self.selected) else {
             return;
         };
-        let a = e.action();
-        // The root closes the palette before it runs the action.
-        cx.emit(AppRequest::Run(a));
+        let req = e.request();
+        // The root closes the palette before running the request.
+        cx.emit(req);
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -325,6 +362,7 @@ impl Render for CommandPalette {
                 Entry::Quick(q) => keymap
                     .label(&q.action())
                     .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
+                Entry::Shell(s) => crate::shell_picker::kind_badge(s.kind).to_string(),
             };
             let title = match a {
                 Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
@@ -576,5 +614,31 @@ mod tests {
         );
         // Word starts count for later words too ("lock" finds "Lock the password vault" first).
         assert_eq!(filter_actions("lock").first(), Some(&Action::LockVault));
+        // "import" still selects Import / export first even with Import from ~/.ssh/config... present.
+        assert_eq!(
+            filter_actions("import").first(),
+            Some(&Action::ImportExport)
+        );
+    }
+
+    #[test]
+    fn discovered_shells_appear_in_palette_and_emit_open_shell_profile() {
+        let shells = vec![nekoterm_core::shell::ShellProfile {
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu (WSL)".into(),
+            exec: "wsl.exe".into(),
+            args: vec!["-d".into(), "Ubuntu".into()],
+            kind: nekoterm_core::shell::ShellKind::Wsl,
+        }];
+        let hits = filter_entries_with_shells("ubuntu", &[], &shells);
+        assert!(matches!(
+            hits.first(),
+            Some(Entry::Shell(p)) if p.id == "wsl:Ubuntu"
+        ));
+        assert_eq!(hits[0].title(), "New tab: WSL: Ubuntu");
+        assert!(matches!(
+            hits[0].request(),
+            AppRequest::OpenShellProfile(p) if p.id == "wsl:Ubuntu"
+        ));
     }
 }

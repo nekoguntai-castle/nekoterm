@@ -47,6 +47,7 @@ impl Group {
 pub fn group_of(a: &Action) -> Group {
     match a {
         Action::NewTab
+        | Action::NewTabWithShell
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
@@ -87,9 +88,11 @@ pub fn group_of(a: &Action) -> Group {
         | Action::FocusSearch
         | Action::NewBookmark
         | Action::NewGroup => Group::Sidebar,
-        Action::Secrets | Action::LockVault | Action::CancelKeychainWait | Action::ImportExport => {
-            Group::Vault
-        }
+        Action::Secrets
+        | Action::LockVault
+        | Action::CancelKeychainWait
+        | Action::ImportExport
+        | Action::ImportSshConfig => Group::Vault,
         Action::Settings
         | Action::CommandPalette
         | Action::Themes

@@ -295,6 +295,9 @@ pub enum DialogKind {
     Settings(SettingsSection),
     SecretsManager,
     ImportExport,
+    SshConfigImport {
+        preselect: Option<String>,
+    },
     /// Ask for the vault master password (or create one when the vault is new).
     Unlock {
         reason: String,
@@ -356,6 +359,8 @@ pub enum AppRequest {
     SaveQuickAsBookmark(String),
     /// Connect to quick-connect text now (a Recent entry): not private, recorded as usual.
     ConnectQuick(String),
+    /// Open a new local tab running a discovered shell profile.
+    OpenShellProfile(nekoterm_core::shell::ShellProfile),
 }
 
 // -------------------------------------------------------------- background

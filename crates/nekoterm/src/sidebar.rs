@@ -56,6 +56,22 @@ pub enum NodeInfo {
     Bookmark(BookmarkSummary),
 }
 
+/// Filter `~/.ssh/config` hosts against the loaded sidebar index so hosts already saved as
+/// SSH bookmarks are omitted from the discovery section.
+pub fn unbookmarked_from_index(
+    hosts: &[nekoterm_core::ssh::HostSummary],
+    index: &HashMap<String, NodeInfo>,
+) -> Vec<nekoterm_core::ssh::HostSummary> {
+    let existing: Vec<BookmarkSummary> = index
+        .values()
+        .filter_map(|n| match n {
+            NodeInfo::Bookmark(b) => Some(b.clone()),
+            NodeInfo::Group { .. } => None,
+        })
+        .collect();
+    crate::ssh_import::unbookmarked_hosts(hosts, &existing)
+}
+
 /// What the sidebar knows about a bookmark's environment: its own label, its colour tag and the
 /// labels of its folders (nearest first). Read again at every draw, so an edit shows at once.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -612,12 +628,15 @@ struct Loaded {
     /// empty when history is off.
     merged_recents: Vec<recent::Item>,
     history_on: bool,
+    /// Discovered `~/.ssh/config` hosts not yet saved as bookmarks.
+    ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
 }
 
 #[derive(Clone)]
 enum MenuTarget {
     Bookmark(String),
     Group(String),
+    SshConfig(nekoterm_core::ssh::HostSummary),
 }
 
 #[derive(Clone)]
@@ -675,6 +694,8 @@ pub struct Sidebar {
     recent_open: bool,
     /// Boundary-scheduled redraw timer for relative timestamps in Recent.
     recent_timer: Option<gpui::Task<()>>,
+    /// The discovered SSH Config section is expanded (collapsed by default).
+    ssh_config_open: bool,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
     /// Cached parsed environment labels keyed by the `AppSettings` Arc so `virtual_list`
@@ -731,6 +752,7 @@ impl Sidebar {
             hint: None,
             recent_open: true,
             recent_timer: None,
+            ssh_config_open: false,
             compact: false,
             label_cache: None,
         };
@@ -818,14 +840,18 @@ impl Sidebar {
                 } else {
                     Vec::new()
                 };
-                Ok((nodes, index, merged_recents, history_on))
+                let raw_ssh_hosts = nekoterm_core::ssh::SshConfig::load_default_cached()
+                    .map(|c| c.list_hosts())
+                    .unwrap_or_default();
+                let ssh_hosts = unbookmarked_from_index(&raw_ssh_hosts, &index);
+                Ok((nodes, index, merged_recents, history_on, ssh_hosts))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((nodes, index, merged_recents, history_on))) => {
+                    Some(Ok((nodes, index, merged_recents, history_on, ssh_hosts))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -841,6 +867,7 @@ impl Sidebar {
                             index: Arc::new(index),
                             merged_recents,
                             history_on,
+                            ssh_hosts,
                         });
                         this.rebuild(cx);
                         this.schedule_recent_tick(cx);
@@ -1211,6 +1238,36 @@ impl Sidebar {
         cx.notify();
     }
 
+    fn open_ssh_menu(
+        &mut self,
+        host: nekoterm_core::ssh::HostSummary,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = vec![
+            MenuItem::new("ssh_connect", "Connect"),
+            MenuItem::new("ssh_import_one", "Import as bookmark..."),
+        ];
+        let p = palette::current(cx);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                let target = this.menu.as_ref().map(|m| m.1.clone());
+                this.menu = None;
+                window.focus(&this.focus);
+                if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
+                    this.menu_chosen(id, t, window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.menu = Some((menu, MenuTarget::SshConfig(host), sub));
+        cx.notify();
+    }
+
     fn menu_chosen(
         &mut self,
         id: &str,
@@ -1248,6 +1305,14 @@ impl Sidebar {
             ("down", t) => self.move_step(t, 1, cx),
             ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
+            ("ssh_connect", MenuTarget::SshConfig(h)) => {
+                cx.emit(AppRequest::ConnectQuick(h.alias));
+            }
+            ("ssh_import_one", MenuTarget::SshConfig(h)) => {
+                cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                    preselect: Some(h.alias),
+                }));
+            }
             _ => {}
         }
     }
@@ -1491,6 +1556,7 @@ impl Sidebar {
                     ),
                 }
             }
+            MenuTarget::SshConfig(_) => {}
         }
     }
 
@@ -1571,6 +1637,7 @@ impl Sidebar {
                 ),
                 _ => return,
             },
+            MenuTarget::SshConfig(_) => return,
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
@@ -1597,6 +1664,7 @@ impl Sidebar {
                             |s, _, cx| s.changed(cx),
                         );
                     }
+                    MenuTarget::SshConfig(_) => {}
                 });
             });
         let p = palette::current(cx);
@@ -2029,7 +2097,17 @@ impl Sidebar {
             }
             None => 0.0,
         };
-        head + body + recent
+        let ssh_cfg = match &self.loaded {
+            Some(l) if !l.ssh_hosts.is_empty() => {
+                if self.ssh_config_open {
+                    (26.0 + l.ssh_hosts.len() as f32 * 24.0).min(210.0)
+                } else {
+                    26.0
+                }
+            }
+            _ => 0.0,
+        };
+        head + body + recent + ssh_cfg
     }
 
     fn now_ms() -> i64 {
@@ -2236,6 +2314,117 @@ impl Sidebar {
                         s.remove_recent(remove.clone(), cx)
                     }),
                 )));
+            }
+            col = col.child(list);
+        }
+        Some(col.into_any_element())
+    }
+
+    fn render_ssh_config(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let l = self.loaded.as_ref()?;
+        if l.ssh_hosts.is_empty() {
+            return None;
+        }
+        let open = self.ssh_config_open;
+        let count = l.ssh_hosts.len();
+        let header = div()
+            .id("sb-ssh-config-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim))
+            .on_click(cx.listener(|s, _e, _w, cx| {
+                s.ssh_config_open = !s.ssh_config_open;
+                cx.notify();
+            }))
+            .child(if open { "\u{25be}" } else { "\u{25b8}" })
+            .child(div().flex_1().child(format!("SSH Config ({count})")))
+            .child(
+                div()
+                    .id("sb-ssh-config-import")
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("Import...")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_s, _e, _w, cx| {
+                        cx.stop_propagation();
+                        cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                            preselect: None,
+                        }));
+                    })),
+            );
+        let mut col = div()
+            .id("sb-ssh-config")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(210.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .child(header);
+        if open {
+            let me = cx.entity();
+            let mut list = div()
+                .id("sb-ssh-config-list")
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+            for (i, h) in l.ssh_hosts.iter().enumerate() {
+                let alias = h.alias.clone();
+                let label = crate::ui::display::title_text(&h.alias, "(unnamed)");
+                let detail =
+                    crate::ssh_import::format_endpoint(&h.hostname, h.user.as_deref(), h.port);
+                let host_for_menu = h.clone();
+                let me_menu = me.clone();
+                list = list.child(
+                    div()
+                        .id(("sb-ssh-row", i))
+                        .h(px(24.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)))
+                        .on_click(cx.listener(move |_s, _e, _w, cx| {
+                            cx.emit(AppRequest::ConnectQuick(alias.clone()));
+                        }))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            let pos = ev.position;
+                            let h = host_for_menu.clone();
+                            me_menu.update(cx, |s, cx| {
+                                window.focus(&s.focus);
+                                s.open_ssh_menu(h, pos, window, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(div().w(px(12.0)).text_color(hsla(p.accent_fg)).child("@"))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(130.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.text))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(detail),
+                        ),
+                );
             }
             col = col.child(list);
         }
@@ -2571,6 +2760,9 @@ impl Render for Sidebar {
             });
         if let Some(r) = self.render_recents(p, cx) {
             root = root.child(r);
+        }
+        if let Some(s) = self.render_ssh_config(p, cx) {
+            root = root.child(s);
         }
         if let Some((m, _, _)) = &self.menu {
             m.update(cx, |m, _| m.set_palette(p));
@@ -3515,6 +3707,51 @@ mod tests {
             26.0 + 3.0 * 38.0
         );
     }
+
+    #[test]
+    fn ssh_config_discovery_filters_existing_bookmarks() {
+        let mut index = HashMap::new();
+        index.insert(
+            "b1".to_string(),
+            NodeInfo::Bookmark(BookmarkSummary {
+                id: "b1".into(),
+                title: "prod-web".into(),
+                group_id: None,
+                kind: "ssh".into(),
+                host: "10.0.0.1".into(),
+                username: "deploy".into(),
+                tags: vec![],
+                color: None,
+                env_label: None,
+                profile_id: None,
+                sort_order: 0,
+                last_used_at: None,
+                use_count: 0,
+            }),
+        );
+        let mk =
+            |alias: &str, hostname: &str, user: Option<&str>| nekoterm_core::ssh::HostSummary {
+                alias: alias.into(),
+                hostname: hostname.into(),
+                user: user.map(str::to_string),
+                port: 22,
+                identity_files: vec![],
+                proxy_jump: None,
+                proxy_command: None,
+                jumps: vec![],
+                forward_x11: false,
+                forward_x11_trusted: false,
+                source: std::path::PathBuf::from("config"),
+                line: 1,
+            };
+        let hosts = vec![
+            mk("prod-web", "10.0.0.1", Some("deploy")),
+            mk("staging", "10.0.0.2", Some("ops")),
+        ];
+        let filtered = unbookmarked_from_index(&hosts, &index);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].alias, "staging");
+    }
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
@@ -3678,5 +3915,54 @@ mod files_tip_tests {
         );
         assert!(!quick_connect_empty_tip(None).contains('('));
         assert!(!quick_connect_recent_empty_text(None).contains('('));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn sidebar_import_one_opens_import_dialog_with_preselect(cx: &mut TestAppContext) {
+        let emitted: std::rc::Rc<std::cell::RefCell<Vec<AppRequest>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let emitted_cb = emitted.clone();
+
+        let (sb, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Sidebar::new);
+        vcx.update(|_w, cx| {
+            cx.subscribe(&sb, move |_s, req: &AppRequest, _cx| {
+                emitted_cb.borrow_mut().push(req.clone());
+            })
+            .detach();
+        });
+
+        let host = nekoterm_core::ssh::HostSummary {
+            alias: "bastion-tun".into(),
+            hostname: "10.0.0.1".into(),
+            user: Some("ops".into()),
+            port: 22,
+            identity_files: vec![],
+            proxy_jump: None,
+            proxy_command: Some("nc %h %p".into()),
+            jumps: vec![],
+            forward_x11: false,
+            forward_x11_trusted: false,
+            source: std::path::PathBuf::from("config"),
+            line: 1,
+        };
+        sb.update_in(vcx, |s, window, cx| {
+            s.menu_chosen("ssh_import_one", MenuTarget::SshConfig(host), window, cx);
+        });
+        vcx.run_until_parked();
+
+        let reqs = emitted.borrow();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(
+            &reqs[0],
+            AppRequest::Open(DialogKind::SshConfigImport {
+                preselect: Some(alias)
+            }) if alias == "bastion-tun"
+        ));
     }
 }
