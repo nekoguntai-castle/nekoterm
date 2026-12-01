@@ -58,6 +58,9 @@ pub fn group_of(a: &Action) -> Group {
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom
+        | Action::ToggleFloatPane
+        | Action::Arrange { .. }
+        | Action::SnapPane { .. }
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast => Group::Panes,
         Action::ChangeFontSize { .. }

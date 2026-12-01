@@ -46,10 +46,12 @@ impl Root {
             url: req.url,
             ssh,
             same_host,
-            panes: tab.map_or(1, |t| t.layout.leaves().len()),
+            panes: tab.map_or(1, |t| t.pane_count()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
+            floating: tab.is_some_and(|t| t.is_floating(pane)),
             keys: term_menu::PaneKeys {
                 zoom: self.keymap.label(&Action::ToggleZoom),
+                float_pane: self.keymap.label(&Action::ToggleFloatPane),
                 close_pane: self.keymap.label(&Action::ClosePane),
                 close_tab: self.keymap.label(&Action::CloseTab),
                 find: self.keymap.label(&Action::FindInTerminal),
@@ -140,7 +142,7 @@ impl Root {
         // changed meanwhile (the other pane exited), the choice is dropped.
         if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
             let tab = self.ws.tabs.get(self.ws.active);
-            let panes = tab.map_or(1, |t| t.layout.leaves().len());
+            let panes = tab.map_or(1, |t| t.pane_count());
             let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
             if term_menu::pane_entries_stale(&state, panes, zoomed) {
                 return;
@@ -202,6 +204,7 @@ impl Root {
             // with one pane it is the tab's own close question.
             Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
+            Cmd::FloatPane => self.run_action(Action::ToggleFloatPane, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
             Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
             Cmd::PreviousPrompt => self.run_action(Action::PreviousPrompt, window, cx),

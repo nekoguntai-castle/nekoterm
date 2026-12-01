@@ -453,6 +453,27 @@ fn span(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
     a1.min(b1) - a0.max(b0)
 }
 
+/// Settings key and readability cap for unfocused pane dimming (`0..=50` percent).
+pub const UNFOCUSED_DIM_KEY: &str = "ui.unfocused_pane_dim";
+pub const MAX_UNFOCUSED_DIM_PCT: u8 = 50;
+
+/// Configured unfocused-pane dim percentage clamped to `0..=50`. Absent means `0` (off).
+pub fn unfocused_dim_percent(s: &nekoterm_store::settings::AppSettings) -> u8 {
+    s.extra
+        .get(UNFOCUSED_DIM_KEY)
+        .and_then(|v| v.as_u64())
+        .map_or(0, |v| v.min(u64::from(MAX_UNFOCUSED_DIM_PCT)) as u8)
+}
+
+/// Overlay alpha (`0.0..=0.50`) for dimming an unfocused pane. Returns `0.0` when dimming is off,
+/// when the tab has fewer than 2 panes, when the tab is zoomed, or for the active pane.
+pub fn unfocused_dim_alpha(dim_pct: u8, pane_count: usize, zoomed: bool, is_active: bool) -> f32 {
+    if pane_count < 2 || zoomed || is_active || dim_pct == 0 {
+        return 0.0;
+    }
+    f32::from(dim_pct.min(MAX_UNFOCUSED_DIM_PCT)) / 100.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,5 +756,25 @@ mod tests {
         );
         let one = Layout::Leaf(p[0]);
         assert_eq!(one.pick_focus(a, p[0], FocusTarget::Next), None);
+    }
+
+    #[test]
+    fn unfocused_pane_dim_respects_floor_single_pane_and_zoom() {
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        assert_eq!(unfocused_dim_percent(&s), 0);
+        s.extra
+            .insert(UNFOCUSED_DIM_KEY.into(), serde_json::json!(25));
+        assert_eq!(unfocused_dim_percent(&s), 25);
+        // Capped at 50% readability floor even if hand-edited higher.
+        s.extra
+            .insert(UNFOCUSED_DIM_KEY.into(), serde_json::json!(95));
+        assert_eq!(unfocused_dim_percent(&s), 50);
+
+        assert_eq!(unfocused_dim_alpha(0, 2, false, false), 0.0);
+        assert_eq!(unfocused_dim_alpha(30, 1, false, false), 0.0);
+        assert_eq!(unfocused_dim_alpha(30, 2, true, false), 0.0);
+        assert_eq!(unfocused_dim_alpha(30, 2, false, true), 0.0);
+        assert!((unfocused_dim_alpha(30, 2, false, false) - 0.30).abs() < 1e-6);
+        assert!((unfocused_dim_alpha(80, 3, false, false) - 0.50).abs() < 1e-6);
     }
 }

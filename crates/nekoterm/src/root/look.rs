@@ -551,8 +551,7 @@ pub(super) fn tab_has_private_pane<S>(
     tab: &panes::Tab,
     private_of: impl Fn(&S) -> bool,
 ) -> bool {
-    tab.layout
-        .any_leaf(|id| ws.pane(id).is_some_and(&private_of))
+    tab.any_pane(|id| ws.pane(id).is_some_and(&private_of))
 }
 
 /// Whether `pane` is in a tab that has a private pane. A pane that is in no tab is not private.

@@ -30,7 +30,9 @@
 //! asked for (the root ends it first). A pane that is not shown dying (its session ended) leaves
 //! the zoom alone. Geometry (rectangles, neighbours, resizing) is in `ui/tiles.rs`.
 
-use super::tiles::Rect;
+use super::dock::fits;
+use super::floating::{FloatRect, FloatingPane, SnapZone};
+use super::tiles::{Dir, Rect, SplitDirection};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -316,6 +318,47 @@ impl Layout {
         }
     }
 
+    /// Replace the leaf `target` with `with`. False when `target` is not in the tree.
+    pub fn replace_leaf(&mut self, target: PaneId, with: PaneId) -> bool {
+        match self {
+            Layout::Leaf(l) if *l == target => {
+                *l = with;
+                true
+            }
+            Layout::Leaf(_) => false,
+            Layout::Split { children, .. } => children
+                .iter_mut()
+                .any(|(c, _)| c.replace_leaf(target, with)),
+        }
+    }
+
+    /// Swap the positions of leaves `a` and `b` in one pass, keeping ratios intact.
+    /// False when `a == b` or either is missing.
+    pub fn swap_leaves(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_inner(a, b);
+        true
+    }
+
+    fn swap_inner(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Layout::Leaf(l) => {
+                if *l == a {
+                    *l = b;
+                } else if *l == b {
+                    *l = a;
+                }
+            }
+            Layout::Split { children, .. } => {
+                for (c, _) in children.iter_mut() {
+                    c.swap_inner(a, b);
+                }
+            }
+        }
+    }
+
     /// The tree rules, as a result: Err says which one is broken.
     pub fn check(&self) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
@@ -371,7 +414,10 @@ pub struct Tab {
     pub origin: PaneId,
     /// The name the user gave the tab ("Rename tab"), kept for the tab's life. `None`: automatic.
     pub name: Option<String>,
-    pub layout: Layout,
+    /// Tiled tree of the tab. `None` only when every pane of the tab is in `floating`.
+    pub layout: Option<Layout>,
+    /// Panes floating above the tiled area, with normalised `0.0..=1.0` bounds and z-order.
+    pub floating: Vec<FloatingPane>,
     /// The pane that has the tab's keyboard and answers "the session of this tab".
     pub active: PaneId,
     /// A pane shown alone at the tab's full size. Always the active pane, and only while the tab
@@ -397,22 +443,136 @@ impl ZoomIndicator {
 }
 
 impl Tab {
-    /// The pane whose label the tab shows: its origin while that pane is in the tab, else the first
-    /// pane of the layout.
-    pub fn label_pane(&self) -> PaneId {
-        if self.layout.contains(self.origin) {
-            self.origin
-        } else {
-            self.layout.try_first_leaf().unwrap_or(self.active)
+    /// Whether `id` belongs to this tab (either tiled or floating).
+    pub fn contains(&self, id: PaneId) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.contains(id))
+            || self.floating.iter().any(|f| f.pane_id == id)
+    }
+
+    pub fn is_floating(&self, id: PaneId) -> bool {
+        self.floating.iter().any(|f| f.pane_id == id)
+    }
+
+    pub fn floating_pane(&self, id: PaneId) -> Option<&FloatingPane> {
+        self.floating.iter().find(|f| f.pane_id == id)
+    }
+
+    /// Floating panes sorted bottom-to-top by `z`.
+    pub fn floating_ordered(&self) -> Vec<&FloatingPane> {
+        let mut out: Vec<&FloatingPane> = self.floating.iter().collect();
+        out.sort_by_key(|f| (f.z, f.pane_id));
+        out
+    }
+
+    /// Highest-z floating pane, if any.
+    pub fn top_floating(&self) -> Option<PaneId> {
+        self.floating
+            .iter()
+            .max_by_key(|f| (f.z, f.pane_id))
+            .map(|f| f.pane_id)
+    }
+
+    /// Number of tiled panes in this tab.
+    pub fn tiled_count(&self) -> usize {
+        self.layout.as_ref().map_or(0, Layout::leaf_count)
+    }
+
+    /// Total number of panes in this tab (tiled + floating).
+    pub fn pane_count(&self) -> usize {
+        self.tiled_count() + self.floating.len()
+    }
+
+    /// All tiled pane ids in layout order.
+    pub fn tiled_leaves(&self) -> Vec<PaneId> {
+        self.layout.as_ref().map(Layout::leaves).unwrap_or_default()
+    }
+
+    /// Every pane id in the tab: tiled leaves in layout order, then floating panes in z-order.
+    pub fn all_panes(&self) -> Vec<PaneId> {
+        let mut out = self.tiled_leaves();
+        for f in self.floating_ordered() {
+            out.push(f.pane_id);
+        }
+        out
+    }
+
+    pub fn any_pane(&self, mut f: impl FnMut(PaneId) -> bool) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.any_leaf(&mut f))
+            || self.floating.iter().any(|fp| f(fp.pane_id))
+    }
+
+    pub fn for_each_pane(&self, mut f: impl FnMut(PaneId)) {
+        if let Some(l) = &self.layout {
+            l.for_each_leaf(&mut f);
+        }
+        for fp in self.floating_ordered() {
+            f(fp.pane_id);
         }
     }
 
-    /// None unless the tab is zoomed on a pane that is in its layout among two or more panes.
+    pub fn find_pane<T>(&self, mut f: impl FnMut(PaneId) -> Option<T>) -> Option<T> {
+        if let Some(hit) = self.layout.as_ref().and_then(|l| l.find_leaf(&mut f)) {
+            return Some(hit);
+        }
+        self.floating_ordered()
+            .into_iter()
+            .find_map(|fp| f(fp.pane_id))
+    }
+
+    /// Re-number floating `z` values to `1..=n`, optionally placing `top` last.
+    fn normalize_z(&mut self, top: Option<PaneId>) {
+        self.floating.sort_by_key(|f| {
+            let is_top = top == Some(f.pane_id);
+            (is_top, f.z, f.pane_id)
+        });
+        for (i, f) in self.floating.iter_mut().enumerate() {
+            f.z = (i + 1) as u32;
+        }
+    }
+
+    fn first_available(&self) -> Option<PaneId> {
+        self.layout
+            .as_ref()
+            .and_then(Layout::try_first_leaf)
+            .or_else(|| self.top_floating())
+    }
+
+    /// The pane whose label the tab shows: its origin while that pane is in the tab, else the first
+    /// pane of the layout (or top floating pane).
+    pub fn label_pane(&self) -> PaneId {
+        if self.contains(self.origin) {
+            self.origin
+        } else {
+            self.first_available().unwrap_or(self.active)
+        }
+    }
+
+    /// Every pane's rectangle in `area` for this tab only. A zoomed pane has the whole area;
+    /// hidden panes keep their tiled or floating rectangles.
+    pub fn pane_rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        if let Some(l) = &self.layout {
+            for (id, r) in l.rects(area) {
+                out.push((id, if self.zoomed == Some(id) { area } else { r }));
+            }
+        }
+        for f in self.floating_ordered() {
+            let r = if self.zoomed == Some(f.pane_id) {
+                area
+            } else {
+                f.rect.to_pixels(area)
+            };
+            out.push((f.pane_id, r));
+        }
+        out
+    }
+
+    /// None unless the tab is zoomed on a pane that is in this tab among two or more panes.
     pub fn zoom_indicator(&self) -> Option<ZoomIndicator> {
         let z = self.zoomed?;
         let mut pos = None;
         let mut count = 0usize;
-        self.layout.for_each_leaf(|id| {
+        self.for_each_pane(|id| {
             if id == z && pos.is_none() {
                 pos = Some(count);
             }
@@ -424,6 +584,15 @@ impl Tab {
             count,
         })
     }
+}
+
+/// Result of [`Workspace::move_pane_to_split_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneMoveResult {
+    Done,
+    SamePane,
+    Gone,
+    NoRoom,
 }
 
 /// What a pane's state must offer the workspace.
@@ -473,7 +642,8 @@ impl<S> Workspace<S> {
             title,
             name: None,
             origin: pane,
-            layout: Layout::Leaf(pane),
+            layout: Some(Layout::Leaf(pane)),
+            floating: Vec::new(),
             active: pane,
             zoomed: None,
         });
@@ -482,7 +652,7 @@ impl<S> Workspace<S> {
 
     /// Split the pane `target`: the new pane `pane` goes next to it (after it) along `axis` and
     /// becomes its tab's active pane. Ends the tab's zoom. Returns the tab's index, or None (and
-    /// adds nothing) when `target` is in no tab.
+    /// adds nothing) when `target` is not in a tiled layout.
     pub fn split_pane(
         &mut self,
         target: PaneId,
@@ -491,7 +661,11 @@ impl<S> Workspace<S> {
         state: S,
     ) -> Option<usize> {
         let i = self.tab_index_of(target)?;
-        if self.panes.contains_key(&pane) || !self.tabs[i].layout.split_leaf(target, axis, pane) {
+        if self.panes.contains_key(&pane) {
+            return None;
+        }
+        let layout = self.tabs[i].layout.as_mut()?;
+        if !layout.split_leaf(target, axis, pane) {
             return None;
         }
         self.panes.insert(pane, state);
@@ -506,7 +680,7 @@ impl<S> Workspace<S> {
     /// pane (nothing to zoom out of), else whether the tab is zoomed now.
     pub fn toggle_zoom(&mut self, tab: usize) -> Option<bool> {
         let t = self.tabs.get_mut(tab)?;
-        if t.layout.leaf_count() < 2 {
+        if t.pane_count() < 2 {
             t.zoomed = None;
             return None;
         }
@@ -522,6 +696,480 @@ impl<S> Workspace<S> {
         self.tabs
             .get_mut(tab)
             .is_some_and(|t| t.zoomed.take().is_some())
+    }
+
+    /// Detach a tiled pane into the floating layer with a sensible centred/offset default size.
+    pub fn float_pane(&mut self, pane_id: PaneId) -> bool {
+        self.float_pane_in(pane_id, Rect::new(0.0, 0.0, 1000.0, 600.0))
+    }
+
+    /// Detach a tiled pane into the floating layer, sized cleanly within `area`.
+    pub fn float_pane_in(&mut self, pane_id: PaneId, area: Rect) -> bool {
+        let Some(i) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        if self.tabs[i].is_floating(pane_id) {
+            return false;
+        }
+        let Some(layout) = self.tabs[i].layout.as_mut() else {
+            return false;
+        };
+        match layout.remove(pane_id) {
+            Removed::NotFound => return false,
+            Removed::Empty => self.tabs[i].layout = None,
+            Removed::Done => {}
+        }
+        let t = &mut self.tabs[i];
+        let rect = FloatRect::default_for(t.floating.len(), area);
+        t.floating.push(FloatingPane {
+            pane_id,
+            rect,
+            z: 0,
+        });
+        t.normalize_z(Some(pane_id));
+        t.active = pane_id;
+        t.zoomed = None;
+        self.debug_check();
+        true
+    }
+
+    /// Dock a floating pane back into its tab's tiled tree.
+    pub fn dock_pane(&mut self, pane_id: PaneId) -> bool {
+        self.dock_pane_in(pane_id, Rect::new(0.0, 0.0, 1000.0, 600.0))
+    }
+
+    /// Dock a floating pane back into its tab's tiled tree using `area` to pick the split axis.
+    pub fn dock_pane_in(&mut self, pane_id: PaneId, area: Rect) -> bool {
+        let Some(i) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        let Some(pos) = self.tabs[i]
+            .floating
+            .iter()
+            .position(|f| f.pane_id == pane_id)
+        else {
+            return false;
+        };
+        self.tabs[i].floating.remove(pos);
+        let t = &mut self.tabs[i];
+        match &mut t.layout {
+            None => {
+                t.layout = Some(Layout::Leaf(pane_id));
+            }
+            Some(l) => {
+                let target = if l.contains(t.active) {
+                    t.active
+                } else {
+                    l.last_leaf()
+                };
+                let axis = l
+                    .rect_of(area, target)
+                    .map_or(Axis::Horizontal, |r| SplitDirection::Auto.axis(r));
+                l.split_leaf(target, axis, pane_id);
+            }
+        }
+        t.normalize_z(None);
+        t.active = pane_id;
+        t.zoomed = None;
+        self.debug_check();
+        true
+    }
+
+    /// Toggle `pane_id` between floating and tiled. Returns `Some(true)` if now floating,
+    /// `Some(false)` if now tiled, or `None` if `pane_id` does not exist.
+    pub fn toggle_float_pane(&mut self, pane_id: PaneId) -> Option<bool> {
+        self.toggle_float_pane_in(pane_id, Rect::new(0.0, 0.0, 1000.0, 600.0))
+    }
+
+    pub fn toggle_float_pane_in(&mut self, pane_id: PaneId, area: Rect) -> Option<bool> {
+        let i = self.tab_index_of(pane_id)?;
+        if self.tabs[i].is_floating(pane_id) {
+            self.dock_pane_in(pane_id, area).then_some(false)
+        } else {
+            self.float_pane_in(pane_id, area).then_some(true)
+        }
+    }
+
+    /// Bring a floating pane to the top of its tab's z-order.
+    pub fn raise_floating(&mut self, pane_id: PaneId) -> bool {
+        let Some(i) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        if !self.tabs[i].is_floating(pane_id) {
+            return false;
+        }
+        self.tabs[i].normalize_z(Some(pane_id));
+        self.debug_check();
+        true
+    }
+
+    /// Move a floating pane to `rect`, strictly clamped inside `0.0..=1.0` with minimum size
+    /// enforced for `area`.
+    pub fn move_floating(&mut self, pane_id: PaneId, rect: FloatRect, area: Rect) -> bool {
+        self.set_floating_rect(pane_id, rect, area)
+    }
+
+    /// Resize a floating pane to `rect`, strictly clamped inside `0.0..=1.0` with minimum size
+    /// enforced for `area`.
+    pub fn resize_floating(&mut self, pane_id: PaneId, rect: FloatRect, area: Rect) -> bool {
+        self.set_floating_rect(pane_id, rect, area)
+    }
+
+    fn set_floating_rect(&mut self, pane_id: PaneId, rect: FloatRect, area: Rect) -> bool {
+        let Some(i) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        let Some(fp) = self.tabs[i]
+            .floating
+            .iter_mut()
+            .find(|f| f.pane_id == pane_id)
+        else {
+            return false;
+        };
+        fp.rect = rect.clamp_in(area);
+        self.debug_check();
+        true
+    }
+
+    /// Snap `pane_id` to `zone` (floating it first if it is tiled).
+    pub fn snap_floating(&mut self, pane_id: PaneId, zone: SnapZone, area: Rect) -> bool {
+        let Some(i) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        if !self.tabs[i].is_floating(pane_id) && !self.float_pane_in(pane_id, area) {
+            return false;
+        }
+        let clamped = zone.rect().clamp_in(area);
+        if let Some(fp) = self.tabs[i]
+            .floating
+            .iter_mut()
+            .find(|f| f.pane_id == pane_id)
+        {
+            fp.rect = clamped;
+        }
+        self.tabs[i].normalize_z(Some(pane_id));
+        self.tabs[i].active = pane_id;
+        self.tabs[i].zoomed = None;
+        self.debug_check();
+        true
+    }
+
+    /// Swap the slots of `a` and `b` (tiled<->tiled, floating<->tiled, or floating<->floating,
+    /// within the same tab or across tabs). Ends zoom on affected tab(s).
+    pub fn swap_panes(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b {
+            return false;
+        }
+        let (Some(ta), Some(tb)) = (self.tab_index_of(a), self.tab_index_of(b)) else {
+            return false;
+        };
+        if ta == tb {
+            let t = &mut self.tabs[ta];
+            let ia = t.floating.iter().position(|f| f.pane_id == a);
+            let ib = t.floating.iter().position(|f| f.pane_id == b);
+            match (ia, ib) {
+                (None, None) => {
+                    let Some(l) = t.layout.as_mut() else {
+                        return false;
+                    };
+                    if !l.swap_leaves(a, b) {
+                        return false;
+                    }
+                }
+                (Some(pa), Some(pb)) => {
+                    let ra = t.floating[pa].rect;
+                    let za = t.floating[pa].z;
+                    t.floating[pa].rect = t.floating[pb].rect;
+                    t.floating[pa].z = t.floating[pb].z;
+                    t.floating[pb].rect = ra;
+                    t.floating[pb].z = za;
+                }
+                (Some(pa), None) => {
+                    let Some(l) = t.layout.as_mut() else {
+                        return false;
+                    };
+                    if !l.replace_leaf(b, a) {
+                        return false;
+                    }
+                    t.floating[pa].pane_id = b;
+                }
+                (None, Some(pb)) => {
+                    let Some(l) = t.layout.as_mut() else {
+                        return false;
+                    };
+                    if !l.replace_leaf(a, b) {
+                        return false;
+                    }
+                    t.floating[pb].pane_id = a;
+                }
+            }
+            t.zoomed = None;
+            t.normalize_z(t.is_floating(t.active).then_some(t.active));
+        } else {
+            let replace_in = |tab: &mut Tab, old: PaneId, new: PaneId| -> bool {
+                if let Some(fp) = tab.floating.iter_mut().find(|f| f.pane_id == old) {
+                    fp.pane_id = new;
+                } else if let Some(l) = tab.layout.as_mut() {
+                    if !l.replace_leaf(old, new) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                if tab.origin == old {
+                    tab.origin = new;
+                }
+                if tab.active == old {
+                    tab.active = new;
+                }
+                tab.zoomed = None;
+                true
+            };
+            let (first, second) = if ta < tb {
+                let (left, right) = self.tabs.split_at_mut(tb);
+                (&mut left[ta], &mut right[0])
+            } else {
+                let (left, right) = self.tabs.split_at_mut(ta);
+                (&mut right[0], &mut left[tb])
+            };
+            if !replace_in(first, a, b) || !replace_in(second, b, a) {
+                return false;
+            }
+        }
+        self.debug_check();
+        true
+    }
+
+    /// Remove `pane` from tab `tab_idx` without dropping its state from `self.panes`. Returns
+    /// `true` if `tab_idx` became empty and was removed.
+    fn detach_from_tab(&mut self, tab_idx: usize, pane: PaneId) -> bool {
+        let mut emptied = false;
+        if let Some(pos) = self.tabs[tab_idx]
+            .floating
+            .iter()
+            .position(|f| f.pane_id == pane)
+        {
+            self.tabs[tab_idx].floating.remove(pos);
+            if self.tabs[tab_idx].layout.is_none() && self.tabs[tab_idx].floating.is_empty() {
+                emptied = true;
+            } else {
+                let t = &mut self.tabs[tab_idx];
+                t.normalize_z(None);
+                if t.origin == pane {
+                    t.origin = t.first_available().unwrap_or(t.active);
+                }
+                if t.active == pane {
+                    t.active = t
+                        .top_floating()
+                        .or_else(|| t.layout.as_ref().and_then(Layout::try_first_leaf))
+                        .unwrap_or(t.origin);
+                }
+                if t.zoomed == Some(pane) || t.pane_count() < 2 {
+                    t.zoomed = None;
+                }
+            }
+        } else if let Some(layout) = self.tabs[tab_idx].layout.as_mut() {
+            let next = layout.neighbour_of(pane);
+            match layout.remove(pane) {
+                Removed::NotFound => return false,
+                Removed::Empty => {
+                    self.tabs[tab_idx].layout = None;
+                    if self.tabs[tab_idx].floating.is_empty() {
+                        emptied = true;
+                    } else {
+                        let t = &mut self.tabs[tab_idx];
+                        let fallback = t.top_floating().unwrap_or(t.active);
+                        if t.origin == pane {
+                            t.origin = fallback;
+                        }
+                        if t.active == pane {
+                            t.active = fallback;
+                        }
+                        if t.zoomed == Some(pane) || t.pane_count() < 2 {
+                            t.zoomed = None;
+                        }
+                    }
+                }
+                Removed::Done => {
+                    let t = &mut self.tabs[tab_idx];
+                    if t.origin == pane {
+                        t.origin = t.first_available().unwrap_or(t.active);
+                    }
+                    if t.active == pane {
+                        t.active = next.or_else(|| t.first_available()).unwrap_or(t.origin);
+                    }
+                    if t.zoomed == Some(pane) || t.pane_count() < 2 {
+                        t.zoomed = None;
+                    }
+                }
+            }
+        }
+        if emptied {
+            self.tabs.remove(tab_idx);
+            self.active = crate::ui::tabs::after_close(self.active, tab_idx, self.tabs.len());
+        }
+        emptied
+    }
+
+    /// Move `src` (tiled or floating, same tab or another tab) to split beside `dst` on `side`.
+    pub fn move_pane_to_split(&mut self, src: PaneId, dst: PaneId, side: Dir) -> bool {
+        self.plan_and_move_split(src, dst, side, None) == PaneMoveResult::Done
+    }
+
+    /// Move `src` to split beside `dst` on `side` only if the resulting layout fits `area` with
+    /// minimum pane sizes.
+    pub fn move_pane_to_split_checked(
+        &mut self,
+        src: PaneId,
+        dst: PaneId,
+        side: Dir,
+        area: Rect,
+        header: &dyn Fn(PaneId) -> f32,
+    ) -> PaneMoveResult {
+        self.plan_and_move_split(src, dst, side, Some((area, header)))
+    }
+
+    /// Query whether `move_pane_to_split_checked` would be refused without changing anything.
+    pub fn move_pane_refusal(
+        &self,
+        src: PaneId,
+        dst: PaneId,
+        side: Dir,
+        area: Rect,
+        header: &dyn Fn(PaneId) -> f32,
+    ) -> Option<PaneMoveResult> {
+        self.plan_split_layout(src, dst, side, Some((area, header)))
+            .err()
+    }
+
+    fn plan_split_layout(
+        &self,
+        src: PaneId,
+        dst: PaneId,
+        side: Dir,
+        check_fit: Option<(Rect, &dyn Fn(PaneId) -> f32)>,
+    ) -> Result<(usize, usize, Layout), PaneMoveResult> {
+        if src == dst {
+            return Err(PaneMoveResult::SamePane);
+        }
+        let (Some(src_tab), Some(dst_tab)) = (self.tab_index_of(src), self.tab_index_of(dst))
+        else {
+            return Err(PaneMoveResult::Gone);
+        };
+        let Some(dst_layout) = self.tabs[dst_tab].layout.as_ref() else {
+            return Err(PaneMoveResult::Gone);
+        };
+        if !dst_layout.contains(dst) {
+            return Err(PaneMoveResult::Gone);
+        }
+        let mut after = dst_layout.clone();
+        if src_tab == dst_tab && after.contains(src) {
+            match after.remove(src) {
+                Removed::Empty | Removed::NotFound => return Err(PaneMoveResult::Gone),
+                Removed::Done => {}
+            }
+        }
+        if !after.insert_beside(dst, side, Layout::Leaf(src)) {
+            return Err(PaneMoveResult::Gone);
+        }
+        if let Some((area, header)) = check_fit
+            && !fits(&after, area, header)
+        {
+            return Err(PaneMoveResult::NoRoom);
+        }
+        Ok((src_tab, dst_tab, after))
+    }
+
+    fn plan_and_move_split(
+        &mut self,
+        src: PaneId,
+        dst: PaneId,
+        side: Dir,
+        check_fit: Option<(Rect, &dyn Fn(PaneId) -> f32)>,
+    ) -> PaneMoveResult {
+        let (src_tab, dst_tab, after) = match self.plan_split_layout(src, dst, side, check_fit) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let shown_id = self.tabs.get(self.active).map(|t| t.id);
+        let src_tab_id = self.tabs[src_tab].id;
+        let dst_tab_id = self.tabs[dst_tab].id;
+        let saved_origin = (src_tab == dst_tab).then(|| self.tabs[src_tab].origin);
+        self.detach_from_tab(src_tab, src);
+        let Some(dst_idx) = self.tab_index_by_id(dst_tab_id) else {
+            return PaneMoveResult::Gone;
+        };
+        let t = &mut self.tabs[dst_idx];
+        t.layout = Some(after);
+        if let Some(origin) = saved_origin {
+            t.origin = origin;
+        }
+        t.active = src;
+        t.zoomed = None;
+        let keep = shown_id
+            .filter(|&id| id != src_tab_id || self.tab_index_by_id(id).is_some())
+            .unwrap_or(dst_tab_id);
+        self.active = self.tab_index_by_id(keep).unwrap_or(dst_idx);
+        self.debug_check();
+        PaneMoveResult::Done
+    }
+
+    /// Move `pane_id` into another tab `target_tab_id` (docked as a split or sole leaf).
+    pub fn move_pane_to_tab(&mut self, pane_id: PaneId, target_tab_id: u64) -> bool {
+        let Some(src_tab) = self.tab_index_of(pane_id) else {
+            return false;
+        };
+        let Some(dst_tab) = self.tab_index_by_id(target_tab_id) else {
+            return false;
+        };
+        if src_tab == dst_tab {
+            return false;
+        }
+        self.detach_from_tab(src_tab, pane_id);
+        let Some(dst_idx) = self.tab_index_by_id(target_tab_id) else {
+            return false;
+        };
+        let t = &mut self.tabs[dst_idx];
+        match &mut t.layout {
+            None => t.layout = Some(Layout::Leaf(pane_id)),
+            Some(l) => {
+                let target = l.last_leaf();
+                l.split_leaf(target, Axis::Horizontal, pane_id);
+            }
+        }
+        t.active = pane_id;
+        t.zoomed = None;
+        self.active = dst_idx;
+        self.debug_check();
+        true
+    }
+
+    /// Detach `pane_id` from a multi-pane tab into a new tab at the end of the strip and select it.
+    /// Returns `None` if `pane_id` is already the only pane of its tab or missing.
+    pub fn detach_pane_to_new_tab(
+        &mut self,
+        pane_id: PaneId,
+        new_tab_id: u64,
+        title: String,
+    ) -> Option<usize> {
+        let src_tab = self.tab_index_of(pane_id)?;
+        if self.tabs[src_tab].pane_count() < 2 {
+            return None;
+        }
+        self.detach_from_tab(src_tab, pane_id);
+        self.tabs.push(Tab {
+            id: new_tab_id,
+            title,
+            name: None,
+            origin: pane_id,
+            layout: Some(Layout::Leaf(pane_id)),
+            floating: Vec::new(),
+            active: pane_id,
+            zoomed: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.debug_check();
+        Some(self.active)
     }
 
     /// Move the tab at `from` so it sits at index `to` (the others shift to make room). The
@@ -543,7 +1191,7 @@ impl<S> Workspace<S> {
         true
     }
 
-    /// The rules between the tree, the map, the active pane and the zoom, as a result.
+    /// The rules between the tree, the floating layer, the map, the active pane and the zoom.
     pub fn check(&self) -> Result<(), String> {
         if self.tabs.is_empty() {
             if self.active != 0 {
@@ -561,25 +1209,48 @@ impl<S> Workspace<S> {
         }
         let mut all = std::collections::HashSet::new();
         for t in &self.tabs {
-            t.layout.check()?;
-            let leaves = t.layout.leaves();
-            if !leaves.contains(&t.active) {
-                return Err(format!(
-                    "tab {}: the active pane is not in its layout",
-                    t.id
-                ));
+            if t.layout.is_none() && t.floating.is_empty() {
+                return Err(format!("tab {} has neither tiled nor floating panes", t.id));
+            }
+            let mut tab_panes = std::collections::HashSet::new();
+            if let Some(l) = &t.layout {
+                l.check()?;
+                for id in l.leaves() {
+                    tab_panes.insert(id);
+                }
+            }
+            let mut seen_z = std::collections::HashSet::new();
+            for f in &t.floating {
+                if !f.rect.is_valid() {
+                    return Err(format!(
+                        "tab {}: floating pane {:?} has invalid rect {:?}",
+                        t.id, f.pane_id, f.rect
+                    ));
+                }
+                if !seen_z.insert(f.z) {
+                    return Err(format!("tab {}: duplicate floating z {}", t.id, f.z));
+                }
+                if !tab_panes.insert(f.pane_id) {
+                    return Err(format!(
+                        "tab {}: pane {:?} is in both layout and floating or duplicated",
+                        t.id, f.pane_id
+                    ));
+                }
+            }
+            if !tab_panes.contains(&t.active) {
+                return Err(format!("tab {}: the active pane is not in the tab", t.id));
             }
             if let Some(z) = t.zoomed
-                && (z != t.active || leaves.len() < 2)
+                && (z != t.active || tab_panes.len() < 2)
             {
                 return Err(format!("tab {}: zoom is not on the active pane", t.id));
             }
-            for l in leaves {
-                if !self.panes.contains_key(&l) {
-                    return Err(format!("tab {}: pane {l:?} has no state", t.id));
+            for id in tab_panes {
+                if !self.panes.contains_key(&id) {
+                    return Err(format!("tab {}: pane {id:?} has no state", t.id));
                 }
-                if !all.insert(l) {
-                    return Err(format!("pane {l:?} is in two tabs"));
+                if !all.insert(id) {
+                    return Err(format!("pane {id:?} is in two tabs"));
                 }
             }
         }
@@ -589,14 +1260,14 @@ impl<S> Workspace<S> {
         }
     }
 
-    fn debug_check(&self) {
+    pub(crate) fn debug_check(&self) {
         if let Err(e) = self.check() {
             debug_assert!(false, "workspace invariant broken: {e}");
         }
     }
 
     pub fn tab_index_of(&self, pane: PaneId) -> Option<usize> {
-        self.tabs.iter().position(|t| t.layout.contains(pane))
+        self.tabs.iter().position(|t| t.contains(pane))
     }
 
     pub fn tab_index_by_id(&self, tab_id: u64) -> Option<usize> {
@@ -640,13 +1311,12 @@ impl<S> Workspace<S> {
         self.panes.iter().map(|(k, v)| (*k, v))
     }
 
-    /// The panes of tab `tab` in layout order.
+    /// The panes of tab `tab` in layout order (tiled then floating).
     pub fn panes_of(&self, tab: usize) -> Vec<(PaneId, &S)> {
         self.tabs
             .get(tab)
             .map(|t| {
-                t.layout
-                    .leaves()
+                t.all_panes()
                     .into_iter()
                     .filter_map(|id| self.panes.get(&id).map(|s| (id, s)))
                     .collect()
@@ -660,8 +1330,8 @@ impl<S> Workspace<S> {
         self.panes.get_mut(&id).map(f)
     }
 
-    /// Make `id` the active pane of its tab (and return that tab's index). Does not change the
-    /// active tab.
+    /// Make `id` the active pane of its tab (and return that tab's index). If `id` is floating,
+    /// raises it to the top of the z-order. Does not change the active tab.
     pub fn activate_pane(&mut self, id: PaneId) -> Option<usize> {
         let i = self.tab_index_of(id)?;
         let t = &mut self.tabs[i];
@@ -670,6 +1340,9 @@ impl<S> Workspace<S> {
             t.zoomed = None;
         }
         t.active = id;
+        if t.is_floating(id) {
+            t.normalize_z(Some(id));
+        }
         Some(i)
     }
 
@@ -688,37 +1361,77 @@ impl<S> Workspace<S> {
                 },
             ));
         };
-        let next = self.tabs[i].layout.neighbour_of(id);
-        match self.tabs[i].layout.remove(id) {
-            Removed::Empty => {
-                let t = self.tabs.remove(i);
-                self.active = crate::ui::tabs::after_close(self.active, i, self.tabs.len());
-                self.debug_check();
-                Some((
-                    state,
-                    TabFate::Removed {
-                        tab: i,
-                        tab_id: t.id,
-                    },
-                ))
-            }
-            _ => {
+        let tab_id = self.tabs[i].id;
+        let next = self.tabs[i]
+            .layout
+            .as_ref()
+            .and_then(|l| l.neighbour_of(id));
+        let mut emptied = false;
+        if let Some(pos) = self.tabs[i].floating.iter().position(|f| f.pane_id == id) {
+            self.tabs[i].floating.remove(pos);
+            if self.tabs[i].layout.is_none() && self.tabs[i].floating.is_empty() {
+                emptied = true;
+            } else {
                 let t = &mut self.tabs[i];
+                t.normalize_z(None);
                 if t.origin == id {
-                    t.origin = t.layout.first_leaf();
+                    t.origin = t.first_available().unwrap_or(t.active);
                 }
                 if t.active == id {
-                    t.active = next.unwrap_or_else(|| t.layout.first_leaf());
+                    t.active = t
+                        .top_floating()
+                        .or_else(|| t.layout.as_ref().and_then(Layout::try_first_leaf))
+                        .unwrap_or(t.origin);
                 }
-                // The zoomed pane is the active one, so it closes only as the active pane; a pane
-                // that was hidden behind it dying leaves the zoom alone, unless one pane is left.
-                if t.zoomed == Some(id) || t.layout.leaf_count() < 2 {
+                if t.zoomed == Some(id) || t.pane_count() < 2 {
                     t.zoomed = None;
                 }
-                let active = t.active;
-                self.debug_check();
-                Some((state, TabFate::Kept { tab: i, active }))
             }
+        } else if let Some(layout) = self.tabs[i].layout.as_mut() {
+            match layout.remove(id) {
+                Removed::Empty => {
+                    self.tabs[i].layout = None;
+                    if self.tabs[i].floating.is_empty() {
+                        emptied = true;
+                    } else {
+                        let t = &mut self.tabs[i];
+                        let fallback = t.top_floating().unwrap_or(t.active);
+                        if t.origin == id {
+                            t.origin = fallback;
+                        }
+                        if t.active == id {
+                            t.active = fallback;
+                        }
+                        if t.zoomed == Some(id) || t.pane_count() < 2 {
+                            t.zoomed = None;
+                        }
+                    }
+                }
+                _ => {
+                    let t = &mut self.tabs[i];
+                    if t.origin == id {
+                        t.origin = t.first_available().unwrap_or(t.active);
+                    }
+                    if t.active == id {
+                        t.active = next.or_else(|| t.first_available()).unwrap_or(t.origin);
+                    }
+                    // The zoomed pane is the active one, so it closes only as the active pane; a pane
+                    // that was hidden behind it dying leaves the zoom alone, unless one pane is left.
+                    if t.zoomed == Some(id) || t.pane_count() < 2 {
+                        t.zoomed = None;
+                    }
+                }
+            }
+        }
+        if emptied {
+            self.tabs.remove(i);
+            self.active = crate::ui::tabs::after_close(self.active, i, self.tabs.len());
+            self.debug_check();
+            Some((state, TabFate::Removed { tab: i, tab_id }))
+        } else {
+            let active = self.tabs[i].active;
+            self.debug_check();
+            Some((state, TabFate::Kept { tab: i, active }))
         }
     }
 
@@ -732,8 +1445,7 @@ impl<S> Workspace<S> {
         let t = self.tabs.remove(tab);
         self.active = crate::ui::tabs::after_close(self.active, tab, self.tabs.len());
         let out = t
-            .layout
-            .leaves()
+            .all_panes()
             .into_iter()
             .filter_map(|id| self.panes.remove(&id).map(|s| (id, s)))
             .collect();
@@ -743,17 +1455,9 @@ impl<S> Workspace<S> {
 
     /// Every pane's rectangle in `area` (each tab laid out on its own, in the same area): what a
     /// pane's size is, whichever pane or tab is active. A zoomed pane has the whole area; the
-    /// panes it hides keep their tiled rectangles.
+    /// panes it hides keep their tiled or floating rectangles.
     pub fn pane_rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
-        self.tabs
-            .iter()
-            .flat_map(|t| {
-                t.layout
-                    .rects(area)
-                    .into_iter()
-                    .map(|(id, r)| (id, if t.zoomed == Some(id) { area } else { r }))
-            })
-            .collect()
+        self.tabs.iter().flat_map(|t| t.pane_rects(area)).collect()
     }
 
     /// [`Workspace::pane_rects`], each with whether the pane's terminal takes that size now. Only
@@ -766,7 +1470,7 @@ impl<S> Workspace<S> {
         let shown: Vec<PaneId> = self
             .tabs
             .get(self.active)
-            .map(|t| t.layout.leaves())
+            .map(Tab::all_panes)
             .unwrap_or_default();
         self.pane_rects(area)
             .into_iter()
@@ -782,11 +1486,18 @@ impl<S> Workspace<S> {
         if let Some(t) = self.tabs.get(self.active) {
             let zoomed = t.zoomed;
             let panes = &mut self.panes;
-            t.layout.for_each_leaf(|id| {
-                if let Some(s) = panes.get_mut(&id) {
-                    f(id, zoomed, s);
+            if let Some(l) = &t.layout {
+                l.for_each_leaf(|id| {
+                    if let Some(s) = panes.get_mut(&id) {
+                        f(id, zoomed, s);
+                    }
+                });
+            }
+            for fp in t.floating_ordered() {
+                if let Some(s) = panes.get_mut(&fp.pane_id) {
+                    f(fp.pane_id, zoomed, s);
                 }
-            });
+            }
         }
     }
 }
@@ -796,8 +1507,7 @@ pub fn tab_has_attention(tab: &Tab, shown: bool, mut needs: impl FnMut(PaneId) -
     if shown && tab.zoomed.is_none() {
         return false;
     }
-    tab.layout
-        .any_leaf(|id| (!shown || tab.zoomed != Some(id)) && needs(id))
+    tab.any_pane(|id| (!shown || tab.zoomed != Some(id)) && needs(id))
 }
 
 /// A zoom hides every pane but the zoomed one. Does it hide a prompt (a pane in `prompts` other
@@ -995,7 +1705,7 @@ mod tests {
         let Some(last) = ws
             .tabs
             .get(tab)
-            .and_then(|t| t.layout.leaves().last().copied())
+            .and_then(|t| t.tiled_leaves().last().copied())
         else {
             return false;
         };
@@ -1065,7 +1775,7 @@ mod tests {
         let mut ws: Workspace<Fake> = Workspace::default();
         ws.push_tab(1, "first".into(), p[0], fake("first"));
         assert!(add(&mut ws, 0, Axis::Horizontal, p[1], fake("second")));
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![p[0], p[1]]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0], p[1]]);
         assert_eq!(ws.tab_index_of(p[1]), Some(0));
 
         // Notice and end events for the second pane reach only it.
@@ -1095,7 +1805,7 @@ mod tests {
             }
         );
         assert_eq!(ws.tabs.len(), 1);
-        assert_eq!(ws.tabs[0].layout, Layout::Leaf(p[0]));
+        assert_eq!(ws.tabs[0].layout, Some(Layout::Leaf(p[0])));
         assert!(ws.pane(p[0]).is_some_and(|s| s.ended.is_none()));
         ws.refresh_titles();
         assert_eq!(ws.tabs[0].title, "first");
@@ -1134,10 +1844,10 @@ mod tests {
         ws.push_tab(1, "a".into(), p[0], fake("a"));
         add(&mut ws, 0, Axis::Horizontal, p[1], fake("b"));
         // Another pane came to the front of the layout (a tab docked as a split, say).
-        ws.tabs[0].layout = split(
+        ws.tabs[0].layout = Some(split(
             Axis::Horizontal,
             vec![Layout::Leaf(p[1]), Layout::Leaf(p[0])],
-        );
+        ));
         ws.refresh_titles();
         assert_eq!(ws.tabs[0].title, "a", "the origin, not the first leaf");
         assert_eq!(ws.tabs[0].label_pane(), p[0]);
@@ -1426,7 +2136,7 @@ mod tests {
         ws.toggle_zoom(0);
         assert!(ind(&ws, 0).is_some());
         ws.close_pane(q);
-        assert_eq!(ws.tabs[0].layout.leaves().len(), 1);
+        assert_eq!(ws.tabs[0].tiled_leaves().len(), 1);
         assert_eq!(ind(&ws, 0), None, "one pane left");
         ws.check().expect("consistent");
     }
@@ -1468,7 +2178,7 @@ mod tests {
         assert_eq!(ws.active_pane_id(), Some(p[0]));
         ws.close_pane(p[1]);
         assert_eq!(ws.tabs[0].zoomed, None, "one pane left: no zoom to keep");
-        assert_eq!(ws.tabs[0].layout, Layout::Leaf(p[0]));
+        assert_eq!(ws.tabs[0].layout, Some(Layout::Leaf(p[0])));
         ws.check().expect("consistent");
     }
 
@@ -1558,9 +2268,10 @@ mod tests {
         use crate::ui::tiles::{self, min_extent};
         let a = tiles_area();
         for t in &ws.tabs {
-            let rects = t.layout.rects(a);
+            let Some(layout) = &t.layout else { continue };
+            let rects = layout.rects(a);
             let covered: f32 = rects.iter().map(|(_, r)| r.w * r.h).sum::<f32>()
-                + t.layout
+                + layout
                     .dividers(a)
                     .iter()
                     .map(|d| d.rect.w * d.rect.h)
@@ -1579,8 +2290,8 @@ mod tests {
                     "{what}: {r:?} leaves the area"
                 );
             }
-            if min_extent(&t.layout, Axis::Horizontal) <= a.w
-                && min_extent(&t.layout, Axis::Vertical) <= a.h
+            if min_extent(layout, Axis::Horizontal) <= a.w
+                && min_extent(layout, Axis::Vertical) <= a.h
             {
                 for (_, r) in &rects {
                     assert!(
@@ -1613,7 +2324,7 @@ mod tests {
                 }
                 let pick = all[rng.next(all.len())];
                 let tab = ws.tab_index_of(pick).expect("a pane is in a tab");
-                let leaves = ws.tabs[tab].layout.leaves();
+                let leaves = ws.tabs[tab].tiled_leaves();
                 let (was_active, was_zoomed) = (ws.tabs[tab].active, ws.tabs[tab].zoomed);
                 match rng.next(8) {
                     0 | 1 => {
@@ -1624,7 +2335,7 @@ mod tests {
                         };
                         let new = PaneId::alloc();
                         assert_eq!(ws.split_pane(pick, axis, new, fake("s")), Some(tab));
-                        let now = ws.tabs[tab].layout.leaves();
+                        let now = ws.tabs[tab].tiled_leaves();
                         let at = now.iter().position(|l| *l == pick).expect("target stays");
                         assert_eq!(now.get(at + 1), Some(&new), "{what}: next to its target");
                         assert_eq!(ws.tabs[tab].active, new, "{what}: the new pane is active");
@@ -1661,7 +2372,7 @@ mod tests {
                                 } else {
                                     assert_eq!(active, was_active, "{what}: active untouched");
                                 }
-                                let left = ws.tabs[t].layout.leaves().len();
+                                let left = ws.tabs[t].tiled_leaves().len();
                                 let zoom_should_end = was_zoomed == Some(pick) || left < 2;
                                 if zoom_should_end {
                                     assert_eq!(ws.tabs[t].zoomed, None, "{what}: zoom ends");
@@ -1760,8 +2471,8 @@ mod tests {
             ws.active = shown;
             let sizes = ws.pane_sizes(a);
             assert_eq!(sizes.len(), 4);
-            let shown_panes = ws.tabs[shown].layout.leaves();
-            let hidden_panes = ws.tabs[hidden].layout.leaves();
+            let shown_panes = ws.tabs[shown].all_panes();
+            let hidden_panes = ws.tabs[hidden].all_panes();
             for (id, _, now) in &sizes {
                 if shown_panes.contains(id) {
                     assert!(*now, "{id:?} of the shown tab is resized");
@@ -1936,7 +2647,7 @@ mod tests {
         assert_eq!(ws.active, 2, "the shown tab is the moved one");
         assert_eq!(ws.tabs[2].zoomed, Some(second));
         assert_eq!(ws.tabs[2].active, second);
-        assert_eq!(ws.tabs[2].layout.leaves(), vec![first, second]);
+        assert_eq!(ws.tabs[2].tiled_leaves(), vec![first, second]);
         assert_eq!(ws.active_pane_id(), Some(second), "the keyboard's pane");
         let mut after: Vec<PaneId> = ws.panes().map(|(i, _)| i).collect();
         after.sort();
@@ -1944,7 +2655,7 @@ mod tests {
         ws.check().expect("consistent");
         // Every tab is still found by the pane that lives in it.
         for (i, t) in ws.tabs.iter().enumerate() {
-            for l in t.layout.leaves() {
+            for l in t.all_panes() {
                 assert_eq!(ws.tab_index_of(l), Some(i));
             }
         }
@@ -2056,7 +2767,8 @@ mod tests {
             title: "t".into(),
             name: None,
             origin: p[2],
-            layout: nested,
+            layout: Some(nested),
+            floating: Vec::new(),
             active: p[1],
             zoomed: Some(p[1]),
         };
@@ -2070,5 +2782,325 @@ mod tests {
         assert!(tab_has_attention(&tab, true, |id| id == p[2]));
         assert!(tab_has_attention(&tab, false, |id| id == p[1]));
         assert!(!tab_has_attention(&tab, false, |_| false));
+    }
+
+    #[test]
+    fn floating_and_docking_preserve_invariants_and_last_floating_closes_tab() {
+        let a = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t".into(), p[0], fake("a"));
+        assert!(
+            ws.split_pane(p[0], Axis::Horizontal, p[1], fake("b"))
+                .is_some()
+        );
+        assert!(
+            ws.split_pane(p[1], Axis::Vertical, p[2], fake("c"))
+                .is_some()
+        );
+
+        // Float p[1] and p[2].
+        assert!(ws.float_pane_in(p[1], a));
+        assert!(!ws.float_pane_in(p[1], a), "already floating");
+        assert!(ws.float_pane_in(p[2], a));
+        ws.check().expect("valid with 1 tiled + 2 floating");
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0]]);
+        assert_eq!(ws.tabs[0].top_floating(), Some(p[2]));
+
+        // Raise p[1] to top z.
+        assert!(ws.raise_floating(p[1]));
+        assert_eq!(ws.tabs[0].top_floating(), Some(p[1]));
+
+        // Float the last tiled pane p[0]: layout becomes None, tab stays alive.
+        assert!(ws.float_pane_in(p[0], a));
+        assert!(ws.tabs[0].layout.is_none());
+        assert_eq!(ws.tabs[0].floating.len(), 3);
+        assert_eq!(ws.tabs[0].top_floating(), Some(p[0]));
+        ws.check().expect("valid with all floating");
+
+        // Move & resize clamping never allows off-screen or undersized floating panes.
+        assert!(ws.move_floating(p[0], FloatRect::new(-1.0, 2.0, 0.5, 0.5), a));
+        let r0 = ws.tabs[0].floating_pane(p[0]).expect("floating").rect;
+        assert!(r0.is_valid());
+        assert_eq!(r0.x, 0.0);
+        assert!((r0.y - 0.5).abs() < 1e-5);
+        assert!(ws.resize_floating(p[0], FloatRect::new(0.9, 0.9, 0.01, 0.01), a));
+        let r0 = ws.tabs[0].floating_pane(p[0]).expect("floating").rect;
+        assert!(r0.is_valid());
+        assert!(r0.w * a.w >= crate::ui::tiles::MIN_PANE_W - 0.5);
+
+        // Zoom works when floating panes exist and hides them in indicator count.
+        // Activating p[1] raises it to top of z-order ([p[2], p[0], p[1]]), so it is 3 of 3.
+        ws.activate_pane(p[1]);
+        assert_eq!(ws.toggle_zoom(0), Some(true));
+        assert_eq!(
+            ws.tabs[0].zoom_indicator(),
+            Some(ZoomIndicator { index: 3, count: 3 })
+        );
+        let zoomed_rects = ws.pane_rects(a);
+        assert_eq!(
+            zoomed_rects
+                .iter()
+                .find(|(id, _)| *id == p[1])
+                .map(|(_, r)| *r),
+            Some(a)
+        );
+        // Unzooming restores floating panes.
+        assert_eq!(ws.toggle_zoom(0), Some(false));
+        ws.check().expect("valid after unzoom");
+
+        // Dock p[0] back into tiled tree.
+        assert_eq!(ws.toggle_float_pane_in(p[0], a), Some(false));
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0]]);
+        assert_eq!(ws.tabs[0].floating.len(), 2);
+
+        // Closing the active floating pane focuses the next top-most floating pane.
+        ws.activate_pane(p[1]);
+        let (_, fate) = ws.close_pane(p[1]).expect("exists");
+        assert_eq!(
+            fate,
+            TabFate::Kept {
+                tab: 0,
+                active: p[2]
+            }
+        );
+        // Close remaining tiled pane p[0]: tab stays with floating p[2] active.
+        let (_, fate) = ws.close_pane(p[0]).expect("exists");
+        assert_eq!(
+            fate,
+            TabFate::Kept {
+                tab: 0,
+                active: p[2]
+            }
+        );
+        assert!(ws.tabs[0].layout.is_none());
+        // Closing the last floating pane closes the tab cleanly!
+        let (_, fate) = ws.close_pane(p[2]).expect("exists");
+        assert_eq!(fate, TabFate::Removed { tab: 0, tab_id: 1 });
+        assert!(ws.is_empty());
+        ws.check().expect("empty workspace valid");
+    }
+
+    #[test]
+    fn swap_panes_works_for_tiled_floating_and_cross_tab() {
+        let a = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let p = ids(4);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), p[0], fake("0"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("1"));
+        ws.split_pane(p[1], Axis::Vertical, p[2], fake("2"));
+        ws.push_tab(2, "t2".into(), p[3], fake("3"));
+
+        // Self or unknown -> false.
+        assert!(!ws.swap_panes(p[0], p[0]));
+        assert!(!ws.swap_panes(p[0], PaneId::alloc()));
+
+        // Tiled <-> tiled within tab 0.
+        assert!(ws.swap_panes(p[0], p[2]));
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[2], p[1], p[0]]);
+        ws.check().expect("valid");
+
+        // Float p[1], then swap floating p[1] with tiled p[0].
+        assert!(ws.float_pane_in(p[1], a));
+        assert!(ws.swap_panes(p[1], p[0]));
+        assert!(ws.tabs[0].is_floating(p[0]));
+        assert!(!ws.tabs[0].is_floating(p[1]));
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[2], p[1]]);
+        ws.check().expect("valid");
+
+        // Cross-tab swap (floating p[0] in tab 0 <-> tiled p[3] in tab 1).
+        assert!(ws.swap_panes(p[0], p[3]));
+        assert!(ws.tabs[0].is_floating(p[3]));
+        assert_eq!(ws.tabs[1].tiled_leaves(), vec![p[0]]);
+        ws.check().expect("valid");
+    }
+
+    #[test]
+    fn move_pane_to_split_handles_same_tab_floating_cross_tab_and_no_room() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        let no_hdr = |_: PaneId| 0.0;
+        let p = ids(4);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), p[0], fake("0"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("1"));
+        ws.push_tab(2, "t2".into(), p[2], fake("2"));
+        ws.split_pane(p[2], Axis::Horizontal, p[3], fake("3"));
+
+        // Refused on self or missing.
+        assert_eq!(
+            ws.move_pane_refusal(p[0], p[0], Dir::Left, area, &no_hdr),
+            Some(PaneMoveResult::SamePane)
+        );
+        assert_eq!(
+            ws.move_pane_refusal(p[0], PaneId::alloc(), Dir::Left, area, &no_hdr),
+            Some(PaneMoveResult::Gone)
+        );
+
+        // Same-tab move: p[0] moves below p[1].
+        assert_eq!(
+            ws.move_pane_to_split_checked(p[0], p[1], Dir::Down, area, &no_hdr),
+            PaneMoveResult::Done
+        );
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[1], p[0]]);
+        ws.check().expect("valid");
+
+        // Float p[0], then dock-split it to the Left of p[1].
+        assert!(ws.float_pane_in(p[0], area));
+        assert!(ws.move_pane_to_split(p[0], p[1], Dir::Left));
+        assert!(!ws.tabs[0].is_floating(p[0]));
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0], p[1]]);
+        ws.check().expect("valid");
+
+        // Cross-tab move: p[3] from tab 2 moves into tab 1 right of p[1].
+        assert_eq!(
+            ws.move_pane_to_split_checked(p[3], p[1], Dir::Right, area, &no_hdr),
+            PaneMoveResult::Done
+        );
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0], p[1], p[3]]);
+        assert_eq!(ws.tabs[1].tiled_leaves(), vec![p[2]]);
+        ws.check().expect("valid");
+
+        // No room check: tiny area refuses without mutating.
+        let tiny = Rect::new(0.0, 0.0, 500.0, 600.0);
+        assert_eq!(
+            ws.move_pane_to_split_checked(p[2], p[3], Dir::Right, tiny, &no_hdr),
+            PaneMoveResult::NoRoom
+        );
+        assert_eq!(ws.tabs.len(), 2);
+        ws.check().expect("valid");
+
+        // Moving the sole pane of tab 2 into tab 1 closes tab 2 cleanly.
+        assert_eq!(
+            ws.move_pane_to_split_checked(p[2], p[3], Dir::Down, area, &no_hdr),
+            PaneMoveResult::Done
+        );
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].pane_count(), 4);
+        ws.check().expect("valid");
+    }
+
+    #[test]
+    fn move_pane_to_tab_and_detach_to_new_tab_preserve_invariants() {
+        let p = ids(3);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), p[0], fake("0"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("1"));
+        ws.push_tab(2, "t2".into(), p[2], fake("2"));
+
+        // Detaching from a 1-pane tab is a no-op.
+        assert_eq!(ws.detach_pane_to_new_tab(p[2], 3, "t3".into()), None);
+
+        // Detaching p[1] from tab 1 creates tab 3 and selects it.
+        let idx = ws
+            .detach_pane_to_new_tab(p[1], 3, "t3".into())
+            .expect("detached");
+        assert_eq!(idx, 2);
+        assert_eq!(ws.active, 2);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0]]);
+        assert_eq!(ws.tabs[2].tiled_leaves(), vec![p[1]]);
+        ws.check().expect("valid");
+
+        // Moving sole pane p[1] of tab 3 into tab 2 removes tab 3 and selects tab 2.
+        assert!(!ws.move_pane_to_tab(p[1], 3), "same tab is no-op");
+        assert!(ws.move_pane_to_tab(p[1], 2));
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tabs[1].tiled_leaves(), vec![p[2], p[1]]);
+        assert_eq!(ws.active, 1);
+        ws.check().expect("valid");
+    }
+
+    #[test]
+    fn check_catches_floating_invariant_violations() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t".into(), p[0], fake("0"));
+        ws.split_pane(p[0], Axis::Horizontal, p[1], fake("1"));
+
+        // Pane in both layout and floating.
+        ws.tabs[0].floating.push(FloatingPane {
+            pane_id: p[0],
+            rect: FloatRect::new(0.1, 0.1, 0.5, 0.5),
+            z: 1,
+        });
+        assert!(ws.check().is_err());
+
+        // Empty tab (neither layout nor floating).
+        ws.tabs[0].floating.clear();
+        ws.tabs[0].layout = None;
+        assert!(ws.check().is_err());
+
+        // Invalid floating rect (off-screen).
+        ws.tabs[0].floating.push(FloatingPane {
+            pane_id: p[0],
+            rect: FloatRect::new(0.8, 0.8, 0.5, 0.5),
+            z: 1,
+        });
+        assert!(ws.check().is_err());
+    }
+
+    #[test]
+    fn tab_pane_rects_is_scoped_to_that_tab_so_neighbour_never_crosses_tabs() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        let p = ids(3);
+        let (p1a, p1b, p2) = (p[0], p[1], p[2]);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), p1a, fake("1a"));
+        ws.split_pane(p1a, Axis::Horizontal, p1b, fake("1b"));
+        ws.push_tab(2, "t2".into(), p2, fake("2"));
+        assert!(ws.float_pane_in(p2, area));
+        assert!(ws.snap_floating(p2, SnapZone::RightHalf, area));
+
+        let tab2_rects = ws.tabs[1].pane_rects(area);
+        assert_eq!(tab2_rects.len(), 1);
+        assert_eq!(tab2_rects[0].0, p2);
+        assert_eq!(
+            crate::ui::tiles::neighbour(&tab2_rects, p2, Dir::Left),
+            None,
+            "Tab 2 neighbour search must never jump to P1a in hidden Tab 1"
+        );
+    }
+
+    #[test]
+    fn intra_tab_move_pane_to_split_preserves_tab_origin() {
+        let p = ids(2);
+        let (a, b) = (p[0], p[1]);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), a, fake("origin"));
+        ws.split_pane(a, Axis::Horizontal, b, fake("other"));
+        assert_eq!(ws.tabs[0].origin, a);
+
+        assert!(ws.move_pane_to_split(a, b, Dir::Right));
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![b, a]);
+        assert_eq!(
+            ws.tabs[0].origin, a,
+            "rearranging panes within the same tab must preserve tab.origin"
+        );
+        ws.check().expect("valid");
+    }
+
+    #[test]
+    fn swapping_active_tiled_pane_with_background_floating_pane_raises_it_to_top_z() {
+        let area = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let p = ids(3);
+        let (t1, f1, f2) = (p[0], p[1], p[2]);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "t1".into(), t1, fake("t1"));
+        ws.split_pane(t1, Axis::Horizontal, f1, fake("f1"));
+        ws.split_pane(f1, Axis::Vertical, f2, fake("f2"));
+
+        // Float f1 (z=1), then f2 (z=2), then activate tiled t1.
+        assert!(ws.float_pane_in(f1, area));
+        assert!(ws.float_pane_in(f2, area));
+        assert_eq!(ws.tabs[0].top_floating(), Some(f2));
+        ws.activate_pane(t1);
+        assert_eq!(ws.tabs[0].active, t1);
+
+        // Swap active tiled t1 with background floating f1: t1 becomes floating and stays active,
+        // so it must rise to top z-order above f2.
+        assert!(ws.swap_panes(f1, t1));
+        assert!(ws.tabs[0].is_floating(t1));
+        assert_eq!(ws.tabs[0].active, t1);
+        assert_eq!(ws.tabs[0].top_floating(), Some(t1));
+        ws.check().expect("valid");
     }
 }

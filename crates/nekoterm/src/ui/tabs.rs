@@ -401,32 +401,68 @@ pub fn tab_strip(
         )),
         hooks,
     );
-    div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .h(px(TAB_BAR_HEIGHT))
+    let p_hover = hooks.on_pane_hover.clone();
+    let p_drop = hooks.on_pane_new_drop.clone();
+    let f_hover = hooks.on_pane_hover.clone();
+    let f_drop = hooks.on_pane_new_drop.clone();
+    let new_hl = hooks.pane_new_highlight;
+    let mut new_btn = div()
+        .id("tab-new")
         .flex_none()
-        .items_end()
-        .bg(hsla(p.panel))
-        .child(row)
-        .child(
-            div()
-                .id("tab-new")
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(TAB_BAR_HEIGHT))
-                .h(px(TAB_BAR_HEIGHT - 2.0))
-                .cursor_pointer()
-                .text_size(px(16.0))
-                .text_color(hsla(p.text_dim))
-                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                .child("+")
-                .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
-                .on_click(move |_, w, cx| on_new(w, cx)),
-        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(TAB_BAR_HEIGHT))
+        .h(px(TAB_BAR_HEIGHT - 2.0))
+        .cursor_pointer()
+        .text_size(px(16.0))
+        .text_color(hsla(if new_hl { p.accent_fg } else { p.text_dim }))
+        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+        .child("+")
+        .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
+        .on_click(move |_, w, cx| on_new(w, cx))
+        .on_drag_move::<tab_drag::PaneDrag>(move |ev, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                p_hover(
+                    ev.drag(cx).pane_id,
+                    Some(tab_drag::PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<tab_drag::PaneDrag>(move |d, window, cx| p_drop(d.pane_id, window, cx))
+        .on_drag_move::<tab_drag::FloatMoveDrag>(move |ev, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                f_hover(
+                    ev.drag(cx).pane_id,
+                    Some(tab_drag::PaneDropTarget::NewTab),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<tab_drag::FloatMoveDrag>(move |d, window, cx| f_drop(d.pane_id, window, cx));
+    if new_hl {
+        new_btn = new_btn
+            .border_2()
+            .border_color(hsla(p.accent))
+            .bg(crate::ui::palette::hsla_a(p.accent, 0.2));
+    }
+    tab_drag::attach_pane_bar(
+        div()
+            .id("tab-bar")
+            .flex()
+            .flex_row()
+            .w_full()
+            .h(px(TAB_BAR_HEIGHT))
+            .flex_none()
+            .items_end()
+            .bg(hsla(p.panel))
+            .child(row)
+            .child(new_btn),
+        hooks,
+    )
 }
 
 #[cfg(test)]

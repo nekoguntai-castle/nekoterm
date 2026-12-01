@@ -74,7 +74,9 @@
 //! their default chord when a stored binding would leave them without a working one; the other
 //! binding is the one reported.
 
+use crate::ui::arrange::ArrangeMode;
 use crate::ui::broadcast::Scope as BroadcastScope;
+use crate::ui::floating::SnapZone;
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -197,6 +199,16 @@ pub enum Action {
     },
     /// Show the active pane alone at the tab's full size, or bring the others back.
     ToggleZoom,
+    /// Detach the active pane into the floating layer, or dock it back into the tiled tree.
+    ToggleFloatPane,
+    /// Arrange all panes in the active tab with a one-shot layout command.
+    Arrange {
+        mode: ArrangeMode,
+    },
+    /// Snap the active pane to an in-window region (floating it first if tiled).
+    SnapPane {
+        zone: SnapZone,
+    },
     /// Start or stop broadcast typing to the panes of the shown tab or of every tab (the same
     /// scope while on stops it; the other scope switches).
     ToggleBroadcast {
@@ -644,6 +656,167 @@ pub const KINDS: &[KindInfo] = &[
         "Zoom pane / show all panes",
         &["ctrl-shift-z"],
     ),
+    // Ctrl+Shift+F7: non-AltGr function key (avoids AltGr+F on European Windows layouts; F3-F6
+    // are used by broadcast and new_group).
+    plain(
+        "toggle_float_pane",
+        "Float / dock active pane",
+        &["ctrl-shift-f7"],
+    ),
+    KindInfo {
+        id: "arrange",
+        title: "Arrange panes: {mode}",
+        args: &[ArgSpec {
+            name: "mode",
+            ty: ArgType::Choice(&[
+                "even_columns",
+                "even_rows",
+                "grid",
+                "main_stack",
+                "cascade",
+                "tile",
+            ]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "arrange_columns",
+                title: "Arrange panes in even columns",
+                args: &[("mode", "even_columns")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_rows",
+                title: "Arrange panes in even rows",
+                args: &[("mode", "even_rows")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_grid",
+                title: "Arrange panes in a grid",
+                args: &[("mode", "grid")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_main_stack",
+                title: "Arrange panes as main + stack",
+                args: &[("mode", "main_stack")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_cascade",
+                title: "Cascade panes",
+                args: &[("mode", "cascade")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_tile",
+                title: "Tile all panes",
+                args: &[("mode", "tile")],
+                defaults: &[],
+            },
+        ],
+    },
+    KindInfo {
+        id: "snap_pane",
+        title: "Snap pane to {zone}",
+        args: &[ArgSpec {
+            name: "zone",
+            ty: ArgType::Choice(&[
+                "left_half",
+                "right_half",
+                "top_half",
+                "bottom_half",
+                "top_left",
+                "top_right",
+                "bottom_left",
+                "bottom_right",
+                "left_third",
+                "center_third",
+                "right_third",
+                "full",
+            ]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "snap_left_half",
+                title: "Snap pane to left half",
+                args: &[("zone", "left_half")],
+                defaults: &["ctrl-alt-left"],
+            },
+            Preset {
+                id: "snap_right_half",
+                title: "Snap pane to right half",
+                args: &[("zone", "right_half")],
+                defaults: &["ctrl-alt-right"],
+            },
+            Preset {
+                id: "snap_top_half",
+                title: "Snap pane to top half",
+                args: &[("zone", "top_half")],
+                defaults: &["ctrl-alt-up"],
+            },
+            Preset {
+                id: "snap_bottom_half",
+                title: "Snap pane to bottom half",
+                args: &[("zone", "bottom_half")],
+                defaults: &["ctrl-alt-down"],
+            },
+            Preset {
+                id: "snap_top_left",
+                title: "Snap pane to top-left quarter",
+                args: &[("zone", "top_left")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_top_right",
+                title: "Snap pane to top-right quarter",
+                args: &[("zone", "top_right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_bottom_left",
+                title: "Snap pane to bottom-left quarter",
+                args: &[("zone", "bottom_left")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_bottom_right",
+                title: "Snap pane to bottom-right quarter",
+                args: &[("zone", "bottom_right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_left_third",
+                title: "Snap pane to left third",
+                args: &[("zone", "left_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_center_third",
+                title: "Snap pane to center third",
+                args: &[("zone", "center_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_right_third",
+                title: "Snap pane to right third",
+                args: &[("zone", "right_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_full",
+                title: "Snap pane to full tab",
+                args: &[("zone", "full")],
+                defaults: &[],
+            },
+        ],
+    },
     // Default chords (rc.4): Ctrl+Shift+F3 (this tab) and F4 (all tabs). Function keys with Ctrl+Shift:
     // no AltGr layout types a character with them (Ctrl+Alt+Shift+letter can be AltGr+Shift+letter), and
     // they are not pressed by a slip. The first run of such a chord asks (see `external` below:
@@ -962,6 +1135,28 @@ const FONT_CHANGES: &[(&str, FontChange)] = &[
     ("reset", FontChange::Reset),
 ];
 const BOOLEANS: &[(&str, bool)] = &[("false", false), ("true", true)];
+const ARRANGE_MODES: &[(&str, ArrangeMode)] = &[
+    ("even_columns", ArrangeMode::EvenColumns),
+    ("even_rows", ArrangeMode::EvenRows),
+    ("grid", ArrangeMode::Grid),
+    ("main_stack", ArrangeMode::MainStack),
+    ("cascade", ArrangeMode::Cascade),
+    ("tile", ArrangeMode::Tile),
+];
+const SNAP_ZONES: &[(&str, SnapZone)] = &[
+    ("left_half", SnapZone::LeftHalf),
+    ("right_half", SnapZone::RightHalf),
+    ("top_half", SnapZone::TopHalf),
+    ("bottom_half", SnapZone::BottomHalf),
+    ("top_left", SnapZone::TopLeft),
+    ("top_right", SnapZone::TopRight),
+    ("bottom_left", SnapZone::BottomLeft),
+    ("bottom_right", SnapZone::BottomRight),
+    ("left_third", SnapZone::LeftThird),
+    ("center_third", SnapZone::CenterThird),
+    ("right_third", SnapZone::RightThird),
+    ("full", SnapZone::Full),
+];
 
 /// The word for a value. A value missing from its table gives a word no schema accepts, so the
 /// action fails `validate` instead of turning into another one.
@@ -1083,6 +1278,9 @@ impl Action {
                 ],
             ),
             Action::ToggleZoom => ("toggle_zoom", vec![]),
+            Action::ToggleFloatPane => ("toggle_float_pane", vec![]),
+            Action::Arrange { mode } => ("arrange", vec![("mode", word_of(ARRANGE_MODES, *mode))]),
+            Action::SnapPane { zone } => ("snap_pane", vec![("zone", word_of(SNAP_ZONES, *zone))]),
             Action::ToggleBroadcast { scope } => (
                 "toggle_broadcast",
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
@@ -1467,6 +1665,13 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             })?,
         },
         "toggle_zoom" => Action::ToggleZoom,
+        "toggle_float_pane" => Action::ToggleFloatPane,
+        "arrange" => Action::Arrange {
+            mode: value_of(ARRANGE_MODES, "mode", get("mode")?)?,
+        },
+        "snap_pane" => Action::SnapPane {
+            zone: value_of(SNAP_ZONES, "zone", get("zone")?)?,
+        },
         "toggle_broadcast" => Action::ToggleBroadcast {
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
@@ -1869,6 +2074,32 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
         "ctrl-shift-f4",
     ),
     (Action::StopBroadcast, "ctrl-shift-f5"),
+    // Floating panes & edge snapping: added with Wave 4 so user bindings on these chords win.
+    (Action::ToggleFloatPane, "ctrl-shift-f7"),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::LeftHalf,
+        },
+        "ctrl-alt-left",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::RightHalf,
+        },
+        "ctrl-alt-right",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::TopHalf,
+        },
+        "ctrl-alt-up",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::BottomHalf,
+        },
+        "ctrl-alt-down",
+    ),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -3445,6 +3676,9 @@ mod tests {
                 Action::FocusPane { .. } => 34,
                 Action::ResizePane { .. } => 35,
                 Action::ToggleZoom => 36,
+                Action::ToggleFloatPane => 59,
+                Action::Arrange { .. } => 60,
+                Action::SnapPane { .. } => 61,
                 Action::ToggleBroadcast { .. } => 37,
                 Action::StopBroadcast => 38,
                 Action::PreviousPrompt => 39,
@@ -3467,7 +3701,7 @@ mod tests {
                 Action::ToggleToolbar => 58,
             }
         }
-        const VARIANTS: usize = 58;
+        const VARIANTS: usize = 61;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3515,6 +3749,16 @@ mod tests {
         assert_eq!(names, words("focus_pane", "target"));
         let names: Vec<&str> = RESIZE_DIRECTIONS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("resize_pane", "direction"));
+        let names: Vec<&str> = ARRANGE_MODES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("arrange", "mode"));
+        let names: Vec<&str> = SNAP_ZONES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("snap_pane", "zone"));
+        for m in ArrangeMode::ALL {
+            assert_ne!(word_of(ARRANGE_MODES, m), "?");
+        }
+        for z in SnapZone::ALL {
+            assert_ne!(word_of(SNAP_ZONES, z), "?");
+        }
         // Every value of the enums has a word (the matches are exhaustive).
         for d in [TabDirection::Next, TabDirection::Prev] {
             match d {
@@ -3786,6 +4030,9 @@ mod tests {
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
+                | Action::ToggleFloatPane
+                | Action::Arrange { .. }
+                | Action::SnapPane { .. }
                 | Action::StopBroadcast
                 | Action::PreviousPrompt
                 | Action::NextPrompt
@@ -4409,5 +4656,60 @@ mod tests {
         };
         assert!(!evil.title().contains('\n'));
         assert!(!evil.title().contains('\u{202E}'));
+    }
+
+    #[test]
+    fn floating_and_snap_defaults_are_in_new_defaults_and_non_altgr() {
+        use crate::ui::floating::SnapZone;
+        let expected = [
+            (Action::ToggleFloatPane, "ctrl-shift-f7"),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::LeftHalf,
+                },
+                "ctrl-alt-left",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::RightHalf,
+                },
+                "ctrl-alt-right",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::TopHalf,
+                },
+                "ctrl-alt-up",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::BottomHalf,
+                },
+                "ctrl-alt-down",
+            ),
+        ];
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());
+        for (a, c) in &expected {
+            let parsed = chord(c);
+            assert!(
+                !(parsed.ctrl
+                    && parsed.alt
+                    && parsed.key.chars().count() == 1
+                    && parsed.key.chars().all(|ch| ch.is_ascii_alphabetic())),
+                "default chord {c} must not collide with Windows AltGr+letter"
+            );
+            assert_eq!(k.lookup(&parsed), Some(a.clone()), "{c} runs {}", a.text());
+            assert!(
+                NEW_DEFAULTS.iter().any(|(x, y)| x == a && y == c),
+                "{} must be listed in NEW_DEFAULTS",
+                a.text()
+            );
+            // User's own binding on that chord wins over the new default.
+            let custom = Keymap::from_overrides(&map(&[("new_tab", c)]));
+            assert_eq!(custom.lookup(&parsed), Some(Action::NewTab));
+            assert!(custom.chords(a).is_empty());
+            assert!(custom.conflicts().is_empty());
+        }
     }
 }

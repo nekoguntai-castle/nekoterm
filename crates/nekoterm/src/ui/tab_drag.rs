@@ -15,7 +15,8 @@
 //! The geometry is pure functions ([`slot_in_tab`], [`drop_move`]) and unit tested; the gpui part
 //! is a thin layer that cannot be driven headlessly.
 
-use crate::ui::dock;
+use crate::ui::dock::{self, PaneDropZone};
+use crate::ui::floating::{FloatRect, ResizeEdge};
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::PaneId;
 use crate::ui::tiles::{Dir, Rect};
@@ -34,6 +35,28 @@ pub struct TabDrag {
     pub title: String,
 }
 
+/// Drag value for rearranging a pane by its header (split/swap/move-to-tab/new-tab).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneDrag {
+    pub pane_id: PaneId,
+    pub title: String,
+}
+
+/// Drag value for moving a floating pane freely inside the tab area (and snapping to edges).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatMoveDrag {
+    pub pane_id: PaneId,
+    pub start_rect: FloatRect,
+}
+
+/// Drag value for resizing a floating pane from one of its 8 edge/corner handles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatResizeDrag {
+    pub pane_id: PaneId,
+    pub edge: ResizeEdge,
+    pub start_rect: FloatRect,
+}
+
 /// Where a dragged tab would land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropTarget {
@@ -44,9 +67,23 @@ pub enum DropTarget {
     Dock { pane: PaneId, dir: Dir },
 }
 
+/// Where a dragged pane header would land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneDropTarget {
+    /// Into another tab on the strip.
+    Tab(u64),
+    /// Detached into a new tab (dropped on `+`).
+    NewTab,
+    /// Onto one of the 5 drop zones of a target pane in the active tab.
+    Pane { pane: PaneId, zone: PaneDropZone },
+}
+
 type HoverFn = Rc<dyn Fn(u64, Option<DropTarget>, &mut Window, &mut App)>;
 type DropFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 type MenuFn = Rc<dyn Fn(u64, Point<Pixels>, &mut Window, &mut App)>;
+type PaneHoverFn = Rc<dyn Fn(PaneId, Option<PaneDropTarget>, &mut Window, &mut App)>;
+type PaneTabDropFn = Rc<dyn Fn(PaneId, u64, &mut Window, &mut App)>;
+type PaneDropFn = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 
 /// What the strip needs from the window, bundled so the strip's own code stays small.
 #[derive(Clone)]
@@ -57,6 +94,12 @@ pub struct TabHooks {
     /// The side of a pane the tab would dock on and whether that is allowed (a refused side is
     /// shown as not allowed), or None.
     pub dock: Option<(PaneId, Dir, bool)>,
+    /// Tab highlighted as a drop target for a dragged pane header.
+    pub pane_tab_highlight: Option<u64>,
+    /// `+` button highlighted as a drop target to detach a pane into a new tab.
+    pub pane_new_highlight: bool,
+    /// Target pane and 5-zone drop overlay for a dragged pane header, plus whether allowed.
+    pub pane_drop: Option<(PaneId, PaneDropZone, bool)>,
     /// The tiled area in window coordinates (as last painted): a pointer inside it is not "left the
     /// strip" for the strip's row, whatever the order the listeners run in.
     pub content: Option<Rect>,
@@ -71,6 +114,14 @@ pub struct TabHooks {
     pub on_strip_drop: DropFn,
     /// The tab with this id was dropped on the tiled terminal area to dock as a split.
     pub on_dock_drop: DropFn,
+    /// A dragged pane header hovered a strip tab, `+`, or pane drop zone.
+    pub on_pane_hover: PaneHoverFn,
+    /// A dragged pane header was dropped onto strip tab `tab_id`.
+    pub on_pane_tab_drop: PaneTabDropFn,
+    /// A dragged pane header was dropped onto `+` (new tab).
+    pub on_pane_new_drop: PaneDropFn,
+    /// A dragged pane header was dropped onto a pane's 5-zone overlay.
+    pub on_pane_dock_drop: PaneDropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
     /// Double click on the tab with this id: rename it.
@@ -139,6 +190,42 @@ impl Render for TabGhost {
     }
 }
 
+/// Ghost view shown while dragging a pane header (`PaneDrag`), and Escape canceller.
+pub struct PaneGhost {
+    pub title: String,
+    pub palette: Palette,
+    pub _esc: Subscription,
+}
+
+impl Render for PaneGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(hsla(p.raised))
+            .text_color(hsla(p.text))
+            .text_size(px(12.0))
+            .max_w(px(220.0))
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+/// Invisible ghost for live floating-pane move/resize drags; cancels cleanly on Escape.
+pub struct FloatDragGhost {
+    pub _esc: Subscription,
+}
+
+impl Render for FloatDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 /// Make a tab draggable and a drop target, and show the insertion line. `index` is its place
 /// among `len` tabs (the insertion line is positioned inside the tab).
 pub fn attach_tab(
@@ -157,6 +244,8 @@ pub fn attach_tab(
         hooks.on_strip_drop.clone(),
         hooks.on_menu.clone(),
     );
+    let (p_hover, p_drop) = (hooks.on_pane_hover.clone(), hooks.on_pane_tab_drop.clone());
+    let (f_hover, f_drop) = (hooks.on_pane_hover.clone(), hooks.on_pane_tab_drop.clone());
     let mut tab = tab
         .relative()
         .on_drag(drag, move |d, _at, window, cx| {
@@ -186,10 +275,42 @@ pub fn attach_tab(
             }
         })
         .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+        .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                p_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::Tab(id)),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<PaneDrag>(move |d, window, cx| p_drop(d.pane_id, id, window, cx))
+        .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                f_hover(
+                    ev.drag(cx).pane_id,
+                    Some(PaneDropTarget::Tab(id)),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .on_drop::<FloatMoveDrag>(move |d, window, cx| f_drop(d.pane_id, id, window, cx))
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             menu(id, ev.position, window, cx);
             cx.stop_propagation();
         });
+    if hooks.pane_tab_highlight == Some(id) {
+        tab = tab.child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(hsla(p.accent))
+                .bg(hsla_a(p.accent, 0.16)),
+        );
+    }
     if hooks.indicator == Some(index) {
         tab = tab.child(indicator_line(&p, true));
     } else if hooks.indicator == Some(index + 1) && index + 1 == len {
@@ -198,9 +319,11 @@ pub fn attach_tab(
     tab
 }
 
-/// The empty space after the last tab: a drop there lands after it.
+/// The empty space after the last tab: a drop there lands after it (for `TabDrag`), or clears
+/// any strip tab/`+` highlight for `PaneDrag` / `FloatMoveDrag`.
 pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
     let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_strip_drop.clone());
+    let (p_hover, f_hover) = (hooks.on_pane_hover.clone(), hooks.on_pane_hover.clone());
     div()
         .id("tab-drop-end")
         .relative()
@@ -214,6 +337,16 @@ pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
         })
         // The insertion line for this slot is drawn by the last tab, at its right edge.
         .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+        .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                p_hover(ev.drag(cx).pane_id, None, window, cx);
+            }
+        })
+        .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                f_hover(ev.drag(cx).pane_id, None, window, cx);
+            }
+        })
 }
 
 /// Is (`x`, `y`) inside `r` (its near edges in, its far edges out)?
@@ -221,7 +354,7 @@ pub fn in_rect(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
 
-/// The pointer left the strip altogether: no place to land (set on the strip's row).
+/// The pointer left the strip altogether: no place to land for `TabDrag` (set on the strip's row).
 pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
     let content = hooks.content;
@@ -234,10 +367,30 @@ pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
     })
 }
 
-/// The tiled area of the shown tab (`tab_id`) while a tab is dragged: reports the side of the pane
-/// the pointer is on (`panes`: each pane's rectangle in the area, as drawn) and, once that is
-/// known, covers the area with a catcher that takes the drop and tints the half the tab would
-/// take. The tab being dragged is never a target for itself.
+/// The pointer left the whole tab bar (tabs + `+` button) and is not over the content area:
+/// clear strip/button drop highlights for `PaneDrag` and `FloatMoveDrag` without racing `+`.
+pub fn attach_pane_bar(bar: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
+    let p_hover = hooks.on_pane_hover.clone();
+    let f_hover = hooks.on_pane_hover.clone();
+    let content = hooks.content;
+    bar.on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+        let at = ev.event.position;
+        let over_content = content.is_some_and(|r| in_rect(r, f32::from(at.x), f32::from(at.y)));
+        if !ev.bounds.contains(&at) && !over_content {
+            p_hover(ev.drag(cx).pane_id, None, window, cx);
+        }
+    })
+    .on_drag_move::<FloatMoveDrag>(move |ev: &DragMoveEvent<FloatMoveDrag>, window, cx| {
+        let at = ev.event.position;
+        let over_content = content.is_some_and(|r| in_rect(r, f32::from(at.x), f32::from(at.y)));
+        if !ev.bounds.contains(&at) && !over_content {
+            f_hover(ev.drag(cx).pane_id, None, window, cx);
+        }
+    })
+}
+
+/// The tiled area of the shown tab (`tab_id`) while a tab or pane is dragged: handles both
+/// `TabDrag` (4-edge tab docking) and `PaneDrag` (5-zone split/swap pane rearrangement).
 pub fn attach_dock_area(
     area: Stateful<Div>,
     tab_id: u64,
@@ -247,30 +400,55 @@ pub fn attach_dock_area(
 ) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
     let dropped = hooks.on_dock_drop.clone();
+    let pane_hover = hooks.on_pane_hover.clone();
+    let pane_dropped = hooks.on_pane_dock_drop.clone();
     let shown = hooks.dock.and_then(|(pane, dir, ok)| {
         let r = panes.iter().find(|(id, _)| *id == pane)?.1;
         Some((dock::zone_rect(r, dir), ok))
     });
-    let mut area = area.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
-        let at = ev.event.position;
-        let id = ev.drag(cx).tab_id;
-        if ev.bounds.contains(&at) {
-            let target = (id != tab_id)
-                .then(|| {
-                    dock::pane_zone_at(
-                        &panes,
-                        f32::from(at.x - ev.bounds.left()),
-                        f32::from(at.y - ev.bounds.top()),
-                    )
-                })
-                .flatten()
-                .map(|(pane, dir)| DropTarget::Dock { pane, dir });
-            hover(id, target, window, cx);
-        } else if at.y >= ev.bounds.top() {
-            // Left the area sideways or downwards; above it is the strip, which reports itself.
-            hover(id, None, window, cx);
-        }
+    let pane_shown = hooks.pane_drop.and_then(|(pane, zone, ok)| {
+        let r = panes.iter().find(|(id, _)| *id == pane)?.1;
+        Some((dock::pane_drop_zone_rect(r, zone), zone, ok))
     });
+    let panes_for_tab = panes.clone();
+    let panes_for_pane = panes;
+    let mut area = area
+        .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+            let at = ev.event.position;
+            let id = ev.drag(cx).tab_id;
+            if ev.bounds.contains(&at) {
+                let target = (id != tab_id)
+                    .then(|| {
+                        dock::pane_zone_at(
+                            &panes_for_tab,
+                            f32::from(at.x - ev.bounds.left()),
+                            f32::from(at.y - ev.bounds.top()),
+                        )
+                    })
+                    .flatten()
+                    .map(|(pane, dir)| DropTarget::Dock { pane, dir });
+                hover(id, target, window, cx);
+            } else if at.y >= ev.bounds.top() {
+                // Left the area sideways or downwards; above it is the strip, which reports itself.
+                hover(id, None, window, cx);
+            }
+        })
+        .on_drag_move::<PaneDrag>(move |ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            let at = ev.event.position;
+            let id = ev.drag(cx).pane_id;
+            if ev.bounds.contains(&at) {
+                let target = dock::pane_target_at(
+                    &panes_for_pane,
+                    f32::from(at.x - ev.bounds.left()),
+                    f32::from(at.y - ev.bounds.top()),
+                )
+                .filter(|(pane, _)| *pane != id)
+                .map(|(pane, zone)| PaneDropTarget::Pane { pane, zone });
+                pane_hover(id, target, window, cx);
+            } else if at.y >= ev.bounds.top() {
+                pane_hover(id, None, window, cx);
+            }
+        });
     if let Some((z, allowed)) = shown {
         let tone = if allowed { p.accent } else { p.warn };
         area = area.child(
@@ -298,6 +476,43 @@ pub fn attach_dock_area(
                         .text_size(px(13.0))
                         .text_color(hsla(p.text))
                         .children((!allowed).then_some("Not enough room")),
+                ),
+        );
+    }
+    if let Some((z, zone, allowed)) = pane_shown {
+        let tone = if allowed { p.accent } else { p.warn };
+        let cue = if !allowed {
+            Some("Not enough room")
+        } else if zone == PaneDropZone::Center {
+            Some("Swap")
+        } else {
+            None
+        };
+        area = area.child(
+            div()
+                .id("pane-drop-catcher")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_drop::<PaneDrag>(move |d, window, cx| pane_dropped(d.pane_id, window, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(z.x))
+                        .top(px(z.y))
+                        .w(px(z.w))
+                        .h(px(z.h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(hsla_a(tone, 0.25))
+                        .border_2()
+                        .border_color(hsla(tone))
+                        .text_size(px(13.0))
+                        .text_color(hsla(p.text))
+                        .children(cue),
                 ),
         );
     }

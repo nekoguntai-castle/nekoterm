@@ -125,6 +125,50 @@ pub fn zone_rect(pane: Rect, dir: Dir) -> Rect {
     }
 }
 
+/// The five drop zones for dragging a pane header over another pane: four sides (split) plus
+/// centre (swap positions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneDropZone {
+    Side(Dir),
+    Center,
+}
+
+/// Which of the five zones of `pane` the pointer at (`x`, `y`) hits: the middle 40% x 40% box
+/// is [`PaneDropZone::Center`] (swap), and the outer border triangles map to the four sides.
+pub fn pane_drop_zone_at(pane: Rect, x: f32, y: f32) -> Option<PaneDropZone> {
+    let inside = x >= pane.x && x < pane.right() && y >= pane.y && y < pane.bottom();
+    if !inside || pane.w <= 0.0 || pane.h <= 0.0 {
+        return None;
+    }
+    let dx = (x - (pane.x + pane.w / 2.0)) / pane.w;
+    let dy = (y - (pane.y + pane.h / 2.0)) / pane.h;
+    if dx.abs() <= 0.20 && dy.abs() <= 0.20 {
+        return Some(PaneDropZone::Center);
+    }
+    Some(PaneDropZone::Side(if dx.abs() >= dy.abs() {
+        if dx < 0.0 { Dir::Left } else { Dir::Right }
+    } else if dy < 0.0 {
+        Dir::Up
+    } else {
+        Dir::Down
+    }))
+}
+
+/// The preview rectangle for `zone` inside `pane`.
+pub fn pane_drop_zone_rect(pane: Rect, zone: PaneDropZone) -> Rect {
+    match zone {
+        PaneDropZone::Side(dir) => zone_rect(pane, dir),
+        PaneDropZone::Center => pane,
+    }
+}
+
+/// The pane under (`x`, `y`) and its 5-zone target. None over a divider or outside every pane.
+pub fn pane_target_at(panes: &[(PaneId, Rect)], x: f32, y: f32) -> Option<(PaneId, PaneDropZone)> {
+    panes
+        .iter()
+        .find_map(|(id, r)| pane_drop_zone_at(*r, x, y).map(|z| (*id, z)))
+}
+
 /// The pane under (`x`, `y`) and its side. None over a divider or outside every pane.
 pub fn pane_zone_at(panes: &[(PaneId, Rect)], x: f32, y: f32) -> Option<(PaneId, Dir)> {
     panes
@@ -199,11 +243,11 @@ impl<S> Workspace<S> {
         let shown = self.tabs.get(self.active).map(|t| t.id);
         let target_id = self.tabs[to].id;
         let gone = self.tabs.remove(from);
-        let moved = gone.layout.leaves().len();
+        let moved = gone.pane_count();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == target_id) else {
             return Docked::Gone;
         };
-        t.layout = layout;
+        t.layout = Some(layout);
         t.active = gone.active;
         t.zoomed = None;
         // The shown tab stays shown; when it was the one that went, the one it went into is shown.
@@ -248,8 +292,26 @@ impl<S> Workspace<S> {
         if from == to {
             return Err(Docked::SameTab);
         }
-        let mut layout = self.tabs[to].layout.clone();
-        if !layout.insert_beside(target, dir, self.tabs[from].layout.clone()) {
+        let Some(mut layout) = self.tabs[to].layout.clone() else {
+            return Err(Docked::Gone);
+        };
+        let sub = if let Some(l) = &self.tabs[from].layout {
+            let mut l = l.clone();
+            for fp in self.tabs[from].floating_ordered() {
+                let last = l.last_leaf();
+                l.split_leaf(last, Axis::Horizontal, fp.pane_id);
+            }
+            l
+        } else {
+            let all = self.tabs[from].all_panes();
+            let Some(l) =
+                crate::ui::arrange::build_tiled_layout(&all, crate::ui::arrange::ArrangeMode::Grid)
+            else {
+                return Err(Docked::Gone);
+            };
+            l
+        };
+        if !layout.insert_beside(target, dir, sub) {
             return Err(Docked::Gone);
         }
         if !fits(&layout, area, header) {
@@ -526,7 +588,7 @@ mod tests {
         let r = ws.dock_tab(3, a, Dir::Left, AREA, &none);
         assert!(matches!(r, Docked::Done { moved: 1, .. }));
         // The docked pane comes first in the layout, yet the label is still the target tab's.
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![c, a]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![c, a]);
         assert_eq!(ws.tabs[0].origin, a, "the target tab's origin stays");
         assert_eq!(ws.tabs[0].label_pane(), a);
         assert_eq!(ws.tabs[0].name.as_deref(), Some("db"), "and its name");
@@ -553,7 +615,7 @@ mod tests {
             }
         );
         assert_eq!(order(&ws), vec![1, 2]);
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![a, c, c2]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![a, c, c2]);
         assert_eq!(
             ws.tabs[0].active, c2,
             "the keyboard follows what was dropped"
@@ -638,15 +700,15 @@ mod tests {
         assert_eq!(ws.dock_tab(2, a2, Dir::Right, tight, &none), Docked::NoRoom);
         assert_eq!(ws.tabs[0].zoomed, Some(a2));
         assert_eq!(order(&ws), vec![1, 2]);
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![a, a2]);
-        assert_eq!(ws.tabs[1].layout.leaves(), vec![b]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![a, a2]);
+        assert_eq!(ws.tabs[1].tiled_leaves(), vec![b]);
         // With room it docks and the zoom ends.
         assert!(matches!(
             ws.dock_tab(2, a2, Dir::Right, AREA, &none),
             Docked::Done { .. }
         ));
         assert_eq!(ws.tabs[0].zoomed, None);
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![a, a2, b]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![a, a2, b]);
         assert_eq!(ws.check(), Ok(()));
     }
 
@@ -668,7 +730,7 @@ mod tests {
                 let r = ws.dock_tab(2, target, dir, AREA, &none);
                 assert!(matches!(r, Docked::Done { moved: 2, .. }), "{dir:?} {pick}");
                 assert_eq!(ws.check(), Ok(()), "{dir:?} {pick}");
-                let mut got = ws.tabs[0].layout.leaves();
+                let mut got = ws.tabs[0].tiled_leaves();
                 got.sort();
                 let mut want = vec![a, a2, a3, b, b2];
                 want.sort();
@@ -752,7 +814,59 @@ mod tests {
             ws.tabs[0].zoomed, None,
             "the zoom was the dragged tab's, and goes with it"
         );
-        assert_eq!(ws.tabs[0].layout.leaves(), vec![b, b2, a]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![b, b2, a]);
         assert_eq!(ws.check(), Ok(()));
+    }
+
+    #[test]
+    fn five_drop_zones_distinguish_center_swap_from_four_edges() {
+        let r = Rect::new(100.0, 100.0, 400.0, 200.0);
+        // Center 40% x 40%: x in [220, 380], y in [160, 240].
+        assert_eq!(
+            pane_drop_zone_at(r, 300.0, 200.0),
+            Some(PaneDropZone::Center)
+        );
+        assert_eq!(
+            pane_drop_zone_at(r, 230.0, 170.0),
+            Some(PaneDropZone::Center)
+        );
+        assert_eq!(
+            pane_drop_zone_at(r, 110.0, 200.0),
+            Some(PaneDropZone::Side(Dir::Left))
+        );
+        assert_eq!(
+            pane_drop_zone_at(r, 490.0, 200.0),
+            Some(PaneDropZone::Side(Dir::Right))
+        );
+        assert_eq!(
+            pane_drop_zone_at(r, 300.0, 110.0),
+            Some(PaneDropZone::Side(Dir::Up))
+        );
+        assert_eq!(
+            pane_drop_zone_at(r, 300.0, 290.0),
+            Some(PaneDropZone::Side(Dir::Down))
+        );
+        assert_eq!(pane_drop_zone_at(r, 99.0, 200.0), None);
+
+        assert_eq!(pane_drop_zone_rect(r, PaneDropZone::Center), r);
+        assert_eq!(
+            pane_drop_zone_rect(r, PaneDropZone::Side(Dir::Left)),
+            zone_rect(r, Dir::Left)
+        );
+
+        let p = ids(2);
+        let panes = vec![
+            (p[0], Rect::new(0.0, 0.0, 400.0, 300.0)),
+            (p[1], Rect::new(406.0, 0.0, 394.0, 300.0)),
+        ];
+        assert_eq!(
+            pane_target_at(&panes, 200.0, 150.0),
+            Some((p[0], PaneDropZone::Center))
+        );
+        assert_eq!(
+            pane_target_at(&panes, 780.0, 150.0),
+            Some((p[1], PaneDropZone::Side(Dir::Right)))
+        );
+        assert_eq!(pane_target_at(&panes, 403.0, 150.0), None);
     }
 }

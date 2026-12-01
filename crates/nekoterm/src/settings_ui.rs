@@ -2761,6 +2761,52 @@ impl SettingsDialog {
         if let Some(e) = &self.args_err {
             args_col = args_col.child(message(e.clone(), p.danger));
         }
+        let dim_pct = crate::ui::tiles::unfocused_dim_percent(&self.s);
+        let dim_me = cx.entity();
+        let dim_control = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .min_w(px(0.0))
+            .items_center()
+            .gap_x(px(10.0))
+            .gap_y(px(4.0))
+            .child(crate::ui::slider::slider(
+                "unfocused-pane-dim",
+                f32::from(dim_pct),
+                0.0,
+                f32::from(crate::ui::tiles::MAX_UNFOCUSED_DIM_PCT),
+                1.0,
+                true,
+                p,
+                move |v, _w, app| {
+                    let pct = (v.round() as u8).min(crate::ui::tiles::MAX_UNFOCUSED_DIM_PCT);
+                    dim_me.update(app, |this, cx| {
+                        this.queue(
+                            crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                            move |s| {
+                                if pct == 0 {
+                                    s.extra.remove(crate::ui::tiles::UNFOCUSED_DIM_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ui::tiles::UNFOCUSED_DIM_KEY.to_string(),
+                                        serde_json::json!(pct),
+                                    );
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_none()
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text))
+                    .child(format!("{dim_pct}%")),
+            );
         div()
             .flex()
             .flex_col()
@@ -2810,6 +2856,17 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.render_background(p, cx))
+            .child(self.setting_row(
+                crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                form_row(
+                    "Unfocused pane dimming",
+                    Some("0% off, up to 50% when a tab has two or more panes".into()),
+                    dim_control,
+                    p,
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "cursor_style",
                 form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
