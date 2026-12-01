@@ -25,7 +25,9 @@ use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use nekoterm_core::platform::Foreground;
 use nekoterm_core::shell_integration::WorkingDir;
-use nekoterm_core::shell_integration::marks::{LineId, MarkKind, MarkTracker, Pos};
+use nekoterm_core::shell_integration::marks::{
+    LineId, MarkKind, MarkTracker, Pos, Record, format_duration,
+};
 use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use std::collections::HashMap;
 
@@ -41,6 +43,7 @@ const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
 /// therefore flushes what is held (the update ends early), is applied, and the update is begun
 /// again: the program's block stays one block for everything after the mark, and the mark lands
 /// on the row it was printed on.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn feed<T: EventListener>(
     processor: &mut Processor,
     scanner: &mut OscScanner,
@@ -62,6 +65,30 @@ pub fn feed<T: EventListener>(
             None => {}
         }
         rest = &rest[n..];
+    }
+}
+
+/// Feed a pre-scanned byte slice and its optional trailing event to the emulator, flushing any
+/// active synchronized update (mode 2026) around marks/graphics so cursor positions stay exact.
+pub fn advance_with_sync<T: EventListener, E>(
+    processor: &mut Processor,
+    term: &mut Term<T>,
+    data: &[u8],
+    event: Option<E>,
+    needs_sync_flush: bool,
+    on_event: impl FnOnce(&mut Processor, &mut Term<T>, E),
+) {
+    if !data.is_empty() {
+        processor.advance(term, data);
+    }
+    if let Some(ev) = event {
+        if needs_sync_flush && processor.sync_bytes_count() > 0 {
+            processor.stop_sync(term);
+            on_event(processor, term, ev);
+            processor.advance(term, BEGIN_SYNC);
+        } else {
+            on_event(processor, term, ev);
+        }
     }
 }
 
@@ -160,6 +187,80 @@ impl GridMeta {
     }
 }
 
+/// One prompt mark visible in the viewport, with optional duration badge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GutterMark {
+    pub row: usize,
+    pub prompt_line: LineId,
+    pub failed: bool,
+    pub finished: bool,
+    pub duration_badge: Option<String>,
+    pub exit: Option<i32>,
+}
+
+/// Sticky header descriptor when a command block's prompt scrolled above the viewport while its
+/// output remains visible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyPrompt {
+    pub prompt_line: LineId,
+    pub command: String,
+    pub failed: bool,
+    pub finished: bool,
+    pub exit: Option<i32>,
+    pub duration: Option<String>,
+}
+
+/// Pure decision: whether a sticky prompt header should be shown for the current viewport.
+pub fn compute_sticky_prompt<'a>(
+    records: impl DoubleEndedIterator<Item = &'a Record>,
+    first_visible_line: LineId,
+    screen_lines: usize,
+    alt_screen: bool,
+    enabled: bool,
+) -> Option<StickyPrompt> {
+    if !enabled || alt_screen || screen_lines == 0 {
+        return None;
+    }
+    let last_visible_line = first_visible_line.saturating_add(screen_lines as i64 - 1);
+    // Collect into reverse scan: only the latest running record (if any) or a finished record whose
+    // output still intersects the viewport qualifies.
+    let mut latest = true;
+    for r in records.rev() {
+        let is_latest = std::mem::replace(&mut latest, false);
+        if r.prompt.line >= first_visible_line {
+            continue;
+        }
+        let Some(out) = r.output else {
+            continue;
+        };
+        if out.line > last_visible_line {
+            continue;
+        }
+        let intersects = if let Some(last_out_row) = r.output_last_row() {
+            last_out_row >= first_visible_line
+        } else {
+            is_latest && !r.finished()
+        };
+        if !intersects {
+            continue;
+        }
+        let command = r
+            .command
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)?;
+        return Some(StickyPrompt {
+            prompt_line: r.prompt.line,
+            command,
+            failed: r.failed(),
+            finished: r.finished(),
+            exit: r.exit,
+            duration: r.duration().and_then(format_duration),
+        });
+    }
+    None
+}
+
 impl ShellState {
     fn sync_meta(&mut self, grid: GridMeta) -> bool {
         if grid.alt_screen {
@@ -193,7 +294,19 @@ impl ShellState {
             return;
         };
         let col = u32::try_from(cursor.column.0).unwrap_or(u32::MAX);
-        self.marks.event(kind, exit, Pos::new(line, col));
+        let pos = Pos::new(line, col);
+        if kind == MarkKind::OutputStart
+            && let Some(last) = self.marks.records().back()
+            && last.output.is_none()
+        {
+            let start = last.input.unwrap_or(last.prompt);
+            if pos >= start
+                && let Some((cmd, _)) = output_text(term, start, pos)
+            {
+                self.marks.set_last_command(&cmd);
+            }
+        }
+        self.marks.event(kind, exit, pos);
     }
 
     /// What the prompt marks say about the shell right now, for the close question (`close_ask`):
@@ -213,7 +326,16 @@ impl ShellState {
 
     /// The prompt lines in the viewport, as (row, the command failed), computed from plain
     /// [`GridMeta`] without holding the terminal lock.
+    #[cfg(test)]
     pub fn gutter_for(&mut self, grid: GridMeta) -> Vec<(usize, bool)> {
+        self.gutter_blocks_for(grid)
+            .into_iter()
+            .map(|g| (g.row, g.failed))
+            .collect()
+    }
+
+    /// The prompt marks in the viewport, including block identity and duration badge.
+    pub fn gutter_blocks_for(&mut self, grid: GridMeta) -> Vec<GutterMark> {
         if self.marks.is_empty() || !self.sync_meta(grid) {
             return Vec::new();
         }
@@ -228,11 +350,79 @@ impl ShellState {
             .take_while(|r| r.prompt.line.saturating_sub(grid.scrolled) + offset < rows)
             .filter_map(|r| {
                 let row = r.prompt.line.saturating_sub(grid.scrolled) + offset;
-                (0..rows)
-                    .contains(&row)
-                    .then_some((row as usize, r.failed()))
+                (0..rows).contains(&row).then(|| GutterMark {
+                    row: row as usize,
+                    prompt_line: r.prompt.line,
+                    failed: r.failed(),
+                    finished: r.finished(),
+                    duration_badge: r.duration().and_then(format_duration),
+                    exit: r.exit,
+                })
             })
             .collect()
+    }
+
+    /// Sticky prompt header for the current viewport if the active block's prompt scrolled off-top.
+    pub fn sticky_prompt_for(&mut self, grid: GridMeta, enabled: bool) -> Option<StickyPrompt> {
+        if self.marks.is_empty() || !self.sync_meta(grid) {
+            return None;
+        }
+        let first_id = grid.scrolled.saturating_sub(grid.display_offset as i64);
+        compute_sticky_prompt(
+            self.marks.records().iter(),
+            first_id,
+            grid.screen_lines,
+            grid.alt_screen,
+            enabled,
+        )
+    }
+
+    /// Scroll the viewport so stable line `line_id` appears at the top (or bottom if on live screen).
+    pub fn jump_to_line<T: EventListener>(&mut self, term: &mut Term<T>, line_id: LineId) -> bool {
+        if !self.sync(term) {
+            return false;
+        }
+        show_at_top(term, line_id);
+        true
+    }
+
+    /// Output `(start, end)` positions for the finished command whose prompt is at `prompt_line`.
+    pub fn block_output_at_prompt<T>(
+        &mut self,
+        term: &Term<T>,
+        prompt_line: LineId,
+    ) -> Option<(Pos, Pos)> {
+        if !self.sync(term) {
+            return None;
+        }
+        self.marks.record_at_prompt_row(prompt_line)?.output_span()
+    }
+
+    /// `(prompt_line, output_start, output_end)` for the finished command block containing `line_id`.
+    pub fn block_at_line<T>(
+        &mut self,
+        term: &Term<T>,
+        line_id: LineId,
+    ) -> Option<(LineId, Pos, Pos)> {
+        if !self.sync(term) {
+            return None;
+        }
+        let rec = self.marks.block_containing_row(line_id)?;
+        let (out, end) = rec.output_span()?;
+        Some((rec.prompt.line, out, end))
+    }
+
+    /// Extract the text of a command block's output `(start, end)`.
+    pub fn block_output_text<T>(
+        &mut self,
+        term: &Term<T>,
+        start: Pos,
+        end: Pos,
+    ) -> Option<(String, bool)> {
+        if !self.sync(term) {
+            return None;
+        }
+        output_text(term, start, end)
     }
 
     /// The prompt lines in the viewport, as (row, the command failed).
@@ -423,6 +613,46 @@ pub struct Anchors {
     max_k: usize,
 }
 
+/// Build an `alacritty_terminal` simple selection covering a command block's output `(start, end)`.
+pub fn block_selection<T>(
+    term: &Term<T>,
+    start: Pos,
+    end: Pos,
+) -> Option<alacritty_terminal::selection::Selection> {
+    use alacritty_terminal::index::{Point as GridPoint, Side};
+    use alacritty_terminal::selection::{Selection, SelectionType};
+    if end <= start {
+        return None;
+    }
+    let first = line_of_id(term, start.line);
+    let end_line = line_of_id(term, end.line);
+    let top = -(history(term) as i64);
+    let bottom = term.screen_lines() as i64 - 1;
+    let last = if end.col == 0 && end.line > start.line {
+        end_line - 1
+    } else {
+        end_line
+    };
+    if first < top || last > bottom || first > bottom || last < first {
+        return None;
+    }
+    let cols = term.columns().max(1);
+    let start_col = (start.col as usize).min(cols - 1);
+    let end_col = if end.col == 0 && end.line > start.line {
+        cols - 1
+    } else {
+        (end.col as usize).saturating_sub(1).min(cols - 1)
+    };
+    if first == last && end_col < start_col {
+        return None;
+    }
+    let p_start = GridPoint::new(Line(i32::try_from(first).ok()?), Column(start_col));
+    let p_end = GridPoint::new(Line(i32::try_from(last).ok()?), Column(end_col));
+    let mut sel = Selection::new(SelectionType::Simple, p_start, Side::Left);
+    sel.update(p_end, Side::Right);
+    Some(sel)
+}
+
 /// The text between two positions: from `start` to `end`, not including the end's line when it
 /// is at its first column. Wrapped rows are joined, trailing blanks and trailing blank lines are
 /// dropped, and the result is cut at [`MAX_COPY_BYTES`] (the flag says so).
@@ -548,6 +778,7 @@ mod tests {
                             group: None,
                         })
                     }
+                    ShellEvent::Notification { .. } => {}
                 },
             );
         }
@@ -632,7 +863,7 @@ mod tests {
     fn the_alternate_screen_creates_and_moves_no_marks() {
         let mut r = Rig::new(30, 6, 100);
         r.command("one", 2, 0);
-        let before: Vec<_> = r.st.marks.records().iter().copied().collect();
+        let before: Vec<_> = r.st.marks.records().iter().cloned().collect();
         // vim: enter, draw, send marks of its own, scroll a lot, leave
         r.feed(b"\x1b[?1049h");
         r.feed(b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;1\x07");
@@ -648,7 +879,7 @@ mod tests {
             "no jumping inside a full-screen program"
         );
         r.feed(b"\x1b[?1049l");
-        let after: Vec<_> = r.st.marks.records().iter().copied().collect();
+        let after: Vec<_> = r.st.marks.records().iter().cloned().collect();
         assert_eq!(before, after);
         assert_eq!(
             r.prompt_row_text(0),
@@ -905,7 +1136,7 @@ mod tests {
             }
             // The output marks of the long command are on the row that holds "out" and the end
             // of "omega"'s output is a row of its own.
-            let rec = r.st.marks.records()[1];
+            let rec = &r.st.marks.records()[1];
             let out = rec.output.expect("output start");
             let got = row_text(&r, out.line);
             assert!(
@@ -1200,5 +1431,50 @@ mod tests {
         r.resize(24, 5);
         assert_eq!(r.prompt_row_text(0), "$ first-wrapped-command");
         assert_eq!(r.prompt_row_text(1), "$ second-wrapped-command");
+    }
+
+    #[test]
+    fn sticky_prompt_visibility_and_block_selection_match_output() {
+        let mut r = Rig::new(40, 5, 200);
+        r.command("cargo test --lib", 8, 0);
+        // At bottom: prompt scrolled off top (line 0 < first_visible), output rows 1..=8 end at 8.
+        // Viewport has 5 rows: first_visible = 10 - 5 = 5? Let's check with GridMeta!
+        let meta = GridMeta::from_term(&r.term);
+        let sticky = r.st.sticky_prompt_for(meta, true).expect("sticky shown");
+        assert_eq!(sticky.command, "cargo test --lib");
+        assert!(!sticky.failed);
+
+        // Disabled setting hides sticky prompt.
+        assert!(r.st.sticky_prompt_for(meta, false).is_none());
+
+        // Scroll up to top so prompt is visible again -> sticky hides.
+        r.term.scroll_display(Scroll::Top);
+        let meta_top = GridMeta::from_term(&r.term);
+        assert!(r.st.sticky_prompt_for(meta_top, true).is_none());
+
+        // Block selection selects the exact command output.
+        let prompt_line = r.st.marks.records()[0].prompt.line;
+        let (start, end) =
+            r.st.block_output_at_prompt(&r.term, prompt_line)
+                .expect("block output");
+        let sel = block_selection(&r.term, start, end).expect("selection");
+        r.term.selection = Some(sel);
+        let selected = r.term.selection_to_string().expect("selected text");
+        let (copied, _) = r.st.block_output_text(&r.term, start, end).expect("copied");
+        assert_eq!(selected.trim_end(), copied.trim_end());
+    }
+
+    #[test]
+    fn zero_output_command_returns_none_from_block_selection() {
+        let mut r = Rig::new(40, 10, 100);
+        // Run `true`: C and D land on the exact same line and column (start == end).
+        r.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07true\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        let rec = &r.st.marks.records()[0];
+        let (start, end) = rec.output_span().expect("output span");
+        assert_eq!(start, end);
+        assert_eq!(rec.output_last_row(), None);
+        assert_eq!(block_selection(&r.term, start, end), None);
     }
 }

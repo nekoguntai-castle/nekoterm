@@ -191,6 +191,21 @@ impl TrustKey {
         format!("{FP_PREFIX}{hex}")
     }
 
+    /// Keyed fingerprint of a saved layout's content (`content` is the store's own
+    /// fingerprint of its normalized tree) for the layout `id`.
+    pub fn layout_fingerprint(&self, id: &str, content: &str) -> String {
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
+            return "h2:invalid".into();
+        };
+        m.update(b"nekoterm-binding-trust-v2\0layout\0");
+        m.update(id.as_bytes());
+        m.update(b"\0");
+        m.update(content.as_bytes());
+        let tag = m.finalize().into_bytes();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{FP_PREFIX}{hex}")
+    }
+
     /// A keyed tag (hex) over `data`, separated from every other use of the key by `domain`.
     pub fn mac(&self, domain: &[u8], data: &[u8]) -> String {
         let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
@@ -223,6 +238,19 @@ impl TrustKey {
             "{FP_PREFIX}{}",
             self.mac(b"nekoterm-binding-trust-v2-fixed\0", word.as_bytes())
         )
+    }
+
+    /// Keyed fingerprint for an `Action::SendText` payload (`text` and `enter`).
+    pub fn send_text_fingerprint(&self, text: &str, enter: bool) -> String {
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
+            return "h2:invalid".into();
+        };
+        m.update(b"nekoterm-binding-trust-v2\0send-text\0");
+        m.update(&[u8::from(enter)]);
+        m.update(text.as_bytes());
+        let tag = m.finalize().into_bytes();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{FP_PREFIX}{hex}")
     }
 }
 
@@ -594,6 +622,13 @@ fn entry_lines(
                         true,
                     )),
                 }
+                if s.agent_forwarding {
+                    out.push(DetailLine::new(
+                        l("SSH agent forwarding"),
+                        "forwards your local SSH agent to the host (programs there can use your agent keys; asks before forwarding to a new host)",
+                        true,
+                    ));
+                }
             }
             for j in &s.jump_chain {
                 match j {
@@ -704,6 +739,45 @@ fn entry_lines(
                 format!("{} at {} baud", quote(&x.port, 200), x.baud),
                 false,
             ));
+        }
+        Session::Rdp(r) => {
+            let user = if r.username.trim().is_empty() {
+                String::new()
+            } else if let Some(d) = text_set(&r.domain) {
+                format!("{d}\\{}@", r.username)
+            } else {
+                format!("{}@", r.username)
+            };
+            out.push(DetailLine::new(
+                l("Connects to (RDP)"),
+                quote(&format!("{user}{}:{}", r.host, r.port), 200),
+                false,
+            ));
+            if r.view_only {
+                out.push(DetailLine::new(l("Mode"), "view-only", false));
+            }
+            if r.tls_accept_self_signed {
+                out.push(DetailLine::new(
+                    l("TLS"),
+                    "accepts self-signed server certificates",
+                    true,
+                ));
+            }
+        }
+        Session::Vnc(v) => {
+            let user = if v.username.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}@", v.username)
+            };
+            out.push(DetailLine::new(
+                l("Connects to (VNC)"),
+                quote(&format!("{user}{}:{}", v.host, v.port), 200),
+                false,
+            ));
+            if v.view_only {
+                out.push(DetailLine::new(l("Mode"), "view-only", false));
+            }
         }
         Session::Unknown(_) => out.push(DetailLine::new(
             l("Session"),
@@ -828,6 +902,11 @@ pub fn record(chord: &Chord, action: &Action, fingerprint: &str) -> String {
     )
 }
 
+/// The record that says "this toolbar button may run this external action with this fingerprint".
+pub fn toolbar_record(action: &Action, fingerprint: &str) -> String {
+    format!("toolbar {} {fingerprint}", action.text())
+}
+
 /// The records in the settings (anything that is not a string is ignored).
 pub fn records(s: &AppSettings) -> Vec<String> {
     s.extra
@@ -842,18 +921,25 @@ pub fn records(s: &AppSettings) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Add `add` to the records and drop those whose binding is gone from `s.keybindings` (and those
-/// made under the earlier unkeyed fingerprint). Returns whether the stored records changed.
+/// Add `add` to the records and drop those whose binding is gone from `s.keybindings` / toolbar
+/// (and those made under the earlier unkeyed fingerprint). Returns whether the stored records changed.
 pub fn apply(s: &mut AppSettings, add: &[String]) -> bool {
     let before = s.extra.get(SETTING_KEY).cloned();
     let keymap = Keymap::from_overrides(&s.keybindings);
+    let toolbar_actions: HashSet<String> = nekoterm_store::toolbar::load_from_settings(s)
+        .all_button_actions()
+        .into_iter()
+        .filter_map(|raw| crate::actions::parse(raw).ok())
+        .filter(|a| a.is_external())
+        .map(|a| a.text())
+        .collect();
     let mut all = records(s);
     for r in add {
         if !all.contains(r) {
             all.push(r.clone());
         }
     }
-    all.retain(|r| still_bound(&keymap, r));
+    all.retain(|r| still_valid(&keymap, &toolbar_actions, r));
     let skip = all.len().saturating_sub(MAX_RECORDS);
     let all: Vec<_> = all.into_iter().skip(skip).collect();
     if all.is_empty() {
@@ -864,13 +950,18 @@ pub fn apply(s: &mut AppSettings, add: &[String]) -> bool {
     s.extra.get(SETTING_KEY).cloned() != before
 }
 
-fn still_bound(keymap: &Keymap, record: &str) -> bool {
+fn still_valid(keymap: &Keymap, toolbar_actions: &HashSet<String>, record: &str) -> bool {
     let mut it = record.splitn(3, ' ');
     let (Some(c), Some(a), Some(fp)) = (it.next(), it.next(), it.next()) else {
         return false;
     };
     if !fp.starts_with(FP_PREFIX) {
         return false;
+    }
+    if c == "toolbar" {
+        return crate::actions::parse(a)
+            .ok()
+            .is_some_and(|act| act.is_external() && toolbar_actions.contains(&act.text()));
     }
     match (Chord::parse(c), crate::actions::parse(a)) {
         (Some(c), Ok(a)) => keymap.chords(&a).contains(&c),
@@ -960,6 +1051,33 @@ mod tests {
         assert!(off_lines.iter().all(|l| !l.label.contains("X11")));
         assert!(r_lines.iter().any(|l| l.label.contains("X11") && !l.danger));
         assert!(t_lines.iter().any(|l| l.label.contains("X11") && l.danger));
+    }
+
+    #[test]
+    fn the_agent_forwarding_setting_changes_the_fingerprint_and_is_shown() {
+        let key = TrustKey::ephemeral();
+        let base = Bookmark::ssh("web", "web.example", "me");
+        let fp = |enabled: bool| {
+            let mut b = base.clone();
+            if let Session::Ssh(s) = &mut b.session {
+                s.agent_forwarding = enabled;
+            }
+            let r = resolve(&b, &|_| None);
+            (Trust::of_with(&key, &r, None).fingerprint, r.lines())
+        };
+        let (off, off_lines) = fp(false);
+        let (on, on_lines) = fp(true);
+        assert_ne!(off, on);
+        assert!(
+            off_lines
+                .iter()
+                .all(|l| !l.label.contains("agent forwarding"))
+        );
+        assert!(
+            on_lines
+                .iter()
+                .any(|l| l.label.contains("agent forwarding") && l.danger)
+        );
     }
 
     fn local(shell: &str) -> Bookmark {
@@ -1477,5 +1595,54 @@ mod tests {
             records(&s).contains(&rec),
             "keyed fixed-fingerprint record must not be purged by apply()"
         );
+    }
+
+    #[test]
+    fn send_text_and_toolbar_trust_records_retain_while_in_toolbar_and_prune_when_removed() {
+        use nekoterm_store::toolbar::{self, ToolbarConfig, ToolbarItem, ToolbarItemKind};
+        let key = TrustKey::ephemeral();
+        let a1 = Action::SendText {
+            text: "uname -a".into(),
+            enter: true,
+        };
+        let _a2 = Action::SendText {
+            text: "uname -a".into(),
+            enter: false,
+        };
+        let fp1 = key.send_text_fingerprint("uname -a", true);
+        let fp2 = key.send_text_fingerprint("uname -a", false);
+        assert!(fp1.starts_with(FP_PREFIX));
+        assert_ne!(fp1, fp2);
+        assert_ne!(
+            fp1,
+            TrustKey::ephemeral().send_text_fingerprint("uname -a", true)
+        );
+
+        let mut cfg = ToolbarConfig::default();
+        cfg.add_item(
+            ToolbarItem {
+                id: "st1".into(),
+                kind: ToolbarItemKind::Button {
+                    action: a1.text(),
+                    icon: None,
+                    label: Some("Uname".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+        let mut s = AppSettings::default();
+        toolbar::save_to_settings(&mut s, &cfg);
+        let rec = toolbar_record(&a1, &fp1);
+        assert!(apply(&mut s, std::slice::from_ref(&rec)));
+        assert!(records(&s).contains(&rec));
+        // Still kept if re-applied while button remains in toolbar.
+        assert!(!apply(&mut s, &[]));
+        assert!(records(&s).contains(&rec));
+        // Removing the button from the toolbar prunes its trust record.
+        cfg.remove_item("st1");
+        toolbar::save_to_settings(&mut s, &cfg);
+        assert!(apply(&mut s, &[]));
+        assert!(!records(&s).contains(&rec));
     }
 }

@@ -22,6 +22,7 @@ use crate::bookmarks::{
 };
 use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
+use crate::layouts::{self, SavedLayout};
 use crate::model::{Bookmark, Extra, Group, JumpHost, Risk, Session};
 use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
 use crate::secrets::{
@@ -99,6 +100,9 @@ pub struct ExportDoc {
     /// Named profiles (sparse setting layers). Machine-local `default_profile_id` is never exported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<crate::profiles::Profile>,
+    /// Saved workspace layouts. The "reviewed" mark is not exported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<SavedLayout>,
     #[serde(default)]
     pub settings: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,7 @@ impl ExportDoc {
             themes: vec![],
             quick_commands: vec![],
             profiles: vec![],
+            layouts: vec![],
             settings: Map::new(),
             secrets: None,
             extra: Extra::new(),
@@ -237,10 +242,14 @@ pub struct ImportReport {
     pub themes: Counts,
     pub quick_commands: Counts,
     pub profiles: Counts,
+    pub layouts: Counts,
     /// Of the quick commands this import wrote, how many are unreviewed afterwards (a created
     /// one, or one whose text or Enter flag the file changed). An overwrite that changed nothing
     /// sent leaves a reviewed command reviewed and is not counted.
     pub quick_unreviewed: usize,
+    /// Of the layouts this import wrote that run startup commands or open remote sessions, how many
+    /// are unreviewed afterwards and will ask for confirmation before running.
+    pub layouts_unreviewed: usize,
     pub settings: Counts,
     pub secrets_imported: usize,
     /// Imported bookmarks that run or type something (one entry per bookmark and kind of
@@ -269,6 +278,7 @@ impl ImportReport {
             "theme" => &mut self.themes,
             "quick command" => &mut self.quick_commands,
             "profile" => &mut self.profiles,
+            "layout" => &mut self.layouts,
             _ => &mut self.settings,
         }
     }
@@ -343,6 +353,7 @@ impl ImportReport {
             self.themes,
             self.quick_commands,
             self.profiles,
+            self.layouts,
             self.settings,
         ]
         .iter()
@@ -482,6 +493,7 @@ impl Store {
         for p in &mut doc.profiles {
             crate::profiles::strip_local_paths(&mut p.values);
         }
+        doc.layouts = self.list_layouts()?;
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings.retain(|k, _| crate::settings::is_exchanged(k));
@@ -1003,6 +1015,8 @@ pub(crate) fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
             }
         }
         Session::Serial(s) => scrub_map(&mut s.extra, &label, "session", warnings),
+        Session::Rdp(r) => scrub_map(&mut r.extra, &label, "session", warnings),
+        Session::Vnc(v) => scrub_map(&mut v.extra, &label, "session", warnings),
         Session::Unknown(v) => scrub(v, &label, "session", warnings),
     }
 }
@@ -1319,7 +1333,10 @@ fn apply(
     }
 
     // ---- quick commands -------------------------------------------------------
-    apply_quick_commands(tx, doc, strat, report)?;
+    apply_quick_commands(tx, doc, strat, report, &plan.bookmark_ids)?;
+
+    // ---- layouts (after bookmarks so bookmark ids can be remapped) ----------
+    apply_layouts(tx, doc, strat, &final_id, report)?;
 
     // ---- settings -----------------------------------------------------------
     if opts.include_settings {
@@ -1360,6 +1377,15 @@ fn apply(
                         continue;
                     }
                 }
+            } else if k == crate::toolbar::SETTING_KEY {
+                if let Err(why) = crate::toolbar::validate_value(v) {
+                    report
+                        .warnings
+                        .push(format!("setting {k:?} skipped: invalid value ({why})"));
+                    report.record("setting", k, k, Action::Invalid);
+                    continue;
+                }
+                v
             } else {
                 v
             };
@@ -1404,6 +1430,16 @@ fn apply(
             };
             if k == "keybindings" {
                 keybinding_details(existing, v, write.is_some(), report);
+            }
+            if k == crate::toolbar::SETTING_KEY && write.is_some() {
+                if let Ok(cfg) = crate::toolbar::validate_value(v) {
+                    let ext = cfg.external_button_count();
+                    if ext > 0 {
+                        report.warnings.push(format!(
+                            "imported toolbar contains {ext} button(s) that send text or run external actions; each asks for confirmation before its first run"
+                        ));
+                    }
+                }
             }
             if let Some(a) = write {
                 tx.execute(
@@ -1614,19 +1650,58 @@ fn apply_quick_commands(
     doc: &ExportDoc,
     strat: MergeStrategy,
     report: &mut ImportReport,
+    bookmark_ids: &HashMap<String, String>,
 ) -> Result<()> {
     let mut touched: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for q in &doc.quick_commands {
         let shown = crate::util::shown_name(&q.name);
+        let mut resolved_bookmark = q
+            .bookmark_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                bookmark_ids
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| id.to_string())
+            });
         let input = QuickCommandInput {
             name: q.name.clone(),
             text: q.text.clone(),
             enter: q.enter,
             description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: resolved_bookmark.clone(),
         };
-        let v = match input.validated() {
+        let mut v = match input.validated() {
             Ok(v) => v,
+            Err(quick_commands::QuickCommandError::BookmarkInvalid)
+                if resolved_bookmark.is_some() =>
+            {
+                // Fall back to global if the bookmark id itself is invalid.
+                resolved_bookmark = None;
+                let retry = QuickCommandInput {
+                    bookmark_id: None,
+                    ..input
+                };
+                match retry.validated() {
+                    Ok(v) => {
+                        report.warnings.push(format!(
+                            "quick command {shown:?}: scoped bookmark id was invalid and was imported as global"
+                        ));
+                        v
+                    }
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("quick command {shown:?} skipped: {e}"));
+                        report.record("quick command", &q.id, &shown, Action::Invalid);
+                        continue;
+                    }
+                }
+            }
             Err(e) => {
                 report
                     .warnings
@@ -1635,6 +1710,14 @@ fn apply_quick_commands(
                 continue;
             }
         };
+        if let Some(ref bid) = v.bookmark_id {
+            if !quick_commands::bookmark_exists_raw(tx, bid)? {
+                report.warnings.push(format!(
+                    "quick command {shown:?}: scoped bookmark was not found and was imported as global"
+                ));
+                v.bookmark_id = None;
+            }
+        }
         // A document that lists one id twice: the first wins, the rest are skipped.
         if !crate::util::valid_id(&q.id) || !seen.insert(q.id.as_str()) {
             report.warnings.push(format!(
@@ -1678,6 +1761,8 @@ fn apply_quick_commands(
                     text: v.text.clone(),
                     enter: v.enter,
                     description: v.description.clone(),
+                    folder: v.folder.clone(),
+                    bookmark_id: v.bookmark_id.clone(),
                     sort_order: quick_commands::next_order_raw(tx)?,
                     reviewed: false,
                 };
@@ -1709,6 +1794,142 @@ fn apply_quick_commands(
         report.warnings.push(format!(
             "{to_review} quick command(s) came from the file and ask for your review before their first run"
         ));
+    }
+    Ok(())
+}
+
+/// Merge the document's saved layouts by id, remapping bookmark references when bookmarks were
+/// duplicated on import. Imported layouts are never marked reviewed; any imported layout with a
+/// startup command or remote connection is counted in `layouts_unreviewed` and warned about.
+fn apply_layouts(
+    tx: &Connection,
+    doc: &ExportDoc,
+    strat: MergeStrategy,
+    bookmark_ids: &HashMap<String, String>,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let mut touched: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for l in &doc.layouts {
+        let shown = crate::util::shown_name(&l.name);
+        if !crate::util::valid_id(&l.id) || !seen.insert(l.id.as_str()) {
+            report.warnings.push(format!(
+                "layout {shown:?} skipped: its id is missing, repeated or has characters that are not allowed"
+            ));
+            report.record("layout", &l.id, &shown, Action::Invalid);
+            continue;
+        }
+        let clean_name = match layouts::clean_name(&l.name) {
+            Ok(n) => n,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("layout {shown:?} skipped: {e}"));
+                report.record("layout", &l.id, &shown, Action::Invalid);
+                continue;
+            }
+        };
+        let mut tree = l.tree.clone();
+        tree.remap_bookmarks(bookmark_ids);
+        let (tree, json) = match layouts::prepare_tree(tree) {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("layout {shown:?} skipped: {e}"));
+                report.record("layout", &l.id, &shown, Action::Invalid);
+                continue;
+            }
+        };
+        let existing = layouts::get_raw(tx, &l.id)?;
+        let action = match (existing.is_some(), strat) {
+            (false, _) => Action::Created,
+            (true, MergeStrategy::Skip) => Action::Skipped,
+            (true, MergeStrategy::Overwrite) => Action::Updated,
+            (true, MergeStrategy::Duplicate) => Action::Duplicated,
+        };
+        if action == Action::Skipped {
+            report.record("layout", &l.id, &clean_name, action);
+            continue;
+        }
+        let now = now_ms();
+        let res: Result<(String, String)> = (|| match (&existing, action) {
+            (Some(old), Action::Updated) => {
+                let target_name = if layouts::name_taken_by_other(tx, &clean_name, Some(&l.id))? {
+                    report.warnings.push(format!(
+                        "layout {shown:?}: another layout already has that name; kept its previous name"
+                    ));
+                    old.name.clone()
+                } else {
+                    clean_name.clone()
+                };
+                layouts::update_imported_raw(
+                    tx,
+                    &l.id,
+                    &target_name,
+                    &json,
+                    if l.updated_at > 0 { l.updated_at } else { now },
+                )?;
+                touched.push(l.id.clone());
+                Ok((l.id.clone(), target_name))
+            }
+            _ => {
+                let id = if action == Action::Duplicated {
+                    new_id()
+                } else {
+                    l.id.clone()
+                };
+                let target_name = if layouts::name_taken_by_other(tx, &clean_name, None)? {
+                    layouts::copy_name(tx, &clean_name)?
+                } else {
+                    clean_name.clone()
+                };
+                let inserted = SavedLayout {
+                    id: id.clone(),
+                    name: target_name.clone(),
+                    tree: tree.clone(),
+                    updated_at: if l.updated_at > 0 { l.updated_at } else { now },
+                    reviewed: false,
+                };
+                layouts::insert_raw(tx, &inserted, &json, false)?;
+                touched.push(id.clone());
+                Ok((id, target_name))
+            }
+        })();
+        match res {
+            Ok((id, final_name)) => report.record("layout", &id, &final_name, action),
+            Err(Error::Layout(e)) => {
+                report
+                    .warnings
+                    .push(format!("layout {shown:?} skipped: {e}"));
+                report.record("layout", &l.id, &shown, Action::Invalid);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut to_review = 0usize;
+    let mut with_commands = 0usize;
+    for id in &touched {
+        if let Some(l) = layouts::get_raw(tx, id)? {
+            if !l.reviewed && l.tree.needs_review() {
+                to_review += 1;
+                if l.tree.has_startup_command() || l.tree.has_custom_shell() {
+                    with_commands += 1;
+                }
+            }
+        }
+    }
+    report.layouts_unreviewed = to_review;
+    if to_review > 0 {
+        if with_commands > 0 {
+            report.warnings.push(format!(
+                "{to_review} layout(s) came from the file (including {with_commands} with startup commands or custom programs) and will ask for your review before running"
+            ));
+        } else {
+            report.warnings.push(format!(
+                "{to_review} layout(s) with remote targets came from the file and will ask for your review before opening"
+            ));
+        }
     }
     Ok(())
 }
@@ -2710,5 +2931,225 @@ mod tests {
             "replaced vault secret must not be reported as dropped: {:?}",
             rep.secrets_dropped
         );
+    }
+
+    #[test]
+    fn toolbar_round_trips_through_export_and_import_and_warns_on_external_buttons() {
+        let src = Store::open_in_memory().unwrap();
+        let mut tb = crate::toolbar::ToolbarConfig {
+            position: crate::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        tb.add_item(
+            crate::toolbar::ToolbarItem {
+                id: "custom-send".into(),
+                kind: crate::toolbar::ToolbarItemKind::Button {
+                    action: "send_text:text=uptime,enter=true".into(),
+                    icon: Some("send_text".into()),
+                    label: Some("Uptime".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+        tb.add_item(
+            crate::toolbar::ToolbarItem {
+                id: "custom-menu".into(),
+                kind: crate::toolbar::ToolbarItemKind::Menu {
+                    icon: Some("more".into()),
+                    label: "Tools".into(),
+                    items: vec![
+                        crate::toolbar::ToolbarItem {
+                            id: "custom-menu-a".into(),
+                            kind: crate::toolbar::ToolbarItemKind::Button {
+                                action: "new_tab".into(),
+                                icon: None,
+                                label: Some("New".into()),
+                                tooltip: None,
+                            },
+                        },
+                        crate::toolbar::ToolbarItem {
+                            id: "custom-menu-sep".into(),
+                            kind: crate::toolbar::ToolbarItemKind::Separator,
+                        },
+                    ],
+                },
+            },
+            None,
+        );
+        src.update_settings(|s| {
+            crate::toolbar::save_to_settings(s, &tb);
+        })
+        .unwrap();
+
+        let exp = src.export_json(&ExportOptions::default()).unwrap();
+        let dst = Store::open_in_memory().unwrap();
+        let rep = dst.import_json(&exp, &ImportOptions::default()).unwrap();
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("send text or run external actions")),
+            "expected warning on external toolbar buttons, got {:?}",
+            rep.warnings
+        );
+        let loaded = crate::toolbar::load_from_settings(&dst.settings().unwrap());
+        assert_eq!(loaded.position, crate::toolbar::ToolbarPosition::Top);
+        assert!(loaded.find_item("custom-send").is_some());
+        assert!(loaded.find_item("custom-menu-sep").is_some());
+    }
+
+    #[test]
+    fn invalid_toolbar_in_import_is_skipped_not_aborting() {
+        let dst = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        doc.settings.insert(
+            crate::toolbar::SETTING_KEY.into(),
+            serde_json::json!({
+                "version": 999,
+                "position": "top",
+                "label_mode": "icons",
+                "items": []
+            }),
+        );
+        let rep = dst.import(&doc, &ImportOptions::default()).unwrap();
+        assert!(rep.warnings.iter().any(|w| w.contains("ui.toolbar")));
+        let loaded = dst.settings().unwrap();
+        assert!(!loaded.extra.contains_key(crate::toolbar::SETTING_KEY));
+    }
+
+    #[test]
+    fn layouts_round_trip_remaps_duplicated_bookmarks_and_marks_unreviewed() {
+        use crate::layouts::{LayoutAxis, LayoutChild, LayoutNode, PaneTemplate, PaneTemplateKind};
+
+        let src = Store::open_in_memory().unwrap();
+        let mut bm = Bookmark::ssh("prod", "prod.example", "deploy");
+        bm.id = "bm-prod".into();
+        src.create_bookmark(bm).unwrap();
+
+        let tree = LayoutNode::Split {
+            axis: LayoutAxis::Horizontal,
+            children: vec![
+                LayoutChild {
+                    node: LayoutNode::Leaf(PaneTemplate::local(
+                        Some("/srv/app".into()),
+                        Some("tail -f app.log".into()),
+                    )),
+                    ratio: 0.4,
+                },
+                LayoutChild {
+                    node: LayoutNode::Leaf(PaneTemplate::bookmark(
+                        "bm-prod".into(),
+                        Some("prod".into()),
+                    )),
+                    ratio: 0.6,
+                },
+            ],
+        };
+        let layout = src.create_layout("ops-view", tree).unwrap();
+        assert!(layout.reviewed);
+
+        let json = src.export_json(&ExportOptions::default()).unwrap();
+
+        // Import into fresh destination: layout arrives unreviewed.
+        let dst = Store::open_in_memory().unwrap();
+        let rep = dst.import_json(&json, &ImportOptions::default()).unwrap();
+        assert_eq!(rep.layouts.created, 1);
+        assert_eq!(rep.layouts_unreviewed, 1);
+        assert!(rep.warnings.iter().any(|w| w.contains("startup commands")));
+
+        let imported = dst.get_layout(&layout.id).unwrap();
+        assert!(!imported.reviewed);
+
+        // Import again with Duplicate: bookmark gets new ID and duplicated layout remaps to it!
+        let rep2 = dst
+            .import_json(
+                &json,
+                &ImportOptions {
+                    strategy: MergeStrategy::Duplicate,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep2.layouts.duplicated, 1);
+        assert_eq!(rep2.bookmarks.duplicated, 1);
+
+        let layouts = dst.list_layouts().unwrap();
+        assert_eq!(layouts.len(), 2);
+        let copy = layouts.iter().find(|l| l.id != layout.id).unwrap();
+        assert_eq!(copy.name, "ops-view (copy)");
+        assert!(!copy.reviewed);
+        let LayoutNode::Split { children, .. } = &copy.tree else {
+            panic!("expected split");
+        };
+        let PaneTemplateKind::Bookmark { bookmark_id, .. } =
+            &children[1].node.as_leaf().unwrap().kind
+        else {
+            panic!("expected bookmark leaf");
+        };
+        assert_ne!(bookmark_id, "bm-prod");
+        assert!(dst.get_bookmark(bookmark_id).is_ok());
+
+        // Older export missing `layouts` field still imports cleanly.
+        let mut doc: Value = serde_json::from_str(&json).unwrap();
+        doc.as_object_mut().unwrap().remove("layouts");
+        let older = serde_json::to_string(&doc).unwrap();
+        let dst2 = Store::open_in_memory().unwrap();
+        let rep3 = dst2.import_json(&older, &ImportOptions::default()).unwrap();
+        assert_eq!(rep3.layouts.created, 0);
+        assert_eq!(rep3.bookmarks.created, 1);
+    }
+
+    #[test]
+    fn import_rejects_malicious_or_secret_bearing_layouts() {
+        use crate::layouts::{LayoutNode, PaneTemplate, PaneTemplateKind};
+
+        let mut doc = ExportDoc::empty();
+        doc.layouts.push(SavedLayout {
+            id: "bad-secret".into(),
+            name: "secret".into(),
+            tree: LayoutNode::Leaf(PaneTemplate {
+                kind: PaneTemplateKind::SshQuick {
+                    host: "bob:hunter2@host.example".into(),
+                    port: Some(22),
+                    user: None,
+                },
+                title: None,
+            }),
+            updated_at: 1,
+            reviewed: true,
+        });
+        let s = Store::open_in_memory().unwrap();
+        let rep = s.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(rep.layouts.created, 0);
+        assert_eq!(rep.layouts.skipped, 1);
+        assert!(s.list_layouts().unwrap().is_empty());
+        assert!(!rep.warnings.join(" ").contains("hunter2"));
+    }
+
+    #[test]
+    fn import_flags_custom_shell_layout_for_review() {
+        use crate::layouts::{LayoutNode, PaneTemplate, PaneTemplateKind};
+
+        let mut doc = ExportDoc::empty();
+        doc.layouts.push(SavedLayout {
+            id: "custom-shell".into(),
+            name: "custom-shell".into(),
+            tree: LayoutNode::Leaf(PaneTemplate {
+                kind: PaneTemplateKind::Local {
+                    shell: Some("/usr/bin/id".into()),
+                    cwd: None,
+                    startup_command: None,
+                },
+                title: None,
+            }),
+            updated_at: 1,
+            reviewed: true,
+        });
+        let s = Store::open_in_memory().unwrap();
+        let rep = s.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(rep.layouts.created, 1);
+        assert_eq!(rep.layouts_unreviewed, 1);
+        assert!(!rep.warnings.is_empty());
+        assert!(!s.get_layout("custom-shell").unwrap().reviewed);
     }
 }

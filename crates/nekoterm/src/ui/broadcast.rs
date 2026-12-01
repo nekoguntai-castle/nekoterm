@@ -108,6 +108,29 @@ impl Broadcast {
         }
     }
 
+    /// When `Scope::Tab` is active, returns that tab's id.
+    pub fn active_scope_tab(&self) -> Option<u64> {
+        match &self.0 {
+            BroadcastState::On {
+                scope: ActiveScope::Tab(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Does this broadcast involve any pane in `window_panes` (either as an active member or one
+    /// that left)? Used so every window with participating panes shows the bar.
+    pub fn participates(&self, window_panes: &[PaneId]) -> bool {
+        match &self.0 {
+            BroadcastState::Off => false,
+            BroadcastState::On { set, left, .. } => {
+                set.iter().any(|p| window_panes.contains(p))
+                    || left.iter().any(|p| window_panes.contains(p))
+            }
+        }
+    }
+
     pub fn members(&self) -> &[PaneId] {
         match &self.0 {
             BroadcastState::Off => &[],
@@ -276,7 +299,7 @@ pub fn reconcile_workspace<S>(
     eligible: &[PaneId],
     check_tab: bool,
 ) -> Option<Ended> {
-    let live: Vec<PaneId> = ws.tabs.iter().flat_map(|t| t.layout.leaves()).collect();
+    let live: Vec<PaneId> = ws.tabs.iter().flat_map(|t| t.all_panes()).collect();
     let shown = if check_tab {
         ws.tabs.get(ws.active).map(|t| t.id)
     } else {
@@ -340,8 +363,10 @@ pub struct Summary {
     pub left: usize,
     /// Receivers not on screen because the shown tab is zoomed.
     pub hidden_by_zoom: usize,
-    /// Receivers in tabs that are not shown.
+    /// Receivers in other tabs of this window that are not shown.
     pub other_tabs: usize,
+    /// Receivers in other open OS windows.
+    pub other_windows: usize,
     /// The active pane is not in the broadcast (a pane made after it began): typing goes to it alone
     /// and no member receives.
     pub active_outside: bool,
@@ -350,6 +375,30 @@ pub struct Summary {
 pub fn summary(
     b: &Broadcast,
     shown_tab: &[PaneId],
+    zoomed: Option<PaneId>,
+    eligible: &[PaneId],
+    active: Option<PaneId>,
+) -> Summary {
+    summary_with_window(b, shown_tab, None, zoomed, eligible, active)
+}
+
+/// [`summary`] that distinguishes panes in other tabs of `window_panes` from panes in other
+/// open OS windows.
+pub fn summary_in_window(
+    b: &Broadcast,
+    shown_tab: &[PaneId],
+    window_panes: &[PaneId],
+    zoomed: Option<PaneId>,
+    eligible: &[PaneId],
+    active: Option<PaneId>,
+) -> Summary {
+    summary_with_window(b, shown_tab, Some(window_panes), zoomed, eligible, active)
+}
+
+fn summary_with_window(
+    b: &Broadcast,
+    shown_tab: &[PaneId],
+    window_panes: Option<&[PaneId]>,
     zoomed: Option<PaneId>,
     eligible: &[PaneId],
     active: Option<PaneId>,
@@ -368,10 +417,14 @@ pub fn summary(
             continue;
         }
         s.receiving += 1;
-        if !shown_tab.contains(p) {
+        if shown_tab.contains(p) {
+            if zoomed.is_some_and(|z| z != *p) {
+                s.hidden_by_zoom += 1;
+            }
+        } else if window_panes.is_some_and(|wp| !wp.contains(p)) {
+            s.other_windows += 1;
+        } else {
             s.other_tabs += 1;
-        } else if zoomed.is_some_and(|z| z != *p) {
-            s.hidden_by_zoom += 1;
         }
     }
     s
@@ -401,6 +454,13 @@ pub fn bar_text(scope: Scope, s: &Summary) -> String {
     }
     if s.other_tabs > 0 {
         notes.push(format!("{} in other tabs", s.other_tabs));
+    }
+    if s.other_windows > 0 {
+        notes.push(if s.other_windows == 1 {
+            "1 in another window".to_string()
+        } else {
+            format!("{} in other windows", s.other_windows)
+        });
     }
     if s.hidden_by_zoom > 0 {
         notes.push(format!("{} hidden by zoom", s.hidden_by_zoom));
@@ -716,11 +776,7 @@ mod tests {
             }
         }
         fn everyone(&self) -> Vec<PaneId> {
-            self.ws
-                .tabs
-                .iter()
-                .flat_map(|t| t.layout.leaves())
-                .collect()
+            self.ws.tabs.iter().flat_map(|t| t.all_panes()).collect()
         }
         fn rec(&mut self, check_tab: bool) -> Option<Ended> {
             let e = self.everyone();
@@ -750,7 +806,7 @@ mod tests {
                 .ws
                 .tabs
                 .get(self.ws.active)
-                .map(|t| (t.id, t.layout.leaves()))
+                .map(|t| (t.id, t.all_panes()))
                 .unwrap_or_default();
             let all = self.everyone();
             self.b.toggle(scope, tab, &shown, &all, &all)
@@ -792,7 +848,7 @@ mod tests {
         let late = s.split(a_tab[1]).unwrap();
         assert_eq!(s.b.members(), &a_tab[..]);
         // The background tab before it closes (its shell exited): the active index shifts.
-        let b_pane = s.ws.tabs[0].layout.first_leaf();
+        let b_pane = s.ws.tabs[0].all_panes()[0];
         s.close(b_pane);
         assert!(s.b.is_on(), "an unrelated background tab closed");
         assert_eq!(s.b.members(), &a_tab[..]);
@@ -913,5 +969,35 @@ mod tests {
         let mut b = on(Scope::All, &p);
         assert_eq!(b.active_closed(p[1]), Some(Ended::ActivePaneClosed));
         assert_eq!(b.0, BroadcastState::Off);
+    }
+
+    #[test]
+    fn cross_window_summary_participates_and_window_removal() {
+        let p = ids(5);
+        // Window 1 has p[0], p[1] (shown) and p[2] (hidden tab); Window 2 has p[3]; Window 3 has p[4] (opened later).
+        let all_at_start = &p[..4];
+        let b_all = on(Scope::All, all_at_start);
+        assert!(b_all.participates(&p[..3]));
+        assert!(b_all.participates(&[p[3]]));
+        assert!(!b_all.participates(&[p[4]]));
+
+        let sum = summary_in_window(&b_all, &p[..2], &p[..3], None, &p, Some(p[0]));
+        assert_eq!(sum.receiving, 4);
+        assert_eq!(sum.other_tabs, 1);
+        assert_eq!(sum.other_windows, 1);
+        let text = bar_text(Scope::All, &sum);
+        assert!(text.contains("1 in other tabs"), "{text}");
+        assert!(text.contains("1 in another window"), "{text}");
+
+        // Window 2 closes (p[3] gone): remaining 3 panes across Window 1 keep broadcast alive.
+        let mut b = b_all;
+        assert_eq!(b.reconcile(&p[..3], &p[..3], None), None);
+        assert_eq!(b.members(), &p[..3]);
+        assert!(!b.participates(&[p[3]]));
+
+        // Two panes leave via secret echo mismatch; 1 remains -> broadcast ends.
+        let plan = plan_delivery(true, &[(p[1], false), (p[2], false)]);
+        assert_eq!(b.leave(&plan.leave), Some(Ended::TooFew));
+        assert!(!b.is_on());
     }
 }

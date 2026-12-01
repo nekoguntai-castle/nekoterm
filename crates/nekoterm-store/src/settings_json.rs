@@ -265,6 +265,7 @@ fn expected(info: &SettingInfo) -> String {
         Kind::TextList => "expected a list of text".into(),
         Kind::ChordMap => "expected an object of text values".into(),
         Kind::ObjectList => "expected a list of objects".into(),
+        Kind::Toolbar => "expected a valid toolbar configuration object".into(),
     }
 }
 

@@ -99,6 +99,8 @@ thread_local! {
     /// last drew them.
     static LIVE: std::cell::RefCell<std::collections::HashMap<(&'static str, u64), SharedString>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static LIVE_OWNER: std::cell::RefCell<std::collections::HashMap<(&'static str, u64), u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Replace every live tooltip text of `group` with `texts` (id, text). The owner calls it each time
@@ -110,6 +112,52 @@ pub fn set_live_group(group: &'static str, texts: impl IntoIterator<Item = (u64,
         let mut m = m.borrow_mut();
         m.retain(|(g, _), _| *g != group);
         m.extend(texts.into_iter().map(|(id, t)| ((group, id), t)));
+    });
+}
+
+/// Replace only the live tooltip texts of `group` that belong to `owner_id` (a window id), so
+/// multiple windows never overwrite each other's live tab tooltips.
+pub fn set_live_group_for_owner(
+    group: &'static str,
+    owner_id: u64,
+    texts: impl IntoIterator<Item = (u64, SharedString)>,
+) {
+    LIVE.with(|m| {
+        LIVE_OWNER.with(|owners| {
+            let mut m = m.borrow_mut();
+            let mut owners = owners.borrow_mut();
+            let stale: Vec<(&'static str, u64)> = owners
+                .iter()
+                .filter_map(|(k, o)| (k.0 == group && *o == owner_id).then_some(*k))
+                .collect();
+            for k in stale {
+                owners.remove(&k);
+                m.remove(&k);
+            }
+            for (id, t) in texts {
+                let k = (group, id);
+                owners.insert(k, owner_id);
+                m.insert(k, t);
+            }
+        });
+    });
+}
+
+/// Remove all live tooltip entries owned by a closed window (`owner_id`).
+pub fn clear_live_group_for_owner(owner_id: u64) {
+    LIVE.with(|m| {
+        LIVE_OWNER.with(|owners| {
+            let mut m = m.borrow_mut();
+            let mut owners = owners.borrow_mut();
+            let stale: Vec<(&'static str, u64)> = owners
+                .iter()
+                .filter_map(|(k, o)| (*o == owner_id).then_some(*k))
+                .collect();
+            for k in stale {
+                owners.remove(&k);
+                m.remove(&k);
+            }
+        });
     });
 }
 

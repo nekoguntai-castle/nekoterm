@@ -1,7 +1,7 @@
 //! The terminal view: draws the emulator's visible grid and turns keyboard,
 //! mouse, IME and clipboard input into session bytes.
 
-use crate::keys::{Mods, key_to_bytes};
+use crate::keys::{Mods, key_to_bytes_with_mode};
 use crate::mouse::{self, Button, Kind, Report, Wheel};
 use crate::pacer::Pacer;
 use crate::runs::{CellView, Underline, bg_spans, text_segments};
@@ -17,14 +17,17 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, ShapedLine,
-    Size, StrikethroughStyle, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
-    fill, outline, point, px, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollWheelEvent, ShapedLine, Size, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, outline, point, px, size,
 };
 use nekoterm_core::shell_integration::WorkingDir;
+use nekoterm_core::shell_integration::marks::LineId;
+use nekoterm_core::terminal::graphics::Placement;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +36,10 @@ use unicode_width::UnicodeWidthChar;
 #[cfg(all(test, not(windows)))]
 mod copy_select_tests;
 mod find_ui;
+#[cfg(all(test, not(windows)))]
+mod osc_tests;
+#[cfg(all(test, not(windows)))]
+mod ux_tests;
 
 pub(crate) const PADDING: f32 = 4.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
@@ -45,6 +52,169 @@ pub const BLINK_HALF: std::time::Duration = std::time::Duration::from_millis(530
 /// long instead of spending that for ever. Typing or output starts it again.
 pub const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Visual bell flash duration.
+pub const BELL_FLASH_DURATION: std::time::Duration = std::time::Duration::from_millis(150);
+const ZOOM_PILL_DURATION: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Slim overlay scrollbar geometry constants (logical pixels).
+pub const SCROLLBAR_WIDTH: f32 = 6.0;
+pub const SCROLLBAR_MARGIN: f32 = 2.0;
+pub const SCROLLBAR_HIT_WIDTH: f32 = 14.0;
+pub const SCROLLBAR_MIN_THUMB: f32 = 20.0;
+const SCROLLBAR_RECENT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Generic `ui.*` key for the terminal bell setting.
+pub const BELL_KEY: &str = "ui.bell";
+
+/// What happens when the emulator emits `TermEvent::Bell`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BellMode {
+    Off,
+    #[default]
+    Visual,
+    Audible,
+}
+
+pub fn serialize_bell(mode: BellMode) -> &'static str {
+    match mode {
+        BellMode::Off => "off",
+        BellMode::Visual => "visual",
+        BellMode::Audible => "audible",
+    }
+}
+
+pub fn parse_bell(s: &str) -> BellMode {
+    match s {
+        "off" => BellMode::Off,
+        "audible" => BellMode::Audible,
+        _ => BellMode::Visual,
+    }
+}
+
+pub fn bell_chosen(s: &nekoterm_store::settings::AppSettings) -> BellMode {
+    s.extra
+        .get(BELL_KEY)
+        .and_then(|v| v.as_str())
+        .map_or(BellMode::Visual, parse_bell)
+}
+
+/// Overlay opacity (`0.0..=0.14`) for the visual bell flash at `elapsed` since the bell fired.
+pub fn visual_bell_alpha(elapsed: Option<std::time::Duration>) -> f32 {
+    let Some(elapsed) = elapsed else {
+        return 0.0;
+    };
+    if elapsed >= BELL_FLASH_DURATION {
+        0.0
+    } else {
+        0.14
+    }
+}
+
+/// Effective font size for a pane, combining its base size and ephemeral per-pane zoom delta.
+pub fn effective_font_size(base_size: f32, zoom_delta: f32) -> f32 {
+    let base = crate::appearance::clamp_font_size(base_size);
+    let delta = if zoom_delta.is_finite() {
+        zoom_delta
+    } else {
+        0.0
+    };
+    crate::appearance::clamp_font_size(base + delta)
+}
+
+const IS_MACOS: bool = cfg!(target_os = "macos");
+
+/// Whether the link-click/hover modifier (`Ctrl`, or `Cmd` on macOS) is held without `Alt` for a
+/// given OS flag.
+pub fn link_modifier_for_os(is_macos: bool, ctrl: bool, platform: bool, alt: bool) -> bool {
+    (ctrl || (is_macos && platform)) && !alt
+}
+
+/// Whether the link-click/hover modifier (`Ctrl`, or `Cmd` on macOS) is held without `Alt`.
+pub fn link_modifier_held(ctrl: bool, platform: bool, alt: bool) -> bool {
+    link_modifier_for_os(IS_MACOS, ctrl, platform, alt)
+}
+
+fn link_modifier_active(modifiers: &gpui::Modifiers) -> bool {
+    link_modifier_held(modifiers.control, modifiers.platform, modifiers.alt)
+}
+
+fn link_gesture_active(mode: TermMode, modifiers: &gpui::Modifiers) -> bool {
+    link_modifier_active(modifiers)
+        && (!mouse::reporting(mode, modifiers.shift) || (IS_MACOS && modifiers.platform))
+}
+
+/// Pure geometry of the terminal scrollback overlay thumb inside the viewport track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeometry {
+    pub thumb_top: f32,
+    pub thumb_height: f32,
+    pub track_height: f32,
+}
+
+/// Compute the scrollbar thumb position and size for a terminal with `history_size` scrollback
+/// lines. `display_offset == 0` sits at the bottom of the track; `history_size` sits at the top.
+pub fn scrollbar_geometry(
+    viewport_height: f32,
+    screen_lines: usize,
+    history_size: usize,
+    display_offset: usize,
+) -> Option<ScrollbarGeometry> {
+    if history_size == 0 || screen_lines == 0 || viewport_height <= 0.0 {
+        return None;
+    }
+    let track_height = (viewport_height - SCROLLBAR_MARGIN * 2.0).max(1.0);
+    let total = screen_lines.saturating_add(history_size);
+    let thumb_height = (track_height * (screen_lines as f32 / total as f32))
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(track_height);
+    let travel = (track_height - thumb_height).max(0.0);
+    let offset = display_offset.min(history_size);
+    let frac_from_top = 1.0 - (offset as f32 / history_size as f32);
+    let thumb_top = (frac_from_top * travel).clamp(0.0, travel);
+    Some(ScrollbarGeometry {
+        thumb_top,
+        thumb_height,
+        track_height,
+    })
+}
+
+/// Map a thumb top offset (in track coordinates `0..=travel`) back to a clamped `display_offset`.
+pub fn scrollbar_offset_for_thumb_top(
+    geom: ScrollbarGeometry,
+    history_size: usize,
+    thumb_top: f32,
+) -> usize {
+    if history_size == 0 {
+        return 0;
+    }
+    let travel = (geom.track_height - geom.thumb_height).max(0.0);
+    if travel <= 0.0 {
+        return 0;
+    }
+    let clamped_top = thumb_top.clamp(0.0, travel);
+    let frac_from_top = clamped_top / travel;
+    ((1.0 - frac_from_top) * history_size as f32)
+        .round()
+        .clamp(0.0, history_size as f32) as usize
+}
+
+/// Whether the slim overlay scrollbar should be shown.
+pub fn scrollbar_visible(
+    history_size: usize,
+    display_offset: usize,
+    hovered: bool,
+    dragging: bool,
+    recently_scrolled: bool,
+) -> bool {
+    history_size > 0 && (display_offset > 0 || hovered || dragging || recently_scrolled)
+}
+
+/// Whether the cursor should blink: requires the user's `cursor_blink` setting AND the
+/// emulator's resolved DECSCUSR / DEC private mode 12 blinking flag.
+pub fn cursor_blinking(setting_enabled: bool, emu_blinking: bool) -> bool {
+    setting_enabled && emu_blinking
+}
+
 /// Has the blink timer run long enough without activity to stop?
 pub fn blink_timed_out(since_activity: std::time::Duration) -> bool {
     since_activity >= BLINK_TIMEOUT
@@ -56,12 +226,26 @@ pub fn blink_timed_out(since_activity: std::time::Duration) -> bool {
 pub struct TermSettings {
     pub font: Font,
     pub font_size: f32,
+    /// Render programming font ligatures (`ui.font_ligatures`).
+    pub font_ligatures: bool,
     pub scrollback_lines: u32,
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
     /// What a right click does (`ui.right_click`).
     pub right_click: crate::term_menu::RightClick,
+    /// Render inline terminal graphics (`ui.terminal_graphics`).
+    pub terminal_graphics: bool,
+    /// Show sticky prompt header when scrolled inside a command block (`ui.sticky_prompt`).
+    pub sticky_prompt: bool,
+    /// OSC 52 clipboard write policy (`ui.osc52`).
+    pub osc52: crate::osc52::Osc52Mode,
+    /// Terminal notification policy (`ui.notifications`).
+    pub notifications: crate::notifications::NotifyMode,
+    /// What the terminal bell does (`ui.bell`).
+    pub bell: BellMode,
+    /// Detect in-band file transfer signatures (`ui.inband_transfers`).
+    pub inband_transfers: bool,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -70,22 +254,37 @@ pub struct TermSettings {
     pub bg_image: Option<crate::bg_image::Paint>,
     /// Minimum text contrast (0 = off); applied through the theme (`Theme::min_contrast`).
     pub min_contrast: f32,
+    /// Compiled keyword highlight and alert trigger rules (`ui.triggers`).
+    pub triggers: Arc<nekoterm_store::triggers::TriggerMatcher>,
+    /// Show live Linux server resource metrics in SSH panes (`ui.ssh_resource_bar`).
+    pub ssh_resource_bar: bool,
 }
 
 impl Default for TermSettings {
     fn default() -> Self {
+        let mut font = gpui::font("monospace");
+        font.features = crate::ligatures::font_features(false);
         TermSettings {
-            font: gpui::font("monospace"),
+            font,
             font_size: FONT_SIZE,
+            font_ligatures: false,
             scrollback_lines: crate::terminal::SCROLLBACK_LINES as u32,
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
             right_click: crate::term_menu::RightClick::Menu,
+            terminal_graphics: true,
+            sticky_prompt: true,
+            osc52: crate::osc52::Osc52Mode::Write,
+            notifications: crate::notifications::NotifyMode::Background,
+            bell: BellMode::Visual,
+            inband_transfers: true,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
             min_contrast: 0.0,
+            triggers: Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
+            ssh_resource_bar: false,
         }
     }
 }
@@ -101,6 +300,8 @@ impl TermSettings {
                 S::Beam => CursorShape::Beam,
                 S::Underline => CursorShape::Underline,
             },
+            cursor_blink: self.cursor_blink,
+            osc52: self.osc52,
         }
     }
 }
@@ -256,6 +457,10 @@ pub enum ViewEvent {
     },
     /// A right click that opens the terminal menu (the host draws it and runs the answer).
     ContextMenu(crate::term_menu::MenuRequest),
+    /// The user `Ctrl/Cmd+Click`ed an HTTP(S) link in the terminal (always confirmed first).
+    OpenLink(String),
+    /// The emulator emitted `TermEvent::Bell`.
+    Bell,
     /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
     /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
     Notice(String),
@@ -266,6 +471,15 @@ pub enum ViewEvent {
     Activity {
         bell: bool,
     },
+    /// An alert trigger rule with `notify = true` matched newly arriving output (rate-limited).
+    TriggerAlert(String),
+    /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) allowed by `ui.notifications`.
+    Notification {
+        title: String,
+        body: String,
+    },
+    /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
+    ScrollChanged,
 }
 
 /// Size of one cell in the terminal font.
@@ -367,6 +581,19 @@ pub fn status_line(end: &SessionEnd) -> String {
     }
 }
 
+/// Banner text shown on an ended local pane, naming the live `close_pane` binding if bound.
+pub fn ended_banner_text(end: &SessionEnd, close_key: Option<&str>) -> String {
+    match close_key {
+        Some(k) if !k.is_empty() => {
+            format!(
+                "{}  Press Enter to restart, {k} to close this pane.",
+                status_line(end)
+            )
+        }
+        _ => format!("{}  Press Enter to restart.", status_line(end)),
+    }
+}
+
 /// Precomputed background quad of a row.
 struct BgQuad {
     col: usize,
@@ -374,10 +601,11 @@ struct BgQuad {
     color: gpui::Hsla,
 }
 
-/// Cached shaped text of one row, valid while the row's generation is unchanged.
+/// Cached shaped text of one row, valid while the row's generation and trigger generation are unchanged.
 #[derive(Default)]
 struct RowShape {
     generation: u64,
+    triggers_gen: u64,
     bg: Vec<BgQuad>,
     segs: Vec<(usize, ShapedLine)>,
 }
@@ -396,11 +624,15 @@ struct CursorGlyph {
 struct Frame {
     snap: Snapshot,
     shapes: Vec<RowShape>,
-    gutter: Vec<(usize, bool)>,
+    gutter: Vec<crate::shell_state::GutterMark>,
     snap_gen: u64,
     snap_grid_gen: u64,
     sel_gen: u64,
     cursor_glyph: Option<CursorGlyph>,
+    gfx_gen: u64,
+    gfx_placements: Vec<(Placement, u32, u32)>,
+    image_cache: HashMap<u64, Arc<RenderImage>>,
+    stale_images: Vec<Arc<RenderImage>>,
 }
 
 /// How a local tab starts its shell: builds the spawn spec for a grid size, and optionally
@@ -522,6 +754,14 @@ impl ViewLifecycle {
         }
     }
 
+    fn selecting(&self) -> Option<&SelectGesture> {
+        match self {
+            ViewLifecycle::Running(s) => Some(&s.selecting),
+            ViewLifecycle::Ended(s) => Some(&s.selecting),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
     fn selecting_mut(&mut self) -> Option<&mut SelectGesture> {
         match self {
             ViewLifecycle::Running(s) => Some(&mut s.selecting),
@@ -543,16 +783,38 @@ pub struct TerminalView {
     lifecycle: ViewLifecycle,
     /// The find bar, while it is open (`find_ui`).
     find: Option<find_ui::FindBar>,
-    focus: FocusHandle,
+    /// In-band file transfer UI state (`inband_ui`).
+    pub(crate) inband: crate::inband_ui::InbandUi,
+    pub(crate) focus: FocusHandle,
     theme: Arc<Theme>,
     font: Font,
     font_size: f32,
-    settings: TermSettings,
+    /// Ephemeral per-pane zoom offset in points (never persisted to `AppSettings`).
+    zoom_delta: f32,
+    zoom_pill: Option<String>,
+    zoom_pill_task: Option<gpui::Task<()>>,
+    pub(crate) settings: TermSettings,
     metrics: Option<Metrics>,
     /// The area the grid is drawn in (window coordinates). Set by paint, and by
     /// the window for tabs that are not shown.
     bounds: Option<Bounds<Pixels>>,
     frame: Frame,
+    scrollbar_hover: bool,
+    /// Grab offset inside the scrollbar thumb (`ev.position.y - thumb_top`), while dragging.
+    scrollbar_drag: Option<f32>,
+    scrollbar_recent: bool,
+    scrollbar_recent_task: Option<gpui::Task<()>>,
+    hovered_link: Option<crate::term_menu::ResolvedLink>,
+    /// `shared.bytes` snapshot when `hovered_link` was computed so new output invalidates it even
+    /// if a paint runs before `on_wake`.
+    hovered_link_bytes: u64,
+    last_mouse_pos: Option<Point<Pixels>>,
+    last_bell_seq: u64,
+    bell_gen: u64,
+    bell_at: Option<Instant>,
+    bell_task: Option<gpui::Task<()>>,
+    last_audible_bell: Option<Instant>,
+    last_scroll_offset: usize,
     default_title: String,
     pub title: String,
     /// A local shell that Enter can start again after it ended.
@@ -563,7 +825,54 @@ pub struct TerminalView {
     visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
+    /// Cached sticky prompt state keyed by `(content_gen, sticky_prompt_enabled)`.
+    sticky_cache: Option<(u64, bool, Option<crate::shell_state::StickyPrompt>)>,
+    /// Bumped whenever `settings.triggers` changes so cached `RowShape` entries re-shape.
+    triggers_gen: u64,
+    /// Per-rule + cross-rule rate limiter for `TriggerAlert` notifications.
+    trigger_alerts: TriggerRateLimiter,
+    /// The OS window whose focus/activation subscriptions are currently registered.
+    bound_window: Option<gpui::WindowId>,
+    /// Restore keyboard focus to the terminal on the next render after closing Find without `&mut Window`.
+    find_restore_focus: bool,
     _subs: Vec<gpui::Subscription>,
+}
+
+const TRIGGER_ALERT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_TRIGGER_ALERTS_PER_WINDOW: usize = 4;
+
+#[derive(Default)]
+struct TriggerRateLimiter {
+    last_by_rule: std::collections::HashMap<String, Instant>,
+    burst: std::collections::VecDeque<Instant>,
+}
+
+impl TriggerRateLimiter {
+    fn allow(&mut self, rule_id: &str, now: Instant) -> bool {
+        while let Some(&front) = self.burst.front() {
+            if now.saturating_duration_since(front) >= TRIGGER_ALERT_COOLDOWN {
+                self.burst.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.burst.len() >= MAX_TRIGGER_ALERTS_PER_WINDOW {
+            return false;
+        }
+        if self.last_by_rule.len() > 64 {
+            self.last_by_rule
+                .retain(|_, at| now.saturating_duration_since(*at) < TRIGGER_ALERT_COOLDOWN);
+        }
+        let ok = self
+            .last_by_rule
+            .get(rule_id)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= TRIGGER_ALERT_COOLDOWN);
+        if ok {
+            self.last_by_rule.insert(rule_id.to_string(), now);
+            self.burst.push_back(now);
+        }
+        ok
+    }
 }
 
 impl EventEmitter<ViewEvent> for TerminalView {}
@@ -584,21 +893,43 @@ impl TerminalView {
     ) -> Self {
         TerminalView {
             font: settings.font.clone(),
-            font_size: settings.font_size,
+            font_size: effective_font_size(settings.font_size, 0.0),
+            zoom_delta: 0.0,
+            zoom_pill: None,
+            zoom_pill_task: None,
             settings,
             lifecycle: ViewLifecycle::Empty,
             find: None,
+            inband: crate::inband_ui::InbandUi::default(),
             focus: cx.focus_handle(),
             theme,
             metrics: None,
             bounds: None,
             frame: Frame::default(),
+            scrollbar_hover: false,
+            scrollbar_drag: None,
+            scrollbar_recent: false,
+            scrollbar_recent_task: None,
+            hovered_link: None,
+            hovered_link_bytes: 0,
+            last_mouse_pos: None,
+            last_bell_seq: 0,
+            bell_gen: 0,
+            bell_at: None,
+            bell_task: None,
+            last_audible_bell: None,
+            last_scroll_offset: 0,
             default_title: title.clone(),
             title,
             restartable,
             broadcast_active: false,
             visible: true,
             local_launch: None,
+            sticky_cache: None,
+            triggers_gen: 0,
+            trigger_alerts: TriggerRateLimiter::default(),
+            bound_window: None,
+            find_restore_focus: false,
             _subs: Vec::new(),
         }
     }
@@ -646,7 +977,18 @@ impl TerminalView {
         // The settings as they are when this session starts (`TermSettings::log`); opening the file
         // happens on the log's writer thread, so nothing here can wait on a disk.
         let log = self.settings.log.as_ref().map(|s| s.open());
-        Terminal::start_carrying(c, cols, rows, theme, emu, log, carry)
+        let (term, wake) = Terminal::start_carrying_with_graphics(
+            c,
+            cols,
+            rows,
+            theme,
+            emu,
+            log,
+            carry,
+            self.settings.terminal_graphics,
+        )?;
+        term.set_triggers(self.settings.triggers.clone());
+        Ok((term, wake))
     }
 
     /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
@@ -657,6 +999,18 @@ impl TerminalView {
             ViewLifecycle::Running(s) if self.session_live() => LogStatus::of(&s.terminal.shared),
             _ => LogStatus::Off,
         }
+    }
+
+    /// Current terminal grid dimensions `(cols, rows)`, if a terminal is attached.
+    pub fn grid_size(&self) -> Option<(u16, u16)> {
+        self.lifecycle.terminal().map(Terminal::size)
+    }
+
+    /// How many lines above the live bottom the viewport is currently scrolled (`0` at bottom).
+    pub fn scrollback_offset(&self) -> usize {
+        self.lifecycle
+            .terminal()
+            .map_or(0, |t| t.term.lock().grid().display_offset())
     }
 
     /// The session is attached and has not ended (the exit flag is set before the lifecycle moves
@@ -832,14 +1186,32 @@ impl TerminalView {
         }
         drop(term);
         if moved {
+            self.sync_scroll_event(cx);
             cx.notify();
         }
         moved
     }
 
+    /// Emit `ViewEvent::ScrollChanged` only when `scrollback_offset()` actually changed.
+    pub(super) fn sync_scroll_event(&mut self, cx: &mut Context<Self>) {
+        let offset = self.scrollback_offset();
+        if offset != self.last_scroll_offset {
+            self.last_scroll_offset = offset;
+            cx.emit(ViewEvent::ScrollChanged);
+        }
+    }
+
     /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
     /// something was copied; `None` when there is no such output.
     pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let (text, cut) = self.last_command_output()?;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        Some(cut)
+    }
+
+    /// Read the last finished command's output (if shell integration captured it) without touching
+    /// the clipboard.
+    pub fn last_command_output(&self) -> Option<(String, bool)> {
         let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
         let found = t
@@ -849,9 +1221,223 @@ impl TerminalView {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_output(&term);
         drop(term);
-        let (text, cut) = found.filter(|(s, _)| !s.is_empty())?;
+        found.filter(|(s, _)| !s.is_empty())
+    }
+
+    /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing.
+    /// Returns empty when no terminal exists or input is hidden (password prompt).
+    pub fn visible_context_text(&self, max_bytes: usize) -> String {
+        if self.input_hidden() {
+            return String::new();
+        }
+        let Some(t) = self.lifecycle.terminal() else {
+            return String::new();
+        };
+        let term = t.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let mut lines = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let p = grid_point(0, r, grid.display_offset());
+            if p.line < grid.topmost_line() || p.line > grid.bottommost_line() {
+                continue;
+            }
+            let mut line = String::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &grid[p.line][alacritty_terminal::index::Column(c)];
+                if !cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+                {
+                    line.push(cell.c);
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        drop(term);
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let joined = lines.join("\n");
+        if joined.len() <= max_bytes {
+            joined
+        } else {
+            let mut start = joined.len() - max_bytes;
+            while !joined.is_char_boundary(start) && start < joined.len() {
+                start += 1;
+            }
+            joined[start..].to_string()
+        }
+    }
+
+    /// Select the output of the finished command block whose prompt is at `prompt_line`.
+    pub fn select_block_output(&mut self, prompt_line: LineId, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.lifecycle.terminal() else {
+            return false;
+        };
+        let mut term = t.term.lock();
+        let span = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .block_output_at_prompt(&term, prompt_line);
+        let Some((start, end)) = span else {
+            return false;
+        };
+        let Some(sel) = crate::shell_state::block_selection(&term, start, end) else {
+            return false;
+        };
+        term.selection = Some(sel);
+        t.shared.bump_selection(&term);
+        drop(term);
+        cx.notify();
+        true
+    }
+
+    /// Copy the output of the finished command block whose prompt is at `prompt_line`.
+    pub fn copy_block_output(
+        &mut self,
+        prompt_line: LineId,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        let mut shell = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, end) = shell.block_output_at_prompt(&term, prompt_line)?;
+        let (text, cut) = shell.block_output_text(&term, start, end)?;
+        drop(shell);
+        drop(term);
+        if text.is_empty() {
+            return None;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         Some(cut)
+    }
+
+    /// Scroll so stable line `line_id` sits at the top of the viewport.
+    pub fn jump_to_line(&mut self, line_id: LineId, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.lifecycle.terminal() else {
+            return false;
+        };
+        let mut term = t.term.lock();
+        let moved = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jump_to_line(&mut term, line_id);
+        if moved {
+            t.shared.bump_scroll(&term);
+        }
+        drop(term);
+        if moved {
+            cx.notify();
+        }
+        moved
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.is_casting())
+    }
+
+    pub fn start_asciinema(&self, title: Option<&str>) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.start_asciinema(title))
+    }
+
+    pub fn stop_asciinema(&self) -> Option<Vec<u8>> {
+        self.lifecycle
+            .terminal()
+            .and_then(|t| t.shared.stop_asciinema())
+    }
+
+    pub fn discard_asciinema(&self) -> bool {
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.shared.discard_asciinema())
+    }
+
+    pub fn export_asciinema_snapshot(&self, title: Option<&str>) -> Option<Vec<u8>> {
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        Some(t.shared.export_asciinema_snapshot(&term, title))
+    }
+
+    fn current_sticky_prompt(&mut self) -> Option<crate::shell_state::StickyPrompt> {
+        if !self.settings.sticky_prompt {
+            return None;
+        }
+        let t = self.lifecycle.terminal()?;
+        let content_gen = t
+            .shared
+            .content_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some((cached_gen, cached_en, ref cached)) = self.sticky_cache
+            && cached_gen == content_gen
+            && cached_en
+        {
+            return cached.clone();
+        }
+        let meta = {
+            let term = t.term.lock();
+            crate::shell_state::GridMeta::from_term(&term)
+        };
+        let sticky = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sticky_prompt_for(meta, true);
+        self.sticky_cache = Some((content_gen, true, sticky.clone()));
+        sticky
+    }
+
+    fn block_at_pos(&self, pos: Point<Pixels>) -> Option<LineId> {
+        let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
+        let (_, row, _) = l.cell_at(pos);
+        let line_id = self.frame.snap.first_stable_row.saturating_add(row as i64);
+        let term = t.term.lock();
+        t.shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .block_at_line(&term, line_id)
+            .map(|(p, _, _)| p)
+    }
+
+    /// Drain cached and stale GPU `RenderImage` textures through `window.drop_image`.
+    pub fn drop_gpu_images(&mut self, window: &mut Window) {
+        for (_, img) in self.frame.image_cache.drain() {
+            let _ = window.drop_image(img);
+        }
+        for img in self.frame.stale_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
+        self.frame.gfx_gen = 0;
+    }
+
+    fn reset_frame(&mut self, window: Option<&mut Window>) {
+        if let Some(w) = window {
+            self.drop_gpu_images(w);
+            self.frame = Frame::default();
+        } else {
+            let stale: Vec<_> = self.frame.image_cache.drain().map(|(_, v)| v).collect();
+            let mut prev = std::mem::take(&mut self.frame.stale_images);
+            prev.extend(stale);
+            self.frame = Frame {
+                stale_images: prev,
+                ..Frame::default()
+            };
+        }
     }
 
     /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
@@ -883,15 +1469,16 @@ impl TerminalView {
     }
 
     fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
+        let detect = self.settings.inband_transfers;
         match &self.local_launch {
             Some(l) => {
-                let c = LocalSession::spawn_spec((l.spec)(cols, rows))?;
+                let c = LocalSession::spawn_spec_with((l.spec)(cols, rows), detect)?;
                 if let Some(p) = &l.post_input {
                     c.session.write(p.as_bytes());
                 }
                 Ok(c)
             }
-            None => LocalSession::spawn(cols, rows),
+            None => LocalSession::spawn_with(cols, rows, detect),
         }
     }
 
@@ -913,6 +1500,74 @@ impl TerminalView {
         view
     }
 
+    /// Effective font size currently used by this pane (base size plus ephemeral zoom delta).
+    pub fn effective_font_size(&self) -> f32 {
+        effective_font_size(self.settings.font_size, self.zoom_delta)
+    }
+
+    /// Ephemeral per-pane zoom delta in points (0.0 when unzoomed).
+    #[cfg(all(test, not(windows)))]
+    pub fn zoom_delta(&self) -> f32 {
+        self.zoom_delta
+    }
+
+    /// Change this pane's ephemeral font zoom (`Ctrl+` / `Ctrl-` / `Ctrl+0`) without mutating
+    /// global or profile `AppSettings`.
+    pub fn zoom(
+        &mut self,
+        change: crate::actions::FontChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::actions::FontChange;
+        let base = crate::appearance::clamp_font_size(self.settings.font_size);
+        let (target, new_delta) = match change {
+            FontChange::Increase => {
+                let next = crate::appearance::step_font_size(self.effective_font_size(), 1.0);
+                let delta = if (next - base).abs() < 0.01 {
+                    0.0
+                } else {
+                    next - base
+                };
+                (next, delta)
+            }
+            FontChange::Decrease => {
+                let next = crate::appearance::step_font_size(self.effective_font_size(), -1.0);
+                let delta = if (next - base).abs() < 0.01 {
+                    0.0
+                } else {
+                    next - base
+                };
+                (next, delta)
+            }
+            FontChange::Reset => (base, 0.0),
+        };
+        if (target - self.font_size).abs() > 0.001 || (new_delta - self.zoom_delta).abs() > 0.001 {
+            self.zoom_delta = new_delta;
+            self.font_size = target;
+            self.metrics = None;
+            self.ensure_metrics(window);
+            self.apply_size();
+            self.frame = Frame::default();
+            self.hovered_link = None;
+        }
+        let pill = if new_delta == 0.0 {
+            format!("{target:.0} px (default)")
+        } else {
+            format!("{target:.0} px")
+        };
+        self.zoom_pill = Some(pill);
+        self.zoom_pill_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ZOOM_PILL_DURATION).await;
+            let _ = this.update(cx, |v, cx| {
+                v.zoom_pill = None;
+                v.zoom_pill_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Change font, size, theme, scrollback, cursor and copy-on-select of a running view.
     pub fn apply(
         &mut self,
@@ -921,14 +1576,56 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let font_changed = settings.font != self.font || settings.font_size != self.font_size;
+        let new_base = crate::appearance::clamp_font_size(settings.font_size);
+        let new_effective = effective_font_size(new_base, self.zoom_delta);
+        self.zoom_delta = new_effective - new_base;
+        let font_changed = settings.font != self.font
+            || (new_effective - self.font_size).abs() > 0.001
+            || settings.font_ligatures != self.settings.font_ligatures;
         let theme_changed = *theme != *self.theme;
         let emu_changed = settings.emu() != self.settings.emu();
+        let prev_graphics = self.settings.terminal_graphics;
+        let triggers_changed = !Arc::ptr_eq(&self.settings.triggers, &settings.triggers);
+        let osc52_re_enabled = self.settings.osc52 == crate::osc52::Osc52Mode::Off
+            && settings.osc52 != crate::osc52::Osc52Mode::Off;
+        let notifs_re_enabled = self.settings.notifications
+            == crate::notifications::NotifyMode::Off
+            && settings.notifications != crate::notifications::NotifyMode::Off;
+        let inband_changed = settings.inband_transfers != self.settings.inband_transfers;
         self.font = settings.font.clone();
-        self.font_size = settings.font_size;
+        self.font_size = new_effective;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
         // how the *next* session of this view starts; the log of the running one is left alone.
         self.settings = settings.clone();
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.set_terminal_graphics(settings.terminal_graphics);
+        }
+        if prev_graphics && !settings.terminal_graphics {
+            self.drop_gpu_images(window);
+            self.frame.gfx_placements.clear();
+        }
+        if triggers_changed {
+            self.triggers_gen = self.triggers_gen.wrapping_add(1);
+            if let Some(t) = self.lifecycle.terminal() {
+                t.set_triggers(settings.triggers.clone());
+            }
+        }
+        if inband_changed {
+            self.sync_inband_detection(settings.inband_transfers);
+            if !settings.inband_transfers
+                && let Some(id) = self.inband.state.decline_offer()
+            {
+                let had_field_focus = self.inband_field_has_focus(window, cx);
+                self.inband.path_entry = None;
+                self.inband.cancel_picker();
+                if had_field_focus {
+                    window.focus(&self.focus);
+                }
+                if let Some(ctl) = self.inband_control() {
+                    ctl.decline(id, false);
+                }
+            }
+        }
         if theme_changed {
             self.theme = theme.clone();
             if let Some(t) = self.lifecycle.terminal() {
@@ -938,14 +1635,23 @@ impl TerminalView {
         if emu_changed && let Some(t) = self.lifecycle.terminal() {
             t.set_options(settings.emu());
         }
+        if let Some(t) = self.lifecycle.terminal() {
+            if osc52_re_enabled {
+                let _ = t.shared.take_clipboard();
+            }
+            if notifs_re_enabled {
+                let _ = t.shared.take_notifications();
+            }
+        }
         if font_changed {
             self.metrics = None;
             self.ensure_metrics(window);
             self.apply_size();
+            self.hovered_link = None;
         }
         if font_changed || theme_changed {
             // Colours and glyph shapes are resolved when a row is snapshotted: start over.
-            self.frame = Frame::default();
+            self.reset_frame(Some(window));
         }
         if let Some(s) = self.lifecycle.running_mut() {
             s.blink_restart = true;
@@ -985,12 +1691,17 @@ impl TerminalView {
         }
     }
 
+    fn blink_enabled_now(&self) -> bool {
+        let emu = self.frame.snap.cursor.is_some_and(|c| c.blinking);
+        cursor_blinking(self.settings.cursor_blink, emu)
+    }
+
     /// Start or stop the blink timer to match [`blink_wanted`]. Called on focus and window
     /// activation changes, on settings changes and after every paint (which knows whether
     /// the cursor is visible).
     fn sync_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = blink_wanted(
-            self.settings.cursor_blink,
+            self.blink_enabled_now(),
             self.focus.is_focused(window),
             window.is_window_active(),
             self.frame.snap.cursor.is_some(),
@@ -1022,7 +1733,7 @@ impl TerminalView {
                 let go = this
                     .update_in(cx, |v, window, cx| {
                         let still = blink_wanted(
-                            v.settings.cursor_blink,
+                            v.blink_enabled_now(),
                             v.focus.is_focused(window),
                             window.is_window_active(),
                             v.frame.snap.cursor.is_some(),
@@ -1064,6 +1775,7 @@ impl TerminalView {
         match started {
             Ok((terminal, mut wake_rx)) => {
                 let shared = terminal.shared.clone();
+                self.last_bell_seq = shared.bell_seq.load(std::sync::atomic::Ordering::SeqCst);
                 let is_local = terminal.session.local_pid().is_some();
                 let pacer = std::rc::Rc::new(std::cell::RefCell::new(Pacer::new()));
                 let task_pacer = pacer.clone();
@@ -1105,6 +1817,7 @@ impl TerminalView {
                     blink_restart: false,
                     blink_expired: false,
                 }));
+                self.sync_inband_detection(self.settings.inband_transfers);
                 if is_local {
                     self.check_shell_dir(cx);
                 }
@@ -1152,9 +1865,15 @@ impl TerminalView {
     /// Measure the cell size now if it has not been done yet.
     pub fn ensure_metrics(&mut self, window: &Window) -> Metrics {
         let (font, size) = (&self.font, self.font_size);
-        *self
+        let m = *self
             .metrics
-            .get_or_insert_with(|| Metrics::measure(window, font, size))
+            .get_or_insert_with(|| Metrics::measure(window, font, size));
+        if let Some(t) = self.lifecycle.terminal() {
+            let cw = f32::from(m.cw).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            let lh = f32::from(m.lh).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            t.shared.set_cell_px(cw, lh);
+        }
+        m
     }
 
     /// The area the view occupies changed (painted, or the window was resized
@@ -1172,6 +1891,16 @@ impl TerminalView {
         self.set_bounds(Bounds::new(origin, size), window);
     }
 
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn bound_window_for_test(&self) -> Option<gpui::WindowId> {
+        self.bound_window
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn find_open_for_test(&self) -> bool {
+        self.find.is_some()
+    }
+
     fn apply_size(&mut self) {
         let Some(l) = self.layout() else { return };
         let mut resized = false;
@@ -1180,15 +1909,30 @@ impl TerminalView {
             t.resize(l.cols as u16, l.rows as u16);
             resized = t.size() != before;
         }
-        // Lines were reflowed: the matches have new places.
+        // Lines were reflowed: the matches and hovered link have new places.
         if resized {
             self.find_mark_stale();
+            self.hovered_link = None;
         }
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
+        self.hovered_link = None;
         use std::sync::atomic::Ordering::SeqCst;
-        let (title_changed, output, bell, shell_check, fresh_notices, exited, stream_dirty) = {
+        let (
+            title_changed,
+            output,
+            bell,
+            bell_seq,
+            shell_check,
+            fresh_notices,
+            fresh_alerts,
+            fresh_clipboard,
+            fresh_notifs,
+            inband_items,
+            exited,
+            stream_dirty,
+        ) = {
             let Some(s) = self.lifecycle.running_mut() else {
                 return;
             };
@@ -1210,6 +1954,7 @@ impl TerminalView {
                 .then(|| t.shared.title());
             let output = t.shared.activity.swap(false, SeqCst);
             let bell = t.shared.bell.swap(false, SeqCst);
+            let bell_seq = t.shared.bell_seq.load(SeqCst);
             let shell_check = t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some();
             let stream_dirty = t.shared.stream_dirty.load(SeqCst);
             // One place drains the queue, for every kind of tab; the host decides where it shows.
@@ -1220,16 +1965,45 @@ impl TerminalView {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            let fresh_alerts = std::mem::take(
+                &mut *t
+                    .shared
+                    .trigger_alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let fresh_clipboard = t.shared.take_clipboard();
+            let fresh_notifs = t.shared.take_notifications();
+            let inband_items: Vec<_> = t
+                .shared
+                .inband_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
             (
                 title_changed,
                 output,
                 bell,
+                bell_seq,
                 shell_check,
                 fresh_notices,
+                fresh_alerts,
+                fresh_clipboard,
+                fresh_notifs,
+                inband_items,
                 exited,
                 stream_dirty,
             )
         };
+        if !fresh_alerts.is_empty() {
+            let now = Instant::now();
+            for alert in fresh_alerts {
+                if self.trigger_alerts.allow(&alert.rule_id, now) {
+                    cx.emit(ViewEvent::TriggerAlert(alert.rule_name));
+                }
+            }
+        }
         if let Some(title) = title_changed {
             self.title = resolve_title(title, &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
@@ -1276,12 +2050,35 @@ impl TerminalView {
         for n in fresh_notices {
             cx.emit(ViewEvent::Notice(n));
         }
+        // Drain pending OSC 52 clipboard write (always drain so an Off->Write toggle never fires
+        // stale clipboard text later).
+        if let Some(text) = fresh_clipboard
+            && self.settings.osc52 == crate::osc52::Osc52Mode::Write
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        // Drain pending rate-limited terminal notifications and emit when enabled.
+        if self.settings.notifications != crate::notifications::NotifyMode::Off {
+            for n in fresh_notifs {
+                cx.emit(ViewEvent::Notification {
+                    title: n.title,
+                    body: n.body,
+                });
+            }
+        }
+        for item in inband_items {
+            match item {
+                crate::terminal::SharedInband::Msg(msg) => self.handle_inband_msg(msg, cx),
+                crate::terminal::SharedInband::Ask(req) => self.handle_inband_ask(req, cx),
+            }
+        }
         if exited {
             // Transition Running -> Ended once: drops live timers, wake task, IME preedit, and
             // mouse-reporting state automatically while preserving the terminal buffer for copy.
             if let ViewLifecycle::Running(s) =
                 std::mem::replace(&mut self.lifecycle, ViewLifecycle::Empty)
             {
+                s.terminal.shared.skip_pending_inband_asks();
                 let end = s
                     .terminal
                     .shared
@@ -1297,6 +2094,7 @@ impl TerminalView {
                     scroll_acc: 0.0,
                     selecting: SelectGesture::default(),
                 }));
+                self.on_inband_session_ended(cx);
                 cx.emit(ViewEvent::Ended(end));
             }
         }
@@ -1311,20 +2109,75 @@ impl TerminalView {
             self.find_follow_output(cx);
         }
         if decision.notify || exited {
+            self.sync_scroll_event(cx);
             cx.notify();
+        }
+        if bell_seq != self.last_bell_seq {
+            self.last_bell_seq = bell_seq;
+            self.on_bell(cx);
         }
     }
 
+    fn on_bell(&mut self, cx: &mut Context<Self>) {
+        match self.settings.bell {
+            BellMode::Off => {}
+            BellMode::Visual => {
+                self.bell_gen = self.bell_gen.wrapping_add(1);
+                let bell_gen = self.bell_gen;
+                self.bell_at = Some(Instant::now());
+                self.bell_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(BELL_FLASH_DURATION).await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.bell_gen == bell_gen {
+                            v.bell_at = None;
+                            v.bell_task = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            BellMode::Audible => {
+                let now = Instant::now();
+                let due = self
+                    .last_audible_bell
+                    .is_none_or(|prev| now.duration_since(prev) >= BELL_FLASH_DURATION);
+                if due {
+                    self.last_audible_bell = Some(now);
+                    crate::bell::ring();
+                }
+            }
+        }
+        cx.emit(ViewEvent::Bell);
+    }
+
     /// Start the shell again in this tab (local tabs whose shell ended).
-    fn restart(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
         if !self.restartable {
             return;
         }
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.skip_pending_inband_asks();
+        }
+        if let Some(id) = self.inband.state.begin_cancel()
+            && let Some(ctl) = self.inband_control()
+        {
+            ctl.cancel(id);
+        }
+        self.inband.reset_for_restart();
         let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
         // tasks, selection/mouse/scroll/IME state) by construction.
         self.lifecycle = ViewLifecycle::Empty;
-        self.frame = Frame::default();
+        self.reset_frame(None);
+        self.sticky_cache = None;
+        self.scrollbar_drag = None;
+        self.scrollbar_hover = false;
+        self.scrollbar_recent = false;
+        self.scrollbar_recent_task = None;
+        self.hovered_link = None;
+        self.bell_gen = self.bell_gen.wrapping_add(1);
+        self.bell_at = None;
+        self.bell_task = None;
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
         let started = match self.spawn_local(cols, rows) {
@@ -1334,6 +2187,7 @@ impl TerminalView {
         self.install(started, cx);
         // A new shell: what the bar found belongs to the old one.
         self.find_mark_stale();
+        self.sync_scroll_event(cx);
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
     }
@@ -1343,6 +2197,7 @@ impl TerminalView {
             ctrl: ks.modifiers.control,
             alt: ks.modifiers.alt,
             shift: ks.modifiers.shift,
+            super_key: false,
         }
     }
 
@@ -1360,13 +2215,18 @@ impl TerminalView {
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
             t.shared.bump_scroll(&term);
+            drop(term);
+            self.sync_scroll_event(cx);
             cx.notify();
         }
     }
 
     /// Text the user committed (IME, dead keys): to the shell, like typing it.
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() || !self.session_live() || !crate::ui::focus::terminal_accepts_input(cx)
+        if text.is_empty()
+            || !self.session_live()
+            || self.inband_blocks_input()
+            || !crate::ui::focus::terminal_accepts_input(cx)
         {
             return;
         }
@@ -1417,14 +2277,20 @@ impl TerminalView {
         }
         let mut term = t.term.lock();
         let mut changed = false;
+        let mut scrolled = false;
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
             t.shared.bump_scroll(&term);
+            scrolled = true;
             changed = true;
         }
         if term.selection.take().is_some() {
             t.shared.bump_selection(&term);
             changed = true;
+        }
+        drop(term);
+        if scrolled {
+            self.sync_scroll_event(cx);
         }
         if changed {
             cx.notify();
@@ -1452,13 +2318,7 @@ impl TerminalView {
             return false;
         };
         let t = &s.terminal;
-        let Some(bytes) = key_to_bytes(
-            key,
-            key_char,
-            m,
-            mode.contains(TermMode::APP_CURSOR),
-            mode.contains(TermMode::APP_KEYPAD),
-        ) else {
+        let Some(bytes) = key_to_bytes_with_mode(key, key_char, m, mode) else {
             return false;
         };
         t.type_input(&bytes);
@@ -1469,7 +2329,7 @@ impl TerminalView {
     /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
     /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
     pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         match typed {
@@ -1488,7 +2348,7 @@ impl TerminalView {
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_input() {
             return false;
         }
         let Some(s) = self.lifecycle.running() else {
@@ -1502,7 +2362,7 @@ impl TerminalView {
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
     /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
     pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         self.paste_text(&quick_text_bytes(text), cx);
@@ -1517,8 +2377,39 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_input(cx) {
             return;
         }
-        // A key that bubbles up from the find field is the field's (or the bar's), never the shell's.
-        if self.find_has_focus(w, cx) {
+        // A key that bubbles up from the find field or an in-band path field belongs to that field.
+        if self.find_has_focus(w, cx) || self.inband_field_has_focus(w, cx) {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = Self::mods(ks);
+        let plain_esc =
+            ks.key == "escape" && !m.ctrl && !m.alt && !m.shift && !ks.modifiers.platform;
+        // While an in-band transfer or manual picker is active, terminal keyboard input is gated:
+        // Esc closes the picker or cancels the transfer so no keystroke can leak into the session.
+        if self.inband_blocks_input() {
+            if plain_esc {
+                match self.inband_phase() {
+                    crate::inband_ui::InbandPhase::ManualPicker(_) => {
+                        self.close_inband_picker(w, cx);
+                    }
+                    crate::inband_ui::InbandPhase::Transferring(_) => {
+                        self.cancel_inband(cx);
+                    }
+                    _ => {}
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if plain_esc
+            && matches!(
+                self.inband_phase(),
+                crate::inband_ui::InbandPhase::Offered(_)
+            )
+        {
+            self.decline_inband(cx);
+            cx.stop_propagation();
             return;
         }
         if let Some(s) = self.lifecycle.running_mut() {
@@ -1529,9 +2420,25 @@ impl TerminalView {
             }
             s.pacer.borrow_mut().on_input();
         }
-        let ks = &ev.keystroke;
-        let m = Self::mods(ks);
         if ks.modifiers.platform {
+            #[cfg(target_os = "macos")]
+            if !self.lifecycle.is_ended() && !m.ctrl && !m.alt && !m.shift {
+                match ks.key.as_str() {
+                    "c" => {
+                        self.copy(cx);
+                        cx.stop_propagation();
+                    }
+                    "v" => {
+                        self.paste(cx);
+                        cx.stop_propagation();
+                    }
+                    "a" => {
+                        self.select_all(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         if self.lifecycle.is_ended() {
@@ -1559,6 +2466,9 @@ impl TerminalView {
                 let mut term = t.term.lock();
                 term.scroll_display(s);
                 t.shared.bump_scroll(&term);
+                self.hovered_link = None;
+                drop(term);
+                self.sync_scroll_event(cx);
                 cx.notify();
                 return;
             }
@@ -1635,30 +2545,165 @@ impl TerminalView {
         self.paste(cx);
     }
 
-    /// The web link in the cell at `pos` (the word there, on that row), if it is one.
-    fn url_at(&self, pos: Point<Pixels>) -> Option<String> {
+    /// Resolve an OSC 8 hyperlink or (possibly soft-wrapped) plain HTTP(S) URL at `pos`, reading
+    /// `±MAX_WRAP_ROWS` from `term.grid()` so links crossing viewport edges still resolve their
+    /// full `href`, while projecting `spans` back onto visible viewport rows `0..screen_lines`.
+    fn link_at_grid(&self, pos: Point<Pixels>) -> Option<crate::term_menu::ResolvedLink> {
+        let bounds = self.bounds?;
+        if !bounds.contains(&pos) {
+            return None;
+        }
         let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
         let (col, row, _) = l.cell_at(pos);
         let term = t.term.lock();
         let grid = term.grid();
-        let p = grid_point(0, row, grid.display_offset());
+        let display_offset = grid.display_offset();
+        let screen_lines = grid.screen_lines();
+        let p = grid_point(0, row, display_offset);
         if p.line < grid.topmost_line() || p.line > grid.bottommost_line() {
             return None;
         }
-        let cells: Vec<char> = (0..grid.columns())
-            .map(|c| {
-                let cell = &grid[p.line][alacritty_terminal::index::Column(c)];
+        let max_wrap = crate::term_menu::MAX_WRAP_ROWS as i32;
+        let min_line =
+            alacritty_terminal::index::Line((p.line.0 - max_wrap).max(grid.topmost_line().0));
+        let max_line =
+            alacritty_terminal::index::Line((p.line.0 + max_wrap).min(grid.bottommost_line().0));
+        let grid_cols = grid.columns();
+        let mut rows = Vec::with_capacity((max_line.0 - min_line.0 + 1) as usize);
+        let mut target_row_idx = 0usize;
+        for line_idx in min_line.0..=max_line.0 {
+            let line = alacritty_terminal::index::Line(line_idx);
+            if line == p.line {
+                target_row_idx = rows.len();
+            }
+            let src = &grid[line];
+            let wrapped = grid_cols > 0
+                && src[alacritty_terminal::index::Column(grid_cols - 1)]
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
+            let mut chars = Vec::with_capacity(grid_cols);
+            let mut links = Vec::with_capacity(grid_cols);
+            for c in 0..grid_cols {
+                let cell = &src[alacritty_terminal::index::Column(c)];
                 if cell
                     .flags
                     .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
                 {
-                    '\0'
+                    chars.push('\0');
                 } else {
-                    cell.c
+                    chars.push(cell.c);
+                }
+                links.push(cell.hyperlink().map(|h| h.uri().to_string()));
+            }
+            rows.push(GridLinkRow {
+                chars,
+                links,
+                wrapped,
+            });
+        }
+        let mut resolved = crate::term_menu::link_at(&rows, target_row_idx, col)?;
+        resolved.spans = resolved
+            .spans
+            .into_iter()
+            .filter_map(|(r_idx, cols)| {
+                let line_idx = min_line.0 + r_idx as i32;
+                let vp_row = line_idx + display_offset as i32;
+                if vp_row >= 0 && (vp_row as usize) < screen_lines {
+                    Some((vp_row as usize, cols))
+                } else {
+                    None
                 }
             })
             .collect();
-        crate::term_menu::url_in_row(&cells, col)
+        (!resolved.spans.is_empty()).then_some(resolved)
+    }
+
+    /// The web link in the cell at `pos` (OSC 8 hyperlink or plain/wrapped HTTP(S) URL), if valid.
+    fn url_at(&self, pos: Point<Pixels>) -> Option<String> {
+        self.link_at_grid(pos).map(|r| r.link.href)
+    }
+
+    fn scrollbar_state(&self) -> Option<(Bounds<Pixels>, usize, ScrollbarGeometry)> {
+        let bounds = self.bounds?;
+        let history = self.frame.snap.history_size;
+        let screen_lines = self.frame.snap.rows.len();
+        let geom = scrollbar_geometry(
+            f32::from(bounds.size.height),
+            screen_lines,
+            history,
+            self.frame.snap.display_offset,
+        )?;
+        Some((bounds, history, geom))
+    }
+
+    fn mark_scrolled_recently(&mut self, cx: &mut Context<Self>) {
+        self.scrollbar_recent = true;
+        self.scrollbar_recent_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SCROLLBAR_RECENT_WINDOW)
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.scrollbar_recent = false;
+                v.scrollbar_recent_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Jump scrollback to `target_offset` lines above the live bottom (clamped to `0..=history_size`).
+    pub fn scroll_to_offset(&mut self, target_offset: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
+        let mut term = t.term.lock();
+        let history = term.grid().history_size();
+        let target = target_offset.min(history);
+        let cur = term.grid().display_offset();
+        if target != cur {
+            if target == 0 {
+                term.scroll_display(Scroll::Bottom);
+            } else if target == history {
+                term.scroll_display(Scroll::Top);
+            } else {
+                let delta = (target as isize - cur as isize)
+                    .clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+                term.scroll_display(Scroll::Delta(delta));
+            }
+            t.shared.bump_scroll(&term);
+        }
+        drop(term);
+        self.hovered_link = None;
+        if history > 0 {
+            self.mark_scrolled_recently(cx);
+        }
+        self.sync_scroll_event(cx);
+        cx.notify();
+    }
+
+    fn update_hovered_link(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        modifiers: &gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.mode();
+        let selecting_open = self.lifecycle.selecting().is_some_and(|s| s.open);
+        let next = if link_gesture_active(mode, modifiers)
+            && self.scrollbar_drag.is_none()
+            && !selecting_open
+            && let Some(pos) = pos
+        {
+            self.link_at_grid(pos)
+        } else {
+            None
+        };
+        if next != self.hovered_link {
+            self.hovered_link_bytes = self.lifecycle.terminal().map_or(0, |t| {
+                t.shared.bytes.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            self.hovered_link = next;
+            cx.notify();
+        }
     }
 
     /// A right click that the program does not get: the menu, a copy or a paste (the setting).
@@ -1672,10 +2717,16 @@ impl TerminalView {
                     .as_deref()
                     .and_then(as_http_url)
                     .or_else(|| self.url_at(ev.position).filter(|_| selection.is_none()));
+                let block_prompt_line = if selection.is_none() {
+                    self.block_at_pos(ev.position)
+                } else {
+                    None
+                };
                 cx.emit(ViewEvent::ContextMenu(MenuRequest {
                     at: ev.position,
                     selection,
                     url,
+                    block_prompt_line,
                 }));
             }
             Decision::CopyAndClear => {
@@ -1687,7 +2738,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_input() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -1700,6 +2751,9 @@ impl TerminalView {
 
     /// Send one mouse report to the application. Returns whether anything was sent.
     fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
+        if self.inband_blocks_input() {
+            return false;
+        }
         let Some(l) = self.layout() else {
             return false;
         };
@@ -1741,6 +2795,9 @@ impl TerminalView {
         if n == 0.0 {
             return;
         }
+        if self.hovered_link.take().is_some() {
+            cx.notify();
+        }
         let count = n.abs() as usize;
         let up = n > 0.0;
         let mode = self.mode();
@@ -1752,7 +2809,9 @@ impl TerminalView {
                 }
             }
             Wheel::Arrows { app_cursor } => {
-                if let Some(s) = self.lifecycle.running() {
+                if !self.inband_blocks_input()
+                    && let Some(s) = self.lifecycle.running()
+                {
                     let seq = mouse::wheel_arrow(up, app_cursor);
                     for _ in 0..count {
                         s.terminal.session.write(seq);
@@ -1764,6 +2823,12 @@ impl TerminalView {
                     let mut term = t.term.lock();
                     term.scroll_display(Scroll::Delta(n as i32));
                     t.shared.bump_scroll(&term);
+                    let has_history = term.grid().history_size() > 0;
+                    drop(term);
+                    if has_history {
+                        self.mark_scrolled_recently(cx);
+                    }
+                    self.sync_scroll_event(cx);
                     cx.notify();
                 }
             }
@@ -1779,6 +2844,52 @@ impl TerminalView {
         }
     }
 
+    fn in_scrollbar_hit_strip(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+        pos.x >= bounds.right() - px(SCROLLBAR_HIT_WIDTH)
+            && pos.x <= bounds.right()
+            && pos.y >= bounds.top()
+            && pos.y <= bounds.bottom()
+    }
+
+    fn on_mouse_leave(&mut self, cx: &mut Context<Self>) {
+        let changed = self.last_mouse_pos.take().is_some()
+            | std::mem::take(&mut self.scrollbar_hover)
+            | self.hovered_link.take().is_some();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn clear_pointer_state(&mut self, cx: &mut Context<Self>) {
+        let changed = self.scrollbar_drag.take().is_some()
+            | std::mem::take(&mut self.scrollbar_hover)
+            | self.hovered_link.take().is_some()
+            | self.last_mouse_pos.take().is_some();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn drag_scrollbar(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some(grab) = self.scrollbar_drag else {
+            return false;
+        };
+        if ev.pressed_button == Some(MouseButton::Left)
+            && let Some((bounds, history, geom)) = self.scrollbar_state()
+        {
+            let track_y = f32::from(ev.position.y - bounds.top()) - SCROLLBAR_MARGIN;
+            let travel = (geom.track_height - geom.thumb_height).max(0.0);
+            let new_top = (track_y - grab).clamp(0.0, travel);
+            let target = scrollbar_offset_for_thumb_top(geom, history, new_top);
+            self.scroll_to_offset(target, cx);
+            true
+        } else {
+            self.scrollbar_drag = None;
+            cx.notify();
+            false
+        }
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
@@ -1786,6 +2897,48 @@ impl TerminalView {
         // A click on the terminal: the user's own, within-layer focus move (ui/focus.rs rule 2).
         window.focus(&self.focus);
         let mode = self.mode();
+        let link_mod = link_modifier_active(&ev.modifiers);
+        let reporting_live = self.lifecycle.running().is_some()
+            && mouse::reporting(mode, ev.modifiers.shift)
+            && self.frame.snap.display_offset == 0;
+        if ev.button == MouseButton::Left
+            && ev.click_count == 1
+            && !link_mod
+            && !reporting_live
+            && let Some((bounds, history, geom)) = self.scrollbar_state()
+            && scrollbar_visible(
+                history,
+                self.frame.snap.display_offset,
+                self.scrollbar_hover,
+                self.scrollbar_drag.is_some(),
+                self.scrollbar_recent,
+            )
+            && Self::in_scrollbar_hit_strip(bounds, ev.position)
+        {
+            let track_y = f32::from(ev.position.y - bounds.top()) - SCROLLBAR_MARGIN;
+            if track_y >= geom.thumb_top && track_y <= geom.thumb_top + geom.thumb_height {
+                self.scrollbar_drag = Some(track_y - geom.thumb_top);
+            } else {
+                let grab = geom.thumb_height / 2.0;
+                let travel = (geom.track_height - geom.thumb_height).max(0.0);
+                let new_top = (track_y - grab).clamp(0.0, travel);
+                let target = scrollbar_offset_for_thumb_top(geom, history, new_top);
+                self.scrollbar_drag = Some(grab);
+                self.scroll_to_offset(target, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if ev.button == MouseButton::Left
+            && ev.click_count == 1
+            && link_gesture_active(mode, &ev.modifiers)
+            && let Some(resolved) = self.link_at_grid(ev.position)
+        {
+            self.hovered_link = None;
+            cx.notify();
+            cx.emit(ViewEvent::OpenLink(resolved.link.href));
+            return;
+        }
         if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
             if let Some(b) = Self::report_button(ev.button)
                 && self.send_report(Kind::Press(b), ev.position, &ev.modifiers)
@@ -1806,6 +2959,25 @@ impl TerminalView {
         let Some(l) = self.layout() else {
             return;
         };
+        if let Some(b) = self.bounds
+            && ev.position.x <= b.origin.x + px(PADDING + 1.0)
+        {
+            let (_, row, _) = l.cell_at(ev.position);
+            if let Some(prompt_line) = self
+                .frame
+                .gutter
+                .iter()
+                .find(|g| g.row == row && g.finished)
+                .map(|g| g.prompt_line)
+                && self.select_block_output(prompt_line, cx)
+            {
+                if ev.click_count >= 2 || self.settings.copy_on_select {
+                    let _ = self.copy_block_output(prompt_line, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         let Some(t) = self.lifecycle.terminal() else {
             return;
         };
@@ -1822,14 +2994,32 @@ impl TerminalView {
         if let Some(sel) = self.lifecycle.selecting_mut() {
             sel.press();
         }
+        self.hovered_link = None;
         cx.notify();
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.last_mouse_pos = Some(ev.position);
+        if self.drag_scrollbar(ev, cx) {
+            return;
+        }
         let mode = self.mode();
-        if let Some(s) = self.lifecycle.running()
+        let reporting_live = self.lifecycle.running().is_some()
             && mouse::reporting(mode, ev.modifiers.shift)
-        {
+            && self.frame.snap.display_offset == 0;
+        let new_hover = !reporting_live
+            && self.bounds.is_some_and(|b| {
+                self.frame.snap.history_size > 0 && Self::in_scrollbar_hit_strip(b, ev.position)
+            });
+        if new_hover != self.scrollbar_hover {
+            self.scrollbar_hover = new_hover;
+            cx.notify();
+        }
+        if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
+            self.update_hovered_link(Some(ev.position), &ev.modifiers, cx);
+            let Some(s) = self.lifecycle.running() else {
+                return;
+            };
             let Some(l) = self.layout() else { return };
             let (col, row, _) = l.cell_at(ev.position);
             if s.last_cell == Some((col, row)) {
@@ -1849,6 +3039,7 @@ impl TerminalView {
             .selecting_mut()
             .is_some_and(|sel| sel.moved(ev.pressed_button == Some(MouseButton::Left)))
         {
+            self.update_hovered_link(Some(ev.position), &ev.modifiers, cx);
             return;
         }
         let (Some(l), Some(t)) = (self.layout(), self.lifecycle.terminal()) else {
@@ -1863,7 +3054,20 @@ impl TerminalView {
         }
     }
 
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &gpui::ModifiersChangedEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_hovered_link(self.last_mouse_pos, &ev.modifiers, cx);
+    }
+
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if ev.button == MouseButton::Left && self.scrollbar_drag.take().is_some() {
+            cx.notify();
+            return;
+        }
         // Release goes to the application whenever it saw the press, even if Shift changed since.
         if let Some(b) = Self::report_button(ev.button)
             && self
@@ -1907,6 +3111,37 @@ impl TerminalView {
         if copy {
             self.copy(cx);
         }
+    }
+}
+
+struct GridLinkRow {
+    chars: Vec<char>,
+    links: Vec<Option<String>>,
+    wrapped: bool,
+}
+
+impl crate::term_menu::LinkRowSource for GridLinkRow {
+    fn cols(&self) -> usize {
+        self.chars.len()
+    }
+
+    fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    fn cell_char(&self, col: usize) -> char {
+        self.chars.get(col).copied().unwrap_or(' ')
+    }
+
+    fn cell_hyperlink(&self, col: usize) -> Option<&str> {
+        let own = self.links.get(col).and_then(|s| s.as_deref());
+        if own.is_some() {
+            return own;
+        }
+        if self.chars.get(col) == Some(&'\0') && col > 0 {
+            return self.links.get(col - 1).and_then(|s| s.as_deref());
+        }
+        None
     }
 }
 
@@ -2076,8 +3311,10 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = (!new_text.is_empty() && crate::ui::focus::terminal_accepts_input(cx))
-            .then(|| new_text.to_string());
+        let marked = (!new_text.is_empty()
+            && !self.inband_blocks_input()
+            && crate::ui::focus::terminal_accepts_input(cx))
+        .then(|| new_text.to_string());
         if let Some(s) = self.lifecycle.running_mut() {
             s.marked = marked;
         }
@@ -2115,7 +3352,14 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self._subs.is_empty() {
+        if self.find_restore_focus {
+            self.find_restore_focus = false;
+            window.focus(&self.focus);
+        }
+        let wid = window.window_handle().window_id();
+        if self.bound_window != Some(wid) {
+            self.bound_window = Some(wid);
+            self._subs.clear();
             let focus = self.focus.clone();
             self._subs
                 .push(cx.on_focus_in(&focus, window, |v, window, cx| v.sync_blink(window, cx)));
@@ -2126,11 +3370,28 @@ impl Render for TerminalView {
                     if let Some(sel) = v.lifecycle.selecting_mut() {
                         sel.focus_lost();
                     }
+                    v.clear_pointer_state(cx);
                     v.sync_blink(window, cx)
                 }));
-            self._subs.push(
-                cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
-            );
+            self._subs
+                .push(cx.observe_window_activation(window, |v, window, cx| {
+                    if !window.is_window_active() {
+                        if let Some(sel) = v.lifecycle.selecting_mut() {
+                            sel.focus_lost();
+                        }
+                        v.clear_pointer_state(cx);
+                    }
+                    v.sync_blink(window, cx)
+                }));
+            if let Some(s) = self.lifecycle.running_mut() {
+                // Cancel any blink timer bound to the previous window so it restarts on this window.
+                s.blink_task = None;
+                s.blink_restart = true;
+            }
+            self.sync_blink(window, cx);
+        }
+        if !link_modifier_active(&window.modifiers()) {
+            self.hovered_link = None;
         }
         let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = self.lifecycle.error() {
@@ -2146,6 +3407,9 @@ impl Render for TerminalView {
         }
         let entity = cx.entity();
         let prepaint_entity = entity.clone();
+        let close_key = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .and_then(|k| k.0.label(&crate::actions::Action::ClosePane));
         let banner = self
             .lifecycle
             .ended()
@@ -2156,10 +3420,7 @@ impl Render for TerminalView {
                 } else {
                     self.theme.ansi[11]
                 };
-                let msg = format!(
-                    "{}  Press Enter to restart, Ctrl+Shift+X to close this pane.",
-                    status_line(end)
-                );
+                let msg = ended_banner_text(end, close_key.as_deref());
                 crate::banner::end_banner_sized(
                     &self.theme,
                     self.font.family.clone(),
@@ -2168,6 +3429,7 @@ impl Render for TerminalView {
                     color,
                 )
             });
+        let sticky = self.render_sticky_prompt(cx);
         let mut root = div()
             .id("terminal")
             .overflow_hidden()
@@ -2176,6 +3438,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
@@ -2187,6 +3450,11 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_hover(cx.listener(|v, hovered: &bool, _w, cx| {
+                if !*hovered {
+                    v.on_mouse_leave(cx);
+                }
+            }))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -2197,13 +3465,134 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             );
+        if let Some(sp) = sticky {
+            root = root.child(sp);
+        }
+        if self.hovered_link.is_some() {
+            root = root.cursor(gpui::CursorStyle::PointingHand);
+        }
+        if let Some(pill) = &self.zoom_pill {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(14.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.88))
+                    .border_1()
+                    .border_color(with_alpha(hsla(self.theme.tab_text_dim), 0.35))
+                    .text_size(px(11.0))
+                    .text_color(hsla(self.theme.tab_text))
+                    .child(pill.clone()),
+            );
+        }
         if let Some(b) = banner {
             root = root.child(b);
         }
         if let Some(bar) = self.render_find_bar(window, cx) {
             root = root.child(bar);
         }
+        if let Some(ib) = self.render_inband_banner(&crate::ui::palette::current(cx), cx) {
+            root = root.child(ib);
+        }
         root.into_any_element()
+    }
+}
+
+fn sticky_prompt_allowed(find_open: bool, mode: TermMode) -> bool {
+    !find_open && !mouse::reporting(mode, false)
+}
+
+impl TerminalView {
+    fn render_sticky_prompt(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !sticky_prompt_allowed(self.find.is_some(), self.mode()) {
+            return None;
+        }
+        let sp = self.current_sticky_prompt()?;
+        let prompt_line = sp.prompt_line;
+        let bg = with_alpha(hsla(self.theme.tab_bar_bg), 0.92);
+        let border = with_alpha(hsla(self.theme.foreground), 0.14);
+        let fg = hsla(self.theme.foreground);
+        let dim = with_alpha(fg, 0.65);
+        let status_color = if sp.failed {
+            hsla(self.theme.indexed(9))
+        } else if sp.finished {
+            hsla(self.theme.indexed(10))
+        } else {
+            hsla(self.theme.indexed(11))
+        };
+        let status_text = if sp.failed {
+            format!("\u{2717} {}", sp.exit.unwrap_or(1))
+        } else if sp.finished {
+            "\u{2713}".to_string()
+        } else {
+            "\u{25cf}".to_string()
+        };
+        let cmd = crate::ui::display::display_text(&sp.command, 160);
+        let mut row = div()
+            .id("sticky-prompt-header")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .font(self.font.clone())
+            .text_size(px((self.font_size - 1.5).max(10.0)))
+            .text_color(fg)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _ev, _w, cx| {
+                    v.jump_to_line(prompt_line, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(status_color)
+                    .child(status_text),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(cmd));
+        if let Some(dur) = sp.duration {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(with_alpha(fg, 0.08))
+                    .text_color(dim)
+                    .child(dur),
+            );
+        }
+        Some(
+            row.child(div().flex_none().text_color(dim).child("\u{2191}"))
+                .into_any_element(),
+        )
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.skip_pending_inband_asks();
+        }
+        if let Some(id) = self.inband.state.begin_cancel()
+            && let Some(ctl) = self.inband_control()
+        {
+            ctl.cancel(id);
+        }
     }
 }
 
@@ -2241,15 +3630,135 @@ fn can_coalesce_narrow(seg: &crate::runs::Segment) -> bool {
     seg.glyph_cols == 1 && !seg.natural && seg.text.is_ascii()
 }
 
+/// Apply trigger highlight spans to a snapshot row. Returns `None` when disabled or when no
+/// trigger matched (keeping the zero-copy fast path for shaping).
+fn apply_row_highlights(
+    row: &crate::snapshot::RowView,
+    triggers: &nekoterm_store::triggers::TriggerMatcher,
+) -> Option<Vec<CellView>> {
+    if !triggers.has_highlights() {
+        return None;
+    }
+    let mut line = String::with_capacity(row.cells.len());
+    let mut ranges: Vec<(usize, Range<usize>)> = Vec::with_capacity(row.cells.len());
+    for (col, cell) in row.cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        let start = line.len();
+        line.push(cell.ch);
+        line.extend(cell.zerowidth(&row.zw));
+        let end = line.len();
+        ranges.push((col, start..end));
+    }
+    let spans = triggers.highlight_spans(&line);
+    if spans.is_empty() {
+        return None;
+    }
+    let to_rgb = |c: nekoterm_store::Color| alacritty_terminal::vte::ansi::Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    };
+    let mut cells = row.cells.clone();
+    for span in spans {
+        let fg = span.fg.map(to_rgb);
+        let bg = span.bg.map(to_rgb);
+        if fg.is_none() && bg.is_none() {
+            continue;
+        }
+        for (col, range) in &ranges {
+            if range.end > span.byte_start
+                && range.start < span.byte_end
+                && let Some(cell) = cells.get_mut(*col)
+            {
+                if let Some(fg) = fg {
+                    cell.style.fg = fg;
+                }
+                if let Some(bg) = bg {
+                    cell.bg = bg;
+                    if cell.width == 2
+                        && let Some(spacer) = cells.get_mut(*col + 1)
+                        && spacer.width == 0
+                    {
+                        spacer.bg = bg;
+                    }
+                }
+            }
+        }
+    }
+    Some(cells)
+}
+
+/// Whether `text` contains at least one run of 2+ consecutive ASCII punctuation/symbol bytes
+/// that programming font ligatures (`!=`, `->`, `=>`, `::`, `//`, `/*`, ...) can combine.
+fn has_ascii_ligature_candidate(text: &str) -> bool {
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii_punctuation() {
+            run += 1;
+            if run >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Whether `force_width` should lock every glyph position in `seg` to `cw * glyph_cols`.
+/// When programming ligatures are enabled on a single-column pure-ASCII segment containing at
+/// least one 2+ char punctuation/symbol run, letting the shaper place glyphs naturally preserves
+/// multi-cell ligature advances while keeping plain prose and identifiers strictly grid-locked.
+pub(crate) fn segment_force_width(
+    natural: bool,
+    glyph_cols: u8,
+    text: &str,
+    cw: Pixels,
+    ligatures: bool,
+) -> Option<Pixels> {
+    if natural
+        || (ligatures && glyph_cols == 1 && text.is_ascii() && has_ascii_ligature_candidate(text))
+    {
+        None
+    } else {
+        Some(cw * f32::from(glyph_cols))
+    }
+}
+
+/// Resolve per-segment `force_width` and OpenType font features so any segment with
+/// `force_width.is_some()` never shapes with ligatures enabled.
+pub(crate) fn segment_shaping(
+    seg: &crate::runs::Segment,
+    cw: Pixels,
+    ligatures: bool,
+    base_features: &gpui::FontFeatures,
+) -> (Option<Pixels>, gpui::FontFeatures) {
+    let force = segment_force_width(seg.natural, seg.glyph_cols, &seg.text, cw, ligatures);
+    let features = if force.is_some() && ligatures {
+        crate::ligatures::font_features(false)
+    } else {
+        base_features.clone()
+    };
+    (force, features)
+}
+
 /// Shape the text of one row (and its background spans) for painting.
+#[allow(clippy::too_many_arguments)]
 fn shape_row(
     ts: &gpui::WindowTextSystem,
     font: &Font,
     font_size: f32,
     theme: &Theme,
     cw: Pixels,
+    ligatures: bool,
     row: &crate::snapshot::RowView,
+    triggers: &nekoterm_store::triggers::TriggerMatcher,
+    triggers_gen: u64,
 ) -> RowShape {
+    let highlighted = apply_row_highlights(row, triggers);
+    let cells = highlighted.as_deref().unwrap_or(&row.cells);
     let font_size = px(font_size);
     let mut segs: Vec<(usize, ShapedLine)> = Vec::new();
     let mut pending_col = 0usize;
@@ -2268,7 +3777,7 @@ fn shape_row(
         }
     };
 
-    for seg in text_segments(&row.cells, &row.zw) {
+    for seg in text_segments(cells, &row.zw) {
         let mut f = font.clone();
         if seg.style.bold {
             f.weight = FontWeight::BOLD;
@@ -2286,6 +3795,8 @@ fn shape_row(
             thickness: px(1.0),
             color: Some(color),
         });
+        let (force, features) = segment_shaping(&seg, cw, ligatures, &font.features);
+        f.features = features;
         let run = TextRun {
             len: seg.text.len(),
             font: f,
@@ -2294,7 +3805,7 @@ fn shape_row(
             underline,
             strikethrough,
         };
-        if can_coalesce_narrow(&seg) {
+        if force == Some(cw) && can_coalesce_narrow(&seg) {
             let cols = seg.text.len();
             if !pending_text.is_empty() && seg.col == pending_next_col {
                 pending_text.push_str(&seg.text);
@@ -2309,7 +3820,6 @@ fn shape_row(
             }
         } else {
             flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
-            let force = (!seg.natural).then(|| cw * f32::from(seg.glyph_cols));
             segs.push((
                 seg.col,
                 ts.shape_line(seg.text.into(), font_size, &[run], force),
@@ -2318,7 +3828,7 @@ fn shape_row(
     }
     flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
 
-    let bg = bg_spans(&row.cells, theme.background)
+    let bg = bg_spans(cells, theme.background)
         .into_iter()
         .map(|s| BgQuad {
             col: s.col,
@@ -2328,6 +3838,7 @@ fn shape_row(
         .collect();
     RowShape {
         generation: row.generation,
+        triggers_gen,
         bg,
         segs,
     }
@@ -2348,9 +3859,16 @@ fn paint_grid(
 ) {
     use std::sync::atomic::Ordering;
     stats::note_paint();
-    let (bg_alpha, bg_image) = {
-        let s = &view.read(cx).settings;
-        (s.bg_alpha, s.bg_image.clone())
+    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen, font_ligatures) = {
+        let v = view.read(cx);
+        (
+            v.settings.bg_alpha,
+            v.settings.bg_image.clone(),
+            v.settings.terminal_graphics,
+            v.settings.triggers.clone(),
+            v.triggers_gen,
+            v.settings.font_ligatures,
+        )
     };
     let (
         font,
@@ -2364,6 +3882,12 @@ fn paint_grid(
         mut frame,
         blinking,
         blink_on,
+        hovered_link,
+        hovered_link_bytes,
+        scrollbar_hover,
+        scrollbar_dragging,
+        scrollbar_recent,
+        bell_at,
     ) = view.update(cx, |v, _| {
         let (marked, blinking, blink_on) = match v.lifecycle.running() {
             Some(s) => (
@@ -2385,12 +3909,21 @@ fn paint_grid(
             std::mem::take(&mut v.frame),
             blinking,
             blink_on,
+            v.hovered_link.clone(),
+            v.hovered_link_bytes,
+            v.scrollbar_hover,
+            v.scrollbar_drag.is_some(),
+            v.scrollbar_recent,
+            v.bell_at,
         )
     });
     let theme_bg = hsla(theme.background);
     window.paint_quad(fill(bounds, with_alpha(theme_bg, bg_alpha)));
     if let Some(img) = &bg_image {
         crate::bg_image::paint(window, bounds, img, theme_bg);
+    }
+    for old in frame.stale_images.drain(..) {
+        let _ = window.drop_image(old);
     }
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);
@@ -2446,7 +3979,34 @@ fn paint_grid(
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .gutter_for(meta);
+            .gutter_blocks_for(meta);
+        let (gfx_gen, vis) = shared.graphics_visible(meta);
+        if gfx_gen != frame.gfx_gen {
+            frame.gfx_gen = gfx_gen;
+            let dropped: Vec<Arc<RenderImage>> = {
+                let g = shared
+                    .graphics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let gone: Vec<u64> = frame
+                    .image_cache
+                    .keys()
+                    .copied()
+                    .filter(|id| !g.contains_image(*id))
+                    .collect();
+                gone.into_iter()
+                    .filter_map(|id| frame.image_cache.remove(&id))
+                    .collect()
+            };
+            for old in dropped {
+                let _ = window.drop_image(old);
+            }
+        }
+        frame.gfx_placements = vis;
+    }
+
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        ensure_cached_render_images(&shared, &mut frame.image_cache, &frame.gfx_placements);
     }
 
     let marks = view.read(cx).find_marks(
@@ -2456,12 +4016,33 @@ fn paint_grid(
     );
     let ts = window.text_system().clone();
     let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        paint_placements(
+            window,
+            bounds,
+            &layout,
+            frame.snap.first_stable_row,
+            &frame.gfx_placements,
+            &frame.image_cache,
+            true,
+        );
+    }
     frame
         .shapes
         .resize_with(frame.snap.rows.len(), RowShape::default);
     for (row, shape) in frame.snap.rows.iter().zip(frame.shapes.iter_mut()) {
-        if shape.generation != row.generation {
-            *shape = shape_row(&ts, &font, font_size, &theme, cw, row);
+        if shape.generation != row.generation || shape.triggers_gen != triggers_gen {
+            *shape = shape_row(
+                &ts,
+                &font,
+                font_size,
+                &theme,
+                cw,
+                font_ligatures,
+                row,
+                &triggers,
+                triggers_gen,
+            );
         }
     }
 
@@ -2511,22 +4092,77 @@ fn paint_grid(
         }
     }
 
-    // A thin mark in the left margin at each prompt line; red when the command failed.
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        paint_placements(
+            window,
+            bounds,
+            &layout,
+            frame.snap.first_stable_row,
+            &frame.gfx_placements,
+            &frame.image_cache,
+            false,
+        );
+    }
+
+    // A thin mark in the left margin at each prompt line (red when failed) plus optional
+    // right-aligned duration + exit-status pill when >= 1.0s and non-obstructing.
     let gutter_failed_color = with_alpha(hsla(theme.indexed(9)), 0.95);
     let gutter_ok_color = with_alpha(hsla(theme.foreground), 0.4);
-    for &(row, failed) in &frame.gutter {
+    let pill_font_size = px((font_size - 2.0).max(9.0));
+    for gm in &frame.gutter {
+        let row_y = origin.y + lh * gm.row as f32;
         let b = Bounds::new(
-            point(bounds.origin.x, origin.y + lh * row as f32 + px(1.0)),
+            point(bounds.origin.x, row_y + px(1.0)),
             size(px(2.0), (lh - px(2.0)).max(px(1.0))),
         );
         window.paint_quad(fill(
             b,
-            if failed {
+            if gm.failed {
                 gutter_failed_color
             } else {
                 gutter_ok_color
             },
         ));
+        if let Some(dur) = &gm.duration_badge {
+            let label = duration_pill_text(gm.failed, gm.exit, dur);
+            let cols_needed = label.chars().count() + 1;
+            if let Some(start_col) = can_place_duration_badge(
+                frame.snap.rows.get(gm.row).map(|r| r.cells.as_slice()),
+                frame.snap.cursor,
+                gm.row,
+                frame.snap.cols,
+                cols_needed,
+            ) {
+                let pill_w = cw * (cols_needed as f32);
+                let pill_x = origin.x + cw * (start_col as f32);
+                let pill_bounds = Bounds::new(
+                    point(pill_x, row_y + px(1.0)),
+                    size(pill_w, (lh - px(2.0)).max(px(1.0))),
+                );
+                let pill_bg = if gm.failed {
+                    with_alpha(hsla(theme.indexed(9)), 0.16)
+                } else {
+                    with_alpha(hsla(theme.foreground), 0.08)
+                };
+                let pill_fg = if gm.failed {
+                    with_alpha(hsla(theme.indexed(9)), 0.92)
+                } else {
+                    with_alpha(hsla(theme.foreground), 0.6)
+                };
+                window.paint_quad(fill(pill_bounds, pill_bg));
+                let run = TextRun {
+                    len: label.len(),
+                    font: font.clone(),
+                    color: pill_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = ts.shape_line(label.into(), pill_font_size, &[run], None);
+                let text_x = pill_x + ((pill_w - shaped.width) * 0.5).max(px(2.0));
+                let _ = shaped.paint(point(text_x, row_y + px(1.0)), lh, window, cx);
+            }
+        }
     }
 
     let cursor_shown = !blinking || blink_on;
@@ -2625,11 +4261,232 @@ fn paint_grid(
             let _ = line.paint(point(px_x, y), lh, window, cx);
         }
     }
+
+    // Hovered link underline (Ctrl/Cmd + hover over OSC 8 or plain/wrapped URL).
+    let link_mod = link_modifier_active(&window.modifiers());
+    let output_arrived = hovered_link.is_some()
+        && shared.bytes.load(std::sync::atomic::Ordering::SeqCst) != hovered_link_bytes;
+    if let Some(hl) = hovered_link
+        .as_ref()
+        .filter(|_| link_mod && !output_arrived)
+    {
+        for (r, cols) in &hl.spans {
+            if let Some(row) = frame.snap.rows.get(*r) {
+                let fg = row
+                    .cells
+                    .get(*cols.start())
+                    .map_or(theme.foreground, |c| c.style.fg);
+                let b = Bounds::new(
+                    point(
+                        origin.x + cw * *cols.start() as f32,
+                        origin.y + lh * *r as f32 + lh - px(1.5),
+                    ),
+                    size(cw * (cols.end() - cols.start() + 1) as f32, px(1.0)),
+                );
+                window.paint_quad(fill(b, hsla(fg)));
+            }
+        }
+    }
+
+    // Slim overlay scrollbar on the right edge when scrollback exists and scrolled/hovered/recent.
+    if scrollbar_visible(
+        frame.snap.history_size,
+        frame.snap.display_offset,
+        scrollbar_hover,
+        scrollbar_dragging,
+        scrollbar_recent,
+    ) && let Some(geom) = scrollbar_geometry(
+        f32::from(bounds.size.height),
+        frame.snap.rows.len(),
+        frame.snap.history_size,
+        frame.snap.display_offset,
+    ) {
+        let track_x = bounds.right() - px(SCROLLBAR_WIDTH) - px(SCROLLBAR_MARGIN);
+        if scrollbar_hover || scrollbar_dragging {
+            let track_b = Bounds::new(
+                point(track_x, bounds.top() + px(SCROLLBAR_MARGIN)),
+                size(px(SCROLLBAR_WIDTH), px(geom.track_height)),
+            );
+            window.paint_quad(
+                fill(track_b, with_alpha(hsla(theme.foreground), 0.08))
+                    .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
+            );
+        }
+        let thumb_alpha = if scrollbar_dragging {
+            0.65
+        } else if scrollbar_hover {
+            0.50
+        } else {
+            0.30
+        };
+        let thumb_b = Bounds::new(
+            point(
+                track_x,
+                bounds.top() + px(SCROLLBAR_MARGIN + geom.thumb_top),
+            ),
+            size(px(SCROLLBAR_WIDTH), px(geom.thumb_height)),
+        );
+        window.paint_quad(
+            fill(thumb_b, with_alpha(hsla(theme.foreground), thumb_alpha))
+                .corner_radii(px(SCROLLBAR_WIDTH / 2.0)),
+        );
+    }
+
+    // Visual bell flash overlay (~150 ms).
+    let bell_alpha = visual_bell_alpha(bell_at.map(|at| at.elapsed()));
+    if bell_alpha > 0.0 {
+        window.paint_quad(fill(bounds, with_alpha(hsla(theme.foreground), bell_alpha)));
+    }
+
+    if scrollbar_dragging {
+        let move_view = view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Capture {
+                return;
+            }
+            let handled = move_view.update(cx, |v, cx| {
+                if v.scrollbar_drag.is_none() {
+                    return false;
+                }
+                v.drag_scrollbar(ev, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+        let up_view = view.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Capture || ev.button != MouseButton::Left {
+                return;
+            }
+            let handled = up_view.update(cx, |v, cx| {
+                if v.scrollbar_drag.take().is_some() {
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+    }
+
     view.update(cx, |v, cx| {
+        if frame.snap.history_size == 0 {
+            v.scrollbar_drag = None;
+            v.scrollbar_hover = false;
+        }
+        if !link_mod || output_arrived {
+            v.hovered_link = None;
+        }
         v.frame = frame;
         // The frame knows whether the cursor is visible now: start or stop the blink timer.
         v.sync_blink(window, cx);
     });
+}
+
+fn ensure_cached_render_images(
+    shared: &crate::terminal::Shared,
+    cache: &mut HashMap<u64, Arc<RenderImage>>,
+    placements: &[(Placement, u32, u32)],
+) {
+    let missing: Vec<u64> = placements
+        .iter()
+        .map(|(p, _, _)| p.image_id)
+        .filter(|id| !cache.contains_key(id))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let g = shared
+        .graphics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for id in missing {
+        if cache.contains_key(&id) {
+            continue;
+        }
+        if let Some(img) = g.image(id)
+            && let Some(ri) = rgba_to_render_image(img.width, img.height, &img.rgba)
+        {
+            cache.insert(id, Arc::new(ri));
+        }
+    }
+}
+
+fn rgba_to_render_image(width: u32, height: u32, rgba: &[u8]) -> Option<RenderImage> {
+    let mut bgra = rgba.to_vec();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(width, height, bgra)?;
+    let frame = image::Frame::new(img);
+    Some(RenderImage::new(vec![frame]))
+}
+
+fn paint_placements(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    layout: &GridLayout,
+    first_stable_row: i64,
+    placements: &[(Placement, u32, u32)],
+    cache: &HashMap<u64, Arc<RenderImage>>,
+    underlay: bool,
+) {
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for &(p, _, _) in placements {
+            if (p.z_index < 0) != underlay {
+                continue;
+            }
+            let Some(img) = cache.get(&p.image_id) else {
+                continue;
+            };
+            let rel_row = p.anchor_line.saturating_sub(first_stable_row);
+            let x = layout.origin.x + layout.cw * (p.anchor_col as f32) + px(f32::from(p.offset_x));
+            let y = layout.origin.y + layout.lh * (rel_row as f32) + px(f32::from(p.offset_y));
+            let w = layout.cw * f32::from(p.cols);
+            let h = layout.lh * f32::from(p.rows);
+            let b = Bounds::new(point(x, y), size(w, h));
+            let _ = window.paint_image(b, Corners::default(), img.clone(), 0, false);
+        }
+    });
+}
+
+fn duration_pill_text(failed: bool, exit: Option<i32>, dur: &str) -> String {
+    if failed {
+        format!("\u{2717} {} \u{00b7} {dur}", exit.unwrap_or(1))
+    } else {
+        format!("\u{2713} {dur}")
+    }
+}
+
+/// Returns the starting column for a right-aligned duration badge of `cols_needed` width on
+/// `row` if it does not collide with non-blank terminal cells or the cursor.
+fn can_place_duration_badge(
+    cells: Option<&[CellView]>,
+    cursor: Option<crate::snapshot::CursorView>,
+    row: usize,
+    total_cols: usize,
+    cols_needed: usize,
+) -> Option<usize> {
+    let cells = cells?;
+    if total_cols <= cols_needed + 2 {
+        return None;
+    }
+    let start_col = total_cols - cols_needed;
+    if let Some(c) = cursor
+        && c.row == row
+        && c.col + c.cols > start_col
+    {
+        return None;
+    }
+    let tail = cells.get(start_col..)?;
+    if tail.iter().any(|c| c.ch != ' ' || c.zw_len != 0) {
+        return None;
+    }
+    Some(start_col)
 }
 
 #[cfg(test)]
@@ -2807,6 +4664,23 @@ mod tests {
     }
 
     #[test]
+    fn ended_banner_uses_custom_close_pane_binding_and_omits_when_unbound() {
+        let mut o = std::collections::BTreeMap::new();
+        o.insert("close_pane".to_string(), "ctrl-alt-k".to_string());
+        let custom = crate::actions::Keymap::from_overrides(&o);
+        let key = custom.label(&crate::actions::Action::ClosePane);
+        let msg = ended_banner_text(&SessionEnd::Exited(1), key.as_deref());
+        assert!(msg.contains("Ctrl+Alt+K to close this pane."), "{msg}");
+        assert!(!msg.contains("Ctrl+Shift+X"), "{msg}");
+
+        let plain = ended_banner_text(&SessionEnd::Exited(1), None);
+        assert_eq!(
+            plain,
+            "[process exited with status 1]  Press Enter to restart."
+        );
+    }
+
+    #[test]
     fn blink_stops_after_the_idle_timeout() {
         assert!(!blink_timed_out(std::time::Duration::from_secs(9)));
         assert!(blink_timed_out(BLINK_TIMEOUT));
@@ -2868,21 +4742,32 @@ mod tests {
         let mut s = TermSettings::default();
         assert_eq!(s.emu().cursor_shape, CursorShape::Block);
         s.cursor_style = S::Beam;
+        s.cursor_blink = true;
         s.scrollback_lines = 123;
+        s.osc52 = crate::osc52::Osc52Mode::Off;
         assert_eq!(
             s.emu(),
             EmuOptions {
                 scrollback_lines: 123,
-                cursor_shape: CursorShape::Beam
+                cursor_shape: CursorShape::Beam,
+                cursor_blink: true,
+                osc52: crate::osc52::Osc52Mode::Off,
             }
+        );
+        assert_eq!(
+            s.emu().config().osc52,
+            alacritty_terminal::term::Osc52::Disabled
         );
         s.cursor_style = S::Underline;
         assert_eq!(s.emu().cursor_shape, CursorShape::Underline);
+        assert!(s.emu().config().default_cursor_style.blinking);
         // The scrollback is capped.
         assert_eq!(
             EmuOptions {
                 scrollback_lines: usize::MAX,
-                cursor_shape: CursorShape::Block
+                cursor_shape: CursorShape::Block,
+                cursor_blink: false,
+                osc52: crate::osc52::Osc52Mode::Write,
             }
             .config()
             .scrolling_history,
@@ -3010,10 +4895,13 @@ mod tests {
         frame.snap.rows.push(crate::snapshot::RowView {
             cells: Vec::new(),
             zw: Vec::new(),
+            links: Vec::new(),
+            wrapped: false,
             generation: 7,
         });
         frame.shapes.push(RowShape {
             generation: 7,
+            triggers_gen: 0,
             bg: Vec::new(),
             segs: Vec::new(),
         });
@@ -3021,5 +4909,341 @@ mod tests {
         assert!(frame.shapes.is_empty());
         assert_eq!(frame.snap.rows.len(), 1);
         assert_eq!(frame.snap.rows[0].generation, 7);
+    }
+
+    #[test]
+    fn duration_pill_avoids_text_and_cursor_collision() {
+        use crate::runs::{TextStyle, Underline};
+        use crate::snapshot::CursorView;
+        use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+        let style = TextStyle {
+            fg: Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let blank = CellView::new(' ', 1, style, Rgb { r: 0, g: 0, b: 0 });
+        let mut row = vec![blank; 40];
+        assert_eq!(
+            can_place_duration_badge(Some(&row), None, 0, 40, 8),
+            Some(32)
+        );
+        // Cursor overlapping the pill area suppresses the badge.
+        let cur = Some(CursorView {
+            row: 0,
+            col: 33,
+            cols: 1,
+            shape: CursorShape::Block,
+            blinking: false,
+        });
+        assert_eq!(can_place_duration_badge(Some(&row), cur, 0, 40, 8), None);
+        // Non-blank text in the right columns suppresses the badge.
+        row[35].ch = 'x';
+        assert_eq!(can_place_duration_badge(Some(&row), None, 0, 40, 8), None);
+        assert_eq!(duration_pill_text(false, Some(0), "1.2s"), "✓ 1.2s");
+        assert_eq!(duration_pill_text(true, Some(2), "3.4s"), "✗ 2 · 3.4s");
+    }
+
+    #[test]
+    fn sticky_prompt_hides_when_find_open_or_mouse_reporting_active() {
+        assert!(sticky_prompt_allowed(false, TermMode::NONE));
+        assert!(!sticky_prompt_allowed(true, TermMode::NONE));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_REPORT_CLICK));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_DRAG));
+        assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_MOTION));
+    }
+
+    #[test]
+    fn apply_row_highlights_colors_matching_cells_and_skips_when_empty() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+
+        let style = crate::runs::TextStyle {
+            fg: Rgb {
+                r: 200,
+                g: 200,
+                b: 200,
+            },
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let bg = Rgb { r: 0, g: 0, b: 0 };
+        let row = crate::snapshot::RowView {
+            cells: "ok ERROR now"
+                .chars()
+                .map(|c| CellView::new(c, 1, style, bg))
+                .collect(),
+            zw: Vec::new(),
+            links: Vec::new(),
+            wrapped: false,
+            generation: 1,
+        };
+
+        let empty = TriggerMatcher::default();
+        assert!(apply_row_highlights(&row, &empty).is_none());
+
+        let rules = vec![TriggerRule {
+            id: "e1".into(),
+            name: "Errors".into(),
+            enabled: true,
+            pattern: "ERROR".into(),
+            is_regex: false,
+            case_sensitive: true,
+            highlight_fg: Some("#ff1122".into()),
+            highlight_bg: Some("#331100".into()),
+            notify: false,
+            bell: false,
+        }];
+        let matcher = TriggerMatcher::compile(&rules);
+        let colored = apply_row_highlights(&row, &matcher).expect("matched row");
+        assert_eq!(colored[0].style.fg, style.fg);
+        assert_eq!(
+            colored[3].style.fg,
+            Rgb {
+                r: 0xff,
+                g: 0x11,
+                b: 0x22
+            }
+        );
+        assert_eq!(
+            colored[7].bg,
+            Rgb {
+                r: 0x33,
+                g: 0x11,
+                b: 0x00
+            }
+        );
+        assert_eq!(colored[8].style.fg, style.fg);
+    }
+
+    #[test]
+    fn trigger_rate_limiter_keys_by_rule_id_and_caps_burst_to_four() {
+        let mut limiter = TriggerRateLimiter::default();
+        let t0 = Instant::now();
+        // Distinct rule_ids are allowed up to 4 per 2s window, even if they share a display name.
+        assert!(limiter.allow("id-1", t0));
+        assert!(!limiter.allow("id-1", t0 + std::time::Duration::from_millis(500)));
+        assert!(limiter.allow("id-2", t0 + std::time::Duration::from_millis(10)));
+        assert!(limiter.allow("id-3", t0 + std::time::Duration::from_millis(20)));
+        assert!(limiter.allow("id-4", t0 + std::time::Duration::from_millis(30)));
+        // 5th distinct rule within 2s is capped by the cross-rule burst limit.
+        assert!(!limiter.allow("id-5", t0 + std::time::Duration::from_millis(40)));
+        // After the 2s window passes, alerts are allowed again as older entries expire.
+        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN));
+        assert!(limiter.allow(
+            "id-1",
+            t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn ligatures_allow_natural_shaping_only_for_ascii_single_width_ligature_runs() {
+        let cw = px(8.0);
+        // Ligatures off: force exact cell width on non-natural segments.
+        assert_eq!(
+            segment_force_width(false, 1, "a != b -> c", cw, false),
+            Some(cw)
+        );
+        // Ligatures on + pure ASCII 1-col segment with a 2+ punctuation run: natural shaping.
+        assert_eq!(segment_force_width(false, 1, "a != b -> c", cw, true), None);
+        assert_eq!(segment_force_width(false, 1, "std::vec", cw, true), None);
+        // Plain prose / identifiers stay strictly grid-locked even when ligatures are on.
+        assert_eq!(
+            segment_force_width(false, 1, "hello world", cw, true),
+            Some(cw)
+        );
+        assert_eq!(
+            segment_force_width(false, 1, "foo_bar.baz", cw, true),
+            Some(cw)
+        );
+        // Non-ASCII / box drawing / wide / natural segments keep their grid constraints.
+        assert_eq!(segment_force_width(false, 1, "─┼─", cw, true), Some(cw));
+        assert_eq!(
+            segment_force_width(false, 2, "日本", cw, true),
+            Some(cw * 2.0)
+        );
+        assert_eq!(segment_force_width(true, 1, "e\u{301}", cw, true), None);
+    }
+
+    #[test]
+    fn mixed_box_drawing_and_ligatures_never_enable_ligatures_with_force_width() {
+        let cw = px(8.0);
+        let style = crate::runs::TextStyle {
+            fg: alacritty_terminal::vte::ansi::Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            bold: false,
+            italic: false,
+            underline: crate::runs::Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let bg = alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 0 };
+        let row: Vec<CellView> = "│ a != b │"
+            .chars()
+            .map(|ch| CellView::new(ch, 1, style, bg))
+            .collect();
+        let segs = text_segments(&row, &[]);
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].col, segs[0].text.as_str()), (0, "│"));
+        assert_eq!((segs[1].col, segs[1].text.as_str()), (2, "a != b"));
+        assert_eq!((segs[2].col, segs[2].text.as_str()), (9, "│"));
+
+        let lig_on = crate::ligatures::font_features(true);
+        let lig_off = crate::ligatures::font_features(false);
+
+        let (f0, feat0) = segment_shaping(&segs[0], cw, true, &lig_on);
+        assert_eq!(f0, Some(cw));
+        assert_eq!(feat0, lig_off);
+
+        let (f1, feat1) = segment_shaping(&segs[1], cw, true, &lig_on);
+        assert_eq!(f1, None);
+        assert_eq!(feat1, lig_on);
+
+        let (f2, feat2) = segment_shaping(&segs[2], cw, true, &lig_on);
+        assert_eq!(f2, Some(cw));
+        assert_eq!(feat2, lig_off);
+
+        // Plain prose with ligatures enabled is also grid-locked with ligatures disabled.
+        let prose_row: Vec<CellView> = "│ hello_world │"
+            .chars()
+            .map(|ch| CellView::new(ch, 1, style, bg))
+            .collect();
+        for seg in text_segments(&prose_row, &[]) {
+            let (force, feat) = segment_shaping(&seg, cw, true, &lig_on);
+            assert_eq!(
+                force,
+                Some(cw),
+                "segment {:?} should be grid-locked",
+                seg.text
+            );
+            assert_eq!(
+                feat, lig_off,
+                "forced segment {:?} must disable ligatures",
+                seg.text
+            );
+        }
+    }
+
+    #[test]
+    fn scrollbar_geometry_computes_thumb_and_clamps_drag_offsets() {
+        assert_eq!(scrollbar_geometry(400.0, 24, 0, 0), None);
+        assert_eq!(scrollbar_geometry(400.0, 0, 100, 0), None);
+        assert_eq!(scrollbar_geometry(0.0, 24, 100, 0), None);
+
+        // 24 screen lines + 76 history = 100 total; track = 400 - 4 = 396.
+        // thumb_height = 396 * 0.24 = 95.04.
+        let at_bottom = scrollbar_geometry(400.0, 24, 76, 0).expect("geom");
+        assert!((at_bottom.track_height - 396.0).abs() < 0.01);
+        assert!((at_bottom.thumb_height - 95.04).abs() < 0.01);
+        assert!(
+            (at_bottom.thumb_top - (at_bottom.track_height - at_bottom.thumb_height)).abs() < 0.01,
+            "display_offset 0 sits at the bottom"
+        );
+
+        let at_top = scrollbar_geometry(400.0, 24, 76, 76).expect("geom");
+        assert!((at_top.thumb_top - 0.0).abs() < 0.01);
+
+        let at_mid = scrollbar_geometry(400.0, 24, 76, 38).expect("geom");
+        let travel = at_mid.track_height - at_mid.thumb_height;
+        assert!((at_mid.thumb_top - travel * 0.5).abs() < 0.01);
+
+        // Drag-to-offset mapping clamps cleanly at both ends.
+        assert_eq!(scrollbar_offset_for_thumb_top(at_bottom, 76, -50.0), 76);
+        assert_eq!(scrollbar_offset_for_thumb_top(at_bottom, 76, 9999.0), 0);
+        assert_eq!(
+            scrollbar_offset_for_thumb_top(at_bottom, 76, travel * 0.5),
+            38
+        );
+
+        // Huge history enforces minimum thumb height.
+        let huge = scrollbar_geometry(400.0, 24, 100_000, 50_000).expect("geom");
+        assert_eq!(huge.thumb_height, SCROLLBAR_MIN_THUMB);
+    }
+
+    #[test]
+    fn scrollbar_visibility_requires_history_and_activity() {
+        assert!(!scrollbar_visible(0, 0, true, true, true));
+        assert!(!scrollbar_visible(50, 0, false, false, false));
+        assert!(scrollbar_visible(50, 1, false, false, false));
+        assert!(scrollbar_visible(50, 0, true, false, false));
+        assert!(scrollbar_visible(50, 0, false, true, false));
+        assert!(scrollbar_visible(50, 0, false, false, true));
+    }
+
+    #[test]
+    fn effective_font_size_combines_and_clamps() {
+        assert_eq!(effective_font_size(14.0, 0.0), 14.0);
+        assert_eq!(effective_font_size(14.0, 3.0), 17.0);
+        assert_eq!(effective_font_size(14.0, -20.0), 6.0);
+        assert_eq!(effective_font_size(14.0, 100.0), 72.0);
+        assert_eq!(effective_font_size(14.0, f32::NAN), 14.0);
+    }
+
+    #[test]
+    fn visual_bell_decays_after_duration() {
+        use std::time::Duration;
+        assert_eq!(visual_bell_alpha(None), 0.0);
+        assert!(visual_bell_alpha(Some(Duration::ZERO)) > 0.0);
+        assert!(visual_bell_alpha(Some(Duration::from_millis(149))) > 0.0);
+        assert_eq!(visual_bell_alpha(Some(BELL_FLASH_DURATION)), 0.0);
+        assert_eq!(visual_bell_alpha(Some(Duration::from_secs(1))), 0.0);
+    }
+
+    #[test]
+    fn bell_setting_matches_registry_and_defaults_to_visual() {
+        use nekoterm_store::settings::AppSettings;
+        use nekoterm_store::settings_registry::{Kind, find};
+        let mut s = AppSettings::default();
+        assert_eq!(bell_chosen(&s), BellMode::Visual);
+        s.extra.insert(BELL_KEY.into(), "off".into());
+        assert_eq!(bell_chosen(&s), BellMode::Off);
+        s.extra.insert(BELL_KEY.into(), "audible".into());
+        assert_eq!(bell_chosen(&s), BellMode::Audible);
+        s.extra.insert(BELL_KEY.into(), "unknown".into());
+        assert_eq!(bell_chosen(&s), BellMode::Visual);
+
+        let info = find(BELL_KEY).expect("ui.bell registered");
+        let Kind::Choice(choices) = &info.kind else {
+            panic!("ui.bell must be a choice");
+        };
+        let words: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(words, ["off", "visual", "audible"]);
+        for w in words {
+            assert_eq!(serialize_bell(parse_bell(w)), w);
+        }
+    }
+
+    #[test]
+    fn cursor_blink_honors_setting_and_emulator_override() {
+        assert!(!cursor_blinking(false, false));
+        assert!(!cursor_blinking(false, true));
+        assert!(!cursor_blinking(true, false));
+        assert!(cursor_blinking(true, true));
+    }
+
+    #[test]
+    fn link_modifier_matches_platform() {
+        assert!(link_modifier_for_os(false, true, false, false));
+        assert!(!link_modifier_for_os(false, true, false, true));
+        assert!(!link_modifier_for_os(false, false, true, false));
+        assert!(link_modifier_for_os(true, false, true, false));
+        assert!(!link_modifier_for_os(true, false, true, true));
+
+        assert!(link_modifier_held(true, false, false));
+        assert!(!link_modifier_held(true, false, true));
+        assert!(!link_modifier_held(false, false, false));
+        assert_eq!(link_modifier_held(false, true, false), IS_MACOS);
     }
 }

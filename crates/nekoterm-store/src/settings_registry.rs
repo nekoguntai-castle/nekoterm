@@ -63,6 +63,8 @@ pub enum Kind {
     /// A JSON array of objects; what each object holds is checked by the module that owns the
     /// setting (`env_label`).
     ObjectList,
+    /// Global toolbar configuration (`toolbar::ToolbarConfig`).
+    Toolbar,
 }
 
 /// The default, in a form a `static` can hold.
@@ -79,6 +81,7 @@ pub enum DefaultValue {
     Text(&'static str),
     EmptyList,
     EmptyMap,
+    Toolbar,
 }
 
 impl DefaultValue {
@@ -92,6 +95,8 @@ impl DefaultValue {
             DefaultValue::Text(t) => json!(t),
             DefaultValue::EmptyList => json!([]),
             DefaultValue::EmptyMap => json!({}),
+            DefaultValue::Toolbar => serde_json::to_value(crate::toolbar::ToolbarConfig::default())
+                .unwrap_or(Value::Null),
         }
     }
 
@@ -162,10 +167,17 @@ impl SettingInfo {
             Kind::TextList => value
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string)),
-            Kind::ObjectList => crate::env_label::list_shape_ok(value),
+            Kind::ObjectList => {
+                if self.key == crate::triggers::SETTING_KEY {
+                    crate::triggers::list_shape_ok(value)
+                } else {
+                    crate::env_label::list_shape_ok(value)
+                }
+            }
             Kind::ChordMap => value
                 .as_object()
                 .is_some_and(|o| o.values().all(Value::is_string)),
+            Kind::Toolbar => crate::toolbar::validate_value(value).is_ok(),
         }
     }
 }
@@ -536,6 +548,21 @@ const LOG_MODES: &[Choice] = &[
     },
 ];
 
+const STARTUP_RESTORE_CHOICES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "last_session",
+        label: "Last session",
+    },
+    Choice {
+        value: "layout",
+        label: "Saved layout",
+    },
+];
+
 /// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
 /// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
 const BACKDROPS: &[Choice] = &[
@@ -653,6 +680,100 @@ const RIGHT_CLICK: &[Choice] = &[
     },
 ];
 
+const LOCALES: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label: "Automatic",
+    },
+    Choice {
+        value: "en",
+        label: "English",
+    },
+    Choice {
+        value: "ja",
+        label: "Japanese",
+    },
+    Choice {
+        value: "zh-CN",
+        label: "Chinese (Simplified)",
+    },
+    Choice {
+        value: "es",
+        label: "Spanish",
+    },
+];
+
+const AI_PROVIDERS: &[Choice] = &[
+    Choice {
+        value: "disabled",
+        label: "Disabled",
+    },
+    Choice {
+        value: "openai_compat",
+        label: "OpenAI-compatible",
+    },
+    Choice {
+        value: "anthropic",
+        label: "Anthropic",
+    },
+];
+
+const AI_KEY_SOURCES: &[Choice] = &[
+    Choice {
+        value: "none",
+        label: "None",
+    },
+    Choice {
+        value: "vault",
+        label: "Vault / Keychain",
+    },
+    Choice {
+        value: "env",
+        label: "Env variable",
+    },
+];
+
+const OSC52_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "write",
+        label: "Write only",
+    },
+];
+
+const NOTIFICATION_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "background",
+        label: "Background tabs",
+    },
+    Choice {
+        value: "always",
+        label: "Always",
+    },
+];
+
+const BELL_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "visual",
+        label: "Visual",
+    },
+    Choice {
+        value: "audible",
+        label: "Audible",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -752,6 +873,24 @@ static REGISTRY: &[SettingInfo] = &[
     .portable()
     .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
     row(
+        "ui.locale",
+        Kind::Choice(LOCALES),
+        DefaultValue::Absent(&DefaultValue::Text("auto")),
+        Some(Page::General),
+        "Language",
+        "Interface language. Automatic follows your system locale",
+    )
+    .keywords(&[
+        "language",
+        "locale",
+        "translation",
+        "i18n",
+        "japanese",
+        "chinese",
+        "spanish",
+        "english",
+    ]),
+    row(
         "ui.tab_numbers",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
@@ -769,6 +908,74 @@ static REGISTRY: &[SettingInfo] = &[
         "a small dot on a tab that is not on screen when it prints output, a small bell when a program rang the bell; it clears when the tab is shown. Absent means on",
     )
     .keywords(&["tab", "activity", "output", "bell", "background", "notify", "mark"]),
+    row(
+        "ui.custom_titlebar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::General),
+        "Custom title bar with tabs",
+        "Shows tabs inside the title bar to save vertical space; turn off to use the system title bar. Applies to new windows; restart to take effect. Absent means on",
+    )
+    .keywords(&[
+        "titlebar",
+        "title bar",
+        "system",
+        "chrome",
+        "window",
+        "decorations",
+        "tabs",
+    ]),
+    row(
+        crate::toolbar::SETTING_KEY,
+        Kind::Toolbar,
+        DefaultValue::Absent(&DefaultValue::Toolbar),
+        Some(Page::General),
+        "Toolbar",
+        "A bar of quick buttons, dropdown menus and live status widgets below the tab strip",
+    )
+    .keywords(&[
+        "toolbar",
+        "buttons",
+        "customize",
+        "customise",
+        "bar",
+        "widgets",
+        "icons",
+        "labels",
+    ]),
+    row(
+        "ui.startup_restore",
+        Kind::Choice(STARTUP_RESTORE_CHOICES),
+        DefaultValue::Absent(&DefaultValue::Text("off")),
+        Some(Page::General),
+        "Restore on start",
+        "Opt-in: Off opens one fresh local shell; Last session restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
+    )
+    .keywords(&["startup", "restore", "last session", "reopen", "layout", "start"]),
+    row(
+        "ui.startup_layout_id",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Startup layout",
+        "The saved layout opened at startup when Restore on start is set to Saved layout",
+    ),
+    row(
+        "ui.status_bar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Show bottom status bar",
+        "a slim bar along the bottom showing protocol, destination, terminal size, scrollback, recording, broadcast and active SFTP transfers. Absent means off",
+    )
+    .keywords(&[
+        "status bar",
+        "footer",
+        "dimensions",
+        "scrollback",
+        "recording",
+        "transfers",
+    ]),
     row(
         "check_updates",
         Kind::Bool,
@@ -851,6 +1058,102 @@ static REGISTRY: &[SettingInfo] = &[
         "Checks on startup and periodically whether the sync file has a newer revision, and notifies without overwriting local data",
     )
     .keywords(&["sync", "auto", "check", "update", "cloud"]),
+    row(
+        "ui.ai_provider",
+        Kind::Choice(AI_PROVIDERS),
+        DefaultValue::Absent(&DefaultValue::Text("disabled")),
+        Some(Page::General),
+        "AI assistant provider",
+        "Disabled by default; choose OpenAI-compatible or Anthropic when ready to use the AI panel. Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "assistant", "llm", "ollama", "openai", "anthropic"]),
+    row(
+        "ui.ai_endpoint",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::General),
+        "AI endpoint URL",
+        "Base URL for the AI provider (https:// for remote hosts, or http://localhost for local models). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "endpoint", "url", "ollama", "llm", "base"]),
+    row(
+        "ui.ai_model",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::General),
+        "AI model",
+        "Model identifier (e.g. llama3.2, gpt-4o-mini, claude-sonnet-4-5). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "model", "llm"]),
+    row(
+        "ui.ai_key_source",
+        Kind::Choice(AI_KEY_SOURCES),
+        DefaultValue::Absent(&DefaultValue::Text("none")),
+        Some(Page::General),
+        "AI API key source",
+        "Where to read the AI API key from (encrypted storage / keychain, or NEKOTERM_AI_API_KEY env var). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "api key", "key", "token", "secret", "keychain", "env"]),
+    row(
+        "ui.mcp_servers",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("[]")),
+        Some(Page::General),
+        "MCP servers",
+        "External stdio MCP servers (disabled and unconfirmed by default; machine-local, never exported)",
+    )
+    .secret()
+    .keywords(&["mcp", "model context protocol", "tools", "servers", "ai"]),
+    row(
+        "ui.auto_reconnect",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Automatically reconnect dropped SSH and telnet sessions",
+        "When on, an established SSH or telnet session that drops unexpectedly retries with backoff (2s to 30s, up to 5 attempts). Private tabs, authentication failures, host-key rejections, and normal exits never auto-reconnect",
+    )
+    .keywords(&[
+        "reconnect",
+        "auto",
+        "retry",
+        "drop",
+        "disconnect",
+        "network",
+        "ssh",
+        "telnet",
+    ]),
+    row(
+        "ui.ssh_connect_timeout_secs",
+        Kind::Int { min: 5, max: 120 },
+        DefaultValue::Absent(&DefaultValue::Int(15)),
+        Some(Page::General),
+        "SSH connect timeout (seconds)",
+        "Default timeout for TCP connect and SSH handshake (5 to 120 seconds); ssh_config ConnectTimeout takes precedence",
+    )
+    .keywords(&["ssh", "timeout", "connect", "handshake", "seconds"]),
+    row(
+        "ui.ssh_keepalive_secs",
+        Kind::Int { min: 0, max: 300 },
+        DefaultValue::Absent(&DefaultValue::Int(30)),
+        Some(Page::General),
+        "SSH keepalive interval (seconds)",
+        "Default keepalive interval in seconds (0 to 300; 0 disables keepalive); bookmark settings and ssh_config ServerAliveInterval take precedence",
+    )
+    .keywords(&["ssh", "keepalive", "alive", "idle", "heartbeat", "seconds"]),
+    row(
+        "ssh.connection_sharing",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "Share SSH connections across panes and Files",
+        "Reuses an already-authenticated SSH transport for splits, matching tabs, and SFTP file browsing when all security and proxy settings match. Private tabs never share.",
+    )
+    .portable()
+    .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
     // Terminal page
     row(
         "font_family",
@@ -878,6 +1181,16 @@ static REGISTRY: &[SettingInfo] = &[
     .portable()
     .connection()
     .keywords(&["zoom", "text size", "bigger", "smaller"]),
+    row(
+        "ui.font_ligatures",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Terminal),
+        "Font ligatures",
+        "Render programming ligatures (such as -> and !=) when the chosen font supports them. Absent means off",
+    )
+    .profile()
+    .keywords(&["ligature", "ligatures", "calt", "liga", "font", "arrows"]),
     row(
         "theme_id",
         Kind::Text,
@@ -1034,6 +1347,44 @@ static REGISTRY: &[SettingInfo] = &[
         "mouse",
     ]),
     row(
+        "ui.osc52",
+        Kind::Choice(OSC52_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("write")),
+        Some(Page::Terminal),
+        "Clipboard access (OSC 52)",
+        "Write only lets programs such as tmux or Neovim copy text to the clipboard without ever letting remote programs read from it. Absent means write only",
+    )
+    .keywords(&["osc52", "osc 52", "clipboard", "copy", "yank", "tmux", "neovim", "remote"]),
+    row(
+        "ui.notifications",
+        Kind::Choice(NOTIFICATION_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("background")),
+        Some(Page::Terminal),
+        "Terminal notifications",
+        "Show a toast when a program sends an escape notification (OSC 9, 777 or 99). Background tabs notifies only when the pane is not focused or the window is inactive. Absent means background tabs",
+    )
+    .keywords(&[
+        "notification",
+        "notifications",
+        "toast",
+        "alert",
+        "osc9",
+        "osc777",
+        "osc99",
+        "background",
+    ]),
+    row(
+        "ui.bell",
+        Kind::Choice(BELL_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("visual")),
+        Some(Page::Terminal),
+        "Bell",
+        "What happens when a program rings the terminal bell (BEL). Visual flashes the pane; Audible plays the system alert sound where supported. Absent means visual",
+    )
+    .keywords(&[
+        "bell", "beep", "alert", "flash", "visual", "audible", "sound", "chime",
+    ]),
+    row(
         "ui.paste_confirm",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
@@ -1043,6 +1394,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["paste", "confirm", "multi-line", "lines", "clipboard", "ask", "warning"]),
     row(
+        "ui.inband_transfers",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+        "Detect ZMODEM and trzsz transfer offers in terminal output and prompt before receiving or sending files. Absent means on",
+    )
+    .keywords(&["zmodem", "xmodem", "ymodem", "trzsz", "rz", "sz", "transfer", "file"]),
+    row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
@@ -1050,6 +1410,69 @@ static REGISTRY: &[SettingInfo] = &[
         "New tab and split open in the working directory",
         "a new local tab or split starts in the directory the active local pane is in, as the operating system reports it (Linux today; elsewhere the default directory). Absent means on",
     ),
+    row(
+        "ui.unfocused_pane_dim",
+        Kind::Int { min: 0, max: 50 },
+        DefaultValue::Absent(&DefaultValue::Int(0)),
+        Some(Page::Terminal),
+        "Unfocused pane dimming",
+        "Dim unfocused panes when a tab has two or more panes (0% turns dimming off; capped at 50% so dimmed panes stay readable)",
+    )
+    .keywords(&["dim", "unfocused", "inactive", "pane", "split", "fade"]),
+    row(
+        "ui.terminal_graphics",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Show inline terminal images",
+        "Render inline graphics sent via Kitty, iTerm2 (OSC 1337), or Sixel protocols. Absent means on",
+    )
+    .keywords(&["images", "graphics", "kitty", "sixel", "iterm2", "inline"]),
+    row(
+        "ui.sticky_prompt",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Show sticky prompt header",
+        "Pin a compact bar at the top of the terminal showing the running or scrolled command when its prompt scrolls out of view. Absent means on",
+    )
+    .keywords(&["sticky", "prompt", "command", "block", "header", "osc 133"]),
+    row(
+        "ui.triggers",
+        Kind::ObjectList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        Some(Page::Terminal),
+        "Highlights and triggers",
+        "Highlight matching terminal text and raise notifications or ring the bell",
+    )
+    .keywords(&[
+        "highlight",
+        "trigger",
+        "regex",
+        "pattern",
+        "alert",
+        "notify",
+        "bell",
+    ]),
+    row(
+        "ui.ssh_resource_bar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Terminal),
+        "Show SSH server resource bar",
+        "Runs a lightweight read-only /proc probe every 5 seconds on live Linux SSH shells (off for Private tabs and Files panes)",
+    )
+    .keywords(&[
+        "ssh",
+        "resource",
+        "cpu",
+        "ram",
+        "memory",
+        "load",
+        "disk",
+        "metrics",
+        "bar",
+    ]),
     row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
@@ -1338,6 +1761,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.trusted_agent_hosts",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Hosts allowed SSH agent forwarding",
+        "records of host keys the user allowed to receive SSH agent forwarding",
+    )
+    .secret(),
+    row(
         "last_run_version",
         Kind::Text,
         DefaultValue::Unset,
@@ -1382,6 +1814,25 @@ mod tests {
         assert_eq!(s.default.effective_json(), Value::Bool(true));
         assert_eq!(s.page, Some(Page::Terminal));
         assert!(!s.title.is_empty() && s.description.contains("line"));
+    }
+
+    #[test]
+    fn the_bell_setting_is_registered_with_valid_choices() {
+        let s = find("ui.bell").expect("registered");
+        assert_eq!(s.default.effective_json(), json!("visual"));
+        assert_eq!(s.default.to_json(), Value::Null);
+        assert_eq!(s.page, Some(Page::Terminal));
+        let Kind::Choice(choices) = &s.kind else {
+            panic!("ui.bell must be a Choice");
+        };
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, ["off", "visual", "audible"]);
+        assert!(s.check_value(&Value::Null));
+        assert!(s.check_value(&json!("off")));
+        assert!(s.check_value(&json!("visual")));
+        assert!(s.check_value(&json!("audible")));
+        assert!(!s.check_value(&json!("loud")));
+        assert!(!s.check_value(&json!(42)));
     }
 
     #[test]
@@ -1495,7 +1946,32 @@ mod tests {
         assert_eq!(eff("ui.bg_image_dim"), json!(60));
         assert_eq!(eff("ui.expanded_groups"), json!([]));
         assert_eq!(eff("ui.confirmed_bindings"), json!([]));
+        assert_eq!(eff("ui.osc52"), json!("write"));
+        assert_eq!(eff("ui.notifications"), json!("background"));
+        assert_eq!(eff("ui.font_ligatures"), json!(false));
         assert_eq!(eff("default_shell"), Value::Null);
+    }
+
+    #[test]
+    fn osc52_notifications_and_ligatures_are_registered_on_terminal_page() {
+        let osc = find("ui.osc52").expect("ui.osc52 registered");
+        assert_eq!(osc.page, Some(Page::Terminal));
+        assert!(osc.check_value(&json!("off")));
+        assert!(osc.check_value(&json!("write")));
+        assert!(!osc.check_value(&json!("read")));
+
+        let notif = find("ui.notifications").expect("ui.notifications registered");
+        assert_eq!(notif.page, Some(Page::Terminal));
+        assert!(notif.check_value(&json!("off")));
+        assert!(notif.check_value(&json!("background")));
+        assert!(notif.check_value(&json!("always")));
+        assert!(!notif.check_value(&json!("never")));
+
+        let lig = find("ui.font_ligatures").expect("ui.font_ligatures registered");
+        assert_eq!(lig.page, Some(Page::Terminal));
+        assert!(lig.scopes.contains(&Scope::Profile));
+        assert!(matches!(lig.kind, Kind::Bool));
+        assert_eq!(lig.default.effective_json(), json!(false));
     }
 
     #[test]
@@ -1933,5 +2409,53 @@ mod search_reset_tests {
         restore(&plan, &before, &mut now);
         assert!(now.extra.is_empty());
         assert_eq!(now, before);
+    }
+
+    #[test]
+    fn toolbar_setting_validates_changes_and_resets() {
+        let mut s = AppSettings::default();
+        let row = info(crate::toolbar::SETTING_KEY);
+        assert!(!row.is_changed(&s));
+        assert!(row.is_resettable());
+        assert!(row
+            .check_value(&serde_json::to_value(crate::toolbar::ToolbarConfig::default()).unwrap()));
+        assert!(!row.check_value(&json!({"version": 1, "position": "bottom"})));
+
+        let tb = crate::toolbar::ToolbarConfig {
+            position: crate::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        crate::toolbar::save_to_settings(&mut s, &tb);
+        assert!(row.is_changed(&s));
+        assert!(row.reset(&mut s));
+        assert!(!row.is_changed(&s));
+    }
+
+    #[test]
+    fn ssh_reliability_and_connection_defaults_are_registered() {
+        let ar = find("ui.auto_reconnect").expect("ui.auto_reconnect");
+        assert!(matches!(ar.kind, Kind::Bool));
+        assert_eq!(ar.default.effective_json(), json!(false));
+        assert_eq!(ar.page, Some(Page::General));
+        assert!(ar.check_value(&json!(true)));
+        assert!(!ar.check_value(&json!(1)));
+
+        let ct = find("ui.ssh_connect_timeout_secs").expect("ui.ssh_connect_timeout_secs");
+        assert!(matches!(ct.kind, Kind::Int { min: 5, max: 120 }));
+        assert_eq!(ct.default.effective_json(), json!(15));
+        assert_eq!(ct.page, Some(Page::General));
+        assert!(ct.check_value(&json!(5)));
+        assert!(ct.check_value(&json!(120)));
+        assert!(!ct.check_value(&json!(4)));
+        assert!(!ct.check_value(&json!(121)));
+
+        let ka = find("ui.ssh_keepalive_secs").expect("ui.ssh_keepalive_secs");
+        assert!(matches!(ka.kind, Kind::Int { min: 0, max: 300 }));
+        assert_eq!(ka.default.effective_json(), json!(30));
+        assert_eq!(ka.page, Some(Page::General));
+        assert!(ka.check_value(&json!(0)));
+        assert!(ka.check_value(&json!(300)));
+        assert!(!ka.check_value(&json!(-1)));
+        assert!(!ka.check_value(&json!(301)));
     }
 }

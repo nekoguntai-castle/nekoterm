@@ -163,24 +163,303 @@ pub const MORE: &[Seg] = &[
     ((11.6, 8.0), (13.0, 8.0)),
 ];
 
+/// Window caption button: Minimize (horizontal bar).
+pub const WIN_MINIMIZE: &[Seg] = &[((3.0, 8.0), (13.0, 8.0))];
+
+/// Window caption button: Maximize (square outline).
+pub const WIN_MAXIMIZE: &[Seg] = &[
+    ((3.5, 3.5), (12.5, 3.5)),
+    ((12.5, 3.5), (12.5, 12.5)),
+    ((12.5, 12.5), (3.5, 12.5)),
+    ((3.5, 12.5), (3.5, 3.5)),
+];
+
+/// Window caption button: Restore (two overlapping squares).
+pub const WIN_RESTORE: &[Seg] = &[
+    // Front square
+    ((3.0, 5.5), (10.5, 5.5)),
+    ((10.5, 5.5), (10.5, 13.0)),
+    ((10.5, 13.0), (3.0, 13.0)),
+    ((3.0, 13.0), (3.0, 5.5)),
+    // Back square (top and right edges)
+    ((5.5, 5.5), (5.5, 3.0)),
+    ((5.5, 3.0), (13.0, 3.0)),
+    ((13.0, 3.0), (13.0, 10.5)),
+    ((13.0, 10.5), (10.5, 10.5)),
+];
+
+/// Window caption button: Close (X).
+pub const WIN_CLOSE: &[Seg] = &[((3.5, 3.5), (12.5, 12.5)), ((12.5, 3.5), (3.5, 12.5))];
+
+/// Plus: new tab / add.
+pub const NEW_TAB: &[Seg] = &[((8.0, 3.0), (8.0, 13.0)), ((3.0, 8.0), (13.0, 8.0))];
+
+/// Lightning bolt: quick connect.
+pub const QUICK_CONNECT: &[Seg] = &[
+    ((9.0, 1.5), (4.0, 8.5)),
+    ((4.0, 8.5), (8.5, 8.5)),
+    ((8.5, 8.5), (7.0, 14.5)),
+    ((7.0, 14.5), (12.0, 7.5)),
+    ((12.0, 7.5), (7.5, 7.5)),
+    ((7.5, 7.5), (9.0, 1.5)),
+];
+
+/// Split pane right: rectangle with vertical divider.
+pub const SPLIT_RIGHT: &[Seg] = &[
+    ((2.0, 3.0), (14.0, 3.0)),
+    ((14.0, 3.0), (14.0, 13.0)),
+    ((14.0, 13.0), (2.0, 13.0)),
+    ((2.0, 13.0), (2.0, 3.0)),
+    ((8.0, 3.0), (8.0, 13.0)),
+];
+
+/// Split pane down: rectangle with horizontal divider.
+pub const SPLIT_DOWN: &[Seg] = &[
+    ((2.0, 3.0), (14.0, 3.0)),
+    ((14.0, 3.0), (14.0, 13.0)),
+    ((14.0, 13.0), (2.0, 13.0)),
+    ((2.0, 13.0), (2.0, 3.0)),
+    ((2.0, 8.0), (14.0, 8.0)),
+];
+
+/// Files: folder outline.
+pub const FILES: &[Seg] = &[
+    ((1.5, 3.5), (6.0, 3.5)),
+    ((6.0, 3.5), (7.5, 5.0)),
+    ((7.5, 5.0), (14.5, 5.0)),
+    ((14.5, 5.0), (14.5, 13.5)),
+    ((14.5, 13.5), (1.5, 13.5)),
+    ((1.5, 13.5), (1.5, 3.5)),
+];
+
+/// Find: magnifier glass.
+pub const FIND: &[Seg] = &[
+    ((4.5, 6.5), (6.5, 4.5)),
+    ((6.5, 4.5), (9.0, 4.5)),
+    ((9.0, 4.5), (10.5, 6.5)),
+    ((10.5, 6.5), (10.5, 9.0)),
+    ((10.5, 9.0), (8.5, 10.5)),
+    ((8.5, 10.5), (6.0, 10.5)),
+    ((6.0, 10.5), (4.5, 8.5)),
+    ((4.5, 8.5), (4.5, 6.5)),
+    ((10.0, 10.0), (13.8, 13.8)),
+];
+
+/// Terminal prompt box.
+pub const TERMINAL: &[Seg] = &[
+    ((2.0, 3.0), (14.0, 3.0)),
+    ((14.0, 3.0), (14.0, 13.0)),
+    ((14.0, 13.0), (2.0, 13.0)),
+    ((2.0, 13.0), (2.0, 3.0)),
+    ((4.2, 6.0), (6.8, 8.0)),
+    ((6.8, 8.0), (4.2, 10.0)),
+    ((8.0, 10.0), (11.5, 10.0)),
+];
+
+/// Broadcast antenna and waves.
+pub const BROADCAST: &[Seg] = &[
+    ((8.0, 6.0), (8.0, 14.0)),
+    ((6.0, 14.0), (10.0, 14.0)),
+    ((5.0, 4.0), (3.5, 6.5)),
+    ((3.5, 6.5), (5.0, 9.0)),
+    ((11.0, 4.0), (12.5, 6.5)),
+    ((12.5, 6.5), (11.0, 9.0)),
+    ((7.2, 5.2), (8.8, 6.8)),
+];
+
+/// Record circle ring.
+pub const RECORD: &[Seg] = &[
+    ((8.0, 3.5), (11.2, 4.8)),
+    ((11.2, 4.8), (12.5, 8.0)),
+    ((12.5, 8.0), (11.2, 11.2)),
+    ((11.2, 11.2), (8.0, 12.5)),
+    ((8.0, 12.5), (4.8, 11.2)),
+    ((4.8, 11.2), (3.5, 8.0)),
+    ((3.5, 8.0), (4.8, 4.8)),
+    ((4.8, 4.8), (8.0, 3.5)),
+];
+
+/// New window: a window outline with a title bar and a plus inside.
+pub const NEW_WINDOW: &[Seg] = &[
+    ((1.5, 2.5), (14.5, 2.5)),
+    ((14.5, 2.5), (14.5, 13.5)),
+    ((14.5, 13.5), (1.5, 13.5)),
+    ((1.5, 13.5), (1.5, 2.5)),
+    ((1.5, 5.5), (14.5, 5.5)),
+    ((8.0, 7.2), (8.0, 11.8)),
+    ((5.7, 9.5), (10.3, 9.5)),
+];
+
+/// Zoom / expand corners.
+pub const ZOOM: &[Seg] = &[
+    ((2.5, 6.0), (2.5, 2.5)),
+    ((2.5, 2.5), (6.0, 2.5)),
+    ((10.0, 2.5), (13.5, 2.5)),
+    ((13.5, 2.5), (13.5, 6.0)),
+    ((13.5, 10.0), (13.5, 13.5)),
+    ((13.5, 13.5), (10.0, 13.5)),
+    ((6.0, 13.5), (2.5, 13.5)),
+    ((2.5, 13.5), (2.5, 10.0)),
+];
+
+/// Zoom / expand pane: outward corners.
+pub const PANE_ZOOM: &[Seg] = ZOOM;
+
+/// Close X.
+pub const CLOSE: &[Seg] = &[((4.0, 4.0), (12.0, 12.0)), ((12.0, 4.0), (4.0, 12.0))];
+
+/// Down chevron for dropdown menus.
+pub const CHEVRON_DOWN: &[Seg] = &[((4.5, 6.5), (8.0, 10.0)), ((8.0, 10.0), (11.5, 6.5))];
+
+/// Send paper plane.
+pub const SEND_TEXT: &[Seg] = &[
+    ((2.0, 8.0), (14.0, 3.0)),
+    ((14.0, 3.0), (10.0, 13.0)),
+    ((10.0, 13.0), (7.5, 9.2)),
+    ((7.5, 9.2), (2.0, 8.0)),
+    ((7.5, 9.2), (14.0, 3.0)),
+];
+
+/// Bookmark ribbon.
+pub const BOOKMARK: &[Seg] = &[
+    ((4.0, 2.5), (12.0, 2.5)),
+    ((12.0, 2.5), (12.0, 13.5)),
+    ((12.0, 13.5), (8.0, 10.2)),
+    ((8.0, 10.2), (4.0, 13.5)),
+    ((4.0, 13.5), (4.0, 2.5)),
+];
+
+/// Padlock.
+pub const LOCK: &[Seg] = &[
+    ((3.5, 7.5), (12.5, 7.5)),
+    ((12.5, 7.5), (12.5, 13.5)),
+    ((12.5, 13.5), (3.5, 13.5)),
+    ((3.5, 13.5), (3.5, 7.5)),
+    ((5.5, 7.5), (5.5, 5.0)),
+    ((5.5, 5.0), (6.5, 3.2)),
+    ((6.5, 3.2), (9.5, 3.2)),
+    ((9.5, 3.2), (10.5, 5.0)),
+    ((10.5, 5.0), (10.5, 7.5)),
+];
+
+/// Sidebar box.
+pub const SIDEBAR: &[Seg] = &[
+    ((2.0, 3.0), (14.0, 3.0)),
+    ((14.0, 3.0), (14.0, 13.0)),
+    ((14.0, 13.0), (2.0, 13.0)),
+    ((2.0, 13.0), (2.0, 3.0)),
+    ((6.0, 3.0), (6.0, 13.0)),
+];
+
+/// Drag handle grip ticks.
+pub const GRIP: &[Seg] = &[
+    ((6.0, 4.0), (6.0, 5.2)),
+    ((6.0, 7.4), (6.0, 8.6)),
+    ((6.0, 10.8), (6.0, 12.0)),
+    ((10.0, 4.0), (10.0, 5.2)),
+    ((10.0, 7.4), (10.0, 8.6)),
+    ((10.0, 10.8), (10.0, 12.0)),
+];
+
+/// All toolbar-selectable icons: `(id, label, segments)`.
+pub const ICON_CHOICES: &[(&str, &str, &[Seg])] = &[
+    ("terminal", "Terminal", TERMINAL),
+    ("new_tab", "New tab", NEW_TAB),
+    ("quick_connect", "Quick connect", QUICK_CONNECT),
+    ("split_right", "Split right", SPLIT_RIGHT),
+    ("split_down", "Split down", SPLIT_DOWN),
+    ("files", "Files", FILES),
+    ("find", "Find", FIND),
+    ("send_text", "Send text", SEND_TEXT),
+    ("bookmark", "Bookmark", BOOKMARK),
+    ("broadcast", "Broadcast", BROADCAST),
+    ("record", "Record", RECORD),
+    ("zoom", "Zoom", ZOOM),
+    ("sidebar", "Sidebar", SIDEBAR),
+    ("lock", "Lock", LOCK),
+    ("settings", "Settings", GEAR),
+    ("palette", "Palette", PALETTE),
+    ("keyboard", "Keyboard", KEYBOARD),
+    ("refresh", "Reconnect", REFRESH),
+    ("quick_cmd", "Quick commands", QUICK_CMD),
+    ("close", "Close", CLOSE),
+    ("more", "More", MORE),
+];
+
+/// Look up an icon's segments by its persisted identifier.
+pub fn icon_by_id(id: &str) -> Option<&'static [Seg]> {
+    ICON_CHOICES
+        .iter()
+        .find(|(k, _, _)| *k == id)
+        .map(|(_, _, segs)| *segs)
+}
+
+/// Default icon id for an action when the toolbar item specifies `icon: None`.
+pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str {
+    use crate::actions::Action;
+    use crate::ui::tiles::SplitDirection;
+    match action {
+        Action::NewTab => "new_tab",
+        Action::CloseTab | Action::ClosePane => "close",
+        Action::QuickConnect => "quick_connect",
+        Action::SplitPane { direction } | Action::SplitPaneLocal { direction } => match direction {
+            SplitDirection::Down => "split_down",
+            _ => "split_right",
+        },
+        Action::OpenFiles | Action::FilesArrangement => "files",
+        Action::FindInTerminal | Action::FocusSearch => "find",
+        Action::Settings | Action::OpenProfiles | Action::Themes => "settings",
+        Action::CommandPalette => "palette",
+        Action::ToggleSidebar | Action::FocusSidebar => "sidebar",
+        Action::ToggleBroadcast { .. } | Action::StopBroadcast => "broadcast",
+        Action::ToggleLogging => "record",
+        Action::ToggleZoom => "zoom",
+        Action::Reconnect | Action::ReconnectFresh => "refresh",
+        Action::LockVault | Action::Secrets => "lock",
+        Action::OpenBookmark { .. } => "bookmark",
+        Action::SendText { .. } | Action::RunQuickCommand { .. } => "send_text",
+        Action::ToggleQuickCommands => "quick_cmd",
+        Action::ShowShortcuts => "keyboard",
+        _ => "terminal",
+    }
+}
+
+/// Quick commands: a prompt chevron `>_` inside a rounded frame.
+pub const QUICK_CMD: &[Seg] = &[
+    // chevron `>`
+    ((3.0, 4.5), (7.5, 8.0)),
+    ((7.5, 8.0), (3.0, 11.5)),
+    // underscore `_`
+    ((8.5, 11.5), (13.5, 11.5)),
+];
+
+/// Close pane: small X.
+pub const PANE_CLOSE: &[Seg] = &[((3.5, 3.5), (12.5, 12.5)), ((12.5, 3.5), (3.5, 12.5))];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
+    icon_sized(segs, color, SIZE)
+}
+
+/// An icon of `segs` in `color`, scaled to `size` x `size` pixels.
+pub fn icon_sized(segs: &'static [Seg], color: Hsla, size: f32) -> Canvas<()> {
+    let scale = size / SIZE;
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let o = bounds.origin;
             for ((x0, y0), (x1, y1)) in segs {
-                let mut b = PathBuilder::stroke(px(1.4));
-                b.move_to(point(o.x + px(*x0), o.y + px(*y0)));
-                b.line_to(point(o.x + px(*x1), o.y + px(*y1)));
+                let mut b = PathBuilder::stroke(px(1.3));
+                b.move_to(point(o.x + px(*x0 * scale), o.y + px(*y0 * scale)));
+                b.line_to(point(o.x + px(*x1 * scale), o.y + px(*y1 * scale)));
                 if let Ok(path) = b.build() {
                     window.paint_path(path, color);
                 }
             }
         },
     )
-    .w(px(SIZE))
-    .h(px(SIZE))
+    .w(px(size))
+    .h(px(size))
 }
 
 #[cfg(test)]
@@ -199,8 +478,33 @@ mod tests {
             ("download", DOWNLOAD),
             ("new folder", NEW_FOLDER),
             ("more", MORE),
+            ("quick_cmd", QUICK_CMD),
+            ("new window", NEW_WINDOW),
+            ("pane zoom", PANE_ZOOM),
+            ("pane close", PANE_CLOSE),
             ("gear", GEAR),
             ("bell", BELL),
+            ("win_minimize", WIN_MINIMIZE),
+            ("win_maximize", WIN_MAXIMIZE),
+            ("win_restore", WIN_RESTORE),
+            ("win_close", WIN_CLOSE),
+            ("new tab", NEW_TAB),
+            ("quick connect", QUICK_CONNECT),
+            ("split right", SPLIT_RIGHT),
+            ("split down", SPLIT_DOWN),
+            ("files", FILES),
+            ("find", FIND),
+            ("terminal", TERMINAL),
+            ("broadcast", BROADCAST),
+            ("record", RECORD),
+            ("zoom", ZOOM),
+            ("close", CLOSE),
+            ("chevron down", CHEVRON_DOWN),
+            ("send text", SEND_TEXT),
+            ("bookmark", BOOKMARK),
+            ("lock", LOCK),
+            ("sidebar", SIDEBAR),
+            ("grip", GRIP),
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {
@@ -208,6 +512,27 @@ mod tests {
                     assert!((0.0..=SIZE).contains(v), "{name}: {v}");
                 }
                 assert!(x0 != x1 || y0 != y1, "{name}: a point");
+            }
+        }
+        for (id, label, _) in ICON_CHOICES {
+            assert!(!label.is_empty(), "{id}");
+            assert!(icon_by_id(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn default_toolbar_item_icons_are_all_recognized() {
+        for item in nekoterm_store::toolbar::default_items() {
+            match item.kind {
+                nekoterm_store::toolbar::ToolbarItemKind::Button { icon: Some(ic), .. }
+                | nekoterm_store::toolbar::ToolbarItemKind::Menu { icon: Some(ic), .. } => {
+                    assert!(
+                        icon_by_id(&ic).is_some(),
+                        "default toolbar item {} references unknown icon {ic:?}",
+                        item.id
+                    );
+                }
+                _ => {}
             }
         }
     }

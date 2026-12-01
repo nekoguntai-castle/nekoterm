@@ -19,10 +19,15 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
         kind,
         DialogKind::Editor(_)
             | DialogKind::Settings(_)
+            | DialogKind::SettingsQuickNew
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
             | DialogKind::Sync
+            | DialogKind::Triggers
+            | DialogKind::SaveLayout(_)
+            | DialogKind::SshConfigImport { .. }
             | DialogKind::Unlock { .. }
+            | DialogKind::McpServers
     );
     !needs_store || services_ready
 }
@@ -38,6 +43,8 @@ pub fn open(
     if !can_open(&kind, root.services_ready(), root.is_temporary_session(cx)) {
         return;
     }
+    let dismissable = crate::ui::modal::backdrop_dismisses(&kind);
+    let mut settings_dismiss = None;
     match kind {
         DialogKind::Editor(t) => {
             let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
@@ -51,6 +58,18 @@ pub fn open(
             let d = cx.new(|cx| {
                 let mut d = SettingsDialog::new(s, window, cx);
                 d.attach_update(ctl, cx);
+                d
+            });
+            settings_dismiss = Some(d.clone());
+            root.push_modal(d, ModalRole::Settings, prev, window, cx);
+        }
+        DialogKind::SettingsQuickNew => {
+            let ctl = root.update_controller();
+            let d = cx.new(|cx| {
+                let mut d =
+                    SettingsDialog::new(crate::app::SettingsSection::QuickCommands, window, cx);
+                d.attach_update(ctl, cx);
+                d.open_quick_new(window, cx);
                 d
             });
             root.push_modal(d, ModalRole::Settings, prev, window, cx);
@@ -84,6 +103,11 @@ pub fn open(
                 d2.update(cx, |d, cx| d.vault_locked(cx))
             }));
         }
+        DialogKind::SshConfigImport { preselect } => {
+            let d =
+                cx.new(|cx| crate::ssh_import::SshConfigImportDialog::new(preselect, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Unlock { reason } => {
             let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
@@ -96,12 +120,52 @@ pub fn open(
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::X11Trust, prev, window, cx);
         }
+        DialogKind::AgentFwdTrust(spec) => {
+            let d =
+                cx.new(|cx| crate::agent_fwd_dialog::AgentFwdTrustDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx);
+        }
+        DialogKind::PortForwards(spec) => {
+            let d = cx.new(|cx| crate::forwards_dialog::PortForwardsDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::PortForwards, prev, window, cx);
+        }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::QuickPrompt(spec) => {
+            let d =
+                cx.new(|cx| crate::quick_prompt::QuickCommandPromptDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Prompt(spec) => {
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::SaveLayout(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::SaveLayoutDialog::new(
+                    spec.initial_name,
+                    spec.tree,
+                    spec.stats,
+                    window,
+                    cx,
+                )
+            });
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::LayoutParams(spec) => {
+            let d = cx.new(|cx| {
+                crate::layouts_ui::LayoutParamsDialog::new(
+                    spec.layout_name,
+                    spec.params,
+                    spec.has_commands,
+                    spec.danger,
+                    spec.on_submit,
+                    window,
+                    cx,
+                )
+            });
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::ShellSetup => {
@@ -122,7 +186,37 @@ pub fn open(
             let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::Triggers => {
+            let d = cx.new(|cx| crate::triggers_ui::TriggersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::Keygen => {
+            let active = root.active_ssh_target(cx);
+            let d = cx.new(|cx| crate::keygen_ui::KeygenDialog::new(active, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::Containers => {
+            let d = cx.new(|cx| crate::containers_ui::ContainersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::McpServers => {
+            let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::KnownHosts => {
+            let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
+    }
+    if dismissable {
+        if let Some(d) = settings_dismiss {
+            root.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.close_from_backdrop(cx));
+            }));
+        } else {
+            root.allow_backdrop_dismiss_for_top(cx);
+        }
     }
 }
 
@@ -148,7 +242,12 @@ mod tests {
         assert!(!can_open(&DialogKind::Sync, false, false));
         assert!(can_open(&DialogKind::Sync, true, false));
         assert!(!can_open(&DialogKind::Sync, true, true));
+        assert!(!can_open(&DialogKind::Triggers, false, false));
+        assert!(can_open(&DialogKind::Triggers, true, false));
+        assert!(can_open(&DialogKind::Keygen, false, false));
+        assert!(can_open(&DialogKind::Containers, false, false));
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
+        assert!(can_open(&DialogKind::KnownHosts, false, false));
     }
 }

@@ -23,6 +23,7 @@ pub mod history;
 pub mod itermcolors;
 pub mod keychain;
 pub(crate) mod keychain_live;
+pub mod layouts;
 pub mod lease;
 pub mod migrations;
 pub mod model;
@@ -37,11 +38,17 @@ pub mod stream_model;
 pub mod sync;
 mod sync_fs;
 pub mod theme;
+pub mod toolbar;
+pub mod triggers;
 pub mod util;
 pub mod vault;
 
 pub use binding::{Destination, SecretRead};
 pub use error::{Error, Result};
+pub use layouts::{
+    LayoutAxis, LayoutChild, LayoutError, LayoutNode, LayoutParam, PaneTemplate, PaneTemplateKind,
+    SavedLayout,
+};
 pub use model::{Bookmark, BookmarkSummary, DeleteMode, Group, Session, SessionKind};
 pub use quick_commands::{QuickCommand, QuickCommandError, QuickCommandInput};
 pub use secrets::{SecretKey, SecretStore, SecretString};

@@ -20,9 +20,16 @@
 //!   the records the scrollback no longer holds ([`MarkTracker::trim_before`]).
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Most records kept per terminal.
 pub const MAX_RECORDS: usize = 2000;
+
+/// Most characters kept for a command's sticky prompt label.
+pub const MAX_COMMAND_CHARS: usize = 256;
+
+/// Minimum command duration before a badge is shown.
+pub const DURATION_BADGE_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// A line that keeps its number while it scrolls. Signed: a resize that reflows the text can put
 /// lines above the number the counter started from.
@@ -53,7 +60,7 @@ impl Pos {
 }
 
 /// One prompt and what came of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub prompt: Pos,
     /// Where the command line starts.
@@ -64,6 +71,14 @@ pub struct Record {
     pub end: Option<Pos>,
     /// The exit status the shell reported at the end.
     pub exit: Option<i32>,
+    /// When the command started executing (OSC 133;C).
+    pub started_at: Option<Instant>,
+    /// When the command finished executing (OSC 133;D).
+    pub finished_at: Option<Instant>,
+    /// Elapsed execution time (`finished_at - started_at`).
+    pub duration: Option<Duration>,
+    /// Sanitized single-line command text captured at C, for sticky display.
+    pub command: Option<String>,
 }
 
 impl Record {
@@ -76,6 +91,106 @@ impl Record {
     pub fn finished(&self) -> bool {
         self.output.is_some() && self.end.is_some()
     }
+
+    /// Execution duration of a finished command, if both C and D were observed.
+    pub fn duration(&self) -> Option<Duration> {
+        self.finished().then_some(self.duration).flatten()
+    }
+
+    /// Exact `(output_start, output_end)` positions for a finished command.
+    pub fn output_span(&self) -> Option<(Pos, Pos)> {
+        Some((self.output?, self.end?))
+    }
+
+    /// Last grid line holding output for a finished command (an `end` at column 0 belongs to the
+    /// following prompt line, so the output ends on the row above unless `end == output`).
+    /// Returns `None` for zero-output commands (`end <= output`).
+    pub fn output_last_row(&self) -> Option<LineId> {
+        let (out, end) = self.output_span()?;
+        if end <= out {
+            return None;
+        }
+        if end.col == 0 && end.line > out.line {
+            Some(end.line - 1)
+        } else {
+            Some(end.line)
+        }
+    }
+
+    /// `(prompt_row, output_start_row, output_end_row)` for a finished command block.
+    pub fn row_span(&self) -> Option<(LineId, LineId, LineId)> {
+        let out = self.output?;
+        let last = self.output_last_row()?;
+        Some((self.prompt.line, out.line, last))
+    }
+}
+
+/// Format a command execution duration for display (`>= 1.0s` -> `"1.2s"`, `"2m 14s"`, `"1h 03m"`).
+/// Returns `None` when below [`DURATION_BADGE_THRESHOLD`].
+pub fn format_duration(d: Duration) -> Option<String> {
+    if d < DURATION_BADGE_THRESHOLD {
+        return None;
+    }
+    let tenths = (d.as_millis() + 50) / 100;
+    if tenths < 600 {
+        return Some(format!("{:.1}s", tenths as f64 / 10.0));
+    }
+    let secs = (tenths as u64 / 10).max(d.as_secs());
+    if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        return Some(format!("{mins}m {rem:02}s"));
+    }
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    Some(format!("{hours}h {mins:02}m"))
+}
+
+fn is_hidden_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Sanitize captured command text from untrusted terminal cells into a single bounded line.
+pub fn sanitize_command(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_COMMAND_CHARS));
+    let mut chars = 0usize;
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if is_hidden_format_char(c) {
+            continue;
+        }
+        let ch = if c.is_control() || c.is_whitespace() {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+            ' '
+        } else {
+            prev_space = false;
+            c
+        };
+        if chars >= MAX_COMMAND_CHARS {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +217,11 @@ impl MarkTracker {
 
     /// A mark arrived with the cursor at `pos`; `exit` is the status of a D.
     pub fn event(&mut self, kind: MarkKind, exit: Option<i32>, pos: Pos) {
+        self.event_at(kind, exit, pos, Instant::now());
+    }
+
+    /// Like [`MarkTracker::event`] with an explicit timestamp (used by tests and callers).
+    pub fn event_at(&mut self, kind: MarkKind, exit: Option<i32>, pos: Pos, now: Instant) {
         match kind {
             MarkKind::PromptStart => {
                 while self
@@ -121,6 +241,10 @@ impl MarkTracker {
                     output: None,
                     end: None,
                     exit: None,
+                    started_at: None,
+                    finished_at: None,
+                    duration: None,
+                    command: None,
                 });
                 while self.records.len() > MAX_RECORDS {
                     self.records.pop_front();
@@ -141,6 +265,7 @@ impl MarkTracker {
                     && pos >= r.input.unwrap_or(r.prompt)
                 {
                     r.output = Some(pos);
+                    r.started_at = Some(now);
                 }
             }
             MarkKind::CommandEnd => {
@@ -151,9 +276,37 @@ impl MarkTracker {
                 {
                     r.end = Some(pos);
                     r.exit = exit;
+                    r.finished_at = Some(now);
+                    r.duration = r.started_at.map(|s| now.saturating_duration_since(s));
                 }
             }
         }
+    }
+
+    /// Attach sanitized command text to the most recent record (typically when C arrives).
+    pub fn set_last_command(&mut self, raw: &str) {
+        if let Some(r) = self.records.back_mut()
+            && r.command.is_none()
+        {
+            let clean = sanitize_command(raw);
+            if !clean.is_empty() {
+                r.command = Some(clean);
+            }
+        }
+    }
+
+    /// Find the record whose prompt starts on `line`.
+    pub fn record_at_prompt_row(&self, line: LineId) -> Option<&Record> {
+        let idx = self.records.partition_point(|r| r.prompt.line < line);
+        self.records.get(idx).filter(|r| r.prompt.line == line)
+    }
+
+    /// Find the finished command block whose span covers `line`.
+    pub fn block_containing_row(&self, line: LineId) -> Option<&Record> {
+        let idx = self.records.partition_point(|r| r.prompt.line <= line);
+        let cand = idx.checked_sub(1).and_then(|i| self.records.get(i))?;
+        let last = cand.output_last_row()?;
+        (cand.prompt.line <= line && line <= last).then_some(cand)
     }
 
     /// Forget the records whose prompt is above `oldest` (the oldest line the scrollback still
@@ -211,6 +364,10 @@ impl MarkTracker {
                 output,
                 end,
                 exit: if end.is_some() { r.exit } else { None },
+                started_at: if output.is_some() { r.started_at } else { None },
+                finished_at: if end.is_some() { r.finished_at } else { None },
+                duration: if end.is_some() { r.duration } else { None },
+                command: r.command,
             });
         }
         // Positions that no longer keep their order (a mapping that merged lines) are not
@@ -247,7 +404,7 @@ mod tests {
     fn a_normal_sequence_makes_one_record() {
         let mut t = MarkTracker::new();
         command(&mut t, 10, 13, 0);
-        let r = t.records()[0];
+        let r = &t.records()[0];
         assert_eq!(r.prompt, p(10));
         assert_eq!(r.input, Some(Pos::new(10, 2)));
         assert_eq!(r.output, Some(p(11)));
@@ -329,7 +486,7 @@ mod tests {
         t.event(OutputStart, None, p(5));
         t.event(CommandEnd, Some(0), p(6));
         t.event(CommandEnd, Some(9), p(8));
-        let r = t.records()[0];
+        let r = &t.records()[0];
         assert_eq!(r.input, Some(Pos::new(1, 2)));
         assert_eq!(r.output, Some(p(2)));
         assert_eq!((r.end, r.exit), (Some(p(6)), Some(0)));
@@ -412,7 +569,7 @@ mod tests {
         command(&mut t, 20, 22, 1);
         t.remap(|q| (q.line >= 20).then(|| Pos::new(q.line - 5, q.col)));
         assert_eq!(t.records().len(), 1);
-        let r = t.records()[0];
+        let r = &t.records()[0];
         assert_eq!(r.prompt, p(15));
         assert_eq!(r.output, Some(p(16)));
         assert_eq!(r.end, Some(p(17)));
@@ -424,7 +581,7 @@ mod tests {
         let mut t = MarkTracker::new();
         command(&mut t, 10, 12, 1);
         t.remap(|q| (q.line != 11).then_some(q));
-        let r = t.records()[0];
+        let r = &t.records()[0];
         assert_eq!((r.output, r.end, r.exit), (None, None, None));
         assert!(!r.failed());
     }
@@ -437,5 +594,81 @@ mod tests {
         // a mapping that sends both prompts to the same line
         t.remap(|q| Some(Pos::new(q.line / 100, q.col)));
         assert_eq!(t.records().len(), 1);
+    }
+
+    #[test]
+    fn duration_and_row_spans_are_tracked_accurately() {
+        let mut t = MarkTracker::new();
+        let t0 = Instant::now();
+        t.event_at(PromptStart, None, p(10), t0);
+        t.event_at(CommandStart, None, Pos::new(10, 2), t0);
+        t.set_last_command("cargo\t test \u{202e}--release\n");
+        let t1 = t0 + Duration::from_millis(250);
+        t.event_at(OutputStart, None, p(11), t1);
+        let t2 = t1 + Duration::from_millis(2450);
+        t.event_at(CommandEnd, Some(0), p(15), t2);
+
+        let r = &t.records()[0];
+        assert_eq!(r.duration(), Some(Duration::from_millis(2450)));
+        assert_eq!(r.command.as_deref(), Some("cargo test --release"));
+        assert_eq!(r.row_span(), Some((10, 11, 14)));
+        assert_eq!(r.output_last_row(), Some(14));
+        assert_eq!(t.record_at_prompt_row(10).map(|x| x.prompt.line), Some(10));
+        assert_eq!(t.record_at_prompt_row(11), None);
+        assert_eq!(t.block_containing_row(12).map(|x| x.prompt.line), Some(10));
+        assert_eq!(t.block_containing_row(15), None);
+    }
+
+    #[test]
+    fn format_duration_thresholds_and_units() {
+        assert_eq!(format_duration(Duration::from_millis(999)), None);
+        assert_eq!(
+            format_duration(Duration::from_millis(1000)).as_deref(),
+            Some("1.0s")
+        );
+        assert_eq!(
+            format_duration(Duration::from_millis(1234)).as_deref(),
+            Some("1.2s")
+        );
+        assert_eq!(
+            format_duration(Duration::from_millis(59_960)).as_deref(),
+            Some("1m 00s")
+        );
+        assert_eq!(
+            format_duration(Duration::from_secs(134)).as_deref(),
+            Some("2m 14s")
+        );
+        assert_eq!(
+            format_duration(Duration::from_secs(3780)).as_deref(),
+            Some("1h 03m")
+        );
+    }
+
+    #[test]
+    fn sanitize_command_strips_bidi_controls_and_bounds_length() {
+        let dirty = format!(
+            "ls \u{202e}foo\x07bar   {}",
+            "x".repeat(MAX_COMMAND_CHARS + 50)
+        );
+        let clean = sanitize_command(&dirty);
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\x07'));
+        assert!(clean.starts_with("ls foo bar "));
+        assert_eq!(clean.chars().count(), MAX_COMMAND_CHARS);
+    }
+
+    #[test]
+    fn zero_output_command_returns_none_for_output_last_row() {
+        let mut t = MarkTracker::new();
+        t.event(PromptStart, None, p(10));
+        t.event(CommandStart, None, Pos::new(10, 2));
+        t.event(OutputStart, None, p(11));
+        t.event(CommandEnd, Some(0), p(11));
+
+        let r = &t.records()[0];
+        assert!(r.finished());
+        assert_eq!(r.output_last_row(), None);
+        assert_eq!(r.row_span(), None);
+        assert_eq!(t.block_containing_row(11), None);
     }
 }

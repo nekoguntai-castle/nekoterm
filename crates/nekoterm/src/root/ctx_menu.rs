@@ -13,6 +13,7 @@ use gpui::ClipboardItem;
 pub(super) struct TermMenu {
     pane: PaneId,
     state: MenuState,
+    block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
     menu: Entity<ContextMenu>,
     _sub: Subscription,
 }
@@ -41,22 +42,21 @@ impl Root {
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
         let same_host = crate::tab_label::splits_to_same_host(&ps.split_source(cx));
         let tab = self.ws.tabs.get(self.ws.active);
+        let recording = ps
+            .view
+            .terminal(cx)
+            .is_some_and(|v| v.read(cx).is_casting());
         let state = MenuState {
             selection: req.selection,
             url: req.url,
             ssh,
             same_host,
-            panes: tab.map_or(1, |t| t.layout.leaves().len()),
+            panes: tab.map_or(1, |t| t.pane_count()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
-            keys: term_menu::PaneKeys {
-                zoom: self.keymap.label(&Action::ToggleZoom),
-                close_pane: self.keymap.label(&Action::ClosePane),
-                close_tab: self.keymap.label(&Action::CloseTab),
-                find: self.keymap.label(&Action::FindInTerminal),
-                last_output: self.keymap.label(&Action::CopyLastOutput),
-                previous_prompt: self.keymap.label(&Action::PreviousPrompt),
-                next_prompt: self.keymap.label(&Action::NextPrompt),
-            },
+            floating: tab.is_some_and(|t| t.is_floating(pane)),
+            has_block: req.block_prompt_line.is_some(),
+            recording,
+            keys: term_menu::PaneKeys::from_keymap(&self.keymap),
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
@@ -89,6 +89,7 @@ impl Root {
         self.active_menu = Some(ActiveMenu::Term(Box::new(TermMenu {
             pane,
             state,
+            block_prompt_line: req.block_prompt_line,
             menu,
             _sub: sub,
         })));
@@ -128,7 +129,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (pane, state) = (open.pane, open.state);
+        let (pane, state, block_prompt_line) = (open.pane, open.state, open.block_prompt_line);
         // A pane that went away or lost its place while the menu was open gets nothing.
         if !self.ws.is_active(pane) {
             return;
@@ -138,9 +139,9 @@ impl Root {
         };
         // Zoom and Close mean what the menu said when it opened: if the tab's pane count or zoom
         // changed meanwhile (the other pane exited), the choice is dropped.
-        if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
+        if matches!(cmd, Cmd::ZoomPane | Cmd::DetachPane | Cmd::ClosePane) {
             let tab = self.ws.tabs.get(self.ws.active);
-            let panes = tab.map_or(1, |t| t.layout.leaves().len());
+            let panes = tab.map_or(1, |t| t.pane_count());
             let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
             if term_menu::pane_entries_stale(&state, panes, zoomed) {
                 return;
@@ -201,17 +202,52 @@ impl Root {
             // The keys' own actions: Close pane asks about a running session or transfers, and
             // with one pane it is the tab's own close question.
             Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
+            Cmd::DetachPane => self.run_action(Action::DetachPane, window, cx),
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
+            Cmd::FloatPane => self.run_action(Action::ToggleFloatPane, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
+            Cmd::PortForwards => self.run_action(Action::PortForwards, window, cx),
             Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
+            Cmd::SelectCommandOutput => {
+                if let (Some(t), Some(line)) = (terminal, block_prompt_line) {
+                    t.update(cx, |v, cx| {
+                        v.select_block_output(line, cx);
+                    });
+                }
+            }
+            Cmd::CopyCommandOutput => {
+                if let (Some(t), Some(line)) = (terminal, block_prompt_line) {
+                    let cut = t.update(cx, |v, cx| v.copy_block_output(line, cx));
+                    match cut {
+                        Some(true) => self.toast(
+                            ToastLevel::Info,
+                            "Copied command output (truncated at 1 MB).".into(),
+                            cx,
+                        ),
+                        Some(false) => {
+                            self.toast(ToastLevel::Success, "Copied command output.".into(), cx)
+                        }
+                        None => {}
+                    }
+                }
+            }
             Cmd::PreviousPrompt => self.run_action(Action::PreviousPrompt, window, cx),
             Cmd::NextPrompt => self.run_action(Action::NextPrompt, window, cx),
+            Cmd::ToggleAsciinemaRecord => {
+                self.run_action(Action::ToggleAsciinemaRecord, window, cx)
+            }
+            Cmd::ExportAsciinema => self.run_action(Action::ExportAsciinema, window, cx),
         }
     }
 
     /// Ask before a link from the terminal opens in the browser. The text came from a program or
     /// a server, so the dialog shows the whole address, neutralised.
-    fn confirm_open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_open_link(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(link) = term_menu::parse_link(&url) else {
             return;
         };

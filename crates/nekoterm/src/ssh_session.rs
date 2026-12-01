@@ -4,20 +4,17 @@
 
 use crate::session::Connected;
 use crate::streams::adapter::{self, Flavour};
-use nekoterm_core::ssh::SshConnection;
-use std::sync::Arc;
+use nekoterm_core::ssh::{SharedSshLease, ShellOptions};
 
-/// Open the login shell on an established connection.
-pub async fn open(
-    conn: &Arc<SshConnection>,
-    cols: u16,
-    rows: u16,
+/// Open a shell on a leased SSH connection, consuming `lease` directly into the shell owner slot
+/// so `lease_count()` never spikes by `+1` during channel setup.
+pub async fn open_leased(
+    lease: SharedSshLease,
+    opts: &ShellOptions,
+    detect_inband: bool,
 ) -> Result<Connected, nekoterm_core::ssh::SshError> {
-    let mut opts = conn.shell_defaults();
-    opts.cols = cols;
-    opts.rows = rows;
-    let (shell, rx) = conn.open_shell_owned(&opts).await?;
+    let (shell, rx) = lease.into_open_shell(opts).await?;
     let (byte, events) = nekoterm_core::stream::adopt_ssh_shell(shell, rx);
-    adapter::connected(byte, events, Flavour::Ssh)
+    adapter::connected_with_detect(byte, events, Flavour::Ssh, detect_inband)
         .map_err(nekoterm_core::ssh::SshError::ConnectionLost)
 }

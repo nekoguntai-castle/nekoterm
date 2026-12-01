@@ -30,7 +30,8 @@ mod tree;
 mod wire;
 
 pub use client::{
-    DirEntry, DirReader, Extensions, Limits, LinkTarget, SftpClient, SftpFile, SftpOptions, VfsStat,
+    DirEntry, DirReader, Extensions, Limits, LinkTarget, SftpClient, SftpFile, SftpOptions,
+    VfsStat, mask_permission_bits,
 };
 pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_transfer_with};
 pub use error::SftpError;

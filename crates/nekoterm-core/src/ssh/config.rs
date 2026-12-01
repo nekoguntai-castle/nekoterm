@@ -135,7 +135,7 @@ pub struct SshConfig {
     deps: Vec<PathBuf>,
 }
 
-/// A concrete host from the config, for an import screen.
+/// A concrete host from the config, for discovery and import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSummary {
     pub alias: String,
@@ -144,6 +144,10 @@ pub struct HostSummary {
     pub port: u16,
     pub identity_files: Vec<PathBuf>,
     pub proxy_jump: Option<String>,
+    pub proxy_command: Option<String>,
+    pub jumps: Vec<Endpoint>,
+    pub forward_x11: bool,
+    pub forward_x11_trusted: bool,
     pub source: PathBuf,
     pub line: usize,
 }
@@ -159,6 +163,10 @@ pub struct ResolvedHost {
     /// A `PreferredAuthentications` line applied to this host, so `options.target.auth` is an order
     /// the user chose (minus what other lines switched off), not the default one.
     pub preferred_auth_explicit: bool,
+    /// A `ServerAliveInterval` line applied to this host.
+    pub keepalive_explicit: bool,
+    /// A `ConnectTimeout` line applied to this host.
+    pub connect_timeout_explicit: bool,
     pub warnings: Vec<String>,
 }
 
@@ -563,8 +571,15 @@ impl SshConfig {
 
     /// Concrete (non-wildcard) host aliases in file order.
     pub fn list_hosts(&self) -> Vec<HostSummary> {
+        self.list_hosts_with_warnings().0
+    }
+
+    /// Concrete (non-wildcard) host aliases in file order, plus any config/resolution warnings.
+    pub fn list_hosts_with_warnings(&self) -> (Vec<HostSummary>, Vec<String>) {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut warnings: Vec<String> = self.warnings.clone();
+        let mut seen_warnings: HashSet<String> = warnings.iter().cloned().collect();
         for b in &self.blocks {
             let Cond::Host(pats) = &b.cond else { continue };
             for p in pats {
@@ -572,20 +587,38 @@ impl SshConfig {
                     continue;
                 }
                 if let Ok(r) = self.resolve(p, None, None) {
+                    let proxy_jump = self
+                        .raw_values(p, "proxyjump")
+                        .into_iter()
+                        .next()
+                        .filter(|v| !v.eq_ignore_ascii_case("none"));
+                    let proxy_command = match &r.options.proxy {
+                        Some(Proxy::Command { command, .. }) => Some(command.clone()),
+                        _ => None,
+                    };
+                    for w in r.warnings {
+                        if seen_warnings.insert(w.clone()) {
+                            warnings.push(w);
+                        }
+                    }
                     out.push(HostSummary {
                         alias: p.clone(),
                         hostname: r.options.target.host.clone(),
-                        user: Some(r.options.target.user.clone()),
+                        user: r.user_known.then(|| r.options.target.user.clone()),
                         port: r.options.target.port,
                         identity_files: r.options.target.identity_files.clone(),
-                        proxy_jump: self.raw_values(p, "proxyjump").first().cloned(),
+                        proxy_jump,
+                        proxy_command,
+                        jumps: r.options.jumps.clone(),
+                        forward_x11: r.options.forward_x11,
+                        forward_x11_trusted: r.options.forward_x11_trusted,
                         source: b.file.clone(),
                         line: b.line,
                     });
                 }
             }
         }
-        out
+        (out, warnings)
     }
 
     /// Does any non-wildcard `Host` line name this alias?
@@ -770,14 +803,18 @@ impl SshConfig {
             target: ep,
             ..ConnectOptions::default()
         };
+        let mut keepalive_explicit = false;
         if let Some(v) = first("serveraliveinterval").and_then(|v| v.parse::<u64>().ok()) {
             opts.keepalive_interval_secs = (v > 0).then_some(v);
+            keepalive_explicit = true;
         }
         if let Some(v) = first("serveralivecountmax").and_then(|v| v.parse::<u32>().ok()) {
             opts.keepalive_max = v.max(1);
         }
+        let mut connect_timeout_explicit = false;
         if let Some(v) = first("connecttimeout").and_then(|v| v.parse::<u64>().ok()) {
             opts.connect_timeout_secs = v.max(1);
+            connect_timeout_explicit = true;
         }
         if let Some(v) = first("stricthostkeychecking") {
             opts.strict_host_key_checking = match v.to_lowercase().as_str() {
@@ -793,6 +830,7 @@ impl SshConfig {
             opts.known_hosts = Some(expand_tilde(&expand(&v)));
         }
         opts.hash_known_hosts = first("hashknownhosts").is_some_and(|v| yes(&v));
+        opts.forward_agent = first("forwardagent").is_some_and(|v| yes(&v));
         opts.forward_x11 = first("forwardx11").is_some_and(|v| yes(&v));
         opts.forward_x11_trusted = first("forwardx11trusted").is_some_and(|v| yes(&v));
         if let Some(v) = first("forwardx11timeout") {
@@ -936,6 +974,11 @@ impl SshConfig {
             for spec in j.split(',') {
                 let (juser, jhost, jport) = parse_target(spec.trim());
                 let r = self.resolve_depth(&jhost, juser.as_deref(), jport, depth + 1)?;
+                if r.options.proxy.is_some() {
+                    warnings.push(format!(
+                        "ProxyJump hop {jhost} had a ProxyCommand that cannot be carried over"
+                    ));
+                }
                 let mut hop = r.options.target;
                 // A jump host follows its own block for host key handling.
                 hop.known_hosts = r.options.known_hosts.clone();
@@ -971,6 +1014,8 @@ impl SshConfig {
             options: opts,
             user_known,
             preferred_auth_explicit,
+            keepalive_explicit,
+            connect_timeout_explicit,
             warnings,
         })
     }
@@ -1330,6 +1375,43 @@ mod tests {
         assert_eq!(l, vec!["a", "b", "c"]);
     }
 
+    #[test]
+    fn list_hosts_exposes_resolved_fields_x11_and_proxies() {
+        let c = cfg(
+            "Host bastion\n  HostName 10.0.0.1\n  User ops\n  Port 2200\n\
+             Host prod\n  HostName 10.0.1.5\n  User deploy\n  Port 2222\n  ProxyJump bastion\n  ForwardX11 yes\n  ForwardX11Trusted yes\n\
+             Host tun\n  HostName tun.example\n  ProxyCommand nc %h %p\n  ForwardX11 yes\n\
+             Host plain\n  HostName plain.example\n  ProxyJump none\n",
+        );
+        let hosts = c.list_hosts();
+        assert_eq!(hosts.len(), 4);
+
+        let prod = &hosts[1];
+        assert_eq!(prod.alias, "prod");
+        assert_eq!(prod.hostname, "10.0.1.5");
+        assert_eq!(prod.user.as_deref(), Some("deploy"));
+        assert_eq!(prod.port, 2222);
+        assert_eq!(prod.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(prod.proxy_command, None);
+        assert_eq!(prod.jumps.len(), 1);
+        assert_eq!(prod.jumps[0].host, "10.0.0.1");
+        assert_eq!(prod.jumps[0].user, "ops");
+        assert_eq!(prod.jumps[0].port, 2200);
+        assert!(prod.forward_x11);
+        assert!(prod.forward_x11_trusted);
+
+        let tun = &hosts[2];
+        assert_eq!(tun.user, None, "no User directive means user is None");
+        assert_eq!(tun.proxy_jump, None);
+        assert_eq!(tun.proxy_command.as_deref(), Some("nc %h %p"));
+        assert!(tun.forward_x11);
+        assert!(!tun.forward_x11_trusted);
+
+        let plain = &hosts[3];
+        assert_eq!(plain.proxy_jump, None, "ProxyJump none is treated as unset");
+        assert!(!plain.forward_x11);
+    }
+
     /// CVE-2023-51385 pattern: a hostile target string must never reach `sh -c` through %h/%r/%n.
     #[test]
     fn hostile_targets_are_refused_before_any_command_is_built() {
@@ -1416,6 +1498,39 @@ mod tests {
         assert_eq!(y.options.forward_x11_timeout_secs, None);
         assert!(y.warnings.iter().any(|w| w.contains("ForwardX11Timeout")));
         assert!(!c.resolve("z", None, None).expect("ok").options.forward_x11);
+    }
+
+    #[test]
+    fn forward_agent_option_is_read() {
+        let c = cfg(
+            "Host a\n  ForwardAgent yes\nHost b\n  ForwardAgent no\nHost c\n  User alice\nHost *\n  ForwardAgent yes\n",
+        );
+        assert!(
+            c.resolve("a", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            !c.resolve("b", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            c.resolve("c", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        let plain = cfg("Host d\n  User bob\n");
+        assert!(
+            !plain
+                .resolve("d", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
     }
 
     #[test]
@@ -1642,6 +1757,29 @@ mod tests {
         assert_eq!(
             parse_target_checked("[::1]:2222").unwrap(),
             (None, "::1".into(), Some(2222))
+        );
+    }
+
+    #[test]
+    fn proxyjump_hop_with_proxycommand_emits_warning() {
+        let c = cfg(
+            "Host hop\n  HostName 10.0.0.1\n  User bastion\n  ProxyCommand nc -X 5 %h %p\nHost target\n  HostName 10.0.0.2\n  User app\n  ProxyJump hop\n",
+        );
+        let r = c.resolve("target", None, None).expect("resolve target");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("ProxyJump hop hop") && w.contains("ProxyCommand")),
+            "expected ProxyJump hop ProxyCommand warning, got {:?}",
+            r.warnings
+        );
+        let (_, list_warnings) = c.list_hosts_with_warnings();
+        assert!(
+            list_warnings
+                .iter()
+                .any(|w| w.contains("ProxyJump hop hop") && w.contains("ProxyCommand")),
+            "expected list_hosts_with_warnings to include warning, got {:?}",
+            list_warnings
         );
     }
 }

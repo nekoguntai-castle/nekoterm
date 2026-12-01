@@ -3,6 +3,20 @@
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+pub(super) fn system_locale() -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn bell() {}
+
 pub(super) fn user_name() -> Option<String> {
     for var in ["USER", "LOGNAME"] {
         if let Ok(u) = std::env::var(var)
@@ -57,9 +71,13 @@ fn lookup_passwd_name(uid: libc::uid_t) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "macos_foreground.rs"]
+mod macos_foreground;
+
 /// Linux: `/proc/<pid>/stat` names the terminal's foreground process group (field 8, `tpgid`),
 /// and `/proc/<that>/cwd` is its directory. A group whose leader has gone is looked up as the
-/// shell. Other Unix systems have no `/proc` to ask.
+/// shell. macOS uses `libproc` (`macos_foreground`). Other Unix systems have no source to ask.
 #[cfg(target_os = "linux")]
 pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
     let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
@@ -84,19 +102,35 @@ pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
     foreground_group_of(&stat).filter(|p| *p > 0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
+    macos_foreground::foreground(shell_pid)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
+    macos_foreground::foreground_group(shell_pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn foreground(_shell_pid: u32) -> Option<super::Foreground> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
     None
 }
 
-/// See `platform::shell_in_foreground`: the same answer [`foreground`] gives.
+/// See `platform::shell_in_foreground`.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
     foreground(shell_pid).map(|f| f.shell_is_foreground)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    macos_foreground::shell_in_foreground(shell_pid)
 }
 
 /// `tpgid` out of the text of `/proc/<pid>/stat`: the fields after the command name (which is in
@@ -142,7 +176,12 @@ pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
+    macos_foreground::session_procs(shell_pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn session_procs(_shell_pid: u32) -> super::SessionProcs {
     super::SessionProcs::Unknown
 }
@@ -244,26 +283,23 @@ pub(super) fn dir_is_shared(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o077 != 0)
 }
 
-/// Show a folder in the system file manager (`open` on macOS, `xdg-open` elsewhere).
-pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let prog = "open";
-    #[cfg(not(target_os = "macos"))]
-    let prog = "xdg-open";
-    // Guard relative paths starting with `-` so `open`/`xdg-open` never parses them as options.
-    let arg = if dir.is_relative()
-        && dir
+/// Guard relative paths starting with `-` so `open`/`xdg-open`/editors never parse them as options.
+fn guard_dash_arg(path: &Path) -> std::path::PathBuf {
+    if path.is_relative()
+        && path
             .as_os_str()
             .as_encoded_bytes()
             .first()
             .is_some_and(|b| *b == b'-')
     {
-        Path::new(".").join(dir)
+        Path::new(".").join(path)
     } else {
-        dir.to_path_buf()
-    };
-    let mut child = std::process::Command::new(prog)
-        .arg(&arg)
+        path.to_path_buf()
+    }
+}
+
+fn spawn_detached_and_reap(mut cmd: std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -275,6 +311,177 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
             let _ = child.wait();
         });
     Ok(())
+}
+
+/// Show a folder in the system file manager (`open` on macOS, `xdg-open` elsewhere).
+pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(not(target_os = "macos"))]
+    let prog = "xdg-open";
+    let arg = guard_dash_arg(dir);
+    let mut cmd = std::process::Command::new(prog);
+    cmd.arg(&arg);
+    spawn_detached_and_reap(cmd)
+}
+
+/// Open a local file strictly in a text editor (`open -t` on macOS; safe GUI `$VISUAL`/`$EDITOR`
+/// or `xdg-open` on Linux after extension filtering).
+pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    let arg = guard_dash_arg(path);
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-t").arg(&arg);
+        spawn_detached_and_reap(cmd)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        let mut cmd = if let Some((prog, args)) =
+            super::linux_editor_command(visual.as_deref(), editor.as_deref())
+        {
+            let mut c = std::process::Command::new(prog);
+            c.args(args);
+            c
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        cmd.arg(&arg);
+        spawn_detached_and_reap(cmd)
+    }
+}
+
+fn cstr_path(p: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+fn cvt_retry(mut f: impl FnMut() -> libc::c_int) -> std::io::Result<libc::c_int> {
+    loop {
+        let r = f();
+        if r >= 0 {
+            return Ok(r);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// True only when `from` and `to` resolve to the very same single-link directory entry (for
+/// case-only or NFC/NFD-only renames on case-insensitive filesystems). Distinct hard links have
+/// `nlink > 1` and return `false`.
+fn allow_same_entry_case_rename(from: &Path, to: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (
+        std::fs::symlink_metadata(from),
+        std::fs::symlink_metadata(to),
+    ) else {
+        return false;
+    };
+    if a.dev() != b.dev() || a.ino() != b.ino() || a.is_dir() != b.is_dir() {
+        return false;
+    }
+    if !a.is_dir() && a.nlink() != 1 {
+        return false;
+    }
+    from.file_name() != to.file_name()
+}
+
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.as_os_str() == to.as_os_str() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    let a = cstr_path(from)?;
+    let b = cstr_path(to)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let r = cvt_retry(|| unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) as libc::c_int
+        });
+        match r {
+            Ok(_) => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                if allow_same_entry_case_rename(from, to) {
+                    cvt_retry(|| unsafe {
+                        libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr())
+                    })?;
+                    return Ok(());
+                }
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match cvt_retry(|| unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        }) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                if allow_same_entry_case_rename(from, to) {
+                    cvt_retry(|| unsafe {
+                        libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr())
+                    })?;
+                    return Ok(());
+                }
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Fallback for filesystems without RENAME_NOREPLACE / RENAME_EXCL: link-then-unlink for
+    // regular files, or lstat + renameat when hard links are unsupported (e.g. directories, FAT).
+    match cvt_retry(|| unsafe {
+        libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0)
+    }) {
+        Ok(_) => {
+            cvt_retry(|| unsafe { libc::unlinkat(libc::AT_FDCWD, a.as_ptr(), 0) })?;
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            if allow_same_entry_case_rename(from, to) {
+                cvt_retry(|| unsafe {
+                    libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr())
+                })?;
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            }
+        }
+        Err(_) => {
+            if std::fs::symlink_metadata(to).is_ok() && !allow_same_entry_case_rename(from, to) {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            cvt_retry(|| unsafe {
+                libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr())
+            })?;
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn copy_permissions(
@@ -710,6 +917,23 @@ pub(super) async fn connect_x11_tcp(
 #[cfg(feature = "ssh")]
 pub(super) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn super::LocalIo>> {
     Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+}
+
+#[cfg(feature = "ssh")]
+pub(super) async fn connect_agent_stream(
+    endpoint: &super::AgentEndpoint,
+) -> std::io::Result<Box<dyn super::LocalIo>> {
+    match endpoint {
+        super::AgentEndpoint::UnixSocket(path) => {
+            Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+        }
+        super::AgentEndpoint::NamedPipe(_) | super::AgentEndpoint::Pageant => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this SSH agent endpoint is not supported on Unix",
+            ))
+        }
+    }
 }
 
 /// Open for reading without waiting: a FIFO (or a device) at the path must not block the caller

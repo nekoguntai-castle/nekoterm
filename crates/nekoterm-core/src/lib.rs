@@ -6,11 +6,18 @@
 //! `input_tx` sender directly) and the window size is changed with
 //! [`Session::resize`]. The library has no UI or network dependencies.
 
+#[cfg(feature = "ai")]
+pub mod ai;
+pub mod containers;
 #[cfg(feature = "inband")]
 pub mod inband;
 pub mod log;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod platform;
 mod pty;
+#[cfg(feature = "remote-desktop")]
+pub mod remote_desktop;
 #[cfg(feature = "serial")]
 pub mod serial;
 pub mod shell;
@@ -21,6 +28,7 @@ pub mod ssh;
 pub mod stream;
 #[cfg(feature = "telnet")]
 pub mod telnet;
+pub mod terminal;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod utf8;

@@ -60,6 +60,16 @@ impl SessionEnd {
     }
 }
 
+/// An event from the in-band file transfer driver (`nekoterm_core::inband`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InbandMsg {
+    Transfer {
+        id: nekoterm_core::inband::TransferId,
+        event: nekoterm_core::inband::TransferEvent,
+    },
+    ControlIgnored(nekoterm_core::inband::ControlIgnored),
+}
+
 /// What a session produces.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -71,6 +81,8 @@ pub enum SessionEvent {
     Notice(String),
     /// The connection or what was negotiated over it changed.
     State(StateChange),
+    /// An in-band transfer event or ignored control.
+    Inband(InbandMsg),
     /// The session is over, and why. Nothing follows.
     End(SessionEnd),
 }
@@ -108,6 +120,10 @@ pub trait Session: Send + Sync {
     fn local_pid(&self) -> Option<u32> {
         None
     }
+    /// Controls for the attached in-band file transfer driver, if any.
+    fn inband(&self) -> Option<nekoterm_core::inband::InbandControl> {
+        None
+    }
 }
 
 /// The read side of a session. `recv` blocks until the next event and returns
@@ -135,14 +151,19 @@ pub struct Connected {
 pub struct LocalSession;
 
 impl LocalSession {
-    /// Start the user's default shell.
-    pub fn spawn(cols: u16, rows: u16) -> Result<Connected, String> {
-        Self::spawn_spec(SpawnSpec::default_shell(cols, rows))
+    /// Start the user's default shell with initial in-band detection setting.
+    pub fn spawn_with(cols: u16, rows: u16, detect_inband: bool) -> Result<Connected, String> {
+        Self::spawn_spec_with(SpawnSpec::default_shell(cols, rows), detect_inband)
     }
 
     /// Start `spec` on a PTY. A shell that cannot start is an error here (the tab shows it), not a
     /// session that ends at once.
     pub fn spawn_spec(spec: SpawnSpec) -> Result<Connected, String> {
+        Self::spawn_spec_with(spec, true)
+    }
+
+    /// Start `spec` on a PTY with initial in-band detection setting.
+    pub fn spawn_spec_with(spec: SpawnSpec, detect_inband: bool) -> Result<Connected, String> {
         let shell = spec.exec.clone();
         let (byte, rx) = nekoterm_core::stream::spawn_pty("tab", spec);
         if let nekoterm_core::stream::SessionState::Ended(
@@ -151,7 +172,12 @@ impl LocalSession {
         {
             return Err(format!("could not start {shell}: {why}"));
         }
-        crate::streams::adapter::connected(byte, rx, crate::streams::adapter::Flavour::Local)
+        crate::streams::adapter::connected_with_detect(
+            byte,
+            rx,
+            crate::streams::adapter::Flavour::Local,
+            detect_inband,
+        )
     }
 }
 
@@ -246,7 +272,8 @@ mod tests {
                     SessionEvent::Output(_)
                     | SessionEvent::Echo(_)
                     | SessionEvent::Notice(_)
-                    | SessionEvent::State(_),
+                    | SessionEvent::State(_)
+                    | SessionEvent::Inband(_),
                 ) => {}
                 Some(SessionEvent::End(e)) => {
                     assert_eq!(e, SessionEnd::ClosedLocally);
