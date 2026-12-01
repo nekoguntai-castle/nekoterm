@@ -581,7 +581,7 @@ impl EventSink {
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(Stop::Gone),
             Err(mpsc::error::TrySendError::Full(ev)) => ev,
         };
-        let mut fut = Box::pin(self.tx.clone().reserve_owned());
+        let mut fut = std::pin::pin!(self.tx.clone().reserve_owned());
         loop {
             let mut cx = Context::from_waker(&self.waker);
             match fut.as_mut().poll(&mut cx) {
@@ -677,7 +677,12 @@ pub(crate) fn run_reader(
             d.saturating_duration_since(now)
                 .max(Duration::from_millis(1))
         });
+        const ARENA: usize = 256 * 1024;
+        const MIN_SPARE: usize = 16 * 1024;
         let before = out.pending.len();
+        if out.pending.capacity() - out.pending.len() < MIN_SPARE {
+            out.pending.reserve(ARENA);
+        }
         let step = source.read_into(&mut out.pending, &mut side, timeout);
         let now = Instant::now();
         let mut stop = None;

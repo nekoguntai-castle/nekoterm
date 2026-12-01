@@ -75,10 +75,7 @@ impl Stripper {
         while i < input.len() {
             if self.st == St::Ground && !self.c2 {
                 // Fast path: copy the run up to the next ESC or 0xC2.
-                let n = input[i..]
-                    .iter()
-                    .position(|&b| b == 0x1b || b == 0xc2)
-                    .unwrap_or(input.len() - i);
+                let n = memchr::memchr2(0x1b, 0xc2, &input[i..]).unwrap_or(input.len() - i);
                 out.extend_from_slice(&input[i..i + n]);
                 i += n;
                 if i >= input.len() {
@@ -227,7 +224,8 @@ impl Stripper {
 #[derive(Debug, Default)]
 pub struct Utf8Clean {
     /// An incomplete sequence from the end of the previous chunk (at most 3 bytes).
-    held: Vec<u8>,
+    held: [u8; 3],
+    held_len: u8,
 }
 
 impl Utf8Clean {
@@ -235,18 +233,56 @@ impl Utf8Clean {
         Utf8Clean::default()
     }
 
-    /// Forget a held partial sequence (input was lost).
-    pub fn reset(&mut self) {
-        self.held.clear();
+    pub(crate) fn has_held(&self) -> bool {
+        self.held_len > 0
     }
 
-    pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
-        if self.held.is_empty() {
+    /// Forget a held partial sequence (input was lost).
+    pub fn reset(&mut self) {
+        self.held_len = 0;
+    }
+
+    pub fn feed(&mut self, mut input: &[u8], out: &mut Vec<u8>) {
+        while self.held_len > 0 && !input.is_empty() {
+            let h = self.held_len as usize;
+            let take = input.len().min(4 - h);
+            let mut tmp = [0u8; 4];
+            tmp[..h].copy_from_slice(&self.held[..h]);
+            tmp[h..h + take].copy_from_slice(&input[..take]);
+            let total = h + take;
+            match std::str::from_utf8(&tmp[..total]) {
+                Ok(s) => {
+                    out.extend_from_slice(s.as_bytes());
+                    self.held_len = 0;
+                    input = &input[take..];
+                }
+                Err(e) if e.valid_up_to() > 0 => {
+                    let v = e.valid_up_to();
+                    out.extend_from_slice(&tmp[..v]);
+                    self.held_len = 0;
+                    input = &input[v - h..];
+                }
+                Err(e) => match e.error_len() {
+                    None => {
+                        self.held[h..h + take].copy_from_slice(&input[..take]);
+                        self.held_len = total as u8;
+                        input = &input[take..];
+                    }
+                    Some(n) => {
+                        out.extend_from_slice("\u{fffd}".as_bytes());
+                        if n < h {
+                            self.held.copy_within(n..h, 0);
+                            self.held_len = (h - n) as u8;
+                        } else {
+                            self.held_len = 0;
+                            input = &input[n - h..];
+                        }
+                    }
+                },
+            }
+        }
+        if !input.is_empty() {
             self.run(input, out);
-        } else {
-            let mut joined = std::mem::take(&mut self.held);
-            joined.extend_from_slice(input);
-            self.run(&joined, out);
         }
     }
 
@@ -267,7 +303,9 @@ impl Utf8Clean {
                         }
                         None => {
                             // A valid prefix of a longer sequence: wait for the rest.
-                            self.held.extend_from_slice(rest);
+                            let n = rest.len().min(3);
+                            self.held[..n].copy_from_slice(&rest[..n]);
+                            self.held_len = n as u8;
                             return;
                         }
                     }
@@ -278,8 +316,8 @@ impl Utf8Clean {
 
     /// The input ended: a held partial sequence is invalid.
     pub fn finish(&mut self, out: &mut Vec<u8>) {
-        if !self.held.is_empty() {
-            self.held.clear();
+        if self.held_len > 0 {
+            self.held_len = 0;
             out.extend_from_slice("\u{fffd}".as_bytes());
         }
     }
@@ -554,5 +592,27 @@ mod tests {
             let pieces: Vec<&[u8]> = data.chunks(3).collect();
             assert_eq!(clean(&pieces), whole);
         }
+    }
+
+    #[test]
+    fn split_multibyte_utf8_across_chunk_boundary_with_stack_buf() {
+        // 2-byte, 3-byte, and 4-byte characters split at every offset, plus trailing large payload.
+        let mut payload = "é\u{3053}\u{1f600}".as_bytes().to_vec();
+        payload.extend(std::iter::repeat_n(b'a', 1024));
+        for cut in 1..12 {
+            assert_eq!(
+                clean(&[&payload[..cut], &payload[cut..]]),
+                payload,
+                "cut at {cut}"
+            );
+        }
+        // Held 2-byte prefix followed by an invalid byte then valid ASCII.
+        assert_eq!(
+            clean(&[b"\xe3\x81", b"Zok"]),
+            b"\xef\xbf\xbdZok",
+            "broken prefix emits one U+FFFD and preserves following bytes"
+        );
+        // Held 1-byte prefix completed by 1 byte, followed immediately by an invalid byte.
+        assert_eq!(clean(&[b"\xc3", b"\xa9\xffok"]), b"\xc3\xa9\xef\xbf\xbdok");
     }
 }
