@@ -1145,11 +1145,20 @@ mod tests {
                 toolbar::save_to_settings(st, &cfg);
                 binding_trust::apply(st, &[rec]);
 
-                // Trusted action bypasses the ShortcutTrust modal (no pane active -> info toast).
+                // Trusted action bypasses the ShortcutTrust modal (a live pane may still show the
+                // separate multi-line confirmation with `ModalRole::General`, never `ShortcutTrust`).
                 r.run_toolbar_action(act.clone(), window, cx);
-                assert!(r.modals.is_empty(), "trusted button must not re-ask");
+                assert!(
+                    !r.modals
+                        .iter()
+                        .any(|m| matches!(m.role, ModalRole::ShortcutTrust(_))),
+                    "trusted button must not re-ask ShortcutTrust"
+                );
+                while let Some(id) = r.modals.last().map(|m| m.id) {
+                    r.remove_modal(id, window, cx);
+                }
 
-                // Changed payload must still ask again.
+                // Changed payload must still ask again via ShortcutTrust.
                 let changed = Action::SendText {
                     text: "rm -rf /".into(),
                     enter: true,
@@ -1160,6 +1169,10 @@ mod tests {
                     1,
                     "changed text must require fresh confirmation"
                 );
+                assert!(matches!(
+                    r.modals[0].role,
+                    ModalRole::ShortcutTrust(ref k) if k.starts_with("toolbar send_text:")
+                ));
             });
         })
         .unwrap();

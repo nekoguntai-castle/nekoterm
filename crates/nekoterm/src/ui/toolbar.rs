@@ -909,9 +909,11 @@ mod tests {
 
         let ok_new_tab = resolve_button("new_tab", None, None, None, &live, &km);
         assert!(ok_new_tab.available);
+        let expected_key = km.label(&Action::NewTab).expect("default NewTab key");
         assert!(
-            ok_new_tab.tooltip.contains("Ctrl+Shift+T"),
-            "{}",
+            ok_new_tab.tooltip.contains(&expected_key),
+            "expected {} in {}",
+            expected_key,
             ok_new_tab.tooltip
         );
     }
