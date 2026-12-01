@@ -417,6 +417,7 @@ pub(crate) enum ModalRole {
     Settings,
     Link,
     X11Trust,
+    PortForwards,
     UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
     ShortcutTrust(String),
 }
@@ -2697,6 +2698,7 @@ impl Root {
                 this.sync_unlock_dialog(window, cx);
             }
             SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
+            SshEvent::PortForwards => this.open_port_forwards_for(v, window, cx),
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
@@ -4475,6 +4477,12 @@ impl Root {
         }
     }
 
+    fn has_port_forwards_modal(&self) -> bool {
+        self.modals
+            .iter()
+            .any(|m| matches!(m.role, ModalRole::PortForwards))
+    }
+
     /// Tell Settings which theme the active tab really uses when that is not the saved one.
     fn publish_tab_theme(&mut self, cx: &mut Context<Self>) {
         let name = self.ws.active_pane().and_then(|(_, ps)| {
@@ -4523,6 +4531,7 @@ impl Root {
             ModalRole::General
             | ModalRole::Settings
             | ModalRole::X11Trust
+            | ModalRole::PortForwards
             | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
@@ -5183,6 +5192,7 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files(None, window, cx),
+            Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
@@ -5425,6 +5435,50 @@ impl Root {
             ),
         };
         self.toast(level, text.into(), cx);
+    }
+
+    /// Open the live port-forwards dialog for the active SSH pane (or explain why it cannot open).
+    fn open_port_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ssh_view = self.ws.active_pane().and_then(|(_, ps)| match &ps.view {
+            Pane::Ssh(v) => Some(v.clone()),
+            _ => None,
+        });
+        match ssh_view {
+            Some(v) => self.open_port_forwards_for(&v, window, cx),
+            None => self.toast(
+                ToastLevel::Info,
+                "Port forwards are available on a running SSH pane.".into(),
+                cx,
+            ),
+        }
+    }
+
+    /// Open the live port-forwards dialog for a specific SSH pane.
+    pub(super) fn open_port_forwards_for(
+        &mut self,
+        view: &Entity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_port_forwards_modal() || self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(backend) = view.read(cx).forwards_backend() else {
+            self.toast(
+                ToastLevel::Info,
+                "Port forwards are available once the SSH session is connected.".into(),
+                cx,
+            );
+            return;
+        };
+        let weak = view.downgrade();
+        let spec = app::PortForwardsSpec {
+            backend,
+            on_change: Some(std::rc::Rc::new(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })),
+        };
+        self.open_dialog(DialogKind::PortForwards(spec), window, cx);
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -9155,5 +9209,68 @@ mod gpui_tests {
         assert!(qc_save.contains(&point(px(887.0), px(52.0))));
         assert!(qc_save.contains(&point(px(925.0), px(51.0))));
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod port_forwards_modal_tests {
+    use super::*;
+    use crate::ssh_view::{LiveSshConn, TestLiveConn};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn open_port_forwards_for_does_not_stack_duplicates_and_reopens_after_close(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, cx) = cx.add_window_view(Root::new_for_test);
+        let ssh_view = root.update_in(cx, |_r, window, cx| {
+            let live: Arc<dyn LiveSshConn> = TestLiveConn::new(Vec::new());
+            cx.new(|cx| SshView::new_running_for_test(live, window, cx))
+        });
+
+        root.update_in(cx, |r, window, cx| {
+            r.open_port_forwards_for(&ssh_view, window, cx);
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+
+        let modal_id = root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.len(), 1, "second open must not stack a duplicate");
+            assert!(r.has_port_forwards_modal());
+            r.modals[0].id
+        });
+
+        root.update_in(cx, |r, window, cx| {
+            r.remove_modal(modal_id, window, cx);
+        });
+        root.read_with(cx, |r, _| {
+            assert!(r.modals.is_empty());
+            assert!(!r.has_port_forwards_modal());
+        });
+
+        // Reopening after close works cleanly.
+        root.update_in(cx, |r, window, cx| {
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+        let reopened_id = root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.len(), 1);
+            assert!(r.has_port_forwards_modal());
+            r.modals[0].id
+        });
+        assert_ne!(reopened_id, modal_id);
+
+        // Close and open another modal: blocks_content() prevents opening PortForwards on top.
+        root.update_in(cx, |r, window, cx| {
+            r.remove_modal(reopened_id, window, cx);
+            r.open_dialog(DialogKind::About, window, cx);
+            r.open_port_forwards_for(&ssh_view, window, cx);
+        });
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.modals.len(),
+                1,
+                "PortForwards must not stack over another modal"
+            );
+            assert!(!r.has_port_forwards_modal());
+        });
     }
 }

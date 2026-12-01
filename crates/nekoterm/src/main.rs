@@ -39,6 +39,8 @@ mod editor;
 mod files;
 mod files_toggle;
 mod find;
+mod forwards_dialog;
+mod forwards_ui;
 mod history;
 mod host_question;
 mod import_export;

@@ -289,6 +289,16 @@ pub struct PromptSpec {
     pub then: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }
 
+/// Callback invoked when live forwards change so the owning pane can refresh its chip.
+pub type ForwardChangeCb = Rc<dyn Fn(&mut gpui::App)>;
+
+/// Live SSH port forwards dialog specification (`forwards_dialog`).
+#[derive(Clone)]
+pub struct PortForwardsSpec {
+    pub backend: std::sync::Arc<dyn crate::forwards_ui::ForwardBackend>,
+    pub on_change: Option<ForwardChangeCb>,
+}
+
 #[derive(Clone)]
 pub enum DialogKind {
     Editor(EditTarget),
@@ -305,6 +315,8 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// Live port-forwarding manager for the active SSH connection.
+    PortForwards(PortForwardsSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
     Prompt(PromptSpec),

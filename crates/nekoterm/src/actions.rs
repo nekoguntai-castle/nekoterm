@@ -177,6 +177,8 @@ pub enum Action {
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Manage live SSH port forwards (-L/-R/-D) on the active SSH session.
+    PortForwards,
     /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
     FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
@@ -530,6 +532,7 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
+    plain("port_forwards", "Port forwards", &[]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
     KindInfo {
         id: "focus_pane",
@@ -1001,6 +1004,7 @@ impl Action {
             ),
             Action::RenameTab => ("rename_tab", vec![]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::FocusPane { target } => (
@@ -1051,6 +1055,7 @@ impl Action {
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
                 | Action::RenameTab
+                | Action::PortForwards
         )
     }
 
@@ -1376,6 +1381,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "rename_tab" => Action::RenameTab,
         "open_files" => Action::OpenFiles,
+        "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
         "focus_pane" => Action::FocusPane {
@@ -3374,6 +3380,7 @@ mod tests {
                 Action::ShowShellIntegration => 42,
                 Action::FindInTerminal => 53,
                 Action::OpenFiles => 43,
+                Action::PortForwards => 55,
                 Action::RunQuickCommand { .. } => 44,
                 Action::CheckForUpdates => 45,
                 Action::OpenProfiles => 46,
@@ -3700,6 +3707,7 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::PortForwards
                 | Action::FilesArrangement
                 | Action::ClosePane
                 | Action::FocusPane { .. }

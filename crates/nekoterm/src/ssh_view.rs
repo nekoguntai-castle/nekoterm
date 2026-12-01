@@ -281,7 +281,7 @@ enum UiMsg {
     /// The engine's latest status (sent at most once per throttle window).
     X11Status(Box<nekoterm_core::ssh::X11Status>),
     Connected(
-        Result<crate::session::Connected, SshError>,
+        Result<(crate::session::Connected, Arc<SshConnection>), SshError>,
         u16,
         u16,
         Vec<String>,
@@ -528,6 +528,8 @@ pub enum SshEvent {
     /// The connection wants trusted X11 forwarding for a host key. The root answers it (from the
     /// remembered hosts, or with a dialog, one at a time) through the request's reply.
     X11Ask(crate::x11::AskRequest),
+    /// The user clicked the Tunnels chip to open the live port-forwards dialog.
+    PortForwards,
     /// A request from the file browser inside (a dialog, a toast).
     App(crate::app::AppRequest),
     /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
@@ -555,6 +557,74 @@ struct LogLine {
 const MAX_LOG_LINES: usize = 200;
 const VISIBLE_LOG_LINES: usize = 40;
 const BANNER_LINES_PER_MESSAGE: usize = 40;
+
+pub(crate) trait LiveSshConn: Send + Sync {
+    fn is_closed(&self) -> bool;
+    fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo>;
+    fn stop_forwards(&self);
+    fn backend(
+        self: Arc<Self>,
+        active: Arc<std::sync::atomic::AtomicBool>,
+        label: String,
+    ) -> Arc<dyn crate::forwards_ui::ForwardBackend>;
+}
+
+impl LiveSshConn for SshConnection {
+    fn is_closed(&self) -> bool {
+        SshConnection::is_closed(self)
+    }
+
+    fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
+        SshConnection::forwards(self)
+    }
+
+    fn stop_forwards(&self) {
+        SshConnection::stop_forwards(self);
+    }
+
+    fn backend(
+        self: Arc<Self>,
+        active: Arc<std::sync::atomic::AtomicBool>,
+        label: String,
+    ) -> Arc<dyn crate::forwards_ui::ForwardBackend> {
+        Arc::new(crate::forwards_ui::SshForwardBackend::new(
+            Arc::downgrade(&self),
+            active,
+            label,
+        ))
+    }
+}
+
+/// RAII handle keeping the live SSH connection and an atomic active flag together so any
+/// clear/drop immediately marks existing `SshForwardBackend` handles disconnected.
+struct LiveConn {
+    conn: Arc<dyn LiveSshConn>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LiveConn {
+    fn new(conn: Arc<SshConnection>) -> Self {
+        Self {
+            conn,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_conn(conn: Arc<dyn LiveSshConn>) -> Self {
+        Self {
+            conn,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+}
+
+impl Drop for LiveConn {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 pub struct SshView {
     /// The size of the pane this view sits in (set by the root whenever the layout changes). A
@@ -597,6 +667,8 @@ pub struct SshView {
     /// The connection forwarding runs on, for "Stop forwarding". Weak: the tab never keeps a
     /// connection alive.
     x11_conn: Option<std::sync::Weak<SshConnection>>,
+    /// The live SSH connection while `state` is `State::Running`; dropped cleanly on disconnect/end.
+    ssh_conn: Option<LiveConn>,
     x11_popover: bool,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
@@ -801,15 +873,7 @@ impl SshView {
             return None;
         }
         let edge = if attention { pal.warn } else { pal.border };
-        let mut col = div()
-            .absolute()
-            .bottom_0()
-            .right_0()
-            .p_2()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_1();
+        let mut col = div().flex().flex_col().items_end().gap_1();
         if self.x11_popover {
             let mut pop = div()
                 .id("x11-popover")
@@ -859,6 +923,141 @@ impl SshView {
         Some(col.into_any_element())
     }
 
+    /// Compact "Tunnels (N)" chip shown when live port forwards exist on the running SSH session.
+    fn tunnels_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let live = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed())?;
+        let forwards = live.conn.forwards();
+        let (text, attention) = crate::forwards_ui::chip_label(&forwards)?;
+        let edge = if attention { pal.warn } else { pal.border };
+        Some(
+            div()
+                .id("tunnels-chip")
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .rounded(px(10.0))
+                .bg(hsla(pal.raised))
+                .border_1()
+                .border_color(hsla(edge))
+                .text_color(hsla(if attention { pal.warn } else { pal.text_dim }))
+                .text_size(px(11.0))
+                .child(crate::ui::display::display_text(&text, 40))
+                .on_click(cx.listener(|_this, _e, _w, cx| {
+                    cx.emit(SshEvent::PortForwards);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn bottom_right_chips(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tunnels = self.tunnels_chip(pal, cx);
+        let x11 = self.x11_chip(pal, cx);
+        if tunnels.is_none() && x11.is_none() {
+            return None;
+        }
+        let mut row = div()
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .p_2()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap_1();
+        if let Some(t) = tunnels {
+            row = row.child(t);
+        }
+        if let Some(x) = x11 {
+            row = row.child(x);
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Live port-forwarding backend for this running SSH pane (`None` when not connected).
+    pub fn forwards_backend(&self) -> Option<Arc<dyn crate::forwards_ui::ForwardBackend>> {
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let live = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed())?;
+        Some(
+            live.conn
+                .clone()
+                .backend(live.active.clone(), self.start.label.clone()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_running_for_test(
+        conn: Arc<dyn LiveSshConn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let start = SshStart {
+            opts: ConnectOptions::new("db.internal", 22, "tester"),
+            label: "tester@db.internal".into(),
+            post_login: None,
+            bookmark_id: None,
+            destination: None,
+            notices: Vec::new(),
+            x11: crate::x11::Plan::QUICK,
+            files: false,
+            private: false,
+            pending_history: None,
+            typed_user: false,
+        };
+        let theme = Arc::new(Theme::from_store(
+            &nekoterm_store::theme::builtin_themes()[0],
+        ));
+        let mut v = SshView {
+            x11: crate::x11::PaneX11::new(start.x11),
+            x11_conn: None,
+            ssh_conn: Some(LiveConn::with_conn(conn)),
+            x11_popover: false,
+            kept: None,
+            x11_waiting: false,
+            pane_size: None,
+            restart_guard: Default::default(),
+            start,
+            settings: TermSettings::default(),
+            theme,
+            state: State::Running,
+            log: std::collections::VecDeque::new(),
+            prompt: None,
+            term: None,
+            _term_sub: None,
+            notices: Vec::new(),
+            capture: Arc::new(Mutex::new(TypedCapture::default())),
+            focus: cx.focus_handle(),
+            _focus_in: None,
+            _pump: None,
+            _connect: None,
+            first_saved: None,
+            last_method: None,
+            offer: None,
+            quick_secret: None,
+            files_mode: false,
+            files: None,
+            _files_sub: None,
+            _watch: None,
+            msg_tx: None,
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
+        };
+        let _ = window;
+        v.state = State::Running;
+        v
+    }
+
     pub fn new(
         start: SshStart,
         saved: SavedSecrets,
@@ -878,6 +1077,7 @@ impl SshView {
         let mut v = SshView {
             x11,
             x11_conn: None,
+            ssh_conn: None,
             x11_popover: false,
             kept: None,
             x11_waiting: false,
@@ -1399,6 +1599,7 @@ impl SshView {
         let plan = x11_plan_for(self.files_mode, self.start.x11);
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
+        self.stop_and_clear_forwards();
         self.x11_popover = false;
         self.x11_waiting = false;
         self.x11.display = crate::x11::display_name();
@@ -1517,7 +1718,7 @@ impl SshView {
                 if let Some(p) = &post_login {
                     c.session.write(p.as_bytes());
                 }
-                Ok::<_, SshError>((c, failures))
+                Ok::<_, SshError>(((c, conn), failures))
             }
             .await;
             let msg = match r {
@@ -1763,10 +1964,11 @@ impl SshView {
                 self.x11.status = Some(*st);
                 cx.notify();
             }
-            UiMsg::Connected(Ok(connected), cols, rows, failures) => {
+            UiMsg::Connected(Ok((connected, conn)), cols, rows, failures) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                self.ssh_conn = Some(LiveConn::new(conn));
                 let (settings, theme, title) = (
                     self.settings.clone(),
                     self.theme.clone(),
@@ -1856,12 +2058,14 @@ impl SshView {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                let conn_for_view = conn.clone();
                 // A browser that could not start has set `Failed`: that is not turned into `Running`.
                 if !self.attach_files(conn, sftp, cx) {
                     cx.emit(SshEvent::TitleChanged);
                     cx.notify();
                     return;
                 }
+                self.ssh_conn = Some(LiveConn::new(conn_for_view));
                 self.state = State::Running;
                 for f in failures {
                     if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
@@ -1896,6 +2100,7 @@ impl SshView {
                     .strip_prefix("connection lost: ")
                     .map_or(why.clone(), str::to_string);
                 if matches!(self.state, State::Running) && self.files_mode {
+                    self.stop_and_clear_forwards();
                     self.files_down(&why, cx);
                     self.state = State::Ended(SessionEnd::Lost(why));
                     cx.emit(SshEvent::WantsFocus);
@@ -1907,6 +2112,7 @@ impl SshView {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                self.stop_and_clear_forwards();
                 let reason = Reason::from_ssh(&e);
                 let why = match e {
                     SshError::Cancelled => "cancelled".to_string(),
@@ -1926,10 +2132,18 @@ impl SshView {
         }
     }
 
+    fn stop_and_clear_forwards(&mut self) {
+        if let Some(live) = self.ssh_conn.as_ref() {
+            live.conn.stop_forwards();
+        }
+        self.ssh_conn = None;
+    }
+
     fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         if matches!(self.state, State::Ended(_) | State::Closed) {
             return;
         }
+        self.stop_and_clear_forwards();
         self.halt_x11_on_end();
         if end.is_clean() {
             self.state = State::Closed;
@@ -2005,6 +2219,7 @@ impl SshView {
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
+        self.stop_and_clear_forwards();
         self._connect = None;
         self._pump = None;
         if let Ok(mut c) = self.capture.lock() {
@@ -3253,7 +3468,7 @@ impl Render for SshView {
         if let Some(o) = self.offer_bar(&pal, cx) {
             root = root.child(o);
         }
-        if let Some(c) = self.x11_chip(&pal, cx) {
+        if let Some(c) = self.bottom_right_chips(&pal, cx) {
             root = root.child(c);
         }
         root
@@ -3264,6 +3479,7 @@ impl Drop for SshView {
     fn drop(&mut self) {
         // The prompt's own drop answers "no" through its reply channels (senders drop).
         self.prompt = None;
+        self.stop_and_clear_forwards();
     }
 }
 
@@ -3939,5 +4155,141 @@ mod question_shape_tests {
             assert!(!fits(&s, FS, 200.0, 770.0), "{name}: a narrow strip");
             assert!(!fits(&s, FS, 1015.0, 48.0), "{name}: a short strip");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestLiveConn {
+    pub stop_calls: std::sync::atomic::AtomicUsize,
+    pub closed: std::sync::atomic::AtomicBool,
+    pub forwards: std::sync::Mutex<Vec<nekoterm_core::ssh::ForwardInfo>>,
+}
+
+#[cfg(test)]
+impl TestLiveConn {
+    pub fn new(forwards: Vec<nekoterm_core::ssh::ForwardInfo>) -> Arc<Self> {
+        Arc::new(Self {
+            stop_calls: std::sync::atomic::AtomicUsize::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            forwards: std::sync::Mutex::new(forwards),
+        })
+    }
+}
+
+#[cfg(test)]
+impl LiveSshConn for TestLiveConn {
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
+        self.forwards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn stop_forwards(&self) {
+        self.stop_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut g = self
+            .forwards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for f in g.iter_mut() {
+            if f.state == nekoterm_core::ssh::ForwardState::Active {
+                f.state = nekoterm_core::ssh::ForwardState::Stopped;
+            }
+        }
+    }
+
+    fn backend(
+        self: Arc<Self>,
+        active: Arc<std::sync::atomic::AtomicBool>,
+        label: String,
+    ) -> Arc<dyn crate::forwards_ui::ForwardBackend> {
+        struct TestBackend {
+            conn: std::sync::Weak<TestLiveConn>,
+            active: Arc<std::sync::atomic::AtomicBool>,
+            label: String,
+        }
+        impl crate::forwards_ui::ForwardBackend for TestBackend {
+            fn label(&self) -> String {
+                self.label.clone()
+            }
+            fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
+                if !self.active.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Vec::new();
+                }
+                self.conn.upgrade().map_or_else(Vec::new, |c| c.forwards())
+            }
+            fn is_connected(&self) -> bool {
+                self.active.load(std::sync::atomic::Ordering::SeqCst)
+                    && self.conn.upgrade().is_some_and(|c| !c.is_closed())
+            }
+            fn add_forward(
+                &self,
+                _spec: nekoterm_core::ssh::ForwardSpec,
+            ) -> BoxFuture<'static, Result<nekoterm_core::ssh::ForwardId, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn remove_forward(
+                &self,
+                _id: nekoterm_core::ssh::ForwardId,
+            ) -> BoxFuture<'static, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        Arc::new(TestBackend {
+            conn: Arc::downgrade(&self),
+            active,
+            label,
+        })
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod forward_end_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nekoterm_core::ssh::{ForwardInfo, ForwardSpec, ForwardState};
+    use std::sync::atomic::Ordering;
+
+    #[gpui::test]
+    fn on_end_non_zero_exit_stops_forwards_before_clearing_ssh_conn(cx: &mut TestAppContext) {
+        let live = TestLiveConn::new(vec![ForwardInfo {
+            id: 1,
+            spec: ForwardSpec::Local {
+                bind_host: None,
+                bind_port: 8080,
+                dest_host: "db".into(),
+                dest_port: 5432,
+            },
+            bound_port: 8080,
+            state: ForwardState::Active,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            last_error: None,
+        }]);
+        let live_for_view: Arc<dyn LiveSshConn> = live.clone();
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SshView::new_running_for_test(live_for_view, window, cx));
+        let backend = view
+            .read_with(cx, |v, _| v.forwards_backend())
+            .expect("live backend while running");
+        assert!(backend.is_connected());
+
+        view.update(cx, |v, cx| v.on_end(SessionEnd::Exited(1), cx));
+
+        assert_eq!(live.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(live.forwards()[0].state, ForwardState::Stopped);
+        assert!(!backend.is_connected());
+        view.read_with(cx, |v, _| {
+            assert!(v.ssh_conn.is_none());
+            assert!(v.forwards_backend().is_none());
+            assert_eq!(v.state, State::Ended(SessionEnd::Exited(1)));
+        });
     }
 }

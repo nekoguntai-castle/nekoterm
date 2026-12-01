@@ -146,6 +146,7 @@ pub enum Cmd {
     ZoomPane,
     ClosePane,
     OpenFiles,
+    PortForwards,
     CopyLastOutput,
     PreviousPrompt,
     NextPrompt,
@@ -164,6 +165,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("zoom_pane", Cmd::ZoomPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
+    ("port_forwards", Cmd::PortForwards),
     ("copy_last_output", Cmd::CopyLastOutput),
     ("previous_prompt", Cmd::PreviousPrompt),
     ("next_prompt", Cmd::NextPrompt),
@@ -239,6 +241,7 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         }
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
+            v.push(MenuItem::new("port_forwards", "Port forwards..."));
         }
         // The shell-integration commands: they say so when the shell sends no prompt marks.
         for (id, label, key) in [
@@ -781,12 +784,22 @@ mod tests {
                 "split_right",
                 "split_down",
                 "open_files",
+                "port_forwards",
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
                 "close_pane"
             ]
         );
+    }
+
+    #[test]
+    fn port_forwards_is_offered_only_on_running_ssh_panes_without_selection() {
+        assert!(ids(&st(None, None, true)).contains(&"port_forwards".to_string()));
+        assert!(!ids(&st(None, None, false)).contains(&"port_forwards".to_string()));
+        assert!(!ids(&st(Some("ls"), None, true)).contains(&"port_forwards".to_string()));
+        let item = entry(&st(None, None, true), "port_forwards").expect("port_forwards");
+        assert_eq!(item.label, "Port forwards...");
     }
 
     fn multi(panes: usize, zoomed: bool) -> MenuState {
