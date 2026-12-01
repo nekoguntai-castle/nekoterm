@@ -231,7 +231,9 @@ impl Root {
         let mut shown_failure: Option<String> = None;
         for path in &paths {
             match self.bg_cache.lookup(path) {
-                Lookup::Start => self.start_image_load(path.clone(), window, cx),
+                Lookup::Start(generation) => {
+                    self.start_image_load(path.clone(), generation, window, cx)
+                }
                 Lookup::Failed(e) => {
                     if active_path.as_ref() == Some(path) {
                         shown_failure = Some(e);
@@ -393,6 +395,7 @@ impl Root {
     fn start_image_load(
         &mut self,
         path: std::path::PathBuf,
+        generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -407,10 +410,9 @@ impl Root {
                 })
                 .await;
             let _ = this.update_in(cx, move |root, window, cx| {
-                if let Some(old) = root.bg_cache.finish(&path, stamp, result) {
-                    let _ = window.drop_image(old);
+                if root.bg_cache.finish(&path, generation, stamp, result) {
+                    root.apply_to_panes(window, cx);
                 }
-                root.apply_to_panes(window, cx);
             });
         })
         .detach();

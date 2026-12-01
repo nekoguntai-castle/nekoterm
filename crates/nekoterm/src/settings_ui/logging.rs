@@ -27,15 +27,21 @@ pub struct LogUi {
     pub pattern_err: Option<String>,
     /// The folder logs go to and whether other accounts can read it (checked off the UI thread).
     pub dir_shared: Option<(PathBuf, bool)>,
+    /// Numbers permission checks so a slow older check cannot overwrite a newer directory's result.
+    pub dir_checks: crate::bg_image::Latest,
     pub _subs: Vec<Subscription>,
 }
 
-/// Look at the log folder's permissions in the background and remember the answer.
-fn check_dir_exposure(dir: PathBuf, cx: &mut Context<SettingsDialog>) {
+/// Look at the log folder's permissions in the background and remember the answer when `token` is
+/// still current.
+fn spawn_dir_exposure_check(dir: PathBuf, token: u64, cx: &mut Context<SettingsDialog>) {
     let rx = crate::streams::logging::dir_is_shared(dir.clone());
     cx.spawn(async move |this, cx| {
         if let Ok(shared) = rx.await {
             let _ = this.update(cx, |this, cx| {
+                if !this.log_ui.dir_checks.is_current(token) {
+                    return;
+                }
                 this.log_ui.dir_shared = Some((dir, shared));
                 cx.notify();
             });
@@ -94,7 +100,7 @@ impl LogUi {
                         let dir = crate::streams::logging::directory(
                             &crate::streams::logging::effective(&probe, None),
                         );
-                        check_dir_exposure(dir, cx);
+                        this.check_log_dir_exposure(dir, cx);
                         this.queue(
                             "session_log.directory",
                             move |s| s.session_log.directory = t.clone(),
@@ -162,8 +168,11 @@ impl LogUi {
                 NumberEvent::Cancel => this.close(cx),
             },
         ));
-        check_dir_exposure(
+        let mut dir_checks = crate::bg_image::Latest::default();
+        let initial_token = dir_checks.next();
+        spawn_dir_exposure_check(
             crate::streams::logging::directory(&crate::streams::logging::effective(l, None)),
+            initial_token,
             cx,
         );
         LogUi {
@@ -174,6 +183,7 @@ impl LogUi {
             dir_err: None,
             pattern_err: None,
             dir_shared: None,
+            dir_checks,
             _subs: subs,
         }
     }
@@ -189,6 +199,19 @@ impl LogUi {
 }
 
 impl SettingsDialog {
+    pub(super) fn check_log_dir_exposure(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let token = self.log_ui.dir_checks.next();
+        spawn_dir_exposure_check(dir, token, cx);
+    }
+
+    pub(super) fn recheck_log_dir_exposure(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::streams::logging::directory(&crate::streams::logging::effective(
+            &self.s.session_log,
+            None,
+        ));
+        self.check_log_dir_exposure(dir, cx);
+    }
+
     pub(super) fn render_logging(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let l = self.s.session_log.clone();
         let mode = |id: &'static str,
