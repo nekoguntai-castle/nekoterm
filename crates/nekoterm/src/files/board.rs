@@ -713,13 +713,15 @@ pub enum CloseDecision {
     /// Nothing is unfinished and nothing failed that may have left a file: close at once.
     Close,
     /// Ask first: these transfers are not finished, or failed and may have left partly copied
-    /// files that closing removes.
+    /// files that closing removes, or local editor sessions are active.
     Ask {
         running: usize,
         queued: usize,
         paused: usize,
         /// Failed transfers whose partial files are still to be removed.
         failed: usize,
+        /// Active or pending remote-edit sessions open in a local editor.
+        edits: usize,
         /// Folders where a hidden partial file may stay if the clean-up does not finish in time.
         places: Vec<String>,
     },
@@ -748,6 +750,7 @@ pub fn close_decision(rows: &[Row]) -> CloseDecision {
             queued,
             paused,
             failed,
+            edits: 0,
             places,
         }
     }
@@ -768,7 +771,7 @@ impl CloseDecision {
 
     /// Several panes together (the quit question).
     pub fn merge(all: impl IntoIterator<Item = CloseDecision>) -> CloseDecision {
-        let (mut ru, mut qu, mut pa, mut fa) = (0, 0, 0, 0);
+        let (mut ru, mut qu, mut pa, mut fa, mut ed) = (0, 0, 0, 0, 0);
         let mut places: Vec<String> = Vec::new();
         for d in all {
             if let CloseDecision::Ask {
@@ -776,6 +779,7 @@ impl CloseDecision {
                 queued,
                 paused,
                 failed,
+                edits,
                 places: p,
             } = d
             {
@@ -783,6 +787,7 @@ impl CloseDecision {
                 qu += queued;
                 pa += paused;
                 fa += failed;
+                ed += edits;
                 for x in p {
                     if !places.contains(&x) {
                         places.push(x);
@@ -790,7 +795,7 @@ impl CloseDecision {
                 }
             }
         }
-        if ru + qu + pa + fa == 0 {
+        if ru + qu + pa + fa + ed == 0 {
             CloseDecision::Close
         } else {
             CloseDecision::Ask {
@@ -798,6 +803,7 @@ impl CloseDecision {
                 queued: qu,
                 paused: pa,
                 failed: fa,
+                edits: ed,
                 places,
             }
         }
@@ -810,12 +816,19 @@ impl CloseDecision {
             queued,
             paused,
             failed,
+            edits,
             places,
         } = self
         else {
             return String::new();
         };
         let mut out = Vec::new();
+        if *edits > 0 {
+            out.push(format!(
+                "{edits} remote file{} open in a local editor. Closing stops editing and removes temporary copies.",
+                if *edits == 1 { " is" } else { "s are" }
+            ));
+        }
         let n = self.unfinished();
         if n > 0 {
             let mut parts = Vec::new();
@@ -842,22 +855,24 @@ impl CloseDecision {
                 "them"
             ));
         }
-        out.push(format!(
-            "The app waits at most {bound_secs} seconds for that. If it takes longer, hidden files named .NAME.(16 letters and digits).nekopart may stay{}.",
-            if places.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " in: {}{}",
-                    places.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-                    if places.len() > 3 {
-                        format!(" and {} more folders", places.len() - 3)
-                    } else {
-                        String::new()
-                    }
-                )
-            }
-        ));
+        if n > 0 || *failed > 0 {
+            out.push(format!(
+                "The app waits at most {bound_secs} seconds for that. If it takes longer, hidden files named .NAME.(16 letters and digits).nekopart may stay{}.",
+                if places.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " in: {}{}",
+                        places.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                        if places.len() > 3 {
+                            format!(" and {} more folders", places.len() - 3)
+                        } else {
+                            String::new()
+                        }
+                    )
+                }
+            ));
+        }
         out.join(" ")
     }
 }
@@ -1391,6 +1406,7 @@ mod tests {
                 queued: 0,
                 paused: 1,
                 failed: 0,
+                edits: 0,
                 places: vec![]
             }
         );
@@ -1420,6 +1436,7 @@ mod tests {
                 queued: 0,
                 paused: 0,
                 failed: 1,
+                edits: 0,
                 places: vec!["/home/x/Downloads".into()]
             }
         );
@@ -1446,6 +1463,7 @@ mod tests {
             queued: 0,
             paused: 0,
             failed: 1,
+            edits: 1,
             places: vec!["/a".into()],
         };
         let b = CloseDecision::Ask {
@@ -1453,6 +1471,7 @@ mod tests {
             queued: 2,
             paused: 0,
             failed: 0,
+            edits: 2,
             places: vec!["/a".into(), "/b".into()],
         };
         assert_eq!(
@@ -1462,9 +1481,21 @@ mod tests {
                 queued: 2,
                 paused: 0,
                 failed: 1,
+                edits: 3,
                 places: vec!["/a".into(), "/b".into()]
             }
         );
+        let edits_only = CloseDecision::Ask {
+            running: 0,
+            queued: 0,
+            paused: 0,
+            failed: 0,
+            edits: 1,
+            places: vec![],
+        };
+        let desc = edits_only.describe(5);
+        assert!(desc.contains("1 remote file is open in a local editor"));
+        assert!(!desc.contains(".nekopart"));
         assert_eq!(
             CloseDecision::merge([CloseDecision::Close]),
             CloseDecision::Close

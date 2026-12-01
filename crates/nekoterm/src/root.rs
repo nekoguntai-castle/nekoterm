@@ -3949,8 +3949,8 @@ impl Root {
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = view.files(cx) {
-            // Its conflict question dies with it: the dialog must not stay behind with no owner.
-            if let Some(eid) = f.read(cx).open_dialog_entity() {
+            // Its open dialogs die with it: they must not stay behind with no owner.
+            for eid in f.read(cx).open_dialog_entities() {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
             }
             let places = f.read(cx).leftover_places();

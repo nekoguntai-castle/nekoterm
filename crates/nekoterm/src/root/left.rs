@@ -884,7 +884,7 @@ impl Root {
                 "Upload: works on the server side (click into it first)",
                 "Download: works on the server side (click into it first)",
                 "Up one folder (Backspace)",
-                "New folder: works on the server side",
+                "New folder (F7)",
             )
         };
         div()
@@ -971,20 +971,20 @@ impl Root {
         let mut items = Vec::new();
         if side == Which::Remote {
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
-            items.push(
-                MenuItem::new("bar-rename", "Rename")
-                    .shortcut("F2")
-                    .enabled(s.rename),
-            );
-            items.push(
-                MenuItem::new("bar-delete", "Delete")
-                    .shortcut("Delete")
-                    .enabled(s.delete)
-                    .danger(),
-            );
         } else if cfg!(windows) {
             items.push(MenuItem::new("bar-drives", "Drives").enabled(s.drives));
         }
+        items.push(
+            MenuItem::new("bar-rename", "Rename")
+                .shortcut("F2")
+                .enabled(s.rename),
+        );
+        items.push(
+            MenuItem::new("bar-delete", "Delete")
+                .shortcut("Delete")
+                .enabled(s.delete)
+                .danger(),
+        );
         items.push(
             MenuItem::new("bar-copy-path", "Copy path")
                 .enabled(s.copy_path)
