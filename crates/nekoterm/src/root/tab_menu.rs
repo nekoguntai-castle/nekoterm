@@ -221,6 +221,7 @@ impl Root {
         match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
                 self.intent = Some(Intent::ActivePane);
+                self.sync_pane_visibility(cx);
                 self.broadcast_reconcile(true, cx);
                 self.apply_sizes(window, cx);
                 // The moved panes may come from a tab with another look (profile picture, effect,

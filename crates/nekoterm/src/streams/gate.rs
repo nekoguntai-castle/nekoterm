@@ -230,71 +230,149 @@ impl Tail {
         self.line_gen = self.line_gen.wrapping_add(1);
     }
 
+    #[inline]
+    fn is_kept(b: u8) -> bool {
+        !(b < 0x20 && b != b'\t' || b == 0x7f)
+    }
+
+    /// Append a slice known to contain no ESC (`0x1b`), `\n`, or `\r`.
+    fn push_plain(&mut self, slice: &[u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        let mut tail = slice;
+        if slice.len() >= 2 * TAIL_MAX {
+            let mut kept = 0usize;
+            for (idx, &b) in slice.iter().enumerate().rev() {
+                if Self::is_kept(b) {
+                    kept += 1;
+                    if kept == 2 * TAIL_MAX {
+                        self.line.clear();
+                        if self.typed_at.is_some() {
+                            self.typed_at = Some(0);
+                        }
+                        tail = &slice[idx..];
+                        break;
+                    }
+                }
+            }
+        }
+        if tail.iter().all(|&b| Self::is_kept(b)) {
+            self.line.extend_from_slice(tail);
+        } else {
+            for &b in tail {
+                if Self::is_kept(b) {
+                    self.line.push(b);
+                }
+            }
+        }
+        if self.line.len() > 2 * TAIL_MAX {
+            let cut = self.line.len() - TAIL_MAX;
+            self.line.drain(..cut);
+            self.typed_at = self.typed_at.map(|t| t.saturating_sub(cut));
+        }
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.esc = match self.esc {
-                Read::Ground => match b {
-                    0x1b => Read::Escape,
-                    b'\n' | b'\r' => {
-                        self.new_line();
-                        Read::Ground
+        if bytes.is_empty() {
+            return;
+        }
+        // Fast path: plain output (no ESC) skips straight to the last line break.
+        if self.esc == Read::Ground && memchr::memchr(0x1b, bytes).is_none() {
+            let tail = match memchr::memrchr2(b'\n', b'\r', bytes) {
+                Some(nl) => {
+                    self.new_line();
+                    &bytes[nl + 1..]
+                }
+                None => bytes,
+            };
+            self.push_plain(tail);
+            return;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.esc {
+                Read::Ground => match memchr::memchr3(0x1b, b'\n', b'\r', &bytes[i..]) {
+                    None => {
+                        self.push_plain(&bytes[i..]);
+                        break;
                     }
-                    b if b < 0x20 && b != b'\t' || b == 0x7f => Read::Ground,
-                    b => {
-                        self.line.push(b);
-                        if self.line.len() > 2 * TAIL_MAX {
-                            let cut = self.line.len() - TAIL_MAX;
-                            self.line.drain(..cut);
-                            self.typed_at = self.typed_at.map(|t| t.saturating_sub(cut));
+                    Some(off) => {
+                        self.push_plain(&bytes[i..i + off]);
+                        let hit = bytes[i + off];
+                        i += off + 1;
+                        if hit == 0x1b {
+                            self.esc = Read::Escape;
+                        } else {
+                            self.new_line();
                         }
-                        Read::Ground
                     }
                 },
-                Read::Escape => match b {
-                    b'[' => Read::Csi,
-                    b']' => {
-                        self.osc.clear();
-                        Read::Osc
-                    }
-                    b'P' | b'X' | b'^' | b'_' => Read::Str,
-                    0x1b => Read::Escape,
-                    _ => Read::Ground,
-                },
-                Read::Csi => match b {
-                    0x40..=0x7e => Read::Ground,
-                    0x1b => Read::Escape,
-                    _ => Read::Csi,
-                },
-                Read::Osc => match b {
-                    0x07 => {
-                        self.end_osc();
-                        Read::Ground
-                    }
-                    0x1b => Read::OscEscape,
-                    b => {
-                        if self.osc.len() < 8 {
-                            self.osc.push(b);
+                Read::Escape => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.esc = match b {
+                        b'[' => Read::Csi,
+                        b']' => {
+                            self.osc.clear();
+                            Read::Osc
                         }
-                        Read::Osc
+                        b'P' | b'X' | b'^' | b'_' => Read::Str,
+                        0x1b => Read::Escape,
+                        _ => Read::Ground,
+                    };
+                }
+                Read::Csi => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.esc = match b {
+                        0x40..=0x7e => Read::Ground,
+                        0x1b => Read::Escape,
+                        _ => Read::Csi,
+                    };
+                }
+                Read::Osc => match memchr::memchr2(0x07, 0x1b, &bytes[i..]) {
+                    None => {
+                        let take = (8 - self.osc.len()).min(bytes.len() - i);
+                        self.osc.extend_from_slice(&bytes[i..i + take]);
+                        break;
+                    }
+                    Some(off) => {
+                        let take = (8 - self.osc.len()).min(off);
+                        self.osc.extend_from_slice(&bytes[i..i + take]);
+                        let hit = bytes[i + off];
+                        i += off + 1;
+                        if hit == 0x07 {
+                            self.end_osc();
+                            self.esc = Read::Ground;
+                        } else {
+                            self.esc = Read::OscEscape;
+                        }
                     }
                 },
                 Read::OscEscape => {
+                    let b = bytes[i];
+                    i += 1;
                     self.end_osc();
-                    if b == b'\\' {
+                    self.esc = if b == b'\\' {
                         Read::Ground
                     } else {
                         Read::Escape
-                    }
+                    };
                 }
-                Read::Str => match b {
-                    0x1b => Read::StrEscape,
-                    _ => Read::Str,
+                Read::Str => match memchr::memchr(0x1b, &bytes[i..]) {
+                    None => break,
+                    Some(off) => {
+                        i += off + 1;
+                        self.esc = Read::StrEscape;
+                    }
                 },
-                Read::StrEscape => match b {
-                    b'\\' => Read::Ground,
-                    _ => Read::Str,
-                },
-            };
+                Read::StrEscape => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.esc = if b == b'\\' { Read::Ground } else { Read::Str };
+                }
+            }
         }
     }
 
@@ -570,5 +648,52 @@ mod tests {
             g.commit_at(hidden2, b"secret\r", snap2),
             Decision::Hidden { first: true }
         );
+    }
+
+    #[test]
+    fn fast_path_handles_bulk_newlines_lone_cr_and_utf8() {
+        let g = InputGate::default();
+        // Bulk plain output with many lines ending in a prompt.
+        let mut bulk = b"line one\npassword\n".repeat(500);
+        bulk.extend_from_slice(b"Password: ");
+        g.output(&bulk);
+        assert!(g.awaiting_secret());
+
+        // Lone CR clears the previous prompt.
+        g.output(b"progress 10%\rprogress 20%");
+        assert!(!g.awaiting_secret());
+
+        // Control chars (other than tab) and DEL are ignored, UTF-8 kept.
+        g.output(b"\rPass\x00\x07\x7fword\xc3\xa9: ");
+        assert!(g.awaiting_secret());
+
+        // Huge single line (> 2 * TAIL_MAX) with no newlines drops earlier "password".
+        let mut huge = b"password: ".to_vec();
+        g.output(&huge);
+        g.typed(b"u");
+        huge.clear();
+        huge.resize(2000, b'a');
+        g.output(&huge);
+        assert!(!g.awaiting_secret());
+    }
+
+    #[test]
+    fn split_osc_133_and_escape_chunks_match_whole_feed() {
+        let stream =
+            b"\x1b]133;A\x1b\\prompt$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07\x1b[32mPass\x1b[0mword: ";
+        for split in 1..stream.len() {
+            let g = InputGate::default();
+            g.output(&stream[..split]);
+            g.output(&stream[split..]);
+            assert!(g.awaiting_secret(), "split at {split}");
+        }
+        // DCS string containing "Password:" is ignored across splits.
+        let dcs = b"\x1bPPassword: \x1b\\$ ";
+        for split in 1..dcs.len() {
+            let g = InputGate::default();
+            g.output(&dcs[..split]);
+            g.output(&dcs[split..]);
+            assert!(!g.awaiting_secret(), "dcs split at {split}");
+        }
     }
 }
