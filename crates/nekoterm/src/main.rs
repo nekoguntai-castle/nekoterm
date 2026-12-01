@@ -91,10 +91,11 @@ mod ui;
 mod update;
 mod view;
 mod whats_new;
+mod window_hub;
 mod x11;
 mod x11_dialog;
 
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::Application;
 use std::path::PathBuf;
 
 fn usage() {
@@ -148,6 +149,7 @@ fn main() -> std::process::ExitCode {
     let mut initial: Vec<root::Initial> = Vec::new();
     let mut stream_texts: Vec<String> = Vec::new();
     let mut opens: Vec<deep_link::Open> = Vec::new();
+    let mut new_window = false;
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // macOS LaunchServices passes `-psn_0_...` when launching an app bundle.
     if cfg!(target_os = "macos") {
@@ -177,7 +179,13 @@ fn main() -> std::process::ExitCode {
                 print!("{}", cli::third_party_text());
                 return std::process::ExitCode::SUCCESS;
             }
-            Ok(cli::Cli::Run(open)) => opens.extend(open),
+            Ok(cli::Cli::Run {
+                open,
+                new_window: nw,
+            }) => {
+                opens.extend(open);
+                new_window = nw;
+            }
             Err(e) => {
                 eprintln!("nekoterm: {e}");
                 return std::process::ExitCode::from(2);
@@ -257,6 +265,7 @@ fn main() -> std::process::ExitCode {
                 .collect(),
             stream: stream_texts,
             open: opens,
+            new_window,
         };
         match dir.map(|d| single_instance::acquire(&d, &ask)) {
             Ok(single_instance::Outcome::Primary(mut g)) => {
@@ -301,33 +310,28 @@ fn main() -> std::process::ExitCode {
     });
     gpui_app.on_reopen(|cx| {
         cx.activate(true);
-        if let Some(w) = cx.windows().first() {
+        if let Some(w) =
+            window_hub::active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
+        {
             let _ = w.update(cx, |_, window, _| window.activate_window());
+        } else {
+            window_hub::open_new_window(Vec::new(), cx);
         }
     });
     gpui_app.run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| root::Root::new(window, cx, initial)),
-        );
-        let root = match opened {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("nekoterm: could not open a window: {e}");
-                failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
-                cx.quit();
-                return;
-            }
+        window_hub::init(cx);
+        let Some(root) = window_hub::open_new_window(initial, cx) else {
+            failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+            cx.quit();
+            return;
         };
-        // The window's close button goes through `Root::request_quit` (the quit question and the
-        // bounded clean-up of partial files); this only ends the process once the window is gone.
+        // Each window's close button goes through `Root::request_close_window` (and closing the
+        // last window or `Action::Quit` goes through `window_hub::request_app_quit`); this ends
+        // the process once all windows are gone.
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            window_hub::prune_closed_windows(cx);
+            if cx.windows().is_empty() && !window_hub::is_quitting(cx) {
+                window_hub::quit_now_all(false, cx);
             }
         })
         .detach();
@@ -343,7 +347,6 @@ fn main() -> std::process::ExitCode {
         cx.activate(true);
         {
             use futures::StreamExt;
-            let root_urls = root;
             cx.spawn(async move |cx| {
                 while let Some(urls) = url_rx.next().await {
                     let open: Vec<deep_link::Open> = urls
@@ -358,11 +361,9 @@ fn main() -> std::process::ExitCode {
                         ssh: Vec::new(),
                         stream: Vec::new(),
                         open,
+                        new_window: false,
                     };
-                    if root_urls
-                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
-                        .is_err()
-                    {
+                    if cx.update(|cx| window_hub::handle_handoff(req, cx)).is_err() {
                         break;
                     }
                 }
@@ -373,10 +374,7 @@ fn main() -> std::process::ExitCode {
             use futures::StreamExt;
             cx.spawn(async move |cx| {
                 while let Some(req) = rx.next().await {
-                    if root
-                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
-                        .is_err()
-                    {
+                    if cx.update(|cx| window_hub::handle_handoff(req, cx)).is_err() {
                         break;
                     }
                 }

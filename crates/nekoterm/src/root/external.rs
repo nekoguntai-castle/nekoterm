@@ -410,8 +410,11 @@ impl Root {
             move |s| {
                 let _ = s.store().record_quick_connect(&history);
             },
-            // The Recent connections list shows it now.
-            |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+            // The Recent connections list shows it now across all open windows.
+            |root: &mut Root, _, cx| {
+                root.sidebar.update(cx, |s, cx| s.reload(cx));
+                crate::window_hub::broadcast_recent_changed(Some(root.window_id_hint(cx)), cx);
+            },
         );
         match r {
             Resolved::Ssh(start) => self.open_ssh(

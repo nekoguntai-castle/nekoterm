@@ -13,8 +13,7 @@ mod external;
 
 use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
 use crate::app::{
-    self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
-    SettingsSection, ThemesGlobal,
+    self, AppRequest, ContentArea, DialogKind, EditTarget, Services, SettingsSection,
 };
 use crate::appearance::{self, Layers};
 use crate::binding_trust;
@@ -45,7 +44,6 @@ use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, next_tab, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
-use futures::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -75,7 +73,7 @@ const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 const TAB_REVEAL_FRAMES: u8 = 4;
 
 #[derive(Clone)]
-enum Pane {
+pub(crate) enum Pane {
     Local(Entity<TerminalView>),
     Ssh(Entity<SshView>),
     /// A telnet or serial tab.
@@ -287,8 +285,8 @@ impl Pane {
 
 /// Everything that belongs to one session, keyed by its [`PaneId`] in `Root::ws`. A tab owns
 /// only its layout, its active pane id and the title shown on the strip.
-struct PaneState {
-    view: Pane,
+pub(crate) struct PaneState {
+    pub(crate) view: Pane,
     /// This pane's stable label (`PaneState::stable_label`); the tab's strip title is its name, else
     /// the origin pane's label. Never what a program set.
     title: String,
@@ -314,8 +312,11 @@ struct PaneState {
     /// Output or a bell since the pane's tab was last on screen (`tab_activity`); the tab's mark is
     /// the strongest of its panes'. Cleared while the tab is shown (`Root::settle_activity`).
     activity: crate::tab_activity::Activity,
+    /// Connection history metadata `(label, target, kind)` for SSH/stream panes so re-subscribing
+    /// on cross-window tab transfer keeps Recent connection recording self-contained.
+    history_target: Option<(String, String, &'static str)>,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
-    _sub: Subscription,
+    _sub: Option<Subscription>,
 }
 
 impl PaneState {
@@ -399,17 +400,17 @@ enum Phase {
     Failed(OpenFailure),
 }
 
-struct Opened {
-    store: Store,
-    settings: AppSettings,
-    themes: Vec<StoreTheme>,
-    profiles: Vec<Profile>,
-    layouts: Vec<nekoterm_store::layouts::SavedLayout>,
-    trust_key: Arc<binding_trust::TrustKey>,
+pub(crate) struct Opened {
+    pub(crate) store: Store,
+    pub(crate) settings: AppSettings,
+    pub(crate) themes: Vec<StoreTheme>,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) layouts: Vec<nekoterm_store::layouts::SavedLayout>,
+    pub(crate) trust_key: Arc<binding_trust::TrustKey>,
     /// The profile had settings or bookmarks before this start (not a fresh install).
-    profile_existed: bool,
+    pub(crate) profile_existed: bool,
     /// Tabs saved before an in-app update restart, peeked on the background store thread.
-    restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
+    pub(crate) restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
 }
 
 /// What role a modal plays on the root's stack, replacing parallel sidecar `Option<u64>` fields.
@@ -706,20 +707,19 @@ impl ActiveMenu {
 }
 
 pub struct Root {
+    window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
     ws: Workspace<PaneState>,
     /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
     /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
     broadcast: Broadcast,
-    /// Last `broadcast.is_on()` state mirrored onto pane `TerminalView`s.
+    /// Last broadcast active state mirrored onto pane `TerminalView`s in this window.
     broadcast_views_on: bool,
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
     /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
     external: external::ExternalQueue,
-    /// Source of tab ids (strip operations only; sessions are identified by `PaneId`).
-    next_id: u64,
     phase: Phase,
     /// Tabs requested at start-up (command line); taken by `open_initial` once the store has opened or failed.
     initial: Option<Vec<Initial>>,
@@ -748,10 +748,6 @@ pub struct Root {
     mark_cache: look::MarkCacheCell,
     last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
-    /// The generation of the newest settings read started, and of the newest one applied
-    /// (`reload_all`).
-    read_gen: u64,
-    applied_gen: u64,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
     palette: Palette,
@@ -843,6 +839,11 @@ pub struct Root {
     /// While a tab is dragged: either the strip slot or the terminal dock zone the pointer is over
     /// (`root/tab_menu.rs`, `ui/dock.rs`), never both at once.
     tab_drag_hover: Option<tab_menu::TabDragHover>,
+    /// Live `TabDrag` item currently active in this window (`on_drag_move::<TabDrag>`), used on
+    /// release outside strip/dock bounds to trigger tear-off or cross-window attachment.
+    active_tab_drag: Option<crate::ui::tab_drag::TabDrag>,
+    /// Live tear-off badge shown on `TabGhost`.
+    tab_tear_off_hint: Rc<Cell<bool>>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -859,31 +860,25 @@ pub struct Root {
     /// before it is read.
     startup_restored: bool,
     session_save_gen: u64,
-    /// Update check, notice and downloads (`update/`).
-    update: Entity<crate::update::UpdateController>,
-    /// The details dialog while it is open (gone from here once it is closed).
-    update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
-    /// A quit is under way (the shutdown has begun): a finished download must not start another.
-    quitting: bool,
-    last_activity: Instant,
-    /// The vault was locked for this idle period (so the timer does not repeat).
-    idle_locked: bool,
-    lock_task: Option<Task<()>>,
     sync_check_task: Option<Task<()>>,
     sync_noticed: Option<(u64, [u8; 32])>,
     sync_check_gen: u64,
-    /// A keychain wait has lasted long enough to be shown (see `keychain::waiting_for`): the
-    /// service answers and is probably showing its own unlock dialog.
-    keychain_waiting: bool,
+    /// Shared update controller (`AppRuntime`).
+    update: Entity<crate::update::UpdateController>,
+    /// The details dialog while it is open (gone from here once it is closed).
+    update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
+    /// True once this window has started closing (non-last window close or app-wide quit).
+    closing_window: bool,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
-    /// File browsers that were closed with transfers running: the app waits (a bounded time) for
-    /// the engine to remove their partial files before it exits.
+    /// File browsers in this window that were closed with transfers running: forwarded to
+    /// `window_hub` on non-last window close or drained on app quit.
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
 }
 
 /// The idle minutes after which the vault locks (0 = never).
+#[allow(dead_code)]
 fn auto_lock_minutes(settings: &AppSettings) -> u32 {
     settings.auto_lock_minutes.min(1440)
 }
@@ -931,7 +926,7 @@ fn open_store() -> Result<Opened, OpenFailure> {
 
 /// The temporary profile: an in-memory store. Its secrets must never reach the real OS
 /// keychain, so the encrypted vault (which then lives in memory too) is forced.
-fn open_temporary() -> Result<Opened, String> {
+pub(crate) fn open_temporary() -> Result<Opened, String> {
     let store = Store::open_in_memory().map_err(|e| e.to_string())?;
     store
         .update_settings(|s| {
@@ -941,7 +936,11 @@ fn open_temporary() -> Result<Opened, String> {
     load_opened(store, std::path::Path::new("(memory)")).map_err(|f| f.message)
 }
 
-type StoreRx = futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>>;
+pub(crate) type StoreRx = futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>>;
+
+pub(crate) fn spawn_store_open_public() -> std::io::Result<StoreRx> {
+    spawn_store_open()
+}
 
 fn spawn_store_open() -> std::io::Result<StoreRx> {
     let (tx, rx) = futures::channel::oneshot::channel();
@@ -957,15 +956,31 @@ static PREFETCHED_STORE: std::sync::Mutex<Option<StoreRx>> = std::sync::Mutex::n
 
 /// Start opening the store now, on its own thread, so the open runs while the window is being
 /// created and the start-up tab (which waits for the settings) is not delayed by it. Call once,
-/// early in `main`; `Root` picks the result up. If the thread cannot start, `Root` tries again.
+/// early in `main`; `AppRuntime` picks the result up. If the thread cannot start, it tries again.
 pub fn prefetch_store() {
     if let (Ok(rx), Ok(mut g)) = (spawn_store_open(), PREFETCHED_STORE.lock()) {
         *g = Some(rx);
     }
 }
 
-fn take_prefetched_store() -> Option<StoreRx> {
+pub(crate) fn take_prefetched_store() -> Option<StoreRx> {
     PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Convert a single-instance handoff request into `Initial` tabs (for `--new-window`).
+pub(crate) fn initial_from_handoff(req: crate::single_instance::Request) -> Vec<Initial> {
+    let mut initial: Vec<Initial> = req
+        .ssh
+        .into_iter()
+        .map(|s| Initial::Ssh(s.into()))
+        .collect();
+    for text in req.stream {
+        if let Some(Ok(plan)) = crate::streams::quick::parse(&text) {
+            initial.push(Initial::Stream(Box::new(plan)));
+        }
+    }
+    initial.extend(req.open.into_iter().map(Initial::Open));
+    initial
 }
 
 /// Prefetch the first shell only on Windows. The shell starts at a guessed grid and is resized
@@ -1111,39 +1126,110 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
-        let settings = Arc::new(AppSettings::default());
-        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
-        let palette = Palette::from_theme(&themes[0]);
-        cx.set_global(palette);
-        cx.set_global(SettingsGlobal(settings.clone()));
-        cx.set_global(ThemesGlobal(themes.clone()));
-        let keymap = Keymap::from_overrides(&settings.keybindings);
-        cx.set_global(KeymapGlobal(keymap.clone()));
-        cx.set_global(ActiveContainer::default());
-        KeyboardGate::set(cx, Layer::Terminal);
-        // The window's close button is a request to quit, not a quit: it asks the same question and
-        // waits for the same bounded clean-up of partial files (the window stays until then).
+        let mut root = Self::new_shell_init(window, cx);
+        let phase = cx
+            .global::<crate::window_hub::AppRuntime>()
+            .store_phase
+            .clone();
+        match phase {
+            crate::window_hub::StorePhase::Opening => {
+                root.initial = Some(initial);
+            }
+            crate::window_hub::StorePhase::Ready { .. } => {
+                root.initial = Some(initial);
+                root.on_runtime_store_ready(window, cx);
+            }
+            crate::window_hub::StorePhase::Failed(f) => {
+                root.initial = Some(initial);
+                root.on_runtime_store_failed(f, window, cx);
+            }
+        }
+        root
+    }
+
+    pub(crate) fn new_with_detached(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        detached: panes::DetachedTab<PaneState>,
+        quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
+        x11_asks: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    ) -> Root {
+        let mut root = Self::new_shell_init(window, cx);
+        let phase = cx
+            .global::<crate::window_hub::AppRuntime>()
+            .store_phase
+            .clone();
+        match phase {
+            crate::window_hub::StorePhase::Opening => {}
+            crate::window_hub::StorePhase::Ready {
+                profile_existed,
+                temporary,
+            } => {
+                root.profile_existed = profile_existed;
+                root.temporary = temporary;
+                root.phase = Phase::Ready;
+                let (settings, themes, profiles, layouts) = {
+                    let rt = cx.global::<crate::window_hub::AppRuntime>();
+                    (
+                        rt.settings.clone(),
+                        rt.themes.clone(),
+                        rt.profiles.clone(),
+                        rt.layouts.clone(),
+                    )
+                };
+                root.layouts = layouts;
+                root.apply_settings(settings, themes, profiles, None, window, cx);
+                root.sidebar.update(cx, |s, cx| s.reload(cx));
+            }
+            crate::window_hub::StorePhase::Failed(f) => {
+                root.phase = Phase::Failed(f);
+            }
+        }
+        root.adopt_detached_tab(detached, quick_saves, x11_asks, None, window, cx);
+        root
+    }
+
+    fn new_shell_init(window: &mut Window, cx: &mut Context<Self>) -> Root {
+        crate::window_hub::ensure_runtime(cx);
+        let (settings, themes, profiles, keymap, palette, update) = {
+            let rt = cx.global::<crate::window_hub::AppRuntime>();
+            (
+                rt.settings.clone(),
+                rt.themes.clone(),
+                rt.profiles.clone(),
+                rt.keymap.clone(),
+                rt.palette,
+                rt.update
+                    .clone()
+                    .expect("AppRuntime initializes UpdateController"),
+            )
+        };
+        if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
+            cx.set_global(ActiveContainer::default());
+            KeyboardGate::set(cx, Layer::Terminal);
+            let vp = window.viewport_size();
+            cx.set_global(ContentArea(gpui::size(
+                vp.width - px(DEFAULT_SIDEBAR_WIDTH),
+                vp.height - px(TAB_BAR_HEIGHT),
+            )));
+        }
+        // The window's close button closes only this window (or asks to quit if it is the last).
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |r, cx| r.request_quit(window, cx));
+            let _ = weak.update(cx, |r, cx| r.request_close_window(window, cx));
             false
         });
-        let vp = window.viewport_size();
-        cx.set_global(ContentArea(gpui::size(
-            vp.width - px(DEFAULT_SIDEBAR_WIDTH),
-            vp.height - px(TAB_BAR_HEIGHT),
-        )));
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
-        let update = cx.new(|_| crate::update::UpdateController::new());
+        let window_id = window.window_handle().window_id();
         let mut root = Root {
+            window_id,
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
             broadcast_views_on: false,
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
-            next_id: 1,
             phase: Phase::Opening,
             initial: None,
             settings,
@@ -1155,14 +1241,12 @@ impl Root {
             backdrop_failed_for: None,
             themes,
             theme_cache: HashMap::new(),
-            profiles: Arc::new(Vec::new()),
+            profiles,
             look_gen: 0,
             seen_tree_gen: 0,
             mark_cache: Default::default(),
             last_env: Default::default(),
             label_cache: Default::default(),
-            read_gen: 0,
-            applied_gen: 0,
             preview: None,
             palette,
             keymap,
@@ -1208,6 +1292,8 @@ impl Root {
             tab_reveal: 0,
             headed: Vec::new(),
             tab_drag_hover: None,
+            active_tab_drag: None,
+            tab_tear_off_hint: Rc::new(Cell::new(false)),
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -1219,19 +1305,16 @@ impl Root {
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
-            quitting: false,
-            last_activity: Instant::now(),
-            idle_locked: false,
-            lock_task: None,
             sync_check_task: None,
             sync_noticed: None,
             sync_check_gen: 0,
-            keychain_waiting: false,
+            closing_window: false,
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
             cleanups: Vec::new(),
         };
+        crate::window_hub::register_window(window, cx.weak_entity(), cx);
         // A tree that loads or changes redraws the marks that depend on it; a sidebar context
         // menu opening or closing refreshes `KeyboardGate` immediately via `sync_focus`.
         root._subs
@@ -1261,39 +1344,54 @@ impl Root {
                 this.handle_request(req.clone(), None, window, cx)
             },
         ));
-        // The update mark in the tab bar follows the controller.
+        // The update mark in the tab bar follows the shared controller.
         root._subs
             .push(cx.observe(&update, |_this, _u, cx| cx.notify()));
-        root._subs.push(cx.subscribe_in(
-            &update,
-            window,
-            |this, _u, ev: &crate::update::UpdateEvent, window, cx| match ev {
-                crate::update::UpdateEvent::OpenDetails => this.open_update_details(window, cx),
-                crate::update::UpdateEvent::Toast(level, text) => {
-                    this.toast(*level, text.clone(), cx)
-                }
-                crate::update::UpdateEvent::InstallNow => this.request_quit_to_install(window, cx),
-                crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
-            },
-        ));
         // Every tab, shown or hidden, follows the window size. The left panel follows it too, at
         // once: a window widened past the narrow limit shows the panel again (in an on-screen pass
         // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
             .push(cx.observe_window_bounds(window, |this, window, cx| {
+                crate::window_hub::update_window_bounds(window, cx);
                 this.apply_sidebar_shown(window, cx);
                 this.resize_all(window, cx)
             }));
         root._subs
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.touch(cx);
+                    crate::window_hub::note_window_activated(window, cx);
+                    crate::window_hub::touch_activity(cx);
+                    this.sync_window_globals(window, cx);
+                    this.sync_focus(window, cx);
+                    cx.notify();
                 } else {
                     let mut changed = false;
-                    if cx.has_active_drag() {
-                        // Alt-Tab in the middle of a tab drag: the release would go to another
-                        // window and the drag would stay, with its ghost and insertion line.
-                        cx.stop_active_drag(window);
+                    if cx.has_active_drag() && this.active_tab_drag.is_some() {
+                        // Cancel stale tab drags (e.g. Alt-Tab mid-drag) unless the pointer is
+                        // actively over another NekoTerm window waiting to receive the drop.
+                        let pos = window.mouse_position();
+                        let vp = window.viewport_size();
+                        let in_win = crate::ui::tab_drag::in_window_bounds(
+                            f32::from(pos.x),
+                            f32::from(pos.y),
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                        );
+                        let win_bounds = window.bounds();
+                        let global_pt =
+                            gpui::point(win_bounds.origin.x + pos.x, win_bounds.origin.y + pos.y);
+                        let over_other = !in_win
+                            && crate::window_hub::window_at_global_point(
+                                global_pt,
+                                this.window_id,
+                                cx,
+                            )
+                            .is_some();
+                        if !over_other {
+                            cx.stop_active_drag(window);
+                            this.active_tab_drag = None;
+                            this.tab_tear_off_hint.set(false);
+                        }
                         this.tab_drag_hover = None;
                         changed = true;
                     }
@@ -1316,12 +1414,6 @@ impl Root {
                     }
                 }
             }));
-        // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
-        // are built from the loaded settings (default shell, font, theme, ...). Until then the
-        // window shows the tab bar and the sidebar over an empty pane.
-        root.initial = Some(initial);
-        root.watch_keychain(cx);
-        root.start_store_open(window, cx);
         root
     }
 
@@ -1395,161 +1487,128 @@ impl Root {
         cx.notify();
     }
 
-    // ------------------------------------------------------------ store
+    // ------------------------------------------------------------ store & runtime sync
 
-    fn start_store_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.phase = Phase::Opening;
-        // The first call uses the open that `prefetch_store` started before the window existed.
-        let mut rx = match take_prefetched_store() {
-            Some(rx) => rx,
-            None => match spawn_store_open() {
-                Ok(rx) => rx,
-                Err(e) => {
-                    let f = OpenFailure {
-                        path: std::path::PathBuf::new(),
-                        message: format!("could not start the storage thread: {e}"),
-                        newer_version: false,
-                    };
-                    self.on_store_opened(Err(f), window, cx);
-                    return;
-                }
-            },
-        };
-        // Already finished (the usual case after a prefetch): use it now, so the start-up tab is
-        // part of the very first frame. Otherwise the tab appears when the result arrives.
-        match rx.try_recv() {
-            Ok(Some(r)) => {
-                self.on_store_opened(r, window, cx);
-                return;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let f = OpenFailure {
-                    path: std::path::PathBuf::new(),
-                    message: "the storage thread stopped".into(),
-                    newer_version: false,
-                };
-                self.on_store_opened(Err(f), window, cx);
-                return;
-            }
-        }
-        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let r = rx.await.unwrap_or_else(|_| {
-                Err(OpenFailure {
-                    path: std::path::PathBuf::new(),
-                    message: "the storage thread stopped".into(),
-                    newer_version: false,
-                })
-            });
-            let _ = this.update_in(cx, |root, window, cx| root.on_store_opened(r, window, cx));
-        }));
-    }
-
-    fn on_store_opened(
+    pub(crate) fn on_runtime_store_failed(
         &mut self,
-        r: Result<Opened, OpenFailure>,
+        f: OpenFailure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::stats::trace("store-opened");
-        match r {
-            Err(f) => {
-                eprintln!(
-                    "nekoterm: storage unavailable: {} ({})",
-                    f.message,
-                    f.path.display()
+        self.phase = Phase::Failed(f);
+        self.open_initial(window, cx);
+        self.pump_external(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (profile_existed, temporary, settings, themes, profiles, layouts) = {
+            let rt = cx.global::<crate::window_hub::AppRuntime>();
+            let (profile_existed, temporary) = match rt.store_phase {
+                crate::window_hub::StorePhase::Ready {
+                    profile_existed,
+                    temporary,
+                } => (profile_existed, temporary),
+                _ => (false, false),
+            };
+            (
+                profile_existed,
+                temporary,
+                rt.settings.clone(),
+                rt.themes.clone(),
+                rt.profiles.clone(),
+                rt.layouts.clone(),
+            )
+        };
+        self.profile_existed = profile_existed;
+        self.temporary = temporary;
+        self.layouts = layouts;
+        self.phase = Phase::Ready;
+        self.apply_settings(settings, themes, profiles, None, window, cx);
+        self.sidebar.update(cx, |s, cx| s.reload(cx));
+        self.open_initial(window, cx);
+        self.pump_external(window, cx);
+    }
+
+    pub(crate) fn on_global_reloaded(
+        &mut self,
+        accepted: bool,
+        changed: bool,
+        profile_change: Option<nekoterm_store::profiles::ProfileChange>,
+        generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if accepted {
+            let (settings, themes, profiles) = {
+                let rt = cx.global::<crate::window_hub::AppRuntime>();
+                (rt.settings.clone(), rt.themes.clone(), rt.profiles.clone())
+            };
+            if changed {
+                self.apply_settings(settings, themes, profiles, generation, window, cx);
+            } else {
+                crate::mark_cache::assign_profiles(
+                    &mut self.profiles,
+                    &mut self.look_gen,
+                    profiles,
                 );
-                self.phase = Phase::Failed(f);
                 cx.notify();
             }
-            Ok(o) => {
-                let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
-                cx.set_global(services);
-                // Settings changes (from any view, or another thread) reach the UI through this channel.
-                let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
-                o.store.subscribe_settings(move |c| {
-                    let _ = tx.unbounded_send(c.keys.clone());
-                });
-                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                    while let Some(keys) = rx.next().await {
-                        // Coalesce a burst of writes into one reload.
-                        while rx.try_recv().is_ok() {}
-                        if this
-                            .update_in(cx, |root, window, cx| {
-                                root.reload_settings(keys, window, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-                // Profile writes (created, edited, deleted, imported ...) reach the UI the same way.
-                // Not coalesced: what a pane does depends on the kind of each event.
-                let (ptx, mut prx) =
-                    futures::channel::mpsc::unbounded::<nekoterm_store::profiles::ProfileChange>();
-                o.store.subscribe_profiles(move |c| {
-                    let _ = ptx.unbounded_send(c.clone());
-                });
-                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                    while let Some(change) = prx.next().await {
-                        if this
-                            .update_in(cx, |root, window, cx| {
-                                root.on_profile_change(change, window, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-                // Every lock reaches the UI the same way, whoever caused it: "Lock now", the idle timer,
-                // or another window / process that re-keyed or reset the vault (`VaultChanged`).
-                // The watch is one-shot, so it is armed again before the lock is handled; a lock
-                // between two arms is still seen, because handling clears everything that exists
-                // by then and a lease born under an older generation is dead on arrival.
-                let (ltx, mut lrx) = futures::channel::mpsc::unbounded::<bool>();
-                let store = o.store.clone();
-                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                    let arm = |store: &nekoterm_store::Store| {
-                        let token = store.lock_token();
-                        let (tx, t2) = (ltx.clone(), token.clone());
-                        store.watch_lock(&token, move || {
-                            let _ = tx.unbounded_send(t2.lost_to_another_handle());
-                        })
-                    };
-                    let mut _watch = arm(&store);
-                    while let Some(changed) = lrx.next().await {
-                        while lrx.try_recv().is_ok() {}
-                        _watch = arm(&store);
-                        if this
-                            .update_in(cx, |root, _window, cx| {
-                                root.on_vault_locked_by_store(changed, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-                self.profile_existed = o.profile_existed;
-                self.pending_restore = o.restore;
-                self.layouts = o.layouts;
-                self.phase = Phase::Ready;
-                self.apply_settings(
-                    Arc::new(o.settings),
-                    Arc::new(o.themes),
-                    Arc::new(o.profiles),
-                    None,
-                    window,
-                    cx,
-                );
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
+        }
+        if let Some(change) = profile_change {
+            self.on_profile_change(change, window, cx);
+        }
+    }
+
+    pub(crate) fn on_bookmarks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |s, cx| s.reload(cx));
+        self.reload_layouts(cx);
+        self.revalidate_offers(cx);
+        self.refresh_tints(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_layouts_changed(&mut self, cx: &mut Context<Self>) {
+        self.reload_layouts(cx);
+        self.sidebar.update(cx, |s, cx| s.reload(cx));
+        for m in &self.modals {
+            if m.role == ModalRole::Settings
+                && let Ok(d) = m
+                    .view
+                    .clone()
+                    .downcast::<crate::settings_ui::SettingsDialog>()
+            {
+                d.update(cx, |d, cx| d.reload_startup_layouts(cx));
             }
         }
-        self.open_initial(window, cx);
-        // Requests that arrived while the store was opening (a hand-over, a link on the command line).
-        self.pump_external(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_sidebar_only(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |s, cx| s.reload(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn on_vault_locked_global(&mut self, cx: &mut Context<Self>) {
+        self.on_vault_locked(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_vault_unlocked_elsewhere(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs: Vec<_> = self
+            .modals
+            .iter()
+            .filter_map(|m| m.on_unlock.clone())
+            .collect();
+        for f in fs {
+            window.defer(cx, move |w, cx| f(w, cx));
+        }
+        cx.notify();
     }
 
     /// Create the start-up tab(s): one per command-line request, opt-in startup restore (or one-time
@@ -1562,14 +1621,26 @@ impl Root {
         // instead of the default local shell (the shell was not prefetched either, see `main`).
         let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
-        // After an update installed from inside the app: the tabs that were open, as Reconnect tabs.
-        let reopened_update = self.reopen_after_update(window, cx);
-        // Opt-in startup restore (D3): runs only when no CLI target and no update-restore tabs
-        // opened.
-        if self.ws.is_empty() && !asked && !reopened_update {
+        // Only the very first startup window restores update-restart tabs / startup restore and
+        // opens "What's new".
+        let startup_restore = crate::window_hub::take_startup_restore(cx);
+        let is_first_startup_window = startup_restore.is_some();
+        let reopened_update = if let Some(restore) = startup_restore {
+            self.pending_restore = restore;
+            self.reopen_after_update(window, cx)
+        } else {
+            false
+        };
+        // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
+        // and no update-restore tabs opened.
+        if is_first_startup_window && self.ws.is_empty() && !asked && !reopened_update {
             self.restore_on_startup(window, cx);
         }
-        let whats_new = self.whats_new_for_start(cx);
+        let whats_new = if is_first_startup_window {
+            self.whats_new_for_start(cx)
+        } else {
+            None
+        };
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if self.ws.is_empty() && !asked {
@@ -1707,16 +1778,10 @@ impl Root {
     ) -> PaneState {
         let title = crate::notice_view::title_of(&kind);
         let view = cx.new(|cx| NoticeView::new(kind, cx));
-        let sub = cx.subscribe_in(
-            &view,
-            window,
-            move |this, _v, ev: &NoticeEvent, window, cx| match ev {
-                NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
-                NoticeEvent::Close => this.close_pane(id, window, cx),
-            },
-        );
+        let pane = Pane::Notice(view);
+        let sub = self.subscribe_pane(id, &pane, None, window, cx);
         PaneState {
-            view: Pane::Notice(view),
+            view: pane,
             title: title.clone(),
             osc: String::new(),
             bookmark_id: None,
@@ -1727,7 +1792,177 @@ impl Root {
             quick_text: None,
             open_label: title,
             activity: Default::default(),
-            _sub: sub,
+            history_target: None,
+            _sub: Some(sub),
+        }
+    }
+
+    /// Subscribe this `Root` + `Window` to every event emitted by `pane`. Extracted so both newly
+    /// opened panes and tabs transferred from another OS window bind cleanly to their current
+    /// owner window without leaving stale subscriptions on the source window.
+    fn subscribe_pane(
+        &self,
+        id: PaneId,
+        pane: &Pane,
+        history_target: Option<&(String, String, &'static str)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        match pane {
+            Pane::Local(view) => {
+                cx.subscribe_in(view, window, move |this, _v, ev, window, cx| match ev {
+                    ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    ViewEvent::Typed(t) => this.typed_in(id, t, cx),
+                    ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    ViewEvent::PasteRequested { text, hidden } => {
+                        this.paste_in(id, text.clone(), *hidden, window, cx)
+                    }
+                    // A local pane has no notice bar: NekoTerm's own messages about it are toasts.
+                    ViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
+                    // A clean exit (status 0) or a close we asked for closes the pane (and its tab
+                    // when it was the last); anything else keeps it with a status line.
+                    ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
+                    ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
+                    ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                })
+            }
+            Pane::Ssh(view) => {
+                let ht = history_target.cloned();
+                cx.subscribe_in(view, window, move |this, v, ev, window, cx| match ev {
+                    _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
+                    SshEvent::LeaveFiles => {}
+                    SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
+                    SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    SshEvent::Typed(t) => this.typed_in(id, t, cx),
+                    SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    SshEvent::PasteRequested { text, hidden } => {
+                        this.paste_in(id, text.clone(), *hidden, window, cx)
+                    }
+                    SshEvent::Close => {
+                        this.pane_closes_itself(id);
+                        this.close_pane(id, window, cx)
+                    }
+                    SshEvent::HistoryEntry(w) => {
+                        let w = w.clone();
+                        app::with_store(
+                            cx,
+                            move |s| {
+                                w.run(s.store());
+                            },
+                            |root: &mut Root, _, cx| {
+                                root.sidebar.update(cx, |s, cx| s.reload(cx));
+                                crate::window_hub::broadcast_recent_changed(
+                                    Some(root.window_id),
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+                    SshEvent::Established => {
+                        this.sync_pane_visibility(cx);
+                        this.quick_established(id, cx);
+                        if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
+                            && let Some((t, tgt, kind)) = ht.clone()
+                        {
+                            app::with_store(
+                                cx,
+                                move |s| {
+                                    let _ = s.store().touch_bookmark(&b);
+                                    let _ = s.store().record_connection(Some(&b), &t, kind, &tgt);
+                                },
+                                |root, _, cx| {
+                                    // The Recent group lists what was used last: refresh across windows.
+                                    root.sidebar.update(cx, |s, cx| s.reload(cx));
+                                    crate::window_hub::broadcast_recent_changed(
+                                        Some(root.window_id),
+                                        cx,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                    SshEvent::SavePassword { secret, dest } => this.save_password(
+                        id,
+                        v.read(cx).bookmark_id().map(str::to_string),
+                        dest.clone(),
+                        secret.clone(),
+                        window,
+                        cx,
+                    ),
+                    SshEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
+                    SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
+                    SshEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+                    SshEvent::ClaimKeyboard => {
+                        if this.ws.is_active(id) {
+                            this.intent = Some(Intent::ActivePane);
+                            this.sync_focus(window, cx);
+                        }
+                    }
+                    SshEvent::OfferGone => {
+                        this.pending.drop_offer(id);
+                        this.sync_unlock_dialog(window, cx);
+                    }
+                    SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
+                    // The file browser inside asks for a dialog or a toast.
+                    SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
+                    SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                })
+            }
+            Pane::Stream(view) => {
+                let ht = history_target.cloned();
+                cx.subscribe_in(view, window, move |this, v, ev, window, cx| match ev {
+                    StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    StreamEvent::Typed(t) => this.typed_in(id, t, cx),
+                    StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+                    StreamEvent::PasteRequested { text, hidden } => {
+                        this.paste_in(id, text.clone(), *hidden, window, cx)
+                    }
+                    StreamEvent::Close => {
+                        this.pane_closes_itself(id);
+                        this.close_pane(id, window, cx)
+                    }
+                    StreamEvent::Established => {
+                        this.sync_pane_visibility(cx);
+                        this.quick_established(id, cx);
+                        if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
+                            && let Some((t, tgt, kind)) = ht.clone()
+                        {
+                            app::with_store(
+                                cx,
+                                move |s| {
+                                    let _ = s.store().touch_bookmark(&b);
+                                    let _ = s.store().record_connection(Some(&b), &t, kind, &tgt);
+                                },
+                                |root, _, cx| {
+                                    root.sidebar.update(cx, |s, cx| s.reload(cx));
+                                    crate::window_hub::broadcast_recent_changed(
+                                        Some(root.window_id),
+                                        cx,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                    StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
+                    StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
+                    StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+                    StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+                    StreamEvent::ClaimKeyboard => {
+                        if this.ws.is_active(id) {
+                            this.intent = Some(Intent::ActivePane);
+                            this.sync_focus(window, cx);
+                        }
+                    }
+                })
+            }
+            Pane::Notice(view) => cx.subscribe_in(
+                view,
+                window,
+                move |this, _v, ev: &NoticeEvent, window, cx| match ev {
+                    NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
+                    NoticeEvent::Close => this.close_pane(id, window, cx),
+                },
+            ),
         }
     }
 
@@ -1897,43 +2132,6 @@ impl Root {
         out
     }
 
-    /// Right before the installer starts: write the snapshot (`update::restore`), or remove an
-    /// older one when there is nothing to write (no verified installer for an offer, or the
-    /// setting is off). A failure is logged and the update goes on without it.
-    fn write_restore_snapshot(&self, cx: &gpui::App) {
-        use crate::update::restore::{self, Snapshot};
-        if self.temporary || app::is_temporary(cx) {
-            return;
-        }
-        let dir = match nekoterm_store::default_data_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("nekoterm: update: could not save the tabs for the restart: {e}");
-                return;
-            }
-        };
-        let snap = match self.update.read(cx).install_version() {
-            Some(version) if self.settings.reopen_tabs_after_update => {
-                let tabs = self.restore_records(cx);
-                Some((
-                    version.clone(),
-                    Snapshot::build(&version, tabs, crate::update::now_secs()),
-                ))
-            }
-            _ => None,
-        };
-        match restore::sync_file(&dir, snap.as_ref().map(|(_, s)| s)) {
-            Ok(()) => match &snap {
-                Some((version, s)) => eprintln!(
-                    "nekoterm: update: saved {} tab(s) for the restart into {version}",
-                    s.tab_count()
-                ),
-                None => eprintln!("nekoterm: update: no tabs are saved for the restart"),
-            },
-            Err(e) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
-        }
-    }
-
     /// A profile was written. The panes the event touches (`profile_events`) resolve again from
     /// fresh data; after a delete, a pane that recorded the deleted id first reads its bookmark
     /// again, because the delete cleared its `profile_id` and a pane must never keep the deleted id.
@@ -1958,7 +2156,40 @@ impl Root {
             .filter(|(_, r)| *r == Redo::ReadBookmarkThenResolve)
             .map(|(id, _)| (*id, self.pane_any(*id).and_then(|p| p.bookmark_id.clone())))
             .collect();
-        self.reload_all(false, ids, reads, window, cx);
+        if reads.is_empty() {
+            self.apply_to_pane_ids(&ids, window, cx);
+            cx.notify();
+            return;
+        }
+        let svc = app::services(cx);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                let rebound: Vec<(PaneId, Option<String>, Option<Option<String>>)> = reads
+                    .into_iter()
+                    .map(|(pane, b)| {
+                        let bm = b.and_then(|b| st.get_bookmark(&b).ok());
+                        let tint = bm.as_ref().map(|bm| bm.color.clone());
+                        (pane, bm.and_then(|bm| bm.profile_id), tint)
+                    })
+                    .collect();
+                Some(rebound)
+            },
+            move |root: &mut Root, rebound, window, cx| {
+                for (pane, now, tint) in rebound.unwrap_or_default() {
+                    if let Some(ps) = root.pane_any_mut(pane) {
+                        ps.layers.profile_id = now;
+                        if let Some(tint) = tint {
+                            ps.layers.set_tint(tint);
+                        }
+                    }
+                }
+                root.apply_to_pane_ids(&ids, window, cx);
+                cx.notify();
+            },
+        );
     }
 
     /// A bookmark was edited or imported: open tabs and docked browsers opened from bookmarks take
@@ -2002,95 +2233,7 @@ impl Root {
         );
     }
 
-    fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_all(true, Vec::new(), Vec::new(), window, cx);
-    }
-
-    /// The one read path for settings, themes and profiles (and, after a profile delete, the
-    /// bookmarks of the panes that named it). Every read takes a generation number when it starts
-    /// and a result is applied only if no read that started later has been applied already, so
-    /// an older read finishing late can never put older data over newer (`accept_read`). A stale
-    /// result still gives its panes their rebound profile id and a fresh look; only the data it
-    /// carries is dropped, because the newer read carries it.
-    ///
-    /// `full`: apply everything (a settings change). Otherwise (a profile event) only `ids`
-    /// resolve again, unless the settings or themes turn out to have changed too.
-    fn reload_all(
-        &mut self,
-        full: bool,
-        ids: Vec<PaneId>,
-        reads: Vec<(PaneId, Option<String>)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.read_gen += 1;
-        let generation = self.read_gen;
-        let svc = app::services(cx);
-        app::bg_in(
-            window,
-            cx,
-            move || {
-                let st = svc.as_ref()?.store().clone();
-                let settings = st.settings().ok()?;
-                let themes = st.list_themes().ok()?;
-                // A failed profile read keeps the list the app has (logged once).
-                let profiles = match st.list_profiles() {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        crate::profile_events::log_read_failure(&e);
-                        None
-                    }
-                };
-                // The bookmark as it is now: its profile (after a delete) and its colour, which a
-                // tab opened earlier may not have seen change (None: not readable, keep what the
-                // tab has).
-                let rebound: Vec<(PaneId, Option<String>, Option<Option<String>>)> = reads
-                    .into_iter()
-                    .map(|(pane, b)| {
-                        let bm = b.and_then(|b| st.get_bookmark(&b).ok());
-                        let tint = bm.as_ref().map(|bm| bm.color.clone());
-                        (pane, bm.and_then(|bm| bm.profile_id), tint)
-                    })
-                    .collect();
-                Some((settings, themes, profiles, rebound))
-            },
-            move |root: &mut Root, r, window, cx| {
-                let Some((settings, themes, profiles, rebound)) = r else {
-                    return;
-                };
-                for (pane, now, tint) in rebound {
-                    if let Some(ps) = root.pane_any_mut(pane) {
-                        ps.layers.profile_id = now;
-                        if let Some(tint) = tint {
-                            ps.layers.set_tint(tint);
-                        }
-                    }
-                }
-                if !crate::profile_events::accept_read(&mut root.applied_gen, generation) {
-                    root.apply_to_pane_ids(&ids, window, cx);
-                    return;
-                }
-                let profiles = profiles
-                    .map(Arc::new)
-                    .unwrap_or_else(|| root.profiles.clone());
-                let (settings, themes) = (Arc::new(settings), Arc::new(themes));
-                if full || *settings != *root.settings || *themes != *root.themes {
-                    root.apply_settings(settings, themes, profiles, Some(generation), window, cx);
-                } else {
-                    crate::mark_cache::assign_profiles(
-                        &mut root.profiles,
-                        &mut root.look_gen,
-                        profiles.clone(),
-                    );
-                    cx.set_global(app::ProfilesGlobal(profiles));
-                    root.apply_to_pane_ids(&ids, window, cx);
-                    cx.notify();
-                }
-            },
-        );
-    }
-
-    /// Replace settings, themes, keymap and palette as a unit and push them to every view.
+    /// Replace settings, themes, keymap and palette as a unit and push them to every view in this window.
     fn apply_settings(
         &mut self,
         settings: Arc<AppSettings>,
@@ -2107,7 +2250,6 @@ impl Root {
         {
             let before = self.keymap.issue_signature();
             self.keymap = Keymap::from_overrides(&settings.keybindings);
-            cx.set_global(KeymapGlobal(self.keymap.clone()));
             // After a start or an import: say so when stored shortcuts were not applied.
             let after = self.keymap.issue_signature();
             if after.iter().any(|x| !before.contains(x)) {
@@ -2127,7 +2269,6 @@ impl Root {
         }
         self.settings = settings.clone();
         self.look_gen += 1;
-        cx.set_global(SettingsGlobal(settings.clone()));
         // The Recent connections section follows the history settings (on/off, how many are kept).
         if old.history_enabled != settings.history_enabled
             || old.history_max_quick_connect != settings.history_max_quick_connect
@@ -2153,17 +2294,9 @@ impl Root {
                 .detach();
             }
         }
-        self.update
-            .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
-        crate::mark_cache::assign_profiles(
-            &mut self.profiles,
-            &mut self.look_gen,
-            profiles.clone(),
-        );
-        cx.set_global(app::ProfilesGlobal(profiles));
+        crate::mark_cache::assign_profiles(&mut self.profiles, &mut self.look_gen, profiles);
         self.theme_cache.clear();
-        cx.set_global(ThemesGlobal(themes));
         self.retry_failed_images(window, cx);
         self.recheck_images(window, cx);
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
@@ -2174,9 +2307,8 @@ impl Root {
             self.sidebar_pref = v;
             self.apply_sidebar_shown(window, cx);
         }
-        self.refresh_palette(cx);
+        self.refresh_palette(window, cx);
         self.apply_to_panes(window, cx);
-        self.schedule_auto_lock(cx);
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
@@ -2229,13 +2361,15 @@ impl Root {
         }
     }
 
-    fn refresh_palette(&mut self, cx: &mut Context<Self>) {
+    fn refresh_palette(&mut self, window: &Window, cx: &mut Context<Self>) {
         // The chrome follows the saved theme; a preview shows on the active terminal only.
         let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         self.look_gen += 1;
-        cx.set_global(self.palette);
+        if self.owns_window_globals(window, cx) {
+            cx.set_global(self.palette);
+        }
     }
 
     /// The renderer's theme for a theme id, with the tab's minimum contrast (0 = off). Cached per
@@ -2296,11 +2430,36 @@ impl Root {
         self.apply_to_pane_ids(&ids, window, cx);
     }
 
-    /// Resolve again and push the look to these panes only.
+    pub(crate) fn window_id_hint(&self, _cx: &gpui::App) -> gpui::WindowId {
+        self.window_id
+    }
+
+    fn owns_window_globals(&self, window: &Window, cx: &gpui::App) -> bool {
+        crate::window_hub::is_active_window_for_globals(window, cx)
+    }
+
+    /// Re-apply this window's single-instance globals when this window becomes active so
+    /// background windows cannot leave stale `DialogOpen`/`WindowStatus`/`KeyboardGate` values.
+    fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_window_globals(window, cx) {
+            return;
+        }
+        let layers = self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.active_menu.is_some())
+            + usize::from(self.sidebar.read(cx).menu_open());
+        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
+        cx.set_global(crate::files::ModalsOpen(!self.modals.is_empty()));
+        cx.set_global(self.palette);
+        self.publish_tab_theme(window, cx);
+        self.sync_window_effect(window, cx);
+        self.ensure_images(window, cx);
+    }
+
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
         // The window effect and the pictures follow the settings of the tab now shown. When the
         // window's look changed, every pane of the tab is refilled, not only the ones asked for.
-        self.publish_tab_theme(cx);
+        self.publish_tab_theme(window, cx);
         let changed = self.sync_window_effect(window, cx);
         self.ensure_images(window, cx);
         let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
@@ -2419,6 +2578,40 @@ impl Root {
         Some(gpui::size(px(r.w), px(r.h)))
     }
 
+    #[cfg(all(test, not(windows)))]
+    #[allow(clippy::too_many_arguments)]
+    fn push_tab(
+        &mut self,
+        id: PaneId,
+        view: Pane,
+        title: String,
+        bookmark_id: Option<String>,
+        layers: Layers,
+        log: LogMeta,
+        history_target: Option<(String, String, &'static str)>,
+        sub: Subscription,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let state = PaneState {
+            view,
+            title: title.clone(),
+            osc: String::new(),
+            bookmark_id,
+            fingerprint: None,
+            layers,
+            log,
+            private: false,
+            quick_text: None,
+            open_label: title,
+            activity: Default::default(),
+            history_target,
+            _sub: Some(sub),
+        };
+        self.push_state_tab(id, state, at, window, cx)
+    }
+
     fn push_state_tab(
         &mut self,
         id: PaneId,
@@ -2427,11 +2620,26 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if at == Placement::Dock {
+            let Some(sub) = state._sub else {
+                return false;
+            };
+            return self.install_dock(
+                id,
+                state.view,
+                state.title,
+                state.bookmark_id,
+                state.layers,
+                state.log,
+                sub,
+                window,
+                cx,
+            );
+        }
         let title = state.title.clone();
         let idx = match at {
             Placement::NewTab => {
-                let tab_id = self.next_id;
-                self.next_id += 1;
+                let tab_id = panes::alloc_tab_id();
                 self.ws.push_tab(tab_id, title, id, state)
             }
             Placement::Split { target, axis } => {
@@ -2590,24 +2798,10 @@ impl Root {
         let view = cx.new(|cx| {
             TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
         });
-        let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
-            ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
-            ViewEvent::Typed(t) => this.typed_in(id, t, cx),
-            ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
-            ViewEvent::PasteRequested { text, hidden } => {
-                this.paste_in(id, text.clone(), *hidden, window, cx)
-            }
-            // A local pane has no notice bar: NekoTerm's own messages about it are toasts.
-            ViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
-            // A clean exit (status 0) or a close we asked for closes the pane (and its tab when
-            // it was the last); anything else (a shell that failed to start, a crash, a signal)
-            // keeps it with a status line.
-            ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
-            ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
-            ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-        });
+        let pane = Pane::Local(view);
+        let sub = self.subscribe_pane(id, &pane, None, window, cx);
         PaneState {
-            view: Pane::Local(view),
+            view: pane,
             title: title.clone(),
             osc: String::new(),
             bookmark_id,
@@ -2618,7 +2812,8 @@ impl Root {
             quick_text: None,
             open_label: title,
             activity: Default::default(),
-            _sub: sub,
+            history_target: None,
+            _sub: Some(sub),
         }
     }
 
@@ -2712,7 +2907,9 @@ impl Root {
             _ => {}
         }
         // The size the view starts its terminal with (it is corrected once at its first paint).
-        cx.set_global(ContentArea(size));
+        if self.owns_window_globals(window, cx) {
+            cx.set_global(ContentArea(size));
+        }
         let meta = LogMeta {
             overrides: log_overrides,
             host: start.opts.target.host.clone(),
@@ -2734,76 +2931,11 @@ impl Root {
         );
         let title_for_history = label.clone();
         let view = cx.new(|cx| SshView::new(start, saved, settings, theme, Some(size), window, cx));
-        let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
-            _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
-            SshEvent::LeaveFiles => {}
-            SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
-            SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
-            SshEvent::Typed(t) => this.typed_in(id, t, cx),
-            SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
-            SshEvent::PasteRequested { text, hidden } => {
-                this.paste_in(id, text.clone(), *hidden, window, cx)
-            }
-            SshEvent::Close => {
-                this.pane_closes_itself(id);
-                this.close_pane(id, window, cx)
-            }
-            SshEvent::HistoryEntry(w) => {
-                let w = w.clone();
-                app::with_store(
-                    cx,
-                    move |s| {
-                        w.run(s.store());
-                    },
-                    |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
-                );
-            }
-            SshEvent::Established => {
-                this.sync_pane_visibility(cx);
-                this.quick_established(id, cx);
-                if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
-                    let (t, tgt) = (title_for_history.clone(), target.clone());
-                    app::with_store(
-                        cx,
-                        move |s| {
-                            let _ = s.store().touch_bookmark(&b);
-                            let _ = s.store().record_connection(Some(&b), &t, "ssh", &tgt);
-                        },
-                        |root, _, cx| {
-                            // The Recent group lists what was used last: refresh it now, not at the next reload.
-                            root.sidebar.update(cx, |s, cx| s.reload(cx));
-                        },
-                    );
-                }
-            }
-            SshEvent::SavePassword { secret, dest } => this.save_password(
-                id,
-                v.read(cx).bookmark_id().map(str::to_string),
-                dest.clone(),
-                secret.clone(),
-                window,
-                cx,
-            ),
-            SshEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
-            SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            SshEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
-            SshEvent::ClaimKeyboard => {
-                if this.ws.is_active(id) {
-                    this.intent = Some(Intent::ActivePane);
-                    this.sync_focus(window, cx);
-                }
-            }
-            SshEvent::OfferGone => {
-                this.pending.drop_offer(id);
-                this.sync_unlock_dialog(window, cx);
-            }
-            SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
-            // The file browser inside asks for a dialog or a toast.
-            SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
-            SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-        });
+        let pane = Pane::Ssh(view);
+        let history_target = Some((title_for_history, target, "ssh"));
+        let sub = self.subscribe_pane(id, &pane, history_target.as_ref(), window, cx);
         PaneState {
-            view: Pane::Ssh(view),
+            view: pane,
             title: label.clone(),
             osc: String::new(),
             bookmark_id,
@@ -2814,7 +2946,8 @@ impl Root {
             quick_text: None,
             open_label: label,
             activity: Default::default(),
-            _sub: sub,
+            history_target,
+            _sub: Some(sub),
         }
     }
 
@@ -2833,22 +2966,7 @@ impl Root {
         let size = self.plan_placement(id, at, window, cx)?;
         let private = start.private;
         let state = self.build_ssh_entry(id, size, start, saved, ov, log_overrides, window, cx);
-        let placed = if at == Placement::Dock {
-            self.install_dock(
-                id,
-                state.view,
-                state.title,
-                state.bookmark_id,
-                state.layers,
-                state.log,
-                state._sub,
-                window,
-                cx,
-            )
-            .then_some(id)
-        } else {
-            self.push_state_tab(id, state, at, window, cx).then_some(id)
-        };
+        let placed = self.push_state_tab(id, state, at, window, cx).then_some(id);
         self.mark_private(placed, private)
     }
 
@@ -2877,7 +2995,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> PaneState {
         crate::report::seen::note_connection(&plan.host(), "", &plan.label);
-        cx.set_global(ContentArea(size));
+        if self.owns_window_globals(window, cx) {
+            cx.set_global(ContentArea(size));
+        }
         let ov = plan.terminal.clone();
         let meta = LogMeta {
             overrides: plan.log.clone(),
@@ -2898,46 +3018,12 @@ impl Root {
             plan.kind().label(),
         );
         let view = cx.new(|cx| StreamView::new(plan, settings, theme, Some(size), window, cx));
-        let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
-            StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
-            StreamEvent::Typed(t) => this.typed_in(id, t, cx),
-            StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
-            StreamEvent::PasteRequested { text, hidden } => {
-                this.paste_in(id, text.clone(), *hidden, window, cx)
-            }
-            StreamEvent::Close => {
-                this.pane_closes_itself(id);
-                this.close_pane(id, window, cx)
-            }
-            StreamEvent::Established => {
-                this.sync_pane_visibility(cx);
-                this.quick_established(id, cx);
-                if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
-                    let (t, tgt) = (label.clone(), target.clone());
-                    app::with_store(
-                        cx,
-                        move |s| {
-                            let _ = s.store().touch_bookmark(&b);
-                            let _ = s.store().record_connection(Some(&b), &t, kind, &tgt);
-                        },
-                        |_, _, _| {},
-                    );
-                }
-            }
-            StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
-            StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
-            StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-            StreamEvent::ClaimKeyboard => {
-                if this.ws.is_active(id) {
-                    this.intent = Some(Intent::ActivePane);
-                    this.sync_focus(window, cx);
-                }
-            }
-        });
         let title = view.read(cx).title(cx);
+        let pane = Pane::Stream(view);
+        let history_target = Some((label, target, kind));
+        let sub = self.subscribe_pane(id, &pane, history_target.as_ref(), window, cx);
         PaneState {
-            view: Pane::Stream(view),
+            view: pane,
             title: title.clone(),
             osc: String::new(),
             bookmark_id,
@@ -2948,7 +3034,8 @@ impl Root {
             quick_text: None,
             open_label: title,
             activity: Default::default(),
-            _sub: sub,
+            history_target,
+            _sub: Some(sub),
         }
     }
 
@@ -3367,94 +3454,11 @@ impl Root {
         }
     }
 
-    /// Follow the keychain: show "Waiting for the system keychain" (with Cancel) while a call has
-    /// waited for the service longer than a second, and tell the user about writes that landed
-    /// after they were told they had failed (and were taken back).
-    fn watch_keychain(&mut self, cx: &mut Context<Self>) {
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let weak = Arc::downgrade(&notify);
-        let hook = nekoterm_store::keychain::add_activity_hook(Arc::new(move || {
-            if let Some(n) = weak.upgrade() {
-                n.notify_one();
-            }
-        }));
-        self._tasks.push(cx.spawn(async move |this, cx| {
-            let _hook = hook;
-            let mut last_waiting = false;
-            loop {
-                let mut notified = std::pin::pin!(notify.notified());
-                notified.as_mut().enable();
-                let waiting = nekoterm_store::keychain::waiting_for().is_some();
-                let late = nekoterm_store::keychain::take_late_notices();
-                if waiting != last_waiting || !late.is_empty() {
-                    last_waiting = waiting;
-                    let alive = this.update(cx, |root, cx| {
-                        if root.keychain_waiting != waiting {
-                            root.keychain_waiting = waiting;
-                            cx.notify();
-                        }
-                        if !late.is_empty() {
-                            root.on_late_keychain(late, cx);
-                        }
-                    });
-                    if alive.is_err() {
-                        return;
-                    }
-                } else if this.upgrade().is_none() {
-                    return;
-                }
-                if nekoterm_store::keychain::has_active_waits() {
-                    futures::future::select(
-                        notified,
-                        std::pin::pin!(cx.background_executor().timer(Duration::from_millis(250))),
-                    )
-                    .await;
-                } else {
-                    notified.await;
-                }
-            }
-        }));
-    }
-
     /// The waiting bar's Cancel, Esc and the palette action: every keychain wait that has started
     /// stops waiting (nothing is marked broken; the abandoned call finishes on its own).
     fn cancel_keychain_wait(&mut self, cx: &mut Context<Self>) {
-        nekoterm_store::keychain::cancel_waiting();
-        self.keychain_waiting = false;
+        crate::window_hub::cancel_keychain_wait(Some(self.window_id), cx);
         cx.notify();
-    }
-
-    fn on_late_keychain(
-        &mut self,
-        late: Vec<nekoterm_store::keychain::LateNotice>,
-        cx: &mut Context<Self>,
-    ) {
-        let svc = app::services(cx);
-        app::bg(
-            cx,
-            move || {
-                late.into_iter()
-                    .map(|n| {
-                        let title = svc
-                            .as_ref()
-                            .and_then(|s| s.store().get_bookmark(&n.key.owner).ok())
-                            .map(|b| b.title)
-                            .unwrap_or_else(|| "a bookmark".into());
-                        let what = crate::secrets_ui::slot_kind(&n.key.slot);
-                        if n.unverified {
-                            format!("The system keychain answered late. The {what} for \"{title}\" could not be verified; enter it again.")
-                        } else {
-                            format!("The system keychain answered late, after the save was reported as failed. The {what} for \"{title}\" was not kept; enter it again.")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            },
-            |root: &mut Root, msgs, cx| {
-                for m in msgs {
-                    root.toast(ToastLevel::Warning, m, cx);
-                }
-            },
-        );
     }
 
     /// A reconnect answer found no pane of the bookmark's kind to restart. When the pane is still
@@ -3479,6 +3483,10 @@ impl Root {
         self.toasts.update(cx, |t, cx| {
             t.push(level, text, cx);
         });
+    }
+
+    pub(crate) fn toast_public(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
+        self.toast(level, text, cx);
     }
 
     /// The window or the sidebar changed size: forget the painted area (the estimate stands in
@@ -3508,7 +3516,9 @@ impl Root {
             .collect();
         // The global is only the fallback for a view that has no rectangle yet.
         let active = self.ws.active_pane_id();
-        if let Some((_, sz, _)) = jobs.iter().find(|(id, _, _)| Some(*id) == active) {
+        if self.owns_window_globals(window, cx)
+            && let Some((_, sz, _)) = jobs.iter().find(|(id, _, _)| Some(*id) == active)
+        {
             cx.set_global(ContentArea(*sz));
         }
         for (id, sz, now) in jobs {
@@ -3564,6 +3574,13 @@ impl Root {
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),
         ));
+        let tab_title = self
+            .ws
+            .tabs
+            .get(self.ws.active)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "NekoTerm".into());
+        crate::window_hub::update_window_meta(window, tab_title, self.ws.tabs.len(), cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -3588,8 +3605,28 @@ impl Root {
         }
     }
 
-    fn sync_broadcast_views(&mut self, cx: &mut Context<Self>) {
-        let on = self.broadcast.is_on();
+    fn effective_broadcast(&self, cx: &gpui::App) -> Broadcast {
+        if self.broadcast.is_on() {
+            self.broadcast.clone()
+        } else {
+            crate::window_hub::global_broadcast(cx)
+        }
+    }
+
+    pub(crate) fn stop_local_broadcast_quietly(&mut self, cx: &mut Context<Self>) {
+        if self.broadcast.stop() {
+            self.sync_broadcast_views(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_broadcast_views_with(&mut self, global: &Broadcast, cx: &mut Context<Self>) {
+        let active_bc = if self.broadcast.is_on() {
+            &self.broadcast
+        } else {
+            global
+        };
+        let on = active_bc.is_on();
         if !on && !self.broadcast_views_on {
             return;
         }
@@ -3598,13 +3635,18 @@ impl Root {
             .ws
             .panes()
             .filter_map(|(id, p)| {
-                let active = on && self.broadcast.contains(id);
+                let active = on && active_bc.contains(id);
                 p.view.terminal(cx).map(|tv| (tv, active))
             })
             .collect();
         for (v, active) in views {
             v.update(cx, |v, _| v.set_broadcast_active(active));
         }
+    }
+
+    fn sync_broadcast_views(&mut self, cx: &mut Context<Self>) {
+        let global = crate::window_hub::global_broadcast(cx);
+        self.sync_broadcast_views_with(&global, cx);
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3628,7 +3670,7 @@ impl Root {
             // A theme preview belongs to the tab it was shown on.
             self.preview = None;
             self.note_preview_dropped(cx);
-            self.refresh_palette(cx);
+            self.refresh_palette(window, cx);
         }
         self.apply_to_panes(window, cx);
         // Ask for the new tab's keyboard handle; `sync_focus` (inside refresh_titles) grants
@@ -3650,7 +3692,11 @@ impl Root {
             .filter(|(_, p)| p.view.needs_close_question(cx))
             .map(|(_, p)| p.title.clone())
             .collect();
-        let transfers = self.transfers_note(&panes, cx);
+        let mut panes_for_transfers = panes.clone();
+        if self.ws.tabs.len() == 1 {
+            panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
+        }
+        let transfers = self.transfers_note(&panes_for_transfers, cx);
         if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
             let this = cx.entity();
             let n = panes.len();
@@ -3823,45 +3869,21 @@ impl Root {
         self.close_pane(id, window, cx);
     }
 
-    /// Quit the application. With sessions still running and "confirm on close" on, ask first,
-    /// the way closing one tab does.
-    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_quit_with(false, window, cx);
-    }
-
-    /// The person clicked Install and the verified installer is there: quit through the same path
-    /// (the questions about running sessions and unfinished transfers are asked first, always when
-    /// a session is live) and start the installer at the last moment. If the answer is Cancel,
-    /// nothing was changed and the update dialog stays usable.
-    fn request_quit_to_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting {
-            return;
-        }
-        self.request_quit_with(true, window, cx);
-    }
-
-    /// A download finished and is verified. It goes on to the install-quit only when the person
-    /// is still looking at the Details dialog (it is the topmost dialog) and no quit is under way
-    /// or being asked; otherwise nothing quits by itself: the notice strip says the update is
-    /// ready, and a toast does too. The person clicks Install again to go on.
-    fn on_download_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn update_dialog_is_top(&self) -> bool {
         let dialog_id = self
             .update_dialog
             .as_ref()
             .and_then(|d| d.upgrade())
             .map(|d| d.entity_id());
-        let on_top = dialog_id
-            .is_some_and(|id| self.modals.last().is_some_and(|m| m.view.entity_id() == id));
-        if crate::update::state::proceed_after_download(on_top, self.quitting) {
-            self.request_quit_to_install(window, cx);
-        } else {
-            self.toast(
-                ToastLevel::Info,
-                "The update is downloaded and ready. Open Details and click Install and close."
-                    .into(),
-                cx,
-            );
-        }
+        dialog_id.is_some_and(|id| self.modals.last().is_some_and(|m| m.view.entity_id() == id))
+    }
+
+    pub(crate) fn open_update_details_public(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_update_details(window, cx);
     }
 
     /// Show the details dialog (once: a second request while it is open does nothing).
@@ -3883,54 +3905,514 @@ impl Root {
         cx.notify();
     }
 
-    fn request_quit_with(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let live = self
-            .ws
+    pub(crate) fn live_session_count(&self, cx: &gpui::App) -> usize {
+        self.ws
             .panes()
             .filter(|(_, p)| p.view.needs_close_question(cx))
-            .count();
+            .count()
+    }
+
+    pub(crate) fn transfer_close_decisions(&self, cx: &gpui::App) -> Vec<board::CloseDecision> {
+        self.ws
+            .panes()
+            .map(|(id, _)| id)
+            .chain(self.docks.iter().map(|d| d.id))
+            .filter_map(|id| {
+                self.files_of_id(id, cx)
+                    .map(|f| f.read(cx).close_decision())
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_records_public(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::update::restore::TabRecord> {
+        self.restore_records(cx)
+    }
+
+    pub(crate) fn open_quit_confirm(
+        &mut self,
+        title: String,
+        message: String,
+        confirm_label: String,
+        install: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = app::ConfirmSpec {
+            title,
+            message,
+            confirm_label,
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |_window, cx| {
+                cx.defer(move |cx| {
+                    crate::window_hub::quit_now_all(install, cx);
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// Close button on this OS window: closing a non-last window only closes this window (asking
+    /// confirmation only for running sessions/transfers in THIS window, never quitting the app);
+    /// closing the last window runs app-wide quit confirmation across all windows.
+    fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing_window || crate::window_hub::is_quitting(cx) {
+            return;
+        }
+        let wid = self.window_id;
+        if crate::window_hub::is_last_window(wid, cx) {
+            cx.defer(move |cx| {
+                crate::window_hub::request_app_quit(false, wid, cx);
+            });
+            return;
+        }
+        let live = self.live_session_count(cx);
         let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         all.extend(self.docks.iter().map(|d| d.id));
         let transfers = self.transfers_note(&all, cx);
-        // An install-quit is caused by a download that finished, not by the person at that moment:
-        // it asks whenever a session is live, whatever "confirm on close" says.
-        let ask_for_sessions =
-            crate::update::state::ask_about_sessions(install, self.settings.confirm_on_close, live);
-        if ask_for_sessions || transfers.is_some() {
+        if (self.settings.confirm_on_close && live > 0) || transfers.is_some() {
             let this = cx.entity();
             let mut message = match live {
                 0 => String::new(),
-                1 => "One session is still running. Quitting ends it.".to_string(),
-                n => format!("{n} sessions are still running. Quitting ends them."),
+                1 => "One session is still running in this window. Closing it ends it.".to_string(),
+                n => {
+                    format!("{n} sessions are still running in this window. Closing it ends them.")
+                }
             };
             if let Some(note) = &transfers {
                 message = format!("{message} {note}").trim().to_string();
             }
-            let (title, confirm_label) = if install {
-                (
-                    "Install the update and close NekoTerm?",
-                    "Install and close",
-                )
-            } else {
-                ("Quit NekoTerm?", "Quit")
-            };
             let spec = app::ConfirmSpec {
-                title: title.into(),
+                title: "Close this window?".into(),
                 message,
-                confirm_label: confirm_label.into(),
+                confirm_label: "Close window".into(),
                 danger: true,
                 unattended: false,
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
-                then: std::rc::Rc::new(move |_window, cx| {
-                    this.update(cx, |r, cx| r.quit_now_with(install, cx))
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));
                 }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.quit_now_with(install, cx);
+            self.close_window_preserving_app(window, cx);
         }
+    }
+
+    pub(crate) fn close_window_preserving_app(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing_window {
+            return;
+        }
+        self.closing_window = true;
+        self.active_menu = None;
+        self.tab_drag_hover = None;
+        self.active_tab_drag = None;
+        let waits = self.begin_window_shutdown(cx);
+        crate::window_hub::add_cleanups(waits, cx);
+        window.remove_window();
+    }
+
+    pub(crate) fn is_workspace_empty(&self) -> bool {
+        self.ws.is_empty()
+    }
+
+    pub(crate) fn is_accepting_transfer(&self) -> bool {
+        !self.closing_window && self.modals.is_empty()
+    }
+
+    /// Cancel file transfers in this window and return their bounded cleanup receivers.
+    pub(crate) fn begin_window_shutdown(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
+        self.closing_window = true;
+        let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        ids.extend(self.docks.iter().map(|d| d.id));
+        let mut waits = std::mem::take(&mut self.cleanups);
+        for id in ids {
+            if let Some(f) = self.files_of_id(id, cx) {
+                waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
+            }
+        }
+        waits
+    }
+
+    // ---------------------------------------------------------------- tab tear-off & transfer
+
+    fn tear_off_tab_by_id(&mut self, tab_id: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws.tabs.len() <= 1 {
+            self.toast(
+                ToastLevel::Info,
+                "This is the only tab in this window.".into(),
+                cx,
+            );
+            return;
+        }
+        if !self.can_tear_off_tab(tab_id) {
+            return;
+        }
+        let src = self.window_id;
+        cx.defer(move |cx| {
+            crate::window_hub::tear_off_tab_to_new_window(src, tab_id, cx);
+        });
+    }
+
+    pub(crate) fn can_tear_off_tab(&self, tab_id: u64) -> bool {
+        !self.closing_window
+            && self.modals.is_empty()
+            && self.ws.tabs.len() > 1
+            && self.ws.tab_index_by_id(tab_id).is_some()
+    }
+
+    pub(crate) fn tab_layout_and_headers_if_movable(
+        &self,
+        tab_id: u64,
+        cx: &gpui::App,
+    ) -> Option<(
+        crate::ui::panes::Layout,
+        std::collections::HashMap<PaneId, f32>,
+    )> {
+        if self.closing_window || !self.modals.is_empty() {
+            return None;
+        }
+        let idx = self.ws.tab_index_by_id(tab_id)?;
+        let headers = self.tab_dock_headers(tab_id, cx);
+        Some((self.ws.tabs[idx].layout.clone(), headers))
+    }
+
+    pub(crate) fn has_active_docked_transfers_on_last_tab(&self, cx: &gpui::App) -> bool {
+        if self.ws.tabs.len() > 1 {
+            return false;
+        }
+        let decisions: Vec<_> = self
+            .docks
+            .iter()
+            .filter_map(|d| d.state.view.files(cx).map(|f| f.read(cx).close_decision()))
+            .collect();
+        !matches!(
+            board::CloseDecision::merge(decisions),
+            board::CloseDecision::Close
+        )
+    }
+
+    pub(crate) fn can_accept_transferred_tab(
+        &self,
+        src_layout: &crate::ui::panes::Layout,
+        src_headers: &std::collections::HashMap<PaneId, f32>,
+        dock: Option<(PaneId, crate::ui::tiles::Dir)>,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        if self.closing_window || !self.modals.is_empty() {
+            return false;
+        }
+        let Some((target, dir)) = dock else {
+            return true;
+        };
+        let Some(to) = self.ws.tab_index_of(target) else {
+            return false;
+        };
+        let mut layout = self.ws.tabs[to].layout.clone();
+        if !layout.insert_beside(target, dir, src_layout.clone()) {
+            return false;
+        }
+        let heads = self.dock_headers(cx);
+        let header = |p: PaneId| {
+            heads
+                .get(&p)
+                .or_else(|| src_headers.get(&p))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        crate::ui::dock::fits(&layout, self.tile_box(window), &header)
+    }
+
+    pub(crate) fn detach_tab_for_transfer(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(crate::window_hub::DetachedPayload, Option<String>)> {
+        if self.closing_window || !self.modals.is_empty() {
+            return None;
+        }
+        let old_idx = self.ws.tab_index_by_id(tab_id)?;
+        let old_active = self.ws.active;
+        let mut detached = self.ws.take_tab(old_idx)?;
+        let moved_ids: Vec<PaneId> = detached.tab.layout.leaves();
+        let moved_ssh: Vec<gpui::EntityId> = detached
+            .panes
+            .iter()
+            .filter_map(|(_, st)| match &st.view {
+                Pane::Ssh(v) => Some(v.entity_id()),
+                _ => None,
+            })
+            .collect();
+
+        // Clear source window's subscriptions so events stop routing to the old window.
+        for (_, state) in &mut detached.panes {
+            state._sub = None;
+        }
+
+        // Clean up source window per-pane bookkeeping.
+        for id in &moved_ids {
+            self.pending.drop_pane(*id);
+        }
+        if self
+            .asked_in_window
+            .as_ref()
+            .is_some_and(|(p, _, _)| moved_ids.contains(p))
+        {
+            self.asked_in_window = None;
+        }
+        self.sync_unlock_dialog(window, cx);
+        let quick_saves = self.quick_saves.take_entries(&moved_ids);
+
+        let mut moved_x11 = Vec::new();
+        let mut kept_x11 = std::collections::VecDeque::new();
+        while let Some((req, weak)) = self.x11_asks.pop_front() {
+            if weak
+                .upgrade()
+                .is_some_and(|v| moved_ssh.contains(&v.entity_id()))
+            {
+                moved_x11.push((req, weak));
+            } else {
+                kept_x11.push_back((req, weak));
+            }
+        }
+        self.x11_asks = kept_x11;
+
+        self.active_menu = None;
+        self.tab_drag_hover = None;
+        self.active_tab_drag = None;
+        self.tab_tear_off_hint.set(false);
+
+        let mut pending_toast = None;
+        if self.broadcast.is_on() {
+            if self.broadcast.active_scope_tab() == Some(tab_id) {
+                self.broadcast.stop();
+                self.sync_broadcast_views(cx);
+                let msg =
+                    "Broadcast stopped: the broadcast tab moved to another window.".to_string();
+                if self.ws.is_empty() {
+                    pending_toast = Some(msg);
+                } else {
+                    self.toast(ToastLevel::Info, msg, cx);
+                }
+            } else {
+                self.broadcast_reconcile(false, cx);
+            }
+        }
+
+        if !self.ws.is_empty() {
+            self.reap_docks(window, cx);
+            if !preview_survives_close(old_idx, old_active) && self.preview.take().is_some() {
+                self.note_preview_dropped(cx);
+                self.refresh_palette(window, cx);
+            }
+            self.select(self.ws.active, window, cx);
+        }
+        cx.notify();
+        Some(((detached, quick_saves, moved_x11), pending_toast))
+    }
+
+    pub(crate) fn adopt_detached_tab(
+        &mut self,
+        mut detached: panes::DetachedTab<PaneState>,
+        quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
+        x11_asks: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+        slot: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        for (id, state) in &mut detached.panes {
+            let sub =
+                self.subscribe_pane(*id, &state.view, state.history_target.as_ref(), window, cx);
+            state._sub = Some(sub);
+        }
+        let idx = self.ws.insert_tab(detached, slot);
+        let inserted_tab_id = self.ws.tabs[idx].id;
+        self.quick_saves.insert_entries(quick_saves);
+        self.x11_asks.extend(x11_asks);
+        self.select(idx, window, cx);
+        self.sync_broadcast_views(cx);
+        self.pump_x11_asks(window, cx);
+        cx.notify();
+        inserted_tab_id
+    }
+
+    pub(crate) fn dock_tab_onto_public(
+        &mut self,
+        tab_id: u64,
+        pane: PaneId,
+        dir: crate::ui::tiles::Dir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_tab_onto(tab_id, pane, dir, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn settings_for_test(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_ids_for_test(&self) -> Vec<u64> {
+        self.ws.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_pane_ids_for_test(&self, tab_id: u64) -> Vec<PaneId> {
+        self.ws
+            .tab_index_by_id(tab_id)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.layout.leaves())
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn all_panes_subscribed_for_test(&self) -> bool {
+        self.ws.panes().all(|(_, p)| p._sub.is_some())
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn local_broadcast_is_on_for_test(&self) -> bool {
+        self.broadcast.is_on()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn run_action_for_test(
+        &mut self,
+        a: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action(a, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn deliver_or_type_for_test(
+        &mut self,
+        src: PaneId,
+        typed: &crate::view::Typed,
+        cx: &mut Context<Self>,
+    ) {
+        self.typed_in(src, typed, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn modal_count_for_test(&self) -> usize {
+        self.modals.len()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn dismiss_top_modal_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.modals.last().map(|m| m.id) {
+            self.remove_modal(id, window, cx);
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn request_close_window_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_close_window(window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_bounds_for_test(&self, idx: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.tab_scroll.bounds_for_item(idx)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn measured_for_test(&self) -> Option<crate::ui::tiles::Rect> {
+        self.measured.get()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_tear_off_hint_for_test(&self) -> bool {
+        self.tab_tear_off_hint.get()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn tab_osc_for_test(&self, tab_id: u64) -> Option<String> {
+        let i = self.ws.tab_index_by_id(tab_id)?;
+        let active = self.ws.tabs[i].active;
+        Some(self.ws.pane(active)?.osc.clone())
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn add_ssh_tab_for_test(
+        &mut self,
+        connected: crate::session::Connected,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (u64, Entity<SshView>) {
+        let ov = Layers::default();
+        let settings = self.term_settings(&ov, cx);
+        let tid = self.theme_id_of(&ov, None, true).to_string();
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
+        let start = crate::ssh_view::SshStart {
+            opts: nekoterm_core::ssh::ConnectOptions::new("127.0.0.1", 22, "tester"),
+            label: label.clone(),
+            post_login: None,
+            bookmark_id: None,
+            destination: None,
+            notices: Vec::new(),
+            x11: crate::x11::Plan::QUICK,
+            files: false,
+            private: false,
+            pending_history: None,
+            typed_user: false,
+        };
+        let view = cx.new(|cx| {
+            SshView::new_connected_for_test(start, settings, theme, connected, window, cx)
+        });
+        let id = PaneId::alloc();
+        let pane = Pane::Ssh(view.clone());
+        let sub = self.subscribe_pane(id, &pane, None, window, cx);
+        let meta = LogMeta {
+            overrides: Default::default(),
+            host: "127.0.0.1".into(),
+            kind: "ssh",
+            title: label.clone(),
+            stopped: false,
+        };
+        assert!(self.push_tab(
+            id,
+            pane,
+            label,
+            None,
+            ov,
+            meta,
+            None,
+            sub,
+            Placement::NewTab,
+            window,
+            cx,
+        ));
+        let tab_id = *self.tab_ids_for_test().last().expect("inserted tab");
+        (tab_id, view)
     }
 
     /// What closing `panes` does to unfinished transfers of their file browsers, and to the partly
@@ -3982,83 +4464,6 @@ impl Root {
         }
     }
 
-    /// Exit. Transfers of file browsers still open are cancelled first and the engine gets a
-    /// bounded time ([`crate::files::SHUTDOWN_BOUND`]) to remove the partly copied files; closed
-    /// browsers' clean-ups are waited for too.
-    fn quit_now(&mut self, cx: &mut Context<Self>) {
-        self.quit_now_with(false, cx);
-    }
-
-    /// [`Self::quit_now`]; with `install` the verified installer is started at the very end, just
-    /// before the process exits. Before anything is shut down for an install the controller
-    /// re-opens the verified file and agrees that an installer may be started; if not, nothing is
-    /// shut down and the person is told why.
-    fn quit_now_with(&mut self, install: bool, cx: &mut Context<Self>) {
-        if install {
-            let ok = self.update.update(cx, |u, cx| u.commit_install_quit(cx));
-            if let Err(why) = ok {
-                self.toast(ToastLevel::Error, why, cx);
-                return;
-            }
-        }
-        self.quitting = true;
-        // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
-        self.write_session_snapshot_now(cx);
-        let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
-        ids.extend(self.docks.iter().map(|d| d.id));
-        let mut waits = std::mem::take(&mut self.cleanups);
-        for id in ids {
-            if let Some(f) = self.files_of_id(id, cx) {
-                waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
-            }
-        }
-        if waits.is_empty() {
-            self.finish_quit(install, cx);
-            return;
-        }
-        let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
-        cx.spawn(async move |this, cx| {
-            let all = Box::pin(futures::future::join_all(waits));
-            let timer = Box::pin(cx.background_executor().timer(bound));
-            futures::future::select(all, timer).await;
-            // The root is gone (the window closed meanwhile): exit as before.
-            if this.update(cx, |r, cx| r.finish_quit(install, cx)).is_err() {
-                let _ = cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    }
-
-    /// The last step of quitting: start the installer when one was asked for, then exit. If the
-    /// installer cannot be started the person has already agreed to quit and the file transfers
-    /// are shut down, so the app does not stay as a half-closed window: it says so in plain words
-    /// (an error notice stays 8 seconds) and closes after that.
-    fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
-        self.write_session_snapshot_now(cx);
-        if install {
-            // Before the installer: its restart reads this (and a failed start removes it again).
-            self.write_restore_snapshot(cx);
-            let started = self.update.update(cx, |u, cx| u.start_installer(cx));
-            if let Err(why) = started {
-                if let Ok(dir) = nekoterm_store::default_data_dir() {
-                    crate::update::restore::remove(&dir);
-                }
-                self.toast(
-                    ToastLevel::Error,
-                    format!("{why} NekoTerm closes in a few seconds."),
-                    cx,
-                );
-                cx.spawn(async move |_this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(8)).await;
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach();
-                return;
-            }
-        }
-        cx.quit();
-    }
-
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
     fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
@@ -4104,7 +4509,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.ws.is_empty() {
-            self.quit_now(cx);
+            if crate::window_hub::is_last_window(self.window_id, cx) {
+                cx.defer(move |cx| {
+                    crate::window_hub::quit_now_all(false, cx);
+                });
+            } else {
+                self.close_window_preserving_app(window, cx);
+            }
             return;
         }
         // A theme preview belongs to the tab it was shown on: when that tab is the one that
@@ -4112,7 +4523,7 @@ impl Root {
         // indexes, and they are equal here).
         if !preview_survives_close(tab, old_active) && self.preview.take().is_some() {
             self.note_preview_dropped(cx);
-            self.refresh_palette(cx);
+            self.refresh_palette(window, cx);
         }
         self.select(self.ws.active, window, cx);
     }
@@ -4305,7 +4716,10 @@ impl Root {
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
         let owner = self.focus_state(window, cx).owner();
-        KeyboardGate::set(cx, owner);
+        let owns_globals = self.owns_window_globals(window, cx);
+        if owns_globals {
+            KeyboardGate::set(cx, owner);
+        }
         let container = match owner {
             Layer::Palette | Layer::Modal(_) | Layer::QuickConnect => self.focus_target(owner, cx),
             // Tab stays inside the question's dialog.
@@ -4315,12 +4729,16 @@ impl Root {
                 .and_then(|(_, p)| p.view.dialog_focus(cx)),
             _ => None,
         };
-        cx.set_global(ActiveContainer(container));
+        if owns_globals {
+            cx.set_global(ActiveContainer(container));
+        }
         if let Some(intent) = self.intent.take()
             && self.apply_intent(intent, owner, window, cx)
         {
-            let owner = self.focus_state(window, cx).owner();
-            KeyboardGate::set(cx, owner);
+            if owns_globals {
+                let owner = self.focus_state(window, cx).owner();
+                KeyboardGate::set(cx, owner);
+            }
             return;
         }
         let Some(target) = self.focus_target(owner, cx) else {
@@ -4403,11 +4821,7 @@ impl Root {
 
     /// The user did something (key, click, scroll, mouse move, window activation).
     fn touch(&mut self, cx: &mut Context<Self>) {
-        self.last_activity = Instant::now();
-        if self.idle_locked {
-            self.idle_locked = false;
-            self.schedule_auto_lock(cx);
-        }
+        crate::window_hub::touch_activity(cx);
     }
 
     // -------------------------------------------------------- vault lock
@@ -4433,88 +4847,6 @@ impl Root {
         for f in fs {
             f(cx);
         }
-    }
-
-    /// The store reports that the vault locked. `changed`: another window or process re-keyed or
-    /// reset it, which is the one lock the user did not ask for and must be told about.
-    fn on_vault_locked_by_store(&mut self, changed: bool, cx: &mut Context<Self>) {
-        self.on_vault_locked(cx);
-        if changed {
-            self.toast(
-                ToastLevel::Warning,
-                "The password vault was locked: another NekoTerm window or process changed or reset it. Unlock it again with the current master password.".into(),
-                cx,
-            );
-        }
-    }
-
-    /// Lock the vault now. `idle`: the lock timer is asking. A toast appears only when something
-    /// was actually unlocked (a keychain backend or an already locked vault says nothing).
-    fn lock_vault(&mut self, idle: bool, cx: &mut Context<Self>) {
-        app::with_store(
-            cx,
-            |s| {
-                let v = s.store().vault();
-                let was = v.is_unlocked();
-                v.lock();
-                was
-            },
-            move |root: &mut Root, r, cx| {
-                if r == Some(true) {
-                    root.on_vault_locked(cx);
-                    let m = if idle {
-                        "The password vault was locked after being idle."
-                    } else {
-                        "The password vault is locked."
-                    };
-                    root.toast(ToastLevel::Info, m.into(), cx);
-                } else if !idle && r.is_some() {
-                    root.toast(
-                        ToastLevel::Info,
-                        "Nothing to lock: the password vault is not unlocked.".into(),
-                        cx,
-                    );
-                }
-            },
-        );
-    }
-
-    // -------------------------------------------------------- auto-lock
-
-    fn schedule_auto_lock(&mut self, cx: &mut Context<Self>) {
-        let minutes = auto_lock_minutes(&self.settings);
-        self.lock_task = None;
-        if minutes == 0 || !matches!(self.phase, Phase::Ready) || self.idle_locked {
-            return;
-        }
-        let limit = Duration::from_secs(u64::from(minutes) * 60);
-        self.lock_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let Ok((idle, locked)) =
-                    this.update(cx, |r, _| (r.last_activity.elapsed(), r.idle_locked))
-                else {
-                    return;
-                };
-                if locked {
-                    // Already locked for this idle period: stop the loop until activity or unlock.
-                    return;
-                } else if crate::secrets_ui::auto_lock_due(
-                    Instant::now() - idle,
-                    Instant::now(),
-                    minutes,
-                ) {
-                    let _ = this.update(cx, |r, cx| {
-                        r.lock_vault(true, cx);
-                        r.idle_locked = true;
-                    });
-                    return;
-                } else {
-                    cx.background_executor()
-                        .timer(limit - idle + Duration::from_millis(50))
-                        .await;
-                }
-            }
-        }));
     }
 
     // -------------------------------------------------------- sync auto-check
@@ -4635,33 +4967,31 @@ impl Root {
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::BookmarksChanged => {
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
-                self.reload_layouts(cx);
-                self.revalidate_offers(cx);
-                self.refresh_tints(window, cx);
+                self.on_bookmarks_changed(window, cx);
+                cx.defer(|cx| {
+                    crate::window_hub::broadcast_bookmarks_changed(cx);
+                });
             }
             AppRequest::LayoutsChanged => {
-                self.reload_layouts(cx);
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
-                for m in &self.modals {
-                    if m.role == ModalRole::Settings
-                        && let Ok(d) = m
-                            .view
-                            .clone()
-                            .downcast::<crate::settings_ui::SettingsDialog>()
-                    {
-                        d.update(cx, |d, cx| d.reload_startup_layouts(cx));
-                    }
-                }
+                self.on_layouts_changed(cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::broadcast_layouts_changed(Some(wid), cx);
+                });
             }
-            AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
+            AppRequest::ThemesChanged => {
+                cx.defer(|cx| {
+                    crate::window_hub::reload_all(true, None, cx);
+                });
+            }
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
             AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
             AppRequest::VaultUnlocked => {
-                self.idle_locked = false;
-                self.last_activity = Instant::now();
-                self.schedule_auto_lock(cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::broadcast_vault_unlocked(wid, cx);
+                });
                 let fs: Vec<_> = self
                     .modals
                     .iter()
@@ -4676,7 +5006,12 @@ impl Root {
                     self.start_pending(window, cx);
                 }
             }
-            AppRequest::VaultLocked => self.on_vault_locked(cx),
+            AppRequest::VaultLocked => {
+                self.on_vault_locked(cx);
+                cx.defer(|cx| {
+                    crate::window_hub::broadcast_vault_locked(None, cx);
+                });
+            }
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
             AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
         }
@@ -4706,7 +5041,10 @@ impl Root {
     }
 
     /// Tell Settings which theme the active tab really uses when that is not the saved one.
-    fn publish_tab_theme(&mut self, cx: &mut Context<Self>) {
+    fn publish_tab_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.owns_window_globals(window, cx) {
+            return;
+        }
         let name = self.ws.active_pane().and_then(|(_, ps)| {
             let id = self.theme_id_of(&ps.layers.clone(), None, true);
             appearance::tab_theme_override(&self.settings.theme_id, &id)
@@ -4865,7 +5203,7 @@ impl Root {
     /// Remember a host key as allowed for trusted forwarding: in memory at once, on disk next.
     fn remember_x11_host(&mut self, record: String, cx: &mut Context<Self>) {
         crate::x11::remember(std::sync::Arc::make_mut(&mut self.settings), &record);
-        cx.set_global(SettingsGlobal(self.settings.clone()));
+        crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
         app::with_store(
             cx,
             move |s| {
@@ -4885,7 +5223,7 @@ impl Root {
     /// run and the toast says it was not saved.
     fn revoke_x11_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
         crate::x11::revoke(std::sync::Arc::make_mut(&mut self.settings), &fingerprint);
-        cx.set_global(SettingsGlobal(self.settings.clone()));
+        crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
         app::with_store(
             cx,
             move |s| {
@@ -5364,6 +5702,17 @@ impl Root {
         }
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
+            Action::NewWindow => {
+                cx.defer(|cx| {
+                    crate::window_hub::open_new_window(Vec::new(), cx);
+                });
+            }
+            Action::MoveTabToNewWindow => {
+                if let Some(t) = self.ws.tabs.get(self.ws.active) {
+                    let id = t.id;
+                    self.tear_off_tab_by_id(id, window, cx);
+                }
+            }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
             Action::MoveTab { direction } => {
                 self.move_active_tab(direction == TabMove::Right, window, cx)
@@ -5470,7 +5819,11 @@ impl Root {
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::SyncNow => self.open_dialog(DialogKind::Sync, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
-            Action::LockVault => self.lock_vault(false, cx),
+            Action::LockVault => {
+                cx.defer(|cx| {
+                    crate::window_hub::lock_vault_global(false, cx);
+                });
+            }
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::ToggleLogging => self.toggle_logging(cx),
             Action::OpenLogFolder => self.open_log_folder(cx),
@@ -5482,7 +5835,12 @@ impl Root {
             Action::TelnetDetails => self.with_stream(cx, |v, cx| v.toggle_details(cx)),
             Action::DismissNotices => self.with_stream(cx, |v, cx| v.dismiss_notices(cx)),
             Action::NoticeHistory => self.with_stream(cx, |v, cx| v.toggle_notice_history(cx)),
-            Action::Quit => self.request_quit(window, cx),
+            Action::Quit => {
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::request_app_quit(false, wid, cx);
+                });
+            }
             Action::Reconnect => {
                 let target = self
                     .ws
@@ -6034,6 +6392,10 @@ impl Root {
             .collect()
     }
 
+    pub(crate) fn all_panes_public(&self) -> Vec<PaneId> {
+        self.all_panes()
+    }
+
     /// The panes that can receive typing now (live, at their terminal).
     fn eligible_panes(&self, cx: &gpui::App) -> Vec<PaneId> {
         self.ws
@@ -6043,23 +6405,115 @@ impl Root {
             .collect()
     }
 
+    pub(crate) fn eligible_panes_public(&self, cx: &gpui::App) -> Vec<PaneId> {
+        self.eligible_panes(cx)
+    }
+
+    pub(crate) fn pane_echo_off_public(&self, id: PaneId, cx: &gpui::App) -> Option<bool> {
+        let ps = self.ws.pane(id)?;
+        Some(
+            ps.view
+                .terminal(cx)
+                .is_some_and(|t| t.read(cx).input_echo_off()),
+        )
+    }
+
+    pub(crate) fn pane_input_hidden_public(&self, id: PaneId, cx: &gpui::App) -> Option<bool> {
+        let ps = self.ws.pane(id)?;
+        Some(
+            ps.view
+                .terminal(cx)
+                .is_some_and(|t| t.read(cx).input_hidden()),
+        )
+    }
+
+    pub(crate) fn quick_gate_public(
+        &self,
+        id: PaneId,
+        cx: &gpui::App,
+    ) -> Option<crate::quick_run::Gate> {
+        self.ws.pane(id)?;
+        Some(self.quick_gate(id, cx))
+    }
+
+    pub(crate) fn deliver_typed_to_local(
+        &mut self,
+        ids: &[PaneId],
+        typed: &crate::view::Typed,
+        cx: &mut Context<Self>,
+    ) {
+        for id in ids {
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+                t.update(cx, |v, cx| v.receive_typed(typed, cx));
+            }
+        }
+    }
+
+    pub(crate) fn paste_into_local(
+        &mut self,
+        ids: &[PaneId],
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut done = 0;
+        for id in ids {
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx))
+                && t.update(cx, |v, cx| v.paste_text(text, cx))
+            {
+                done += 1;
+            }
+        }
+        done
+    }
+
+    pub(crate) fn run_quick_in_local(
+        &mut self,
+        ids: &[PaneId],
+        text: &str,
+        enter: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for id in ids {
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+                t.update(cx, |v, cx| v.run_text(text, enter, cx));
+            }
+        }
+    }
+
     /// Keep the set true to the world (`Broadcast::reconcile`): closed panes are dropped, a member
     /// that is not at its terminal any more leaves for good, and broadcast ends (with a word) when
     /// the set is below two or scope Tab is not the shown tab. `check_tab` is false while the
     /// workspace is between two states (a tab was removed and the active index is not fixed yet).
     fn broadcast_reconcile(&mut self, check_tab: bool, cx: &mut Context<Self>) {
-        if !self.broadcast.is_on() {
-            return;
+        if self.broadcast.is_on() {
+            let local_eligible = self.eligible_panes(cx);
+            let ended = broadcast::reconcile_workspace(
+                &mut self.broadcast,
+                &self.ws,
+                &local_eligible,
+                check_tab,
+            );
+            self.broadcast_ended(ended, cx);
+        } else if crate::window_hub::global_broadcast(cx).is_on() {
+            let local_all = self.all_panes();
+            let local_eligible = self.eligible_panes(cx);
+            let ended = crate::window_hub::reconcile_global_broadcast_with_local(
+                Some((self.window_id, &local_all, &local_eligible)),
+                cx,
+            );
+            self.broadcast_ended(ended, cx);
         }
-        let eligible = self.eligible_panes(cx);
-        let ended =
-            broadcast::reconcile_workspace(&mut self.broadcast, &self.ws, &eligible, check_tab);
-        self.broadcast_ended(ended, cx);
     }
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        let ended = self.broadcast.active_closed(id);
-        self.broadcast_ended(ended, cx);
+        if self.broadcast.is_on() {
+            let ended = self.broadcast.active_closed(id);
+            self.broadcast_ended(ended, cx);
+        } else if crate::window_hub::global_broadcast(cx).is_on() {
+            let ended =
+                crate::window_hub::global_broadcast_active_closed(Some(self.window_id), id, cx);
+            self.broadcast_ended(ended, cx);
+        }
     }
 
     /// Say why broadcast ended by itself.
@@ -6077,8 +6531,18 @@ impl Root {
         let Some(active) = self.ws.active_pane_id() else {
             return Vec::new();
         };
+        let bc = self.effective_broadcast(cx);
         let (_, shown) = self.shown_tab_panes();
-        broadcast::targets(&self.broadcast, &shown, active, &self.eligible_panes(cx))
+        let local_eligible = self.eligible_panes(cx);
+        let eligible = if bc.scope() == Some(broadcast::Scope::All) {
+            crate::window_hub::eligible_panes_across_windows_with_local(
+                Some((self.window_id, &local_eligible)),
+                cx,
+            )
+        } else {
+            local_eligible
+        };
+        broadcast::targets(&bc, &shown, active, &eligible)
     }
 
     /// The other receivers of what `src` typed, and what to do with each: when the source's terminal
@@ -6096,17 +6560,21 @@ impl Root {
             .iter()
             .filter(|id| **id != src)
             .map(|id| {
-                let hidden = self
-                    .ws
-                    .pane(*id)
-                    .and_then(|p| p.view.terminal(cx))
-                    .is_some_and(|t| t.read(cx).input_echo_off());
+                let hidden = if let Some(h) = self.pane_echo_off_public(*id, cx) {
+                    h
+                } else {
+                    crate::window_hub::echo_off_for_pane_excluding(Some(self.window_id), *id, cx)
+                };
                 (*id, hidden)
             })
             .collect();
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
-            let ended = self.broadcast.leave(&plan.leave);
+            let ended = if self.broadcast.is_on() {
+                self.broadcast.leave(&plan.leave)
+            } else {
+                crate::window_hub::global_broadcast_leave(Some(self.window_id), &plan.leave, cx)
+            };
             self.toast(
                 ToastLevel::Info,
                 "A password was typed: panes that were not asking for one left the broadcast."
@@ -6115,16 +6583,17 @@ impl Root {
             );
             self.broadcast_ended(ended, cx);
         }
+        let bc = self.effective_broadcast(cx);
         plan.deliver
             .into_iter()
-            .filter(|id| self.broadcast.contains(*id))
+            .filter(|id| bc.contains(*id))
             .collect()
     }
 
     /// The pane `src` sent what the user typed; under broadcast the other receivers get it too,
     /// each encoding it with its own terminal modes.
     fn typed_in(&mut self, src: PaneId, typed: &crate::view::Typed, cx: &mut Context<Self>) {
-        if !self.broadcast.is_on() {
+        if !self.effective_broadcast(cx).is_on() {
             return;
         }
         self.broadcast_reconcile(true, cx);
@@ -6136,10 +6605,16 @@ impl Root {
         if targets.len() < 2 {
             return;
         }
+        let mut remote = Vec::new();
         for id in self.broadcast_receivers(src, typed.hidden(), &targets, cx) {
             if let Some(t) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
                 t.update(cx, |v, cx| v.receive_typed(typed, cx));
+            } else {
+                remote.push(id);
             }
+        }
+        if !remote.is_empty() {
+            crate::window_hub::deliver_typed_to_panes(Some(self.window_id), &remote, typed, cx);
         }
     }
 
@@ -6210,12 +6685,13 @@ impl Root {
         self.open_dialog(DialogKind::Paste(spec), window, cx);
     }
 
-    /// Is the pane's input hidden now (a password prompt)?
+    /// Is the pane's input hidden now (a password prompt), locally or in another window?
     fn pane_input_hidden(&self, id: PaneId, cx: &Context<Self>) -> bool {
-        self.ws
-            .pane(id)
-            .and_then(|p| p.view.terminal(cx))
-            .is_some_and(|t| t.read(cx).input_hidden())
+        if let Some(h) = self.pane_input_hidden_public(id, cx) {
+            h
+        } else {
+            crate::window_hub::pane_input_hidden_any_excluding(Some(self.window_id), id, cx)
+        }
     }
 
     /// "Don't ask again" was ticked: write the setting, and only when that worked apply it here;
@@ -6234,7 +6710,7 @@ impl Root {
                         std::sync::Arc::make_mut(&mut r.settings),
                         false,
                     );
-                    cx.set_global(SettingsGlobal(r.settings.clone()));
+                    crate::window_hub::update_settings_optimistic(r.settings.clone(), cx);
                 }
                 Some(Err(why)) => r.toast(
                     ToastLevel::Warning,
@@ -6326,15 +6802,21 @@ impl Root {
         }
     }
 
-    /// Paste into each pane that can take it; how many did.
+    /// Paste into each pane that can take it (across windows if needed); how many did.
     fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) -> usize {
         let mut done = 0;
+        let mut remote = Vec::new();
         for id in panes {
-            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx))
-                && t.update(cx, |v, cx| v.paste_text(text, cx))
-            {
-                done += 1;
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+                if t.update(cx, |v, cx| v.paste_text(text, cx)) {
+                    done += 1;
+                }
+            } else {
+                remote.push(*id);
             }
+        }
+        if !remote.is_empty() {
+            done += crate::window_hub::paste_into_panes(Some(self.window_id), &remote, text, cx);
         }
         done
     }
@@ -6347,27 +6829,51 @@ impl Root {
     ) {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
-        let eligible = self.eligible_panes(cx);
-        // Started and Stopped need no word here: the bar in the window says it.
-        if self.broadcast.toggle(scope, tab, &shown, &all, &eligible)
-            == broadcast::Toggled::NeedsTwoPanes
-        {
-            let why = match scope {
-                broadcast::Scope::Tab => {
-                    "Broadcast needs a tab with at least two panes that are at their terminal."
+        let local_eligible = self.eligible_panes(cx);
+        match scope {
+            broadcast::Scope::Tab => {
+                crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
+                if self
+                    .broadcast
+                    .toggle(scope, tab, &shown, &all, &local_eligible)
+                    == broadcast::Toggled::NeedsTwoPanes
+                {
+                    self.toast(
+                        ToastLevel::Info,
+                        "Broadcast needs a tab with at least two panes that are at their terminal."
+                            .into(),
+                        cx,
+                    );
                 }
-                broadcast::Scope::All => {
-                    "Broadcast needs at least two panes at their terminal in the window."
+            }
+            broadcast::Scope::All => {
+                self.broadcast.stop();
+                let res = crate::window_hub::toggle_global_broadcast_all(
+                    self.window_id,
+                    tab,
+                    &shown,
+                    &all,
+                    &local_eligible,
+                    cx,
+                );
+                if res == broadcast::Toggled::NeedsTwoPanes {
+                    let why = if crate::window_hub::window_count(cx) > 1 {
+                        "Broadcast needs at least two panes at their terminal across open windows."
+                    } else {
+                        "Broadcast needs at least two panes at their terminal in the window."
+                    };
+                    self.toast(ToastLevel::Info, why.into(), cx);
                 }
-            };
-            self.toast(ToastLevel::Info, why.into(), cx);
+            }
         }
         self.sync_broadcast_views(cx);
         cx.notify();
     }
 
     fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.broadcast.stop() {
+        let local = self.broadcast.stop();
+        let global = crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
+        if local || global {
             self.sync_broadcast_views(cx);
             cx.notify();
         }
@@ -6715,7 +7221,10 @@ impl Root {
                     w.run(s.store());
                 },
                 // The Recent list shows it now, not at the next reload.
-                |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                |root: &mut Root, _, cx| {
+                    root.sidebar.update(cx, |s, cx| s.reload(cx));
+                    crate::window_hub::broadcast_recent_changed(Some(root.window_id), cx);
+                },
             );
         }
         // Not when a Reconnect tab calls: the bar may hold something the person is typing.
@@ -7385,7 +7894,10 @@ impl Root {
                                 "local shell",
                             );
                         },
-                        |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                        |root, _, cx| {
+                            root.sidebar.update(cx, |s, cx| s.reload(cx));
+                            crate::window_hub::broadcast_recent_changed(Some(root.window_id), cx);
+                        },
                     );
                 }
             }
@@ -7448,14 +7960,19 @@ impl Root {
                 && !self.focus_state(window, cx).blocks_content()
             {
                 cx.stop_propagation();
-                self.request_quit(window, cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::request_app_quit(false, wid, cx);
+                });
             }
             return;
         }
         let state = self.focus_state(window, cx);
         let owner = state.owner();
         // Refresh the gate before any terminal sees this key (ui/focus.rs rule 3).
-        KeyboardGate::set(cx, owner);
+        if self.owns_window_globals(window, cx) {
+            KeyboardGate::set(cx, owner);
+        }
         // The keyboard is on a view that is not the owner (a terminal or the sidebar under a
         // dialog, a tab that is not shown): never let the key reach it. Fix the focus now and
         // drop this key. (Replaying it from here would re-enter the root and panic.)
@@ -7545,18 +8062,21 @@ impl Root {
                         div()
                             .flex()
                             .gap_2()
-                            .child(crate::ui::widgets::button("retry", "Retry", crate::ui::widgets::ButtonKind::Primary, true, &p, cx.listener(|this, _e, window, cx| this.start_store_open(window, cx))))
-                            .child(crate::ui::widgets::button("temp", "Use a temporary profile", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|this, _e, window, cx| {
-                                match open_temporary() {
-                                    Ok(o) => {
-                                        this.temporary = true;
-                                        cx.set_global(app::TemporaryProfile);
-                                        this.on_store_opened(Ok(o), window, cx);
-                                    }
-                                    Err(m) => this.toast(ToastLevel::Error, m, cx),
-                                }
+                            .child(crate::ui::widgets::button("retry", "Retry", crate::ui::widgets::ButtonKind::Primary, true, &p, cx.listener(|_this, _e, _window, cx| {
+                                cx.defer(crate::window_hub::start_store_open);
                             })))
-                            .child(crate::ui::widgets::button("quit", "Quit", crate::ui::widgets::ButtonKind::Secondary, true, &p, |_e, _w, cx| cx.quit())),
+                            .child(crate::ui::widgets::button("temp", "Use a temporary profile", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|_this, _e, _window, cx| {
+                                let ent = cx.entity();
+                                cx.defer(move |cx| {
+                                    if let Err(m) = crate::window_hub::activate_temporary_profile(cx) {
+                                        ent.update(cx, |r, cx| r.toast(ToastLevel::Error, m, cx));
+                                    }
+                                });
+                            })))
+                            .child(crate::ui::widgets::button("quit", "Quit", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|this, _e, _window, cx| {
+                                let wid = this.window_id;
+                                cx.defer(move |cx| crate::window_hub::request_app_quit(false, wid, cx));
+                            }))),
                     ),
             )
             .into_any_element()
@@ -7662,7 +8182,14 @@ impl Root {
             matches!(self.active_menu, Some(ActiveMenu::Term(_))),
             self.focus_state(window, cx).keyboard_in_panes(),
         );
-        let eligible = if self.broadcast.is_on() {
+        let active_bc = self.effective_broadcast(cx);
+        let eligible = if active_bc.scope() == Some(broadcast::Scope::All) {
+            let local_eligible = self.eligible_panes(cx);
+            crate::window_hub::eligible_panes_across_windows_with_local(
+                Some((self.window_id, &local_eligible)),
+                cx,
+            )
+        } else if active_bc.is_on() {
             self.eligible_panes(cx)
         } else {
             Vec::new()
@@ -7749,8 +8276,7 @@ impl Root {
                         .child(chip),
                 );
             }
-            let receiving =
-                broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
+            let receiving = broadcast::shows_receiving(&active_bc, id, Some(active), &eligible);
             if let Some(color) = mark {
                 cell = cell.child(
                     div()
@@ -7791,8 +8317,8 @@ impl Root {
                         .border_2()
                         .border_color(hsla(bc)),
                 );
-            } else if self.broadcast.left().contains(&id)
-                || (self.broadcast.contains(id) && !eligible.contains(&id))
+            } else if active_bc.left().contains(&id)
+                || (active_bc.contains(id) && !eligible.contains(&id))
             {
                 // In the set once, not receiving now (a prompt, ended, connecting) and not coming
                 // back: said on the pane.
@@ -7880,7 +8406,7 @@ impl Root {
             };
             area = area.child(h);
         }
-        let hooks = self.tab_hooks(cx);
+        let hooks = self.tab_hooks(window, cx);
         crate::ui::tab_drag::attach_dock_area(area, tab_id, dock_rects, &hooks, &p)
             .into_any_element()
     }
@@ -7888,17 +8414,32 @@ impl Root {
 
 impl Root {
     /// The strip that says typing goes to several panes, with the way to stop it. None when
-    /// broadcast is off.
+    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
     fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let scope = self.broadcast.scope()?;
+        let bc_state = self.effective_broadcast(cx);
+        let scope = bc_state.scope()?;
+        let local_all = self.all_panes();
+        if !bc_state.participates(&local_all) {
+            return None;
+        }
         let p = self.palette;
         let (_, shown) = self.shown_tab_panes();
         let zoomed = self.ws.tabs.get(self.ws.active).and_then(|t| t.zoomed);
-        let sum = broadcast::summary(
-            &self.broadcast,
+        let local_eligible = self.eligible_panes(cx);
+        let eligible = if scope == broadcast::Scope::All {
+            crate::window_hub::eligible_panes_across_windows_with_local(
+                Some((self.window_id, &local_eligible)),
+                cx,
+            )
+        } else {
+            local_eligible
+        };
+        let sum = broadcast::summary_in_window(
+            &bc_state,
             &shown,
+            &local_all,
             zoomed,
-            &self.eligible_panes(cx),
+            &eligible,
             self.ws.active_pane_id(),
         );
         let bc = nekoterm_store::Color::new(
@@ -8015,6 +8556,88 @@ impl Root {
     }
 }
 
+impl Root {
+    fn finish_tab_drag_release(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        from_out: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let in_win = crate::ui::tab_drag::in_window_bounds(
+            f32::from(position.x),
+            f32::from(position.y),
+            f32::from(vp.width),
+            f32::from(vp.height),
+        );
+        // `on_mouse_up_out` fires in Capture phase whenever an `.occlude()`'d child (such as
+        // `#dock-catcher`) sits under the pointer; never cancel an in-window drag before bubble
+        // `.on_drop::<TabDrag>` gets to handle it.
+        if from_out && in_win {
+            return;
+        }
+        if !cx.has_active_drag() {
+            self.active_tab_drag = None;
+            self.tab_tear_off_hint.set(false);
+            return;
+        }
+        let Some(drag) = self.active_tab_drag.take() else {
+            return;
+        };
+        self.tab_tear_off_hint.set(false);
+        if self.closing_window || !self.modals.is_empty() {
+            self.tab_drag_hover = None;
+            cx.stop_active_drag(window);
+            return;
+        }
+        let this_win = self.window_id;
+        let has_hover = self.tab_drag_hover.take().is_some();
+        cx.stop_active_drag(window);
+
+        if !in_win {
+            let win_bounds = window.bounds();
+            let global_pt = gpui::point(
+                win_bounds.origin.x + position.x,
+                win_bounds.origin.y + position.y,
+            );
+            if let Some(dest_win) =
+                crate::window_hub::window_at_global_point(global_pt, this_win, cx)
+            {
+                cx.defer(move |cx| {
+                    crate::window_hub::transfer_tab_to_window(
+                        drag.source_window,
+                        drag.tab_id,
+                        dest_win,
+                        None,
+                        None,
+                        cx,
+                    );
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        if drag.source_window == this_win
+            && crate::ui::tab_drag::should_tear_off(
+                f32::from(position.x),
+                f32::from(position.y),
+                f32::from(vp.width),
+                f32::from(vp.height),
+                TAB_BAR_HEIGHT,
+                has_hover,
+                self.ws.tabs.len(),
+            )
+        {
+            cx.defer(move |cx| {
+                crate::window_hub::tear_off_tab_to_new_window(this_win, drag.tab_id, cx);
+            });
+        }
+        cx.notify();
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
@@ -8022,8 +8645,11 @@ impl Render for Root {
         self.check_files_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         self.track_window_question(window, cx);
+        let owns_globals = self.owns_window_globals(window, cx);
         let gate_owner = self.focus_state(window, cx).owner();
-        KeyboardGate::set(cx, gate_owner);
+        if owns_globals {
+            KeyboardGate::set(cx, gate_owner);
+        }
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
@@ -8060,22 +8686,25 @@ impl Render for Root {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
-        let dialog_open = layers > 0;
-        if cx
-            .try_global::<crate::ui::tooltip::DialogOpen>()
-            .is_none_or(|d| d.0 != dialog_open)
-        {
-            cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
+        if owns_globals {
+            let dialog_open = layers > 0;
+            if cx
+                .try_global::<crate::ui::tooltip::DialogOpen>()
+                .is_none_or(|d| d.0 != dialog_open)
+            {
+                cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
+            }
+            if cx
+                .try_global::<crate::files::ModalsOpen>()
+                .is_none_or(|m| m.0 != modal_open)
+            {
+                cx.set_global(crate::files::ModalsOpen(modal_open));
+            }
         }
-        if cx
-            .try_global::<crate::files::ModalsOpen>()
-            .is_none_or(|m| m.0 != modal_open)
-        {
-            cx.set_global(crate::files::ModalsOpen(modal_open));
-        }
+        let keychain_waiting = crate::window_hub::keychain_waiting(cx);
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
-            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
+            t.set_top(crate::ui::toast::toast_top(keychain_waiting));
         });
         self.settle_activity();
         let specs: Vec<TabSpec> = self
@@ -8155,8 +8784,38 @@ impl Render for Root {
             .collect();
         let this = cx.entity();
         self.reveal_active_tab(cx);
-        let tab_hooks = self.tab_hooks(cx);
-        let (t_sel, t_close, t_new, t_side, t_set) = (
+        let tab_hooks = self.tab_hooks(window, cx);
+        if cx.has_active_drag()
+            && let Some(drag) = &self.active_tab_drag
+        {
+            let pos = window.mouse_position();
+            let vp = window.viewport_size();
+            let in_win = crate::ui::tab_drag::in_window_bounds(
+                f32::from(pos.x),
+                f32::from(pos.y),
+                f32::from(vp.width),
+                f32::from(vp.height),
+            );
+            let win_bounds = window.bounds();
+            let global_pt = gpui::point(win_bounds.origin.x + pos.x, win_bounds.origin.y + pos.y);
+            let over_other = !in_win
+                && crate::window_hub::window_at_global_point(global_pt, self.window_id, cx)
+                    .is_some();
+            let tear = !over_other
+                && drag.source_window == self.window_id
+                && crate::ui::tab_drag::should_tear_off(
+                    f32::from(pos.x),
+                    f32::from(pos.y),
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    TAB_BAR_HEIGHT,
+                    self.tab_drag_hover.is_some(),
+                    self.ws.tabs.len(),
+                );
+            self.tab_tear_off_hint.set(tear);
+        }
+        let (t_sel, t_close, t_new, t_new_win, t_side, t_set) = (
+            this.clone(),
             this.clone(),
             this.clone(),
             this.clone(),
@@ -8197,6 +8856,7 @@ impl Render for Root {
             &Action::ToggleSidebar,
         );
         let set_tip = tip("Settings", &Action::Settings);
+        let new_win_tip = tip("New window", &Action::NewWindow);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
         let tab_bar = div()
@@ -8262,6 +8922,24 @@ impl Render for Root {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
             .children(files_chrome)
+            .child(
+                div()
+                    .id("new-window")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::NEW_WINDOW,
+                        hsla(p.text_dim),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(new_win_tip, p))
+                    .on_click(move |_e, window, cx| {
+                        t_new_win.update(cx, |r, cx| r.run_action(Action::NewWindow, window, cx))
+                    }),
+            )
             .child(
                 div()
                     .id("open-keyboard")
@@ -8404,6 +9082,53 @@ impl Render for Root {
             )
             .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            .on_drag_move::<crate::ui::tab_drag::TabDrag>(cx.listener(
+                |this, ev: &gpui::DragMoveEvent<crate::ui::tab_drag::TabDrag>, window, cx| {
+                    let drag = ev.drag(cx).clone();
+                    this.active_tab_drag = Some(drag.clone());
+                    let pos = ev.event.position;
+                    let vp = window.viewport_size();
+                    let in_win = crate::ui::tab_drag::in_window_bounds(
+                        f32::from(pos.x),
+                        f32::from(pos.y),
+                        f32::from(vp.width),
+                        f32::from(vp.height),
+                    );
+                    if !in_win {
+                        this.tab_drag_hover = None;
+                    }
+                    let win_bounds = window.bounds();
+                    let global_pt =
+                        gpui::point(win_bounds.origin.x + pos.x, win_bounds.origin.y + pos.y);
+                    let over_other = !in_win
+                        && crate::window_hub::window_at_global_point(global_pt, this.window_id, cx)
+                            .is_some();
+                    let tear = !over_other
+                        && drag.source_window == this.window_id
+                        && crate::ui::tab_drag::should_tear_off(
+                            f32::from(pos.x),
+                            f32::from(pos.y),
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                            TAB_BAR_HEIGHT,
+                            this.tab_drag_hover.is_some(),
+                            this.ws.tabs.len(),
+                        );
+                    this.tab_tear_off_hint.set(tear);
+                },
+            ))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, window, cx| {
+                    this.finish_tab_drag_release(ev.position, true, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, window, cx| {
+                    this.finish_tab_drag_release(ev.position, false, window, cx);
+                }),
+            )
             .capture_key_down(cx.listener(Self::on_key))
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
@@ -8436,7 +9161,7 @@ impl Render for Root {
             root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
         }
         let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
-        if self.keychain_waiting {
+        if keychain_waiting {
             root = root.child(
                 div()
                     .id("keychain-wait")

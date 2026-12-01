@@ -172,6 +172,8 @@ pub struct StreamView {
     banner_aside: bool,
     /// The last banner the user acted on (Reconnect, retry, Close).
     answered: Option<QuestionId>,
+    /// The OS window whose focus-in subscription is currently registered.
+    bound_window: Option<gpui::WindowId>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -237,18 +239,25 @@ impl StreamView {
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
+            bound_window: None,
         };
-        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
-        let dialog = v.dialog_focus.clone();
-        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
-            this.banner_shown_again();
-        }));
+        v.rebind_window_subs(window, cx);
         let first = std::mem::take(&mut v.notices);
         for n in first {
             v.note(n, false, cx);
         }
         v.start(window, cx);
         v
+    }
+
+    /// Register focus-in listeners on `window` (and re-register if moved to a different OS window).
+    fn rebind_window_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bound_window = Some(window.window_handle().window_id());
+        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
+        let dialog = self.dialog_focus.clone();
+        self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
+            this.banner_shown_again();
+        }));
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
@@ -535,22 +544,18 @@ impl StreamView {
                 settings, theme, title, connected, carry, cols, rows, cx,
             )
         });
-        self._sub = Some(
-            cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
-                ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
-                ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
-                ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
-                ViewEvent::PasteRequested { text, hidden } => {
-                    cx.emit(StreamEvent::PasteRequested {
-                        text: text.clone(),
-                        hidden: *hidden,
-                    })
-                }
-                ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
-                ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
-                ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+        self._sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
+            ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
+            ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+            ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
+            ViewEvent::PasteRequested { text, hidden } => cx.emit(StreamEvent::PasteRequested {
+                text: text.clone(),
+                hidden: *hidden,
             }),
-        );
+            ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
+            ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+            ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+        }));
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
         self.term = Some(view);
         cx.emit(StreamEvent::WantsFocus);
@@ -1622,7 +1627,10 @@ impl StreamView {
 }
 
 impl Render for StreamView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bound_window != Some(window.window_handle().window_id()) {
+            self.rebind_window_subs(window, cx);
+        }
         let pal = palette::current(cx);
         let t = self.theme.clone();
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);

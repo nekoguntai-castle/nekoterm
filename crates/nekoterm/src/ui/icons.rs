@@ -163,6 +163,17 @@ pub const MORE: &[Seg] = &[
     ((11.6, 8.0), (13.0, 8.0)),
 ];
 
+/// New window: a window outline with a title bar and a plus inside.
+pub const NEW_WINDOW: &[Seg] = &[
+    ((1.5, 2.5), (14.5, 2.5)),
+    ((14.5, 2.5), (14.5, 13.5)),
+    ((14.5, 13.5), (1.5, 13.5)),
+    ((1.5, 13.5), (1.5, 2.5)),
+    ((1.5, 5.5), (14.5, 5.5)),
+    ((8.0, 7.2), (8.0, 11.8)),
+    ((5.7, 9.5), (10.3, 9.5)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -199,6 +210,7 @@ mod tests {
             ("download", DOWNLOAD),
             ("new folder", NEW_FOLDER),
             ("more", MORE),
+            ("new window", NEW_WINDOW),
             ("gear", GEAR),
             ("bell", BELL),
         ] {

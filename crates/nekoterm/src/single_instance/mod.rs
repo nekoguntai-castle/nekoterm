@@ -58,6 +58,9 @@ pub struct Request {
     /// Absent in requests from an older launch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<crate::deep_link::Open>,
+    /// Open a new OS window instead of reusing the active window (`nekoterm --new-window`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_window: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +109,7 @@ const OLDEST_WIRE_VERSION: u32 = 1;
 /// when it has nothing to open, so a plain start still reaches an older running instance after
 /// an upgrade; 2 when it carries links, `--bookmark` or `--connect`.
 fn wire_version_for(request: &Request) -> u32 {
-    if request.open.is_empty() {
+    if request.open.is_empty() && !request.new_window {
         OLDEST_WIRE_VERSION
     } else {
         WIRE_VERSION
@@ -794,6 +797,14 @@ mod tests {
             ..Default::default()
         });
         assert!(with_open.starts_with(r#"{"v":2,"#) && with_open.contains(r#""open":["#));
+        // Asking for a new window also uses version 2 and carries `new_window: true`.
+        let with_new_win = encoded(Request {
+            new_window: true,
+            ..Default::default()
+        });
+        assert!(
+            with_new_win.starts_with(r#"{"v":2,"#) && with_new_win.contains(r#""new_window":true"#)
+        );
     }
 
     #[test]

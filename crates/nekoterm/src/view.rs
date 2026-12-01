@@ -563,6 +563,10 @@ pub struct TerminalView {
     visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
+    /// The OS window whose focus/activation subscriptions are currently registered.
+    bound_window: Option<gpui::WindowId>,
+    /// Restore keyboard focus to the terminal on the next render after closing Find without `&mut Window`.
+    find_restore_focus: bool,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -599,6 +603,8 @@ impl TerminalView {
             broadcast_active: false,
             visible: true,
             local_launch: None,
+            bound_window: None,
+            find_restore_focus: false,
             _subs: Vec::new(),
         }
     }
@@ -1146,6 +1152,16 @@ impl TerminalView {
     pub fn set_viewport(&mut self, size: Size<Pixels>, window: &Window) {
         let origin = self.bounds.map_or(point(px(0.0), px(0.0)), |b| b.origin);
         self.set_bounds(Bounds::new(origin, size), window);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn bound_window_for_test(&self) -> Option<gpui::WindowId> {
+        self.bound_window
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn find_open_for_test(&self) -> bool {
+        self.find.is_some()
     }
 
     fn apply_size(&mut self) {
@@ -2091,7 +2107,14 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self._subs.is_empty() {
+        if self.find_restore_focus {
+            self.find_restore_focus = false;
+            window.focus(&self.focus);
+        }
+        let wid = window.window_handle().window_id();
+        if self.bound_window != Some(wid) {
+            self.bound_window = Some(wid);
+            self._subs.clear();
             let focus = self.focus.clone();
             self._subs
                 .push(cx.on_focus_in(&focus, window, |v, window, cx| v.sync_blink(window, cx)));
@@ -2107,6 +2130,12 @@ impl Render for TerminalView {
             self._subs.push(
                 cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
             );
+            if let Some(s) = self.lifecycle.running_mut() {
+                // Cancel any blink timer bound to the previous window so it restarts on this window.
+                s.blink_task = None;
+                s.blink_restart = true;
+            }
+            self.sync_blink(window, cx);
         }
         let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = self.lifecycle.error() {

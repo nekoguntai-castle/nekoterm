@@ -126,7 +126,7 @@ impl TerminalView {
 
     /// Open the find bar (or take the keyboard to it again, with its text selected). A selection
     /// of one short line in the grid becomes the query.
-    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.find.as_mut() {
             f.focus_pending = true;
             f.field.update(cx, |f, cx| f.select_all(cx));
@@ -147,15 +147,11 @@ impl TerminalView {
                 f.select_all(cx);
             });
         }
-        let sub = cx.subscribe_in(
-            &field,
-            window,
-            |this, _field, ev: &FieldEvent, window, cx| match ev {
-                FieldEvent::Changed => this.find_query_changed(cx),
-                FieldEvent::Submit => this.find_step(true, cx),
-                FieldEvent::Cancel => this.close_find(window, cx),
-            },
-        );
+        let sub = cx.subscribe(&field, |this, _field, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => this.find_query_changed(cx),
+            FieldEvent::Submit => this.find_step(true, cx),
+            FieldEvent::Cancel => this.close_find_deferred(cx),
+        });
         self.find = Some(FindBar {
             field,
             finder: Finder::new(),
@@ -178,9 +174,24 @@ impl TerminalView {
 
     /// Close the bar; the keyboard goes back to the terminal.
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_restore_focus = false;
         if self.find.take().is_some() {
             window.focus(&self.focus);
             cx.notify();
+        }
+    }
+
+    fn close_find_deferred(&mut self, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            self.find_restore_focus = true;
+            cx.notify();
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn cancel_find_field_for_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = &self.find {
+            f.field.update(cx, |_, cx| cx.emit(FieldEvent::Cancel));
         }
     }
 

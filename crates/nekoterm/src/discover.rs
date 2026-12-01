@@ -47,6 +47,7 @@ impl Group {
 pub fn group_of(a: &Action) -> Group {
     match a {
         Action::NewTab
+        | Action::MoveTabToNewWindow
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
@@ -95,6 +96,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ImportExport
         | Action::SyncNow => Group::Vault,
         Action::Settings
+        | Action::NewWindow
         | Action::CommandPalette
         | Action::Themes
         | Action::Quit
@@ -274,6 +276,8 @@ mod tests {
         );
         let new_tab = find(&s, &Action::NewTab).expect("new tab is bound by default");
         assert_eq!(new_tab.keys, vec!["Ctrl+Shift+T".to_string()]);
+        let new_win = find(&s, &Action::NewWindow).expect("new window is bound by default");
+        assert_eq!(new_win.keys, vec!["Ctrl+Alt+N".to_string()]);
         let tabs = s.iter().find(|s| s.group == Group::Tabs).unwrap();
         assert!(tabs.rows.iter().any(|r| r.action == Action::NewTab));
         // Check for updates has no default key.

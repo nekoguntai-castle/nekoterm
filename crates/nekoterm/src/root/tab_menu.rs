@@ -4,14 +4,16 @@
 use super::*;
 use crate::ui::dock::Docked;
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
-use crate::ui::tab_drag::{self, DropTarget, TabHooks};
+use crate::ui::tab_drag::{self, DropTarget, TabDrag, TabHooks};
 use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
-use gpui::Point;
+use gpui::{Point, WindowId};
 
-/// The open menu: which tab it is for (by id: the strip may change while it is open).
+/// The open menu: which tab it is for (by id: the strip may change while it is open), and where
+/// it opened so a "Move tab to window..." submenu can open in the same spot.
 pub(super) struct TabMenu {
     tab_id: u64,
+    at: Point<gpui::Pixels>,
     menu: Entity<ContextMenu>,
     _sub: Subscription,
 }
@@ -27,10 +29,12 @@ impl TabMenu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TabDragHover {
     Strip {
+        source_window: WindowId,
         tab_id: u64,
         slot: usize,
     },
     Dock {
+        source_window: WindowId,
         tab_id: u64,
         pane: PaneId,
         dir: Dir,
@@ -38,37 +42,68 @@ pub(super) enum TabDragHover {
     },
 }
 
-/// The strip slot hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
-fn strip_drop_slot(hover: Option<TabDragHover>, id: u64) -> Option<usize> {
+/// The strip slot hovered by `(source_window, id)`, or `None` if nothing or a different tab/zone is hovered.
+fn strip_drop_slot(hover: Option<TabDragHover>, source_window: WindowId, id: u64) -> Option<usize> {
     match hover {
-        Some(TabDragHover::Strip { tab_id, slot }) if tab_id == id => Some(slot),
+        Some(TabDragHover::Strip {
+            source_window: sw,
+            tab_id,
+            slot,
+        }) if sw == source_window && tab_id == id => Some(slot),
         _ => None,
     }
 }
 
-/// The dock zone hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
-fn dock_drop_target(hover: Option<TabDragHover>, id: u64) -> Option<(PaneId, Dir)> {
+/// The dock zone hovered by `(source_window, id)`, or `None` if nothing or a different tab/zone is hovered.
+fn dock_drop_target(
+    hover: Option<TabDragHover>,
+    source_window: WindowId,
+    id: u64,
+) -> Option<(PaneId, Dir)> {
     match hover {
         Some(TabDragHover::Dock {
-            tab_id, pane, dir, ..
-        }) if tab_id == id => Some((pane, dir)),
+            source_window: sw,
+            tab_id,
+            pane,
+            dir,
+            ..
+        }) if sw == source_window && tab_id == id => Some((pane, dir)),
         _ => None,
     }
 }
 
-/// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
-fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
-    vec![
+/// The menu's entries for the tab at `idx` of `len`: moves that have nowhere to go are disabled,
+/// and "Move tab to window…" appears when at least one other window is open.
+fn menu_items(
+    idx: usize,
+    len: usize,
+    other_windows: usize,
+    move_new_shortcut: Option<&str>,
+) -> Vec<MenuItem> {
+    let mut move_new = MenuItem::new("move_new_window", "Move tab to new window")
+        .separator()
+        .enabled(len > 1);
+    if let Some(sc) = move_new_shortcut.filter(|s| !s.is_empty()) {
+        move_new = move_new.shortcut(sc);
+    }
+    let mut items = vec![
         MenuItem::new("move_left", "Move tab left")
             .shortcut("Ctrl+Alt+PageUp")
             .enabled(tab_drag::step(idx, false, len).is_some()),
         MenuItem::new("move_right", "Move tab right")
             .shortcut("Ctrl+Alt+PageDown")
             .enabled(tab_drag::step(idx, true, len).is_some()),
+        move_new,
+    ];
+    if other_windows > 0 {
+        items.push(MenuItem::new("move_to_window", "Move tab to window…"));
+    }
+    items.extend([
         MenuItem::new("rename", "Rename tab"),
         MenuItem::new("save_layout", "Save tab as layout").separator(),
         MenuItem::new("close", "Close tab"),
-    ]
+    ]);
+    items
 }
 
 fn new_tab_menu_items(layouts: &[nekoterm_store::layouts::SavedLayout]) -> Vec<MenuItem> {
@@ -91,17 +126,29 @@ fn new_tab_menu_items(layouts: &[nekoterm_store::layouts::SavedLayout]) -> Vec<M
 
 impl Root {
     /// The strip's hooks: what it needs from this window to drag and to open the menu.
-    pub(super) fn tab_hooks(&mut self, cx: &mut Context<Self>) -> TabHooks {
+    pub(super) fn tab_hooks(&mut self, window: &Window, cx: &mut Context<Self>) -> TabHooks {
         // The place is only meaningful while a drag is on: a drag that ended elsewhere (outside
         // the strip, Escape) leaves it behind and it is never drawn nor used.
         if !cx.has_active_drag() {
             self.tab_drag_hover = None;
+            self.active_tab_drag = None;
+            self.tab_tear_off_hint.set(false);
         }
+        let window_id = window.window_handle().window_id();
         let indicator = match self.tab_drag_hover {
-            Some(TabDragHover::Strip { tab_id, slot }) => {
-                let from = self.ws.tab_index_by_id(tab_id);
-                from.and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
-                    .map(|_| slot)
+            Some(TabDragHover::Strip {
+                source_window,
+                tab_id,
+                slot,
+            }) => {
+                if source_window == window_id {
+                    self.ws
+                        .tab_index_by_id(tab_id)
+                        .and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
+                        .map(|_| slot)
+                } else {
+                    (slot <= self.ws.tabs.len()).then_some(slot)
+                }
             }
             _ => None,
         };
@@ -121,20 +168,27 @@ impl Root {
             cx.entity(),
         );
         TabHooks {
+            window_id,
             indicator,
             dock,
             content,
             numbers: tab_number::enabled(&self.settings),
-            on_hover: Rc::new(move |id, target, window, cx| {
+            tear_off_hint: self.tab_tear_off_hint.clone(),
+            on_hover: Rc::new(move |drag, target, window, cx| {
+                let drag = drag.clone();
                 a.update(cx, |r, cx| {
+                    r.active_tab_drag = Some(drag.clone());
                     let next = match target {
-                        Some(DropTarget::Slot(slot)) => {
-                            Some(TabDragHover::Strip { tab_id: id, slot })
-                        }
+                        Some(DropTarget::Slot(slot)) => Some(TabDragHover::Strip {
+                            source_window: drag.source_window,
+                            tab_id: drag.tab_id,
+                            slot,
+                        }),
                         Some(DropTarget::Dock { pane, dir }) => {
-                            let allowed = r.dock_allowed(id, pane, dir, window, cx);
+                            let allowed = r.dock_allowed(&drag, pane, dir, window, cx);
                             Some(TabDragHover::Dock {
-                                tab_id: id,
+                                source_window: drag.source_window,
+                                tab_id: drag.tab_id,
                                 pane,
                                 dir,
                                 allowed,
@@ -142,17 +196,22 @@ impl Root {
                         }
                         None => None,
                     };
+                    if next.is_some() {
+                        r.tab_tear_off_hint.set(false);
+                    }
                     if r.tab_drag_hover != next {
                         r.tab_drag_hover = next;
                         cx.notify();
                     }
                 })
             }),
-            on_strip_drop: Rc::new(move |id, window, cx| {
-                b_strip.update(cx, |r, cx| r.drop_on_strip(id, window, cx))
+            on_strip_drop: Rc::new(move |drag, window, cx| {
+                let drag = drag.clone();
+                b_strip.update(cx, |r, cx| r.drop_on_strip(&drag, window, cx))
             }),
-            on_dock_drop: Rc::new(move |id, window, cx| {
-                b_dock.update(cx, |r, cx| r.drop_on_dock(id, window, cx))
+            on_dock_drop: Rc::new(move |drag, window, cx| {
+                let drag = drag.clone();
+                b_dock.update(cx, |r, cx| r.drop_on_dock(&drag, window, cx))
             }),
             on_rename: Rc::new(move |id, window, cx| {
                 d.update(cx, |r, cx| {
@@ -172,35 +231,76 @@ impl Root {
         }
     }
 
-    /// A dragged tab was released over the strip: move it only if the active hover is a strip slot
-    /// for this tab.
-    fn drop_on_strip(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slot) = strip_drop_slot(self.tab_drag_hover.take(), id) else {
+    /// A dragged tab was released over the strip: move it within this window or transfer it from
+    /// another window when the active hover is a strip slot for this drag.
+    fn drop_on_strip(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab_drag = None;
+        self.tab_tear_off_hint.set(false);
+        let Some(slot) =
+            strip_drop_slot(self.tab_drag_hover.take(), drag.source_window, drag.tab_id)
+        else {
             cx.notify();
             return;
         };
-        if let Some(from) = self.ws.tab_index_by_id(id)
-            && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
-        {
-            self.move_tab_to(from, to, window, cx);
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
+        let here = window.window_handle().window_id();
+        if drag.source_window == here {
+            if let Some(from) = self.ws.tab_index_by_id(drag.tab_id)
+                && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
+            {
+                self.move_tab_to(from, to, window, cx);
+            }
+        } else {
+            let tab_id = drag.tab_id;
+            let src = drag.source_window;
+            cx.defer(move |cx| {
+                crate::window_hub::transfer_tab_to_window(src, tab_id, here, Some(slot), None, cx);
+            });
         }
         cx.notify();
     }
 
-    /// A dragged tab was released over the terminal dock area: dock it only if the active hover is
-    /// a dock target for this tab.
-    fn drop_on_dock(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((pane, dir)) = dock_drop_target(self.tab_drag_hover.take(), id) else {
+    /// A dragged tab was released over the terminal dock area: dock it within this window or
+    /// transfer and dock it from another window when the active hover is a dock target for it.
+    fn drop_on_dock(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab_drag = None;
+        self.tab_tear_off_hint.set(false);
+        let Some((pane, dir)) =
+            dock_drop_target(self.tab_drag_hover.take(), drag.source_window, drag.tab_id)
+        else {
             cx.notify();
             return;
         };
-        self.dock_tab_onto(id, pane, dir, window, cx);
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
+        let here = window.window_handle().window_id();
+        if drag.source_window == here {
+            self.dock_tab_onto(drag.tab_id, pane, dir, window, cx);
+        } else {
+            let tab_id = drag.tab_id;
+            let src = drag.source_window;
+            cx.defer(move |cx| {
+                crate::window_hub::transfer_tab_to_window(
+                    src,
+                    tab_id,
+                    here,
+                    None,
+                    Some((pane, dir)),
+                    cx,
+                );
+            });
+        }
         cx.notify();
     }
 
     /// The strip a marked pane gets above it once its tab is split, for every pane: what a dock
     /// must leave room for (`ui/mark_bar.rs`).
-    fn dock_headers(&self, cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
+    pub(super) fn dock_headers(&self, cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
         self.ws
             .panes()
             .map(|(id, _)| {
@@ -210,27 +310,66 @@ impl Root {
             .collect()
     }
 
-    /// Would docking the tab `id` on that side of `pane` be accepted (the overlay shows a refused
-    /// side as not allowed)?
+    /// Header heights that each pane of `tab_id` will need once docked into a multi-pane split.
+    pub(crate) fn tab_dock_headers(
+        &self,
+        tab_id: u64,
+        cx: &gpui::App,
+    ) -> std::collections::HashMap<PaneId, f32> {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return std::collections::HashMap::new();
+        };
+        self.ws.tabs[idx]
+            .layout
+            .leaves()
+            .into_iter()
+            .map(|id| {
+                let shown = self.pane_marking(id, cx).0.is_shown();
+                (id, crate::ui::mark_bar::header_height(true, shown))
+            })
+            .collect()
+    }
+
+    /// Would docking the dragged tab on that side of `pane` be accepted (the overlay shows a
+    /// refused side as not allowed)?
     fn dock_allowed(
         &self,
-        id: u64,
+        drag: &TabDrag,
         pane: PaneId,
         dir: Dir,
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        let heads = self.dock_headers(cx);
-        let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
-        self.ws
-            .dock_refusal(id, pane, dir, self.tile_box(window), &header)
-            .is_none()
+        if drag.source_window == window.window_handle().window_id() {
+            let heads = self.dock_headers(cx);
+            let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+            self.ws
+                .dock_refusal(drag.tab_id, pane, dir, self.tile_box(window), &header)
+                .is_none()
+        } else {
+            let Some((src_layout, src_headers)) =
+                crate::window_hub::tab_layout_and_headers_in_window(
+                    drag.source_window,
+                    drag.tab_id,
+                    cx,
+                )
+            else {
+                return false;
+            };
+            self.can_accept_transferred_tab(
+                &src_layout,
+                &src_headers,
+                Some((pane, dir)),
+                window,
+                cx,
+            )
+        }
     }
 
     /// Move all panes of the tab `id` into the shown tab as a split on the `dir` side of `pane`.
     /// A zoomed target is unzoomed (by the move); with no room nothing changes and a toast says
     /// so. Sessions are not touched: only the layout moves, then every pane gets its new size.
-    fn dock_tab_onto(
+    pub(super) fn dock_tab_onto(
         &mut self,
         id: u64,
         pane: PaneId,
@@ -372,7 +511,49 @@ impl Root {
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
-        let items = menu_items(idx, self.ws.tabs.len());
+        let other_windows =
+            crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
+        let sc = self.keymap.label(&Action::MoveTabToNewWindow);
+        let items = menu_items(idx, self.ws.tabs.len(), other_windows, sc.as_deref());
+        self.show_tab_context_menu(tab_id, at, items, window, cx);
+    }
+
+    fn open_move_to_window_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let others = crate::window_hub::other_windows(window.window_handle().window_id(), cx);
+        if others.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "There are no other open windows to move this tab to.".into(),
+                cx,
+            );
+            return;
+        }
+        let items: Vec<MenuItem> = others
+            .iter()
+            .map(|w| {
+                MenuItem::new(
+                    format!("win:{}", w.id.as_u64()),
+                    crate::window_hub::format_window_label(w),
+                )
+            })
+            .collect();
+        self.show_tab_context_menu(tab_id, at, items, window, cx);
+    }
+
+    fn show_tab_context_menu(
+        &mut self,
+        tab_id: u64,
+        at: Point<gpui::Pixels>,
+        items: Vec<MenuItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
@@ -393,12 +574,13 @@ impl Root {
             }
             this.sync_focus(window, cx);
             if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                this.tab_menu_chosen(id, open.tab_id, window, cx);
+                this.tab_menu_chosen(id, open.tab_id, open.at, window, cx);
             }
             cx.notify();
         });
         self.active_menu = Some(ActiveMenu::Tab(TabMenu {
             tab_id,
+            at,
             menu,
             _sub: sub,
         }));
@@ -438,9 +620,13 @@ impl Root {
         &mut self,
         id: &str,
         tab_id: u64,
+        at: Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            return;
+        }
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
@@ -450,10 +636,29 @@ impl Root {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
+            "move_new_window" => self.tear_off_tab_by_id(tab_id, window, cx),
+            "move_to_window" => self.open_move_to_window_menu(tab_id, at, window, cx),
             "rename" => self.rename_tab_prompt(idx, window, cx),
             "save_layout" => self.save_tab_as_layout(Some(idx), window, cx),
             "close" => self.request_close_tab(idx, window, cx),
-            _ => {}
+            other => {
+                if let Some(raw) = other
+                    .strip_prefix("win:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && let Some(dest) =
+                        crate::window_hub::other_windows(window.window_handle().window_id(), cx)
+                            .into_iter()
+                            .find(|w| w.id.as_u64() == raw)
+                {
+                    let src = window.window_handle().window_id();
+                    let dest_id = dest.id;
+                    cx.defer(move |cx| {
+                        crate::window_hub::transfer_tab_to_window(
+                            src, tab_id, dest_id, None, None, cx,
+                        );
+                    });
+                }
+            }
         }
     }
 
@@ -507,39 +712,87 @@ mod tests {
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
         let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true, true]);
-        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true, true]);
-        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true, true]);
-        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true, true]);
+        assert_eq!(
+            on(&menu_items(0, 3, 0, None)),
+            [false, true, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(1, 3, 0, None)),
+            [true, true, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(2, 3, 0, None)),
+            [true, false, true, true, true, true]
+        );
+        assert_eq!(
+            on(&menu_items(0, 1, 0, None)),
+            [false, false, false, true, true, true]
+        );
     }
 
     #[test]
-    fn the_menu_offers_rename_and_save_layout_before_close() {
-        let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
+    fn the_menu_offers_window_moves_rename_and_save_layout_before_close() {
+        let single_win: Vec<String> = menu_items(0, 1, 0, None)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(
-            ids,
-            ["move_left", "move_right", "rename", "save_layout", "close"]
+            single_win,
+            [
+                "move_left",
+                "move_right",
+                "move_new_window",
+                "rename",
+                "save_layout",
+                "close"
+            ]
+        );
+
+        let multi_win: Vec<String> = menu_items(0, 2, 1, Some("Ctrl+Shift+M"))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            multi_win,
+            [
+                "move_left",
+                "move_right",
+                "move_new_window",
+                "move_to_window",
+                "rename",
+                "save_layout",
+                "close"
+            ]
         );
     }
 
     #[test]
     fn drop_helpers_enforce_zone_and_tab_id() {
+        let w1 = WindowId::from(1);
+        let w2 = WindowId::from(2);
         let pane = PaneId::alloc();
-        let strip = Some(TabDragHover::Strip { tab_id: 7, slot: 2 });
+        let strip = Some(TabDragHover::Strip {
+            source_window: w1,
+            tab_id: 7,
+            slot: 2,
+        });
         let dock = Some(TabDragHover::Dock {
+            source_window: w1,
             tab_id: 7,
             pane,
             dir: Dir::Right,
             allowed: true,
         });
-        assert_eq!(strip_drop_slot(strip, 7), Some(2));
-        assert_eq!(strip_drop_slot(strip, 8), None);
-        assert_eq!(strip_drop_slot(dock, 7), None);
-        assert_eq!(strip_drop_slot(None, 7), None);
+        assert_eq!(strip_drop_slot(strip, w1, 7), Some(2));
+        assert_eq!(strip_drop_slot(strip, w2, 7), None);
+        assert_eq!(strip_drop_slot(strip, w1, 8), None);
+        assert_eq!(strip_drop_slot(dock, w1, 7), None);
+        assert_eq!(strip_drop_slot(None, w1, 7), None);
 
-        assert_eq!(dock_drop_target(dock, 7), Some((pane, Dir::Right)));
-        assert_eq!(dock_drop_target(dock, 8), None);
-        assert_eq!(dock_drop_target(strip, 7), None);
-        assert_eq!(dock_drop_target(None, 7), None);
+        assert_eq!(dock_drop_target(dock, w1, 7), Some((pane, Dir::Right)));
+        assert_eq!(dock_drop_target(dock, w2, 7), None);
+        assert_eq!(dock_drop_target(dock, w1, 8), None);
+        assert_eq!(dock_drop_target(strip, w1, 7), None);
+        assert_eq!(dock_drop_target(None, w1, 7), None);
     }
 }

@@ -53,7 +53,7 @@ impl Root {
     }
 
     /// What state the pane is in for receiving a quick command.
-    fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
+    pub(super) fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
         let Some(p) = self.ws.pane(id) else {
             return Gate::NotAtTerminal;
         };
@@ -69,6 +69,14 @@ impl Root {
             Gate::Hidden
         } else {
             Gate::Ready
+        }
+    }
+
+    fn quick_gate_across_windows(&self, id: PaneId, cx: &gpui::App) -> Gate {
+        if self.ws.pane(id).is_some() {
+            self.quick_gate(id, cx)
+        } else {
+            crate::window_hub::quick_gate_any_excluding(Some(self.window_id), id, cx)
         }
     }
 
@@ -88,7 +96,7 @@ impl Root {
         let mut go = vec![src];
         let mut skipped = 0;
         for id in self.broadcast_receivers(src, false, &targets, cx) {
-            if self.quick_gate(id, cx) == Gate::Ready {
+            if self.quick_gate_across_windows(id, cx) == Gate::Ready {
                 go.push(id);
             } else {
                 skipped += 1;
@@ -253,7 +261,7 @@ impl Root {
                 };
                 let gates: std::collections::HashMap<PaneId, Gate> = planned
                     .iter()
-                    .map(|p| (*p, root.quick_gate(*p, cx)))
+                    .map(|p| (*p, root.quick_gate_across_windows(*p, cx)))
                     .collect();
                 let session_now = root
                     .ws
@@ -302,10 +310,22 @@ impl Root {
         skipped: usize,
         cx: &mut Context<Self>,
     ) {
+        let mut remote = Vec::new();
         for id in go {
             if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
                 t.update(cx, |v, cx| v.run_text(&q.text, q.enter, cx));
+            } else {
+                remote.push(*id);
             }
+        }
+        if !remote.is_empty() {
+            crate::window_hub::run_quick_in_panes(
+                Some(self.window_id),
+                &remote,
+                &q.text,
+                q.enter,
+                cx,
+            );
         }
         let name = crate::ui::display::display_text(&q.name, 60);
         if go.len() > 1 || skipped > 0 {

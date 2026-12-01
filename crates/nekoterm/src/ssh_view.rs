@@ -628,6 +628,8 @@ pub struct SshView {
     /// The last question of this pane the user answered or cancelled (in the pane or the dialog):
     /// a dialog that closes because of it says nothing (`pane_question::closed`).
     answered: Option<QuestionId>,
+    /// The OS window whose focus-in subscriptions are currently registered.
+    bound_window: Option<gpui::WindowId>,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -911,7 +913,104 @@ impl SshView {
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
+            bound_window: None,
         };
+        v.rebind_window_subs(window, cx);
+        let first = v.first_saved.take().unwrap_or_default();
+        v.start_connect(first, window, cx);
+        v
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_connected_for_test(
+        start: SshStart,
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        connected: crate::session::Connected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let x11 = crate::x11::PaneX11::new(start.x11);
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut v = SshView {
+            x11,
+            x11_conn: None,
+            x11_popover: false,
+            kept: None,
+            x11_waiting: false,
+            pane_size: Some(gpui::size(gpui::px(640.0), gpui::px(400.0))),
+            restart_guard: Default::default(),
+            start,
+            settings,
+            theme,
+            state: State::Connecting,
+            log: std::collections::VecDeque::new(),
+            prompt: None,
+            term: None,
+            _term_sub: None,
+            notices: Vec::new(),
+            capture: Arc::new(Mutex::new(TypedCapture::default())),
+            focus: cx.focus_handle(),
+            _focus_in: None,
+            _pump: None,
+            _connect: None,
+            first_saved: None,
+            last_method: None,
+            offer: None,
+            quick_secret: None,
+            files_mode: false,
+            files: None,
+            _files_sub: None,
+            _watch: None,
+            msg_tx: Some(tx),
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
+            bound_window: None,
+        };
+        v.rebind_window_subs(window, cx);
+        v._pump = Some(cx.spawn(async move |this, cx| {
+            while let Some(m) = rx.next().await {
+                if this.update(cx, |v, cx| v.on_msg(m, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        v.on_msg(UiMsg::Connected(Ok(connected), 80, 24, Vec::new()), cx);
+        v
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn push_test_warning(&self, text: &str) {
+        if let Some(tx) = &self.msg_tx {
+            let _ = tx.unbounded_send(UiMsg::Progress(Progress::Warning(text.to_string())));
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn log_len_for_test(&self) -> usize {
+        self.log.len()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn bound_window_for_test(&self) -> Option<gpui::WindowId> {
+        self.bound_window
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn term_for_test(&self) -> Option<Entity<TerminalView>> {
+        self.term.clone()
+    }
+
+    /// Register focus-in listeners on `window` (and re-register if moved to a different OS window).
+    fn rebind_window_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bound_window = Some(window.window_handle().window_id());
         // A question raised while the tab was in the background (or under a dialog) has not been
         // seen yet: its quiet period counts from the moment the keyboard reaches the tab, or the
         // window's dialog that shows it.
@@ -921,17 +1020,14 @@ impl SshView {
                     keys.restart(std::time::Instant::now());
                 }
             };
-        let focus = v.focus.clone();
-        v._focus_in = Some(cx.on_focus_in(&focus, window, restart_quiet));
+        let focus = self.focus.clone();
+        self._focus_in = Some(cx.on_focus_in(&focus, window, restart_quiet));
         // The banner's letters too, when it moves into the window's dialog.
-        let dialog = v.dialog_focus.clone();
-        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, move |this, window, cx| {
+        let dialog = self.dialog_focus.clone();
+        self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, move |this, window, cx| {
             restart_quiet(this, window, cx);
             this.banner_shown_again();
         }));
-        let first = v.first_saved.take().unwrap_or_default();
-        v.start_connect(first, window, cx);
-        v
     }
 
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
@@ -1526,12 +1622,9 @@ impl SshView {
             Ok(h) => self._connect = Some(AbortOnDrop(h)),
             Err(e) => self.state = State::Failed(Reason::Other(e.to_string())),
         }
-        self._pump = Some(cx.spawn_in(window, async move |this, cx| {
+        self._pump = Some(cx.spawn(async move |this, cx| {
             while let Some(m) = rx.next().await {
-                if this
-                    .update_in(cx, |v, window, cx| v.on_msg(m, window, cx))
-                    .is_err()
-                {
+                if this.update(cx, |v, cx| v.on_msg(m, cx)).is_err() {
                     break;
                 }
             }
@@ -1540,7 +1633,7 @@ impl SshView {
         cx.notify();
     }
 
-    fn make_prompt(&mut self, req: PromptReq, window: &mut Window, cx: &mut Context<Self>) {
+    fn make_prompt(&mut self, req: PromptReq, cx: &mut Context<Self>) {
         // A host key seen for the first time is a Yes / No question: no text field.
         let yes_no = match &req {
             PromptReq::Unknown { info, .. } => {
@@ -1567,24 +1660,20 @@ impl SshView {
                 if masked { t.masked() } else { t }
             });
             subs.push(
-                cx.subscribe_in(
-                    &f,
-                    window,
-                    move |this, _f, ev: &FieldEvent, window, cx| match ev {
-                        FieldEvent::Submit => this.submit_prompt(window, cx),
-                        // Esc. A host-key question ignores it: refusing needs "no" + Enter or the Refuse button,
-                        // so an Esc pressed by habit (the one that brought the keyboard back, say) never
-                        // refuses a host.
-                        FieldEvent::Cancel
-                            if this.prompt.as_ref().is_some_and(Prompt::is_host_key) => {}
-                        FieldEvent::Cancel => this.cancel_prompt(cx),
-                        FieldEvent::Changed => {
-                            if let Some(p) = this.prompt.as_mut() {
-                                p.note = None;
-                            }
+                cx.subscribe(&f, move |this, _f, ev: &FieldEvent, cx| match ev {
+                    FieldEvent::Submit => this.submit_prompt(cx),
+                    // Esc. A host-key question ignores it: refusing needs "no" + Enter or the Refuse button,
+                    // so an Esc pressed by habit (the one that brought the keyboard back, say) never
+                    // refuses a host.
+                    FieldEvent::Cancel if this.prompt.as_ref().is_some_and(Prompt::is_host_key) => {
+                    }
+                    FieldEvent::Cancel => this.cancel_prompt(cx),
+                    FieldEvent::Changed => {
+                        if let Some(p) = this.prompt.as_mut() {
+                            p.note = None;
                         }
-                    },
-                ),
+                    }
+                }),
             );
             fields.push(f);
         }
@@ -1604,7 +1693,7 @@ impl SshView {
         cx.notify();
     }
 
-    fn submit_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.prompt.as_mut() else {
             return;
         };
@@ -1700,7 +1789,7 @@ impl SshView {
         cx.notify();
     }
 
-    fn on_msg(&mut self, m: UiMsg, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
         match m {
             UiMsg::Progress(p) => {
                 match p {
@@ -1743,7 +1832,7 @@ impl SshView {
                 }
                 cx.notify();
             }
-            UiMsg::Prompt(req) => self.make_prompt(req, window, cx),
+            UiMsg::Prompt(req) => self.make_prompt(req, cx),
             UiMsg::X11Ask(ask) => {
                 self.x11_waiting = false;
                 self.log_ours("Waiting for your answer about trusted X11 forwarding...");
@@ -1774,27 +1863,23 @@ impl SshView {
                         settings, theme, title, connected, carry, cols, rows, cx,
                     )
                 });
-                self._term_sub = Some(cx.subscribe_in(
-                    &view,
-                    window,
-                    |this, _v, ev, _window, cx| match ev {
-                        ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
-                        ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
-                        ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
-                        ViewEvent::PasteRequested { text, hidden } => {
-                            cx.emit(SshEvent::PasteRequested {
-                                text: text.clone(),
-                                hidden: *hidden,
-                            })
-                        }
-                        ViewEvent::Notice(n) => {
-                            crate::ui::display::push_notice(&mut this.notices, n);
-                            cx.notify();
-                        }
-                        ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
-                        ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
-                    },
-                ));
+                self._term_sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
+                    ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
+                    ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
+                    ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
+                    ViewEvent::PasteRequested { text, hidden } => {
+                        cx.emit(SshEvent::PasteRequested {
+                            text: text.clone(),
+                            hidden: *hidden,
+                        })
+                    }
+                    ViewEvent::Notice(n) => {
+                        crate::ui::display::push_notice(&mut this.notices, n);
+                        cx.notify();
+                    }
+                    ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                    ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
+                }));
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {
@@ -1882,7 +1967,7 @@ impl SshView {
                 cx.notify();
             }
             UiMsg::FilesConnected(Err(e), _) => {
-                self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), window, cx)
+                self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), cx)
             }
             UiMsg::Lost(why) => {
                 // The banner already says "connection lost".
@@ -3156,7 +3241,10 @@ fn shared_id(i: usize) -> gpui::SharedString {
 }
 
 impl Render for SshView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bound_window != Some(window.window_handle().window_id()) {
+            self.rebind_window_subs(window, cx);
+        }
         if self.down() && self.gate.is_none() {
             // The banner comes up now: the quiet rule counts from here.
             self.gate = Some(disconnect::LetterGate::new(std::time::Instant::now()));
