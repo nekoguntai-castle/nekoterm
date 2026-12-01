@@ -11,13 +11,17 @@ use crate::settings_ui::SettingsDialog;
 use gpui::{AppContext, Context, FocusHandle, Window};
 
 /// Whether `kind` may open right now given whether the store services are ready.
-pub fn can_open(kind: &DialogKind, services_ready: bool) -> bool {
+pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> bool {
+    if temporary && matches!(kind, DialogKind::Sync) {
+        return false;
+    }
     let needs_store = matches!(
         kind,
         DialogKind::Editor(_)
             | DialogKind::Settings(_)
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
+            | DialogKind::Sync
             | DialogKind::Unlock { .. }
     );
     !needs_store || services_ready
@@ -31,7 +35,7 @@ pub fn open(
     cx: &mut Context<Root>,
 ) {
     // Dialogs read and write the store: without it only confirmations make sense.
-    if !can_open(&kind, root.services_ready()) {
+    if !can_open(&kind, root.services_ready(), root.is_temporary_session(cx)) {
         return;
     }
     match kind {
@@ -67,6 +71,17 @@ pub fn open(
             root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
             root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
                 d.update(cx, |d, cx| d.vault_unlocked(cx))
+            }));
+        }
+        DialogKind::Sync => {
+            let d = cx.new(|cx| crate::sync_ui::SyncDialog::new(window, cx));
+            root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            let d2 = d.clone();
+            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.vault_unlocked(cx))
+            }));
+            root.on_lock_for_top(std::rc::Rc::new(move |cx| {
+                d2.update(cx, |d, cx| d.vault_locked(cx))
             }));
         }
         DialogKind::Unlock { reason } => {
@@ -120,15 +135,20 @@ mod tests {
     fn store_backed_dialogs_require_ready_services() {
         assert!(!can_open(
             &DialogKind::Settings(SettingsSection::General),
+            false,
             false
         ));
         assert!(can_open(
             &DialogKind::Settings(SettingsSection::General),
-            true
+            true,
+            false
         ));
-        assert!(!can_open(&DialogKind::SecretsManager, false));
-        assert!(!can_open(&DialogKind::ImportExport, false));
-        assert!(can_open(&DialogKind::About, false));
-        assert!(can_open(&DialogKind::Shortcuts, false));
+        assert!(!can_open(&DialogKind::SecretsManager, false, false));
+        assert!(!can_open(&DialogKind::ImportExport, false, false));
+        assert!(!can_open(&DialogKind::Sync, false, false));
+        assert!(can_open(&DialogKind::Sync, true, false));
+        assert!(!can_open(&DialogKind::Sync, true, true));
+        assert!(can_open(&DialogKind::About, false, false));
+        assert!(can_open(&DialogKind::Shortcuts, false, false));
     }
 }

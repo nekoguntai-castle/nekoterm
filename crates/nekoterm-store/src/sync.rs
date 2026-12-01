@@ -1,0 +1,4606 @@
+//! Local-first encrypted file sync (`nekoterm-sync-v1`).
+//!
+//! Designed for folder-based sync (OneDrive, iCloud Drive, Dropbox, Syncthing, or a Git repo).
+//! Reuses [`crate::exchange::ExportDoc`] and [`crate::crypto`] (Argon2id + XChaCha20-Poly1305)
+//! with header metadata bound as AEAD associated data, three-way baseline-aware diff & conflict
+//! detection, bounded atomic file I/O, and optimistic concurrency checks.
+//!
+//! Security invariants:
+//! * Plaintext secrets NEVER touch disk, logs, errors, `Debug` output, or `sync-state.json`.
+//! * Machine-local settings (`secret_backend`, `default_shell`, `session_log`, `ui.bg_image`,
+//!   `ui.confirmed_bindings`, `ui.sync_path`, `ui.sync_auto_check`, etc.) never leave the machine.
+//! * Imported/pulled quick commands stay unreviewed (`reviewed = false`) until reviewed locally.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::binding::SecretRead;
+use crate::bookmarks::{
+    get_group_raw, get_raw, groups_to_detach, insert_group_raw, insert_raw, list_bookmarks_on,
+    list_groups_on, update_group_raw, update_raw_with_stored,
+};
+use crate::crypto::{self, KdfParams};
+use crate::error::{Error, Result};
+use crate::exchange::{
+    copy_name, copy_profile_name, decrypt_secrets, encrypt_secrets, restore_external_secrets,
+    scrub_bookmark, scrub_map, unbind_changed_destination, ExportDoc, ImportReport, Imported, Plan,
+    FORMAT as EXPORT_FORMAT, FORMAT_VERSION as EXPORT_FORMAT_VERSION,
+};
+use crate::lease::LockToken;
+use crate::model::{Bookmark, Group, JumpHost, Session};
+use crate::profiles::{self, Profile};
+use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
+use crate::secrets::{
+    describe_destination, describe_session_destination, secret_keys_for_bookmark, BackendKind,
+    BackendState, SecretKey, SecretStore, SecretString,
+};
+use crate::settings::{is_exchanged, AppSettings};
+use crate::settings_registry::{self as registry, Scope};
+use crate::store::{restrict_dir, Store};
+use crate::sync_fs::{self, BoundedReadError};
+use crate::theme::{builtin_theme, insert_theme, list_user_themes_on, Theme};
+use crate::util::{new_id, now_ms, valid_id};
+
+pub const SYNC_FORMAT: &str = "nekoterm-sync-v1";
+pub const SYNC_FORMAT_VERSION: u32 = 1;
+pub const MAX_SYNC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const SYNC_STATE_FILE: &str = "sync-state.json";
+
+/// Reserved `SecretKey` owner/slot for optionally remembering the sync passphrase in `SecretStore`.
+pub const SYNC_SECRET_OWNER: &str = "meta:sync";
+pub const SYNC_PASSPHRASE_SLOT_PREFIX: &str = "passphrase.";
+
+/// Per-profile key for optionally remembering the sync passphrase in `SecretStore`.
+pub fn sync_passphrase_key(profile_id: &str) -> SecretKey {
+    SecretKey::new(
+        SYNC_SECRET_OWNER,
+        format!("{SYNC_PASSPHRASE_SLOT_PREFIX}{profile_id}"),
+    )
+}
+
+const SYNC_VERIFIER: &[u8] = b"nekoterm-sync-verifier-v1";
+const SYNC_VERIFIER_AAD: &[u8] = b"nekoterm-sync-verifier";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Typed sync errors. Never contains passphrases, secrets, or quick-command text.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("sync file path must not be empty")]
+    EmptyPath,
+    #[error("that path is the NekoTerm database itself; choose another file")]
+    LiveDatabase,
+    #[error("sync file does not exist yet")]
+    RemoteNotFound,
+    #[error("sync file exceeds the 16 MiB size limit")]
+    FileTooLarge,
+    #[error("{0}")]
+    InvalidFile(String),
+    #[error("wrong sync passphrase")]
+    WrongPassphrase,
+    #[error("sync file failed authentication (corrupted or tampered)")]
+    Tampered,
+    #[error(
+        "the sync file changed on disk while you were reviewing changes; reload and review again"
+    )]
+    RemoteChangedDuringReview,
+    #[error("local data changed while you were reviewing sync changes; reload and review again")]
+    LocalChangedDuringReview,
+    #[error("sync passphrase must not be empty")]
+    EmptyPassphrase,
+    #[error(transparent)]
+    Store(#[from] Error),
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted envelope & header metadata
+// ---------------------------------------------------------------------------
+
+/// Versioned encrypted sync file (`nekoterm-sync-v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncEnvelope {
+    pub format: String,
+    pub format_version: u32,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub device_id: String,
+    pub kdf: KdfParams,
+    pub salt: String,
+    pub verifier_nonce: String,
+    pub verifier_ct: String,
+    pub nonce: String,
+    pub payload_ct: String,
+}
+
+/// Non-secret metadata read from a sync file without decrypting its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncHeader {
+    pub format_version: u32,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub device_id: String,
+}
+
+/// File stamp for optimistic concurrency detection before atomic write-and-rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteStamp {
+    pub len: u64,
+    pub modified_ms: Option<i128>,
+    pub sha256: [u8; 32],
+}
+
+fn envelope_aad(
+    format: &str,
+    format_version: u32,
+    revision: u64,
+    updated_at_ms: i64,
+    device_id: &str,
+    kdf: KdfParams,
+    salt_b64: &str,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(96 + format.len() + device_id.len() + salt_b64.len());
+    aad.extend_from_slice(b"nekoterm-sync-envelope-v1");
+    for part in [format.as_bytes(), device_id.as_bytes(), salt_b64.as_bytes()] {
+        aad.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        aad.extend_from_slice(part);
+    }
+    aad.extend_from_slice(&format_version.to_le_bytes());
+    aad.extend_from_slice(&revision.to_le_bytes());
+    aad.extend_from_slice(&updated_at_ms.to_le_bytes());
+    aad.extend_from_slice(&kdf.m_kib.to_le_bytes());
+    aad.extend_from_slice(&kdf.t.to_le_bytes());
+    aad.extend_from_slice(&kdf.p.to_le_bytes());
+    aad
+}
+
+fn seal_envelope(
+    doc: &ExportDoc,
+    revision: u64,
+    updated_at_ms: i64,
+    device_id: &str,
+    passphrase: &str,
+    kdf: KdfParams,
+) -> std::result::Result<SyncEnvelope, SyncError> {
+    if passphrase.is_empty() {
+        return Err(SyncError::EmptyPassphrase);
+    }
+    let salt = crypto::new_salt()?;
+    let salt_b64 = B64.encode(salt);
+    let key = crypto::derive_key(passphrase, &salt, kdf)?;
+    let (vn, vc) = crypto::seal(&key, SYNC_VERIFIER_AAD, SYNC_VERIFIER)?;
+    let payload_json = Zeroizing::new(serde_json::to_vec(doc).map_err(Error::from)?);
+    let aad = envelope_aad(
+        SYNC_FORMAT,
+        SYNC_FORMAT_VERSION,
+        revision,
+        updated_at_ms,
+        device_id,
+        kdf,
+        &salt_b64,
+    );
+    let (nonce, payload_ct) = crypto::seal(&key, &aad, &payload_json)?;
+    Ok(SyncEnvelope {
+        format: SYNC_FORMAT.into(),
+        format_version: SYNC_FORMAT_VERSION,
+        revision,
+        updated_at_ms,
+        device_id: device_id.into(),
+        kdf,
+        salt: salt_b64,
+        verifier_nonce: B64.encode(vn),
+        verifier_ct: B64.encode(vc),
+        nonce: B64.encode(nonce),
+        payload_ct: B64.encode(payload_ct),
+    })
+}
+
+fn parse_envelope(bytes: &[u8]) -> std::result::Result<SyncEnvelope, SyncError> {
+    let env: SyncEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| SyncError::InvalidFile(format!("not a NekoTerm sync file: {e}")))?;
+    if env.format != SYNC_FORMAT {
+        return Err(SyncError::InvalidFile(format!(
+            "unsupported sync format {:?}",
+            env.format
+        )));
+    }
+    if env.format_version == 0 || env.format_version > SYNC_FORMAT_VERSION {
+        return Err(SyncError::InvalidFile(format!(
+            "sync format version {} is newer than this build supports ({SYNC_FORMAT_VERSION})",
+            env.format_version
+        )));
+    }
+    env.kdf.validate()?;
+    Ok(env)
+}
+
+fn open_envelope(
+    env: &SyncEnvelope,
+    passphrase: &str,
+) -> std::result::Result<ExportDoc, SyncError> {
+    if passphrase.is_empty() {
+        return Err(SyncError::EmptyPassphrase);
+    }
+    let dec = |s: &str| {
+        B64.decode(s)
+            .map_err(|_| SyncError::InvalidFile("sync file has invalid base64 encoding".into()))
+    };
+    let salt = dec(&env.salt)?;
+    let key = crypto::derive_key(passphrase, &salt, env.kdf)?;
+    let vn = dec(&env.verifier_nonce)?;
+    let vc = dec(&env.verifier_ct)?;
+    match crypto::open(&key, SYNC_VERIFIER_AAD, &vn, &vc) {
+        Ok(p) if p.as_slice() == SYNC_VERIFIER => {}
+        _ => return Err(SyncError::WrongPassphrase),
+    }
+    let nonce = dec(&env.nonce)?;
+    let ct = dec(&env.payload_ct)?;
+    let aad = envelope_aad(
+        &env.format,
+        env.format_version,
+        env.revision,
+        env.updated_at_ms,
+        &env.device_id,
+        env.kdf,
+        &env.salt,
+    );
+    let plain = crypto::open(&key, &aad, &nonce, &ct).map_err(|_| SyncError::Tampered)?;
+    let doc: ExportDoc = serde_json::from_slice(&plain)
+        .map_err(|e| SyncError::InvalidFile(format!("invalid sync payload: {e}")))?;
+    if doc.format != EXPORT_FORMAT {
+        return Err(SyncError::InvalidFile(format!(
+            "sync payload format {:?} is not {EXPORT_FORMAT:?}",
+            doc.format
+        )));
+    }
+    if doc.version > EXPORT_FORMAT_VERSION {
+        return Err(SyncError::InvalidFile(format!(
+            "sync payload version {} is newer than this build understands ({EXPORT_FORMAT_VERSION})",
+            doc.version
+        )));
+    }
+    Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Safe bounded file I/O
+// ---------------------------------------------------------------------------
+
+/// Read `path` up to [`MAX_SYNC_FILE_BYTES`], rejecting symlinks, directories, and special files.
+pub fn read_sync_file_bounded(
+    path: &Path,
+) -> std::result::Result<(Vec<u8>, RemoteStamp), SyncError> {
+    let (buf, meta) =
+        sync_fs::read_regular_bounded(path, MAX_SYNC_FILE_BYTES).map_err(|e| match e {
+            BoundedReadError::NotFound => SyncError::RemoteNotFound,
+            BoundedReadError::NotRegular(msg) => SyncError::InvalidFile(msg),
+            BoundedReadError::TooLarge => SyncError::FileTooLarge,
+            BoundedReadError::Io(io) => SyncError::Store(Error::io(path, io)),
+        })?;
+    let sha256: [u8; 32] = Sha256::digest(&buf).into();
+    Ok((
+        buf,
+        RemoteStamp {
+            len: meta.len,
+            modified_ms: meta.modified_ms,
+            sha256,
+        },
+    ))
+}
+
+/// Read only the non-secret header and file stamp of a sync file (no decryption, no passphrase).
+pub fn inspect_sync_header(
+    path: &Path,
+) -> std::result::Result<(SyncHeader, RemoteStamp), SyncError> {
+    let (bytes, stamp) = read_sync_file_bounded(path)?;
+    let env = parse_envelope(&bytes)?;
+    Ok((
+        SyncHeader {
+            format_version: env.format_version,
+            revision: env.revision,
+            updated_at_ms: env.updated_at_ms,
+            device_id: env.device_id,
+        },
+        stamp,
+    ))
+}
+
+/// True when `path` points to the live SQLite database or one of its WAL/SHM/journal side files.
+pub fn is_live_database(path: &Path, db: &Path) -> bool {
+    let target = sync_fs::resolved_path(path);
+    let db_resolved = sync_fs::resolved_path(db);
+    let mut candidates = vec![db_resolved.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = db_resolved.as_os_str().to_os_string();
+        name.push(suffix);
+        candidates.push(PathBuf::from(name));
+    }
+    candidates
+        .iter()
+        .any(|c| sync_fs::path_matches(c, &target) || sync_fs::same_file(c, &target))
+}
+
+fn check_remote_stamp(
+    path: &Path,
+    expected: Option<&RemoteStamp>,
+) -> std::result::Result<(), SyncError> {
+    match expected {
+        None => match sync_fs::open_regular_nofollow(path) {
+            Err(BoundedReadError::NotFound) => Ok(()),
+            Ok(_) | Err(BoundedReadError::NotRegular(_)) | Err(BoundedReadError::TooLarge) => {
+                Err(SyncError::RemoteChangedDuringReview)
+            }
+            Err(BoundedReadError::Io(e)) => Err(SyncError::Store(Error::io(path, e))),
+        },
+        Some(exp) => match read_sync_file_bounded(path) {
+            Ok((_, now)) if &now == exp => Ok(()),
+            Ok(_) | Err(SyncError::RemoteNotFound) => Err(SyncError::RemoteChangedDuringReview),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Machine-local sync baseline (`sync-state.json`)
+// ---------------------------------------------------------------------------
+
+/// Per-entity content hashes from the last completed sync (NO secrets, NO plaintext content).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBaseline {
+    #[serde(default)]
+    pub groups: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bookmarks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub themes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub quick_commands: BTreeMap<String, String>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+/// Non-secret machine-local sync state persisted in `<data_dir>/sync-state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncState {
+    pub format_version: u32,
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_path: Option<String>,
+    pub last_synced_revision: u64,
+    pub last_synced_hash: String,
+    pub last_synced_at_ms: i64,
+    #[serde(default)]
+    pub baseline: SyncBaseline,
+}
+
+impl SyncState {
+    fn new_fresh() -> Self {
+        Self {
+            format_version: SYNC_FORMAT_VERSION,
+            device_id: new_id(),
+            sync_path: None,
+            last_synced_revision: 0,
+            last_synced_hash: String::new(),
+            last_synced_at_ms: 0,
+            baseline: SyncBaseline::default(),
+        }
+    }
+}
+
+/// Lightweight status summary for Settings UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub device_id: String,
+    pub sync_path: Option<String>,
+    pub last_synced_revision: u64,
+    pub last_synced_at_ms: i64,
+}
+
+fn state_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(SYNC_STATE_FILE)
+}
+
+pub fn load_sync_state(state_dir: &Path) -> Result<Option<SyncState>> {
+    let p = state_file_path(state_dir);
+    let (bytes, _) = match sync_fs::read_regular_bounded(&p, MAX_SYNC_FILE_BYTES) {
+        Ok(x) => x,
+        Err(BoundedReadError::NotFound) => return Ok(None),
+        Err(BoundedReadError::NotRegular(_)) => {
+            return Err(Error::Invalid(
+                "sync-state.json must be a regular file".into(),
+            ));
+        }
+        Err(BoundedReadError::TooLarge) => {
+            return Err(Error::Invalid("sync-state.json exceeds size cap".into()));
+        }
+        Err(BoundedReadError::Io(e)) => return Err(Error::io(&p, e)),
+    };
+    let st: SyncState = serde_json::from_slice(&bytes)?;
+    Ok(Some(st))
+}
+
+pub fn load_sync_status(state_dir: &Path) -> Option<SyncStatus> {
+    let st = load_sync_state(state_dir).ok().flatten()?;
+    Some(SyncStatus {
+        device_id: st.device_id,
+        sync_path: st.sync_path,
+        last_synced_revision: st.last_synced_revision,
+        last_synced_at_ms: st.last_synced_at_ms,
+    })
+}
+
+fn save_sync_state(state_dir: &Path, state: &SyncState) -> Result<()> {
+    std::fs::create_dir_all(state_dir).map_err(|e| Error::io(state_dir, e))?;
+    restrict_dir(state_dir);
+    let p = state_file_path(state_dir);
+    let bytes = serde_json::to_vec_pretty(state)?;
+    sync_fs::write_atomic_private(&p, &bytes)
+}
+
+/// Clear baseline & last-synced metadata while keeping the machine's random `device_id`.
+pub fn clear_sync_state(state_dir: &Path) -> Result<()> {
+    let prev = load_sync_state(state_dir).ok().flatten();
+    let fresh = SyncState {
+        device_id: prev.map_or_else(new_id, |s| s.device_id),
+        ..SyncState::new_fresh()
+    };
+    save_sync_state(state_dir, &fresh)
+}
+
+/// Information returned when the remote sync file has a newer revision than our last sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUpdateNotice {
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub sha256: [u8; 32],
+}
+
+fn same_sync_path(saved: Option<&str>, current: &Path) -> bool {
+    let Some(saved) = saved else {
+        return false;
+    };
+    let norm = sync_fs::resolved_path(current);
+    sync_fs::path_matches(Path::new(saved), &norm)
+}
+
+/// Non-intrusive header check used by `ui.sync_auto_check`: inspects only the envelope header.
+/// Returns `Some(notice)` when the remote revision is newer than `last_synced_revision` for this path.
+pub fn check_remote_update(
+    sync_path: &Path,
+    state_dir: &Path,
+) -> std::result::Result<Option<RemoteUpdateNotice>, SyncError> {
+    if sync_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let (header, stamp) = match inspect_sync_header(sync_path) {
+        Ok(x) => x,
+        Err(SyncError::RemoteNotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let state = load_sync_state(state_dir)?.unwrap_or_else(SyncState::new_fresh);
+    let known_rev = if same_sync_path(state.sync_path.as_deref(), sync_path) {
+        state.last_synced_revision
+    } else {
+        0
+    };
+    if header.revision > known_rev {
+        Ok(Some(RemoteUpdateNotice {
+            revision: header.revision,
+            updated_at_ms: header.updated_at_ms,
+            sha256: stamp.sha256,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical content hashing for 3-way diff
+// ---------------------------------------------------------------------------
+
+fn hash_canonical<T: Serialize>(tag: &[u8], value: &T) -> String {
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(b"\0");
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        h.update(&bytes);
+    }
+    hex_digest(h.finalize().into())
+}
+
+fn hex_digest(bytes: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn hash_group(g: &Group) -> String {
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        id: &'a str,
+        parent_id: &'a Option<String>,
+        name: &'a str,
+        color: &'a Option<String>,
+        sort_order: i64,
+        extra: &'a Map<String, Value>,
+    }
+    hash_canonical(
+        b"group-v1",
+        &Canon {
+            id: &g.id,
+            parent_id: &g.parent_id,
+            name: &g.name,
+            color: &g.color,
+            sort_order: g.sort_order,
+            extra: &g.extra,
+        },
+    )
+}
+
+fn normalize_bookmark_for_sync(b: &Bookmark) -> Bookmark {
+    let mut out = b.clone();
+    if let Some(l) = out.log.as_mut() {
+        if l.log_input == Some(true) {
+            l.log_input = None;
+        }
+        if l.is_empty() && l.extra.is_empty() {
+            out.log = None;
+        }
+    }
+    out
+}
+
+fn hash_bookmark(b: &Bookmark) -> String {
+    let norm = normalize_bookmark_for_sync(b);
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        id: &'a str,
+        title: &'a str,
+        group_id: &'a Option<String>,
+        color: &'a Option<String>,
+        tags: &'a [String],
+        sort_order: i64,
+        description: &'a str,
+        profile_id: &'a Option<String>,
+        overrides: &'a Map<String, Value>,
+        log: &'a Option<crate::model::LogOverrides>,
+        session: &'a crate::model::Session,
+        extra: &'a Map<String, Value>,
+    }
+    hash_canonical(
+        b"bookmark-v1",
+        &Canon {
+            id: &norm.id,
+            title: &norm.title,
+            group_id: &norm.group_id,
+            color: &norm.color,
+            tags: &norm.tags,
+            sort_order: norm.sort_order,
+            description: &norm.description,
+            profile_id: &norm.profile_id,
+            overrides: &norm.overrides,
+            log: &norm.log,
+            session: &norm.session,
+            extra: &norm.extra,
+        },
+    )
+}
+
+fn hash_profile(p: &Profile) -> String {
+    let mut values = p.values.clone();
+    profiles::strip_local_paths(&mut values);
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        id: &'a str,
+        name: &'a str,
+        values: &'a Map<String, Value>,
+    }
+    hash_canonical(
+        b"profile-v1",
+        &Canon {
+            id: &p.id,
+            name: &p.name,
+            values: &values,
+        },
+    )
+}
+
+fn hash_theme(t: &Theme) -> String {
+    hash_canonical(b"theme-v1", t)
+}
+
+fn hash_quick_command(q: &QuickCommand) -> String {
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        id: &'a str,
+        name: &'a str,
+        text: &'a str,
+        enter: bool,
+        description: &'a str,
+    }
+    hash_canonical(
+        b"quick-command-v1",
+        &Canon {
+            id: &q.id,
+            name: &q.name,
+            text: &q.text,
+            enter: q.enter,
+            description: &q.description,
+        },
+    )
+}
+
+fn same_setting_json(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Normalize exchanged settings so default values are omitted and numeric types match `AppSettings`.
+fn normalized_exchanged_settings(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut filtered = Map::new();
+    for (k, v) in raw {
+        if is_exchanged(k) {
+            filtered.insert(k.clone(), v.clone());
+        }
+    }
+    let typed = AppSettings::from_map(filtered.clone());
+    let typed_map = serde_json::to_value(&typed)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut out = Map::new();
+    for (k, v) in filtered {
+        let Some(info) = registry::find(&k) else {
+            continue;
+        };
+        let norm_val = if registry::is_extra_key(&k) {
+            v
+        } else {
+            typed_map.get(&k).cloned().unwrap_or(v)
+        };
+        if !same_setting_json(&norm_val, &info.default.effective_json()) {
+            out.insert(k, norm_val);
+        }
+    }
+    out
+}
+
+fn hash_setting(key: &str, value: &Value) -> String {
+    hash_canonical(b"setting-v1", &(key, value))
+}
+
+fn compute_baseline(doc: &ExportDoc) -> SyncBaseline {
+    let mut b = SyncBaseline::default();
+    for g in &doc.groups {
+        b.groups.insert(g.id.clone(), hash_group(g));
+    }
+    for bm in &doc.bookmarks {
+        b.bookmarks.insert(bm.id.clone(), hash_bookmark(bm));
+    }
+    for p in &doc.profiles {
+        b.profiles.insert(p.id.clone(), hash_profile(p));
+    }
+    for t in &doc.themes {
+        if !t.is_builtin() && builtin_theme(&t.id).is_none() {
+            b.themes.insert(t.id.clone(), hash_theme(t));
+        }
+    }
+    for q in &doc.quick_commands {
+        b.quick_commands.insert(q.id.clone(), hash_quick_command(q));
+    }
+    for (k, v) in normalized_exchanged_settings(&doc.settings) {
+        b.settings.insert(k.clone(), hash_setting(&k, &v));
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Diff & Conflict Plan
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SyncEntityKind {
+    Group,
+    Bookmark,
+    Profile,
+    Theme,
+    QuickCommand,
+    Setting,
+}
+
+impl SyncEntityKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncEntityKind::Group => "group",
+            SyncEntityKind::Bookmark => "bookmark",
+            SyncEntityKind::Profile => "profile",
+            SyncEntityKind::Theme => "theme",
+            SyncEntityKind::QuickCommand => "quick command",
+            SyncEntityKind::Setting => "setting",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictChoice {
+    KeepLocal,
+    KeepRemote,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncAction {
+    PushToRemote {
+        kind: SyncEntityKind,
+        id: String,
+        label: String,
+    },
+    PullToLocal {
+        kind: SyncEntityKind,
+        id: String,
+        label: String,
+    },
+    DeleteLocal {
+        kind: SyncEntityKind,
+        id: String,
+        label: String,
+    },
+    DeleteRemote {
+        kind: SyncEntityKind,
+        id: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncConflict {
+    pub kind: SyncEntityKind,
+    pub id: String,
+    pub label: String,
+    pub local_summary: String,
+    pub remote_summary: String,
+    pub local_exists: bool,
+    pub remote_exists: bool,
+    pub resolution: ConflictChoice,
+}
+
+impl SyncConflict {
+    /// Cloning avoids data loss for bookmarks, profiles, quick commands, and themes when both sides
+    /// exist; settings and groups use `KeepLocal` / `KeepRemote`.
+    pub fn supports_keep_both(&self) -> bool {
+        self.local_exists
+            && self.remote_exists
+            && matches!(
+                self.kind,
+                SyncEntityKind::Bookmark
+                    | SyncEntityKind::Profile
+                    | SyncEntityKind::QuickCommand
+                    | SyncEntityKind::Theme
+            )
+    }
+}
+
+pub struct SyncOptions<'a> {
+    pub sync_path: &'a Path,
+    pub state_dir: &'a Path,
+    pub passphrase: &'a str,
+    pub include_secrets: bool,
+    pub secret_store: Option<&'a dyn SecretStore>,
+    pub kdf: KdfParams,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPlan {
+    pub sync_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub device_id: String,
+    pub include_secrets: bool,
+    pub remote_had_secrets: bool,
+    pub remote_header: Option<SyncHeader>,
+    pub expected_remote: Option<RemoteStamp>,
+    pub baseline_revision: u64,
+    pub next_revision: u64,
+    pub actions: Vec<SyncAction>,
+    pub conflicts: Vec<SyncConflict>,
+    pub risk_warnings: Vec<String>,
+    local_doc: ExportDoc,
+    remote_doc: Option<ExportDoc>,
+    local_hashes: SyncBaseline,
+    secrets_to_push: BTreeSet<SecretKey>,
+    secrets_to_pull: BTreeSet<SecretKey>,
+    local_secret_digest: Option<[u8; 32]>,
+    secret_cmp_nonce: [u8; 32],
+    kdf: KdfParams,
+}
+
+impl SyncPlan {
+    pub fn push_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| matches!(a, SyncAction::PushToRemote { .. }))
+            .count()
+    }
+    pub fn pull_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| matches!(a, SyncAction::PullToLocal { .. }))
+            .count()
+    }
+    pub fn delete_local_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| matches!(a, SyncAction::DeleteLocal { .. }))
+            .count()
+    }
+    pub fn delete_remote_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| matches!(a, SyncAction::DeleteRemote { .. }))
+            .count()
+    }
+    pub fn conflict_count(&self) -> usize {
+        self.conflicts.len()
+    }
+    pub fn secrets_push_count(&self) -> usize {
+        self.secrets_to_push.len()
+    }
+    pub fn secrets_pull_count(&self) -> usize {
+        self.secrets_to_pull.len()
+    }
+    pub fn has_changes(&self) -> bool {
+        !self.actions.is_empty()
+            || !self.conflicts.is_empty()
+            || self.remote_doc.is_none()
+            || !self.secrets_to_push.is_empty()
+            || !self.secrets_to_pull.is_empty()
+    }
+    pub fn is_dangerous(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DeleteLocal { .. }))
+            || self
+                .conflicts
+                .iter()
+                .any(|c| c.local_exists && c.resolution == ConflictChoice::KeepRemote)
+            || !self.risk_warnings.is_empty()
+    }
+    pub fn set_conflict_resolution(&mut self, idx: usize, choice: ConflictChoice) {
+        if let Some(c) = self.conflicts.get_mut(idx) {
+            if choice == ConflictChoice::KeepBoth && !c.supports_keep_both() {
+                return;
+            }
+            c.resolution = choice;
+            self.risk_warnings = compute_risk_warnings(
+                &self.local_doc,
+                self.remote_doc.as_ref(),
+                &self.actions,
+                &self.conflicts,
+            );
+        }
+    }
+    pub fn set_all_conflicts(&mut self, choice: ConflictChoice) {
+        for c in &mut self.conflicts {
+            if choice == ConflictChoice::KeepBoth && !c.supports_keep_both() {
+                continue;
+            }
+            c.resolution = choice;
+        }
+        self.risk_warnings = compute_risk_warnings(
+            &self.local_doc,
+            self.remote_doc.as_ref(),
+            &self.actions,
+            &self.conflicts,
+        );
+    }
+    pub fn keybindings_after(&self) -> Option<BTreeMap<String, String>> {
+        let kb_changed = self.actions.iter().any(|a| {
+            matches!(
+                a,
+                SyncAction::PullToLocal {
+                    kind: SyncEntityKind::Setting,
+                    id,
+                    ..
+                } | SyncAction::DeleteLocal {
+                    kind: SyncEntityKind::Setting,
+                    id,
+                    ..
+                } if id == "keybindings"
+            )
+        }) || self.conflicts.iter().any(|c| {
+            c.kind == SyncEntityKind::Setting
+                && c.id == "keybindings"
+                && c.resolution == ConflictChoice::KeepRemote
+        });
+        if !kb_changed {
+            return None;
+        }
+        let remote_kb = self
+            .remote_doc
+            .as_ref()
+            .and_then(|d| d.settings.get("keybindings"))
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .unwrap_or_default();
+        Some(remote_kb)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub revision: u64,
+    pub pushed: usize,
+    pub pulled: usize,
+    pub deleted_local: usize,
+    pub deleted_remote: usize,
+    pub conflicts_resolved: usize,
+    pub duplicated: usize,
+    pub secrets_imported: usize,
+    pub secrets_exported: usize,
+    pub quick_unreviewed: usize,
+    pub remote_written: bool,
+    pub warnings: Vec<String>,
+}
+
+fn summarize_bookmark(b: &Bookmark) -> String {
+    let dest = crate::secrets::describe_session_destination(&b.session);
+    if dest.is_empty() {
+        format!("{} ({})", b.title, b.session.kind_str())
+    } else {
+        format!("{} ({}, {})", b.title, b.session.kind_str(), dest)
+    }
+}
+
+fn summarize_quick_command(q: &QuickCommand) -> String {
+    // Never include quick command text in summaries/logs/debug.
+    format!(
+        "{} ({} chars, enter: {})",
+        q.name,
+        q.text.chars().count(),
+        if q.enter { "yes" } else { "no" }
+    )
+}
+
+fn summarize_setting(key: &str, val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return "default (removed)".into();
+    };
+    if key == "keybindings" {
+        let n = v.as_object().map_or(0, |m| m.len());
+        return format!("{n} custom shortcut(s)");
+    }
+    if key == crate::env_label::SETTING_KEY {
+        let n = v.as_array().map_or(0, |a| a.len());
+        return format!("{n} custom label(s)");
+    }
+    match v {
+        Value::Bool(b) => if *b { "on" } else { "off" }.into(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => v.to_string(),
+    }
+}
+
+fn setting_label(key: &str) -> String {
+    registry::find(key).map_or_else(|| key.to_string(), |i| i.title.to_string())
+}
+
+#[derive(Default)]
+struct DiffOut {
+    actions: Vec<SyncAction>,
+    conflicts: Vec<SyncConflict>,
+}
+
+fn classify_kind(
+    kind: SyncEntityKind,
+    base: &BTreeMap<String, String>,
+    local_hashes: &BTreeMap<String, String>,
+    remote_hashes: &BTreeMap<String, String>,
+    label_of: &dyn Fn(&str, bool) -> String,
+    summary_of: &dyn Fn(&str, bool) -> String,
+    out: &mut DiffOut,
+) {
+    let actions = &mut out.actions;
+    let conflicts = &mut out.conflicts;
+    let mut all_ids = BTreeSet::new();
+    all_ids.extend(base.keys().cloned());
+    all_ids.extend(local_hashes.keys().cloned());
+    all_ids.extend(remote_hashes.keys().cloned());
+
+    for id in all_ids {
+        let bh = base.get(&id);
+        let lh = local_hashes.get(&id);
+        let rh = remote_hashes.get(&id);
+        match (bh, lh, rh) {
+            (None, Some(_), None) => {
+                actions.push(SyncAction::PushToRemote {
+                    kind,
+                    label: label_of(&id, true),
+                    id,
+                });
+            }
+            (None, None, Some(_)) => {
+                actions.push(SyncAction::PullToLocal {
+                    kind,
+                    label: label_of(&id, false),
+                    id,
+                });
+            }
+            (None, Some(l), Some(r)) => {
+                if l != r {
+                    conflicts.push(SyncConflict {
+                        kind,
+                        label: label_of(&id, true),
+                        local_summary: summary_of(&id, true),
+                        remote_summary: summary_of(&id, false),
+                        local_exists: true,
+                        remote_exists: true,
+                        resolution: ConflictChoice::KeepLocal,
+                        id,
+                    });
+                }
+            }
+            (Some(b), Some(l), Some(r)) => {
+                if l == r {
+                    // Already equal on both sides.
+                } else if l == b {
+                    actions.push(SyncAction::PullToLocal {
+                        kind,
+                        label: label_of(&id, false),
+                        id,
+                    });
+                } else if r == b {
+                    actions.push(SyncAction::PushToRemote {
+                        kind,
+                        label: label_of(&id, true),
+                        id,
+                    });
+                } else {
+                    conflicts.push(SyncConflict {
+                        kind,
+                        label: label_of(&id, true),
+                        local_summary: summary_of(&id, true),
+                        remote_summary: summary_of(&id, false),
+                        local_exists: true,
+                        remote_exists: true,
+                        resolution: ConflictChoice::KeepLocal,
+                        id,
+                    });
+                }
+            }
+            (Some(b), None, Some(r)) => {
+                if r == b {
+                    actions.push(SyncAction::DeleteRemote {
+                        kind,
+                        label: label_of(&id, false),
+                        id,
+                    });
+                } else {
+                    conflicts.push(SyncConflict {
+                        kind,
+                        label: label_of(&id, false),
+                        local_summary: "deleted locally".into(),
+                        remote_summary: summary_of(&id, false),
+                        local_exists: false,
+                        remote_exists: true,
+                        resolution: ConflictChoice::KeepRemote,
+                        id,
+                    });
+                }
+            }
+            (Some(b), Some(l), None) => {
+                if l == b {
+                    actions.push(SyncAction::DeleteLocal {
+                        kind,
+                        label: label_of(&id, true),
+                        id,
+                    });
+                } else {
+                    conflicts.push(SyncConflict {
+                        kind,
+                        label: label_of(&id, true),
+                        local_summary: summary_of(&id, true),
+                        remote_summary: "deleted remotely".into(),
+                        local_exists: true,
+                        remote_exists: false,
+                        resolution: ConflictChoice::KeepLocal,
+                        id,
+                    });
+                }
+            }
+            (Some(_), None, None) | (None, None, None) => {}
+        }
+    }
+}
+
+fn check_secret_store_ready(store: &dyn SecretStore) -> std::result::Result<(), SyncError> {
+    match store.state()? {
+        BackendState::Ready => Ok(()),
+        BackendState::Locked => Err(SyncError::Store(Error::VaultLocked)),
+        BackendState::NotInitialised => Err(SyncError::Store(Error::VaultNotInitialised)),
+    }
+}
+
+fn export_doc_on(tx: &Connection) -> Result<ExportDoc> {
+    let mut doc = ExportDoc::empty();
+    doc.groups = list_groups_on(tx)?;
+    doc.bookmarks = list_bookmarks_on(tx)?;
+    doc.themes = list_user_themes_on(tx)?;
+    doc.quick_commands = quick_commands::list_raw(tx)?;
+    doc.profiles = profiles::list_raw(tx)?;
+    for p in &mut doc.profiles {
+        profiles::strip_local_paths(&mut p.values);
+    }
+    doc.settings = crate::settings::settings_map_on(tx)?;
+    doc.settings.retain(|k, _| is_exchanged(k));
+    Ok(doc)
+}
+
+fn hash_secret_in_mem(nonce: &[u8; 32], key: &SecretKey, val: &SecretString) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"nekoterm-sync-sec-cmp-v1\0");
+    h.update(nonce);
+    h.update(key.owner.as_bytes());
+    h.update(b"\0");
+    h.update(key.slot.as_bytes());
+    h.update(b"\0");
+    h.update(val.expose().as_bytes());
+    h.finalize().into()
+}
+
+fn compute_local_secret_digest(
+    store: &Store,
+    sec: &dyn SecretStore,
+    bookmarks: &[Bookmark],
+    nonce: &[u8; 32],
+) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"nekoterm-sync-local-sec-digest-v1\0");
+    h.update(nonce);
+    let mut sorted: Vec<&Bookmark> = bookmarks.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    for b in sorted {
+        for key in secret_keys_for_bookmark(b) {
+            h.update(key.owner.as_bytes());
+            h.update(b"\0");
+            h.update(key.slot.as_bytes());
+            h.update(b"\0");
+            match store.read_secret(sec, &key, Some(b))? {
+                SecretRead::Value(v) => {
+                    h.update(b"V");
+                    let d = hash_secret_in_mem(nonce, &key, &v);
+                    h.update(d);
+                }
+                SecretRead::Absent => h.update(b"A"),
+                SecretRead::Unbound => h.update(b"U"),
+                SecretRead::Unrecorded => h.update(b"R"),
+            }
+        }
+    }
+    Ok(h.finalize().into())
+}
+
+fn compute_risk_warnings(
+    local_doc: &ExportDoc,
+    remote_doc: Option<&ExportDoc>,
+    actions: &[SyncAction],
+    conflicts: &[SyncConflict],
+) -> Vec<String> {
+    let Some(remote) = remote_doc else {
+        return Vec::new();
+    };
+    let lb: HashMap<&str, &Bookmark> = local_doc
+        .bookmarks
+        .iter()
+        .map(|b| (b.id.as_str(), b))
+        .collect();
+    let rb: HashMap<&str, &Bookmark> = remote
+        .bookmarks
+        .iter()
+        .map(|b| (b.id.as_str(), b))
+        .collect();
+
+    let mut incoming: Vec<(&str, bool)> = Vec::new();
+    for a in actions {
+        if let SyncAction::PullToLocal {
+            kind: SyncEntityKind::Bookmark,
+            id,
+            ..
+        } = a
+        {
+            incoming.push((id.as_str(), false));
+        }
+    }
+    for c in conflicts {
+        if c.kind == SyncEntityKind::Bookmark && c.remote_exists {
+            match c.resolution {
+                ConflictChoice::KeepRemote => incoming.push((c.id.as_str(), false)),
+                ConflictChoice::KeepBoth => incoming.push((c.id.as_str(), true)),
+                ConflictChoice::KeepLocal => {}
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (id, is_copy) in incoming {
+        let Some(remote_bm) = rb.get(id).copied() else {
+            continue;
+        };
+        for what in remote_bm.risks() {
+            warnings.push(format!("{:?} will use a {}", remote_bm.title, what.label()));
+        }
+        if !is_copy {
+            if let Some(local_bm) = lb.get(id).copied() {
+                let (mut od, mut nd) = (
+                    describe_session_destination(&local_bm.session),
+                    describe_session_destination(&remote_bm.session),
+                );
+                let (ok, nk) = (local_bm.session.kind_str(), remote_bm.session.kind_str());
+                if ok != nk {
+                    od = format!("{ok} {od}");
+                    nd = format!("{nk} {nd}");
+                }
+                if !od.eq_ignore_ascii_case(&nd) {
+                    warnings.push(format!(
+                        "{:?} will point to {nd} instead of {od}",
+                        remote_bm.title
+                    ));
+                }
+                if let (Session::Ssh(o), Session::Ssh(n)) = (&local_bm.session, &remote_bm.session)
+                {
+                    for j in &o.jump_chain {
+                        let JumpHost::Inline(oh) = j else { continue };
+                        let nh = n.jump_chain.iter().find_map(|x| match x {
+                            JumpHost::Inline(h) if h.id == oh.id => Some(h),
+                            _ => None,
+                        });
+                        if let Some(nh) = nh {
+                            let od = describe_destination(&oh.host, oh.port, &oh.username);
+                            let nd = describe_destination(&nh.host, nh.port, &nh.username);
+                            if !od.eq_ignore_ascii_case(&nd) {
+                                warnings.push(format!(
+                                    "{:?} will point to jump host {nd} instead of jump host {od}",
+                                    remote_bm.title
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings
+}
+
+/// Decrypt remote sync file (if it exists) and compute a 3-way diff & conflict preview plan.
+pub fn prepare_sync(
+    store: &Store,
+    opts: &SyncOptions<'_>,
+) -> std::result::Result<SyncPlan, SyncError> {
+    if opts.sync_path.as_os_str().is_empty() {
+        return Err(SyncError::EmptyPath);
+    }
+    if let Some(db) = store.path() {
+        if is_live_database(opts.sync_path, db) {
+            return Err(SyncError::LiveDatabase);
+        }
+    }
+    if opts.passphrase.is_empty() {
+        return Err(SyncError::EmptyPassphrase);
+    }
+    let lock_tok = opts.include_secrets.then(|| store.lock_token());
+    if opts.include_secrets {
+        if let Some(sec) = opts.secret_store {
+            check_secret_store_ready(sec)?;
+        } else {
+            return Err(SyncError::Store(Error::VaultLocked));
+        }
+    }
+
+    let state = load_sync_state(opts.state_dir)?.unwrap_or_else(SyncState::new_fresh);
+    let same_path = same_sync_path(state.sync_path.as_deref(), opts.sync_path);
+    let base = if same_path {
+        state.baseline.clone()
+    } else {
+        SyncBaseline::default()
+    };
+    let baseline_revision = if same_path {
+        state.last_synced_revision
+    } else {
+        0
+    };
+
+    let cmp_nonce: [u8; 32] = crate::util::random_bytes::<32>()?;
+    let mut remote_secret_hashes: HashMap<(String, String), ([u8; 32], Option<String>)> =
+        HashMap::new();
+
+    let (remote_header, expected_remote, remote_doc) = match read_sync_file_bounded(opts.sync_path)
+    {
+        Ok((bytes, stamp)) => {
+            let env = parse_envelope(&bytes)?;
+            let header = SyncHeader {
+                format_version: env.format_version,
+                revision: env.revision,
+                updated_at_ms: env.updated_at_ms,
+                device_id: env.device_id.clone(),
+            };
+            let doc = open_envelope(&env, opts.passphrase)?;
+            if opts.include_secrets {
+                if let Some(enc) = &doc.secrets {
+                    let decrypted = decrypt_secrets(enc, opts.passphrase)?;
+                    for (k, v, dest) in decrypted {
+                        let h = hash_secret_in_mem(&cmp_nonce, &k, &v);
+                        remote_secret_hashes.insert((k.owner, k.slot), (h, dest));
+                    }
+                }
+            }
+            (Some(header), Some(stamp), Some(doc))
+        }
+        Err(SyncError::RemoteNotFound) => (None, None, None),
+        Err(e) => return Err(e),
+    };
+
+    let local_doc = store.with_read_tx(|tx| export_doc_on(tx))?;
+    let local_hashes = compute_baseline(&local_doc);
+    let remote_hashes = remote_doc
+        .as_ref()
+        .map(compute_baseline)
+        .unwrap_or_default();
+
+    let mut diff = DiffOut::default();
+
+    // Groups
+    let lg: HashMap<&str, &Group> = local_doc
+        .groups
+        .iter()
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let rg: HashMap<&str, &Group> = remote_doc
+        .as_ref()
+        .map(|d| d.groups.iter().map(|g| (g.id.as_str(), g)).collect())
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::Group,
+        &base.groups,
+        &local_hashes.groups,
+        &remote_hashes.groups,
+        &|id, is_local| {
+            let g = if is_local {
+                lg.get(id).or_else(|| rg.get(id))
+            } else {
+                rg.get(id).or_else(|| lg.get(id))
+            };
+            g.map_or_else(|| id.to_string(), |g| g.name.clone())
+        },
+        &|id, is_local| {
+            let map = if is_local { &lg } else { &rg };
+            map.get(id).map_or_else(
+                || "deleted".to_string(),
+                |g| format!("folder \"{}\"", g.name),
+            )
+        },
+        &mut diff,
+    );
+
+    // Profiles
+    let lp: HashMap<&str, &Profile> = local_doc
+        .profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let rp: HashMap<&str, &Profile> = remote_doc
+        .as_ref()
+        .map(|d| d.profiles.iter().map(|p| (p.id.as_str(), p)).collect())
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::Profile,
+        &base.profiles,
+        &local_hashes.profiles,
+        &remote_hashes.profiles,
+        &|id, is_local| {
+            let p = if is_local {
+                lp.get(id).or_else(|| rp.get(id))
+            } else {
+                rp.get(id).or_else(|| lp.get(id))
+            };
+            p.map_or_else(|| id.to_string(), |p| p.name.clone())
+        },
+        &|id, is_local| {
+            let map = if is_local { &lp } else { &rp };
+            map.get(id).map_or_else(
+                || "deleted".to_string(),
+                |p| format!("{} ({} setting(s))", p.name, p.values.len()),
+            )
+        },
+        &mut diff,
+    );
+
+    // Bookmarks
+    let lb: HashMap<&str, &Bookmark> = local_doc
+        .bookmarks
+        .iter()
+        .map(|b| (b.id.as_str(), b))
+        .collect();
+    let rb: HashMap<&str, &Bookmark> = remote_doc
+        .as_ref()
+        .map(|d| d.bookmarks.iter().map(|b| (b.id.as_str(), b)).collect())
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::Bookmark,
+        &base.bookmarks,
+        &local_hashes.bookmarks,
+        &remote_hashes.bookmarks,
+        &|id, is_local| {
+            let b = if is_local {
+                lb.get(id).or_else(|| rb.get(id))
+            } else {
+                rb.get(id).or_else(|| lb.get(id))
+            };
+            b.map_or_else(|| id.to_string(), |b| b.title.clone())
+        },
+        &|id, is_local| {
+            let map = if is_local { &lb } else { &rb };
+            map.get(id)
+                .map_or_else(|| "deleted".to_string(), |b| summarize_bookmark(b))
+        },
+        &mut diff,
+    );
+
+    // Themes
+    let lt: HashMap<&str, &Theme> = local_doc
+        .themes
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let rt: HashMap<&str, &Theme> = remote_doc
+        .as_ref()
+        .map(|d| d.themes.iter().map(|t| (t.id.as_str(), t)).collect())
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::Theme,
+        &base.themes,
+        &local_hashes.themes,
+        &remote_hashes.themes,
+        &|id, is_local| {
+            let t = if is_local {
+                lt.get(id).or_else(|| rt.get(id))
+            } else {
+                rt.get(id).or_else(|| lt.get(id))
+            };
+            t.map_or_else(|| id.to_string(), |t| t.name.clone())
+        },
+        &|id, is_local| {
+            let map = if is_local { &lt } else { &rt };
+            map.get(id).map_or_else(
+                || "deleted".to_string(),
+                |t| format!("{} ({:?})", t.name, t.appearance),
+            )
+        },
+        &mut diff,
+    );
+
+    // Quick commands
+    let lq: HashMap<&str, &QuickCommand> = local_doc
+        .quick_commands
+        .iter()
+        .map(|q| (q.id.as_str(), q))
+        .collect();
+    let rq: HashMap<&str, &QuickCommand> = remote_doc
+        .as_ref()
+        .map(|d| {
+            d.quick_commands
+                .iter()
+                .map(|q| (q.id.as_str(), q))
+                .collect()
+        })
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::QuickCommand,
+        &base.quick_commands,
+        &local_hashes.quick_commands,
+        &remote_hashes.quick_commands,
+        &|id, is_local| {
+            let q = if is_local {
+                lq.get(id).or_else(|| rq.get(id))
+            } else {
+                rq.get(id).or_else(|| lq.get(id))
+            };
+            q.map_or_else(|| id.to_string(), |q| q.name.clone())
+        },
+        &|id, is_local| {
+            let map = if is_local { &lq } else { &rq };
+            map.get(id)
+                .map_or_else(|| "deleted".to_string(), |q| summarize_quick_command(q))
+        },
+        &mut diff,
+    );
+
+    // Settings
+    let ls = normalized_exchanged_settings(&local_doc.settings);
+    let rs = remote_doc
+        .as_ref()
+        .map(|d| normalized_exchanged_settings(&d.settings))
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::Setting,
+        &base.settings,
+        &local_hashes.settings,
+        &remote_hashes.settings,
+        &|id, _| setting_label(id),
+        &|id, is_local| {
+            let map = if is_local { &ls } else { &rs };
+            summarize_setting(id, map.get(id))
+        },
+        &mut diff,
+    );
+
+    // Compare secrets in memory for unchanged/kept bookmarks when include_secrets == true.
+    let mut secrets_to_push = BTreeSet::new();
+    let mut secrets_to_pull = BTreeSet::new();
+    let mut local_secret_digest = None;
+    if opts.include_secrets {
+        let sec = opts
+            .secret_store
+            .ok_or(SyncError::Store(Error::VaultLocked))?;
+        local_secret_digest = Some(compute_local_secret_digest(
+            store,
+            sec,
+            &local_doc.bookmarks,
+            &cmp_nonce,
+        )?);
+
+        let bm_diff_ids: HashSet<String> = diff
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::PushToRemote {
+                    kind: SyncEntityKind::Bookmark,
+                    id,
+                    ..
+                }
+                | SyncAction::PullToLocal {
+                    kind: SyncEntityKind::Bookmark,
+                    id,
+                    ..
+                }
+                | SyncAction::DeleteLocal {
+                    kind: SyncEntityKind::Bookmark,
+                    id,
+                    ..
+                }
+                | SyncAction::DeleteRemote {
+                    kind: SyncEntityKind::Bookmark,
+                    id,
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .chain(
+                diff.conflicts
+                    .iter()
+                    .filter(|c| c.kind == SyncEntityKind::Bookmark)
+                    .map(|c| c.id.clone()),
+            )
+            .collect();
+
+        let remote_rev = remote_header.as_ref().map_or(0, |h| h.revision);
+        for b in &local_doc.bookmarks {
+            let in_diff = bm_diff_ids.contains(b.id.as_str());
+            let has_remote_bm = rb.contains_key(b.id.as_str());
+            if in_diff && !has_remote_bm {
+                continue;
+            }
+            let mut bookmark_sec_conflict = false;
+            for key in secret_keys_for_bookmark(b) {
+                let local_read = store.read_secret(sec, &key, Some(b))?;
+                let valid_remote = remote_secret_hashes
+                    .get(&(key.owner.clone(), key.slot.clone()))
+                    .filter(
+                        |(_, file_dest)| match crate::binding::binding_for(b, &key) {
+                            Some(want) => file_dest.as_deref() == Some(want.as_str()),
+                            None => true,
+                        },
+                    );
+                match (local_read, valid_remote) {
+                    (SecretRead::Value(_), None) if !in_diff => {
+                        secrets_to_push.insert(key);
+                    }
+                    (SecretRead::Absent, Some(_)) if !in_diff => {
+                        secrets_to_pull.insert(key);
+                    }
+                    (SecretRead::Value(lv), Some((rh, _))) if !in_diff => {
+                        let lh = hash_secret_in_mem(&cmp_nonce, &key, &lv);
+                        if &lh != rh {
+                            if baseline_revision > 0 && remote_rev == baseline_revision {
+                                secrets_to_push.insert(key);
+                            } else if baseline_revision > 0 && remote_rev > baseline_revision {
+                                secrets_to_pull.insert(key);
+                            } else {
+                                bookmark_sec_conflict = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if bookmark_sec_conflict && !in_diff {
+                diff.conflicts.push(SyncConflict {
+                    kind: SyncEntityKind::Bookmark,
+                    id: b.id.clone(),
+                    label: b.title.clone(),
+                    local_summary: format!("{} (saved password differs)", summarize_bookmark(b)),
+                    remote_summary: format!("{} (saved password differs)", summarize_bookmark(b)),
+                    local_exists: true,
+                    remote_exists: true,
+                    resolution: ConflictChoice::KeepLocal,
+                });
+            }
+        }
+        if !lock_tok.as_ref().is_some_and(LockToken::is_current) {
+            return Err(SyncError::Store(Error::VaultLocked));
+        }
+    }
+
+    let actions = diff.actions;
+    let conflicts = diff.conflicts;
+    let risk_warnings =
+        compute_risk_warnings(&local_doc, remote_doc.as_ref(), &actions, &conflicts);
+
+    let remote_had_secrets = remote_doc.as_ref().is_some_and(|d| d.secrets.is_some());
+    let next_revision = baseline_revision
+        .max(remote_header.as_ref().map_or(0, |h| h.revision))
+        .saturating_add(1);
+
+    Ok(SyncPlan {
+        sync_path: opts.sync_path.to_path_buf(),
+        state_dir: opts.state_dir.to_path_buf(),
+        device_id: state.device_id,
+        include_secrets: opts.include_secrets,
+        remote_had_secrets,
+        remote_header,
+        expected_remote,
+        baseline_revision,
+        next_revision,
+        actions,
+        conflicts,
+        risk_warnings,
+        local_doc,
+        remote_doc,
+        local_hashes,
+        secrets_to_push,
+        secrets_to_pull,
+        local_secret_digest,
+        secret_cmp_nonce: cmp_nonce,
+        kdf: opts.kdf,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Merge & Apply
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    KeepLocal,
+    TakeRemote,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone)]
+enum BookmarkOrigin {
+    Local,
+    Remote { orig_id: String },
+    CopyFromRemote { orig_id: String },
+}
+
+struct MergedModel {
+    groups: Vec<Group>,
+    deleted_group_ids: Vec<String>,
+    remote_groups_from_remote: HashSet<String>,
+
+    profiles: Vec<Profile>,
+    deleted_profile_ids: Vec<String>,
+    profile_from_remote: HashSet<String>,
+    profile_copy_id: HashMap<String, String>,
+
+    bookmarks: Vec<Bookmark>,
+    deleted_bookmark_ids: Vec<String>,
+    bookmark_origins: HashMap<String, BookmarkOrigin>,
+
+    themes: Vec<Theme>,
+    deleted_theme_ids: Vec<String>,
+    theme_from_remote: HashSet<String>,
+
+    quick_commands: Vec<QuickCommand>,
+    deleted_quick_ids: Vec<String>,
+    quick_from_remote: HashSet<String>,
+    quick_copy_ids: HashSet<String>,
+
+    settings: Map<String, Value>,
+    deleted_setting_keys: Vec<String>,
+    setting_from_remote: HashSet<String>,
+
+    pushed_count: usize,
+    pulled_count: usize,
+    deleted_local_count: usize,
+    deleted_remote_count: usize,
+    duplicated_count: usize,
+    remote_needs_write: bool,
+    names_resolved: bool,
+}
+
+fn build_resolution_map(
+    kind: SyncEntityKind,
+    actions: &[SyncAction],
+    conflicts: &[SyncConflict],
+) -> HashMap<String, Resolution> {
+    let mut map = HashMap::new();
+    for a in actions {
+        match a {
+            SyncAction::PushToRemote { kind: k, id, .. }
+            | SyncAction::DeleteRemote { kind: k, id, .. }
+                if *k == kind =>
+            {
+                map.insert(id.clone(), Resolution::KeepLocal);
+            }
+            SyncAction::PullToLocal { kind: k, id, .. }
+            | SyncAction::DeleteLocal { kind: k, id, .. }
+                if *k == kind =>
+            {
+                map.insert(id.clone(), Resolution::TakeRemote);
+            }
+            _ => {}
+        }
+    }
+    for c in conflicts {
+        if c.kind != kind {
+            continue;
+        }
+        let r = match c.resolution {
+            ConflictChoice::KeepLocal => Resolution::KeepLocal,
+            ConflictChoice::KeepRemote => Resolution::TakeRemote,
+            ConflictChoice::KeepBoth if c.supports_keep_both() => Resolution::KeepBoth,
+            ConflictChoice::KeepBoth => Resolution::KeepLocal,
+        };
+        map.insert(c.id.clone(), r);
+    }
+    map
+}
+
+fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedModel {
+    let mut m = MergedModel {
+        groups: Vec::new(),
+        deleted_group_ids: Vec::new(),
+        remote_groups_from_remote: HashSet::new(),
+        profiles: Vec::new(),
+        deleted_profile_ids: Vec::new(),
+        profile_from_remote: HashSet::new(),
+        profile_copy_id: HashMap::new(),
+        bookmarks: Vec::new(),
+        deleted_bookmark_ids: Vec::new(),
+        bookmark_origins: HashMap::new(),
+        themes: Vec::new(),
+        deleted_theme_ids: Vec::new(),
+        theme_from_remote: HashSet::new(),
+        quick_commands: Vec::new(),
+        deleted_quick_ids: Vec::new(),
+        quick_from_remote: HashSet::new(),
+        quick_copy_ids: HashSet::new(),
+        settings: Map::new(),
+        deleted_setting_keys: Vec::new(),
+        setting_from_remote: HashSet::new(),
+        pushed_count: plan.push_count(),
+        pulled_count: plan.pull_count(),
+        deleted_local_count: plan.delete_local_count(),
+        deleted_remote_count: plan.delete_remote_count(),
+        duplicated_count: 0,
+        remote_needs_write: plan.remote_doc.is_none()
+            || plan.push_count() > 0
+            || plan.delete_remote_count() > 0
+            || !plan.secrets_to_push.is_empty()
+            || plan.conflicts.iter().any(|c| {
+                matches!(
+                    c.resolution,
+                    ConflictChoice::KeepLocal | ConflictChoice::KeepBoth
+                )
+            }),
+        names_resolved: false,
+    };
+
+    // Also tally conflict resolutions into pulled/pushed/deleted/duplicated counts.
+    for c in &plan.conflicts {
+        match c.resolution {
+            ConflictChoice::KeepLocal => {
+                if c.local_exists {
+                    m.pushed_count += 1;
+                } else {
+                    m.deleted_remote_count += 1;
+                }
+            }
+            ConflictChoice::KeepRemote => {
+                if c.remote_exists {
+                    m.pulled_count += 1;
+                } else {
+                    m.deleted_local_count += 1;
+                }
+            }
+            ConflictChoice::KeepBoth if c.supports_keep_both() => {
+                m.duplicated_count += 1;
+                m.pushed_count += 1;
+                m.pulled_count += 1;
+            }
+            ConflictChoice::KeepBoth => {
+                if c.local_exists {
+                    m.pushed_count += 1;
+                } else {
+                    m.deleted_remote_count += 1;
+                }
+            }
+        }
+    }
+
+    let remote = plan.remote_doc.as_ref();
+
+    // ---- Groups
+    let g_res = build_resolution_map(SyncEntityKind::Group, &plan.actions, &plan.conflicts);
+    let lg: HashMap<&str, &Group> = plan
+        .local_doc
+        .groups
+        .iter()
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let rg: HashMap<&str, &Group> = remote
+        .map(|d| d.groups.iter().map(|g| (g.id.as_str(), g)).collect())
+        .unwrap_or_default();
+    let mut g_ids = BTreeSet::new();
+    g_ids.extend(lg.keys().copied());
+    g_ids.extend(rg.keys().copied());
+    for id in g_ids {
+        match g_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal | Resolution::KeepBoth => {
+                if let Some(g) = lg.get(id) {
+                    m.groups.push((*g).clone());
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(g) = rg.get(id) {
+                    let mut ng = (*g).clone();
+                    if !valid_id(&ng.id) {
+                        warnings.push(format!("group {:?} skipped: invalid id", ng.name));
+                        continue;
+                    }
+                    scrub_map(&mut ng.extra, &format!("group {:?}", ng.name), "", warnings);
+                    crate::env_label::sanitize_extra(
+                        &mut ng.extra,
+                        &format!("group {:?}", ng.name),
+                        warnings,
+                    );
+                    m.remote_groups_from_remote.insert(ng.id.clone());
+                    m.groups.push(ng);
+                } else if lg.contains_key(id) {
+                    m.deleted_group_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    // Fix dangling parents or cycles among merged groups.
+    let valid_gids: HashSet<String> = m.groups.iter().map(|g| g.id.clone()).collect();
+    for g in &mut m.groups {
+        if let Some(p) = &g.parent_id {
+            if p == &g.id || !valid_gids.contains(p) {
+                g.parent_id = None;
+            }
+        }
+    }
+    let detach: HashSet<String> = groups_to_detach(&m.groups).into_iter().collect();
+    for g in &mut m.groups {
+        if detach.contains(&g.id) {
+            g.parent_id = None;
+        }
+    }
+
+    // ---- Profiles
+    let p_res = build_resolution_map(SyncEntityKind::Profile, &plan.actions, &plan.conflicts);
+    let lp: HashMap<&str, &Profile> = plan
+        .local_doc
+        .profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let rp: HashMap<&str, &Profile> = remote
+        .map(|d| d.profiles.iter().map(|p| (p.id.as_str(), p)).collect())
+        .unwrap_or_default();
+    let mut p_ids = BTreeSet::new();
+    p_ids.extend(lp.keys().copied());
+    p_ids.extend(rp.keys().copied());
+    for id in p_ids {
+        match p_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal => {
+                if let Some(p) = lp.get(id) {
+                    let mut np = (*p).clone();
+                    profiles::strip_local_paths(&mut np.values);
+                    m.profiles.push(np);
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(p) = rp.get(id) {
+                    if let Some(np) = sanitize_remote_profile(p, warnings) {
+                        m.profile_from_remote.insert(np.id.clone());
+                        m.profiles.push(np);
+                    }
+                } else if lp.contains_key(id) {
+                    m.deleted_profile_ids.push(id.to_string());
+                }
+            }
+            Resolution::KeepBoth => {
+                if let Some(local_p) = lp.get(id) {
+                    let mut np = (*local_p).clone();
+                    profiles::strip_local_paths(&mut np.values);
+                    m.profiles.push(np);
+                }
+                if let Some(remote_p) = rp.get(id) {
+                    if let Some(mut copy) = sanitize_remote_profile(remote_p, warnings) {
+                        let new_pid = new_id();
+                        m.profile_copy_id
+                            .insert(remote_p.id.clone(), new_pid.clone());
+                        copy.id = new_pid.clone();
+                        m.profile_from_remote.insert(new_pid);
+                        m.profiles.push(copy);
+                    }
+                }
+            }
+        }
+    }
+    let valid_pids: HashSet<String> = m.profiles.iter().map(|p| p.id.clone()).collect();
+
+    // ---- Bookmarks
+    let b_res = build_resolution_map(SyncEntityKind::Bookmark, &plan.actions, &plan.conflicts);
+    let lb: HashMap<&str, &Bookmark> = plan
+        .local_doc
+        .bookmarks
+        .iter()
+        .map(|b| (b.id.as_str(), b))
+        .collect();
+    let rb: HashMap<&str, &Bookmark> = remote
+        .map(|d| d.bookmarks.iter().map(|b| (b.id.as_str(), b)).collect())
+        .unwrap_or_default();
+    let mut b_ids = BTreeSet::new();
+    b_ids.extend(lb.keys().copied());
+    b_ids.extend(rb.keys().copied());
+    for id in b_ids {
+        match b_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal => {
+                if let Some(b) = lb.get(id) {
+                    let mut nb = normalize_bookmark_for_sync(b);
+                    if nb
+                        .group_id
+                        .as_ref()
+                        .is_some_and(|g| !valid_gids.contains(g))
+                    {
+                        nb.group_id = None;
+                    }
+                    if nb
+                        .profile_id
+                        .as_ref()
+                        .is_some_and(|p| !valid_pids.contains(p))
+                    {
+                        nb.profile_id = None;
+                    }
+                    m.bookmark_origins
+                        .insert(nb.id.clone(), BookmarkOrigin::Local);
+                    m.bookmarks.push(nb);
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(b) = rb.get(id) {
+                    if let Some(nb) = sanitize_remote_bookmark(
+                        b,
+                        &valid_gids,
+                        &valid_pids,
+                        &m.profile_copy_id,
+                        warnings,
+                    ) {
+                        m.bookmark_origins.insert(
+                            nb.id.clone(),
+                            BookmarkOrigin::Remote {
+                                orig_id: b.id.clone(),
+                            },
+                        );
+                        m.bookmarks.push(nb);
+                    }
+                } else if lb.contains_key(id) {
+                    m.deleted_bookmark_ids.push(id.to_string());
+                }
+            }
+            Resolution::KeepBoth => {
+                if let Some(local_b) = lb.get(id) {
+                    let mut nb = normalize_bookmark_for_sync(local_b);
+                    if nb
+                        .group_id
+                        .as_ref()
+                        .is_some_and(|g| !valid_gids.contains(g))
+                    {
+                        nb.group_id = None;
+                    }
+                    if nb
+                        .profile_id
+                        .as_ref()
+                        .is_some_and(|p| !valid_pids.contains(p))
+                    {
+                        nb.profile_id = None;
+                    }
+                    m.bookmark_origins
+                        .insert(nb.id.clone(), BookmarkOrigin::Local);
+                    m.bookmarks.push(nb);
+                }
+                if let Some(remote_b) = rb.get(id) {
+                    if let Some(mut copy) = sanitize_remote_bookmark(
+                        remote_b,
+                        &valid_gids,
+                        &valid_pids,
+                        &m.profile_copy_id,
+                        warnings,
+                    ) {
+                        copy.id = new_id();
+                        copy.last_used_at = None;
+                        copy.use_count = 0;
+                        m.bookmark_origins.insert(
+                            copy.id.clone(),
+                            BookmarkOrigin::CopyFromRemote {
+                                orig_id: remote_b.id.clone(),
+                            },
+                        );
+                        m.bookmarks.push(copy);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Themes
+    let t_res = build_resolution_map(SyncEntityKind::Theme, &plan.actions, &plan.conflicts);
+    let lt: HashMap<&str, &Theme> = plan
+        .local_doc
+        .themes
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let rt: HashMap<&str, &Theme> = remote
+        .map(|d| d.themes.iter().map(|t| (t.id.as_str(), t)).collect())
+        .unwrap_or_default();
+    let mut t_ids = BTreeSet::new();
+    t_ids.extend(lt.keys().copied());
+    t_ids.extend(rt.keys().copied());
+    for id in t_ids {
+        match t_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal => {
+                if let Some(t) = lt.get(id) {
+                    m.themes.push((*t).clone());
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(t) = rt.get(id) {
+                    if t.is_builtin() || builtin_theme(&t.id).is_some() || !valid_id(&t.id) {
+                        warnings.push(format!(
+                            "theme {:?} skipped: reserved or invalid id",
+                            t.name
+                        ));
+                        continue;
+                    }
+                    let mut nt = (*t).clone();
+                    scrub_map(&mut nt.extra, &format!("theme {:?}", nt.name), "", warnings);
+                    m.theme_from_remote.insert(nt.id.clone());
+                    m.themes.push(nt);
+                } else if lt.contains_key(id) {
+                    m.deleted_theme_ids.push(id.to_string());
+                }
+            }
+            Resolution::KeepBoth => {
+                if let Some(local_t) = lt.get(id) {
+                    m.themes.push((*local_t).clone());
+                }
+                if let Some(remote_t) = rt.get(id) {
+                    if remote_t.is_builtin() || builtin_theme(&remote_t.id).is_some() {
+                        continue;
+                    }
+                    let mut copy = (*remote_t).clone();
+                    copy.id = new_id();
+                    scrub_map(
+                        &mut copy.extra,
+                        &format!("theme {:?}", copy.name),
+                        "",
+                        warnings,
+                    );
+                    m.theme_from_remote.insert(copy.id.clone());
+                    m.themes.push(copy);
+                }
+            }
+        }
+    }
+
+    // ---- Quick commands
+    let q_res = build_resolution_map(SyncEntityKind::QuickCommand, &plan.actions, &plan.conflicts);
+    let lq: HashMap<&str, &QuickCommand> = plan
+        .local_doc
+        .quick_commands
+        .iter()
+        .map(|q| (q.id.as_str(), q))
+        .collect();
+    let rq: HashMap<&str, &QuickCommand> = remote
+        .map(|d| {
+            d.quick_commands
+                .iter()
+                .map(|q| (q.id.as_str(), q))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut q_ids = BTreeSet::new();
+    q_ids.extend(lq.keys().copied());
+    q_ids.extend(rq.keys().copied());
+    for id in q_ids {
+        match q_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal => {
+                if let Some(q) = lq.get(id) {
+                    m.quick_commands.push((*q).clone());
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(q) = rq.get(id) {
+                    if let Some(nq) = validate_remote_quick_command(q, warnings) {
+                        m.quick_from_remote.insert(nq.id.clone());
+                        m.quick_commands.push(nq);
+                    }
+                } else if lq.contains_key(id) {
+                    m.deleted_quick_ids.push(id.to_string());
+                }
+            }
+            Resolution::KeepBoth => {
+                if let Some(local_q) = lq.get(id) {
+                    m.quick_commands.push((*local_q).clone());
+                }
+                if let Some(remote_q) = rq.get(id) {
+                    if let Some(mut copy) = validate_remote_quick_command(remote_q, warnings) {
+                        copy.id = new_id();
+                        m.quick_copy_ids.insert(copy.id.clone());
+                        m.quick_from_remote.insert(copy.id.clone());
+                        m.quick_commands.push(copy);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Settings
+    let s_res = build_resolution_map(SyncEntityKind::Setting, &plan.actions, &plan.conflicts);
+    let ls = normalized_exchanged_settings(&plan.local_doc.settings);
+    let rs = remote
+        .map(|d| normalized_exchanged_settings(&d.settings))
+        .unwrap_or_default();
+    let mut s_keys = BTreeSet::new();
+    s_keys.extend(ls.keys().cloned());
+    s_keys.extend(rs.keys().cloned());
+    for k in s_keys {
+        match s_res.get(&k).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal | Resolution::KeepBoth => {
+                if let Some(v) = ls.get(&k) {
+                    m.settings.insert(k, v.clone());
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(v) = rs.get(&k) {
+                    m.setting_from_remote.insert(k.clone());
+                    m.settings.insert(k, v.clone());
+                } else if ls.contains_key(&k) {
+                    m.deleted_setting_keys.push(k);
+                }
+            }
+        }
+    }
+
+    m
+}
+
+fn sanitize_remote_profile(p: &Profile, warnings: &mut Vec<String>) -> Option<Profile> {
+    let label = format!("profile {:?}", crate::util::shown_name(&p.name));
+    if !valid_id(&p.id) {
+        warnings.push(format!("{label} skipped: invalid id"));
+        return None;
+    }
+    let name = match profiles::clean_name(&p.name) {
+        Ok(n) => n,
+        Err(e) => {
+            warnings.push(format!("{label} skipped: {e}"));
+            return None;
+        }
+    };
+    let mut values = p.values.clone();
+    scrub_map(&mut values, &label, "", warnings);
+    profiles::sanitize_layer(Scope::Profile, &mut values, &label, warnings);
+    Some(Profile {
+        id: p.id.clone(),
+        name,
+        sort_order: p.sort_order,
+        values,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+    })
+}
+
+fn sanitize_remote_bookmark(
+    b: &Bookmark,
+    valid_gids: &HashSet<String>,
+    valid_pids: &HashSet<String>,
+    profile_copy_id: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Option<Bookmark> {
+    if !valid_id(&b.id) {
+        warnings.push(format!("bookmark {:?} skipped: invalid id", b.title));
+        return None;
+    }
+    let mut nb = normalize_bookmark_for_sync(b);
+    scrub_bookmark(&mut nb, warnings);
+    crate::env_label::sanitize_extra(&mut nb.extra, &format!("bookmark {:?}", b.title), warnings);
+    profiles::sanitize_layer(
+        Scope::Connection,
+        &mut nb.overrides,
+        &format!("bookmark {:?}", b.title),
+        warnings,
+    );
+    if nb
+        .group_id
+        .as_ref()
+        .is_some_and(|g| !valid_gids.contains(g))
+    {
+        nb.group_id = None;
+    }
+    nb.profile_id = nb.profile_id.take().and_then(|p| {
+        let mapped = profile_copy_id.get(&p).cloned().unwrap_or(p);
+        valid_pids.contains(&mapped).then_some(mapped)
+    });
+    if nb.log.as_ref().is_some_and(|l| l.log_input == Some(true)) {
+        if let Some(l) = nb.log.as_mut() {
+            l.log_input = None;
+        }
+    }
+    Some(nb)
+}
+
+fn validate_remote_quick_command(
+    q: &QuickCommand,
+    warnings: &mut Vec<String>,
+) -> Option<QuickCommand> {
+    let shown = crate::util::shown_name(&q.name);
+    if !valid_id(&q.id) {
+        warnings.push(format!("quick command {shown:?} skipped: invalid id"));
+        return None;
+    }
+    let input = QuickCommandInput {
+        name: q.name.clone(),
+        text: q.text.clone(),
+        enter: q.enter,
+        description: q.description.clone(),
+    };
+    match input.validated() {
+        Ok(v) => Some(QuickCommand {
+            id: q.id.clone(),
+            name: v.name,
+            text: v.text,
+            enter: v.enter,
+            description: v.description,
+            sort_order: q.sort_order,
+            // Imported/synced quick commands NEVER arrive pre-reviewed.
+            reviewed: false,
+        }),
+        Err(e) => {
+            warnings.push(format!("quick command {shown:?} skipped: {e}"));
+            None
+        }
+    }
+}
+
+/// Apply local changes inside `tx` (either rolled back for dry-run validation, or committed).
+#[allow(clippy::too_many_arguments)]
+fn apply_local_tx(
+    tx: &Connection,
+    m: &mut MergedModel,
+    dry_run: bool,
+    accepted_secrets: &[(SecretKey, SecretString)],
+    secret_store: Option<&dyn SecretStore>,
+    mac_key: Option<&crypto::Key>,
+    warnings: &mut Vec<String>,
+    plan_acc: &mut Plan,
+    import_report: &mut ImportReport,
+) -> Result<(usize, Vec<SecretKey>, bool)> {
+    let now = now_ms();
+
+    // 1. Detach groups/bookmarks before deleting groups so RESTRICT never trips.
+    if !m.deleted_group_ids.is_empty() {
+        let mut detach_group = tx
+            .prepare_cached("UPDATE groups SET parent_id = NULL WHERE id = ?1 OR parent_id = ?1")?;
+        let mut sel_bm = tx.prepare_cached("SELECT id, data FROM bookmarks WHERE group_id = ?1")?;
+        let mut upd_bm = tx.prepare_cached(
+            "UPDATE bookmarks SET group_id = NULL, data = ?2, updated_at = ?3 WHERE id = ?1",
+        )?;
+        for gid in &m.deleted_group_ids {
+            detach_group.execute([gid])?;
+            let rows: Vec<(String, String)> = sel_bm
+                .query_map([gid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            for (bid, data) in rows {
+                if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data) {
+                    obj.remove("group_id");
+                    obj.insert("updated_at".into(), Value::from(now));
+                    upd_bm.execute(rusqlite::params![
+                        bid,
+                        serde_json::to_string(&Value::Object(obj))?,
+                        now
+                    ])?;
+                }
+            }
+        }
+    }
+
+    // 2. Delete bookmarks removed remotely (or resolved to remote delete).
+    let mut keys_to_purge: Vec<SecretKey> = Vec::new();
+    if !m.deleted_bookmark_ids.is_empty() {
+        let del_r = crate::bookmarks::delete_raw(tx, &m.deleted_bookmark_ids)?;
+        keys_to_purge.extend(del_r.secret_keys);
+    }
+
+    // 3. Delete groups.
+    if !m.deleted_group_ids.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM groups WHERE id = ?1")?;
+        for gid in &m.deleted_group_ids {
+            del.execute([gid])?;
+        }
+    }
+
+    // 4. Upsert groups pulled from remote (parents first).
+    let remote_group_ids: HashSet<&str> = m
+        .groups
+        .iter()
+        .filter(|g| m.remote_groups_from_remote.contains(&g.id))
+        .map(|g| g.id.as_str())
+        .collect();
+    let mut pending_groups: Vec<Group> = m
+        .groups
+        .iter()
+        .filter(|g| m.remote_groups_from_remote.contains(&g.id))
+        .cloned()
+        .collect();
+    let mut written_groups: HashSet<String> = HashSet::new();
+    while !pending_groups.is_empty() {
+        let before = pending_groups.len();
+        let mut next = Vec::new();
+        for mut g in pending_groups {
+            let parent_ready = match &g.parent_id {
+                None => true,
+                Some(p) => !remote_group_ids.contains(p.as_str()) || written_groups.contains(p),
+            };
+            if !parent_ready {
+                next.push(g);
+                continue;
+            }
+            if g.created_at == 0 {
+                g.created_at = now;
+            }
+            if g.updated_at == 0 {
+                g.updated_at = now;
+            }
+            if get_group_raw(tx, &g.id)?.is_some() {
+                update_group_raw(tx, &g)?;
+            } else {
+                insert_group_raw(tx, &g)?;
+            }
+            written_groups.insert(g.id.clone());
+        }
+        if next.len() == before {
+            for mut g in next {
+                g.parent_id = None;
+                if get_group_raw(tx, &g.id)?.is_some() {
+                    update_group_raw(tx, &g)?;
+                } else {
+                    insert_group_raw(tx, &g)?;
+                }
+            }
+            break;
+        }
+        pending_groups = next;
+    }
+
+    // 5. Delete profiles removed remotely.
+    for pid in &m.deleted_profile_ids {
+        if tx
+            .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
+            .execute([pid])?
+            > 0
+        {
+            let rows: Vec<(String, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, data FROM bookmarks WHERE profile_id = ?1")?;
+                let v = st
+                    .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                v
+            };
+            let mut upd = tx.prepare_cached(
+                "UPDATE bookmarks SET profile_id = NULL, data = ?2, updated_at = ?3 WHERE id = ?1",
+            )?;
+            for (bid, data) in rows {
+                if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data) {
+                    obj.remove("profile_id");
+                    obj.insert("updated_at".into(), Value::from(now));
+                    upd.execute(rusqlite::params![
+                        bid,
+                        serde_json::to_string(&Value::Object(obj))?,
+                        now
+                    ])?;
+                }
+            }
+            let stored: Option<String> = crate::theme::optional(
+                tx.prepare_cached("SELECT value FROM settings WHERE key = 'default_profile_id'")?
+                    .query_row([], |r| r.get(0)),
+            )?;
+            if stored
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| v.as_str() == Some(pid.as_str()))
+            {
+                tx.prepare_cached("DELETE FROM settings WHERE key = 'default_profile_id'")?
+                    .execute([])?;
+                plan_acc.settings_changed.push("default_profile_id".into());
+            }
+            plan_acc.profiles_changed.push(pid.clone());
+        }
+    }
+
+    // 6. Insert/update profiles pulled from remote (preserving local_path keys!).
+    for p in &mut m.profiles {
+        if !m.profile_from_remote.contains(&p.id) {
+            continue;
+        }
+        let existing = profiles::get_raw(tx, &p.id)?;
+        let mut values = p.values.clone();
+        if let Some(cur) = &existing {
+            for (k, v) in &cur.values {
+                if registry::find(k).is_some_and(|i| i.local_path) && !values.contains_key(k) {
+                    values.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut name = p.name.clone();
+        if let Some(_other) =
+            profiles::id_by_name(tx, &name, existing.as_ref().map(|e| e.id.as_str()))?
+        {
+            name = copy_profile_name(tx, &name)?;
+            p.name = name.clone();
+        }
+        if let Some(mut cur) = existing {
+            cur.name = name;
+            cur.values = values;
+            cur.sort_order = p.sort_order;
+            cur.updated_at = now;
+            profiles::update_content_raw(tx, &cur)?;
+        } else {
+            if profiles::count(tx)? >= profiles::MAX_PROFILES {
+                warnings.push(format!("profile {:?} skipped: limit reached", p.name));
+                continue;
+            }
+            profiles::insert_raw(
+                tx,
+                &Profile {
+                    id: p.id.clone(),
+                    name,
+                    sort_order: profiles::next_order_raw(tx)?,
+                    values,
+                    created_at: if p.created_at > 0 { p.created_at } else { now },
+                    updated_at: now,
+                },
+            )?;
+        }
+        plan_acc.profiles_changed.push(p.id.clone());
+    }
+
+    // 7. Update any local bookmark whose group_id or profile_id was deleted, and insert/update remote bookmarks.
+    for b in &mut m.bookmarks {
+        match m.bookmark_origins.get(&b.id) {
+            Some(BookmarkOrigin::Local) => {
+                // Ensure deleted group/profile references don't linger in SQLite.
+                if let Some(cur) = get_raw(tx, &b.id)? {
+                    if cur.group_id != b.group_id || cur.profile_id != b.profile_id {
+                        let mut updated = cur.clone();
+                        updated.group_id = b.group_id.clone();
+                        updated.profile_id = b.profile_id.clone();
+                        update_raw_with_stored(tx, &updated, Some(&cur.overrides))?;
+                    }
+                }
+            }
+            Some(BookmarkOrigin::Remote { .. }) | Some(BookmarkOrigin::CopyFromRemote { .. }) => {
+                let is_copy = matches!(
+                    m.bookmark_origins.get(&b.id),
+                    Some(BookmarkOrigin::CopyFromRemote { .. })
+                );
+                let mut nb = b.clone();
+                if nb.created_at == 0 {
+                    nb.created_at = now;
+                }
+                if nb.updated_at == 0 {
+                    nb.updated_at = now;
+                }
+                if is_copy && !m.names_resolved {
+                    nb.title = copy_name(tx, "bookmarks", "title", &nb.title)?;
+                    b.title = nb.title.clone();
+                }
+                let existing = get_raw(tx, &nb.id)?;
+                if let Some(old) = &existing {
+                    nb.created_at = old.created_at;
+                    nb.last_used_at = old.last_used_at;
+                    nb.use_count = old.use_count;
+                    update_raw_with_stored(tx, &nb, Some(&old.overrides))?;
+                    unbind_changed_destination(tx, old, &nb, plan_acc, import_report)?;
+                } else {
+                    insert_raw(tx, &nb)?;
+                }
+            }
+            None => {}
+        }
+    }
+
+    // 8. Themes
+    if !m.deleted_theme_ids.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM themes WHERE id = ?1")?;
+        for tid in &m.deleted_theme_ids {
+            del.execute([tid])?;
+        }
+    }
+    for t in &mut m.themes {
+        if !m.theme_from_remote.contains(&t.id) {
+            continue;
+        }
+        let exists = tx
+            .prepare_cached("SELECT 1 FROM themes WHERE id = ?1")?
+            .query_row([&t.id], |_| Ok(()))
+            .is_ok();
+        if !exists {
+            // Avoid colliding theme names when duplicating via KeepBoth.
+            let name_taken: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM themes WHERE name = ?1")?
+                .query_row([&t.name], |r| r.get(0))?;
+            if name_taken > 0 {
+                t.name = copy_name(tx, "themes", "name", &t.name)?;
+            }
+        }
+        insert_theme(tx, t, exists)?;
+    }
+
+    // 9. Quick commands (SECURITY INVARIANT: new/changed items MUST stay unreviewed!)
+    if !m.deleted_quick_ids.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM quick_commands WHERE id = ?1")?;
+        for qid in &m.deleted_quick_ids {
+            del.execute([qid])?;
+        }
+    }
+    let mut quick_touched = Vec::new();
+    for q in &mut m.quick_commands {
+        if !m.quick_from_remote.contains(&q.id) {
+            continue;
+        }
+        let is_copy = m.quick_copy_ids.contains(&q.id) && !m.names_resolved;
+        let input = QuickCommandInput {
+            name: if is_copy {
+                quick_commands::copy_name(tx, &q.name)?
+            } else {
+                q.name.clone()
+            },
+            text: q.text.clone(),
+            enter: q.enter,
+            description: q.description.clone(),
+        };
+        q.name = input.name.clone();
+        if let Some(_old) = quick_commands::get_raw(tx, &q.id)? {
+            quick_commands::update_raw(tx, &q.id, &input)?;
+        } else {
+            let n = QuickCommand {
+                id: q.id.clone(),
+                name: input.name,
+                text: input.text,
+                enter: input.enter,
+                description: input.description,
+                sort_order: quick_commands::next_order_raw(tx)?,
+                reviewed: false,
+            };
+            quick_commands::insert_raw(tx, &n, false)?;
+        }
+        quick_touched.push(q.id.clone());
+    }
+    let mut quick_unreviewed = 0usize;
+    for qid in &quick_touched {
+        if quick_commands::get_raw(tx, qid)?.is_some_and(|q| !q.reviewed) {
+            quick_unreviewed += 1;
+        }
+    }
+
+    // 10. Settings (ONLY exchanged portable settings!)
+    for k in &m.deleted_setting_keys {
+        if is_exchanged(k)
+            && tx
+                .prepare_cached("DELETE FROM settings WHERE key = ?1")?
+                .execute([k])?
+                > 0
+        {
+            plan_acc.settings_changed.push(k.clone());
+        }
+    }
+    if !m.setting_from_remote.is_empty() {
+        let current = crate::settings::settings_map_on(tx)?;
+        let base = AppSettings::from_map(current.clone());
+        let base_map = match serde_json::to_value(&base)? {
+            Value::Object(o) => o,
+            _ => Map::new(),
+        };
+        for k in m.setting_from_remote.iter().cloned().collect::<Vec<_>>() {
+            if !is_exchanged(&k) {
+                continue;
+            }
+            let Some(raw_val) = m.settings.get(&k).cloned() else {
+                continue;
+            };
+            let cleaned_val = if k == crate::env_label::SETTING_KEY {
+                match crate::env_label::clean_list(&raw_val, warnings) {
+                    Some(c) => c,
+                    None => {
+                        warnings.push(format!("setting {k:?} skipped: invalid label list"));
+                        continue;
+                    }
+                }
+            } else {
+                raw_val
+            };
+            let mut probe = base_map.clone();
+            probe.insert(k.clone(), cleaned_val.clone());
+            let valid = serde_json::from_value::<AppSettings>(Value::Object(probe))
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.validate());
+            if let Err(why) = valid {
+                warnings.push(format!("setting {k:?} skipped: {why}"));
+                continue;
+            }
+            tx.prepare_cached(
+                "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )?
+            .execute(rusqlite::params![k, serde_json::to_string(&cleaned_val)?, now])?;
+            m.settings.insert(k.clone(), cleaned_val);
+            plan_acc.settings_changed.push(k);
+        }
+    }
+
+    // 11. Vault secrets & destination bindings
+    let mut pinned_vault = false;
+    if !dry_run {
+        let vault = secret_store.and_then(|s| s.in_database_vault());
+        for (key, val) in accepted_secrets {
+            if let Some(vt) = vault {
+                pinned_vault |= vt.set_on(tx, key, val)?;
+            }
+            if let (Some(b), Some(mk)) = (get_raw(tx, &key.owner)?, mac_key) {
+                crate::binding::bind_on(tx, &b, key, val, mk)?;
+            }
+        }
+    }
+    keys_to_purge.extend(plan_acc.unbound.iter().cloned());
+
+    Ok((quick_unreviewed, keys_to_purge, pinned_vault))
+}
+
+fn collect_accepted_remote_secrets(
+    plan: &SyncPlan,
+    m: &MergedModel,
+    remote_secrets: &[Imported],
+    store: &Store,
+    secret_store: Option<&dyn SecretStore>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(SecretKey, SecretString, Option<String>)>> {
+    if remote_secrets.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Map original remote bookmark ID -> list of final bookmark references that receive its secrets.
+    let mut targets_by_orig: HashMap<&str, Vec<(&Bookmark, bool)>> = HashMap::new();
+    for b in &m.bookmarks {
+        match m.bookmark_origins.get(&b.id) {
+            Some(BookmarkOrigin::Remote { orig_id })
+            | Some(BookmarkOrigin::CopyFromRemote { orig_id }) => {
+                targets_by_orig
+                    .entry(orig_id.as_str())
+                    .or_default()
+                    .push((b, false));
+            }
+            Some(BookmarkOrigin::Local) => {
+                targets_by_orig
+                    .entry(b.id.as_str())
+                    .or_default()
+                    .push((b, true));
+            }
+            None => {}
+        }
+    }
+    let mut accepted = Vec::new();
+    let mut refused = 0usize;
+    for (k, v, file_dest) in remote_secrets {
+        let Some(targets) = targets_by_orig.get(k.owner.as_str()) else {
+            continue;
+        };
+        for &(b, is_local_origin) in targets {
+            let new_key = SecretKey::new(&b.id, &k.slot);
+            if !secret_keys_for_bookmark(b).contains(&new_key) {
+                continue;
+            }
+            if is_local_origin {
+                let pull_explicit = plan.secrets_to_pull.contains(&new_key);
+                let missing_locally = match secret_store {
+                    Some(sec) => {
+                        matches!(
+                            store.read_secret(sec, &new_key, Some(b))?,
+                            SecretRead::Absent
+                        )
+                    }
+                    None => false,
+                };
+                if !pull_explicit && !missing_locally {
+                    continue;
+                }
+            }
+            if let Some(want) = crate::binding::binding_for(b, &new_key) {
+                if file_dest.as_deref() != Some(want.as_str()) {
+                    refused += 1;
+                    continue;
+                }
+            }
+            accepted.push((new_key, v.clone(), file_dest.clone()));
+        }
+    }
+    if refused > 0 {
+        warnings.push(format!(
+            "{refused} secret(s) not imported: destination did not match the bookmark"
+        ));
+    }
+    Ok(accepted)
+}
+
+fn check_lock(
+    include_secrets: bool,
+    lock_tok: Option<&LockToken>,
+) -> std::result::Result<(), SyncError> {
+    if include_secrets && !lock_tok.is_some_and(LockToken::is_current) {
+        return Err(SyncError::Store(Error::VaultLocked));
+    }
+    Ok(())
+}
+
+fn check_local_unchanged(
+    store: &Store,
+    plan: &SyncPlan,
+    secret_store: Option<&dyn SecretStore>,
+) -> std::result::Result<(), SyncError> {
+    let cur_doc = store.with_read_tx(|tx| export_doc_on(tx))?;
+    if compute_baseline(&cur_doc) != plan.local_hashes {
+        return Err(SyncError::LocalChangedDuringReview);
+    }
+    if plan.include_secrets {
+        if let (Some(expected_digest), Some(sec)) = (plan.local_secret_digest, secret_store) {
+            let cur_digest = compute_local_secret_digest(
+                store,
+                sec,
+                &cur_doc.bookmarks,
+                &plan.secret_cmp_nonce,
+            )?;
+            if cur_digest != expected_digest {
+                return Err(SyncError::LocalChangedDuringReview);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply the reviewed [`SyncPlan`]:
+/// 1. Pre-check optimistic concurrency stamp on the remote file and local DB baseline.
+/// 2. Dry-run validate all local database changes (and resolve deterministic copy names).
+/// 3. Encrypt the merged remote bundle (if remote needs update) in memory, preserving remote
+///    secrets when `include_secrets == false` or local secrets are `Absent`.
+/// 4. Re-check remote file stamp, local DB baseline, and `LockToken` right before atomic remote write.
+/// 5. Write external secrets (with undo log) and commit local DB atomically.
+/// 6. Update `<data_dir>/sync-state.json` with the new baseline.
+pub fn apply_sync(
+    store: &Store,
+    plan: &SyncPlan,
+    passphrase: &str,
+    secret_store: Option<&dyn SecretStore>,
+    lock_tok: Option<LockToken>,
+) -> std::result::Result<SyncOutcome, SyncError> {
+    crate::secrets::warm_resolver();
+    if passphrase.is_empty() {
+        return Err(SyncError::EmptyPassphrase);
+    }
+    if let Some(db) = store.path() {
+        if is_live_database(&plan.sync_path, db) {
+            return Err(SyncError::LiveDatabase);
+        }
+    }
+    if plan.include_secrets {
+        check_lock(true, lock_tok.as_ref())?;
+        if let Some(sec) = secret_store {
+            check_secret_store_ready(sec)?;
+            if let Some(vt) = sec.in_database_vault() {
+                if !vt.same_store(store) {
+                    return Err(SyncError::Store(Error::Invalid(
+                        "the secret vault belongs to a different database handle".into(),
+                    )));
+                }
+            } else if sec.kind() == BackendKind::Vault {
+                return Err(SyncError::Store(Error::Invalid(
+                    "a vault must belong to this database".into(),
+                )));
+            }
+        } else {
+            return Err(SyncError::Store(Error::VaultLocked));
+        }
+    }
+
+    // 1. Pre-check remote stamp and local DB concurrency guard before doing crypto or DB work.
+    check_remote_stamp(&plan.sync_path, plan.expected_remote.as_ref())?;
+    check_local_unchanged(store, plan, secret_store)?;
+
+    let mut warnings = Vec::new();
+    let mut merged = build_merged_model(plan, &mut warnings);
+
+    let remote_secrets = match (
+        plan.include_secrets,
+        plan.remote_doc.as_ref().and_then(|d| d.secrets.as_ref()),
+    ) {
+        (true, Some(enc)) => decrypt_secrets(enc, passphrase)?,
+        _ => Vec::new(),
+    };
+    let accepted_with_dest = collect_accepted_remote_secrets(
+        plan,
+        &merged,
+        &remote_secrets,
+        store,
+        secret_store,
+        &mut warnings,
+    )?;
+    let accepted_secrets: Vec<(SecretKey, SecretString)> = accepted_with_dest
+        .iter()
+        .map(|(k, v, _)| (k.clone(), v.clone()))
+        .collect();
+
+    // 2. Dry-run validate all local SQLite writes and deterministically resolve copy/collision
+    //    names on `merged` BEFORE building `out_doc` so remote and SQLite match identically.
+    store.with_tx_rollback(|tx| {
+        let mut dry_warnings = Vec::new();
+        let mut dry_plan = Plan::default();
+        let mut dry_rep = ImportReport {
+            dry_run: true,
+            ..Default::default()
+        };
+        apply_local_tx(
+            tx,
+            &mut merged,
+            true,
+            &[],
+            None,
+            None,
+            &mut dry_warnings,
+            &mut dry_plan,
+            &mut dry_rep,
+        )?;
+        Ok(())
+    })?;
+    merged.names_resolved = true;
+
+    // 3. Prepare encrypted remote payload if remote needs to be written.
+    let now = now_ms();
+    let mut secrets_exported = 0usize;
+    let envelope_bytes: Option<Vec<u8>> = if merged.remote_needs_write {
+        let mut out_doc = ExportDoc::empty();
+        out_doc.exported_at = now;
+        out_doc.groups = merged.groups.clone();
+        out_doc.bookmarks = merged.bookmarks.clone();
+        out_doc.profiles = merged.profiles.clone();
+        for p in &mut out_doc.profiles {
+            profiles::strip_local_paths(&mut p.values);
+        }
+        out_doc.themes = merged.themes.clone();
+        out_doc.quick_commands = merged.quick_commands.clone();
+        out_doc.settings = merged.settings.clone();
+
+        if plan.include_secrets {
+            check_lock(true, lock_tok.as_ref())?;
+            if let Some(sec) = secret_store {
+                let mut export_items: Vec<Imported> = Vec::new();
+                // Index accepted remote secrets by (owner, slot) for remote/pulled/missing secrets.
+                let mut from_remote_map: HashMap<(&str, &str), (&SecretString, &Option<String>)> =
+                    HashMap::new();
+                for (k, v, d) in &accepted_with_dest {
+                    from_remote_map.insert((k.owner.as_str(), k.slot.as_str()), (v, d));
+                }
+                for b in &out_doc.bookmarks {
+                    let is_remote = matches!(
+                        merged.bookmark_origins.get(&b.id),
+                        Some(BookmarkOrigin::Remote { .. } | BookmarkOrigin::CopyFromRemote { .. })
+                    );
+                    for key in secret_keys_for_bookmark(b) {
+                        if is_remote || plan.secrets_to_pull.contains(&key) {
+                            if let Some((v, d)) = from_remote_map
+                                .get(&(key.owner.as_str(), key.slot.as_str()))
+                                .copied()
+                            {
+                                export_items.push((key, v.clone(), d.clone()));
+                            }
+                        } else {
+                            match store.read_secret(sec, &key, Some(b))? {
+                                SecretRead::Value(v) => {
+                                    let dest = crate::binding::binding_for(b, &key);
+                                    export_items.push((key, v, dest));
+                                }
+                                SecretRead::Absent => {
+                                    if let Some((v, d)) = from_remote_map
+                                        .get(&(key.owner.as_str(), key.slot.as_str()))
+                                        .copied()
+                                    {
+                                        export_items.push((key, v.clone(), d.clone()));
+                                    }
+                                }
+                                SecretRead::Unbound | SecretRead::Unrecorded => {}
+                            }
+                        }
+                    }
+                }
+                check_lock(true, lock_tok.as_ref())?;
+                secrets_exported = export_items.len();
+                out_doc.secrets = Some(encrypt_secrets(&export_items, passphrase, plan.kdf)?);
+            }
+        } else if let Some(rem_sec) = plan.remote_doc.as_ref().and_then(|d| d.secrets.as_ref()) {
+            // Preserve encrypted remote secrets for still-present bookmarks so a device with
+            // `include_secrets = false` never wipes passwords pushed by another device.
+            let present_bookmark_ids: HashSet<&str> =
+                out_doc.bookmarks.iter().map(|b| b.id.as_str()).collect();
+            let mut preserved = rem_sec.clone();
+            preserved
+                .entries
+                .retain(|e| present_bookmark_ids.contains(e.owner.as_str()));
+            if !preserved.entries.is_empty() {
+                out_doc.secrets = Some(preserved);
+            }
+        }
+        let env = seal_envelope(
+            &out_doc,
+            plan.next_revision,
+            now,
+            &plan.device_id,
+            passphrase,
+            plan.kdf,
+        )?;
+        Some(serde_json::to_vec_pretty(&env).map_err(Error::from)?)
+    } else {
+        None
+    };
+
+    // 4. Prepare mac_key for vault / bindings if accepting secrets.
+    check_lock(plan.include_secrets, lock_tok.as_ref())?;
+    let mac_key = if !accepted_secrets.is_empty() {
+        if let Some(sec) = secret_store {
+            crate::binding::binding_key(store, sec, true)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 5. Optimistic concurrency + lock + local DB checks RIGHT BEFORE atomic remote write!
+    if let Some(bytes) = &envelope_bytes {
+        check_lock(plan.include_secrets, lock_tok.as_ref())?;
+        check_remote_stamp(&plan.sync_path, plan.expected_remote.as_ref())?;
+        check_local_unchanged(store, plan, secret_store)?;
+        sync_fs::write_atomic_private(&plan.sync_path, bytes)?;
+    }
+
+    // 6. Write external keychain entries before committing SQLite (with rollback on error).
+    check_lock(plan.include_secrets, lock_tok.as_ref())?;
+    let ext_store = secret_store.filter(|s| s.in_database_vault().is_none());
+    let mut undo: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
+    if let Some(sec) = ext_store {
+        for (k, v) in &accepted_secrets {
+            match sec.get(k).and_then(|prev| {
+                sec.set(k, v)?;
+                Ok(prev)
+            }) {
+                Ok(prev) => undo.push((k.clone(), prev)),
+                Err(e) => {
+                    let _ = restore_external_secrets(sec, undo);
+                    return Err(SyncError::Store(e));
+                }
+            }
+        }
+    }
+
+    // 7. Commit local DB transaction (verifying LockToken and LocalChangedDuringReview inside tx).
+    let mut plan_acc = Plan::default();
+    let mut import_report = ImportReport::default();
+    let mut tx_sync_err: Option<SyncError> = None;
+    let tx_res = store.with_tx(|tx| {
+        if let Err(se) = check_lock(plan.include_secrets, lock_tok.as_ref()) {
+            tx_sync_err = Some(se);
+            return Err(Error::VaultLocked);
+        }
+        let cur_doc = export_doc_on(tx)?;
+        if compute_baseline(&cur_doc) != plan.local_hashes {
+            tx_sync_err = Some(SyncError::LocalChangedDuringReview);
+            return Err(Error::ImportChanged);
+        }
+        apply_local_tx(
+            tx,
+            &mut merged,
+            false,
+            &accepted_secrets,
+            secret_store,
+            mac_key.as_ref(),
+            &mut warnings,
+            &mut plan_acc,
+            &mut import_report,
+        )
+    });
+    let (quick_unreviewed, keys_to_purge, pinned_vault) = match tx_res {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(sec) = ext_store {
+                let _ = restore_external_secrets(sec, undo);
+            }
+            return Err(tx_sync_err.unwrap_or(SyncError::Store(e)));
+        }
+    };
+
+    // Purge deleted/unbound keys from external secret store, NEVER deleting newly imported
+    // replacement secrets (best-effort housekeeping).
+    let accepted_set: HashSet<&SecretKey> = accepted_secrets.iter().map(|(k, _)| k).collect();
+    let purge_filtered: Vec<SecretKey> = keys_to_purge
+        .into_iter()
+        .filter(|k| !accepted_set.contains(k))
+        .collect();
+    let any_ext_store = secret_store.filter(|s| s.in_database_vault().is_none());
+    if let Some(sec) = any_ext_store {
+        if !purge_filtered.is_empty() {
+            let _ = sec.delete_keys(&purge_filtered);
+        }
+    }
+
+    // 8. Notify store observers.
+    if !plan_acc.profiles_changed.is_empty() {
+        store.notify_profiles(&crate::profiles::ProfileChange {
+            kind: crate::profiles::ProfileChangeKind::Imported,
+            ids: plan_acc.profiles_changed,
+            default_cleared: false,
+            bookmarks_cleared: 0,
+        });
+    }
+    if !plan_acc.settings_changed.is_empty() || pinned_vault {
+        let mut keys = plan_acc.settings_changed;
+        if pinned_vault && !keys.iter().any(|k| k == "secret_backend_resolved") {
+            keys.push("secret_backend_resolved".into());
+        }
+        store.notify(&crate::settings::SettingsChange { keys });
+    }
+
+    // 9. Update machine-local sync-state.json baseline from the final local store state.
+    let final_local_doc = store.with_read_tx(|tx| export_doc_on(tx))?;
+    let final_baseline = compute_baseline(&final_local_doc);
+    let final_revision = if envelope_bytes.is_some() {
+        plan.next_revision
+    } else {
+        plan.remote_header
+            .as_ref()
+            .map_or(plan.baseline_revision, |h| h.revision)
+    };
+    let final_hash = if let Some(bytes) = &envelope_bytes {
+        hex_digest(Sha256::digest(bytes).into())
+    } else if let Some(stamp) = &plan.expected_remote {
+        hex_digest(stamp.sha256)
+    } else {
+        String::new()
+    };
+    let new_state = SyncState {
+        format_version: SYNC_FORMAT_VERSION,
+        device_id: plan.device_id.clone(),
+        sync_path: Some(
+            sync_fs::resolved_path(&plan.sync_path)
+                .to_string_lossy()
+                .to_string(),
+        ),
+        last_synced_revision: final_revision,
+        last_synced_hash: final_hash,
+        last_synced_at_ms: now,
+        baseline: final_baseline,
+    };
+    save_sync_state(&plan.state_dir, &new_state)?;
+
+    Ok(SyncOutcome {
+        revision: final_revision,
+        pushed: merged.pushed_count,
+        pulled: merged.pulled_count,
+        deleted_local: merged.deleted_local_count,
+        deleted_remote: merged.deleted_remote_count,
+        conflicts_resolved: plan.conflicts.len(),
+        duplicated: merged.duplicated_count,
+        secrets_imported: accepted_secrets.len(),
+        secrets_exported,
+        quick_unreviewed,
+        remote_written: envelope_bytes.is_some(),
+        warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Bookmark;
+    use crate::quick_commands::QuickCommandInput;
+    use crate::settings::{CursorStyle, SecretBackendChoice};
+    use crate::vault::Vault;
+
+    const WEAK: KdfParams = KdfParams::weak_for_tests();
+
+    fn open_test_store() -> Store {
+        let s = Store::open_in_memory().unwrap();
+        s.update_settings(|st| {
+            st.secret_backend = SecretBackendChoice::Vault;
+        })
+        .unwrap();
+        s
+    }
+
+    fn init_vault(s: &Store) -> Vault {
+        let v = s.vault().with_params(WEAK);
+        v.init("master-pw").unwrap();
+        v
+    }
+
+    #[test]
+    fn encrypt_decrypt_round_trip_wrong_passphrase_and_tampered_aad_rejected() {
+        let doc = ExportDoc::empty();
+        let env = seal_envelope(&doc, 3, 123_456, "dev-uuid-1", "correct-horse", WEAK).unwrap();
+        let json = serde_json::to_vec(&env).unwrap();
+        let parsed = parse_envelope(&json).unwrap();
+        let opened = open_envelope(&parsed, "correct-horse").unwrap();
+        assert_eq!(opened.format, EXPORT_FORMAT);
+
+        // Wrong passphrase must return WrongPassphrase.
+        assert!(matches!(
+            open_envelope(&parsed, "wrong-passphrase"),
+            Err(SyncError::WrongPassphrase)
+        ));
+
+        // Tampering with any header metadata (revision, updated_at_ms, device_id) must fail AEAD!
+        let mut tampered_rev = parsed.clone();
+        tampered_rev.revision += 1;
+        assert!(matches!(
+            open_envelope(&tampered_rev, "correct-horse"),
+            Err(SyncError::Tampered)
+        ));
+
+        let mut tampered_time = parsed.clone();
+        tampered_time.updated_at_ms += 1;
+        assert!(matches!(
+            open_envelope(&tampered_time, "correct-horse"),
+            Err(SyncError::Tampered)
+        ));
+
+        let mut tampered_dev = parsed.clone();
+        tampered_dev.device_id = "other-dev".into();
+        assert!(matches!(
+            open_envelope(&tampered_dev, "correct-horse"),
+            Err(SyncError::Tampered)
+        ));
+    }
+
+    #[test]
+    fn three_way_push_pull_delete_and_conflict_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("folder/nekoterm.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        // Machine A creates initial data and pushes.
+        let store_a = open_test_store();
+        let g1 = store_a.create_group("Servers", None).unwrap();
+        let mut b1 = Bookmark::ssh("Web", "web.example.com", "deploy");
+        b1.group_id = Some(g1.id.clone());
+        let b1 = store_a.create_bookmark(b1).unwrap();
+        let b2 = store_a
+            .create_bookmark(Bookmark::ssh("DB", "db.example.com", "pg"))
+            .unwrap();
+        store_a
+            .update_settings(|st| {
+                st.font_size = 16.0;
+                st.cursor_style = CursorStyle::Beam;
+                // Machine-local settings that MUST NOT sync:
+                st.default_shell = Some("/bin/fish".into());
+                st.auto_lock_minutes = 99;
+                st.session_log.directory = "/tmp/local-logs".into();
+                st.extra
+                    .insert("ui.bg_image".into(), serde_json::json!("/local/pic.png"));
+                st.extra
+                    .insert("ui.sync_path".into(), serde_json::json!("/local/sync"));
+                st.extra
+                    .insert("ui.sync_auto_check".into(), serde_json::json!(true));
+            })
+            .unwrap();
+
+        let plan_a1 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-passphrase-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_a1.push_count(), 5); // g1, b1, b2, font_size, cursor_style
+        assert_eq!(plan_a1.conflict_count(), 0);
+        let res_a1 = apply_sync(&store_a, &plan_a1, "sync-passphrase-1", None, None).unwrap();
+        assert_eq!(res_a1.revision, 1);
+        assert!(res_a1.remote_written);
+
+        // Machine B (fresh) pulls everything cleanly with 0 conflicts.
+        let store_b = open_test_store();
+        let plan_b1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-passphrase-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_b1.pull_count(), 5);
+        assert_eq!(plan_b1.conflict_count(), 0);
+        let res_b1 = apply_sync(&store_b, &plan_b1, "sync-passphrase-1", None, None).unwrap();
+        assert_eq!(res_b1.pulled, 5);
+        assert!(!res_b1.remote_written);
+
+        // Verify machine-local settings were NOT synced to Machine B!
+        let sb = store_b.settings().unwrap();
+        assert_eq!(sb.font_size, 16.0);
+        assert_eq!(sb.cursor_style, CursorStyle::Beam);
+        assert_eq!(sb.default_shell, None);
+        assert_eq!(
+            sb.auto_lock_minutes,
+            crate::settings::DEFAULT_AUTO_LOCK_MINUTES
+        );
+        assert!(sb.session_log.directory.is_empty());
+        assert!(!sb.extra.contains_key("ui.bg_image"));
+        assert!(!sb.extra.contains_key("ui.sync_path"));
+        assert!(!sb.extra.contains_key("ui.sync_auto_check"));
+
+        // Touching bookmark on Machine B (usage stats) does NOT create a diff!
+        store_b.touch_bookmark(&b1.id).unwrap();
+        let noop_plan = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-passphrase-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(!noop_plan.has_changes());
+
+        // Now diverge:
+        // - Machine A deletes b2, edits b1 title -> "Web A", adds b3
+        // - Machine B edits b1 title -> "Web B", changes font_size -> 18.0
+        store_a.delete_bookmark(&b2.id).unwrap();
+        let mut b1_a = store_a.get_bookmark(&b1.id).unwrap();
+        b1_a.title = "Web A".into();
+        store_a.update_bookmark(&b1_a).unwrap();
+        let _b3 = store_a
+            .create_bookmark(Bookmark::ssh("Cache", "cache.example.com", "ops"))
+            .unwrap();
+
+        let plan_a2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-passphrase-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_a2.push_count(), 2); // b1_a, b3
+        assert_eq!(plan_a2.delete_remote_count(), 1); // b2
+        apply_sync(&store_a, &plan_a2, "sync-passphrase-1", None, None).unwrap();
+
+        let mut b1_b = store_b.get_bookmark(&b1.id).unwrap();
+        b1_b.title = "Web B".into();
+        store_b.update_bookmark(&b1_b).unwrap();
+        store_b.update_settings(|st| st.font_size = 18.0).unwrap();
+
+        let mut plan_b2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-passphrase-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_b2.pull_count(), 1); // b3
+        assert_eq!(plan_b2.delete_local_count(), 1); // b2
+        assert_eq!(plan_b2.push_count(), 1); // font_size 18.0
+        assert_eq!(plan_b2.conflict_count(), 1); // b1 ("Web B" vs "Web A")
+        assert!(plan_b2.conflicts[0].supports_keep_both());
+
+        // Resolve conflict with KeepBoth!
+        plan_b2.set_conflict_resolution(0, ConflictChoice::KeepBoth);
+        let res_b2 = apply_sync(&store_b, &plan_b2, "sync-passphrase-1", None, None).unwrap();
+        assert_eq!(res_b2.duplicated, 1);
+
+        let all_b = store_b.list_bookmarks().unwrap();
+        let titles: Vec<&str> = all_b.iter().map(|b| b.title.as_str()).collect();
+        assert!(titles.contains(&"Web B"), "{titles:?}");
+        assert!(titles.iter().any(|t| t.starts_with("Web A")), "{titles:?}");
+        assert!(titles.contains(&"Cache"), "{titles:?}");
+        assert!(!titles.contains(&"DB"), "{titles:?}");
+    }
+
+    #[test]
+    fn optimistic_concurrency_rejects_remote_changed_during_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("shared.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        store_a
+            .create_bookmark(Bookmark::ssh("One", "one.example", "u"))
+            .unwrap();
+        let p_a = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_a, "pw-1", None, None).unwrap();
+
+        // Machine B prepares a plan while remote is at rev 1.
+        let store_b = open_test_store();
+        store_b
+            .create_bookmark(Bookmark::ssh("Two", "two.example", "u"))
+            .unwrap();
+        let plan_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+
+        // Meanwhile Machine A pushes rev 2!
+        store_a
+            .create_bookmark(Bookmark::ssh("Three", "three.example", "u"))
+            .unwrap();
+        let p_a2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw-1",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_a2, "pw-1", None, None).unwrap();
+
+        // Machine B attempts to apply its stale plan -> MUST fail with RemoteChangedDuringReview!
+        let err = apply_sync(&store_b, &plan_b, "pw-1", None, None).unwrap_err();
+        assert!(
+            matches!(err, SyncError::RemoteChangedDuringReview),
+            "got {err:?}"
+        );
+        // Machine B's local store was not modified by the rejected sync.
+        assert_eq!(store_b.list_bookmarks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bounded_file_size_and_non_regular_files_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir.nekosync");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(matches!(
+            read_sync_file_bounded(&dir),
+            Err(SyncError::InvalidFile(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("real.nekosync");
+            std::fs::write(&target, b"{}").unwrap();
+            let link = tmp.path().join("link.nekosync");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(
+                read_sync_file_bounded(&link),
+                Err(SyncError::InvalidFile(_))
+            ));
+        }
+
+        let big = tmp.path().join("big.nekosync");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_SYNC_FILE_BYTES + 1).unwrap();
+        assert!(matches!(
+            read_sync_file_bounded(&big),
+            Err(SyncError::FileTooLarge)
+        ));
+    }
+
+    #[test]
+    fn pulled_quick_commands_remain_unreviewed_and_secrets_opt_in_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("sec.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let qc = store_a
+            .create_quick_command(&QuickCommandInput {
+                name: "Restart".into(),
+                text: "sudo systemctl restart app".into(),
+                enter: true,
+                description: "Restart service".into(),
+            })
+            .unwrap();
+        assert!(qc.reviewed);
+
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Prod", "prod.example", "admin"))
+            .unwrap();
+        store_a
+            .save_secret(
+                &vault_a,
+                &SecretKey::password(&bm.id),
+                &"s3cr3t!".into(),
+                None,
+            )
+            .unwrap();
+
+        // Profile with machine-local bg_image must strip local_path when synced.
+        let mut pvals = Map::new();
+        pvals.insert("font_size".into(), serde_json::json!(15.0));
+        pvals.insert(
+            "ui.bg_image".into(),
+            serde_json::json!("/home/local/bg.png"),
+        );
+        let prof = store_a.create_profile("Work", pvals).unwrap();
+
+        // Sync without secrets first: verify secrets are NOT in the envelope payload.
+        let p_nosec = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_nosec, "sync-pw", None, None).unwrap();
+        let raw_text = std::fs::read_to_string(&sync_file).unwrap();
+        assert!(!raw_text.contains("s3cr3t!"));
+        assert!(!raw_text.contains("sudo systemctl"));
+
+        // Now sync WITH secrets.
+        let p_sec = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        let out_sec = apply_sync(
+            &store_a,
+            &p_sec,
+            "sync-pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_sec.secrets_exported, 1);
+
+        // Machine B pulls with secrets enabled.
+        let store_b = open_test_store();
+        let vault_b = init_vault(&store_b);
+        let p_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pw",
+                include_secrets: true,
+                secret_store: Some(&vault_b),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        let out_b = apply_sync(
+            &store_b,
+            &p_b,
+            "sync-pw",
+            Some(&vault_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_b.quick_unreviewed, 1);
+        assert_eq!(out_b.secrets_imported, 1);
+
+        // Pulled quick command MUST be unreviewed!
+        let pulled_qc = store_b.get_quick_command(&qc.id).unwrap();
+        assert!(
+            !pulled_qc.reviewed,
+            "synced quick command must be unreviewed"
+        );
+
+        // Pulled secret must be bound and readable.
+        match store_b
+            .read_secret(&vault_b, &SecretKey::password(&bm.id), Some(&bm))
+            .unwrap()
+        {
+            SecretRead::Value(v) => assert_eq!(v.expose(), "s3cr3t!"),
+            other => panic!("expected bound secret, got {other:?}"),
+        }
+
+        // Pulled profile must have font_size but NOT ui.bg_image!
+        let pulled_prof = store_b.get_profile(&prof.id).unwrap();
+        assert_eq!(
+            pulled_prof.values.get("font_size"),
+            Some(&serde_json::json!(15.0))
+        );
+        assert!(!pulled_prof.values.contains_key("ui.bg_image"));
+    }
+
+    #[test]
+    fn settings_conflict_uses_keep_local_or_keep_remote_only_and_check_remote_update_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("cfg.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        store_a.update_settings(|s| s.font_size = 15.0).unwrap();
+        let p_a = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_a, "pw", None, None).unwrap();
+
+        // Machine B has never synced: check_remote_update sees rev 1 > 0!
+        let update = check_remote_update(&sync_file, &dir_b).unwrap();
+        assert!(update.is_some());
+        assert_eq!(update.unwrap().revision, 1);
+
+        // Machine B set a different font_size -> conflict does not support KeepBoth.
+        let store_b = open_test_store();
+        store_b.update_settings(|s| s.font_size = 19.0).unwrap();
+        let mut p_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(p_b.conflicts.len(), 1);
+        assert_eq!(p_b.conflicts[0].kind, SyncEntityKind::Setting);
+        assert!(!p_b.conflicts[0].supports_keep_both());
+        p_b.set_conflict_resolution(0, ConflictChoice::KeepRemote);
+        apply_sync(&store_b, &p_b, "pw", None, None).unwrap();
+        assert_eq!(store_b.settings().unwrap().font_size, 15.0);
+
+        // After syncing, check_remote_update returns None.
+        assert!(check_remote_update(&sync_file, &dir_b).unwrap().is_none());
+    }
+
+    #[derive(Debug, Default)]
+    struct MockExtStore {
+        map: std::sync::Mutex<HashMap<SecretKey, String>>,
+    }
+
+    impl SecretStore for MockExtStore {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.clone(), value.expose().to_string());
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            Ok(self
+                .map
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|s| SecretString::new(s.as_str())))
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            Ok(self.map.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    #[test]
+    fn unchecked_include_secrets_never_wipes_remote_passwords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("keep-sec.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let b1 = store_a
+            .create_bookmark(Bookmark::ssh("Host1", "h1.example", "alice"))
+            .unwrap();
+        store_a
+            .save_secret(
+                &vault_a,
+                &SecretKey::password(&b1.id),
+                &"pw-one".into(),
+                None,
+            )
+            .unwrap();
+
+        let pa = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "sync-pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_a,
+            &pa,
+            "sync-pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        // Device B syncs with include_secrets = false: no-op must NOT claim changes or rewrite remote.
+        let store_b = open_test_store();
+        let pb1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_b, &pb1, "sync-pw", None, None).unwrap();
+
+        let pb_noop = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(!pb_noop.has_changes());
+        let out_noop = apply_sync(&store_b, &pb_noop, "sync-pw", None, None).unwrap();
+        assert!(!out_noop.remote_written);
+
+        // Device B adds a second bookmark and pushes with include_secrets = false -> b1's secret MUST remain intact!
+        store_b
+            .create_bookmark(Bookmark::ssh("Host2", "h2.example", "bob"))
+            .unwrap();
+        let pb2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "sync-pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(pb2.has_changes());
+        let out_b2 = apply_sync(&store_b, &pb2, "sync-pw", None, None).unwrap();
+        assert!(out_b2.remote_written);
+
+        // Verify remote still has encrypted secret for b1 by decrypting on Device C.
+        let store_c = open_test_store();
+        let vault_c = init_vault(&store_c);
+        let dir_c = tmp.path().join("state-c");
+        let pc = prepare_sync(
+            &store_c,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_c,
+                passphrase: "sync-pw",
+                include_secrets: true,
+                secret_store: Some(&vault_c),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        let out_c = apply_sync(
+            &store_c,
+            &pc,
+            "sync-pw",
+            Some(&vault_c),
+            Some(store_c.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_c.secrets_imported, 1);
+        match store_c
+            .read_secret(&vault_c, &SecretKey::password(&b1.id), Some(&b1))
+            .unwrap()
+        {
+            SecretRead::Value(v) => assert_eq!(v.expose(), "pw-one"),
+            other => panic!("expected preserved secret, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keep_both_and_quick_command_sort_order_produce_zero_phantom_diffs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("keepboth.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let store_b = open_test_store();
+
+        // Seed shared baseline with 1 bookmark, 1 profile, 1 quick command, 1 user theme.
+        let b_a = store_a
+            .create_bookmark(Bookmark::ssh("Web", "web.example", "u"))
+            .unwrap();
+        let mut pv_a = Map::new();
+        pv_a.insert("font_size".into(), serde_json::json!(14.0));
+        let p_a = store_a.create_profile("Work", pv_a).unwrap();
+        let q_a = store_a
+            .create_quick_command(&QuickCommandInput {
+                name: "Status".into(),
+                text: "uptime".into(),
+                enter: true,
+                description: "check".into(),
+            })
+            .unwrap();
+        let mut t_a = builtin_theme("builtin:neko-dark").unwrap();
+        t_a.id = new_id();
+        t_a.name = "Custom".into();
+        let t_a = store_a.create_theme(t_a).unwrap();
+
+        let pa1 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa1, "pw", None, None).unwrap();
+
+        // Machine B already has a local QuickCommand (so sort_order differs!) before pulling q_a.
+        store_b
+            .create_quick_command(&QuickCommandInput {
+                name: "LocalOnly".into(),
+                text: "ls".into(),
+                enter: true,
+                description: "".into(),
+            })
+            .unwrap();
+        let pb1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
+
+        // Immediate second prepare_sync on B after pulling QuickCommand & Profile with different
+        // local sort_order must see ZERO phantom diffs!
+        let pb_after_pull = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(
+            !pb_after_pull.has_changes(),
+            "actions={:?}, conflicts={:?}",
+            pb_after_pull.actions,
+            pb_after_pull.conflicts
+        );
+
+        // Now diverge ALL 4 KeepBoth-capable entity kinds on A and B.
+        let mut b_a2 = store_a.get_bookmark(&b_a.id).unwrap();
+        b_a2.description = "from A".into();
+        store_a.update_bookmark(&b_a2).unwrap();
+        store_a
+            .update_profile_values(&p_a.id, |v| {
+                v.insert("font_size".into(), serde_json::json!(15.0));
+            })
+            .unwrap();
+        store_a
+            .update_quick_command(
+                &q_a.id,
+                &QuickCommandInput {
+                    name: q_a.name.clone(),
+                    text: "uptime -p".into(),
+                    enter: true,
+                    description: "A".into(),
+                },
+            )
+            .unwrap();
+        let mut t_a2 = t_a.clone();
+        t_a2.cursor = crate::theme::Color::hex(0x112233);
+        store_a.update_theme(&t_a2).unwrap();
+
+        let pa2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
+
+        let mut b_b2 = store_b.get_bookmark(&b_a.id).unwrap();
+        b_b2.description = "from B".into();
+        store_b.update_bookmark(&b_b2).unwrap();
+        store_b
+            .update_profile_values(&p_a.id, |v| {
+                v.insert("font_size".into(), serde_json::json!(19.0));
+            })
+            .unwrap();
+        store_b
+            .update_quick_command(
+                &q_a.id,
+                &QuickCommandInput {
+                    name: q_a.name.clone(),
+                    text: "w".into(),
+                    enter: true,
+                    description: "B".into(),
+                },
+            )
+            .unwrap();
+        let mut t_b2 = t_a.clone();
+        t_b2.cursor = crate::theme::Color::hex(0x445566);
+        store_b.update_theme(&t_b2).unwrap();
+
+        let mut pb2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(pb2.conflicts.len(), 4);
+        pb2.set_all_conflicts(ConflictChoice::KeepBoth);
+        let out_kb = apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
+        assert_eq!(out_kb.duplicated, 4);
+
+        // Immediate second prepare_sync on B must see ZERO phantom diffs (0 actions, 0 conflicts)!
+        let pb3 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(
+            !pb3.has_changes(),
+            "actions={:?} conflicts={:?}",
+            pb3.actions,
+            pb3.conflicts
+        );
+        assert_eq!(pb3.actions.len(), 0);
+        assert_eq!(pb3.conflicts.len(), 0);
+    }
+
+    #[test]
+    fn external_keychain_replacement_secret_is_not_purged_and_unknown_slot_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("ext.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let ext_a = MockExtStore::default();
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Box", "old.example", "alice"))
+            .unwrap();
+        store_a
+            .save_secret(&ext_a, &SecretKey::password(&bm.id), &"old-pw".into(), None)
+            .unwrap();
+
+        let pa1 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&ext_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_a,
+            &pa1,
+            "pw",
+            Some(&ext_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        // Device B pulls bm + old-pw into its external keychain.
+        let store_b = Store::open_in_memory().unwrap();
+        let ext_b = MockExtStore::default();
+        let pb1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&ext_b),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_b,
+            &pb1,
+            "pw",
+            Some(&ext_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+
+        // Device A changes bm's host AND sets a replacement password for the new host!
+        let mut bm_new = store_a.get_bookmark(&bm.id).unwrap();
+        if let Session::Ssh(ref mut s) = bm_new.session {
+            s.host = "new.example".into();
+        }
+        store_a.update_bookmark(&bm_new).unwrap();
+        store_a
+            .save_secret(&ext_a, &SecretKey::password(&bm.id), &"new-pw".into(), None)
+            .unwrap();
+
+        let pa2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&ext_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_a,
+            &pa2,
+            "pw",
+            Some(&ext_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        // Device B pulls the host change + replacement password -> replacement password MUST NOT be purged!
+        let pb2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&ext_b),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(!pb2.risk_warnings.is_empty());
+        apply_sync(
+            &store_b,
+            &pb2,
+            "pw",
+            Some(&ext_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+
+        match store_b
+            .read_secret(&ext_b, &SecretKey::password(&bm.id), Some(&bm_new))
+            .unwrap()
+        {
+            SecretRead::Value(v) => assert_eq!(v.expose(), "new-pw"),
+            other => panic!("expected replacement password in external store, got {other:?}"),
+        }
+
+        // Note #16: collect_accepted_remote_secrets must reject secret slots not in secret_keys_for_bookmark.
+        let m = MergedModel {
+            groups: vec![],
+            deleted_group_ids: vec![],
+            remote_groups_from_remote: HashSet::new(),
+            profiles: vec![],
+            deleted_profile_ids: vec![],
+            profile_from_remote: HashSet::new(),
+            profile_copy_id: HashMap::new(),
+            bookmarks: vec![bm_new.clone()],
+            deleted_bookmark_ids: vec![],
+            bookmark_origins: HashMap::from([(
+                bm_new.id.clone(),
+                BookmarkOrigin::Remote {
+                    orig_id: bm_new.id.clone(),
+                },
+            )]),
+            themes: vec![],
+            deleted_theme_ids: vec![],
+            theme_from_remote: HashSet::new(),
+            quick_commands: vec![],
+            deleted_quick_ids: vec![],
+            quick_from_remote: HashSet::new(),
+            quick_copy_ids: HashSet::new(),
+            settings: Map::new(),
+            deleted_setting_keys: vec![],
+            setting_from_remote: HashSet::new(),
+            pushed_count: 0,
+            pulled_count: 1,
+            deleted_local_count: 0,
+            deleted_remote_count: 0,
+            duplicated_count: 0,
+            remote_needs_write: false,
+            names_resolved: true,
+        };
+        let mut w = Vec::new();
+        let acc = collect_accepted_remote_secrets(
+            &pb2,
+            &m,
+            &[(
+                SecretKey::new(&bm_new.id, "bogus.slot"),
+                SecretString::new("evil"),
+                None,
+            )],
+            &store_b,
+            Some(&ext_b),
+            &mut w,
+        )
+        .unwrap();
+        assert!(acc.is_empty(), "unknown slot must be rejected: {acc:?}");
+    }
+
+    #[test]
+    fn password_only_rotation_and_late_include_secrets_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("rot.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Srv", "srv.example", "root"))
+            .unwrap();
+        store_a
+            .save_secret(
+                &vault_a,
+                &SecretKey::password(&bm.id),
+                &"pw-v1".into(),
+                None,
+            )
+            .unwrap();
+
+        let pa1 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_a,
+            &pa1,
+            "pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        // Device B pulls WITHOUT secrets first (late opt-in setup).
+        let store_b = open_test_store();
+        let vault_b = init_vault(&store_b);
+        let pb1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
+
+        // Device B opts in to include_secrets = true later (plus adds b2) -> must import bm's secret without dropping it!
+        store_b
+            .create_bookmark(Bookmark::ssh("Extra", "extra.example", "u"))
+            .unwrap();
+        let pb2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_b),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(pb2.has_changes());
+        let out_b2 = apply_sync(
+            &store_b,
+            &pb2,
+            "pw",
+            Some(&vault_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_b2.secrets_imported, 1);
+        match store_b
+            .read_secret(&vault_b, &SecretKey::password(&bm.id), Some(&bm))
+            .unwrap()
+        {
+            SecretRead::Value(v) => assert_eq!(v.expose(), "pw-v1"),
+            other => panic!("expected imported secret on late opt-in, got {other:?}"),
+        }
+
+        // Device A syncs to pick up Extra, then rotates bm's password ONLY -> must detect and push!
+        let pa2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(
+            &store_a,
+            &pa2,
+            "pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+
+        store_a
+            .save_secret(
+                &vault_a,
+                &SecretKey::password(&bm.id),
+                &"pw-v2".into(),
+                None,
+            )
+            .unwrap();
+        let pa3 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(pa3.has_changes());
+        assert_eq!(pa3.secrets_push_count(), 1);
+        let out_a3 = apply_sync(
+            &store_a,
+            &pa3,
+            "pw",
+            Some(&vault_a),
+            Some(store_a.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_a3.secrets_exported, 1);
+
+        // Device B syncs and receives rotated password pw-v2!
+        let pb3 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_b),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(pb3.has_changes());
+        assert_eq!(pb3.secrets_pull_count(), 1);
+        let out_b3 = apply_sync(
+            &store_b,
+            &pb3,
+            "pw",
+            Some(&vault_b),
+            Some(store_b.lock_token()),
+        )
+        .unwrap();
+        assert_eq!(out_b3.secrets_imported, 1);
+        match store_b
+            .read_secret(&vault_b, &SecretKey::password(&bm.id), Some(&bm))
+            .unwrap()
+        {
+            SecretRead::Value(v) => assert_eq!(v.expose(), "pw-v2"),
+            other => panic!("expected rotated password pw-v2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_meta_secret_hidden_from_vault_list_keys_and_scoped_by_profile_id() {
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let pid_a = store_a.profile_id().unwrap();
+        let key_a = sync_passphrase_key(&pid_a);
+        vault_a.set(&key_a, &"my-sync-pass".into()).unwrap();
+
+        // Must NOT appear in Vault::list_keys().
+        assert!(
+            vault_a.list_keys().unwrap().is_empty(),
+            "meta:sync key leaked into list_keys"
+        );
+
+        let store_b = open_test_store();
+        let pid_b = store_b.profile_id().unwrap();
+        let key_b = sync_passphrase_key(&pid_b);
+        assert_ne!(pid_a, pid_b);
+        assert_ne!(key_a, key_b);
+    }
+
+    #[test]
+    fn invalidated_lock_token_refuses_apply_sync_with_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("lock.nekosync");
+        let dir_a = tmp.path().join("state-a");
+
+        let store_a = open_test_store();
+        let vault_a = init_vault(&store_a);
+        let bm = store_a
+            .create_bookmark(Bookmark::ssh("Srv", "s.example", "u"))
+            .unwrap();
+        store_a
+            .save_secret(&vault_a, &SecretKey::password(&bm.id), &"sec".into(), None)
+            .unwrap();
+
+        let plan = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: true,
+                secret_store: Some(&vault_a),
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+
+        let stale_tok = store_a.lock_token();
+        vault_a.lock();
+        assert!(!stale_tok.is_current());
+
+        let err = apply_sync(&store_a, &plan, "pw", Some(&vault_a), Some(stale_tok)).unwrap_err();
+        assert!(
+            matches!(err, SyncError::Store(Error::VaultLocked)),
+            "expected VaultLocked, got {err:?}"
+        );
+        assert!(!sync_file.exists());
+    }
+
+    #[test]
+    fn proxy_command_bookmark_populates_risk_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("risk.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let mut bm = Bookmark::ssh("Jump", "target.example", "ops");
+        if let Session::Ssh(ref mut s) = bm.session {
+            s.proxy = Some(crate::model::Proxy::Command {
+                command: "nc -X 5 %h %p".into(),
+            });
+        }
+        store_a.create_bookmark(bm).unwrap();
+
+        let pa = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa, "pw", None, None).unwrap();
+
+        let store_b = open_test_store();
+        let pb = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(!pb.risk_warnings.is_empty());
+        assert!(pb.is_dangerous());
+    }
+
+    #[test]
+    fn local_db_changed_during_review_aborts_and_group_delete_updates_bookmark_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("local-guard.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = open_test_store();
+        let g = store_a.create_group("Ops", None).unwrap();
+        let mut bm = Bookmark::ssh("App", "app.example", "u");
+        bm.group_id = Some(g.id.clone());
+        let bm = store_a.create_bookmark(bm).unwrap();
+
+        let pa1 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        // Mutate local DB between prepare_sync and apply_sync -> MUST fail with LocalChangedDuringReview!
+        store_a
+            .create_bookmark(Bookmark::ssh("Other", "other.example", "u"))
+            .unwrap();
+        let err = apply_sync(&store_a, &pa1, "pw", None, None).unwrap_err();
+        assert!(
+            matches!(err, SyncError::LocalChangedDuringReview),
+            "got {err:?}"
+        );
+        assert!(!sync_file.exists());
+
+        // Fresh prepare_sync succeeds.
+        let pa2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
+
+        let store_b = open_test_store();
+        let pb1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
+
+        // Machine A reparents bm out of group g and deletes group g -> Machine B's bookmarks.data JSON must clear group_id!
+        store_a
+            .delete_group(&g.id, crate::model::DeleteMode::Reparent)
+            .unwrap();
+        let pa3 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa3, "pw", None, None).unwrap();
+
+        let pb2 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
+        assert_eq!(store_b.get_bookmark(&bm.id).unwrap().group_id, None);
+    }
+
+    #[test]
+    fn windows_case_insensitive_path_matching_and_state_file_bounds() {
+        assert!(sync_fs::path_matches_for_os(
+            Path::new("C:\\Users\\Alice\\Sync.nekosync"),
+            Path::new("c:\\users\\alice\\sync.nekosync"),
+            true
+        ));
+        assert!(!sync_fs::path_matches_for_os(
+            Path::new("/tmp/Sync.nekosync"),
+            Path::new("/tmp/sync.nekosync"),
+            false
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let big_state = tmp.path().join(SYNC_STATE_FILE);
+        let f = std::fs::File::create(&big_state).unwrap();
+        f.set_len(MAX_SYNC_FILE_BYTES + 1).unwrap();
+        assert!(load_sync_state(tmp.path()).is_err());
+    }
+}

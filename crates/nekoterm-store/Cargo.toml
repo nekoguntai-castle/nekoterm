@@ -22,6 +22,9 @@ base64 = "0.23"
 hmac = "0.13"
 sha2 = "0.11"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The non-prompting liveness check of the secret service (keychain_live.rs); already in the tree via keyring.
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
