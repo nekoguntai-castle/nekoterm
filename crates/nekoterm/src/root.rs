@@ -9472,6 +9472,21 @@ impl Root {
                     .as_ref()
                     .map(|(u, h, p)| (u.as_str(), h.as_str(), *p)),
             );
+            if !start.private
+                && !start.force_new_connection
+                && !start.degraded_secrets
+                && self.settings.ssh_connection_sharing
+                && !app::is_temporary(cx)
+                && let Some(Pane::Ssh(v)) = self.ws.pane(target).map(|p| &p.view)
+            {
+                let auth_mat = crate::connect::prompter::SavedSecrets::default()
+                    .auth_material_for_bookmark(None);
+                start.reuse_lease = v.read(cx).active_lease_for_split(
+                    &start.opts,
+                    &auth_mat,
+                    self.settings.ssh_connection_sharing,
+                );
+            }
         }
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).

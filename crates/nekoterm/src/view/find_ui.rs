@@ -125,7 +125,7 @@ impl TerminalView {
             .is_some_and(|f| f.field.focus_handle(cx).is_focused(window))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn find_open(&self) -> bool {
         self.find.is_some()
     }

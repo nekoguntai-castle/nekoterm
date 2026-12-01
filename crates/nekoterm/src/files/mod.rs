@@ -674,7 +674,7 @@ impl FilesView {
         ]
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
         self.filter_field.read(cx).focus_handle(cx)
     }

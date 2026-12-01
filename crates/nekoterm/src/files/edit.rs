@@ -659,7 +659,7 @@ impl EditManager {
     }
 
     /// Remove all temp files belonging to this manager's session directory (and prune empty root).
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub fn cleanup_all_sync(&mut self) {
         let stop = self.stop_all();
         if let Some(dir) = stop.old_session_dir {
@@ -1260,6 +1260,7 @@ mod tests {
         (UNIX_EPOCH + Duration::from_secs(secs), len)
     }
 
+    #[cfg(unix)]
     fn find_sftp_server() -> Option<&'static str> {
         let found = [
             "/usr/lib/openssh/sftp-server",

@@ -265,7 +265,7 @@ impl ChmodDialog {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn state(&self) -> &ChmodState {
         &self.state
     }

@@ -1506,7 +1506,7 @@ impl TerminalView {
     }
 
     /// Ephemeral per-pane zoom delta in points (0.0 when unzoomed).
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub fn zoom_delta(&self) -> f32 {
         self.zoom_delta
     }
