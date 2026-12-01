@@ -249,10 +249,12 @@ impl Root {
         let current = cx
             .try_global::<bg_image::Failure>()
             .and_then(|f| f.0.clone());
+        self.has_active_bg_images = !paths.is_empty();
         if current != shown_failure {
             cx.set_global(bg_image::Failure(shown_failure));
             cx.refresh_windows();
         }
+        self.ensure_image_watch(window, cx);
     }
 
     /// The labels the settings define, worked out once per settings change (not per tab per draw).
@@ -418,12 +420,19 @@ impl Root {
         .detach();
     }
 
-    /// Look, off this thread, at whether a loaded picture's file changed on disk, and read it
-    /// again if so. Runs when settings change and on a slow timer (`watch_images`).
-    pub(super) fn recheck_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A picture that failed gets another try each time (settings changed, or the slow timer).
+    /// Immediately retry any failed pictures (explicit settings change).
+    pub(super) fn retry_failed_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bg_cache.retry_failed() {
             self.apply_to_panes(window, cx);
+        }
+    }
+
+    /// Look, off this thread, at whether any cached picture's file (ready or failed) changed on
+    /// disk, and reload it only when metadata actually changed.
+    pub(super) fn recheck_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_active_bg_images {
+            self.image_watch_task = None;
+            return;
         }
         let paths = self.bg_cache.to_check();
         if paths.is_empty() {
@@ -460,17 +469,30 @@ impl Root {
         .detach();
     }
 
-    /// Re-check the pictures' files now and then (one task for the life of the window).
-    pub(super) fn watch_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+    /// Keep a 30-second re-check timer running only while at least one open pane uses a picture.
+    pub(super) fn ensure_image_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_active_bg_images {
+            self.image_watch_task = None;
+            return;
+        }
+        if self.image_watch_task.is_some() {
+            return;
+        }
+        self.image_watch_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
                     .await;
-                if this
-                    .update_in(cx, |root, window, cx| root.recheck_images(window, cx))
-                    .is_err()
-                {
+                let keep = this.update_in(cx, |root, window, cx| {
+                    if !root.has_active_bg_images {
+                        root.image_watch_task = None;
+                        false
+                    } else {
+                        root.recheck_images(window, cx);
+                        true
+                    }
+                });
+                if !matches!(keep, Ok(true)) {
                     return;
                 }
             }

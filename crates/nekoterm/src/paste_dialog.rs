@@ -101,7 +101,7 @@ fn preview_family(cx: &mut gpui::App) -> gpui::SharedString {
     if let Some(f) = cx.try_global::<PreviewFamily>() {
         return f.0.clone();
     }
-    let family = crate::view::pick_font(&cx.text_system().all_font_names()).family;
+    let family = crate::view::pick_font(&crate::app::all_fonts(cx)).family;
     cx.set_global(PreviewFamily(family.clone()));
     family
 }

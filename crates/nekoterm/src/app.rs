@@ -169,6 +169,19 @@ pub fn profiles(cx: &gpui::App) -> Arc<Vec<nekoterm_store::profiles::Profile>> {
         .unwrap_or_default()
 }
 
+/// Installed font family names, enumerated once per run and shared across Root, Settings, and PasteDialog.
+pub struct FontsGlobal(pub Arc<Vec<String>>);
+impl Global for FontsGlobal {}
+
+pub fn all_fonts(cx: &mut gpui::App) -> Arc<Vec<String>> {
+    if let Some(g) = cx.try_global::<FontsGlobal>() {
+        return g.0.clone();
+    }
+    let list = Arc::new(cx.text_system().all_font_names());
+    cx.set_global(FontsGlobal(list.clone()));
+    list
+}
+
 pub fn services(cx: &gpui::App) -> Option<Services> {
     cx.try_global::<Services>().cloned()
 }
@@ -605,5 +618,16 @@ mod tests {
         assert_eq!(extra_bool(&s, ui_keys::SIDEBAR_VISIBLE), Some(false));
         assert_eq!(extra_strings(&s, ui_keys::EXPANDED_GROUPS), vec!["a", "b"]);
         assert_eq!(extra_f64(&s, "missing"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn all_fonts_caches_in_fonts_global_and_reuses_arc(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let first = all_fonts(cx);
+            let second = all_fonts(cx);
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(Arc::ptr_eq(&first, &cx.global::<FontsGlobal>().0));
+        });
     }
 }
