@@ -5,6 +5,40 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.6
+
+Window, tabs and layouts
+- Custom title bar holding the tab strip, with Windows 11 Snap Layouts support and a setting to switch back to the system title bar.
+- Customizable global toolbar above the terminal with drag-and-drop editing, quick actions, dropdown menus, live widgets, and Send Text buttons.
+- Multiple windows: drag a tab out to tear it off into its own window, re-attach it later, and broadcast typing across windows.
+- Floating and cascaded panes alongside tiled splits, drag pane headers to rearrange or swap (five drop zones), arrange presets (grid, columns, rows, main+stack, cascade, tile), snap zones, and unfocused pane dimming.
+- Saved workspace layouts (save a tab's split layout and reopen it with parameters) and optional session restore on start-up as Reconnect tabs.
+- Tab strip overflow scrolling and picker menu, Duplicate / Reconnect / Close others in the tab menu, slim split-pane headers with Detach to new tab, and an optional compact status bar.
+
+Terminal
+- Slim overlay scrollbar, per-pane font zoom (Ctrl+/Ctrl-/Ctrl+0) without changing global settings, clickable OSC 8 and wrapped plain URLs (Ctrl/Cmd+Click), visual or audible bell setting, and DECSCUSR cursor shape and blink support.
+- Inline graphics (Kitty graphics, iTerm2, Sixel), clickable command output blocks with sticky prompt and duration badges (OSC 133), and asciinema .cast recording and export.
+- OSC 52 clipboard (write-only by default, reads always blocked; can be turned off in Settings), terminal notifications (OSC 9/777/99), Kitty keyboard protocol, configurable font ligatures, and keyword highlight and trigger rules.
+
+SSH, SFTP and remote access
+- SSH connection sharing across split panes and the SFTP Files view for the same host.
+- Opt-in SSH agent forwarding (per bookmark, with host-key-bound consent), opt-in auto-reconnect for SSH and Telnet, a known_hosts viewer and manager in Settings, Secrets, and global SSH timeout and keepalive defaults.
+- Live SSH port-forwarding (Tunnels) popover per session to inspect traffic and add or remove forwards while connected.
+- In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz) with offer banners, conflict prompts, and transfer progress.
+- SFTP edit in local editor (auto-upload on save), permissions (chmod) dialog, symlink target display, and local file operations (new folder, rename, delete).
+- Shell and WSL distro picker in the + new-tab menu, plus ~/.ssh/config discovery in Quick Connect and the sidebar with import preview.
+- Built-in SSH key generator and ssh-copy-id, opt-in remote resource bar, and Docker and Kubernetes container shell discovery.
+- Native Remote Desktop panes (RDP over TLS, and VNC) with bookmarks and rdp:// and vnc:// deep links.
+
+Quick commands, sync and extras
+- Quick commands v2: placeholder variables with prompts, folders, per-bookmark scoping, keybinding recorder rows, and a Quick Commands drawer (Ctrl+Shift+F8).
+- Local-first encrypted file sync (Argon2id and XChaCha20-Poly1305) with a 3-way conflict preview dialog.
+- Command palette quick-switcher for bookmarks and open tabs, sidebar tag/protocol/environment filter chips and sort options, Keybindings search and Reset all, and English and Japanese translations.
+- Optional AI assistant panel (off by default, always asks before running commands), read-only MCP server (nekoterm --mcp) and opt-in MCP client, and a widgets panel.
+
+Performance and reliability
+- Compacted scrollback rows, fewer background threads per tab, faster start-up and store queries, eliminated idle polling wakeups, smoother Files pane scaling, and lifecycle and security hardening across core, store, and UI.
+
 ## 0.1.0-rc.5
 
 Tabs
