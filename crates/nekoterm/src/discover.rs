@@ -87,9 +87,11 @@ pub fn group_of(a: &Action) -> Group {
         | Action::FocusSearch
         | Action::NewBookmark
         | Action::NewGroup => Group::Sidebar,
-        Action::Secrets | Action::LockVault | Action::CancelKeychainWait | Action::ImportExport => {
-            Group::Vault
-        }
+        Action::Secrets
+        | Action::LockVault
+        | Action::CancelKeychainWait
+        | Action::ImportExport
+        | Action::SyncNow => Group::Vault,
         Action::Settings
         | Action::CommandPalette
         | Action::Themes

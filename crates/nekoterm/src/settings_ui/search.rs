@@ -243,6 +243,7 @@ impl SettingsDialog {
             self.shell_args.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
             self.export_path.read(cx).focus_handle(cx),
+            self.sync_path.read(cx).focus_handle(cx),
             l.directory.read(cx).focus_handle(cx),
             l.pattern.read(cx).focus_handle(cx),
             self.size.read(cx).focus_handle(cx),
@@ -567,6 +568,11 @@ impl SettingsDialog {
                         .map_or(String::new(), |sp| sp.path.display().to_string());
                     self.bg.path.update(cx, |f, cx| f.set_text(&t, cx));
                     self.bg.msg = None;
+                }
+                crate::sync_ui::SYNC_PATH_KEY => {
+                    let t = crate::sync_ui::sync_path_of(&self.s);
+                    self.sync_path.update(cx, |f, cx| f.set_text(&t, cx));
+                    self.sync_msg = None;
                 }
                 nekoterm_store::env_label::SETTING_KEY => {
                     self.env_sync_from_settings(cx);

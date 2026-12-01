@@ -510,17 +510,7 @@ impl Store {
     /// Full documents, ordered by group then sort order. Parses every JSON
     /// document; prefer [`Store::list_summaries`] for UI lists.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
-        self.with_conn(|c| {
-            let mut st = c.prepare_cached(
-                "SELECT data FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE",
-            )?;
-            let it = st.query_map([], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for d in it {
-                out.push(serde_json::from_str(&d?)?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_bookmarks_on)
     }
 
     pub fn list_summaries(&self) -> Result<Vec<BookmarkSummary>> {
@@ -1153,7 +1143,19 @@ fn list_summaries_on(c: &Connection) -> Result<Vec<BookmarkSummary>> {
     Ok(it.collect::<std::result::Result<_, _>>()?)
 }
 
-fn list_groups_on(c: &Connection) -> Result<Vec<Group>> {
+pub(crate) fn list_bookmarks_on(c: &Connection) -> Result<Vec<Bookmark>> {
+    let mut st = c.prepare_cached(
+        "SELECT data FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE",
+    )?;
+    let it = st.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for d in it {
+        out.push(serde_json::from_str(&d?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_groups_on(c: &Connection) -> Result<Vec<Group>> {
     let mut st = c.prepare_cached(concat!(
         "SELECT ",
         group_cols!(),

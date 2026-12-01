@@ -192,11 +192,12 @@ pub enum SecretRead {
 /// inside the OS keychain otherwise), so reading the database alone gives no way to test
 /// guesses against a digest.
 const META_OWNER: &str = "meta:binding";
+const SYNC_META_OWNER: &str = "meta:sync";
 const META_SLOT: &str = "key";
 
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
-    owner == META_OWNER
+    owner == META_OWNER || owner == SYNC_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
