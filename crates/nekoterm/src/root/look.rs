@@ -164,9 +164,10 @@ impl Root {
         });
         let plan = tab_plan(active, &others);
         let before = (self.window.mode, self.window.alpha);
-        if cx
-            .try_global::<WindowStatus>()
-            .is_none_or(|s| s.plan != plan)
+        if self.owns_window_globals(window, cx)
+            && cx
+                .try_global::<WindowStatus>()
+                .is_none_or(|s| s.plan != plan)
         {
             cx.set_global(WindowStatus { plan });
         }
@@ -206,10 +207,21 @@ impl Root {
         };
         if done.failure != self.backdrop_failure {
             self.backdrop_failure = done.failure;
+            if self.owns_window_globals(window, cx) {
+                cx.set_global(crate::backdrop_setting::Failure(
+                    self.backdrop_failure.clone(),
+                ));
+                cx.refresh_windows();
+            }
+        } else if self.owns_window_globals(window, cx)
+            && cx
+                .try_global::<crate::backdrop_setting::Failure>()
+                .map(|f| &f.0)
+                != Some(&self.backdrop_failure)
+        {
             cx.set_global(crate::backdrop_setting::Failure(
                 self.backdrop_failure.clone(),
             ));
-            cx.refresh_windows();
         }
         before != (self.window.mode, self.window.alpha)
     }
@@ -251,7 +263,7 @@ impl Root {
             .try_global::<bg_image::Failure>()
             .and_then(|f| f.0.clone());
         self.has_active_bg_images = !paths.is_empty();
-        if current != shown_failure {
+        if self.owns_window_globals(window, cx) && current != shown_failure {
             cx.set_global(bg_image::Failure(shown_failure));
             cx.refresh_windows();
         }
@@ -385,7 +397,7 @@ impl Root {
 
     /// Whether a pane belongs to a private tab (some pane of its tab is a private quick connect),
     /// which shows the private style of the mark instead of the dashed bar or a label.
-    fn pane_is_private(&self, pane: PaneId) -> bool {
+    pub(super) fn pane_is_private(&self, pane: PaneId) -> bool {
         pane_in_private_tab(&self.ws, pane, |p| p.private)
     }
 
@@ -551,8 +563,7 @@ pub(super) fn tab_has_private_pane<S>(
     tab: &panes::Tab,
     private_of: impl Fn(&S) -> bool,
 ) -> bool {
-    tab.layout
-        .any_leaf(|id| ws.pane(id).is_some_and(&private_of))
+    tab.any_pane(|id| ws.pane(id).is_some_and(&private_of))
 }
 
 /// Whether `pane` is in a tab that has a private pane. A pane that is in no tab is not private.

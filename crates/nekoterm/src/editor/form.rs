@@ -5,8 +5,8 @@
 use nekoterm_core::ssh::{valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
-    AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, Session, SshSession,
-    default_auth_order,
+    AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpSession, Session,
+    SshSession, VncSession, default_auth_order,
 };
 use nekoterm_store::util::has_control_chars;
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ pub enum Kind {
     Local,
     Telnet,
     Serial,
+    Rdp,
+    Vnc,
     /// A session type this version does not know; shown read-only ("not supported by this
     /// version"), never connected, never rewritten.
     Other(String),
@@ -93,6 +95,8 @@ pub struct FormModel {
     pub legacy: bool,
     /// X11 forwarding (off / restricted / trusted).
     pub x11: nekoterm_store::model::X11Mode,
+    /// Forward the local SSH agent to the remote host.
+    pub agent_forwarding: bool,
     pub forwards: Vec<FwdForm>,
     pub term: String,
     // shared by SSH and Local
@@ -104,6 +108,13 @@ pub struct FormModel {
     pub args: String,
     // telnet, serial and logging (see `streams::form`)
     pub st: crate::streams::form::StreamForm,
+    // RDP / VNC
+    pub rdp_domain: String,
+    pub rdp_width: String,
+    pub rdp_height: String,
+    pub rdp_tls_accept_self_signed: bool,
+    pub rd_view_only: bool,
+    pub rd_scale_to_fit: bool,
     // overrides
     pub profile_id: Option<String>,
     pub theme_id: Option<String>,
@@ -249,6 +260,7 @@ impl FormModel {
             keepalive_max: String::new(),
             legacy: false,
             x11: nekoterm_store::model::X11Mode::Off,
+            agent_forwarding: false,
             forwards: Vec::new(),
             term: "xterm-256color".into(),
             start_dir: String::new(),
@@ -257,6 +269,12 @@ impl FormModel {
             shell: String::new(),
             args: String::new(),
             st: Default::default(),
+            rdp_domain: String::new(),
+            rdp_width: "1280".into(),
+            rdp_height: "720".into(),
+            rdp_tls_accept_self_signed: false,
+            rd_view_only: false,
+            rd_scale_to_fit: true,
             profile_id: b.profile_id.clone(),
             theme_id: b.override_str("theme_id").map(str::to_string),
             font_family: b
@@ -333,6 +351,7 @@ impl FormModel {
                 m.keepalive_max = s.keepalive_max.map(|v| v.to_string()).unwrap_or_default();
                 m.legacy = s.legacy_algorithms;
                 m.x11 = s.x11;
+                m.agent_forwarding = s.agent_forwarding;
                 m.forwards = s
                     .forwards
                     .iter()
@@ -406,6 +425,26 @@ impl FormModel {
                 m.kind = Kind::Serial;
                 m.st.load_serial(s);
             }
+            Session::Rdp(r) => {
+                m.kind = Kind::Rdp;
+                m.host = r.host.clone();
+                m.port = r.port.to_string();
+                m.username = r.username.clone();
+                m.rdp_domain = r.domain.clone().unwrap_or_default();
+                m.rdp_width = r.width.to_string();
+                m.rdp_height = r.height.to_string();
+                m.rdp_tls_accept_self_signed = r.tls_accept_self_signed;
+                m.rd_view_only = r.view_only;
+                m.rd_scale_to_fit = r.scale_to_fit;
+            }
+            Session::Vnc(v) => {
+                m.kind = Kind::Vnc;
+                m.host = v.host.clone();
+                m.port = v.port.to_string();
+                m.username = v.username.clone();
+                m.rd_view_only = v.view_only;
+                m.rd_scale_to_fit = v.scale_to_fit;
+            }
             other => {
                 m.kind = Kind::Other(other.kind_str());
                 let v = serde_json::to_value(other).unwrap_or_default();
@@ -438,6 +477,8 @@ impl FormModel {
         let default_port = |k: &Kind| match k {
             Kind::Ssh => "22",
             Kind::Telnet => "23",
+            Kind::Rdp => "3389",
+            Kind::Vnc => "5900",
             _ => "",
         };
         if self.port.trim() == default_port(&self.kind) || self.port.trim().is_empty() {
@@ -557,6 +598,40 @@ impl FormModel {
                 self.st.apply_serial(&mut s);
                 b.session = Session::Serial(s);
             }
+            Kind::Rdp => {
+                let mut r = match std::mem::replace(
+                    &mut b.session,
+                    Session::Local(LocalSession::default()),
+                ) {
+                    Session::Rdp(r) => r,
+                    _ => RdpSession::default(),
+                };
+                r.host = self.host.trim().to_string();
+                r.port = self.port.trim().parse().unwrap_or(3389);
+                r.username = self.username.trim().to_string();
+                r.domain = opt(&self.rdp_domain);
+                r.width = self.rdp_width.trim().parse().unwrap_or(1280);
+                r.height = self.rdp_height.trim().parse().unwrap_or(720);
+                r.tls_accept_self_signed = self.rdp_tls_accept_self_signed;
+                r.view_only = self.rd_view_only;
+                r.scale_to_fit = self.rd_scale_to_fit;
+                b.session = Session::Rdp(r);
+            }
+            Kind::Vnc => {
+                let mut v = match std::mem::replace(
+                    &mut b.session,
+                    Session::Local(LocalSession::default()),
+                ) {
+                    Session::Vnc(v) => v,
+                    _ => VncSession::default(),
+                };
+                v.host = self.host.trim().to_string();
+                v.port = self.port.trim().parse().unwrap_or(5900);
+                v.username = self.username.trim().to_string();
+                v.view_only = self.rd_view_only;
+                v.scale_to_fit = self.rd_scale_to_fit;
+                b.session = Session::Vnc(v);
+            }
             Kind::Other(_) => {}
         }
     }
@@ -617,6 +692,7 @@ impl FormModel {
         s.keepalive_max = self.keepalive_max.trim().parse().ok();
         s.legacy_algorithms = self.legacy;
         s.x11 = self.x11;
+        s.agent_forwarding = self.agent_forwarding;
         s.start_directory = opt(&self.start_dir);
         s.startup_input = opt(&self.startup_input);
         s.env = env;
@@ -684,6 +760,9 @@ impl FormModel {
             "args" => &self.args,
             "font_family" => &self.font_family,
             "font_size" => &self.font_size,
+            "rdp_domain" => &self.rdp_domain,
+            "rdp_width" => &self.rdp_width,
+            "rdp_height" => &self.rdp_height,
             _ => return self.st.get_text(id).or_else(|| self.list_text(id)),
         };
         Some(t.clone())
@@ -715,6 +794,9 @@ impl FormModel {
             "args" => self.args = v,
             "font_family" => self.font_family = v,
             "font_size" => self.font_size = v,
+            "rdp_domain" => self.rdp_domain = v,
+            "rdp_width" => self.rdp_width = v,
+            "rdp_height" => self.rdp_height = v,
             _ => {
                 if !self.st.set_text(id, &v) {
                     self.set_list_text(id, v)
@@ -749,6 +831,9 @@ impl FormModel {
             "args",
             "font_family",
             "font_size",
+            "rdp_domain",
+            "rdp_width",
+            "rdp_height",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1089,9 +1174,65 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
                 out.push(err(id, msg));
             }
         }
+        Kind::Rdp => validate_remote_desktop(m, true, &mut out),
+        Kind::Vnc => validate_remote_desktop(m, false, &mut out),
         Kind::Other(_) => {}
     }
     out
+}
+
+fn validate_remote_desktop(m: &FormModel, is_rdp: bool, out: &mut Vec<FieldError>) {
+    let host = m.host.trim();
+    if host.is_empty() {
+        out.push(err("host", "A host is required."));
+    } else if !valid_host(host) {
+        out.push(err(
+            "host",
+            "This is not a valid host name or address (no spaces or control characters).",
+        ));
+    }
+    port_check("port", &m.port, false, out);
+    let user = m.username.trim();
+    if !user.is_empty() && !valid_user(user) {
+        out.push(err(
+            "user",
+            "This is not a valid user name (no spaces or control characters).",
+        ));
+    }
+    if is_rdp {
+        if has_control_chars(&m.rdp_domain) {
+            out.push(err(
+                "rdp_domain",
+                "The domain must be one line of plain text (no control characters).",
+            ));
+        }
+        let w = m
+            .rdp_width
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&n| (1..=4096).contains(&n));
+        let h = m
+            .rdp_height
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&n| (1..=4096).contains(&n));
+        if w.is_none() {
+            out.push(err("rdp_width", "Width must be 1 to 4096."));
+        }
+        if h.is_none() {
+            out.push(err("rdp_height", "Height must be 1 to 4096."));
+        }
+        if let (Some(w), Some(h)) = (w, h)
+            && usize::from(w) * usize::from(h) > 8_388_608
+        {
+            out.push(err(
+                "rdp_height",
+                "Resolution exceeds the 8.3 megapixel framebuffer limit (max 4096x2048).",
+            ));
+        }
+    }
 }
 
 fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
@@ -1604,11 +1745,11 @@ mod tests {
     #[test]
     fn unknown_kinds_are_never_rewritten() {
         let v = json!({
-            "id": "x", "title": "rdp box", "session": {"type": "rdp", "host": "h", "port": 3389, "username": "u", "newfield": 1}
+            "id": "x", "title": "spice box", "session": {"type": "spice", "host": "h", "port": 5900, "username": "u", "newfield": 1}
         });
         let b: Bookmark = serde_json::from_value(v).unwrap();
         let m = FormModel::from_bookmark(&b);
-        assert_eq!(m.kind, Kind::Other("rdp".into()));
+        assert_eq!(m.kind, Kind::Other("spice".into()));
         assert!(matches!(b.session, Session::Unknown(_)));
         assert!(
             m.other_info
@@ -1616,7 +1757,7 @@ mod tests {
         );
         assert!(
             m.other_info
-                .contains(&("Port".to_string(), "3389".to_string()))
+                .contains(&("Port".to_string(), "5900".to_string()))
         );
         let mut b2 = b.clone();
         let mut m2 = m.clone();
@@ -1632,6 +1773,40 @@ mod tests {
             FormModel::from_bookmark(&unknown).kind,
             Kind::Other("quantum".into())
         );
+    }
+
+    #[test]
+    fn rdp_and_vnc_form_round_trip_and_validation() {
+        let mut rdp = Bookmark::rdp("win", "win.example", "alice");
+        if let Session::Rdp(ref mut s) = rdp.session {
+            s.domain = Some("CORP".into());
+            s.width = 1920;
+            s.height = 1080;
+            s.view_only = true;
+            s.scale_to_fit = false;
+            s.tls_accept_self_signed = true;
+            s.extra.insert("future".into(), json!(42));
+        }
+        let mut m = FormModel::from_bookmark(&rdp);
+        assert_eq!(m.kind, Kind::Rdp);
+        assert!(validate_form(&m).is_empty());
+        let mut rdp2 = rdp.clone();
+        m.apply_to(&mut rdp2);
+        assert_eq!(rdp2, rdp);
+
+        m.rdp_width = "4096".into();
+        m.rdp_height = "4096".into();
+        assert!(has(&validate_form(&m), "rdp_height"));
+
+        let vnc = Bookmark::vnc("mac", "mac.example");
+        let mut mv = FormModel::from_bookmark(&vnc);
+        assert_eq!(mv.kind, Kind::Vnc);
+        assert_eq!(mv.port, "5900");
+        assert!(validate_form(&mv).is_empty());
+        mv.set_kind(Kind::Rdp);
+        assert_eq!(mv.port, "3389");
+        mv.set_kind(Kind::Vnc);
+        assert_eq!(mv.port, "5900");
     }
 
     #[test]

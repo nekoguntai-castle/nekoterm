@@ -47,17 +47,25 @@ impl Group {
 pub fn group_of(a: &Action) -> Group {
     match a {
         Action::NewTab
+        | Action::MoveTabToNewWindow
+        | Action::NewTabWithShell
         | Action::CloseTab
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
-        | Action::RenameTab => Group::Tabs,
+        | Action::RenameTab
+        | Action::SaveLayout
+        | Action::OpenLayout { .. } => Group::Tabs,
         Action::SplitPane { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane
+        | Action::DetachPane
         | Action::FocusPane { .. }
         | Action::ResizePane { .. }
         | Action::ToggleZoom
+        | Action::ToggleFloatPane
+        | Action::Arrange { .. }
+        | Action::SnapPane { .. }
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast => Group::Panes,
         Action::ChangeFontSize { .. }
@@ -68,11 +76,19 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
-        | Action::RunQuickCommand { .. } => Group::Terminal,
+        | Action::ToggleAsciinemaRecord
+        | Action::ExportAsciinema
+        | Action::RunQuickCommand { .. }
+        | Action::SendText { .. }
+        | Action::ManageTriggers
+        | Action::InbandSendFile
+        | Action::InbandReceiveFile => Group::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
+        | Action::ReconnectFresh
         | Action::OpenFiles
+        | Action::PortForwards
         | Action::FilesArrangement
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
@@ -81,26 +97,37 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SerialBaudDown
         | Action::TelnetDetails
         | Action::DismissNotices
-        | Action::NoticeHistory => Group::Connections,
+        | Action::NoticeHistory
+        | Action::Containers => Group::Connections,
         Action::ToggleSidebar
+        | Action::ToggleQuickCommands
         | Action::FocusSidebar
         | Action::FocusSearch
         | Action::NewBookmark
         | Action::NewGroup => Group::Sidebar,
         Action::Secrets
+        | Action::ManageKnownHosts
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport
-        | Action::SyncNow => Group::Vault,
+        | Action::SyncNow
+        | Action::GenerateSshKey
+        | Action::ImportSshConfig => Group::Vault,
         Action::Settings
+        | Action::NewWindow
         | Action::CommandPalette
         | Action::Themes
+        | Action::CustomizeToolbar
+        | Action::ToggleToolbar
         | Action::Quit
         | Action::CheckForUpdates
         | Action::OpenProfiles
         | Action::ReportProblem
         | Action::ShowShortcuts
-        | Action::ShowAbout => Group::Application,
+        | Action::ShowAbout
+        | Action::ToggleAiAssistant
+        | Action::ToggleWidgets
+        | Action::ManageMcpServers => Group::Application,
     }
 }
 
@@ -271,7 +298,15 @@ mod tests {
             "an unbound action is not on the sheet"
         );
         let new_tab = find(&s, &Action::NewTab).expect("new tab is bound by default");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(new_tab.keys, vec!["Ctrl+Shift+T".to_string()]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            new_tab.keys,
+            vec!["Cmd+T".to_string(), "Ctrl+Shift+T".to_string()]
+        );
+        let new_win = find(&s, &Action::NewWindow).expect("new window is bound by default");
+        assert_eq!(new_win.keys, vec!["Ctrl+Alt+N".to_string()]);
         let tabs = s.iter().find(|s| s.group == Group::Tabs).unwrap();
         assert!(tabs.rows.iter().any(|r| r.action == Action::NewTab));
         // Check for updates has no default key.

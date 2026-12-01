@@ -279,8 +279,10 @@ impl ForwardRegistry {
         *lock(&self.watcher) = Some(h);
     }
 
-    /// Close listeners, abort running connections, mark active forwards stopped.
-    fn stop_all(&self, why: Option<&SshError>) {
+    /// Close listeners, abort running connections, mark active forwards stopped, and return
+    /// any remote forwards that were active so the caller can cancel them on the server.
+    fn stop_all(&self, why: Option<&SshError>) -> Vec<(String, u16)> {
+        let mut remotes = Vec::new();
         let mut g = lock(&self.inner);
         g.stopped = true;
         for e in g.entries.values_mut() {
@@ -288,6 +290,9 @@ impl ForwardRegistry {
                 t.abort();
             }
             if e.state == ForwardState::Active {
+                if let Some(r) = &e.remote {
+                    remotes.push((r.address.clone(), r.port));
+                }
                 e.state = ForwardState::Stopped;
                 if let Some(w) = why {
                     e.stats.fail(w.to_string());
@@ -296,14 +301,21 @@ impl ForwardRegistry {
         }
         drop(g);
         lock(&self.conns).abort_all();
+        remotes
     }
 
     /// The connection is going away (disconnect or drop).
     pub(crate) fn shutdown(&self) {
-        self.stop_all(None);
+        let _ = self.shutdown_with_remotes();
+    }
+
+    /// Stop all forwards, abort the loss watcher, and return any active remote binds to cancel.
+    pub(crate) fn shutdown_with_remotes(&self) -> Vec<(String, u16)> {
+        let remotes = self.stop_all(None);
         if let Some(w) = lock(&self.watcher).take() {
             w.abort();
         }
+        remotes
     }
 
     pub fn list(&self) -> Vec<ForwardInfo> {
@@ -441,6 +453,9 @@ impl ForwardRegistry {
         handle: &Arc<Handle<ClientHandler>>,
         spec: ForwardSpec,
     ) -> Result<ForwardId, SshError> {
+        if lock(&self.inner).stopped {
+            return Err(SshError::Forward("port forwarding is stopped".into()));
+        }
         match spec.clone() {
             ForwardSpec::Local {
                 bind_host,
@@ -886,5 +901,51 @@ mod tests {
             .map(|l| l.local_addr().expect("a").port())
             .collect();
         assert!(ports.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn shutdown_with_remotes_stops_entries_and_prevents_new_inserts() {
+        let reg = ForwardRegistry::new();
+        let id = reg
+            .insert_active(Entry {
+                spec: ForwardSpec::Remote {
+                    bind_host: None,
+                    bind_port: 9000,
+                    dest_host: "127.0.0.1".into(),
+                    dest_port: 80,
+                },
+                bound_port: 9000,
+                state: ForwardState::Active,
+                stats: Arc::new(Stats::default()),
+                tasks: Vec::new(),
+                remote: Some(RemoteBind {
+                    address: "localhost".into(),
+                    port: 9000,
+                    dest_host: "127.0.0.1".into(),
+                    dest_port: 80,
+                }),
+            })
+            .expect("insert active remote");
+
+        let remotes = reg.shutdown_with_remotes();
+        assert_eq!(remotes, vec![("localhost".to_string(), 9000)]);
+        assert!(reg.shutdown_with_remotes().is_empty());
+        assert_eq!(reg.list()[0].id, id);
+        assert_eq!(reg.list()[0].state, ForwardState::Stopped);
+        assert!(
+            reg.insert_active(Entry {
+                spec: ForwardSpec::Dynamic {
+                    bind_host: None,
+                    bind_port: 1080,
+                },
+                bound_port: 1080,
+                state: ForwardState::Active,
+                stats: Arc::new(Stats::default()),
+                tasks: Vec::new(),
+                remote: None,
+            })
+            .is_none(),
+            "insert_active must reject new entries after shutdown"
+        );
     }
 }

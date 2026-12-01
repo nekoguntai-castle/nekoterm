@@ -1288,9 +1288,30 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         trace!("Reporting active keyboard mode");
-        let current_mode =
-            self.keyboard_mode_stack.last().unwrap_or(&KeyboardModes::NO_MODE).bits();
-        let text = format!("\x1b[?{current_mode}u");
+        // NekoTerm patch: report active Kitty bits from `self.mode` so `CSI = ... u`
+        // updates are reflected rather than reading only `keyboard_mode_stack`.
+        let mut current = KeyboardModes::NO_MODE;
+        current.set(
+            KeyboardModes::DISAMBIGUATE_ESC_CODES,
+            self.mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+        );
+        current.set(
+            KeyboardModes::REPORT_EVENT_TYPES,
+            self.mode.contains(TermMode::REPORT_EVENT_TYPES),
+        );
+        current.set(
+            KeyboardModes::REPORT_ALTERNATE_KEYS,
+            self.mode.contains(TermMode::REPORT_ALTERNATE_KEYS),
+        );
+        current.set(
+            KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
+            self.mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
+        );
+        current.set(
+            KeyboardModes::REPORT_ASSOCIATED_TEXT,
+            self.mode.contains(TermMode::REPORT_ASSOCIATED_TEXT),
+        );
+        let text = format!("\x1b[?{}u", current.bits());
         self.event_proxy.send_event(Event::PtyWrite(text));
     }
 
@@ -1303,7 +1324,8 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Pushing `{mode:?}` keyboard mode into the stack");
 
         if self.keyboard_mode_stack.len() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
-            let removed = self.title_stack.remove(0);
+            // NekoTerm patch: pop from `keyboard_mode_stack` rather than `title_stack`.
+            let removed = self.keyboard_mode_stack.remove(0);
             trace!(
                 "Removing '{removed:?}' from bottom of keyboard mode stack that exceeds its \
                  maximum depth"
@@ -1723,6 +1745,14 @@ impl<T: EventListener> Handler for Term<T> {
             b'p' | b's' => ClipboardType::Selection,
             _ => return,
         };
+
+        // NekoTerm patch: cap base64 input before decoding so oversized OSC 52 payloads
+        // cannot allocate beyond the 1 MiB limit.
+        const MAX_CLIPBOARD_BASE64_LEN: usize = (1024 * 1024) * 4 / 3 + 4;
+        if base64.len() > MAX_CLIPBOARD_BASE64_LEN {
+            debug!("Denied oversized osc52 store");
+            return;
+        }
 
         if let Ok(bytes) = Base64.decode(base64) {
             if let Ok(text) = String::from_utf8(bytes) {

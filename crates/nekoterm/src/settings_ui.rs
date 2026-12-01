@@ -24,6 +24,7 @@ use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scroll::scroll_container;
+use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
@@ -467,6 +468,72 @@ pub fn theme_preview_model(t: &Theme) -> ThemePreviewModel {
     }
 }
 
+/// Responsive height for the Settings nav + scroll pane from the window viewport height.
+/// Matches `400.0` at the 640 px default E2E window height so existing E2E click positions hold,
+/// shrinks cleanly for `640x480`, and expands on taller windows.
+pub fn pane_body_height(viewport_height: f32) -> f32 {
+    (viewport_height * 0.92 - 188.8).max(240.0)
+}
+
+/// Safe suggested file name for exporting `theme_name` as `.nekotheme`.
+pub fn theme_export_suggested_name(theme_name: &str) -> String {
+    let mut stem: String = theme_name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    stem = stem.trim_matches(['.', ' ', '-']).to_string();
+    if stem.is_empty() {
+        stem = "theme".to_string();
+    }
+    format!("{stem}.nekotheme")
+}
+
+/// Group keymap rows by `discover::Group` in `Group::ORDER`, filtered by whitespace-separated
+/// query terms matching action title, resolved bookmark title, action id, pretty chords, or group
+/// title (case-insensitive).
+pub fn grouped_keybinding_rows(
+    keymap: &Keymap,
+    query: &str,
+    bookmark_title: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(crate::discover::Group, Vec<Action>)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut buckets: Vec<(crate::discover::Group, Vec<Action>)> = crate::discover::Group::ORDER
+        .iter()
+        .map(|g| (*g, Vec::new()))
+        .collect();
+    for a in keymap.rows() {
+        let group = crate::discover::group_of(&a);
+        if !words.is_empty() {
+            let title = a
+                .bookmark_id()
+                .and_then(bookmark_title)
+                .unwrap_or_else(|| a.title());
+            let chords = keymap
+                .chords(&a)
+                .iter()
+                .map(Chord::pretty)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hay = format!("{title} {} {chords} {}", a.text(), group.title()).to_lowercase();
+            if !words.iter().all(|w| hay.contains(w.as_str())) {
+                continue;
+            }
+        }
+        if let Some((_, list)) = buckets.iter_mut().find(|(g, _)| *g == group) {
+            list.push(a);
+        }
+    }
+    buckets.retain(|(_, list)| !list.is_empty());
+    buckets
+}
+
 /// Result of looking at a key press while capturing a shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Capture {
@@ -477,22 +544,38 @@ pub enum Capture {
     Chord(Chord),
 }
 
-pub fn chord_from_keystroke(key: &str, ctrl: bool, alt: bool, shift: bool) -> Capture {
+pub fn chord_from_keystroke(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Capture {
     let k = key.to_lowercase();
     if matches!(
         k.as_str(),
-        "control" | "ctrl" | "shift" | "alt" | "meta" | "super" | "platform" | "function" | ""
+        "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "meta"
+            | "super"
+            | "platform"
+            | "cmd"
+            | "command"
+            | "function"
+            | ""
     ) {
         return Capture::Ignore;
     }
-    if !ctrl && !alt && !shift {
+    if !ctrl && !alt && !shift && !platform {
         match k.as_str() {
             "escape" => return Capture::Cancel,
             "backspace" | "delete" => return Capture::Unbind,
             _ => {}
         }
     }
-    Capture::Chord(Chord::from_key(&k, ctrl, alt, shift))
+    Capture::Chord(Chord::from_modifiers(&k, ctrl, alt, shift, platform))
 }
 
 // ======================================================================= dialog
@@ -524,6 +607,15 @@ pub(super) enum KeyEdit {
 impl KeyEdit {
     fn is_capturing(&self, action: &Action) -> bool {
         matches!(self, KeyEdit::Capturing(a) if a == action)
+    }
+
+    fn references(&self, action: &Action) -> bool {
+        match self {
+            KeyEdit::Idle => false,
+            KeyEdit::Capturing(a) => a == action,
+            KeyEdit::WarnTerminal { action: a, .. } => a == action,
+            KeyEdit::Conflict(c) => &c.action == action || &c.other == action,
+        }
     }
 
     fn toggle_capture(&mut self, action: Action) {
@@ -636,15 +728,24 @@ pub struct SettingsDialog {
     hist_conn: Entity<NumberField>,
     hist_quick: Entity<NumberField>,
     auto_lock: Entity<NumberField>,
+    locale_select: Entity<Select>,
+    ssh_connect_timeout: Entity<NumberField>,
+    ssh_keepalive: Entity<NumberField>,
     shell: Entity<TextField>,
     shell_err: Option<String>,
     shell_args: Entity<TextField>,
     args_err: Option<String>,
+    startup_layout: Entity<Select>,
+    startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
     sync_path: Entity<TextField>,
     sync_status: Option<nekoterm_store::sync::SyncStatus>,
     sync_msg: Option<String>,
+    ai_endpoint: Entity<TextField>,
+    ai_endpoint_err: Option<String>,
+    ai_model: Entity<TextField>,
+    ai_key_input: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -665,10 +766,14 @@ pub struct SettingsDialog {
     // keybindings
     keymap: Keymap,
     key_edit: KeyEdit,
+    kb_filter: Entity<TextField>,
     key_msg: Option<String>,
     /// What the bookmarks named by the keybindings are (title, what they run), once read.
     /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
     bookmarks: Option<HashMap<String, Option<Trust>>>,
+    /// Saved quick commands for Keybindings rows, trust fingerprints, and readable titles.
+    quick_commands_meta: Option<HashMap<String, nekoterm_store::QuickCommand>>,
+    quick_commands_list: Vec<nekoterm_store::QuickCommand>,
     /// The stored keybindings as this dialog last knew them (when it opened, then as last saved):
     /// a save applies only what the user changed here on top of what is stored now, so a change
     /// made elsewhere meanwhile (an import) is not overwritten.
@@ -782,6 +887,62 @@ impl SettingsDialog {
         let al = f64::from(s.auto_lock_minutes);
         let auto_lock =
             cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
+        let locale_options: Vec<SelectOption> = crate::i18n::Locale::ALL
+            .iter()
+            .map(|l| SelectOption::new(l.as_setting_str(), l.label()))
+            .collect();
+        let initial_locale = crate::i18n::from_settings(&s).as_setting_str().to_string();
+        let locale_select = cx.new(|cx| {
+            let mut sel = Select::new(locale_options, Some(initial_locale), p, cx);
+            sel.set_width(px(220.0));
+            sel
+        });
+        subs.push(cx.subscribe(
+            &locale_select,
+            |this, _sel, ev: &SelectEvent, cx| match ev {
+                SelectEvent::Changed(val) => {
+                    let v = val.clone();
+                    this.queue(
+                        crate::i18n::SETTING_KEY,
+                        move |s| {
+                            if v == "auto" {
+                                s.extra.remove(crate::i18n::SETTING_KEY);
+                            } else {
+                                s.extra
+                                    .insert(crate::i18n::SETTING_KEY.to_string(), v.clone().into());
+                            }
+                        },
+                        cx,
+                    );
+                    this.flush(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        let ct = crate::connect::mapping::ssh_connect_timeout_secs(&s) as f64;
+        let ssh_connect_timeout = cx.new(|cx| {
+            NumberField::new(
+                "settings-ssh-connect-timeout",
+                ct,
+                crate::connect::mapping::MIN_SSH_CONNECT_TIMEOUT_SECS as f64,
+                crate::connect::mapping::MAX_SSH_CONNECT_TIMEOUT_SECS as f64,
+                1.0,
+                true,
+                cx,
+            )
+        });
+        let ka = crate::connect::mapping::ssh_keepalive_secs(&s) as f64;
+        let ssh_keepalive = cx.new(|cx| {
+            NumberField::new(
+                "settings-ssh-keepalive",
+                ka,
+                0.0,
+                crate::connect::mapping::MAX_SSH_KEEPALIVE_SECS as f64,
+                1.0,
+                true,
+                cx,
+            )
+        });
         let shell = cx.new(|cx| {
             TextField::new("settings-shell", cx)
                 .placeholder(shell_placeholder(
@@ -809,6 +970,38 @@ impl SettingsDialog {
                 f.set_enabled(false, cx);
             }
             f
+        });
+        let ai_endpoint_val = s
+            .extra
+            .get(crate::ai_panel::AI_ENDPOINT_KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ai_endpoint = cx.new(|cx| {
+            TextField::new("settings-ai-endpoint", cx)
+                .placeholder("https://api.openai.com/v1 or http://localhost:11434/v1")
+                .with_text(ai_endpoint_val)
+        });
+        let ai_endpoint_err = if ai_endpoint_val.trim().is_empty() {
+            None
+        } else {
+            nekoterm_core::ai::validate_endpoint_url(ai_endpoint_val)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let ai_model_val = s
+            .extra
+            .get(crate::ai_panel::AI_MODEL_KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ai_model = cx.new(|cx| {
+            TextField::new("settings-ai-model", cx)
+                .placeholder("llama3.2 / gpt-4o-mini / claude-sonnet-4-5")
+                .with_text(ai_model_val)
+        });
+        let ai_key_input = cx.new(|cx| {
+            TextField::new("settings-ai-key", cx)
+                .masked()
+                .placeholder("Enter API key to save in Vault / Keychain")
         });
 
         // The font family: a combo (installed fonts to pick from, free text accepted).
@@ -892,6 +1085,16 @@ impl SettingsDialog {
             move |s| s.auto_lock_minutes = v as u32,
             cx
         ));
+        num!(ssh_connect_timeout, |t, v, cx| t.queue(
+            crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+            move |s| crate::connect::mapping::set_ssh_connect_timeout_secs(s, v as u64),
+            cx
+        ));
+        num!(ssh_keepalive, |t, v, cx| t.queue(
+            crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            move |s| crate::connect::mapping::set_ssh_keepalive_secs(s, v as u64),
+            cx
+        ));
         // Text fields.
         subs.push(
             cx.subscribe(&shell, |this, f, ev: &FieldEvent, cx| match ev {
@@ -973,12 +1176,123 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
+        subs.push(
+            cx.subscribe(&ai_endpoint, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.ai_endpoint_err = if t.is_empty() {
+                        None
+                    } else {
+                        nekoterm_core::ai::validate_endpoint_url(&t)
+                            .err()
+                            .map(|e| e.to_string())
+                    };
+                    if this.ai_endpoint_err.is_none() {
+                        this.queue(
+                            crate::ai_panel::AI_ENDPOINT_KEY,
+                            move |s| {
+                                if t.is_empty() {
+                                    s.extra.remove(crate::ai_panel::AI_ENDPOINT_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_ENDPOINT_KEY.into(),
+                                        t.clone().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.queue(
+                        crate::ai_panel::AI_MODEL_KEY,
+                        move |s| {
+                            if t.is_empty() {
+                                s.extra.remove(crate::ai_panel::AI_MODEL_KEY);
+                            } else {
+                                s.extra
+                                    .insert(crate::ai_panel::AI_MODEL_KEY.into(), t.clone().into());
+                            }
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&ai_key_input, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Submit => this.save_ai_api_key(cx),
+                FieldEvent::Cancel => this.close(cx),
+                FieldEvent::Changed => {}
+            }),
+        );
+        let startup_layout = cx.new(|cx| {
+            let mut sel = Select::new(Vec::new(), crate::layouts_ui::startup_layout_id(&s), p, cx);
+            sel.set_placeholder("Select a saved layout...");
+            sel
+        });
+        subs.push(
+            cx.subscribe(&startup_layout, |this, _sel, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(id) = ev;
+                let id = id.clone();
+                this.queue(
+                    crate::layouts_ui::STARTUP_LAYOUT_ID_KEY,
+                    move |s| {
+                        if id.is_empty() {
+                            s.extra.remove(crate::layouts_ui::STARTUP_LAYOUT_ID_KEY);
+                        } else {
+                            s.extra.insert(
+                                crate::layouts_ui::STARTUP_LAYOUT_ID_KEY.to_string(),
+                                serde_json::json!(id),
+                            );
+                        }
+                    },
+                    cx,
+                );
+            }),
+        );
 
         let search = cx.new(|cx| {
             TextField::new("settings-search", cx)
                 .placeholder("Search settings")
                 .with_padding(search::ICON_ROOM, search::HINT_ROOM)
         });
+        let kb_filter =
+            cx.new(|cx| TextField::new("settings-kb-filter", cx).placeholder("Filter shortcuts"));
+        subs.push(
+            cx.subscribe(&kb_filter, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    this.clear_key_edit();
+                    this.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                FieldEvent::Cancel => {
+                    if matches!(this.key_edit, KeyEdit::Capturing(_)) {
+                        this.key_edit = KeyEdit::Idle;
+                        this.key_msg = None;
+                        cx.notify();
+                    } else if !this.kb_filter.read(cx).text().is_empty() {
+                        this.kb_filter.update(cx, |f, cx| f.clear(cx));
+                        cx.notify();
+                    } else {
+                        this.escape(cx);
+                    }
+                }
+                FieldEvent::Submit => {}
+            }),
+        );
         subs.push(
             cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => this.search_changed(cx),
@@ -986,11 +1300,12 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.escape(cx),
             }),
         );
-        // An import (or another window) changed the settings: the label rows and sync status follow.
+        // An import (or another window / modal like MCP Servers) changed the settings: resync live rows.
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
             |this: &mut SettingsDialog, cx| {
                 this.env_resync(cx);
                 this.sync_resync(cx);
+                this.sync_mcp_servers_from_global(cx);
             },
         ));
         // The root ended the preview by itself (another tab came to the front): the theme shown
@@ -1003,7 +1318,7 @@ impl SettingsDialog {
         ));
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
-        let quick = quick_commands::QuickUi::new(cx);
+        let quick = quick_commands::QuickUi::new(p, cx);
         let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
         let bg = background::BgUi::new(&s, cx);
         let keymap = cx
@@ -1031,15 +1346,24 @@ impl SettingsDialog {
             hist_conn,
             hist_quick,
             auto_lock,
+            locale_select,
+            ssh_connect_timeout,
+            ssh_keepalive,
             shell,
             shell_err: None,
             shell_args,
             args_err: None,
+            startup_layout,
+            startup_layouts: None,
             import_path,
             export_path,
             sync_path,
             sync_status: None,
             sync_msg: None,
+            ai_endpoint,
+            ai_endpoint_err,
+            ai_model,
+            ai_key_input,
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -1054,8 +1378,11 @@ impl SettingsDialog {
             env: Default::default(),
             keymap,
             key_edit: KeyEdit::Idle,
+            kb_filter,
             key_msg: None,
             bookmarks: None,
+            quick_commands_meta: None,
+            quick_commands_list: Vec::new(),
             kb_base,
             search,
             results: Vec::new(),
@@ -1070,6 +1397,8 @@ impl SettingsDialog {
         };
         dialog.load_bookmark_info(cx);
         dialog.load_sync_status(cx);
+        dialog.load_quick_command_info(cx);
+        dialog.reload_startup_layouts(cx);
         dialog
     }
 
@@ -1089,6 +1418,35 @@ impl SettingsDialog {
                     this.sync_status = status;
                     cx.notify();
                 }
+            },
+        );
+    }
+
+    pub(crate) fn reload_startup_layouts(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().list_layouts().ok(),
+            |this, list, cx| {
+                let layouts = list.flatten().unwrap_or_default();
+                let opts: Vec<SelectOption> = layouts
+                    .iter()
+                    .map(|l| {
+                        let panes = l.tree.leaf_count();
+                        let label = if panes == 1 {
+                            format!("{} (1 pane)", display_text(&l.name, 48))
+                        } else {
+                            format!("{} ({panes} panes)", display_text(&l.name, 48))
+                        };
+                        SelectOption::new(l.id.clone(), label)
+                    })
+                    .collect();
+                let selected = crate::layouts_ui::startup_layout_id(&this.s);
+                this.startup_layout.update(cx, |sel, cx| {
+                    sel.set_options(opts, cx);
+                    sel.set_selected(selected.as_deref(), cx);
+                });
+                this.startup_layouts = Some(layouts);
+                cx.notify();
             },
         );
     }
@@ -1181,21 +1539,156 @@ impl SettingsDialog {
         );
     }
 
-    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
-    /// info has not loaded (or the bookmark does not exist).
+    /// Read all saved quick commands so Keybindings shows a recorder row per quick command and
+    /// computes trust fingerprints when binding one here.
+    fn load_quick_command_info(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().list_quick_commands().ok(),
+            |this, r, cx| {
+                if let Some(Some(list)) = r {
+                    this.set_quick_commands_meta(&list);
+                } else {
+                    this.quick_commands_meta.get_or_insert_with(HashMap::new);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn set_quick_commands_meta(&mut self, list: &[nekoterm_store::QuickCommand]) {
+        self.quick_commands_list = list.to_vec();
+        self.quick_commands_meta = Some(list.iter().map(|q| (q.id.clone(), q.clone())).collect());
+    }
+
+    pub(super) fn upsert_quick_command_meta(&mut self, q: &nekoterm_store::QuickCommand) {
+        if let Some(slot) = self
+            .quick_commands_list
+            .iter_mut()
+            .find(|item| item.id == q.id)
+        {
+            *slot = q.clone();
+        } else {
+            self.quick_commands_list.push(q.clone());
+        }
+        self.quick_commands_meta
+            .get_or_insert_with(HashMap::new)
+            .insert(q.id.clone(), q.clone());
+    }
+
+    /// Remove any keybinding pointing to a deleted quick command so no stale chord remains.
+    pub(super) fn unbind_deleted_quick_command(&mut self, id: &str, cx: &mut Context<Self>) {
+        let action = Action::RunQuickCommand { id: id.to_string() };
+        if self.key_edit.references(&action) {
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
+        }
+        self.quick_commands_list.retain(|q| q.id != id);
+        if let Some(meta) = self.quick_commands_meta.as_mut() {
+            meta.remove(id);
+        }
+        let had_in_store = self
+            .s
+            .keybindings
+            .keys()
+            .any(|k| crate::actions::parse(k).ok().as_ref() == Some(&action));
+        let had_in_keymap = !self.keymap.chords(&action).is_empty()
+            || self
+                .keymap
+                .overrides()
+                .keys()
+                .any(|k| crate::actions::parse(k).ok().as_ref() == Some(&action));
+        if had_in_store || had_in_keymap {
+            let _ = self.keymap.unbind(&action);
+            let stale: Vec<String> = self
+                .keymap
+                .overrides()
+                .keys()
+                .filter(|k| crate::actions::parse(k).ok().as_ref() == Some(&action))
+                .cloned()
+                .collect();
+            for k in stale {
+                self.keymap.remove_problem(&k);
+            }
+            let o = self.keymap.overrides();
+            let base = std::mem::replace(&mut self.kb_base, o.clone());
+            let action_for_store = action.clone();
+            self.queue(
+                "keybindings",
+                move |s| {
+                    s.keybindings = merge_keybindings(&base, &o, &s.keybindings);
+                    s.keybindings.retain(|k, _| {
+                        crate::actions::parse(k).ok().as_ref() != Some(&action_for_store)
+                    });
+                    binding_trust::apply(s, &[]);
+                },
+                cx,
+            );
+            // If `s.keybindings` still differed (e.g., an over-limit entry removed above),
+            // rebuild `keymap` + `kb_base` when the store was the source of bindings.
+            if had_in_store {
+                self.keymap = Keymap::from_overrides(&self.s.keybindings);
+            }
+            self.kb_base = self.s.keybindings.clone();
+            self.flush(cx);
+        }
+    }
+
+    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark or
+    /// quick command info has not loaded (or does not exist).
     fn fingerprint_of(&self, a: &Action, cx: &App) -> Option<String> {
         if let Some(word) = a.fixed_fingerprint() {
             return crate::app::services(cx).map(|svc| svc.trust_key().fixed_fingerprint(word));
+        }
+        if let Some(id) = a.quick_command_id() {
+            let q = self.quick_commands_meta.as_ref()?.get(id)?;
+            return crate::app::services(cx).map(|svc| {
+                svc.trust_key()
+                    .quick_command_fingerprint(id, &q.fingerprint())
+            });
         }
         a.bookmark_id()
             .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
             .map(|i| i.fingerprint.clone())
     }
 
-    /// The bookmark's info had not loaded when the binding was made: read it now and write the
-    /// confirmation record when it arrives (a record with no fingerprint would never match and
-    /// the binding would ask on its first use).
+    /// The bookmark's or quick command's info had not loaded when the binding was made: read it
+    /// now and write the confirmation record when it arrives (a record with no fingerprint would
+    /// never match and the binding would ask on its first use).
     fn record_when_known(&mut self, chord: Chord, action: Action, cx: &mut Context<Self>) {
+        if let Some(id) = action.quick_command_id().map(str::to_string) {
+            with_store(
+                cx,
+                move |svc| {
+                    let q = svc.store().get_quick_command(&id).ok()?;
+                    let fp = svc
+                        .trust_key()
+                        .quick_command_fingerprint(&q.id, &q.fingerprint());
+                    Some((q, fp))
+                },
+                move |this, r, cx| {
+                    let Some((q, fp)) = r.flatten() else {
+                        return;
+                    };
+                    let rec = binding_trust::record(&chord, &action, &fp);
+                    this.quick_commands_meta
+                        .get_or_insert_with(HashMap::new)
+                        .insert(q.id.clone(), q);
+                    let (c2, a2) = (chord.to_string_canonical(), action.text());
+                    this.queue(
+                        "binding-record",
+                        move |s| {
+                            if s.keybindings.get(&a2) == Some(&c2) {
+                                binding_trust::apply(s, std::slice::from_ref(&rec));
+                            }
+                        },
+                        cx,
+                    );
+                    this.flush(cx);
+                },
+            );
+            return;
+        }
         let Some(id) = action.bookmark_id().map(str::to_string) else {
             return;
         };
@@ -1352,6 +1845,29 @@ impl SettingsDialog {
         // write fails): the list that decides for the next connection is the root's.
         cx.emit(AppRequest::RevokeX11Host(fingerprint));
         cx.notify();
+    }
+
+    fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::revoke(&mut self.s, &fingerprint);
+        cx.emit(AppRequest::RevokeAgentFwdHost(fingerprint));
+        cx.notify();
+    }
+
+    pub(crate) fn close_from_backdrop(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.key_edit, KeyEdit::Capturing(_)) {
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
+            cx.notify();
+            return;
+        }
+        if self.quick.editing.is_some()
+            || self.pf.editing.is_some()
+            || self.te.draft.as_ref().is_some_and(|d| d.is_dirty())
+            || self.theme_op.is_running()
+        {
+            return;
+        }
+        self.close(cx);
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -1555,17 +2071,66 @@ impl SettingsDialog {
         .detach();
     }
 
+    fn browse_export(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
+            return;
+        };
+        let text = t.to_text();
+        let cur = self.export_path.read(cx).text().trim().to_string();
+        let dir = Path::new(&cur)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(nekoterm_store::default_export_dir);
+        let suggested = theme_export_suggested_name(&t.name);
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        self.spawn_browse_export(rx, text, cx);
+    }
+
+    fn spawn_browse_export(
+        &mut self,
+        rx: futures::channel::oneshot::Receiver<gpui::Result<Option<std::path::PathBuf>>>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let msg = match rx.await {
+                Ok(Ok(Some(p))) => {
+                    let _ = this.update(cx, |d, cx| {
+                        let s = p.to_string_lossy().to_string();
+                        d.export_path.update(cx, |f, cx| f.set_text(&s, cx));
+                        d.export_theme_text(s.trim().to_string(), text, cx);
+                    });
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    format!("The system file picker is not available ({e}). Type the path instead.")
+                }
+                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+            };
+            let _ = this.update(cx, |d, cx| {
+                d.themes_msg = Some((false, msg));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn export_selected(&mut self, cx: &mut Context<Self>) {
         let path = self.export_path.read(cx).text().trim().to_string();
         let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
+        self.export_theme_text(path, t.to_text(), cx);
+    }
+
+    fn export_theme_text(&mut self, path: String, text: String, cx: &mut Context<Self>) {
         if path.is_empty() {
             self.themes_msg = Some((false, "Enter a file path to write the theme to.".into()));
             cx.notify();
             return;
         }
-        let text = t.to_text();
         let p2 = path.clone();
         crate::app::bg(
             cx,
@@ -1797,7 +2362,7 @@ impl SettingsDialog {
 
     fn capture_key(&mut self, action: Action, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift) {
+        match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift, m.platform) {
             Capture::Ignore => {}
             Capture::Cancel => {
                 self.key_edit = KeyEdit::Idle;
@@ -1805,9 +2370,10 @@ impl SettingsDialog {
             }
             Capture::Unbind => {
                 self.key_edit = KeyEdit::Idle;
+                let title = self.action_title(&action);
                 match self.keymap.unbind(&action) {
                     Ok(()) => {
-                        self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
+                        self.key_msg = Some(format!("\"{title}\" is now unbound."));
                         self.persist_keymap(None, cx);
                     }
                     Err(e) => self.key_msg = Some(e.to_string()),
@@ -1815,11 +2381,11 @@ impl SettingsDialog {
             }
             Capture::Chord(c) => {
                 let s = c.to_string_canonical();
+                let title = self.action_title(&action);
                 match self.keymap.rebind(&action, &s) {
                     Ok(_) => {
                         self.key_edit = KeyEdit::Idle;
-                        self.key_msg =
-                            Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
+                        self.key_msg = Some(format!("\"{title}\" is now {}.", c.pretty()));
                         self.persist_keymap(Some((&action, &s)), cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
@@ -1831,11 +2397,11 @@ impl SettingsDialog {
                         self.key_edit = KeyEdit::WarnTerminal { action, chord: s };
                     }
                     Err(BindError::Conflict(other)) => {
-                        self.key_msg =
-                            Some(BindError::Conflict(other.clone()).to_string().replace(
-                                "already used",
-                                &format!("{} is already used", c.pretty()),
-                            ));
+                        self.key_msg = Some(format!(
+                            "{} is already used by \"{}\"",
+                            c.pretty(),
+                            self.action_title(&other)
+                        ));
                         self.key_edit = KeyEdit::Conflict(PendingConflict {
                             action,
                             chord: s,
@@ -1860,17 +2426,21 @@ impl SettingsDialog {
     /// The user accepted the warning about a chord terminal programs use.
     fn bind_anyway(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::WarnTerminal { action, chord } = std::mem::take(&mut self.key_edit) {
+            let title = self.action_title(&action);
             match self.keymap.rebind_confirmed(&action, &chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
-                        "\"{}\" is now {}.",
-                        action.title(),
+                        "\"{title}\" is now {}.",
                         Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
                     ));
                     self.persist_keymap(Some((&action, &chord)), cx);
                 }
                 Err(BindError::Conflict(other)) => {
-                    self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
+                    let pretty = Chord::parse(&chord).map_or_else(|| chord.clone(), |c| c.pretty());
+                    self.key_msg = Some(format!(
+                        "{pretty} is already used by \"{}\"",
+                        self.action_title(&other)
+                    ));
                     self.key_edit = KeyEdit::Conflict(PendingConflict {
                         action,
                         chord,
@@ -1883,6 +2453,38 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
+        self.clear_key_edit();
+        self.kb_filter.update(cx, |f, cx| f.clear(cx));
+        self.keymap.reset_all();
+        self.kb_base.clear();
+        self.key_msg = Some("All shortcuts were reset to their defaults.".into());
+        self.queue("keybindings", clear_all_keybindings, cx);
+        self.flush(cx);
+        self.show_key_message(cx);
+    }
+
+    fn ask_reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.key_edit, KeyEdit::Capturing(_)) {
+            self.key_edit = KeyEdit::Idle;
+            cx.notify();
+        }
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Reset all shortcuts?".into(),
+            message: "Reset all keyboard shortcuts to their defaults? Custom shortcuts and unbound actions will be lost.".into(),
+            confirm_label: "Reset all".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |_w, cx| {
+                me.update(cx, |d, cx| d.reset_all_keybindings(cx));
+            }),
+        })));
+    }
+
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::Conflict(c) = std::mem::take(&mut self.key_edit) {
             if let Err(e) = self.keymap.unbind(&c.other) {
@@ -1891,12 +2493,12 @@ impl SettingsDialog {
                 cx.notify();
                 return;
             }
+            let action_title = self.action_title(&c.action);
+            let other_title = self.action_title(&c.other);
             match self.keymap.rebind_confirmed(&c.action, &c.chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
-                        "\"{}\" now uses it; \"{}\" is unbound.",
-                        c.action.title(),
-                        c.other.title()
+                        "\"{action_title}\" now uses it; \"{other_title}\" is unbound."
                     ));
                     self.persist_keymap(Some((&c.action, &c.chord)), cx);
                 }
@@ -1918,6 +2520,8 @@ impl SettingsDialog {
             &self.hist_conn,
             &self.hist_quick,
             &self.auto_lock,
+            &self.ssh_connect_timeout,
+            &self.ssh_keepalive,
         ] {
             n.update(cx, |n, cx| n.set_palette(p, cx));
         }
@@ -1927,8 +2531,12 @@ impl SettingsDialog {
             &self.import_path,
             &self.export_path,
             &self.sync_path,
+            &self.ai_endpoint,
+            &self.ai_model,
+            &self.ai_key_input,
             &self.bg.path,
             &self.search,
+            &self.kb_filter,
         ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
@@ -1937,6 +2545,7 @@ impl SettingsDialog {
         self.pf.push_palette(p, cx);
         self.te.push_palette(p, cx);
         self.env.push_palette(p, cx);
+        self.locale_select.update(cx, |s, _| s.set_palette(p));
     }
 
     /// The Updates row with the update mark, the time of the last check and "Check now".
@@ -1994,12 +2603,141 @@ impl SettingsDialog {
         form_row("Updates", Some(hint.into()), control, p)
     }
 
+    fn toolbar_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use nekoterm_store::toolbar::{
+            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings, save_to_settings,
+        };
+        let cfg = load_from_settings(&self.s);
+        let pos_segs = vec![
+            segment(
+                "tb-pos-hidden",
+                "Hidden",
+                cfg.position == ToolbarPosition::Hidden,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.position = ToolbarPosition::Hidden;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-pos-top",
+                "Top",
+                cfg.position == ToolbarPosition::Top,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.position = ToolbarPosition::Top;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+        ];
+        let label_segs = vec![
+            segment(
+                "tb-lbl-icons",
+                "Icons",
+                cfg.label_mode == ToolbarLabelMode::Icons,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::Icons;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-lbl-both",
+                "Icons + labels",
+                cfg.label_mode == ToolbarLabelMode::IconsAndLabels,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::IconsAndLabels;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+            segment(
+                "tb-lbl-labels",
+                "Labels",
+                cfg.label_mode == ToolbarLabelMode::Labels,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.queue(
+                        SETTING_KEY,
+                        |s| {
+                            let mut c = load_from_settings(s);
+                            c.label_mode = ToolbarLabelMode::Labels;
+                            save_to_settings(s, &c);
+                        },
+                        cx,
+                    );
+                }),
+            ),
+        ];
+        let control = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(segmented("toolbar-position", p, pos_segs))
+            .child(segmented("toolbar-labels", p, label_segs))
+            .child(button(
+                "toolbar-customize",
+                "Customize toolbar...",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    let cfg = load_from_settings(&this.s);
+                    this.close(cx);
+                    cx.emit(AppRequest::CustomizeToolbar(cfg));
+                }),
+            ));
+        self.setting_row_stacked(
+            SETTING_KEY,
+            form_row_stacked(
+                "Toolbar",
+                Some("Quick action buttons, dropdown menus and live status widgets below the tab strip".into()),
+                control,
+                p,
+            ),
+            p,
+            cx,
+        )
+    }
+
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use crate::i18n::{Msg, from_settings, t};
+        let locale = from_settings(&self.s);
         let s = &self.s;
         let confirm = s.confirm_on_close;
         let check_updates = s.check_updates;
         let reopen_tabs = s.reopen_tabs_after_update;
         let hist = s.history_enabled;
+        let ssh_sharing = s.ssh_connection_sharing;
         let uc = self.s.update_channel;
         let uc_seg =
             |id: &'static str, label: &'static str, v: UpdateChannel, cx: &mut Context<Self>| {
@@ -2018,13 +2756,96 @@ impl SettingsDialog {
             uc_seg("uc-stable", "Stable", UpdateChannel::Stable, cx),
             uc_seg("uc-rc", "Release candidates", UpdateChannel::Rc, cx),
         ];
+        let sr_mode = crate::layouts_ui::StartupRestoreMode::from_settings(s);
+        let sr_seg = |id: &'static str,
+                      label: &'static str,
+                      v: crate::layouts_ui::StartupRestoreMode,
+                      cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                sr_mode == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    let val = v.as_str();
+                    this.queue(
+                        crate::layouts_ui::STARTUP_RESTORE_KEY,
+                        move |s| {
+                            if val == "off" {
+                                s.extra.remove(crate::layouts_ui::STARTUP_RESTORE_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::layouts_ui::STARTUP_RESTORE_KEY.to_string(),
+                                    serde_json::json!(val),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let sr_segs: Vec<crate::ui::widgets::Seg> = vec![
+            sr_seg(
+                "sr-off",
+                "Fresh shell",
+                crate::layouts_ui::StartupRestoreMode::Off,
+                cx,
+            ),
+            sr_seg(
+                "sr-last",
+                "Last session",
+                crate::layouts_ui::StartupRestoreMode::LastSession,
+                cx,
+            ),
+            sr_seg(
+                "sr-layout",
+                "Saved layout",
+                crate::layouts_ui::StartupRestoreMode::Layout,
+                cx,
+            ),
+        ];
+        self.startup_layout.update(cx, |sel, _| sel.set_palette(*p));
+        let layout_row = (sr_mode == crate::layouts_ui::StartupRestoreMode::Layout).then(|| {
+            let chosen = crate::layouts_ui::startup_layout_id(&self.s);
+            let hint = match &self.startup_layouts {
+                Some(ls) if ls.is_empty() => {
+                    "No saved layouts yet — save a tab first. Falls back to a local shell."
+                }
+                Some(ls)
+                    if chosen
+                        .as_deref()
+                        .is_some_and(|id| !ls.iter().any(|l| l.id == id)) =>
+                {
+                    "The selected layout no longer exists — falls back to a local shell."
+                }
+                _ => "Remote connections in the layout open as Reconnect placeholders at startup.",
+            };
+            form_row(
+                "Startup layout",
+                Some(hint.into()),
+                self.startup_layout.clone(),
+                p,
+            )
+        });
         div()
             .flex()
             .flex_col()
-            .child(section_title("General", p))
+            .child(section_title(t(locale, Msg::SecGeneral), p))
+            .child(self.setting_row(
+                crate::i18n::SETTING_KEY,
+                form_row(
+                    t(locale, Msg::LanguageTitle),
+                    Some(t(locale, Msg::LanguageHint).into()),
+                    self.locale_select.clone(),
+                    p,
+                ),
+                p,
+                cx,
+            ))
             .child(self.check_row("confirm_on_close", checkbox(
                     "confirm-close",
-                    "Ask before closing a window with open sessions",
+                    t(locale, Msg::ConfirmOnClose),
                     confirm,
                     true,
                     p,
@@ -2043,7 +2864,7 @@ impl SettingsDialog {
                 crate::ui::tab_number::KEY,
                 checkbox(
                     "tab-numbers",
-                    "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
+                    t(locale, Msg::ShowTabNumbers),
                     crate::ui::tab_number::enabled(&self.s),
                     true,
                     p,
@@ -2070,7 +2891,7 @@ impl SettingsDialog {
                 crate::tab_activity::KEY,
                 checkbox(
                     "tab-activity",
-                    "Show activity on background tabs",
+                    t(locale, Msg::ShowTabActivity),
                     crate::tab_activity::enabled(&self.s),
                     true,
                     p,
@@ -2093,10 +2914,140 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Updates", p))
+            .child(self.setting_row(
+                crate::ui::titlebar::KEY,
+                form_row(
+                    "Title bar",
+                    Some("Applies to new windows; restart to take effect.".into()),
+                    checkbox(
+                        "custom-titlebar",
+                        "Custom title bar with tabs",
+                        crate::ui::titlebar::enabled(&self.s),
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let on = !crate::ui::titlebar::enabled(&this.s);
+                            this.queue(
+                                crate::ui::titlebar::KEY,
+                                move |s| {
+                                    if on {
+                                        s.extra.remove(crate::ui::titlebar::KEY);
+                                    } else {
+                                        s.extra.insert(
+                                            crate::ui::titlebar::KEY.to_string(),
+                                            false.into(),
+                                        );
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::status_bar::KEY,
+                checkbox(
+                    "status-bar",
+                    "Show bottom status bar",
+                    crate::status_bar::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::status_bar::enabled(&this.s);
+                        this.queue(
+                            crate::status_bar::KEY,
+                            move |s| crate::status_bar::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.toolbar_row(p, cx))
+            .child(section_title("Connections", p))
+            .child(self.check_row(
+                crate::reconnect::AUTO_RECONNECT_KEY,
+                checkbox(
+                    "auto-reconnect",
+                    "Automatically reconnect dropped SSH and telnet sessions",
+                    crate::reconnect::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::reconnect::enabled(&this.s);
+                        this.queue(
+                            crate::reconnect::AUTO_RECONNECT_KEY,
+                            move |s| crate::reconnect::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+                form_row(
+                    "SSH connect timeout",
+                    Some("seconds (5\u{2013}120); ssh_config overrides".into()),
+                    self.ssh_connect_timeout.clone(),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::connect::mapping::SSH_KEEPALIVE_KEY,
+                form_row(
+                    "SSH keepalive interval",
+                    Some("seconds (0 = off); bookmark or ssh_config overrides".into()),
+                    self.ssh_keepalive.clone(),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                "ssh.connection_sharing",
+                checkbox(
+                    "ssh-connection-sharing",
+                    "Share SSH connections across panes and Files",
+                    ssh_sharing,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "ssh.connection_sharing",
+                            move |s| s.ssh_connection_sharing = !ssh_sharing,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title("Startup", p))
+            .child(self.setting_row_stacked(
+                crate::layouts_ui::STARTUP_RESTORE_KEY,
+                form_row_stacked(
+                    "On startup",
+                    Some("Default opens one fresh local shell. Last session restores your non-private tabs and split trees, keeping remote sessions as Reconnect placeholders.".into()),
+                    segmented("startup-restore", p, sr_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .children(layout_row)
+            .child(section_title(t(locale, Msg::UpdatesSection), p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",
-                    "Check for updates automatically",
+                    t(locale, Msg::CheckUpdates),
                     check_updates,
                     true,
                     p,
@@ -2113,7 +3064,7 @@ impl SettingsDialog {
             ))
             .child(self.check_row("reopen_tabs_after_update", checkbox(
                     "reopen-tabs-after-update",
-                    "After an update, reopen my tabs",
+                    t(locale, Msg::ReopenTabsAfterUpdate),
                     reopen_tabs,
                     true,
                     p,
@@ -2131,7 +3082,7 @@ impl SettingsDialog {
             .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
-                    "Update channel",
+                    t(locale, Msg::UpdateChannel),
                     Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
                     segmented("update-channel", p, uc_segs),
                     p,
@@ -2141,7 +3092,7 @@ impl SettingsDialog {
             ))
             .child(self.update_status_row(p, cx))
             .child(form_row(
-                "About NekoTerm",
+                t(locale, Msg::AboutApp),
                 Some("the version, the build, the update channel and the time of the last update check".into()),
                 button(
                     "about-open",
@@ -2154,7 +3105,7 @@ impl SettingsDialog {
                 p,
             ))
             .child(form_row(
-                "Report a problem",
+                t(locale, Msg::ReportProblem),
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 button(
                     "report-problem-open",
@@ -2168,10 +3119,10 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(section_title("History", p))
+            .child(section_title(t(locale, Msg::HistorySection), p))
             .child(self.check_row("history_enabled", checkbox(
                     "history-enabled",
-                    "Remember connections and quick-connect entries",
+                    t(locale, Msg::HistoryEnabled),
                     hist,
                     true,
                     p,
@@ -2184,14 +3135,14 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "history_max_connections",
-                form_row("Connections kept", None, self.hist_conn.clone(), p),
+                form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
                 p,
                 cx,
             ))
             .child(self.setting_row(
                 "history_max_quick_connect",
                 form_row(
-                    "Quick-connect entries kept",
+                    t(locale, Msg::QuickConnectKept),
                     None,
                     self.hist_quick.clone(),
                     p,
@@ -2206,7 +3157,7 @@ impl SettingsDialog {
                     .py(px(4.0))
                     .child(button(
                         "clear-conn",
-                        "Clear connection history",
+                        t(locale, Msg::ClearConnHistory),
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -2214,7 +3165,7 @@ impl SettingsDialog {
                     ))
                     .child(button(
                         "clear-quick",
-                        "Clear quick-connect history",
+                        t(locale, Msg::ClearQuickHistory),
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -2223,6 +3174,339 @@ impl SettingsDialog {
             )
             .child(self.render_sync_section(p, cx))
             .child(self.render_env_labels(p, cx))
+            .child(self.render_ai_mcp(p, cx))
+    }
+
+    fn sync_mcp_servers_from_global(&mut self, cx: &mut Context<Self>) {
+        if self.pending.contains_key(crate::mcp_modal::MCP_SERVERS_KEY) {
+            return;
+        }
+        let fresh = crate::app::settings(cx)
+            .extra
+            .get(crate::mcp_modal::MCP_SERVERS_KEY)
+            .cloned();
+        let changed = self.s.extra.get(crate::mcp_modal::MCP_SERVERS_KEY) != fresh.as_ref();
+        match fresh {
+            Some(v) => {
+                self.s
+                    .extra
+                    .insert(crate::mcp_modal::MCP_SERVERS_KEY.to_string(), v);
+            }
+            None => {
+                self.s.extra.remove(crate::mcp_modal::MCP_SERVERS_KEY);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn save_ai_api_key(&mut self, cx: &mut Context<Self>) {
+        enum SaveErr {
+            NeedsUnlock(String),
+            Message(String),
+        }
+        let raw = self.ai_key_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            self.toast(ToastLevel::Info, "Enter an API key first.", cx);
+            return;
+        }
+        let secret = nekoterm_store::SecretString::new(raw);
+        with_store(
+            cx,
+            move |svc| -> Result<(), SaveErr> {
+                let save_once = || {
+                    let secrets = svc.secret_store()?;
+                    svc.store().save_ai_api_key(&*secrets, &secret)
+                };
+                let res = match save_once() {
+                    Err(nekoterm_store::Error::BackendChanged) => {
+                        svc.forget_secret_store();
+                        save_once()
+                    }
+                    r => r,
+                };
+                res.map_err(|e| {
+                    if matches!(
+                        e,
+                        nekoterm_store::Error::VaultLocked
+                            | nekoterm_store::Error::VaultNotInitialised
+                            | nekoterm_store::Error::VaultChanged
+                    ) {
+                        SaveErr::NeedsUnlock(crate::app::describe_store_error(&e))
+                    } else {
+                        SaveErr::Message(crate::app::describe_store_error_for(svc, &e))
+                    }
+                })
+            },
+            |this, res, cx| match res {
+                Some(Ok(())) => {
+                    this.ai_key_input.update(cx, |f, cx| f.clear(cx));
+                    this.queue(
+                        crate::ai_panel::AI_KEY_SOURCE_KEY,
+                        |s| {
+                            s.extra
+                                .insert(crate::ai_panel::AI_KEY_SOURCE_KEY.into(), "vault".into());
+                        },
+                        cx,
+                    );
+                    this.toast(
+                        ToastLevel::Success,
+                        "AI API key saved to encrypted storage.",
+                        cx,
+                    );
+                }
+                Some(Err(SaveErr::NeedsUnlock(why))) => {
+                    this.toast(ToastLevel::Info, why, cx);
+                    cx.emit(AppRequest::Open(DialogKind::Unlock {
+                        reason: "Unlock to save your AI API key.".into(),
+                    }));
+                }
+                Some(Err(SaveErr::Message(why))) => {
+                    this.toast(ToastLevel::Error, why, cx);
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn clear_ai_api_key(&mut self, cx: &mut Context<Self>) {
+        enum ClearErr {
+            NeedsUnlock(String),
+            Message(String),
+        }
+        with_store(
+            cx,
+            |svc| -> Result<bool, ClearErr> {
+                let del_once = || {
+                    let secrets = svc.secret_store()?;
+                    svc.store().delete_ai_api_key(&*secrets)
+                };
+                let res = match del_once() {
+                    Err(nekoterm_store::Error::BackendChanged) => {
+                        svc.forget_secret_store();
+                        del_once()
+                    }
+                    r => r,
+                };
+                res.map_err(|e| {
+                    if matches!(
+                        e,
+                        nekoterm_store::Error::VaultLocked
+                            | nekoterm_store::Error::VaultNotInitialised
+                            | nekoterm_store::Error::VaultChanged
+                    ) {
+                        ClearErr::NeedsUnlock(crate::app::describe_store_error(&e))
+                    } else {
+                        ClearErr::Message(crate::app::describe_store_error_for(svc, &e))
+                    }
+                })
+            },
+            |this, res, cx| match res {
+                Some(Ok(true)) => {
+                    this.toast(ToastLevel::Success, "Saved AI API key removed.", cx);
+                }
+                Some(Ok(false)) => {
+                    this.toast(ToastLevel::Info, "No AI API key was saved.", cx);
+                }
+                Some(Err(ClearErr::NeedsUnlock(why))) => {
+                    this.toast(ToastLevel::Info, why, cx);
+                    cx.emit(AppRequest::Open(DialogKind::Unlock {
+                        reason: "Unlock to remove your saved AI API key.".into(),
+                    }));
+                }
+                Some(Err(ClearErr::Message(why))) => {
+                    this.toast(ToastLevel::Error, why, cx);
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn render_ai_mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use nekoterm_core::ai::{AiKeySource, AiProvider};
+        let (provider, _ep, _model, key_source) = crate::ai_panel::read_ai_settings(&self.s);
+        let prov_seg =
+            |id: &'static str, label: &'static str, v: AiProvider, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    provider == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::ai_panel::AI_PROVIDER_KEY,
+                            move |s| {
+                                if v == AiProvider::Disabled {
+                                    s.extra.remove(crate::ai_panel::AI_PROVIDER_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_PROVIDER_KEY.into(),
+                                        v.as_str().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                )
+            };
+        let prov_segs = vec![
+            prov_seg("ai-prov-off", "Disabled", AiProvider::Disabled, cx),
+            prov_seg(
+                "ai-prov-openai",
+                "OpenAI-compatible",
+                AiProvider::OpenAiCompat,
+                cx,
+            ),
+            prov_seg("ai-prov-ant", "Anthropic", AiProvider::Anthropic, cx),
+        ];
+
+        let ks_seg =
+            |id: &'static str, label: &'static str, v: AiKeySource, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    key_source == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::ai_panel::AI_KEY_SOURCE_KEY,
+                            move |s| {
+                                if v == AiKeySource::None {
+                                    s.extra.remove(crate::ai_panel::AI_KEY_SOURCE_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_KEY_SOURCE_KEY.into(),
+                                        v.as_str().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                )
+            };
+        let ks_segs = vec![
+            ks_seg("ai-ks-none", "None", AiKeySource::None, cx),
+            ks_seg("ai-ks-vault", "Vault / Keychain", AiKeySource::Vault, cx),
+            ks_seg("ai-ks-env", "Env variable", AiKeySource::Env, cx),
+        ];
+
+        let mut ep_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.ai_endpoint.clone());
+        if let Some(err) = &self.ai_endpoint_err {
+            ep_col = ep_col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.danger))
+                    .child(err.clone()),
+            );
+        }
+
+        let servers = crate::mcp_modal::load_servers(&self.s);
+        let enabled_count = servers.iter().filter(|s| s.may_spawn()).count();
+        let mcp_hint = format!(
+            "{} configured, {} confirmed & enabled (machine-local, never exported)",
+            servers.len(),
+            enabled_count
+        );
+
+        let key_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().flex_1().min_w_0().child(self.ai_key_input.clone()))
+            .child(button(
+                "ai-key-save",
+                "Save key",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| this.save_ai_api_key(cx)),
+            ))
+            .child(button(
+                "ai-key-clear",
+                "Clear key",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| this.clear_ai_api_key(cx)),
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("AI Assistant & MCP", p))
+            .child(self.setting_row_stacked(
+                crate::ai_panel::AI_PROVIDER_KEY,
+                form_row_stacked(
+                    "AI assistant provider",
+                    Some("Disabled by default. Zero network calls are made until enabled and sent.".into()),
+                    segmented("ai-provider", p, prov_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::ai_panel::AI_ENDPOINT_KEY,
+                form_row(
+                    "AI endpoint URL",
+                    Some("https:// for remote hosts; http:// allowed only for localhost/127.0.0.1/[::1]".into()),
+                    ep_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::ai_panel::AI_MODEL_KEY,
+                form_row("AI model", None, self.ai_model.clone(), p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::ai_panel::AI_KEY_SOURCE_KEY,
+                form_row_stacked(
+                    "AI API key source",
+                    Some("Vault / Keychain uses encrypted storage (meta:ai); Env uses NEKOTERM_AI_API_KEY.".into()),
+                    segmented("ai-key-source", p, ks_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(form_row_stacked(
+                "AI API key (Vault / Keychain)",
+                Some("Stored encrypted under meta:ai (never shown in Saved Passwords or logs).".into()),
+                key_controls,
+                p,
+            ))
+            .child(self.setting_row(
+                crate::mcp_modal::MCP_SERVERS_KEY,
+                form_row(
+                    "MCP servers",
+                    Some(mcp_hint.into()),
+                    button(
+                        "manage-mcp-open",
+                        "Manage MCP servers...",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::McpServers))
+                        }),
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            ))
     }
 
     fn browse_sync_path(&mut self, cx: &mut Context<Self>) {
@@ -2568,6 +3852,129 @@ impl SettingsDialog {
                 cx,
             ),
         ];
+        let osc52_chosen = crate::osc52::chosen(&self.s);
+        let osc52_seg = |id: &'static str,
+                         label: &'static str,
+                         v: crate::osc52::Osc52Mode,
+                         cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                osc52_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::osc52::KEY,
+                        move |s| {
+                            if v == crate::osc52::Osc52Mode::Write {
+                                s.extra.remove(crate::osc52::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::osc52::KEY.to_string(),
+                                    crate::osc52::serialize(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let osc52_segs: Vec<crate::ui::widgets::Seg> = vec![
+            osc52_seg("osc52-off", "Off", crate::osc52::Osc52Mode::Off, cx),
+            osc52_seg(
+                "osc52-write",
+                "Write only",
+                crate::osc52::Osc52Mode::Write,
+                cx,
+            ),
+        ];
+        let notif_chosen = crate::notifications::chosen(&self.s);
+        let notif_seg = |id: &'static str,
+                         label: &'static str,
+                         v: crate::notifications::NotifyMode,
+                         cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                notif_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::notifications::KEY,
+                        move |s| {
+                            if v == crate::notifications::NotifyMode::Background {
+                                s.extra.remove(crate::notifications::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::notifications::KEY.to_string(),
+                                    crate::notifications::serialize(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let notif_segs: Vec<crate::ui::widgets::Seg> = vec![
+            notif_seg(
+                "notif-off",
+                "Off",
+                crate::notifications::NotifyMode::Off,
+                cx,
+            ),
+            notif_seg(
+                "notif-bg",
+                "Background tabs",
+                crate::notifications::NotifyMode::Background,
+                cx,
+            ),
+            notif_seg(
+                "notif-always",
+                "Always",
+                crate::notifications::NotifyMode::Always,
+                cx,
+            ),
+        ];
+        let bell_chosen = crate::view::bell_chosen(&self.s);
+        let bell_seg = |id: &'static str,
+                        label: &'static str,
+                        v: crate::view::BellMode,
+                        cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                bell_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::view::BELL_KEY,
+                        move |s| {
+                            if v == crate::view::BellMode::Visual {
+                                s.extra.remove(crate::view::BELL_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::view::BELL_KEY.to_string(),
+                                    crate::view::serialize_bell(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let bell_segs: Vec<crate::ui::widgets::Seg> = vec![
+            bell_seg("bell-off", "Off", crate::view::BellMode::Off, cx),
+            bell_seg("bell-visual", "Visual", crate::view::BellMode::Visual, cx),
+            bell_seg(
+                "bell-audible",
+                "Audible",
+                crate::view::BellMode::Audible,
+                cx,
+            ),
+        ];
         let mut font_col = div()
             .flex()
             .flex_col()
@@ -2600,14 +4007,69 @@ impl SettingsDialog {
         if let Some(e) = &self.args_err {
             args_col = args_col.child(message(e.clone(), p.danger));
         }
+        let dim_pct = crate::ui::tiles::unfocused_dim_percent(&self.s);
+        let dim_me = cx.entity();
+        let dim_control = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .min_w(px(0.0))
+            .items_center()
+            .gap_x(px(10.0))
+            .gap_y(px(4.0))
+            .child(crate::ui::slider::slider(
+                "unfocused-pane-dim",
+                f32::from(dim_pct),
+                0.0,
+                f32::from(crate::ui::tiles::MAX_UNFOCUSED_DIM_PCT),
+                1.0,
+                true,
+                p,
+                move |v, _w, app| {
+                    let pct = (v.round() as u8).min(crate::ui::tiles::MAX_UNFOCUSED_DIM_PCT);
+                    dim_me.update(app, |this, cx| {
+                        this.queue(
+                            crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                            move |s| {
+                                if pct == 0 {
+                                    s.extra.remove(crate::ui::tiles::UNFOCUSED_DIM_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ui::tiles::UNFOCUSED_DIM_KEY.to_string(),
+                                        serde_json::json!(pct),
+                                    );
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_none()
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text))
+                    .child(format!("{dim_pct}%")),
+            );
+        let ssh_bar_on =
+            crate::app::extra_bool(&self.s, crate::app::ui_keys::SSH_RESOURCE_BAR).unwrap_or(false);
+        let live_settings = crate::app::settings(cx);
+        let trigger_count = nekoterm_store::triggers::load_rules(
+            live_settings.extra.get(crate::app::ui_keys::TRIGGERS),
+        )
+        .len();
+        let locale = crate::i18n::from_settings(&self.s);
+        use crate::i18n::{Msg, t};
         div()
             .flex()
             .flex_col()
-            .child(section_title("Font", p))
+            .child(section_title(t(locale, Msg::FontSection), p))
             .child(self.setting_row(
                 "font_family",
                 form_row(
-                    "Font family",
+                    t(locale, Msg::FontFamily),
                     Some("Pick an installed monospace font, or type any name".into()),
                     font_col,
                     p,
@@ -2617,15 +4079,35 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "font_size",
-                form_row("Font size", None, self.size.clone(), p),
+                form_row(t(locale, Msg::FontSize), None, self.size.clone(), p),
                 p,
                 cx,
             ))
-            .child(section_title("Appearance", p))
+            .child(self.check_row(
+                crate::ligatures::KEY,
+                checkbox(
+                    "font-ligatures",
+                    "Font ligatures",
+                    crate::ligatures::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::ligatures::enabled(&this.s);
+                        this.queue(
+                            crate::ligatures::KEY,
+                            move |s| crate::ligatures::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title(t(locale, Msg::AppearanceSection), p))
             .child(self.setting_row(
                 "theme_id",
                 form_row(
-                    "Theme",
+                    t(locale, Msg::ThemeLabel),
                     Some("Pick and preview themes on the Themes page".into()),
                     div()
                         .flex()
@@ -2649,15 +4131,26 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.render_background(p, cx))
+            .child(self.setting_row(
+                crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                form_row(
+                    "Unfocused pane dimming",
+                    Some("0% off, up to 50% when a tab has two or more panes".into()),
+                    dim_control,
+                    p,
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "cursor_style",
-                form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
+                form_row_stacked(t(locale, Msg::CursorLabel), None, segmented("cursor-style", p, segs), p),
                 p,
                 cx,
             ))
             .child(self.check_row("cursor_blink", checkbox(
                     "cursor-blink",
-                    "Blinking cursor",
+                    t(locale, Msg::CursorBlink),
                     blink,
                     true,
                     p,
@@ -2668,11 +4161,11 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Behaviour", p))
+            .child(section_title(t(locale, Msg::BehaviourSection), p))
             .child(self.setting_row(
                 "scrollback_lines",
                 form_row(
-                    "Scrollback lines",
+                    t(locale, Msg::ScrollbackLines),
                     Some("0 to 1,000,000".into()),
                     self.scrollback.clone(),
                     p,
@@ -2682,7 +4175,7 @@ impl SettingsDialog {
             ))
             .child(self.check_row("copy_on_select", checkbox(
                     "copy-on-select",
-                    "Copy selection to the clipboard automatically",
+                    t(locale, Msg::CopyOnSelect),
                     cos,
                     true,
                     p,
@@ -2697,7 +4190,7 @@ impl SettingsDialog {
                 crate::paste_confirm::KEY,
                 checkbox(
                     "paste-confirm",
-                    "Ask before pasting several lines",
+                    t(locale, Msg::PasteConfirm),
                     crate::paste_confirm::enabled(&self.s),
                     true,
                     p,
@@ -2713,10 +4206,30 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::inband_ui::SETTING_KEY,
+                checkbox(
+                    "inband-transfers",
+                    "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+                    crate::inband_ui::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::inband_ui::enabled(&this.s);
+                        this.queue(
+                            crate::inband_ui::SETTING_KEY,
+                            move |s| crate::inband_ui::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
-                    "Right-click",
+                    t(locale, Msg::RightClick),
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
                     p,
@@ -2724,10 +4237,162 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Shell integration", p))
+            .child(self.check_row(
+                crate::appearance::TERMINAL_GRAPHICS_KEY,
+                checkbox(
+                    "terminal-graphics",
+                    "Show inline terminal images (Kitty, iTerm2, Sixel)",
+                    crate::appearance::terminal_graphics(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::appearance::terminal_graphics(&this.s);
+                        this.queue(
+                            crate::appearance::TERMINAL_GRAPHICS_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::appearance::TERMINAL_GRAPHICS_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::appearance::TERMINAL_GRAPHICS_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::app::ui_keys::TRIGGERS,
+                form_row(
+                    t(locale, Msg::TriggersLabel),
+                    Some(t(locale, Msg::TriggersHint).into()),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(format!("{trigger_count} rule(s)")),
+                        )
+                        .child(button(
+                            "triggers-manage",
+                            t(locale, Msg::TriggersManageBtn),
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|_this, _e, _w, cx| {
+                                cx.emit(AppRequest::Open(DialogKind::Triggers))
+                            }),
+                        )),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::osc52::KEY,
+                form_row_stacked(
+                    "Clipboard access (OSC 52)",
+                    Some("Write only lets programs such as tmux or Neovim copy text to the clipboard without ever letting remote programs read from it".into()),
+                    segmented("osc52-mode", p, osc52_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::notifications::KEY,
+                form_row_stacked(
+                    "Terminal notifications",
+                    Some("Show a toast for OSC 9, 777 or 99 escape notifications. Background tabs notifies only when the pane is unfocused or the window is inactive".into()),
+                    segmented("notifications-mode", p, notif_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                "ui.bell",
+                form_row_stacked(
+                    "Bell",
+                    Some("Visual flashes the pane; Audible plays the system alert sound where supported".into()),
+                    segmented("bell-mode", p, bell_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::app::ui_keys::SSH_RESOURCE_BAR,
+                checkbox(
+                    "ssh-resource-bar",
+                    t(locale, Msg::SshResourceBarLabel),
+                    ssh_bar_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let next = !ssh_bar_on;
+                        this.queue(
+                            crate::app::ui_keys::SSH_RESOURCE_BAR,
+                            move |s| {
+                                if next {
+                                    s.extra.insert(
+                                        crate::app::ui_keys::SSH_RESOURCE_BAR.to_string(),
+                                        true.into(),
+                                    );
+                                } else {
+                                    s.extra.remove(crate::app::ui_keys::SSH_RESOURCE_BAR);
+                                }
+                            },
+                            cx,
+                        );
+                        this.flush(cx);
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
+            .child(self.check_row(
+                crate::appearance::STICKY_PROMPT_KEY,
+                checkbox(
+                    "sticky-prompt",
+                    "Show sticky prompt header when scrolled inside a command block",
+                    crate::appearance::sticky_prompt(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::appearance::sticky_prompt(&this.s);
+                        this.queue(
+                            crate::appearance::STICKY_PROMPT_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::appearance::STICKY_PROMPT_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.check_row("ui.shell_new_in_cwd", checkbox(
                     "shell-new-in-cwd",
-                    "New tab and split open in the pane's working directory",
+                    t(locale, Msg::NewInCwd),
                     crate::shell_ui::new_in_cwd(&self.s),
                     true,
                     p,
@@ -2769,11 +4434,11 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(section_title("Local shell (this machine only)", p))
+            .child(section_title(t(locale, Msg::LocalShellSection), p))
             .child(self.setting_row(
                 "default_shell",
                 form_row(
-                    "Shell",
+                    t(locale, Msg::ShellLabel),
                     Some("empty uses the system default".into()),
                     shell_col,
                     p,
@@ -2783,7 +4448,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "default_shell_args",
-                form_row("Shell arguments", None, args_col, p),
+                form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
                 p,
                 cx,
             ))
@@ -3026,7 +4691,20 @@ impl SettingsDialog {
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(div().flex_1().child(self.export_path.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(self.export_path.clone()),
+                        )
+                        .child(button(
+                            "theme-export-browse",
+                            "Browse...",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.browse_export(cx)),
+                        ))
                         .child(button(
                             "theme-export",
                             "Export",
@@ -3048,8 +4726,18 @@ impl SettingsDialog {
             .child(right)
     }
 
-    /// The name of a keybinding row. An action that opens a bookmark shows the bookmark's title
-    /// (or that it is missing) with the id as secondary text. All of it is untrusted text.
+    fn action_title(&self, a: &Action) -> String {
+        if let Some(id) = a.quick_command_id() {
+            return match self.quick_commands_meta.as_ref().and_then(|m| m.get(id)) {
+                Some(q) => format!("Run quick command \"{}\"", display_text(&q.name, 60)),
+                None => format!("Run quick command ({})", display_text(id, 24)),
+            };
+        }
+        a.title()
+    }
+
+    /// The name of a keybinding row. An action that opens a bookmark or runs a quick command shows
+    /// its title/name (or that it is missing) with secondary context. All of it is untrusted text.
     fn row_title(&self, a: &Action, p: &Palette) -> Div {
         let flag = self.keymap.terminal_flag(a).map(|_| {
             div()
@@ -3057,9 +4745,46 @@ impl SettingsDialog {
                 .text_color(hsla(p.warn))
                 .child("a key terminal programs use")
         });
+        if let Some(id) = a.quick_command_id() {
+            let (name, sub) = match self.quick_commands_meta.as_ref().map(|m| m.get(id)) {
+                None => (
+                    "Run quick command".to_string(),
+                    format!("id {}", display_text(id, 60)),
+                ),
+                Some(Some(q)) => {
+                    let sub = if !q.folder.is_empty() {
+                        format!("folder: {}", display_text(&q.folder, 40))
+                    } else if !q.description.is_empty() {
+                        display_text(&q.description, 60)
+                    } else {
+                        "Quick command".to_string()
+                    };
+                    (
+                        format!("Run quick command \"{}\"", display_text(&q.name, 60)),
+                        sub,
+                    )
+                }
+                Some(None) => (
+                    "Run quick command (missing command)".to_string(),
+                    format!("id {}", display_text(id, 60)),
+                ),
+            };
+            return div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(name)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(sub),
+                )
+                .children(flag);
+        }
         let Some(id) = a.bookmark_id() else {
             return div()
                 .flex_1()
+                .min_w(px(0.0))
                 .child(display_text(&a.title(), 80))
                 .children(flag);
         };
@@ -3081,6 +4806,76 @@ impl SettingsDialog {
             .children(flag)
     }
 
+    fn render_key_row(
+        &self,
+        a: Action,
+        overrides: &BTreeMap<String, String>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = a.text();
+        let capturing = self.key_edit.is_capturing(&a);
+        let label = if capturing {
+            "Press keys...".to_string()
+        } else {
+            self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
+        };
+        let changed = overrides.contains_key(&id);
+        let (a_change, a_reset) = (a.clone(), a.clone());
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .py(px(2.0))
+            .child(self.row_title(&a, p))
+            .child(
+                div()
+                    .w(px(150.0))
+                    .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
+                    .child(label),
+            )
+            .child(
+                button(
+                    gpui::ElementId::Name(format!("key-change-{id}").into()),
+                    if capturing { "Cancel" } else { "Change" },
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, w, cx| {
+                        w.focus(&this.focus);
+                        this.key_edit.toggle_capture(a_change.clone());
+                        this.key_msg = None;
+                        cx.notify();
+                    }),
+                )
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("key-change-{id}")
+                }),
+            )
+            .child(
+                button(
+                    gpui::ElementId::Name(format!("key-reset-{id}").into()),
+                    if a.quick_command_id().is_some() {
+                        "Unbind"
+                    } else {
+                        "Reset"
+                    },
+                    ButtonKind::Ghost,
+                    changed,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.keymap.reset(&a_reset);
+                        this.key_edit = KeyEdit::Idle;
+                        this.key_msg = None;
+                        this.persist_keymap(None, cx);
+                    }),
+                )
+                .debug_selector(move || format!("key-reset-{id}")),
+            )
+    }
+
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(1.0));
         col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
@@ -3088,8 +4883,8 @@ impl SettingsDialog {
             col = col.child(message(
                 format!(
                     "Conflict: \"{}\" and \"{}\" both use {}; neither runs until one is changed.",
-                    display_text(&c.0.title(), 60),
-                    display_text(&c.1.title(), 60),
+                    display_text(&self.action_title(&c.0), 60),
+                    display_text(&self.action_title(&c.1), 60),
                     c.2.pretty()
                 ),
                 p.danger,
@@ -3111,14 +4906,17 @@ impl SettingsDialog {
                     .flex()
                     .gap(px(8.0))
                     .py(px(4.0))
-                    .child(button(
-                        "key-anyway",
-                        "Bind anyway",
-                        ButtonKind::Danger,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.bind_anyway(cx)),
-                    ))
+                    .child(
+                        button(
+                            "key-anyway",
+                            "Bind anyway",
+                            ButtonKind::Danger,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.bind_anyway(cx)),
+                        )
+                        .debug_selector(|| "key-anyway".to_string()),
+                    )
                     .child(button(
                         "key-cancel-warn",
                         "Cancel",
@@ -3134,7 +4932,7 @@ impl SettingsDialog {
             );
         }
         if let KeyEdit::Conflict(c) = &self.key_edit {
-            let other = c.other.title();
+            let other = self.action_title(&c.other);
             col = col.child(
                 div()
                     .flex()
@@ -3148,18 +4946,21 @@ impl SettingsDialog {
                         p,
                         cx.listener(|this, _e, _w, cx| this.replace_conflict(cx)),
                     ))
-                    .child(button(
-                        "key-keep",
-                        "Keep old",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.key_edit = KeyEdit::Idle;
-                            this.key_msg = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        button(
+                            "key-keep",
+                            "Keep old",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.key_edit = KeyEdit::Idle;
+                                this.key_msg = None;
+                                cx.notify();
+                            }),
+                        )
+                        .debug_selector(|| "key-keep".to_string()),
+                    ),
             );
         }
         for (i, pr) in self.keymap.problems().iter().enumerate() {
@@ -3222,56 +5023,80 @@ impl SettingsDialog {
             ));
         }
         let overrides = self.keymap.overrides();
+        let has_overrides = !overrides.is_empty();
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .child(div().flex_1().min_w(px(0.0)).child(self.kb_filter.clone()))
+                .child(button(
+                    "key-reset-all",
+                    "Reset all to defaults",
+                    ButtonKind::Secondary,
+                    has_overrides,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.ask_reset_all_keybindings(cx)),
+                )),
+        );
+        let query = self.kb_filter.read(cx).text().to_string();
+        let mut groups = grouped_keybinding_rows(&self.keymap, &query, &|id| {
+            self.bookmarks
+                .as_ref()
+                .and_then(|m| m.get(id))
+                .and_then(|entry| entry.as_ref())
+                .map(|trust| trust.title.clone())
+        });
+        for (_, actions) in &mut groups {
+            actions.retain(|a| a.quick_command_id().is_none());
+        }
+        groups.retain(|(_, actions)| !actions.is_empty());
+
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut quick_rows: Vec<Action> = Vec::new();
+        let mut seen_quick: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for q in &self.quick_commands_list {
+            seen_quick.insert(q.id.clone());
+            quick_rows.push(Action::RunQuickCommand { id: q.id.clone() });
+        }
         for a in self.keymap.rows() {
-            let id = a.text();
-            let capturing = self.key_edit.is_capturing(&a);
-            let label = if capturing {
-                "Press keys...".to_string()
-            } else {
-                self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
-            };
-            let changed = overrides.contains_key(&id);
-            let (a_change, a_reset) = (a.clone(), a.clone());
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(2.0))
-                    .child(self.row_title(&a, p))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
-                            .child(label),
-                    )
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-change-{id}").into()),
-                        if capturing { "Cancel" } else { "Change" },
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.key_edit.toggle_capture(a_change.clone());
-                            this.key_msg = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("key-reset-{id}").into()),
-                        "Reset",
-                        ButtonKind::Ghost,
-                        changed,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.keymap.reset(&a_reset);
-                            this.key_edit = KeyEdit::Idle;
-                            this.key_msg = None;
-                            this.persist_keymap(None, cx);
-                        }),
-                    )),
-            );
+            if let Some(id) = a.quick_command_id()
+                && !seen_quick.contains(id)
+            {
+                quick_rows.push(a);
+            }
+        }
+        if !words.is_empty() {
+            quick_rows.retain(|a| {
+                let title = self.action_title(a);
+                let chords = self
+                    .keymap
+                    .chords(a)
+                    .iter()
+                    .map(Chord::pretty)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let hay = format!("{title} {} {chords} quick commands", a.text()).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            });
+        }
+
+        if groups.is_empty() && quick_rows.is_empty() {
+            col = col.child(message("No shortcuts match.", p.text_dim));
+        }
+        for (group, actions) in groups {
+            col = col.child(section_title(group.title(), p));
+            for a in actions {
+                col = col.child(self.render_key_row(a, &overrides, p, cx));
+            }
+        }
+        if !quick_rows.is_empty() {
+            col = col.child(section_title("Quick commands", p));
+            for a in quick_rows {
+                col = col.child(self.render_key_row(a, &overrides, p, cx));
+            }
         }
         col
     }
@@ -3357,17 +5182,82 @@ impl SettingsDialog {
                     )),
             );
         }
+        let locale = crate::i18n::from_settings(&self.s);
+        use crate::i18n::{Msg, t};
+        let mut agent_hosts = div().flex().flex_col().gap(px(4.0));
+        let agent_recs = crate::agent_fwd::records(&self.s, trust_key);
+        if agent_recs.is_empty() {
+            agent_hosts = agent_hosts.child(message(
+                "None. NekoTerm asks before forwarding your SSH agent to a new host.",
+                p.text_dim,
+            ));
+        }
+        for (i, r) in agent_recs.iter().enumerate() {
+            let Some((fp, label)) = crate::agent_fwd::parse_record(trust_key, r) else {
+                continue;
+            };
+            let fp = fp.to_string();
+            agent_hosts = agent_hosts.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(p.text))
+                            .child(format!(
+                                "{}  ({})",
+                                display_text(label, 80),
+                                display_text(&fp, 80)
+                            )),
+                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("agent-fwd-revoke-{i}").into()),
+                        "Revoke",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.revoke_agent_fwd_host(fp.clone(), cx)
+                        }),
+                    )),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .child(section_title("Trusted X11 hosts", p))
             .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
+            .child(section_title("Trusted SSH agent hosts", p))
+            .child(message("Hosts you allowed to receive SSH agent forwarding (signing access to your agent keys while connected). Each is tied to the host key it was allowed for. Revoking asks again at the next connection.", p.text_dim))
+            .child(agent_hosts)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
+            .child(section_title(t(locale, Msg::SshKeysSection), p))
+            .child(form_row(
+                "SSH keypair",
+                Some("Generate Ed25519 or ECDSA P-256 keys and install on a live SSH host".into()),
+                button(
+                    "open-keygen",
+                    t(locale, Msg::GenerateSshKeyBtn),
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Keygen))
+                    }),
+                ),
+                p,
+            ))
+            .child(section_title("Known SSH hosts", p))
+            .child(message("Review or remove host keys trusted in your SSH known_hosts file. Removing a host key makes SSH prompt again on the next connection.", p.text_dim))
+            .child(div().py(px(8.0)).child(button("open-known-hosts", "Manage known hosts...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::KnownHosts))))))
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3407,6 +5297,12 @@ impl SettingsDialog {
 
 use gpui::Div;
 
+/// Reset all stored keybindings and clear any recorded external-binding trust entries.
+pub fn clear_all_keybindings(s: &mut AppSettings) {
+    s.keybindings.clear();
+    binding_trust::apply(s, &[]);
+}
+
 /// The stored keybindings after a save: what is stored now (`current`) with only the changes the
 /// dialog made applied (`new` against `base`, the bindings the dialog last knew). With nothing
 /// changed elsewhere this is `new`; a binding added or changed elsewhere meanwhile survives.
@@ -3427,9 +5323,24 @@ pub fn merge_keybindings(
     out
 }
 
+fn section_msg(s: SettingsSection) -> crate::i18n::Msg {
+    use crate::i18n::Msg;
+    match s {
+        SettingsSection::General => Msg::SecGeneral,
+        SettingsSection::Terminal => Msg::SecTerminal,
+        SettingsSection::Logging => Msg::SecLogging,
+        SettingsSection::Themes => Msg::SecThemes,
+        SettingsSection::Keybindings => Msg::SecKeybindings,
+        SettingsSection::Secrets => Msg::SecSecrets,
+        SettingsSection::QuickCommands => Msg::SecQuickCommands,
+        SettingsSection::Profiles => Msg::SecProfiles,
+    }
+}
+
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        let locale = crate::i18n::from_settings(&self.s);
         self.push_palettes(p, cx);
         let mut nav = div()
             .flex()
@@ -3472,7 +5383,8 @@ impl Render for SettingsDialog {
                     cx.notify();
                     let _ = window;
                 }))
-                .child(*name);
+                .child(crate::i18n::t(locale, section_msg(sec)))
+                .debug_selector(move || format!("sec-{name}"));
             nav = nav.child(crate::ui::widgets::focus_ring_edge(item, &p));
         }
         let right = scroll_container("settings-pane", &self.scroll, &p)
@@ -3500,6 +5412,7 @@ impl Render for SettingsDialog {
             window.focus(&h);
         }
         let header = self.render_header(&p, cx);
+        let pane_h = pane_body_height(f32::from(window.viewport_size().height));
         let body = div()
             .flex()
             .flex_col()
@@ -3510,7 +5423,7 @@ impl Render for SettingsDialog {
                     .flex()
                     .flex_row()
                     .gap(px(14.0))
-                    .h(px(400.0))
+                    .h(px(pane_h))
                     // In a short window the dialog is capped in height: this area gives way
                     // (the page scrolls) instead of running out of the frame over the footer.
                     .flex_shrink()
@@ -3521,7 +5434,7 @@ impl Render for SettingsDialog {
             .into_any_element();
         let close = button(
             "settings-close",
-            "Close",
+            crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
             ButtonKind::Primary,
             true,
             &p,
@@ -3537,8 +5450,15 @@ impl Render for SettingsDialog {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
-                modal_frame(&p, window, "Settings", 780.0, body, Some(footer))
-                    .debug_selector(|| "settings-frame".to_string()),
+                modal_frame(
+                    &p,
+                    window,
+                    crate::i18n::t(locale, crate::i18n::Msg::SettingsTitle),
+                    780.0,
+                    body,
+                    Some(footer),
+                )
+                .debug_selector(|| "settings-frame".to_string()),
             )
     }
 }
@@ -3855,44 +5775,79 @@ mod tests {
     #[test]
     fn chord_capture() {
         use Capture::*;
-        assert_eq!(chord_from_keystroke("control", true, false, false), Ignore);
-        assert_eq!(chord_from_keystroke("shift", false, false, true), Ignore);
-        assert_eq!(chord_from_keystroke("escape", false, false, false), Cancel);
         assert_eq!(
-            chord_from_keystroke("backspace", false, false, false),
+            chord_from_keystroke("control", true, false, false, false),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("shift", false, false, true, false),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("platform", false, false, false, true),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("cmd", false, false, false, true),
+            Ignore
+        );
+        assert_eq!(
+            chord_from_keystroke("escape", false, false, false, false),
+            Cancel
+        );
+        assert_eq!(
+            chord_from_keystroke("backspace", false, false, false, false),
             Unbind
         );
-        assert_eq!(chord_from_keystroke("delete", false, false, false), Unbind);
         assert_eq!(
-            chord_from_keystroke("T", true, false, true),
+            chord_from_keystroke("delete", false, false, false, false),
+            Unbind
+        );
+        assert_eq!(
+            chord_from_keystroke("T", true, false, true, false),
             Chord(crate::actions::Chord::parse("ctrl-shift-t").expect("p"))
         );
         assert_eq!(
-            chord_from_keystroke("escape", true, false, false),
+            chord_from_keystroke("escape", true, false, false, false),
             Chord(crate::actions::Chord::parse("ctrl-escape").expect("p"))
         );
         assert_eq!(
-            chord_from_keystroke("tab", true, false, false).clone(),
+            chord_from_keystroke("tab", true, false, false, false).clone(),
             Chord(crate::actions::Chord::parse("ctrl-tab").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("K", false, false, false, true),
+            Chord(crate::actions::Chord::parse("cmd-k").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("P", false, false, true, true),
+            Chord(crate::actions::Chord::parse("cmd-shift-p").expect("p"))
         );
     }
 
     #[test]
     fn captured_chords_validate_against_the_keymap() {
         let km = Keymap::from_overrides(&Default::default());
-        let Capture::Chord(c) = chord_from_keystroke("w", true, false, true) else {
+        let Capture::Chord(c) = chord_from_keystroke("w", true, false, true, false) else {
             panic!("chord")
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::Conflict(Action::CloseTab))
         );
-        let Capture::Chord(c) = chord_from_keystroke("c", true, false, false) else {
+        let Capture::Chord(c) = chord_from_keystroke("c", true, false, false, false) else {
             panic!("chord")
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::ReservedByTerminal)
+        );
+        let Capture::Chord(c) = chord_from_keystroke("k", false, false, false, true) else {
+            panic!("chord")
+        };
+        assert!(
+            km.validate(&Action::NewGroup, &c.to_string_canonical())
+                .is_ok()
         );
     }
 
@@ -3943,6 +5898,55 @@ mod tests {
         assert_eq!(names.get(6), Some(&"Quick commands"));
         assert_eq!(names.get(7), Some(&"Profiles"));
     }
+
+    #[test]
+    fn pane_body_height_fits_small_windows_keeps_e2e_baseline_and_grows_on_large_windows() {
+        assert!((pane_body_height(640.0) - 400.0).abs() < 0.01);
+        assert!(pane_body_height(480.0) >= 240.0 && pane_body_height(480.0) < 280.0);
+        assert!(pane_body_height(1080.0) > 700.0);
+    }
+
+    #[test]
+    fn theme_export_suggested_name_sanitizes_and_adds_extension() {
+        assert_eq!(
+            theme_export_suggested_name("NekoTerm Dark"),
+            "NekoTerm Dark.nekotheme"
+        );
+        assert_eq!(theme_export_suggested_name("a/b:c*d"), "a-b-c-d.nekotheme");
+        assert_eq!(theme_export_suggested_name("..."), "theme.nekotheme");
+    }
+
+    #[test]
+    fn keybindings_are_grouped_and_filtered() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("open_bookmark:id=bm1".to_string(), "ctrl-alt-j".to_string());
+        let km = Keymap::from_overrides(&overrides);
+        let groups = grouped_keybinding_rows(&km, "", &|id| {
+            (id == "bm1").then(|| "Staging Web".to_string())
+        });
+        assert!(!groups.is_empty());
+        let order: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+
+        let filtered = grouped_keybinding_rows(&km, "staging", &|id| {
+            (id == "bm1").then(|| "Staging Web".to_string())
+        });
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, crate::discover::Group::Connections);
+        assert_eq!(
+            filtered[0].1,
+            vec![Action::OpenBookmark {
+                id: "bm1".to_string()
+            }]
+        );
+
+        let by_chord = grouped_keybinding_rows(&km, "ctrl+shift+t", &|_| None);
+        assert!(by_chord.iter().any(|(_, v)| v.contains(&Action::NewTab)));
+
+        assert!(grouped_keybinding_rows(&km, "no-such-xyz", &|_| None).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -3973,5 +5977,15 @@ mod merge_tests {
         assert_eq!(merge_keybindings(&base, &new, &base), new);
         // A reset in the dialog removes the stored entry.
         assert!(!merge_keybindings(&new, &base, &new).contains_key("close_tab"));
+    }
+
+    #[test]
+    fn clear_all_keybindings_wipes_externally_added_entries_outside_kb_base() {
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        s.keybindings.insert("new_tab".into(), "alt-1".into());
+        s.keybindings
+            .insert("open_bookmark:id=ext".into(), "ctrl-alt-k".into());
+        super::clear_all_keybindings(&mut s);
+        assert!(s.keybindings.is_empty());
     }
 }

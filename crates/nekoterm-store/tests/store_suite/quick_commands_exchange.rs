@@ -225,6 +225,8 @@ fn the_unreviewed_count_is_what_is_really_unreviewed() {
         text: "id".into(),
         enter: false,
         description: String::new(),
+        folder: String::new(),
+        bookmark_id: None,
         sort_order: 0,
         reviewed: false,
     });
@@ -248,4 +250,82 @@ fn the_unreviewed_count_is_what_is_really_unreviewed() {
     let r = import(&s, &only_same, MergeStrategy::Overwrite);
     assert_eq!(r.quick_unreviewed, 0);
     assert!(!r.warnings.iter().any(|w| w.contains("quick command(s)")));
+}
+
+#[test]
+fn folder_and_bookmark_scope_round_trip_and_missing_bookmark_falls_back_to_global() {
+    let a = Store::open_in_memory().unwrap();
+    let mut bm = nekoterm_store::Bookmark::ssh("prod-1", "10.0.0.1", "ops");
+    bm.id = "bm-prod".into();
+    a.create_bookmark(bm).unwrap();
+
+    let scoped = a
+        .create_quick_command(&QuickCommandInput {
+            name: "status".into(),
+            text: "systemctl status app".into(),
+            enter: true,
+            description: "".into(),
+            folder: "Deploy".into(),
+            bookmark_id: Some("bm-prod".into()),
+        })
+        .unwrap();
+    let json = a.export_json(&ExportOptions::default()).unwrap();
+
+    // Fresh DB receives both bookmark and scoped quick command.
+    let b = Store::open_in_memory().unwrap();
+    let r = import(&b, &json, MergeStrategy::Skip);
+    assert_eq!(r.quick_commands.created, 1);
+    let got = b.get_quick_command(&scoped.id).unwrap();
+    assert_eq!(got.folder, "Deploy");
+    assert_eq!(got.bookmark_id.as_deref(), Some("bm-prod"));
+
+    // Duplicate strategy creates a fresh bookmark id and remaps the quick command's scope to it.
+    let r2 = import(&b, &json, MergeStrategy::Duplicate);
+    assert_eq!(r2.bookmarks.duplicated, 1);
+    assert_eq!(r2.quick_commands.duplicated, 1);
+    let all = b.list_quick_commands().unwrap();
+    assert_eq!(all.len(), 2);
+    let dup_cmd = all.iter().find(|q| q.id != scoped.id).unwrap();
+    assert_eq!(dup_cmd.folder, "Deploy");
+    assert!(dup_cmd.bookmark_id.is_some());
+    assert_ne!(dup_cmd.bookmark_id.as_deref(), Some("bm-prod"));
+
+    // Missing bookmark in import falls back to global with a warning instead of failing.
+    let orphan_json = serde_json::json!({
+        "format": "nekoterm-export", "version": 3, "exported_at": 1, "app": "x",
+        "quick_commands": [{
+            "id": "q-orphan",
+            "name": "orphan",
+            "text": "ls",
+            "folder": "Misc",
+            "bookmark_id": "bm-does-not-exist"
+        }]
+    })
+    .to_string();
+    let c = Store::open_in_memory().unwrap();
+    let r3 = import(&c, &orphan_json, MergeStrategy::Skip);
+    assert_eq!(r3.quick_commands.created, 1);
+    let orphan = c.get_quick_command("q-orphan").unwrap();
+    assert_eq!(orphan.folder, "Misc");
+    assert_eq!(orphan.bookmark_id, None);
+    assert!(r3.warnings.iter().any(|w| w.contains("imported as global")));
+
+    // Invalid bookmark id in import also falls back to global with a warning.
+    let invalid_bm_json = serde_json::json!({
+        "format": "nekoterm-export", "version": 3, "exported_at": 1, "app": "x",
+        "quick_commands": [{
+            "id": "q-invalid-bm",
+            "name": "bad-bm",
+            "text": "ls",
+            "folder": "Misc",
+            "bookmark_id": "bad\nbm"
+        }]
+    })
+    .to_string();
+    let d = Store::open_in_memory().unwrap();
+    let r4 = import(&d, &invalid_bm_json, MergeStrategy::Skip);
+    assert_eq!(r4.quick_commands.created, 1);
+    let bad_bm = d.get_quick_command("q-invalid-bm").unwrap();
+    assert_eq!(bad_bm.bookmark_id, None);
+    assert!(r4.warnings.iter().any(|w| w.contains("imported as global")));
 }

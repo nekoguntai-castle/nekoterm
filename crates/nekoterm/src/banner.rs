@@ -178,6 +178,8 @@ impl EditForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Click {
     Act(Action),
+    /// Stop an active auto-reconnect countdown and keep the banner open.
+    CancelAutoReconnect,
     /// Retry with the form's values.
     Submit,
     /// Close the form, back to the banner.
@@ -195,6 +197,8 @@ pub struct DownBanner<'a> {
     pub pending: bool,
     /// Seconds until Reconnect works again (retry back-off), if any.
     pub wait: Option<u64>,
+    /// Active auto-reconnect countdown, shown calmly above the R/E/C buttons.
+    pub auto_reconnect: Option<crate::reconnect::CountdownDisplay>,
     pub form: Option<&'a EditForm>,
     pub hint: &'static str,
 }
@@ -246,6 +250,12 @@ pub fn down_banner_shape(m: &DownBanner<'_>) -> crate::pane_question::Shape {
     } else if m.pending {
         rows.push(Row::text("Reconnecting..."));
     } else {
+        if let Some(cd) = m.auto_reconnect {
+            rows.push(Row::Pieces(vec![
+                (cd.text().chars().count(), 0.0),
+                ("Cancel".chars().count(), BTN),
+            ]));
+        }
         rows.push(Row::Pieces(
             Action::ALL
                 .iter()
@@ -302,6 +312,7 @@ pub fn down_banner_body<V: 'static>(
         let run = run.clone();
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .flex_none()
             .px(px(8.0))
             .py(px(1.0))
@@ -383,6 +394,42 @@ pub fn down_banner_body<V: 'static>(
     } else if m.pending {
         col = col.child("Reconnecting...");
     } else {
+        if let Some(cd) = m.auto_reconnect {
+            let calm = hsla(theme.ansi[12]);
+            let cancel_btn = {
+                let run = run.clone();
+                div()
+                    .id("disconnect-auto-cancel")
+                    .debug_selector(|| "disconnect-auto-cancel".into())
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(calm)
+                    .text_color(calm)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(calm.opacity(0.18)))
+                    // A click on the banner must not take the keyboard from the terminal.
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        run(this, Click::CancelAutoReconnect, window, cx)
+                    }))
+                    .child("Cancel")
+            };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(8.0))
+                    .gap_y(px(6.0))
+                    .text_color(calm)
+                    .child(word_wrapped(&cd.text(), font_size))
+                    .child(cancel_btn),
+            );
+        }
         // Whole buttons wrap onto a second line in a narrow pane instead of running off its edge.
         let mut row = div()
             .flex()
@@ -428,6 +475,8 @@ mod tests {
             FormKind::Telnet { has_user: true },
             FormKind::Telnet { has_user: false },
             FormKind::Serial,
+            FormKind::Rdp,
+            FormKind::Vnc,
         ] {
             for i in 0..kind.labels().len() {
                 assert!(
@@ -436,5 +485,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn auto_reconnect_countdown_adds_a_shape_row_above_buttons() {
+        let shown = crate::disconnect::Reason::ConnectionLost("dropped".into()).shown();
+        let base = DownBanner {
+            shown: &shown,
+            notes: Vec::new(),
+            reconnect_to: "host.example:22".into(),
+            pending: false,
+            wait: None,
+            auto_reconnect: None,
+            form: None,
+            hint: "",
+        };
+        let with_cd = DownBanner {
+            shown: &shown,
+            notes: Vec::new(),
+            reconnect_to: "host.example:22".into(),
+            pending: false,
+            wait: None,
+            auto_reconnect: Some(crate::reconnect::CountdownDisplay {
+                remaining_secs: 4,
+                attempt: 1,
+                max_attempts: 5,
+            }),
+            form: None,
+            hint: "",
+        };
+        assert_eq!(
+            down_banner_shape(&with_cd).rows.len(),
+            down_banner_shape(&base).rows.len() + 1
+        );
+    }
+
+    #[cfg(not(windows))]
+    struct BannerProbe {
+        theme: Theme,
+        clicks: Vec<Click>,
+        countdown: Option<crate::reconnect::CountdownDisplay>,
+    }
+
+    #[cfg(not(windows))]
+    impl gpui::Render for BannerProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let shown = crate::disconnect::Reason::ConnectionLost("dropped".into()).shown();
+            let banner = DownBanner {
+                shown: &shown,
+                notes: Vec::new(),
+                reconnect_to: "host.example:22".into(),
+                pending: false,
+                wait: None,
+                auto_reconnect: self.countdown,
+                form: None,
+                hint: "",
+            };
+            div().size_full().relative().child(down_banner(
+                &self.theme,
+                "monospace".into(),
+                13.0,
+                banner,
+                cx,
+                |this, click, _w, cx| {
+                    this.clicks.push(click);
+                    if click == Click::CancelAutoReconnect {
+                        this.countdown = None;
+                        cx.notify();
+                    }
+                },
+            ))
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn down_banner_auto_reconnect_cancel_button_fires_click_and_keeps_rec(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx): (_, &mut gpui::VisualTestContext) =
+            cx.add_window_view(|_, _| BannerProbe {
+                theme: Theme::dark(),
+                clicks: Vec::new(),
+                countdown: Some(crate::reconnect::CountdownDisplay {
+                    remaining_secs: 4,
+                    attempt: 1,
+                    max_attempts: 5,
+                }),
+            });
+        cx.simulate_resize(gpui::size(px(800.0), px(300.0)));
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+
+        let btn = cx
+            .debug_bounds("disconnect-auto-cancel")
+            .expect("Cancel button laid out");
+        assert!(
+            cx.debug_bounds("disconnect-r").is_some(),
+            "Reconnect button laid out alongside countdown"
+        );
+        cx.simulate_click(btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.clicks, vec![Click::CancelAutoReconnect]);
+            assert!(v.countdown.is_none());
+        });
+
+        // Clicking R after cancelling auto-reconnect keeps working normally.
+        let rec_btn = cx
+            .debug_bounds("disconnect-r")
+            .expect("Reconnect button laid out after cancel");
+        cx.simulate_click(rec_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.clicks,
+                vec![
+                    Click::CancelAutoReconnect,
+                    Click::Act(crate::disconnect::Action::Reconnect),
+                ]
+            );
+        });
     }
 }

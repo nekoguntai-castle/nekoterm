@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 8);
+    assert_eq!(MIGRATIONS.len(), 10);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 8);
+    assert_eq!(migrations::latest_version(), 10);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 8);
-    assert_eq!(user_version(&path), 8);
+    assert_eq!(s.schema_version().unwrap(), 10);
+    assert_eq!(user_version(&path), 10);
     // Every table works.
     let v = s
         .vault()
@@ -78,7 +78,7 @@ fn reopening_keeps_data_and_version() {
     };
     for _ in 0..3 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 8);
+        assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
         assert_eq!(s.get_bookmark(&id).unwrap().title, "keep");
         assert_eq!(s.settings().unwrap().font_size, 21.0);
     }
@@ -121,7 +121,10 @@ fn failed_migration_rolls_back_and_keeps_old_version() {
         .unwrap()
         .execute_batch("DROP TABLE vault_secrets;")
         .unwrap();
-    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 8);
+    assert_eq!(
+        Store::open(&path).unwrap().schema_version().unwrap(),
+        migrations::latest_version()
+    );
 }
 
 #[test]
@@ -134,13 +137,14 @@ fn a_database_from_a_newer_build_is_refused_untouched() {
         .pragma_update(None, "user_version", 99)
         .unwrap();
     let err = Store::open(&path).unwrap_err();
+    let latest = migrations::latest_version();
     assert!(
         matches!(
             err,
             nekoterm_store::Error::SchemaTooNew {
                 found: 99,
-                supported: 8
-            }
+                supported,
+            } if supported == latest
         ),
         "{err:?}"
     );
@@ -168,6 +172,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "groups",
             "history_connections",
             "history_quick_connect",
+            "layouts",
             "profile_meta",
             "profiles",
             "quick_commands",
@@ -216,7 +221,7 @@ fn migration_5_makes_old_telnet_and_serial_rows_first_class() {
         c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES ('t', 'password', x'00', x'00', 1)", []).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 8);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     let sums = s.list_summaries().unwrap();
     let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
     assert_eq!(
@@ -329,7 +334,7 @@ fn migration_6_adds_quick_commands_to_a_version_5_database() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 8);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     assert_eq!(s.settings().unwrap().font_size, 19.0, "old data kept");
     assert!(s.list_quick_commands().unwrap().is_empty());
     let q = s
@@ -424,8 +429,8 @@ fn migration_8_backfills_bookmark_summary_cols_and_creates_indexes() {
     }
 
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 8);
-    assert_eq!(user_version(&path), 8);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(user_version(&path), migrations::latest_version());
 
     // Check summary columns via Store API and raw SQL columns.
     let sums = s.list_summaries().unwrap();
@@ -491,15 +496,77 @@ fn migration_8_backfills_bookmark_summary_cols_and_creates_indexes() {
         "expected normalised multiline title in search_text, got {ml_search:?}"
     );
 
-    // Reopening at v8 is a fast no-op and keeps foreign_keys enabled.
+    // Reopening at the latest version is a fast no-op and keeps foreign_keys enabled.
     drop(c);
     drop(s);
     let s2 = Store::open(&path).unwrap();
-    assert_eq!(s2.schema_version().unwrap(), 8);
+    assert_eq!(s2.schema_version().unwrap(), migrations::latest_version());
     s2.with_raw_for_tests(|c| {
         let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         assert_eq!(fk, 1);
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn migration_9_adds_folders_and_bookmark_scope_to_version_8_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v8.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 8).unwrap();
+        assert_eq!(user_version(&path), 8);
+        c.execute(
+            "INSERT INTO quick_commands(id, name, text, enter, description, sort_order, reviewed_fp, created_at, updated_at)
+             VALUES ('q-old', 'legacy', 'uname -a', 1, 'desc', 0, NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    let q = s.get_quick_command("q-old").unwrap();
+    assert_eq!(q.folder, "");
+    assert_eq!(q.bookmark_id, None);
+    assert_eq!(q.text, "uname -a");
+    assert!(q.enter);
+}
+
+#[test]
+fn migration_10_adds_layouts_to_a_version_9_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v9.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 9).unwrap();
+        assert_eq!(user_version(&path), 9);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'layouts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "the table is new in version 10");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '18.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 10);
+    assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
+    assert!(s.list_layouts().unwrap().is_empty());
+    let saved = s
+        .create_layout(
+            "dev",
+            nekoterm_store::LayoutNode::Leaf(nekoterm_store::PaneTemplate::local(None, None)),
+        )
+        .unwrap();
+    assert!(saved.reviewed);
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.list_layouts().unwrap().len(), 1);
 }

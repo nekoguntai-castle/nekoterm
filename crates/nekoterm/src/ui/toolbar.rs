@@ -1,0 +1,1107 @@
+//! Global customizable toolbar bar: normal mode rendering, live status widgets, dropdown menu
+//! helpers, and edit-mode drag-and-drop hooks.
+
+use crate::actions::{self, Action, Keymap};
+use crate::discover;
+use crate::streams::logging::LogStatus;
+use crate::ui::broadcast::Scope as BroadcastScope;
+use crate::ui::display::display_text;
+use crate::ui::icons::{self, Seg};
+use crate::ui::menu::MenuItem;
+use crate::ui::palette::{Palette, hsla, hsla_a};
+use crate::ui::tooltip::chrome_tooltip;
+use gpui::{
+    App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, Render, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
+};
+use nekoterm_store::toolbar::{
+    ToolbarConfig, ToolbarItem, ToolbarItemKind, ToolbarLabelMode, ToolbarWidgetKind,
+};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+/// Height of the global toolbar when visible.
+pub const TOOLBAR_HEIGHT: f32 = 34.0;
+
+/// Live runtime state reflected by toolbar widgets and bookmark/quick-command buttons.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolbarLiveState {
+    pub broadcast_scope: Option<BroadcastScope>,
+    pub broadcast_panes: usize,
+    pub session_label: Option<String>,
+    pub session_connected: bool,
+    pub log_status: LogStatus,
+    pub has_active_terminal: bool,
+    pub known_bookmarks: HashSet<String>,
+    pub known_quick_commands: HashSet<String>,
+}
+
+/// Resolved presentation of one `ToolbarItemKind::Button`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedButton {
+    pub action: Option<Action>,
+    pub available: bool,
+    pub icon_id: &'static str,
+    pub label: String,
+    pub tooltip: String,
+}
+
+/// Resolve a button's stored action/icon/label/tooltip against `actions::parse`, live store IDs,
+/// and the active keymap. Unknown actions or deleted bookmark/quick-command references degrade to
+/// `available: false` with `"Unavailable"` instead of being silently dropped.
+pub fn resolve_button(
+    action_raw: &str,
+    icon: Option<&str>,
+    label: Option<&str>,
+    tooltip: Option<&str>,
+    live: &ToolbarLiveState,
+    keymap: &Keymap,
+) -> ResolvedButton {
+    let custom_label = label.map(|l| display_text(l, 40)).filter(|l| !l.is_empty());
+    let custom_tip = tooltip
+        .map(|t| display_text(t, 120))
+        .filter(|t| !t.is_empty());
+
+    let parsed = actions::parse(action_raw).ok();
+    let Some(act) = parsed else {
+        let shown_label = custom_label.unwrap_or_else(|| "Unavailable".into());
+        let tip = custom_tip
+            .unwrap_or_else(|| format!("Unavailable action ({})", display_text(action_raw, 48)));
+        return ResolvedButton {
+            action: None,
+            available: false,
+            icon_id: valid_icon_id(icon).unwrap_or("terminal"),
+            label: shown_label,
+            tooltip: tip,
+        };
+    };
+
+    let missing_target = match &act {
+        Action::OpenBookmark { id } => !live.known_bookmarks.contains(id),
+        Action::RunQuickCommand { id } => !live.known_quick_commands.contains(id),
+        _ => false,
+    };
+
+    let default_title = display_text(&act.title(), 40);
+    let shown_label = custom_label
+        .clone()
+        .unwrap_or_else(|| default_title.clone());
+    let icon_id = valid_icon_id(icon).unwrap_or_else(|| icons::default_icon_for_action(&act));
+
+    if missing_target {
+        return ResolvedButton {
+            action: Some(act),
+            available: false,
+            icon_id,
+            label: shown_label,
+            tooltip: "Unavailable: this saved item no longer exists".into(),
+        };
+    }
+
+    let tip_base = custom_tip
+        .or(custom_label)
+        .unwrap_or_else(|| display_text(&act.title(), 80));
+    let tip = discover::action_tip(keymap, &tip_base, &act);
+
+    ResolvedButton {
+        action: Some(act),
+        available: true,
+        icon_id,
+        label: shown_label,
+        tooltip: tip,
+    }
+}
+
+fn valid_icon_id(id: Option<&str>) -> Option<&'static str> {
+    let id = id?;
+    icons::ICON_CHOICES
+        .iter()
+        .find(|(k, _, _)| *k == id)
+        .map(|(k, _, _)| *k)
+}
+
+/// Build `MenuItem`s and `(menu_item_id -> Action)` pairs for a dropdown `ToolbarItemKind::Menu`.
+pub fn build_dropdown_menu(
+    children: &[ToolbarItem],
+    live: &ToolbarLiveState,
+    keymap: &Keymap,
+) -> (Vec<MenuItem>, Vec<(String, Action)>) {
+    let mut items = Vec::new();
+    let mut actions = Vec::new();
+    let mut pending_sep = false;
+
+    for child in children {
+        match &child.kind {
+            ToolbarItemKind::Separator => {
+                if !items.is_empty() {
+                    pending_sep = true;
+                }
+            }
+            ToolbarItemKind::Button {
+                action,
+                icon,
+                label,
+                tooltip,
+            } => {
+                let res = resolve_button(
+                    action,
+                    icon.as_deref(),
+                    label.as_deref(),
+                    tooltip.as_deref(),
+                    live,
+                    keymap,
+                );
+                let text = if res.available {
+                    res.label.clone()
+                } else {
+                    format!("{} (Unavailable)", res.label)
+                };
+                let mut mi = MenuItem::new(child.id.clone(), text).enabled(res.available);
+                if let Some(act) = &res.action
+                    && let Some(sc) = keymap.label(act)
+                {
+                    mi = mi.shortcut(sc);
+                }
+                if pending_sep {
+                    mi = mi.separator();
+                    pending_sep = false;
+                }
+                items.push(mi);
+                if res.available
+                    && let Some(act) = res.action
+                {
+                    actions.push((child.id.clone(), act));
+                }
+            }
+            _ => {}
+        }
+    }
+    if items.is_empty() {
+        items.push(MenuItem::new("empty", "No menu items").disabled());
+    }
+    (items, actions)
+}
+
+/// What is being dragged onto or along the toolbar in Customize Mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolbarDragSource {
+    Catalog(ToolbarItem),
+    BarItem(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolbarDrag {
+    pub source: ToolbarDragSource,
+    pub label: String,
+}
+
+/// Ghost floating beside the pointer during a toolbar drag; also handles Escape to cancel.
+pub struct ToolbarGhost {
+    pub label: String,
+    pub palette: Palette,
+    pub _esc: Subscription,
+}
+
+impl Render for ToolbarGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(hsla(p.raised))
+            .text_color(hsla(p.text))
+            .text_size(px(12.0))
+            .max_w(px(220.0))
+            .truncate()
+            .child(self.label.clone())
+    }
+}
+
+pub fn make_drag_ghost(label: String, p: Palette, cx: &mut App) -> gpui::Entity<ToolbarGhost> {
+    cx.new(|cx| ToolbarGhost {
+        label,
+        palette: p,
+        _esc: cx.intercept_keystrokes(|ev, window, cx| {
+            if ev.keystroke.key == "escape" && cx.has_active_drag() {
+                cx.stop_active_drag(window);
+                cx.stop_propagation();
+            }
+        }),
+    })
+}
+
+pub type IdFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type HoverSlotFn = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+pub type DropSlotFn = Rc<dyn Fn(ToolbarDrag, usize, &mut Window, &mut App)>;
+pub type ActionFn = Rc<dyn Fn(String, Action, &mut Window, &mut App)>;
+pub type WidgetClickFn = Rc<dyn Fn(ToolbarWidgetKind, &mut Window, &mut App)>;
+pub type PointIdFn = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>;
+pub type PointFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub struct ToolbarEditHooks {
+    pub selected_id: Option<String>,
+    pub drag_slot: Option<usize>,
+    pub on_select: IdFn,
+    pub on_remove: IdFn,
+    pub on_drag_hover: HoverSlotFn,
+    pub on_drop_slot: DropSlotFn,
+}
+
+#[derive(Clone)]
+pub struct ToolbarHooks {
+    pub on_action: ActionFn,
+    pub on_widget_click: WidgetClickFn,
+    pub on_open_menu: PointIdFn,
+    pub on_context_menu: PointFn,
+    pub edit: Option<ToolbarEditHooks>,
+}
+
+fn slot_in_item(index: usize, x: f32, left: f32, width: f32) -> usize {
+    if x < left + width / 2.0 {
+        index
+    } else {
+        index + 1
+    }
+}
+
+fn indicator_line(id: &'static str, p: &Palette, left: bool) -> Stateful<Div> {
+    let l = div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .absolute()
+        .top(px(2.0))
+        .bottom(px(2.0))
+        .w(px(2.0))
+        .bg(hsla(p.accent));
+    if left { l.left_0() } else { l.right_0() }
+}
+
+/// Summary label for an item inside the customize editor and drag ghosts.
+pub fn item_display_label(item: &ToolbarItem) -> String {
+    match &item.kind {
+        ToolbarItemKind::Button { action, label, .. } => {
+            if let Some(l) = label.as_deref().map(|s| display_text(s, 36))
+                && !l.is_empty()
+            {
+                return l;
+            }
+            match actions::parse(action) {
+                Ok(a) => display_text(&a.title(), 36),
+                Err(_) => "Unavailable".into(),
+            }
+        }
+        ToolbarItemKind::Menu { label, .. } => {
+            let l = display_text(label, 36);
+            if l.is_empty() { "Menu".into() } else { l }
+        }
+        ToolbarItemKind::Widget(w) => match w {
+            ToolbarWidgetKind::BroadcastIndicator => "Broadcast status".into(),
+            ToolbarWidgetKind::SessionStatus => "Session status".into(),
+            ToolbarWidgetKind::LoggingToggle => "Logging toggle".into(),
+        },
+        ToolbarItemKind::Separator => "Separator".into(),
+        ToolbarItemKind::Spacer => "Flexible spacer".into(),
+    }
+}
+
+/// Render the global toolbar strip.
+pub fn render_toolbar(
+    cfg: &ToolbarConfig,
+    live: &ToolbarLiveState,
+    keymap: &Keymap,
+    p: &Palette,
+    hooks: &ToolbarHooks,
+) -> Stateful<Div> {
+    let len = cfg.items.len();
+    let mut row = div()
+        .id("global-toolbar")
+        .w_full()
+        .h(px(TOOLBAR_HEIGHT))
+        .px_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .overflow_hidden()
+        .bg(hsla(p.panel))
+        .border_b_1()
+        .border_color(hsla(if hooks.edit.is_some() {
+            p.accent
+        } else {
+            p.border
+        }));
+
+    if hooks.edit.is_none() {
+        let on_ctx = hooks.on_context_menu.clone();
+        row = row.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            on_ctx(ev.position, window, cx);
+            cx.stop_propagation();
+        });
+    }
+
+    let mut has_spacer = false;
+    for (index, item) in cfg.items.iter().enumerate() {
+        if matches!(item.kind, ToolbarItemKind::Spacer) {
+            has_spacer = true;
+        }
+        let el = render_item(index, len, item, cfg.label_mode, live, keymap, p, hooks);
+        row = row.child(el);
+    }
+
+    if let Some(edit) = &hooks.edit {
+        // Trailing drop zone so users can drop at the end of the bar (after the last item).
+        let hover = edit.on_drag_hover.clone();
+        let drop_slot = edit.on_drop_slot.clone();
+        let mut tail = div()
+            .id("toolbar-drop-tail")
+            .relative()
+            .h(px(TOOLBAR_HEIGHT - 6.0))
+            .min_w(px(28.0))
+            .when(!has_spacer, |d| d.flex_1())
+            .flex()
+            .items_center()
+            .px_2()
+            .on_drag_move::<ToolbarDrag>(move |ev: &DragMoveEvent<ToolbarDrag>, window, cx| {
+                if ev.bounds.contains(&ev.event.position) {
+                    hover(Some(len), window, cx);
+                }
+            })
+            .on_drop::<ToolbarDrag>(move |d, window, cx| drop_slot(d.clone(), len, window, cx));
+        if len == 0 {
+            tail = tail.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Drag actions here or click Add"),
+            );
+            if edit.drag_slot == Some(0) {
+                tail = tail.child(indicator_line("tb-drop-indicator-tail", p, true));
+            }
+        }
+        row = row.child(tail);
+    }
+
+    row
+}
+
+trait DivWhen {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self
+    where
+        Self: Sized;
+}
+
+impl DivWhen for Stateful<Div> {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_item(
+    index: usize,
+    len: usize,
+    item: &ToolbarItem,
+    label_mode: ToolbarLabelMode,
+    live: &ToolbarLiveState,
+    keymap: &Keymap,
+    p: &Palette,
+    hooks: &ToolbarHooks,
+) -> Stateful<Div> {
+    let id = item.id.clone();
+    let is_edit = hooks.edit.is_some();
+    let is_selected = hooks
+        .edit
+        .as_ref()
+        .is_some_and(|e| e.selected_id.as_deref() == Some(id.as_str()));
+
+    let mut box_el = match &item.kind {
+        ToolbarItemKind::Separator => {
+            let mut sep = div()
+                .id(("tb-sep", index))
+                .relative()
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center();
+            if is_edit {
+                sep = sep.px_2().rounded_sm().bg(hsla_a(p.input_bg, 0.5));
+            } else {
+                sep = sep.px_1();
+            }
+            sep.child(div().w(px(1.0)).h(px(16.0)).bg(hsla(p.border)))
+        }
+        ToolbarItemKind::Spacer => {
+            let mut sp = div()
+                .id(("tb-spacer", index))
+                .relative()
+                .flex_1()
+                .min_w(px(16.0))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center();
+            if is_edit {
+                sp = sp
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(hsla(if is_selected { p.accent } else { p.border }))
+                    .bg(hsla_a(p.input_bg, 0.35))
+                    .text_size(px(10.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Spacer");
+            }
+            sp
+        }
+        ToolbarItemKind::Button {
+            action,
+            icon,
+            label,
+            tooltip,
+        } => {
+            let res = resolve_button(
+                action,
+                icon.as_deref(),
+                label.as_deref(),
+                tooltip.as_deref(),
+                live,
+                keymap,
+            );
+            let segs: &'static [Seg] = icons::icon_by_id(res.icon_id).unwrap_or(icons::TERMINAL);
+            let fg = if res.available { p.text } else { p.text_dim };
+            let mut btn = div()
+                .id(("tb-btn", index))
+                .relative()
+                .h(px(26.0))
+                .px_2()
+                .rounded_sm()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(12.0))
+                .text_color(hsla(fg));
+
+            if is_edit {
+                btn = btn.bg(hsla(p.input_bg)).cursor_pointer();
+            } else if res.available {
+                btn = btn.cursor_pointer().hover(|s| s.bg(hsla(p.hover)));
+            }
+
+            let show_icon = matches!(
+                label_mode,
+                ToolbarLabelMode::Icons | ToolbarLabelMode::IconsAndLabels
+            );
+            let show_label = matches!(
+                label_mode,
+                ToolbarLabelMode::IconsAndLabels | ToolbarLabelMode::Labels
+            );
+            if show_icon {
+                btn = btn.child(icons::icon(segs, hsla(fg)));
+            }
+            if show_label {
+                let text = if res.available {
+                    res.label.clone()
+                } else {
+                    format!("{} \u{00b7} Unavailable", res.label)
+                };
+                btn = btn.child(div().max_w(px(140.0)).truncate().child(text));
+            }
+            if !is_edit {
+                btn = btn.tooltip(chrome_tooltip(res.tooltip.clone(), *p));
+                if res.available
+                    && let Some(act) = res.action
+                {
+                    let on_act = hooks.on_action.clone();
+                    let item_id = id.clone();
+                    btn = btn
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            on_act(item_id.clone(), act.clone(), window, cx)
+                        });
+                }
+            }
+            btn
+        }
+        ToolbarItemKind::Menu { icon, label, items } => {
+            let safe_label = {
+                let l = display_text(label, 36);
+                if l.is_empty() { "Menu".into() } else { l }
+            };
+            let segs: &'static [Seg] = icon
+                .as_deref()
+                .and_then(icons::icon_by_id)
+                .unwrap_or(icons::MORE);
+            let mut btn = div()
+                .id(("tb-menu", index))
+                .relative()
+                .h(px(26.0))
+                .px_2()
+                .rounded_sm()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.0))
+                .text_color(hsla(p.text));
+            if is_edit {
+                btn = btn.bg(hsla(p.input_bg)).cursor_pointer();
+            } else {
+                btn = btn.cursor_pointer().hover(|s| s.bg(hsla(p.hover)));
+            }
+            let show_icon = matches!(
+                label_mode,
+                ToolbarLabelMode::Icons | ToolbarLabelMode::IconsAndLabels
+            );
+            let show_label = matches!(
+                label_mode,
+                ToolbarLabelMode::IconsAndLabels | ToolbarLabelMode::Labels
+            );
+            if show_icon {
+                btn = btn.child(icons::icon(segs, hsla(p.text)));
+            }
+            if show_label {
+                btn = btn.child(div().max_w(px(140.0)).truncate().child(safe_label.clone()));
+            }
+            btn = btn.child(icons::icon(icons::CHEVRON_DOWN, hsla(p.text_dim)));
+            if !is_edit {
+                let tip = format!("{safe_label} ({} items)", items.len());
+                btn = btn.tooltip(chrome_tooltip(tip, *p));
+                let on_menu = hooks.on_open_menu.clone();
+                let menu_id = id.clone();
+                btn = btn.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_menu(menu_id.clone(), ev.position, window, cx);
+                    cx.stop_propagation();
+                });
+            }
+            btn
+        }
+        ToolbarItemKind::Widget(kind) => render_widget(*kind, index, live, p, hooks),
+    };
+
+    if let Some(edit) = &hooks.edit {
+        box_el = attach_edit_behaviors(box_el, index, len, item, is_selected, p, edit);
+    }
+
+    box_el
+}
+
+/// Presentation metadata (`(label, tooltip, clickable)`) for the built-in `LoggingToggle` widget.
+pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, String, bool) {
+    match &live.log_status {
+        LogStatus::Logging(_) => (
+            "REC",
+            "Session logging active — click to stop recording".to_string(),
+            true,
+        ),
+        LogStatus::Failed(_, why) => (
+            "Log failed",
+            format!(
+                "Session logging failed ({}) — click to clear and retry",
+                display_text(why, 80)
+            ),
+            true,
+        ),
+        LogStatus::Off if live.has_active_terminal => (
+            "Log",
+            "Start session logging for the active pane".to_string(),
+            true,
+        ),
+        LogStatus::Off => (
+            "Log",
+            "Logging unavailable (no active terminal pane)".to_string(),
+            false,
+        ),
+    }
+}
+
+fn render_widget(
+    kind: ToolbarWidgetKind,
+    index: usize,
+    live: &ToolbarLiveState,
+    p: &Palette,
+    hooks: &ToolbarHooks,
+) -> Stateful<Div> {
+    let is_edit = hooks.edit.is_some();
+    match kind {
+        ToolbarWidgetKind::BroadcastIndicator => {
+            let active = live.broadcast_scope;
+            let (dot_color, text, tip) = match active {
+                Some(BroadcastScope::All) => (
+                    p.warn,
+                    format!("Broadcast: All ({})", live.broadcast_panes.max(1)),
+                    "Broadcasting typing to every tab — click to stop".to_string(),
+                ),
+                Some(BroadcastScope::Tab) => (
+                    p.warn,
+                    format!("Broadcast: Tab ({})", live.broadcast_panes.max(1)),
+                    "Broadcasting typing to panes in this tab — click to stop".to_string(),
+                ),
+                None => (
+                    p.text_dim,
+                    "Broadcast".to_string(),
+                    "Broadcast typing is off — click to start in this tab".to_string(),
+                ),
+            };
+            let mut chip = div()
+                .id(("tb-w-cast", index))
+                .relative()
+                .h(px(24.0))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(hsla(if active.is_some() { p.warn } else { p.border }))
+                .bg(hsla(if active.is_some() {
+                    p.raised
+                } else {
+                    p.input_bg
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(hsla(if active.is_some() { p.text } else { p.text_dim }))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(hsla(dot_color)),
+                )
+                .child(text);
+            if !is_edit {
+                let on_widget = hooks.on_widget_click.clone();
+                chip = chip
+                    .cursor_pointer()
+                    .tooltip(chrome_tooltip(tip, *p))
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        on_widget(ToolbarWidgetKind::BroadcastIndicator, window, cx)
+                    });
+            }
+            chip
+        }
+        ToolbarWidgetKind::SessionStatus => {
+            let dot = if live.session_connected {
+                p.ok
+            } else {
+                p.text_dim
+            };
+            let label = live
+                .session_label
+                .as_deref()
+                .map(|s| display_text(s, 28))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "No session".into());
+            let tip = if live.session_connected {
+                format!("Active session: {label} (connected)")
+            } else {
+                format!("Active session: {label}")
+            };
+            let mut chip = div()
+                .id(("tb-w-sess", index))
+                .relative()
+                .h(px(24.0))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.input_bg))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(hsla(if live.session_connected {
+                    p.text
+                } else {
+                    p.text_dim
+                }))
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(hsla(dot)))
+                .child(div().max_w(px(120.0)).truncate().child(label));
+            if !is_edit {
+                chip = chip.tooltip(chrome_tooltip(tip, *p));
+            }
+            chip
+        }
+        ToolbarWidgetKind::LoggingToggle => {
+            let recording = matches!(live.log_status, LogStatus::Logging(_));
+            let failed = matches!(live.log_status, LogStatus::Failed(_, _));
+            let active_or_failed = recording || failed;
+            let (text, tip, enabled) = logging_toggle_presentation(live);
+            let dot = if active_or_failed {
+                p.danger
+            } else {
+                p.text_dim
+            };
+            let mut chip = div()
+                .id(("tb-w-log", index))
+                .relative()
+                .h(px(24.0))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(hsla(if active_or_failed { p.danger } else { p.border }))
+                .bg(hsla(if active_or_failed {
+                    p.raised
+                } else {
+                    p.input_bg
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(hsla(if active_or_failed { p.text } else { p.text_dim }))
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(hsla(dot)))
+                .child(text);
+            if !is_edit {
+                chip = chip.tooltip(chrome_tooltip(tip, *p));
+                if enabled {
+                    let on_widget = hooks.on_widget_click.clone();
+                    chip = chip
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(p.hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            on_widget(ToolbarWidgetKind::LoggingToggle, window, cx)
+                        });
+                }
+            }
+            chip
+        }
+    }
+}
+
+fn attach_edit_behaviors(
+    mut el: Stateful<Div>,
+    index: usize,
+    len: usize,
+    item: &ToolbarItem,
+    is_selected: bool,
+    p: &Palette,
+    edit: &ToolbarEditHooks,
+) -> Stateful<Div> {
+    let id = item.id.clone();
+    let label = item_display_label(item);
+    let drag = ToolbarDrag {
+        source: ToolbarDragSource::BarItem(id.clone()),
+        label: label.clone(),
+    };
+
+    if is_selected {
+        el = el
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(hsla(p.selected));
+    } else if !matches!(item.kind, ToolbarItemKind::Spacer) {
+        el = el.border_1().border_color(hsla(p.border));
+    }
+
+    let select_fn = edit.on_select.clone();
+    let select_id = id.clone();
+    let hover = edit.on_drag_hover.clone();
+    let hover_start = edit.on_drag_hover.clone();
+    let dropped = edit.on_drop_slot.clone();
+    let remove_fn = edit.on_remove.clone();
+    let remove_id = id.clone();
+    let pal = *p;
+
+    // Small inline remove `×` badge in edit mode (in addition to keyboard Remove button).
+    if !matches!(item.kind, ToolbarItemKind::Spacer) {
+        el = el.child(
+            div()
+                .id(("tb-edit-rm", index))
+                .ml_1()
+                .px_1()
+                .rounded_sm()
+                .text_size(px(10.0))
+                .text_color(hsla(p.text_dim))
+                .hover(|s| s.text_color(hsla(p.danger)).bg(hsla(p.hover)))
+                .cursor_pointer()
+                .child("\u{00d7}")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| remove_fn(remove_id.clone(), window, cx)),
+        );
+    }
+
+    el = el
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            select_fn(select_id.clone(), window, cx);
+            cx.stop_propagation();
+        })
+        .on_drag(drag, move |d, _at, window, cx| {
+            hover_start(None, window, cx);
+            make_drag_ghost(d.label.clone(), pal, cx)
+        })
+        .on_drag_move::<ToolbarDrag>(move |ev: &DragMoveEvent<ToolbarDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                let slot = slot_in_item(
+                    index,
+                    f32::from(ev.event.position.x),
+                    f32::from(ev.bounds.left()),
+                    f32::from(ev.bounds.size.width),
+                );
+                hover(Some(slot), window, cx);
+            }
+        })
+        .on_drop::<ToolbarDrag>(move |d, window, cx| {
+            dropped(d.clone(), index, window, cx);
+        });
+
+    if edit.drag_slot == Some(index) {
+        el = el.child(indicator_line("tb-drop-indicator-item", p, true));
+    } else if edit.drag_slot == Some(index + 1) && index + 1 == len {
+        el = el.child(indicator_line("tb-drop-indicator-item", p, false));
+    }
+
+    el
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::toolbar::ToolbarItem;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resolve_button_keeps_unknown_and_missing_targets_disabled() {
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        let live = ToolbarLiveState {
+            known_bookmarks: HashSet::from(["bm-ok".into()]),
+            known_quick_commands: HashSet::from(["qc-ok".into()]),
+            ..Default::default()
+        };
+
+        let unknown = resolve_button("future_action:foo=1", None, None, None, &live, &km);
+        assert!(!unknown.available);
+        assert!(unknown.action.is_none());
+        assert_eq!(unknown.label, "Unavailable");
+
+        let gone_bm = resolve_button(
+            "open_bookmark:id=deleted",
+            None,
+            Some("Prod"),
+            None,
+            &live,
+            &km,
+        );
+        assert!(!gone_bm.available);
+        assert_eq!(gone_bm.label, "Prod");
+        assert!(gone_bm.tooltip.contains("Unavailable"));
+
+        let ok_bm = resolve_button(
+            "open_bookmark:id=bm-ok",
+            None,
+            Some("Prod"),
+            None,
+            &live,
+            &km,
+        );
+        assert!(ok_bm.available);
+        assert_eq!(ok_bm.icon_id, "bookmark");
+
+        let ok_new_tab = resolve_button("new_tab", None, None, None, &live, &km);
+        assert!(ok_new_tab.available);
+        let expected_key = km.label(&Action::NewTab).expect("default NewTab key");
+        assert!(
+            ok_new_tab.tooltip.contains(&expected_key),
+            "expected {} in {}",
+            expected_key,
+            ok_new_tab.tooltip
+        );
+    }
+
+    #[test]
+    fn build_dropdown_menu_handles_items_separators_and_unavailable_children() {
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        let live = ToolbarLiveState::default();
+        let children = vec![
+            ToolbarItem {
+                id: "c1".into(),
+                kind: ToolbarItemKind::Button {
+                    action: "new_tab".into(),
+                    icon: None,
+                    label: Some("New Tab".into()),
+                    tooltip: None,
+                },
+            },
+            ToolbarItem {
+                id: "sep".into(),
+                kind: ToolbarItemKind::Separator,
+            },
+            ToolbarItem {
+                id: "c2".into(),
+                kind: ToolbarItemKind::Button {
+                    action: "unknown_future".into(),
+                    icon: None,
+                    label: Some("Future".into()),
+                    tooltip: None,
+                },
+            },
+        ];
+        let (items, actions) = build_dropdown_menu(&children, &live, &km);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].enabled);
+        assert!(items[1].separator_before);
+        assert!(!items[1].enabled);
+        assert!(items[1].label.contains("Unavailable"));
+        assert_eq!(actions, vec![("c1".into(), Action::NewTab)]);
+    }
+
+    #[test]
+    fn resolve_button_sanitizes_untrusted_labels_and_tooltips() {
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        let live = ToolbarLiveState::default();
+        let r = resolve_button(
+            "new_tab",
+            None,
+            Some("Line1\n\u{202E}Evil"),
+            Some("Tip\r\nMore"),
+            &live,
+            &km,
+        );
+        assert!(!r.label.contains('\n'));
+        assert!(!r.label.contains('\u{202E}'));
+        assert!(!r.tooltip.contains('\n'));
+        assert!(!r.tooltip.contains('\r'));
+    }
+
+    #[test]
+    fn logging_toggle_presentation_distinguishes_off_logging_and_failed() {
+        let off = ToolbarLiveState {
+            log_status: LogStatus::Off,
+            has_active_terminal: true,
+            ..Default::default()
+        };
+        let (lbl, tip, clickable) = logging_toggle_presentation(&off);
+        assert_eq!(lbl, "Log");
+        assert!(clickable);
+        assert!(tip.contains("Start session logging"));
+
+        let active = ToolbarLiveState {
+            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            has_active_terminal: true,
+            ..Default::default()
+        };
+        let (lbl, tip, clickable) = logging_toggle_presentation(&active);
+        assert_eq!(lbl, "REC");
+        assert!(clickable);
+        assert!(tip.contains("stop"));
+
+        let failed = ToolbarLiveState {
+            log_status: LogStatus::Failed(
+                std::path::PathBuf::from("/tmp/s.log"),
+                "disk full".into(),
+            ),
+            has_active_terminal: true,
+            ..Default::default()
+        };
+        let (lbl, tip, clickable) = logging_toggle_presentation(&failed);
+        assert_eq!(lbl, "Log failed");
+        assert!(clickable);
+        assert!(tip.contains("disk full"));
+        assert!(tip.contains("clear and retry"));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toolbar_renders_at_expected_height_with_live_widgets_and_edit_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{VisualTestContext, size};
+        struct Host {
+            cfg: ToolbarConfig,
+            live: ToolbarLiveState,
+            edit: bool,
+            drag_slot: Option<usize>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+                let km = Keymap::from_overrides(&BTreeMap::new());
+                let hooks = ToolbarHooks {
+                    on_action: Rc::new(|_, _, _, _| {}),
+                    on_widget_click: Rc::new(|_, _, _| {}),
+                    on_open_menu: Rc::new(|_, _, _, _| {}),
+                    on_context_menu: Rc::new(|_, _, _| {}),
+                    edit: self.edit.then(|| ToolbarEditHooks {
+                        selected_id: self.cfg.items.first().map(|i| i.id.clone()),
+                        drag_slot: self.drag_slot,
+                        on_select: Rc::new(|_, _, _| {}),
+                        on_remove: Rc::new(|_, _, _| {}),
+                        on_drag_hover: Rc::new(|_, _, _| {}),
+                        on_drop_slot: Rc::new(|_, _, _, _| {}),
+                    }),
+                };
+                div()
+                    .size_full()
+                    .child(render_toolbar(&self.cfg, &self.live, &km, &p, &hooks))
+            }
+        }
+
+        let cfg = ToolbarConfig {
+            position: nekoterm_store::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        let live = ToolbarLiveState {
+            broadcast_scope: Some(BroadcastScope::Tab),
+            broadcast_panes: 3,
+            session_label: Some("SSH".into()),
+            session_connected: true,
+            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            has_active_terminal: true,
+            ..Default::default()
+        };
+
+        let (view, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Host {
+            cfg: cfg.clone(),
+            live: live.clone(),
+            edit: false,
+            drag_slot: Some(1),
+        });
+        vcx.simulate_resize(size(px(960.0), px(200.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        // Now switch to edit mode with drag_slot == len (> 0): only the item indicator renders,
+        // NOT a duplicate tail indicator.
+        let len = cfg.items.len();
+        view.update(vcx, |h, cx| {
+            h.edit = true;
+            h.drag_slot = Some(len);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("tb-drop-indicator-item").is_some());
+        assert!(vcx.debug_bounds("tb-drop-indicator-tail").is_none());
+
+        // In a fresh empty toolbar window with drag_slot == Some(0), only the tail indicator renders.
+        let empty_cfg = ToolbarConfig {
+            position: nekoterm_store::toolbar::ToolbarPosition::Top,
+            items: Vec::new(),
+            ..Default::default()
+        };
+        let (_empty_view, vcx2): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Host {
+            cfg: empty_cfg,
+            live,
+            edit: true,
+            drag_slot: Some(0),
+        });
+        vcx2.simulate_resize(size(px(960.0), px(200.0)));
+        vcx2.run_until_parked();
+        vcx2.update(|w, _| w.refresh());
+        vcx2.run_until_parked();
+        assert!(vcx2.debug_bounds("tb-drop-indicator-tail").is_some());
+        assert!(vcx2.debug_bounds("tb-drop-indicator-item").is_none());
+    }
+}

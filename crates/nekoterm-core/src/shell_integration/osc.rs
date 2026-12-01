@@ -10,6 +10,7 @@
 
 use super::cwd::{WorkingDir, parse_osc7, parse_osc9_9};
 use super::marks::MarkKind;
+use super::osc_notify::{Osc99State, parse_osc9, parse_osc777_notify};
 
 /// Most bytes of an OSC's text that are collected. The longest meaningful one is a path of
 /// [`super::cwd::MAX_PATH_BYTES`] bytes, escaped (three bytes each), with a host in front.
@@ -22,6 +23,8 @@ pub enum ShellEvent {
     Cwd(WorkingDir),
     /// A prompt or command mark; `exit` is the status of a command end (D).
     Mark { kind: MarkKind, exit: Option<i32> },
+    /// A terminal notification (`OSC 9`, `OSC 777;notify`, or `OSC 99`).
+    Notification { title: String, body: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct OscScanner {
     state: State,
     buf: Vec<u8>,
     local_host: String,
+    osc99: Osc99State,
 }
 
 impl OscScanner {
@@ -53,6 +57,7 @@ impl OscScanner {
             state: State::Ground,
             buf: Vec::new(),
             local_host: local_host.into(),
+            osc99: Osc99State::default(),
         }
     }
 
@@ -145,15 +150,15 @@ impl OscScanner {
     /// The collected text is complete: parse it. The state goes back to ground.
     fn finish(&mut self) -> Option<ShellEvent> {
         self.state = State::Ground;
-        let ev = parse(&self.buf, &self.local_host);
+        let ev = parse(&self.buf, &self.local_host, &mut self.osc99);
         self.buf.clear();
         ev
     }
 }
 
-/// Is `buf` the start of one of the three commands (or all of one)?
+/// Is `buf` the start of one of the tracked OSC commands (or all of one)?
 fn could_be_ours(buf: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 3] = [b"7;", b"9;9;", b"133;"];
+    const PREFIXES: [&[u8]; 5] = [b"7;", b"9;", b"133;", b"777;notify;", b"99;"];
     PREFIXES.iter().any(|p| {
         if buf.len() <= p.len() {
             p.starts_with(buf)
@@ -163,12 +168,32 @@ fn could_be_ours(buf: &[u8]) -> bool {
     })
 }
 
-fn parse(text: &[u8], local_host: &str) -> Option<ShellEvent> {
+/// Parse a collected shell-integration or notification OSC payload (`7;...`, `9;...`, `777;notify;...`, `99;...`, or `133;...`).
+pub(crate) fn parse(text: &[u8], local_host: &str, osc99: &mut Osc99State) -> Option<ShellEvent> {
     if let Some(rest) = text.strip_prefix(b"7;") {
         return parse_osc7(rest, local_host).map(ShellEvent::Cwd);
     }
     if let Some(rest) = text.strip_prefix(b"9;9;") {
         return parse_osc9_9(rest).map(ShellEvent::Cwd);
+    }
+    if let Some(rest) = text.strip_prefix(b"9;") {
+        // ConEmu / Windows Terminal progress (`9;4;...`) and bare `9;9` are not notifications.
+        return parse_osc9(rest).map(|n| ShellEvent::Notification {
+            title: n.title,
+            body: n.body,
+        });
+    }
+    if let Some(rest) = text.strip_prefix(b"777;notify;") {
+        return parse_osc777_notify(rest).map(|n| ShellEvent::Notification {
+            title: n.title,
+            body: n.body,
+        });
+    }
+    if let Some(rest) = text.strip_prefix(b"99;") {
+        return osc99.feed(rest).map(|n| ShellEvent::Notification {
+            title: n.title,
+            body: n.body,
+        });
     }
     let rest = text.strip_prefix(b"133;")?;
     let (&letter, params) = rest.split_first()?;
@@ -375,5 +400,46 @@ mod tests {
         let mut s = OscScanner::new("box");
         let data = vec![b'x'; 100_000];
         assert_eq!(s.scan(&data), (100_000, None));
+    }
+
+    #[test]
+    fn notification_sequences_and_osc9_disambiguation() {
+        // OSC 9;9; is CWD, OSC 9;4; is ConEmu progress (ignored), OSC 9;<msg> is notification.
+        let ev = run(&[b"\x1b]9;9;/tmp/work\x07\x1b]9;4;1;50\x07\x1b]9;4;0\x07\x1b]9;Done!\x07"]);
+        assert_eq!(
+            ev,
+            vec![
+                ShellEvent::Cwd(WorkingDir::local("/tmp/work")),
+                ShellEvent::Notification {
+                    title: String::new(),
+                    body: "Done!".into(),
+                },
+            ]
+        );
+        // Invalid 9;9; path does not fall back to a notification.
+        assert!(run(&[b"\x1b]9;9;relative/path\x07"]).is_empty());
+
+        // OSC 777;notify;<title>;<body> and other OSC 777; sequences are distinguished.
+        let ev = run(&[b"\x1b]777;other;foo\x07\x1b]777;notify;Tests;All passed\x1b\\"]);
+        assert_eq!(
+            ev,
+            vec![ShellEvent::Notification {
+                title: "Tests".into(),
+                body: "All passed".into(),
+            }]
+        );
+
+        // OSC 99 split across chunks and multi-part title + body.
+        let ev = run(&[
+            b"\x1b]99;i=n1:d=0:p=title;Build",
+            b"\x1b\\\x1b]99;i=n1:d=1:p=body;Succeeded\x07",
+        ]);
+        assert_eq!(
+            ev,
+            vec![ShellEvent::Notification {
+                title: "Build".into(),
+                body: "Succeeded".into(),
+            }]
+        );
     }
 }

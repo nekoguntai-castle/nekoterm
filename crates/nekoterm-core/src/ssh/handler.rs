@@ -1,6 +1,7 @@
 //! The russh client handler: host key verification, server-opened channels (default deny),
 //! banners, loss detection.
 
+use super::agent_forward::AgentForward;
 use super::error::SshError;
 use super::forward::ForwardRegistry;
 use super::known_hosts::{self, HostKeyStatus};
@@ -172,6 +173,8 @@ pub(crate) struct ClientHandler {
     pub forwards: Option<Arc<ForwardRegistry>>,
     /// Only the final hop owns X11 forwarding.
     pub x11: Option<Arc<X11Forwarder>>,
+    /// Only the final hop owns SSH agent forwarding.
+    pub agent_forward: Option<Arc<AgentForward>>,
     pub banner_bytes: usize,
     pub banners: usize,
     /// The fingerprint of the host key this hop's server presented (set before the key is
@@ -342,9 +345,10 @@ impl ClientHandler {
     }
 
     /// Server-initiated channels are refused unless we asked for them: X11 channels are
-    /// accepted only for a session that requested forwarding (see `x11`); we never request agent
-    /// forwarding or reverse sessions, and a server that opens them anyway must not get a channel
-    /// (or a table entry) out of us.
+    /// accepted only for a session that requested forwarding (see `x11`); agent forwarding channels
+    /// are accepted only when explicitly enabled on the final hop (see `agent_forward`); we never
+    /// request reverse sessions, and a server that opens them anyway must not get a channel (or a
+    /// table entry) out of us.
     async fn deny(&self, reply: russh::client::ChannelOpenHandle) -> Result<(), HandlerError> {
         reply
             .reject(ChannelOpenFailure::AdministrativelyProhibited)
@@ -458,11 +462,20 @@ impl client::Handler for ClientHandler {
 
     async fn server_channel_open_agent_forward(
         &mut self,
-        _c: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: russh::client::ChannelOpenHandle,
         _s: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.deny(reply).await
+        if self
+            .agent_forward
+            .as_ref()
+            .is_some_and(|a| a.incoming(channel))
+        {
+            reply.accept().await;
+            Ok(())
+        } else {
+            self.deny(reply).await
+        }
     }
 
     async fn server_channel_open_direct_tcpip(

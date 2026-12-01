@@ -288,9 +288,10 @@ impl LogMeta {
 
 /// What a tab's log is doing, read from the live log handle (the one source of truth for the
 /// indicators): there is no copy of this to go stale.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LogStatus {
     /// Not logging (never started, or stopped by the user).
+    #[default]
     Off,
     /// Logging to this file (the planned name while the file is being opened).
     Logging(PathBuf),

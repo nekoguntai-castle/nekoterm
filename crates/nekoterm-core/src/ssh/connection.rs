@@ -1,5 +1,6 @@
 //! Establishing connections (jump chain, proxy, handshake, auth) and using them.
 
+use super::agent_forward::{AgentForward, AgentForwardEvent, AgentForwardStatus};
 use super::algorithms;
 use super::auth::{self, AuthCtx};
 use super::channel::SessionChannel;
@@ -30,9 +31,12 @@ pub struct SshConnection {
     loss: watch::Receiver<Option<SshError>>,
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
+    agent_forward: Arc<AgentForward>,
     defaults: ShellOptions,
     /// `host:port` of the server (the host key was verified under this name).
     peer: String,
+    /// Authenticated username on the target hop (after any `ask_user` prompt).
+    user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
     host_key: Option<String>,
 }
@@ -96,6 +100,7 @@ impl SshConnection {
         let (loss_sig, loss_rx) = LossSignal::new();
         let forwards = ForwardRegistry::new();
         let x11 = X11Forwarder::from_options(opts)?;
+        let agent_forward = AgentForward::from_options(opts);
 
         let hops: Vec<&Endpoint> = opts
             .jumps
@@ -177,6 +182,7 @@ impl SshConnection {
                 loss: loss_sig.clone(),
                 forwards: is_last.then(|| forwards.clone()),
                 x11: if is_last { x11.clone() } else { None },
+                agent_forward: is_last.then(|| agent_forward.clone()),
                 banner_bytes: 0,
                 banners: 0,
                 seen_key: seen_key.clone(),
@@ -249,17 +255,20 @@ impl SshConnection {
                 if let Some(x) = &x11 {
                     x.watch(loss_rx.clone());
                 }
+                agent_forward.watch(loss_rx.clone());
                 let conn = SshConnection {
                     handle,
                     _hops: handles,
                     loss: loss_rx,
                     forwards,
                     peer: format!("{}:{}", ep.host, ep.port),
+                    user: ep.user.clone(),
                     host_key: seen_key
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                     x11,
+                    agent_forward,
                     defaults: ShellOptions {
                         pty: true,
                         term: opts.term.clone(),
@@ -304,6 +313,11 @@ impl SshConnection {
         &self.peer
     }
 
+    /// Authenticated user name on the target hop.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
     /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
     /// (known, or confirmed by the user). Part of the identity of an SFTP session, so a
     /// partial file is only continued against the same server key.
@@ -328,7 +342,14 @@ impl SshConnection {
             .channel_open_session()
             .await
             .map_err(SshError::from)?;
-        shell::start(ch, opts, self.loss.clone(), self.x11.as_deref()).await
+        shell::start(
+            ch,
+            opts,
+            self.loss.clone(),
+            self.x11.as_deref(),
+            Some(&self.agent_forward),
+        )
+        .await
     }
 
     /// Like [`open_shell`](Self::open_shell), but the shell keeps the connection alive: it is
@@ -386,6 +407,35 @@ impl SshConnection {
         self.forwards.list()
     }
 
+    /// Stop all live port forwards on this connection: local/dynamic listeners are closed,
+    /// active forwarded connections are aborted, incoming remote channels are refused, active
+    /// forwards transition to [`ForwardState::Stopped`](super::ForwardState::Stopped), and any
+    /// active remote forwards are cancelled on the server in the background.
+    pub fn stop_forwards(&self) {
+        let remotes = self.forwards.shutdown_with_remotes();
+        if remotes.is_empty() || self.is_closed() {
+            return;
+        }
+        let handle = self.handle.clone();
+        let mut loss = self.loss.clone();
+        let cancel = async move {
+            let work = async {
+                for (address, port) in remotes {
+                    let _ = handle.cancel_tcpip_forward(address, u32::from(port)).await;
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_secs(5), work) => {}
+                _ = loss.wait_for(|l| l.is_some()) => {}
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(cancel);
+        } else {
+            let _ = super::runtime::spawn(cancel);
+        }
+    }
+
     /// X11 forwarding state; `None` when `ConnectOptions::forward_x11` is off.
     pub fn x11_status(&self) -> Option<X11Status> {
         self.x11.as_ref().map(|x| x.status())
@@ -413,6 +463,33 @@ impl SshConnection {
         if let Some(x) = &self.x11 {
             x.halt();
         }
+    }
+
+    /// SSH agent forwarding status on this connection.
+    pub fn agent_forward_status(&self) -> AgentForwardStatus {
+        self.agent_forward.status()
+    }
+
+    /// Subscribe to SSH agent forwarding events (enabled, active, refused, channel changes).
+    pub fn agent_forward_events(&self) -> tokio::sync::broadcast::Receiver<AgentForwardEvent> {
+        self.agent_forward.subscribe()
+    }
+
+    /// Explicitly enable SSH agent forwarding for this connection (after host-key verification
+    /// and user consent). Returns `false` if forwarding was already stopped.
+    pub fn enable_agent_forward(&self) -> bool {
+        self.agent_forward.enable()
+    }
+
+    /// Stop SSH agent forwarding on this connection: closes open forwarded agent channels and
+    /// refuses any future requests. Running shells stay open.
+    pub fn stop_agent_forward(&self) {
+        self.agent_forward.stop();
+    }
+
+    /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.
+    pub(crate) fn subscribe_loss(&self) -> watch::Receiver<Option<SshError>> {
+        self.loss.clone()
     }
 
     /// True once the transport is gone.
@@ -455,6 +532,7 @@ impl SshConnection {
         if let Some(x) = &self.x11 {
             x.shutdown();
         }
+        self.agent_forward.shutdown();
         let _ = self
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -468,5 +546,202 @@ impl Drop for SshConnection {
         if let Some(x) = &self.x11 {
             x.shutdown();
         }
+        self.agent_forward.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::{DenyPrompter, ForwardState, StrictHostKeyChecking};
+    use russh::keys::PrivateKey;
+    use russh::server::{self, Auth, Server as _, Session};
+    use std::borrow::Cow;
+    use tokio::net::{TcpListener, TcpStream};
+
+    const TEST_HOST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACAhpRvOObRv8tPCotBlhMd3JS17QsB6pLmeTXCnWNFdugAAAJgV8A77FfAO
++wAAAAtzc2gtZWQyNTUxOQAAACAhpRvOObRv8tPCotBlhMd3JS17QsB6pLmeTXCnWNFdug
+AAAEDOHu5L0+UWR0iDjQOFuLJSa7JndXqvoaVF8WZjpQMDYyGlG845tG/y08Ki0GWEx3cl
+LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    #[derive(Default)]
+    struct ServerState {
+        handle: Mutex<Option<server::Handle>>,
+        cancelled: Mutex<Vec<(String, u32)>>,
+    }
+
+    #[derive(Clone)]
+    struct TestSrv {
+        state: Arc<ServerState>,
+    }
+
+    impl server::Server for TestSrv {
+        type Handler = TestSrv;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for TestSrv {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            address: &str,
+            port: &mut u32,
+            session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            let _ = address;
+            if *port == 0 {
+                *port = 9511;
+            }
+            *self
+                .state
+                .handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session.handle());
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            address: &str,
+            port: u32,
+            _session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            self.state
+                .cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((address.to_string(), port));
+            Ok(true)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_forwards_stops_listeners_and_refuses_remote_even_while_arc_is_held() {
+        let state = Arc::new(ServerState::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let key = PrivateKey::from_openssh(TEST_HOST_KEY).expect("key");
+        let cfg = Arc::new(server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut srv = TestSrv { state: srv_state };
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = srv.new_client(Some(addr));
+                let _ = server::run_stream(cfg, stream, handler).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![super::super::AuthMethod::Password];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 5;
+
+        let conn = Arc::new(
+            SshConnection::connect(&opts, Arc::new(DenyPrompter))
+                .await
+                .expect("connect"),
+        );
+        // Simulate an ended shell/terminal still holding an extra Arc<SshConnection>.
+        let kept = conn.clone();
+
+        let local_id = conn
+            .add_forward(ForwardSpec::Local {
+                bind_host: None,
+                bind_port: 0,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 1,
+            })
+            .await
+            .expect("add local");
+        let remote_id = conn
+            .add_forward(ForwardSpec::Remote {
+                bind_host: None,
+                bind_port: 9510,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 1,
+            })
+            .await
+            .expect("add remote");
+        let local_port = conn
+            .forwards()
+            .into_iter()
+            .find(|f| f.id == local_id)
+            .expect("local forward")
+            .bound_port;
+        assert!(TcpStream::connect(("127.0.0.1", local_port)).await.is_ok());
+
+        conn.stop_forwards();
+        drop(conn);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let list = kept.forwards();
+        assert_eq!(list.len(), 2);
+        for f in &list {
+            assert_eq!(f.state, ForwardState::Stopped, "expected stopped: {f:?}");
+        }
+        assert!(list.iter().any(|f| f.id == remote_id));
+        assert!(
+            TcpStream::connect(("127.0.0.1", local_port)).await.is_err(),
+            "local listener must stop when stop_forwards runs"
+        );
+        let srv_handle = state
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("server handle");
+        assert!(
+            srv_handle
+                .channel_open_forwarded_tcpip(
+                    Cow::Borrowed("localhost"),
+                    9510,
+                    Cow::Borrowed("127.0.0.1"),
+                    12345,
+                )
+                .await
+                .is_err(),
+            "incoming -R channel must be refused after stop_forwards"
+        );
+        let cancelled = state
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            cancelled.contains(&("localhost".to_string(), 9510)),
+            "expected remote forward cancel on server: {cancelled:?}"
+        );
+        assert!(
+            kept.add_forward(ForwardSpec::Dynamic {
+                bind_host: None,
+                bind_port: 0,
+            })
+            .await
+            .is_err(),
+            "new forwards must be refused once stop_forwards has run"
+        );
+
+        drop(kept);
+        srv_task.abort();
     }
 }

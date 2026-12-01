@@ -1,0 +1,991 @@
+//! GPUI integration tests for Wave 1 PR 2 (`feat/terminal-ux-basics`):
+//! slim overlay scrollbar, ephemeral per-pane font zoom, OSC 8 + wrapped URL
+//! hover/Ctrl(Cmd)+Click, and terminal bell handling.
+
+use super::*;
+use crate::actions::FontChange;
+use crate::session::{EventSource, Session, SessionEvent};
+use gpui::{
+    AppContext as _, Entity, IntoElement, Modifiers, MouseButton, ParentElement, Render, Styled,
+    TestAppContext, VisualTestContext, div, point, px, size,
+};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct RecordedSession {
+    writes: Mutex<Vec<Vec<u8>>>,
+    resizes: Mutex<Vec<(u16, u16)>>,
+}
+
+impl Session for RecordedSession {
+    fn write(&self, data: &[u8]) {
+        self.writes.lock().expect("lock").push(data.to_vec());
+    }
+    fn resize(&self, cols: u16, rows: u16) {
+        self.resizes.lock().expect("lock").push((cols, rows));
+    }
+    fn close(&self) {}
+}
+
+struct Events(Receiver<SessionEvent>);
+
+impl EventSource for Events {
+    fn recv(&mut self) -> Option<SessionEvent> {
+        self.0.recv().ok()
+    }
+}
+
+struct TwoPanes {
+    a: Entity<TerminalView>,
+    b: Entity<TerminalView>,
+}
+
+impl Render for TwoPanes {
+    fn render(&mut self, _w: &mut gpui::Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .child(div().flex_1().h_full().child(self.a.clone()))
+            .child(div().flex_1().h_full().child(self.b.clone()))
+    }
+}
+
+struct SinglePane {
+    term: Entity<TerminalView>,
+}
+
+impl Render for SinglePane {
+    fn render(&mut self, _w: &mut gpui::Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.term.clone())
+    }
+}
+
+fn spawn_view_recorded(
+    cx: &mut gpui::App,
+    settings: TermSettings,
+) -> (
+    Entity<TerminalView>,
+    Sender<SessionEvent>,
+    Arc<RecordedSession>,
+) {
+    let (out, rx) = channel();
+    let session = Arc::new(RecordedSession::default());
+    let term = cx.new(|cx| {
+        TerminalView::from_connected_with(
+            settings,
+            Arc::new(Theme::default()),
+            "ux-test".into(),
+            Connected {
+                session: session.clone(),
+                events: Box::new(Events(rx)),
+            },
+            None,
+            40,
+            12,
+            cx,
+        )
+    });
+    (term, out, session)
+}
+
+fn spawn_view(
+    cx: &mut gpui::App,
+    settings: TermSettings,
+) -> (Entity<TerminalView>, Sender<SessionEvent>) {
+    let (term, out, _) = spawn_view_recorded(cx, settings);
+    (term, out)
+}
+
+fn wait_for_screen_contains(term: &Entity<TerminalView>, needle: &str, cx: &mut VisualTestContext) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let found = cx.update(|_, app| {
+            term.read(app).terminal().is_some_and(|t| {
+                let g = t.term.lock();
+                crate::snapshot::screen_text(&g).contains(needle)
+            })
+        });
+        if found {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting for {needle:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn ephemeral_font_zoom_updates_active_pane_only_and_resets_cleanly(cx: &mut TestAppContext) {
+    let store = nekoterm_store::Store::open_in_memory().expect("in-memory store");
+    let persisted_before = store.settings().expect("settings").font_size;
+
+    let (pane_a, _out_a, sess_a, pane_b, _out_b, sess_b) = cx.update(|cx| {
+        let (a, oa, sa) = spawn_view_recorded(cx, TermSettings::default());
+        let (b, ob, sb) = spawn_view_recorded(cx, TermSettings::default());
+        (a, oa, sa, b, ob, sb)
+    });
+    let (a2, b2) = (pane_a.clone(), pane_b.clone());
+    let (_, cx) = cx.add_window_view(move |_, _| TwoPanes { a: a2, b: b2 });
+    cx.simulate_resize(size(px(800.0), px(400.0)));
+    cx.run_until_parked();
+
+    let initial_size = cx.update(|_, app| pane_a.read(app).terminal().expect("term").size());
+    sess_a.resizes.lock().expect("lock").clear();
+    sess_b.resizes.lock().expect("lock").clear();
+
+    cx.update(|window, app| {
+        pane_a.update(app, |v, cx| {
+            v.zoom(FontChange::Increase, window, cx);
+            v.zoom(FontChange::Increase, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, app| {
+        let a = pane_a.read(app);
+        let b = pane_b.read(app);
+        assert_eq!(a.effective_font_size(), 16.0);
+        assert_eq!(a.zoom_delta(), 2.0);
+        assert_eq!(
+            b.effective_font_size(),
+            14.0,
+            "sibling pane must stay unchanged"
+        );
+        assert_eq!(b.zoom_delta(), 0.0);
+    });
+    let resizes_a = sess_a.resizes.lock().expect("lock").clone();
+    let resizes_b = sess_b.resizes.lock().expect("lock").clone();
+    assert!(
+        !resizes_a.is_empty(),
+        "zooming pane_a must send Session::resize"
+    );
+    let zoomed_size = *resizes_a.last().expect("resize");
+    assert!(
+        zoomed_size.0 < initial_size.0 && zoomed_size.1 < initial_size.1,
+        "increasing font size must shrink PTY cols/rows: {initial_size:?} -> {zoomed_size:?}"
+    );
+    assert!(
+        resizes_b.is_empty(),
+        "sibling pane_b must not receive Session::resize: {resizes_b:?}"
+    );
+    assert_eq!(
+        store.settings().expect("settings").font_size,
+        persisted_before,
+        "persisted AppSettings.font_size must not be mutated by pane zoom"
+    );
+
+    // Updating the base font size from Settings preserves the active pane's ephemeral delta.
+    let updated = TermSettings {
+        font_size: 18.0,
+        ..TermSettings::default()
+    };
+    cx.update(|window, app| {
+        let theme = Arc::new(Theme::default());
+        pane_a.update(app, |v, cx| v.apply(&updated, theme.clone(), window, cx));
+        pane_b.update(app, |v, cx| v.apply(&updated, theme, window, cx));
+    });
+    cx.run_until_parked();
+    let base_18_size = cx.update(|_, app| {
+        assert_eq!(pane_a.read(app).effective_font_size(), 20.0);
+        assert_eq!(pane_b.read(app).effective_font_size(), 18.0);
+        pane_b.read(app).terminal().expect("term").size()
+    });
+
+    // Resetting returns the active pane to the resolved base size (18.0) and restores cols/rows.
+    sess_a.resizes.lock().expect("lock").clear();
+    sess_b.resizes.lock().expect("lock").clear();
+    cx.update(|window, app| {
+        pane_a.update(app, |v, cx| v.zoom(FontChange::Reset, window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert_eq!(pane_a.read(app).effective_font_size(), 18.0);
+        assert_eq!(pane_a.read(app).zoom_delta(), 0.0);
+        assert_eq!(
+            pane_a.read(app).terminal().expect("term").size(),
+            base_18_size
+        );
+    });
+    assert_eq!(
+        sess_a.resizes.lock().expect("lock").last().copied(),
+        Some(base_18_size),
+        "resetting zoom must send restored cols/rows to pane_a session"
+    );
+    assert!(sess_b.resizes.lock().expect("lock").is_empty());
+
+    // Saturated zoom_delta is reconciled when base font_size changes via apply().
+    let max_settings = TermSettings {
+        font_size: 72.0,
+        ..TermSettings::default()
+    };
+    cx.update(|window, app| {
+        pane_a.update(app, |v, cx| {
+            v.zoom(FontChange::Increase, window, cx);
+            v.zoom(FontChange::Increase, window, cx);
+            assert_eq!(v.zoom_delta(), 2.0);
+            v.apply(&max_settings, Arc::new(Theme::default()), window, cx);
+            assert_eq!(v.effective_font_size(), 72.0);
+            assert_eq!(v.zoom_delta(), 0.0);
+        });
+    });
+}
+
+#[gpui::test]
+fn ctrl_click_and_hover_open_osc8_and_reject_unsafe_schemes(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_sub = opened.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_e, ev: &ViewEvent, _cx| {
+            if let ViewEvent::OpenLink(u) = ev {
+                opened_sub.lock().expect("lock").push(u.clone());
+            }
+        })
+        .detach();
+    });
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(800.0), px(300.0)));
+    cx.run_until_parked();
+
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"\x1b]8;;https://example.com/docs\x07click\x1b]8;;\x07 \x1b]8;;file:///etc/passwd\x07bad\x1b]8;;\x07",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "click bad", cx);
+
+    let (click_pt, bad_pt) = cx.update(|_, app| {
+        let v = term.read(app);
+        let l = v.layout().expect("layout");
+        let ok = point(l.origin.x + l.cw * 2.0, l.origin.y + l.lh * 0.5);
+        let bad = point(l.origin.x + l.cw * 7.0, l.origin.y + l.lh * 0.5);
+        (ok, bad)
+    });
+
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+
+    // Hovering with Ctrl underlines and captures the resolved link.
+    cx.simulate_mouse_move(click_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let h = term.read(app).hovered_link.as_ref().expect("hovered link");
+        assert_eq!(h.link.href, "https://example.com/docs");
+        assert_eq!(h.spans, vec![(0, 0..=4)]);
+    });
+
+    // Ctrl+Click emits OpenLink (confirmation flow) and clears hovered_link immediately.
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, link_mod);
+    cx.update(|_, app| {
+        assert!(
+            term.read(app).hovered_link.is_none(),
+            "Ctrl+Click must clear hovered_link immediately"
+        );
+    });
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+    assert_eq!(
+        opened.lock().expect("lock").as_slice(),
+        ["https://example.com/docs"]
+    );
+    assert!(cx.update(|_, app| term.read(app).selection_text().is_none()));
+
+    // Unsafe scheme (file://) does not highlight or open.
+    cx.simulate_mouse_move(bad_pt, None, link_mod);
+    cx.simulate_mouse_down(bad_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(bad_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_none()));
+    assert_eq!(opened.lock().expect("lock").len(), 1);
+}
+
+#[gpui::test]
+fn wrapped_plain_url_crossing_top_and_bottom_viewport_edges_resolves_full_url(
+    cx: &mut TestAppContext,
+) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_sub = opened.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_e, ev: &ViewEvent, _cx| {
+            if let ViewEvent::OpenLink(u) = ev {
+                opened_sub.lock().expect("lock").push(u.clone());
+            }
+        })
+        .detach();
+    });
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    let (cols, screen_lines) = cx.update(|_, app| {
+        let s = term.read(app).terminal().expect("term").size();
+        (s.0 as usize, s.1 as usize)
+    });
+    let first_half = "https://example.co";
+    let second_half = "m/path";
+    assert!(cols > first_half.len());
+    let pad = " ".repeat(cols - first_half.len());
+
+    let mut payload = String::new();
+    for i in 0..30 {
+        payload.push_str(&format!("before-{i}\r\n"));
+    }
+    payload.push_str(&pad);
+    payload.push_str(first_half);
+    payload.push_str(second_half);
+    payload.push_str("\r\n");
+    for i in 0..30 {
+        payload.push_str(&format!("after-{i}\r\n"));
+    }
+    payload.push_str("end-marker");
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "end-marker", cx);
+
+    // Locate the grid line of `https://example.co`.
+    let line1_idx = cx.update(|_, app| {
+        let t = term.read(app).terminal().expect("term");
+        let guard = t.term.lock();
+        let grid = guard.grid();
+        (grid.topmost_line().0..=grid.bottommost_line().0)
+            .find(|&li| {
+                let row = &grid[alacritty_terminal::index::Line(li)];
+                let s: String = (0..grid.columns())
+                    .map(|c| row[alacritty_terminal::index::Column(c)].c)
+                    .collect();
+                s.ends_with(first_half)
+            })
+            .expect("find wrapped URL first line")
+    });
+    let line2_idx = line1_idx + 1;
+
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+
+    // Case 1: Only the first half (`https://example.co`) is visible on the bottom row.
+    let offset_bottom = (screen_lines as i32 - 1 - line1_idx) as usize;
+    cx.update(|_, app| {
+        term.update(app, |v, cx| v.scroll_to_offset(offset_bottom, cx));
+    });
+    cx.run_until_parked();
+
+    let bottom_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(
+            l.origin.x + l.cw * (cols - 4) as f32,
+            l.origin.y + l.lh * (screen_lines - 1) as f32 + l.lh * 0.5,
+        )
+    });
+    cx.simulate_mouse_move(bottom_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let h = term.read(app).hovered_link.as_ref().expect("hovered link");
+        assert_eq!(h.link.href, "https://example.com/path");
+        assert_eq!(
+            h.spans,
+            vec![(screen_lines - 1, (cols - first_half.len())..=(cols - 1))]
+        );
+    });
+    cx.simulate_mouse_down(bottom_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(bottom_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+
+    // Case 2: Only the second half (`m/path`) is visible on row 0.
+    let offset_top = (-line2_idx) as usize;
+    cx.update(|_, app| {
+        term.update(app, |v, cx| v.scroll_to_offset(offset_top, cx));
+    });
+    cx.run_until_parked();
+
+    let top_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(l.origin.x + l.cw * 2.0, l.origin.y + l.lh * 0.5)
+    });
+    cx.simulate_mouse_move(top_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let h = term.read(app).hovered_link.as_ref().expect("hovered link");
+        assert_eq!(h.link.href, "https://example.com/path");
+        assert_eq!(h.spans, vec![(0, 0..=(second_half.len() - 1))]);
+    });
+    cx.simulate_mouse_down(top_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(top_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+
+    assert_eq!(
+        opened.lock().expect("lock").as_slice(),
+        ["https://example.com/path", "https://example.com/path"]
+    );
+}
+
+#[gpui::test]
+fn bell_emits_view_event_and_triggers_visual_flash(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let bells = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bells_sub = bells.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_e, ev: &ViewEvent, _cx| {
+            if matches!(ev, ViewEvent::Bell) {
+                bells_sub.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .detach();
+    });
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(300.0)));
+    cx.run_until_parked();
+
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(b"\x07")))
+        .expect("parser alive");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if bells.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bell event not emitted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    cx.update(|_, app| {
+        assert!(term.read(app).bell_at.is_some(), "visual bell flash active");
+        assert!(term.read(app).bell_task.is_some());
+    });
+
+    // Advancing the test executor past BELL_FLASH_DURATION must always clear the flash.
+    cx.executor()
+        .advance_clock(BELL_FLASH_DURATION + std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(
+            term.read(app).bell_at.is_none(),
+            "visual bell flash must clear after duration"
+        );
+        assert!(term.read(app).bell_task.is_none());
+    });
+}
+
+#[gpui::test]
+fn scrollbar_click_and_drag_updates_scrollback_offset(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("row-{i}\r\n"));
+    }
+    payload.push_str("done-marker");
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "done-marker", cx);
+
+    let (top_track_pt, bottom_track_pt) = cx.update(|_, app| {
+        let v = term.read(app);
+        let b = v.bounds.expect("bounds");
+        assert!(v.frame.snap.history_size > 0);
+        let x = b.right() - px(SCROLLBAR_MARGIN + SCROLLBAR_WIDTH * 0.5);
+        (
+            point(x, b.top() + px(SCROLLBAR_MARGIN + 4.0)),
+            point(x, b.bottom() - px(SCROLLBAR_MARGIN + 4.0)),
+        )
+    });
+
+    // Hover near right edge, then click near the top of the scrollbar track.
+    cx.simulate_mouse_move(top_track_pt, None, Modifiers::none());
+    cx.simulate_mouse_down(top_track_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let scrolled_up = cx.update(|_, app| {
+        term.read(app)
+            .terminal()
+            .expect("term")
+            .term
+            .lock()
+            .grid()
+            .display_offset()
+    });
+    assert!(
+        scrolled_up > 0,
+        "clicking top of track scrolled into history"
+    );
+
+    // Drag down to the bottom of the track -> display_offset returns to 0.
+    cx.simulate_mouse_move(bottom_track_pt, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(bottom_track_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let after_drag = cx.update(|_, app| {
+        term.read(app)
+            .terminal()
+            .expect("term")
+            .term
+            .lock()
+            .grid()
+            .display_offset()
+    });
+    assert_eq!(after_drag, 0, "dragging to bottom returned to live view");
+}
+
+#[gpui::test]
+fn pointer_leaving_pane_clears_scrollbar_hover_link_and_last_mouse_pos(cx: &mut TestAppContext) {
+    let (pane_a, out_a, pane_b, _out_b) = cx.update(|cx| {
+        let (a, oa) = spawn_view(cx, TermSettings::default());
+        let (b, ob) = spawn_view(cx, TermSettings::default());
+        (a, oa, b, ob)
+    });
+    let (a2, b2) = (pane_a.clone(), pane_b.clone());
+    let (_, cx) = cx.add_window_view(move |_, _| TwoPanes { a: a2, b: b2 });
+    cx.simulate_resize(size(px(800.0), px(300.0)));
+    cx.run_until_parked();
+
+    let cols = cx.update(|_, app| pane_a.read(app).terminal().expect("term").size().0 as usize);
+    let url = "https://example.com/edge";
+    let pad = " ".repeat(cols.saturating_sub(url.len()));
+    let mut payload = String::new();
+    for i in 0..40 {
+        payload.push_str(&format!("hist-{i}\r\n"));
+    }
+    payload.push_str(&pad);
+    payload.push_str(url);
+    out_a
+        .send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&pane_a, url, cx);
+
+    let (strip_and_link_pt, pane_b_pt) = cx.update(|_, app| {
+        let va = pane_a.read(app);
+        let ba = va.bounds.expect("bounds a");
+        let la = va.layout().expect("layout a");
+        let bottom_row = va.frame.snap.rows.len().saturating_sub(1);
+        let link_y = la.origin.y + la.lh * bottom_row as f32 + la.lh * 0.5;
+        let strip_x = ba.right() - px(SCROLLBAR_MARGIN + SCROLLBAR_WIDTH * 0.5);
+        let bb = pane_b.read(app).bounds.expect("bounds b");
+        (point(strip_x, link_y), bb.center())
+    });
+
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_move(strip_and_link_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert!(va.scrollbar_hover, "pointer in scrollbar strip sets hover");
+        assert!(va.hovered_link.is_some(), "Ctrl+hover over URL sets link");
+        assert!(va.last_mouse_pos.is_some());
+    });
+
+    // Move outside pane_a into pane_b -> on_mouse_leave clears all three.
+    cx.simulate_mouse_move(pane_b_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert!(!va.scrollbar_hover, "scrollbar_hover cleared on leave");
+        assert!(va.hovered_link.is_none(), "hovered_link cleared on leave");
+        assert!(
+            va.last_mouse_pos.is_none(),
+            "last_mouse_pos cleared on leave"
+        );
+    });
+}
+
+#[gpui::test]
+fn scrollbar_drag_continues_across_horizontal_drift_into_sibling_pane(cx: &mut TestAppContext) {
+    let (pane_a, out_a, pane_b, _out_b) = cx.update(|cx| {
+        let (a, oa) = spawn_view(cx, TermSettings::default());
+        let (b, ob) = spawn_view(cx, TermSettings::default());
+        (a, oa, b, ob)
+    });
+    let (a2, b2) = (pane_a.clone(), pane_b.clone());
+    let (_, cx) = cx.add_window_view(move |_, _| TwoPanes { a: a2, b: b2 });
+    cx.simulate_resize(size(px(800.0), px(240.0)));
+    cx.run_until_parked();
+
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("line-{i}\r\n"));
+    }
+    payload.push_str("end");
+    out_a
+        .send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&pane_a, "end", cx);
+
+    let (top_track_a, bottom_in_b) = cx.update(|_, app| {
+        let ba = pane_a.read(app).bounds.expect("bounds a");
+        let bb = pane_b.read(app).bounds.expect("bounds b");
+        let strip_x = ba.right() - px(SCROLLBAR_MARGIN + SCROLLBAR_WIDTH * 0.5);
+        (
+            point(strip_x, ba.top() + px(SCROLLBAR_MARGIN + 4.0)),
+            point(bb.center().x, ba.bottom() - px(SCROLLBAR_MARGIN + 4.0)),
+        )
+    });
+
+    cx.simulate_mouse_move(top_track_a, None, Modifiers::none());
+    cx.simulate_mouse_down(top_track_a, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert!(va.scrollbar_drag.is_some());
+        assert!(va.frame.snap.display_offset > 0);
+    });
+
+    // Drift horizontally into pane_b while moving to the bottom of the track.
+    cx.simulate_mouse_move(bottom_in_b, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let offset_after_drift = cx.update(|_, app| {
+        pane_a
+            .read(app)
+            .terminal()
+            .expect("term")
+            .term
+            .lock()
+            .grid()
+            .display_offset()
+    });
+    assert_eq!(
+        offset_after_drift, 0,
+        "dragging outside pane horizontally must keep updating display_offset"
+    );
+
+    // Releasing outside pane_a clears scrollbar_drag.
+    cx.simulate_mouse_up(bottom_in_b, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(pane_a.read(app).scrollbar_drag.is_none());
+    });
+}
+
+#[gpui::test]
+fn focus_loss_and_alt_screen_clear_scrollbar_drag_and_hover(cx: &mut TestAppContext) {
+    let (pane_a, out_a, pane_b, _out_b) = cx.update(|cx| {
+        let (a, oa) = spawn_view(cx, TermSettings::default());
+        let (b, ob) = spawn_view(cx, TermSettings::default());
+        (a, oa, b, ob)
+    });
+    let (a2, b2) = (pane_a.clone(), pane_b.clone());
+    let (_, cx) = cx.add_window_view(move |_, _| TwoPanes { a: a2, b: b2 });
+    cx.simulate_resize(size(px(800.0), px(240.0)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("hist-{i}\r\n"));
+    }
+    payload.push_str("https://example.com/link ready");
+    out_a
+        .send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&pane_a, "ready", cx);
+
+    let (top_track_a, link_a_pt) = cx.update(|_, app| {
+        let va = pane_a.read(app);
+        let ba = va.bounds.expect("bounds a");
+        let la = va.layout().expect("layout a");
+        let bottom_row = va.frame.snap.rows.len().saturating_sub(1);
+        let strip_x = ba.right() - px(SCROLLBAR_MARGIN + SCROLLBAR_WIDTH * 0.5);
+        (
+            point(strip_x, ba.top() + px(SCROLLBAR_MARGIN + 4.0)),
+            point(
+                la.origin.x + la.cw * 4.0,
+                la.origin.y + la.lh * bottom_row as f32 + la.lh * 0.5,
+            ),
+        )
+    });
+
+    // Focus loss clears scrollbar_drag, scrollbar_hover, hovered_link, and last_mouse_pos.
+    cx.simulate_mouse_move(top_track_a, None, Modifiers::none());
+    cx.simulate_mouse_down(top_track_a, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(pane_a.read(app).scrollbar_drag.is_some());
+        assert!(pane_a.read(app).scrollbar_hover);
+    });
+    cx.update(|window, app| {
+        let focus_b = pane_b.read(app).focus_handle(app);
+        window.focus(&focus_b);
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert!(va.scrollbar_drag.is_none());
+        assert!(!va.scrollbar_hover);
+        assert!(va.hovered_link.is_none());
+        assert!(va.last_mouse_pos.is_none());
+    });
+    cx.simulate_mouse_up(top_track_a, MouseButton::Left, Modifiers::none());
+
+    // Hovering unfocused pane_a with Ctrl, then releasing Ctrl while pane_b is focused clears
+    // hovered_link on render/paint via window.modifiers().
+    cx.update(|_, app| {
+        pane_a.update(app, |v, cx| v.scroll_to_offset(0, cx));
+    });
+    cx.run_until_parked();
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_move(link_a_pt, None, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| pane_a.read(app).hovered_link.is_some()));
+    cx.simulate_event(gpui::ModifiersChangedEvent {
+        modifiers: Modifiers::none(),
+        capslock: gpui::Capslock::default(),
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| pane_a.read(app).hovered_link.is_none()));
+
+    // Window deactivation also clears pointer and scrollbar state.
+    cx.simulate_mouse_move(top_track_a, None, Modifiers::none());
+    cx.simulate_mouse_down(top_track_a, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| pane_a.read(app).scrollbar_drag.is_some()));
+    cx.deactivate_window();
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert!(va.scrollbar_drag.is_none());
+        assert!(!va.scrollbar_hover);
+        assert!(va.hovered_link.is_none());
+        assert!(va.last_mouse_pos.is_none());
+    });
+    cx.simulate_mouse_up(top_track_a, MouseButton::Left, Modifiers::none());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // Entering alt-screen (\x1b[?1049h) drops history_size to 0 and clears scrollbar_drag/hover.
+    cx.simulate_mouse_move(top_track_a, None, Modifiers::none());
+    cx.simulate_mouse_down(top_track_a, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    out_a
+        .send(SessionEvent::Output(bytes::Bytes::from_static(
+            b"\x1b[?1049halt-marker",
+        )))
+        .expect("parser alive");
+    wait_for_screen_contains(&pane_a, "alt-marker", cx);
+    cx.update(|_, app| {
+        let va = pane_a.read(app);
+        assert_eq!(va.frame.snap.history_size, 0);
+        assert!(va.scrollbar_drag.is_none());
+        assert!(!va.scrollbar_hover);
+    });
+}
+
+#[gpui::test]
+fn output_scroll_zoom_and_restart_clear_stale_hovered_link_and_state(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    let mut payload = String::new();
+    for i in 0..40 {
+        payload.push_str(&format!("hist-{i}\r\n"));
+    }
+    payload.push_str("https://example.com/a");
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "https://example.com/a", cx);
+
+    let link_pt = cx.update(|_, app| {
+        let v = term.read(app);
+        let l = v.layout().expect("layout");
+        let bottom_row = v.frame.snap.rows.len().saturating_sub(1);
+        point(
+            l.origin.x + l.cw * 4.0,
+            l.origin.y + l.lh * bottom_row as f32 + l.lh * 0.5,
+        )
+    });
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+
+    // 1. Output clears hovered_link.
+    cx.simulate_mouse_move(link_pt, None, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_some()));
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b" next-output",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "next-output", cx);
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_none()));
+
+    // 2. Scroll clears hovered_link.
+    cx.simulate_mouse_move(link_pt, None, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_some()));
+    cx.update(|_, app| {
+        term.update(app, |v, cx| v.scroll_to_offset(5, cx));
+    });
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_none()));
+
+    // 3. Zoom clears hovered_link.
+    cx.update(|_, app| {
+        term.update(app, |v, cx| v.scroll_to_offset(0, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(link_pt, None, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_some()));
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.zoom(FontChange::Increase, window, cx));
+    });
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_none()));
+
+    // 4. restart() resets hovered_link, scrollbar state, and bell state.
+    cx.update(|window, app| {
+        term.update(app, |v, cx| v.zoom(FontChange::Reset, window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(link_pt, None, link_mod);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        term.update(app, |v, cx| {
+            assert!(v.hovered_link.is_some());
+            v.scrollbar_hover = true;
+            v.scrollbar_drag = Some(4.0);
+            v.scrollbar_recent = true;
+            v.bell_at = Some(std::time::Instant::now());
+            v.restartable = true;
+            v.local_launch = Some(LocalLaunch {
+                spec: Arc::new(|cols, rows| nekoterm_core::SpawnSpec {
+                    exec: "/bin/sh".into(),
+                    args: vec!["-c".into(), "true".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    cols,
+                    rows,
+                }),
+                post_input: None,
+            });
+            v.restart(cx);
+            assert!(v.hovered_link.is_none());
+            assert!(v.scrollbar_drag.is_none());
+            assert!(!v.scrollbar_hover);
+            assert!(!v.scrollbar_recent);
+            assert!(v.scrollbar_recent_task.is_none());
+            assert!(v.bell_at.is_none());
+            assert!(v.bell_task.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+fn scrollbar_strip_does_not_hijack_mouse_reporting_or_right_edge_links(cx: &mut TestAppContext) {
+    let (term, out, sess) = cx.update(|cx| spawn_view_recorded(cx, TermSettings::default()));
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_sub = opened.clone();
+    cx.update(|cx| {
+        cx.subscribe(&term, move |_e, ev: &ViewEvent, _cx| {
+            if let ViewEvent::OpenLink(u) = ev {
+                opened_sub.lock().expect("lock").push(u.clone());
+            }
+        })
+        .detach();
+    });
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+
+    let cols = cx.update(|_, app| term.read(app).terminal().expect("term").size().0 as usize);
+    let url = "https://example.com/edge";
+    let pad = " ".repeat(cols.saturating_sub(url.len()));
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("row-{i}\r\n"));
+    }
+    payload.push_str(&pad);
+    payload.push_str(url);
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, url, cx);
+
+    let right_edge_pt = cx.update(|_, app| {
+        let v = term.read(app);
+        let b = v.bounds.expect("bounds");
+        let l = v.layout().expect("layout");
+        let bottom_row = v.frame.snap.rows.len().saturating_sub(1);
+        point(
+            b.right() - px(SCROLLBAR_MARGIN + SCROLLBAR_WIDTH * 0.5),
+            l.origin.y + l.lh * bottom_row as f32 + l.lh * 0.5,
+        )
+    });
+
+    // Ctrl+Click on a right-edge link with history_size > 0 emits OpenLink (not swallowed by scrollbar).
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_move(right_edge_pt, None, link_mod);
+    cx.simulate_mouse_down(right_edge_pt, MouseButton::Left, link_mod);
+    cx.simulate_mouse_up(right_edge_pt, MouseButton::Left, link_mod);
+    cx.run_until_parked();
+    assert_eq!(opened.lock().expect("lock").as_slice(), [url]);
+    assert!(cx.update(|_, app| term.read(app).scrollbar_drag.is_none()));
+
+    // Double-click in the scrollbar strip does not start scrollbar_drag.
+    cx.simulate_mouse_move(right_edge_pt, None, Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: right_edge_pt,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(right_edge_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).scrollbar_drag.is_none()));
+
+    // SGR mouse reporting on primary screen with history_size > 0 sends right-edge click to session.
+    out.send(SessionEvent::Output(bytes::Bytes::from_static(
+        b"\x1b[?1000h\x1b[?1006h mouse-ready",
+    )))
+    .expect("parser alive");
+    wait_for_screen_contains(&term, "mouse-ready", cx);
+    sess.writes.lock().expect("lock").clear();
+
+    cx.simulate_mouse_move(right_edge_pt, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(
+            !term.read(app).scrollbar_hover,
+            "mouse reporting on live screen must not activate scrollbar_hover"
+        );
+    });
+    cx.simulate_mouse_down(right_edge_pt, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(right_edge_pt, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    let writes = sess.writes.lock().expect("lock").clone();
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.starts_with(b"\x1b[<0;") && w.ends_with(b"M")),
+        "expected SGR left-press report sent to session, got {writes:?}"
+    );
+    assert!(cx.update(|_, app| term.read(app).scrollbar_drag.is_none()));
+}

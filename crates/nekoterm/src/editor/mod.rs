@@ -278,6 +278,15 @@ enum TestState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SaveRetry {
+    #[default]
+    None,
+    AfterUnlock {
+        connect: bool,
+    },
+}
+
 /// What the background half of "Test connection" hands back: options, secrets, notes, whether the
 /// vault was locked, and the store with the lock token the secrets were decrypted under.
 type TestPrep = (
@@ -486,6 +495,7 @@ fn secrets_belong(kind: &Kind, telnet_login: bool) -> (bool, bool, bool, bool) {
     match kind {
         Kind::Ssh => (true, true, true, true),
         Kind::Telnet => (telnet_login, false, false, false),
+        Kind::Rdp | Kind::Vnc => (true, false, false, false),
         _ => (false, false, false, false),
     }
 }
@@ -597,7 +607,7 @@ pub struct BookmarkEditor {
     remove_passphrase: bool,
     remove_proxy_password: bool,
     save_error: Option<String>,
-    save_needs_unlock: bool,
+    save_retry: SaveRetry,
     saving: bool,
     test: TestState,
     /// The running connection test: dropping it (the editor closes, a new test starts) aborts it.
@@ -764,7 +774,7 @@ impl BookmarkEditor {
             remove_passphrase: false,
             remove_proxy_password: false,
             save_error: None,
-            save_needs_unlock: false,
+            save_retry: SaveRetry::None,
             saving: false,
             test: TestState::Idle,
             test_guard: None,
@@ -938,6 +948,9 @@ impl BookmarkEditor {
             "startup_input" => "one line, typed into the shell after login",
             "s_port" => "/dev/ttyUSB0 or COM3",
             "s_baud" => "115200",
+            "rdp_domain" => "optional (e.g. CORP)",
+            "rdp_width" => "1280",
+            "rdp_height" => "720",
             "shell" => "empty = the default shell",
             "args" => "e.g. -l",
             "font_family" => "empty = global setting",
@@ -957,7 +970,13 @@ impl BookmarkEditor {
     fn is_numeric_id(id: &str) -> bool {
         matches!(
             id,
-            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max" | "s_baud"
+            "port"
+                | "proxy_port"
+                | "keepalive_interval"
+                | "keepalive_max"
+                | "s_baud"
+                | "rdp_width"
+                | "rdp_height"
         ) || id.ends_with(".port")
             || id.ends_with("bind_port")
             || id.ends_with("dest_port")
@@ -1111,7 +1130,7 @@ impl BookmarkEditor {
     fn on_changed(&mut self, cx: &mut Context<Self>) {
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
         self.revalidate(cx);
         self.refresh_config_hint(cx);
         cx.notify();
@@ -1198,7 +1217,7 @@ impl BookmarkEditor {
         self.rebuild(window, cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
     }
 
     /// Abort any in-flight SSH connection test and clear its state.
@@ -1264,7 +1283,7 @@ impl BookmarkEditor {
         if changed {
             self.abort_test();
             self.save_error = None;
-            self.save_needs_unlock = false;
+            self.save_retry = SaveRetry::None;
             self.config_hint = None;
             self.hint_key = None;
             self.hint_checks.next();
@@ -1364,10 +1383,9 @@ impl BookmarkEditor {
         self.status.unlock = false;
         self.test_needs_unlock = false;
         self.status_checks.next();
-        if self.save_needs_unlock {
+        if let SaveRetry::AfterUnlock { connect } = std::mem::take(&mut self.save_retry) {
             self.save_error = None;
-            self.save_needs_unlock = false;
-            self.try_save(window, cx);
+            self.try_save_with(window, cx, connect);
             if !self.saving && self.base.is_some() {
                 self.refresh_secret_status(window, cx);
             }
@@ -1378,6 +1396,10 @@ impl BookmarkEditor {
     }
 
     fn try_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.try_save_with(window, cx, false);
+    }
+
+    fn try_save_with(&mut self, window: &mut Window, cx: &mut Context<Self>, connect: bool) {
         self.attempted = true;
         self.revalidate(cx);
         self.folds.extend(form::folds_with_errors(&self.errors));
@@ -1389,10 +1411,10 @@ impl BookmarkEditor {
             cx.notify();
             return;
         }
-        self.save(window, cx);
+        self.save(connect, window, cx);
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
         let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
@@ -1406,7 +1428,7 @@ impl BookmarkEditor {
         let svc = app::services(cx);
         self.saving = true;
         self.save_error = None;
-        self.save_needs_unlock = false;
+        self.save_retry = SaveRetry::None;
         cx.notify();
         bg_in(
             window,
@@ -1426,6 +1448,7 @@ impl BookmarkEditor {
                 this.saving = false;
                 match r {
                     Ok((saved, lost, left_behind)) => {
+                        let id = saved.id.clone();
                         let title = saved.title.clone();
                         if chosen_profile.is_some() && saved.profile_id != chosen_profile {
                             cx.emit(AppRequest::Toast(
@@ -1456,6 +1479,12 @@ impl BookmarkEditor {
                                 format!("Saved \"{title}\""),
                             ));
                         }
+                        if connect {
+                            cx.emit(AppRequest::Connect {
+                                bookmark_id: id,
+                                new_tab: true,
+                            });
+                        }
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
@@ -1467,8 +1496,12 @@ impl BookmarkEditor {
                             this.base = Some(saved);
                             cx.emit(AppRequest::BookmarksChanged);
                         }
+                        this.save_retry = if e.unlock {
+                            SaveRetry::AfterUnlock { connect }
+                        } else {
+                            SaveRetry::None
+                        };
                         this.save_error = Some(e.message);
-                        this.save_needs_unlock = e.unlock;
                         if !e.unlock
                             && this.base.is_some()
                             && this.status.password == Saved::Unknown
@@ -1502,6 +1535,7 @@ impl BookmarkEditor {
         let b = self.build_bookmark();
         let typed = self.typed_secrets(cx);
         let svc = app::services(cx);
+        let settings = app::settings(cx);
         self.test = TestState::Running;
         self.test_needs_unlock = false;
         self.test_guard = None;
@@ -1520,8 +1554,12 @@ impl BookmarkEditor {
                     all = v.into_iter().map(|b| (b.id.clone(), b)).collect();
                 }
                 let lookup = |id: &str| all.get(id).cloned();
-                let plan = plan_from_bookmark(&b, &lookup, &PlanDefaults::from_ssh_config())
-                    .map_err(|e| e.to_string())?;
+                let plan = plan_from_bookmark(
+                    &b,
+                    &lookup,
+                    &PlanDefaults::from_ssh_config_with_settings(&settings),
+                )
+                .map_err(|e| e.to_string())?;
                 let mut saved = SavedSecrets::none();
                 let mut warnings = plan.warnings.clone();
                 let mut locked = false;
@@ -2075,7 +2113,7 @@ impl BookmarkEditor {
             None,
             {
                 if new {
-                    segmented(
+                    segmented_fit(
                         "kind",
                         &p,
                         vec![
@@ -2115,6 +2153,24 @@ impl BookmarkEditor {
                                     this.switch_kind(Kind::Serial, w, cx);
                                 }),
                             ),
+                            segment(
+                                "kind-rdp",
+                                "RDP",
+                                self.m.kind == Kind::Rdp,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Rdp, w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-vnc",
+                                "VNC",
+                                self.m.kind == Kind::Vnc,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Vnc, w, cx);
+                                }),
+                            ),
                         ],
                     )
                     .into_any_element()
@@ -2123,6 +2179,8 @@ impl BookmarkEditor {
                         Kind::Ssh => "SSH",
                         Kind::Telnet => "Telnet",
                         Kind::Serial => "Serial",
+                        Kind::Rdp => "RDP",
+                        Kind::Vnc => "VNC",
                         _ => "Local shell",
                     };
                     div()
@@ -2458,6 +2516,18 @@ impl BookmarkEditor {
                 );
             }
         }
+        c = c.child(form_row(
+            "Agent forwarding",
+            Some(crate::agent_fwd::EDITOR_NOTE.into()),
+            self.check(
+                "agent-forwarding".into(),
+                "Forward local SSH agent keys to this host",
+                m.agent_forwarding,
+                cx,
+                |m, v| m.agent_forwarding = v,
+            ),
+            &p,
+        ));
         c = c.child(self.row("Terminal type", "term", None));
         c = c.child(section_title("Startup", &p));
         c = c.child(self.row(
@@ -2788,6 +2858,141 @@ impl BookmarkEditor {
         col.into_any_element()
     }
 
+    fn remote_desktop_section(&mut self, is_rdp: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title(
+            if is_rdp {
+                "RDP Connection"
+            } else {
+                "VNC Connection"
+            },
+            &p,
+        ));
+        c = c.child(self.row("Host", "host", None));
+        c = c.child(form_row(
+            "Port",
+            None,
+            div().w(px(110.0)).child(self.field("port")),
+            &p,
+        ));
+        if is_rdp {
+            c = c.child(self.row("User name", "user", Some("Optional; prompted if omitted.")));
+            c = c.child(self.row("Domain", "rdp_domain", None));
+        }
+        if let Some(pr) = &self.status.problem {
+            let mut warn = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(message(pr.clone(), p.warn));
+            if self.status.unlock {
+                warn = warn.child(button(
+                    "unlock-rd",
+                    "Unlock...",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
+                ));
+            }
+            c = c.child(warn);
+        }
+        let pw = self.password.clone();
+        c = c.child(self.secret_row(
+            "Password",
+            &pw,
+            self.status.password,
+            self.remove_password,
+            cx,
+            |t| t.remove_password = !t.remove_password,
+        ));
+        c = c.child(form_row(
+            "",
+            Some(
+                "Stored in the system keychain or the encrypted vault, never in the bookmark."
+                    .into(),
+            ),
+            checkbox(
+                "reveal-rd",
+                "Show what I type",
+                self.reveal,
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    this.reveal = !this.reveal;
+                    let r = this.reveal;
+                    let hop: Vec<_> = this.hop_pw.values().cloned().collect();
+                    for f in [&this.password, &this.passphrase, &this.proxy_password]
+                        .into_iter()
+                        .chain(hop.iter())
+                    {
+                        f.update(cx, |f, cx| {
+                            f.set_masked(true, cx);
+                            f.set_reveal(r, cx);
+                        });
+                    }
+                    cx.notify();
+                }),
+            ),
+            &p,
+        ));
+        c = c.child(section_title("Display & Input", &p));
+        c = c.child(form_row(
+            "Scale",
+            None,
+            self.check(
+                "rd-scale-to-fit".into(),
+                "Scale desktop to fit pane",
+                m.rd_scale_to_fit,
+                cx,
+                |m, v| m.rd_scale_to_fit = v,
+            ),
+            &p,
+        ));
+        c = c.child(form_row(
+            "View-only",
+            None,
+            self.check(
+                "rd-view-only".into(),
+                "Disable keyboard and mouse input",
+                m.rd_view_only,
+                cx,
+                |m, v| m.rd_view_only = v,
+            ),
+            &p,
+        ));
+        if is_rdp {
+            let res = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(90.0)).child(self.field("rdp_width")))
+                .child(div().text_color(hsla(p.text_dim)).child("x"))
+                .child(div().w(px(90.0)).child(self.field("rdp_height")));
+            c = c.child(form_row(
+                "Resolution",
+                Some("Requested desktop size (up to 4096x2048).".into()),
+                res,
+                &p,
+            ));
+            c = c.child(form_row(
+                "TLS",
+                Some("Enable only for trusted hosts with self-signed certificates.".into()),
+                self.check(
+                    "rdp-tls-self".into(),
+                    "Accept self-signed certificates",
+                    m.rdp_tls_accept_self_signed,
+                    cx,
+                    |m, v| m.rdp_tls_accept_self_signed = v,
+                ),
+                &p,
+            ));
+        }
+        c.into_any_element()
+    }
+
     fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let mut c = div().flex().flex_col();
@@ -2999,12 +3204,16 @@ impl Render for BookmarkEditor {
                 content = content.child(match self.m.kind {
                     Kind::Telnet => self.telnet_section(cx),
                     Kind::Serial => self.serial_section(window, cx),
+                    Kind::Rdp => self.remote_desktop_section(true, cx),
+                    Kind::Vnc => self.remote_desktop_section(false, cx),
                     _ => self.local_section(cx),
                 });
                 content = content.child(self.details(cx));
             }
-            content = content.child(self.logging_section(cx));
-            content = content.child(self.overrides());
+            if !matches!(self.m.kind, Kind::Rdp | Kind::Vnc) {
+                content = content.child(self.logging_section(cx));
+                content = content.child(self.overrides());
+            }
         }
         let blocking = has_blocking(&self.errors);
         // The test report lives at the end of the scrolling body (it can be long).
@@ -3019,7 +3228,7 @@ impl Render for BookmarkEditor {
                 .items_center()
                 .gap(px(8.0))
                 .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
-            if self.save_needs_unlock {
+            if matches!(self.save_retry, SaveRetry::AfterUnlock { .. }) {
                 r = r.child(button(
                     "unlock-save",
                     "Unlock...",
@@ -3089,6 +3298,14 @@ impl Render for BookmarkEditor {
                     !self.saving && !self.loading,
                     &p,
                     cx.listener(|this, _e, w, cx| this.try_save(w, cx)),
+                ))
+                .child(button(
+                    "editor-save-connect",
+                    "Save & Connect",
+                    ButtonKind::Secondary,
+                    !self.saving && !self.loading,
+                    &p,
+                    cx.listener(|this, _e, w, cx| this.try_save_with(w, cx, true)),
                 ))
             })
             .into_any_element();
@@ -3327,6 +3544,17 @@ mod tests {
             t.password.is_none(),
             "no automatic login: the password field is hidden, nothing is saved"
         );
+        for k in [Kind::Rdp, Kind::Vnc] {
+            let mut t = mk();
+            t.retain_for(&k, false);
+            assert!(
+                t.password.is_some()
+                    && t.passphrase.is_none()
+                    && t.proxy_password.is_none()
+                    && t.hops.is_empty(),
+                "{k:?}"
+            );
+        }
         for k in [Kind::Serial, Kind::Local] {
             let mut t = mk();
             t.retain_for(&k, true);
@@ -3426,5 +3654,138 @@ mod tests {
         t.remove_env(0);
         let pos = t.positional_set();
         assert!(!pos.contains("env.0.k") && !t.is_touched("env.0.k"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{Subscription, TestAppContext, VisualTestContext};
+
+    struct ModalHost {
+        editor: Entity<BookmarkEditor>,
+        sub: Option<Subscription>,
+        events: Vec<AppRequest>,
+    }
+
+    impl ModalHost {
+        fn new(target: EditTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let editor = cx.new(|cx| BookmarkEditor::new(target, window, cx));
+            let sub = cx.subscribe_in(&editor, window, |this, _, req: &AppRequest, _, _| {
+                this.events.push(req.clone());
+                if matches!(req, AppRequest::CloseDialog) {
+                    // Mirror Root::push_modal: closing removes the modal entry and drops its Subscription.
+                    this.sub = None;
+                }
+            });
+            Self {
+                editor,
+                sub: Some(sub),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Render for ModalHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.editor.clone()
+        }
+    }
+
+    fn open_editor(
+        cx: &mut TestAppContext,
+        locked_vault: bool,
+    ) -> (Entity<ModalHost>, &mut VisualTestContext) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        if locked_vault {
+            let v = store
+                .vault()
+                .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+            v.init("correct horse battery").expect("init");
+            v.lock();
+        }
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc);
+        });
+        let target = EditTarget::New {
+            group_id: None,
+            prefill: Some(Box::new(Bookmark::ssh("web", "web.example.com", "deploy"))),
+        };
+        let (host, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| ModalHost::new(target, window, cx));
+        cx.run_until_parked();
+        (host, cx)
+    }
+
+    #[gpui::test]
+    fn save_and_connect_emits_connect_before_close_dialog(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, false);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| ed.try_save_with(window, cx, true));
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert!(h.sub.is_none(), "CloseDialog should drop the subscription");
+            let connect_idx = h
+                .events
+                .iter()
+                .position(|r| matches!(r, AppRequest::Connect { new_tab: true, .. }))
+                .expect("Connect must be observed before subscription is dropped");
+            let close_idx = h
+                .events
+                .iter()
+                .position(|r| matches!(r, AppRequest::CloseDialog))
+                .expect("CloseDialog must be observed");
+            assert!(connect_idx < close_idx);
+        });
+    }
+
+    #[gpui::test]
+    fn duplicate_try_save_in_flight_does_not_cancel_save_and_connect(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, false);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.try_save_with(window, cx, true);
+                assert!(ed.saving, "save should be in flight");
+                // Simulate a duplicate Enter / Save while Save & Connect is still running.
+                ed.try_save(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert!(
+                h.events
+                    .iter()
+                    .any(|r| matches!(r, AppRequest::Connect { new_tab: true, .. })),
+                "Connect must still be emitted after duplicate try_save while saving"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn editing_form_after_locked_save_and_connect_clears_retry_state(cx: &mut TestAppContext) {
+        let (host, cx) = open_editor(cx, true);
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.password.update(cx, |f, cx| f.set_text("secret-pw", cx));
+                ed.try_save_with(window, cx, true);
+            });
+        });
+        cx.run_until_parked();
+        editor.update(cx, |ed, cx| {
+            assert_eq!(ed.save_retry, SaveRetry::AfterUnlock { connect: true });
+            ed.fields
+                .get("title")
+                .expect("title field")
+                .update(cx, |f, cx| f.insert_text("-edited", cx));
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(ed.save_retry, SaveRetry::None);
+        });
     }
 }

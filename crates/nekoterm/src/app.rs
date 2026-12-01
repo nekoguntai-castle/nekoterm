@@ -27,6 +27,8 @@ pub struct Services {
     secret_generation: Arc<AtomicU64>,
     /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
     trust_key: Arc<crate::binding_trust::TrustKey>,
+    /// Shared pool of live SSH connections for multiplexing split panes and SFTP views.
+    ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
 }
 
 impl Global for Services {}
@@ -57,6 +59,7 @@ impl Services {
             secret: Arc::new(Mutex::new(None)),
             secret_generation: Arc::new(AtomicU64::new(0)),
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+            ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
         }
     }
 
@@ -64,6 +67,11 @@ impl Services {
     pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
         self.trust_key = key;
         self
+    }
+
+    /// Shared SSH connection pool across windows/tabs in this profile.
+    pub fn ssh_pool(&self) -> &Arc<nekoterm_core::ssh::SshConnectionPool> {
+        &self.ssh_pool
     }
 
     /// The key that fingerprints resolved connections for confirmed shortcuts.
@@ -146,6 +154,23 @@ impl Global for ThemesGlobal {}
 pub struct KeymapGlobal(pub Keymap);
 impl Global for KeymapGlobal {}
 
+/// Weak handle to the root's `ToastHost` so detached async operations (e.g. `copy_public_key`
+/// finishing after `KeygenDialog` is closed) can still surface completion or error toasts.
+pub struct ToastHostGlobal(pub gpui::WeakEntity<crate::ui::toast::ToastHost>);
+impl Global for ToastHostGlobal {}
+
+pub fn push_toast(cx: &mut gpui::App, level: ToastLevel, text: impl Into<String>) {
+    let text = crate::ui::display::message_text(&text.into());
+    if let Some(host) = cx
+        .try_global::<ToastHostGlobal>()
+        .and_then(|g| g.0.upgrade())
+    {
+        host.update(cx, |t, cx| {
+            t.push(level, text, cx);
+        });
+    }
+}
+
 pub fn settings(cx: &gpui::App) -> Arc<AppSettings> {
     cx.try_global::<SettingsGlobal>()
         .map(|g| g.0.clone())
@@ -191,6 +216,10 @@ pub mod ui_keys {
     pub const SIDEBAR_WIDTH: &str = "ui.sidebar_width";
     pub const SIDEBAR_VISIBLE: &str = "ui.sidebar_visible";
     pub const EXPANDED_GROUPS: &str = "ui.expanded_groups";
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const TOOLBAR: &str = "ui.toolbar";
+    pub const TRIGGERS: &str = "ui.triggers";
+    pub const SSH_RESOURCE_BAR: &str = "ui.ssh_resource_bar";
 }
 
 pub fn extra_f64(s: &AppSettings, key: &str) -> Option<f64> {
@@ -276,6 +305,14 @@ pub struct X11TrustSpec {
     pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// The danger confirmation before SSH agent forwarding is enabled for a host (`agent_fwd_dialog`).
+#[derive(Clone)]
+pub struct AgentFwdTrustSpec {
+    pub ask: crate::agent_fwd::AskRequest,
+    /// Run when the user chooses "Remember for this host" (remembers the host key).
+    pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -289,13 +326,44 @@ pub struct PromptSpec {
     pub then: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }
 
+/// Callback invoked when live forwards change so the owning pane can refresh its chip.
+pub type ForwardChangeCb = Rc<dyn Fn(&mut gpui::App)>;
+
+/// Live SSH port forwards dialog specification (`forwards_dialog`).
+#[derive(Clone)]
+pub struct PortForwardsSpec {
+    pub backend: std::sync::Arc<dyn crate::forwards_ui::ForwardBackend>,
+    pub on_change: Option<ForwardChangeCb>,
+}
+
+#[derive(Clone)]
+pub struct SaveLayoutSpec {
+    pub initial_name: String,
+    pub tree: nekoterm_store::layouts::LayoutNode,
+    pub stats: crate::layouts_ui::CaptureStats,
+}
+
+#[derive(Clone)]
+pub struct LayoutParamsSpec {
+    pub layout_name: String,
+    pub params: Vec<nekoterm_store::layouts::LayoutParam>,
+    pub has_commands: bool,
+    pub danger: bool,
+    pub on_submit: crate::layouts_ui::ParamsSubmit,
+}
+
 #[derive(Clone)]
 pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
+    SettingsQuickNew,
     SecretsManager,
+    KnownHosts,
     ImportExport,
     Sync,
+    SshConfigImport {
+        preselect: Option<String>,
+    },
     /// Ask for the vault master password (or create one when the vault is new).
     Unlock {
         reason: String,
@@ -303,9 +371,17 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// SSH agent forwarding for a host key: cancel / skip / allow once / remember.
+    AgentFwdTrust(AgentFwdTrustSpec),
+    /// Live port-forwarding manager for the active SSH connection.
+    PortForwards(PortForwardsSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
+    /// Prompt for `{{placeholder}}` variables of a quick command (`quick_prompt.rs`).
+    QuickPrompt(crate::quick_prompt::QuickPromptSpec),
     Prompt(PromptSpec),
+    SaveLayout(SaveLayoutSpec),
+    LayoutParams(LayoutParamsSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
     /// The redacted problem report with a Copy button.
@@ -314,6 +390,14 @@ pub enum DialogKind {
     Shortcuts,
     /// Version, build, update channel and the last check.
     About,
+    /// Manage keyword highlight & trigger rules (`ui.triggers`).
+    Triggers,
+    /// Built-in SSH keypair generator and `ssh-copy-id` installer.
+    Keygen,
+    /// Discover local Docker containers & Kubernetes pods and attach a shell.
+    Containers,
+    /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
+    McpServers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,
@@ -335,6 +419,10 @@ pub enum AppRequest {
         bookmark_id: String,
         new_tab: bool,
     },
+    /// Open an SSH bookmark in a new tab on its own independent connection (bypassing pooling).
+    ConnectFresh {
+        bookmark_id: String,
+    },
     /// Open the file browser (SFTP) for an SSH bookmark.
     OpenFiles {
         bookmark_id: String,
@@ -343,9 +431,21 @@ pub enum AppRequest {
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
     /// The root applies it to its own copy of the list at once and writes the store.
     RevokeX11Host(String),
+    /// Settings: forget a host that was allowed SSH agent forwarding (by host key fingerprint).
+    RevokeAgentFwdHost(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    /// Quick commands were added, edited, duplicated, deleted, or reordered.
+    QuickCommandsChanged,
+    /// Open Settings directly to Quick commands (optionally opening the new-command editor).
+    OpenQuickCommands {
+        create: bool,
+    },
+    /// Saved workspace layouts changed: reload the sidebar / settings list.
+    LayoutsChanged,
     ThemesChanged,
+    /// Close Settings (after flushing) and enter toolbar customize mode with its latest config.
+    CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
     /// Show this theme on the active terminal without saving (None: back to the saved one).
     ThemePreview(Option<String>),
     Run(crate::actions::Action),
@@ -357,6 +457,12 @@ pub enum AppRequest {
     SaveQuickAsBookmark(String),
     /// Connect to quick-connect text now (a Recent entry): not private, recorded as usual.
     ConnectQuick(String),
+    /// Open a local PTY shell attached to a Docker container or Kubernetes pod.
+    AttachContainer(nekoterm_core::containers::AttachTarget),
+    /// Open a new local tab running a discovered shell profile.
+    OpenShellProfile(nekoterm_core::shell::ShellProfile),
+    /// Switch to an open tab by its stable tab id.
+    SelectTab(u64),
 }
 
 // -------------------------------------------------------------- background
@@ -574,10 +680,19 @@ mod tests {
             ui_keys::SIDEBAR_WIDTH,
             ui_keys::SIDEBAR_VISIBLE,
             ui_keys::EXPANDED_GROUPS,
+            ui_keys::TOOLBAR,
             crate::backdrop_setting::KEY,
             crate::term_menu::KEY,
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
+            crate::ui::titlebar::KEY,
+            crate::agent_fwd::SETTING_KEY,
+            crate::reconnect::AUTO_RECONNECT_KEY,
+            crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+            crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            crate::osc52::KEY,
+            crate::notifications::KEY,
+            crate::ligatures::KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }
@@ -630,5 +745,12 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &second));
             assert!(Arc::ptr_eq(&first, &cx.global::<FontsGlobal>().0));
         });
+    }
+
+    #[test]
+    fn services_provides_an_initially_empty_ssh_pool() {
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        assert!(svc.ssh_pool().is_empty());
+        assert_eq!(svc.ssh_pool().total_leases(), 0);
     }
 }

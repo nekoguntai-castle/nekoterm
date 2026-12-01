@@ -1,0 +1,2881 @@
+//! Pure-Rust RDP protocol engine implementing MS-RDPBCGR transport, negotiation, TLS upgrade,
+//! MCS/GCC channel setup, Fast-Path / Slow-Path bitmap updates (with RLE decompression), and
+//! Fast-Path keyboard/pointer input.
+
+use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
+use super::{
+    CertVerifyCallback, CertificateInfo, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand,
+    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring::default_provider;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+/// Maximum TPKT PDU size (64 KiB minus 1, per RFC 1006).
+pub const MAX_TPKT_LEN: usize = 65_535;
+/// Maximum Fast-Path Output PDU size (4 MiB).
+pub const MAX_FASTPATH_LEN: usize = 4 * 1024 * 1024;
+/// Maximum number of bitmap rectangles in a single update PDU.
+const MAX_BITMAP_RECTS: usize = 4096;
+/// Maximum PDUs consumed while waiting for Demand Active during handshake.
+const MAX_HANDSHAKE_PDUS: usize = 64;
+/// Fast-Path output update header compression flag (`FASTPATH_OUTPUT_COMPRESSION_USED`).
+const FASTPATH_OUTPUT_COMPRESSION_USED: u8 = 0x02;
+
+// RDP Negotiation constants (MS-RDPBCGR §2.2.1.1 / §2.2.1.2)
+pub const PROTOCOL_RDP: u32 = 0x0000_0000;
+pub const PROTOCOL_SSL: u32 = 0x0000_0001;
+pub const PROTOCOL_HYBRID: u32 = 0x0000_0002;
+pub const PROTOCOL_HYBRID_EX: u32 = 0x0000_0008;
+
+const TYPE_RDP_NEG_REQ: u8 = 0x01;
+const TYPE_RDP_NEG_RSP: u8 = 0x02;
+const TYPE_RDP_NEG_FAILURE: u8 = 0x03;
+
+// Negotiation failure codes (MS-RDPBCGR §2.2.1.2.2)
+pub const SSL_REQUIRED_BY_SERVER: u32 = 0x0000_0001;
+pub const SSL_NOT_ALLOWED_BY_SERVER: u32 = 0x0000_0002;
+pub const SSL_CERT_NOT_ON_SERVER: u32 = 0x0000_0003;
+pub const INCONSISTENT_FLAGS: u32 = 0x0000_0004;
+pub const HYBRID_REQUIRED_BY_SERVER: u32 = 0x0000_0005;
+pub const SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER: u32 = 0x0000_0006;
+
+// GCC / MCS constants
+const CS_CORE: u16 = 0xC001;
+const CS_SECURITY: u16 = 0xC002;
+const CS_NET: u16 = 0xC003;
+const CS_CLUSTER: u16 = 0xC004;
+
+const SC_CORE: u16 = 0x0C01;
+const SC_SECURITY: u16 = 0x0C02;
+const SC_NET: u16 = 0x0C03;
+
+const MCS_CONNECT_INITIAL_TAG: u16 = 0x7F65;
+const MCS_CONNECT_RESPONSE_TAG: u16 = 0x7F66;
+const MCS_ERECT_DOMAIN: u8 = 0x04;
+const MCS_ATTACH_USER_REQ: u8 = 0x28;
+const MCS_ATTACH_USER_CFM: u8 = 0x2E;
+const MCS_CHANNEL_JOIN_REQ: u8 = 0x38;
+const MCS_CHANNEL_JOIN_CFM: u8 = 0x3E;
+const MCS_SEND_DATA_REQ: u8 = 0x64;
+const MCS_SEND_DATA_IND: u8 = 0x68;
+
+// Security & Share PDU flags
+const SEC_INFO_PKT: u16 = 0x0040;
+const SEC_LICENSE_PKT: u16 = 0x0080;
+
+const PDUTYPE_DEMANDACTIVEPDU: u16 = 0x0011;
+const PDUTYPE_CONFIRMACTIVEPDU: u16 = 0x0013;
+const PDUTYPE_DEACTIVATEALLPDU: u16 = 0x0016;
+const PDUTYPE_DATAPDU: u16 = 0x0017;
+
+const PDUTYPE2_UPDATE: u8 = 2;
+const PDUTYPE2_CONTROL: u8 = 20;
+const PDUTYPE2_SYNCHRONIZE: u8 = 31;
+const PDUTYPE2_FONTLIST: u8 = 39;
+const PDUTYPE2_SET_ERROR_INFO_PDU: u8 = 47;
+
+const UPDATETYPE_BITMAP: u16 = 0x0001;
+const FASTPATH_UPDATETYPE_BITMAP: u8 = 0x01;
+const FASTPATH_UPDATETYPE_SYNCHRONIZE: u8 = 0x03;
+
+const BITMAP_COMPRESSION: u16 = 0x0001;
+const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
+
+// Fast-Path Input flags
+const FASTPATH_INPUT_EVENT_SCANCODE: u8 = 0x00;
+const FASTPATH_INPUT_EVENT_MOUSE: u8 = 0x01;
+const FASTPATH_INPUT_KBDFLAGS_RELEASE: u8 = 0x01;
+const FASTPATH_INPUT_KBDFLAGS_EXTENDED: u8 = 0x02;
+
+const PTRFLAGS_MOVE: u16 = 0x0800;
+const PTRFLAGS_DOWN: u16 = 0x8000;
+const PTRFLAGS_BUTTON1: u16 = 0x1000;
+const PTRFLAGS_BUTTON2: u16 = 0x2000;
+const PTRFLAGS_BUTTON3: u16 = 0x4000;
+const PTRFLAGS_WHEEL: u16 = 0x0200;
+const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedProtocol {
+    Rdp,
+    Ssl,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IncomingPdu {
+    Tpkt(Vec<u8>),
+    FastPath { header: u8, payload: Vec<u8> },
+}
+
+/// Convert a negotiation failure code from `TYPE_RDP_NEG_FAILURE` into plain user-facing text.
+pub fn neg_failure_message(code: u32) -> String {
+    match code {
+        SSL_REQUIRED_BY_SERVER => "Server requires TLS (Enhanced RDP Security)".into(),
+        SSL_NOT_ALLOWED_BY_SERVER => "Server does not allow TLS".into(),
+        SSL_CERT_NOT_ON_SERVER => "Server has no TLS certificate configured".into(),
+        INCONSISTENT_FLAGS => {
+            "Server rejected connection flags (inconsistent security flags)".into()
+        }
+        HYBRID_REQUIRED_BY_SERVER => "Server requires CredSSP/NLA".into(),
+        SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER => {
+            "Server requires TLS with user authentication (CredSSP/NLA)".into()
+        }
+        other => format!("Server rejected RDP negotiation (code 0x{other:08x})"),
+    }
+}
+
+/// Wrap `payload` in a 4-byte TPKT header (`0x03 0x00 len_be`).
+pub fn wrap_tpkt(payload: &[u8]) -> Result<Vec<u8>, RemoteDesktopError> {
+    let total = payload
+        .len()
+        .checked_add(4)
+        .filter(|&n| n <= MAX_TPKT_LEN)
+        .ok_or_else(|| RemoteDesktopError::Protocol("TPKT payload exceeds 65535 bytes".into()))?;
+    let mut out = Vec::with_capacity(total);
+    out.push(0x03);
+    out.push(0x00);
+    out.extend_from_slice(&(total as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Wrap an X.224 Data TPDU (`0x02 0xF0 0x80`) + `payload` inside TPKT.
+pub fn wrap_x224_data(payload: &[u8]) -> Result<Vec<u8>, RemoteDesktopError> {
+    let mut inner = Zeroizing::new(Vec::with_capacity(3 + payload.len()));
+    inner.extend_from_slice(&[0x02, 0xF0, 0x80]);
+    inner.extend_from_slice(payload);
+    wrap_tpkt(&inner)
+}
+
+/// Build an X.224 Connection Request TPDU with `RDP_NEG_REQ`.
+pub fn encode_x224_connection_request(requested_protocols: u32, username: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0xE0); // CR-TPDU
+    body.extend_from_slice(&[0x00, 0x00]); // dst-ref
+    body.extend_from_slice(&[0x00, 0x00]); // src-ref
+    body.push(0x00); // class 0
+
+    if let Some(u) = username.map(str::trim).filter(|u| !u.is_empty()) {
+        // MS-RDPBCGR §2.2.1.1: Cookie: mstshash=<user>\r\n (ASCII only, bounded).
+        let clean: String = u
+            .chars()
+            .filter(|c| c.is_ascii_graphic())
+            .take(48)
+            .collect();
+        if !clean.is_empty() {
+            body.extend_from_slice(b"Cookie: mstshash=");
+            body.extend_from_slice(clean.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+    }
+
+    // RDP_NEG_REQ
+    body.push(TYPE_RDP_NEG_REQ);
+    body.push(0x00);
+    body.extend_from_slice(&8u16.to_le_bytes());
+    body.extend_from_slice(&requested_protocols.to_le_bytes());
+
+    let li = body.len() as u8;
+    let mut tpdu = Vec::with_capacity(1 + body.len());
+    tpdu.push(li);
+    tpdu.extend_from_slice(&body);
+    // X.224 CR fits well inside MAX_TPKT_LEN.
+    wrap_tpkt(&tpdu).unwrap_or(tpdu)
+}
+
+/// Parse an X.224 Connection Confirm TPDU payload (inside TPKT).
+pub fn parse_x224_connection_confirm(
+    payload: &[u8],
+) -> Result<SelectedProtocol, RemoteDesktopError> {
+    if payload.len() < 7 {
+        return Err(RemoteDesktopError::Protocol(
+            "X.224 connection confirm is too short".into(),
+        ));
+    }
+    match payload[1] {
+        0x80 => {
+            return Err(RemoteDesktopError::NegotiationFailed(
+                "Server disconnected during RDP negotiation".into(),
+            ));
+        }
+        0xD0 => {}
+        other => {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "expected X.224 Connection Confirm (0xD0), got 0x{other:02x}"
+            )));
+        }
+    }
+    let tail = &payload[7..];
+    if tail.is_empty() {
+        return Ok(SelectedProtocol::Rdp);
+    }
+    if tail.len() < 8 {
+        return Err(RemoteDesktopError::Protocol(
+            "truncated RDP negotiation response".into(),
+        ));
+    }
+    let neg_type = tail[0];
+    let _flags = tail[1];
+    let len = u16::from_le_bytes([tail[2], tail[3]]);
+    if len < 8 {
+        return Err(RemoteDesktopError::Protocol(
+            "invalid RDP negotiation response length".into(),
+        ));
+    }
+    let val = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+    match neg_type {
+        TYPE_RDP_NEG_RSP => match val {
+            PROTOCOL_RDP => Ok(SelectedProtocol::Rdp),
+            PROTOCOL_SSL => Ok(SelectedProtocol::Ssl),
+            PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX => Err(RemoteDesktopError::NegotiationFailed(
+                "Server requires CredSSP/NLA".into(),
+            )),
+            other => Err(RemoteDesktopError::NegotiationFailed(format!(
+                "Server selected unsupported RDP security protocol 0x{other:08x}"
+            ))),
+        },
+        TYPE_RDP_NEG_FAILURE => Err(RemoteDesktopError::NegotiationFailed(neg_failure_message(
+            val,
+        ))),
+        other => Err(RemoteDesktopError::Protocol(format!(
+            "unexpected RDP negotiation message type 0x{other:02x}"
+        ))),
+    }
+}
+
+/// Read one TPKT or Fast-Path Output PDU, strictly bounded to prevent oversized allocations.
+pub async fn read_pdu<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<IncomingPdu, RemoteDesktopError> {
+    let b0 = reader
+        .read_u8()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+
+    if (b0 & 0x03) == 0x03 {
+        if b0 != 0x03 {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "unsupported TPKT version byte 0x{b0:02x}"
+            )));
+        }
+        let mut hdr = [0u8; 3];
+        reader
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        let total_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
+        if !(4..=MAX_TPKT_LEN).contains(&total_len) {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "invalid TPKT length {total_len}"
+            )));
+        }
+        let mut payload = vec![0u8; total_len - 4];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        Ok(IncomingPdu::Tpkt(payload))
+    } else if (b0 & 0x03) == 0x00 {
+        let len1 = reader
+            .read_u8()
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        let (total_len, hdr_bytes) = if (len1 & 0x80) != 0 {
+            let len2 = reader
+                .read_u8()
+                .await
+                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+            ((usize::from(len1 & 0x7F) << 8) | usize::from(len2), 3usize)
+        } else {
+            (usize::from(len1), 2usize)
+        };
+        if total_len < hdr_bytes || total_len > MAX_FASTPATH_LEN {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "invalid Fast-Path PDU length {total_len}"
+            )));
+        }
+        let mut payload = vec![0u8; total_len - hdr_bytes];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        Ok(IncomingPdu::FastPath {
+            header: b0,
+            payload,
+        })
+    } else {
+        Err(RemoteDesktopError::Protocol(format!(
+            "invalid RDP frame header byte 0x{b0:02x}"
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BER / MCS / GCC helpers
+// ---------------------------------------------------------------------------
+
+fn ber_push_len(out: &mut Vec<u8>, len: usize) {
+    if len <= 0x7F {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+}
+
+fn ber_read_len(buf: &[u8], pos: &mut usize) -> Result<usize, RemoteDesktopError> {
+    if *pos >= buf.len() {
+        return Err(RemoteDesktopError::Protocol("truncated BER length".into()));
+    }
+    let b = buf[*pos];
+    *pos += 1;
+    if b & 0x80 == 0 {
+        Ok(usize::from(b))
+    } else {
+        let count = usize::from(b & 0x7F);
+        if count == 0 || count > 4 || pos.checked_add(count).is_none_or(|end| end > buf.len()) {
+            return Err(RemoteDesktopError::Protocol("invalid BER length".into()));
+        }
+        let mut val = 0usize;
+        for _ in 0..count {
+            val = (val << 8) | usize::from(buf[*pos]);
+            *pos += 1;
+        }
+        Ok(val)
+    }
+}
+
+fn ber_integer(val: u32) -> Vec<u8> {
+    let bytes = if val <= 0x7F {
+        vec![val as u8]
+    } else if val <= 0x7FFF {
+        vec![(val >> 8) as u8, val as u8]
+    } else if val <= 0x7F_FFFF {
+        vec![(val >> 16) as u8, (val >> 8) as u8, val as u8]
+    } else {
+        vec![
+            0,
+            (val >> 24) as u8,
+            (val >> 16) as u8,
+            (val >> 8) as u8,
+            val as u8,
+        ]
+    };
+    let mut out = Vec::with_capacity(2 + bytes.len());
+    out.push(0x02);
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(&bytes);
+    out
+}
+
+fn ber_octet_string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.push(0x04);
+    ber_push_len(&mut out, bytes.len());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn ber_domain_params(params: [u32; 8]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    for v in params {
+        inner.extend_from_slice(&ber_integer(v));
+    }
+    let mut out = Vec::with_capacity(4 + inner.len());
+    out.push(0x30);
+    ber_push_len(&mut out, inner.len());
+    out.extend_from_slice(&inner);
+    out
+}
+
+fn push_utf16le_fixed(out: &mut Vec<u8>, s: &str, byte_len: usize) {
+    let start = out.len();
+    for u in s.encode_utf16() {
+        if out.len() - start + 2 > byte_len.saturating_sub(2) {
+            break;
+        }
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.resize(start + byte_len, 0);
+}
+
+fn push_gcc_block(out: &mut Vec<u8>, tag: u16, body: &[u8]) {
+    let total = 4 + body.len();
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(total as u16).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+fn push_per_len(out: &mut Vec<u8>, len: usize) {
+    if len <= 0x7F {
+        out.push(len as u8);
+    } else {
+        out.push(0x80 | ((len >> 8) as u8 & 0x3F));
+        out.push((len & 0xFF) as u8);
+    }
+}
+
+/// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125).
+pub fn encode_mcs_connect_initial(width: u16, height: u16, use_tls: bool) -> Vec<u8> {
+    // Client Core Data (CS_CORE)
+    let mut core = Vec::with_capacity(212);
+    core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // version RDP 5.0+
+    core.extend_from_slice(&width.to_le_bytes());
+    core.extend_from_slice(&height.to_le_bytes());
+    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // colorDepth: RNS_UD_COLOR_8BPP
+    core.extend_from_slice(&0xAA03u16.to_le_bytes()); // SASSequence
+    core.extend_from_slice(&0x0409u32.to_le_bytes()); // keyboardLayout: US English
+    core.extend_from_slice(&2600u32.to_le_bytes()); // clientBuild
+    push_utf16le_fixed(&mut core, "NekoTerm", 32); // clientName
+    core.extend_from_slice(&4u32.to_le_bytes()); // keyboardType: IBM enhanced 101/102
+    core.extend_from_slice(&0u32.to_le_bytes()); // keyboardSubType
+    core.extend_from_slice(&12u32.to_le_bytes()); // keyboardFunctionKey
+    core.extend_from_slice(&[0u8; 64]); // imeFileName
+    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // postBeta2ColorDepth
+    core.extend_from_slice(&1u16.to_le_bytes()); // clientProductId
+    core.extend_from_slice(&0u32.to_le_bytes()); // serialNumber
+    core.extend_from_slice(&24u16.to_le_bytes()); // highColorDepth: 24bpp
+    core.extend_from_slice(&0x000Fu16.to_le_bytes()); // supportedColorDepths: 15/16/24/32
+    core.extend_from_slice(&0x0003u16.to_le_bytes()); // earlyCapabilityFlags (ERRINFO + 32BPP)
+    core.resize(212, 0);
+
+    let mut sec = Vec::with_capacity(8);
+    let _ = use_tls;
+    let enc_methods: u32 = 0;
+    sec.extend_from_slice(&enc_methods.to_le_bytes());
+    sec.extend_from_slice(&0u32.to_le_bytes()); // extEncryptionMethods
+
+    let mut net = Vec::with_capacity(4);
+    net.extend_from_slice(&0u32.to_le_bytes()); // channelCount = 0
+
+    let mut cluster = Vec::with_capacity(8);
+    cluster.extend_from_slice(&0x0000_000Du32.to_le_bytes());
+    cluster.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut user_data = Vec::new();
+    push_gcc_block(&mut user_data, CS_CORE, &core);
+    push_gcc_block(&mut user_data, CS_SECURITY, &sec);
+    push_gcc_block(&mut user_data, CS_CLUSTER, &cluster);
+    push_gcc_block(&mut user_data, CS_NET, &net);
+
+    // GCC Conference Create Request header (T.124 PER)
+    let mut gcc = Vec::with_capacity(32 + user_data.len());
+    gcc.extend_from_slice(&[0x00, 0x05, 0x00, 0x14, 0x7C, 0x00, 0x01]);
+    let gcc_body_len = 14 + user_data.len();
+    push_per_len(&mut gcc, gcc_body_len);
+    gcc.extend_from_slice(&[
+        0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xC0, 0x00, b'D', b'u', b'c', b'a',
+    ]);
+    push_per_len(&mut gcc, user_data.len());
+    gcc.extend_from_slice(&user_data);
+
+    // MCS Connect-Initial
+    let mut body = Vec::new();
+    body.extend_from_slice(&ber_octet_string(&[1])); // callingDomainSelector
+    body.extend_from_slice(&ber_octet_string(&[1])); // calledDomainSelector
+    body.extend_from_slice(&[0x01, 0x01, 0xFF]); // upwardFlag = true
+    body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2])); // target
+    body.extend_from_slice(&ber_domain_params([1, 1, 1, 1, 0, 1, 1056, 2])); // minimum
+    body.extend_from_slice(&ber_domain_params([65535, 64535, 65535, 1, 0, 1, 65535, 2])); // maximum
+    body.extend_from_slice(&ber_octet_string(&gcc));
+
+    let mut mcs = Vec::with_capacity(6 + body.len());
+    mcs.extend_from_slice(&MCS_CONNECT_INITIAL_TAG.to_be_bytes());
+    ber_push_len(&mut mcs, body.len());
+    mcs.extend_from_slice(&body);
+    mcs
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McsConnectInfo {
+    pub io_channel: u16,
+    pub encryption_method: u32,
+    pub encryption_level: u32,
+}
+
+fn ber_skip_tlv(buf: &[u8], pos: &mut usize, expected_tag: u8) -> Result<(), RemoteDesktopError> {
+    if *pos >= buf.len() || buf[*pos] != expected_tag {
+        return Err(RemoteDesktopError::Protocol(format!(
+            "unexpected BER tag in MCS Connect-Response (expected 0x{expected_tag:02x})"
+        )));
+    }
+    *pos += 1;
+    let len = ber_read_len(buf, pos)?;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol("truncated BER TLV in MCS Connect-Response".into())
+        })?;
+    *pos = end;
+    Ok(())
+}
+
+/// Decode X.224 Data TPDU + MCS Connect-Response + GCC Server blocks (`SC_CORE`, `SC_SECURITY`, `SC_NET`).
+pub fn decode_mcs_connect_response(
+    tpkt_payload: &[u8],
+) -> Result<McsConnectInfo, RemoteDesktopError> {
+    if tpkt_payload.len() < 7 || tpkt_payload[1] != 0xF0 {
+        return Err(RemoteDesktopError::Protocol(
+            "expected X.224 Data TPDU for MCS Connect-Response".into(),
+        ));
+    }
+    let mcs = &tpkt_payload[3..];
+    if mcs.len() < 4 || u16::from_be_bytes([mcs[0], mcs[1]]) != MCS_CONNECT_RESPONSE_TAG {
+        return Err(RemoteDesktopError::Protocol(
+            "expected MCS Connect-Response".into(),
+        ));
+    }
+    let mut pos = 2;
+    let body_len = ber_read_len(mcs, &mut pos)?;
+    if pos.checked_add(body_len).is_none_or(|e| e > mcs.len()) {
+        return Err(RemoteDesktopError::Protocol(
+            "truncated MCS Connect-Response body".into(),
+        ));
+    }
+    // result (ENUMERATED 0x0A)
+    if pos.checked_add(3).is_none_or(|e| e > mcs.len()) || mcs[pos] != 0x0A {
+        return Err(RemoteDesktopError::Protocol(
+            "missing MCS Connect-Response result".into(),
+        ));
+    }
+    pos += 1;
+    let res_len = ber_read_len(mcs, &mut pos)?;
+    let res_end = pos
+        .checked_add(res_len)
+        .filter(|&e| res_len > 0 && e <= mcs.len())
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol("invalid MCS Connect-Response result".into())
+        })?;
+    if mcs[pos] != 0 {
+        return Err(RemoteDesktopError::NegotiationFailed(format!(
+            "MCS Connect-Response rejected connection (result {})",
+            mcs[pos]
+        )));
+    }
+    pos = res_end;
+    // calledConnectId (INTEGER 0x02) + domainParameters (SEQUENCE 0x30)
+    ber_skip_tlv(mcs, &mut pos, 0x02)?;
+    ber_skip_tlv(mcs, &mut pos, 0x30)?;
+    // userData (OCTET STRING 0x04)
+    if pos >= mcs.len() || mcs[pos] != 0x04 {
+        return Err(RemoteDesktopError::Protocol(
+            "missing MCS Connect-Response userData".into(),
+        ));
+    }
+    pos += 1;
+    let ud_len = ber_read_len(mcs, &mut pos)?;
+    let ud_end = pos
+        .checked_add(ud_len)
+        .filter(|&e| e <= mcs.len())
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol("truncated MCS Connect-Response userData".into())
+        })?;
+    let gcc = &mcs[pos..ud_end];
+
+    // Locate "McDn" marker followed by PER length and server GCC blocks.
+    let mcdn = gcc
+        .windows(4)
+        .position(|w| w == b"McDn")
+        .ok_or_else(|| RemoteDesktopError::Protocol("missing GCC McDn server block".into()))?;
+    let mut gpos = mcdn + 4;
+    if gpos >= gcc.len() {
+        return Err(RemoteDesktopError::Protocol(
+            "truncated GCC McDn length".into(),
+        ));
+    }
+    let blocks_len = if (gcc[gpos] & 0x80) != 0 {
+        if gpos.checked_add(1).is_none_or(|p| p >= gcc.len()) {
+            return Err(RemoteDesktopError::Protocol(
+                "truncated GCC McDn length".into(),
+            ));
+        }
+        let l = (usize::from(gcc[gpos] & 0x3F) << 8) | usize::from(gcc[gpos + 1]);
+        gpos += 2;
+        l
+    } else {
+        let l = usize::from(gcc[gpos]);
+        gpos += 1;
+        l
+    };
+    let end = gpos.saturating_add(blocks_len).min(gcc.len());
+    let mut info = McsConnectInfo {
+        io_channel: 1003,
+        encryption_method: 0,
+        encryption_level: 0,
+    };
+
+    while gpos.checked_add(4).is_some_and(|p| p <= end) {
+        let btype = u16::from_le_bytes([gcc[gpos], gcc[gpos + 1]]);
+        let blen = usize::from(u16::from_le_bytes([gcc[gpos + 2], gcc[gpos + 3]]));
+        let block_end = gpos
+            .checked_add(blen)
+            .filter(|&e| blen >= 4 && e <= end)
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("invalid GCC server data block length".into())
+            })?;
+        let body = &gcc[gpos + 4..block_end];
+        match btype {
+            SC_CORE => {
+                let _ = body;
+            }
+            SC_SECURITY if body.len() >= 8 => {
+                info.encryption_method = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                info.encryption_level = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            }
+            SC_NET if body.len() >= 4 => {
+                info.io_channel = u16::from_le_bytes([body[0], body[1]]);
+            }
+            _ => {}
+        }
+        gpos = block_end;
+    }
+
+    Ok(info)
+}
+
+fn encode_mcs_erect_domain() -> Vec<u8> {
+    vec![MCS_ERECT_DOMAIN, 0x01, 0x00, 0x01, 0x00]
+}
+
+fn encode_mcs_attach_user() -> Vec<u8> {
+    vec![MCS_ATTACH_USER_REQ]
+}
+
+fn decode_mcs_attach_user_confirm(tpkt: &[u8]) -> Result<u16, RemoteDesktopError> {
+    if tpkt.len() < 7 || tpkt[1] != 0xF0 {
+        return Err(RemoteDesktopError::Protocol(
+            "expected X.224 Data TPDU for AttachUserConfirm".into(),
+        ));
+    }
+    let mcs = &tpkt[3..];
+    if mcs.len() < 4 || mcs[0] != MCS_ATTACH_USER_CFM || mcs[1] != 0 {
+        return Err(RemoteDesktopError::Protocol(
+            "MCS AttachUserConfirm failed".into(),
+        ));
+    }
+    u16::from_be_bytes([mcs[2], mcs[3]])
+        .checked_add(1001)
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol("MCS AttachUserConfirm user ID overflow".into())
+        })
+}
+
+fn encode_mcs_channel_join(user_id: u16, channel_id: u16) -> Vec<u8> {
+    let init = user_id.saturating_sub(1001);
+    vec![
+        MCS_CHANNEL_JOIN_REQ,
+        (init >> 8) as u8,
+        init as u8,
+        (channel_id >> 8) as u8,
+        channel_id as u8,
+    ]
+}
+
+fn decode_mcs_channel_join_confirm(tpkt: &[u8]) -> Result<u16, RemoteDesktopError> {
+    if tpkt.len() < 9 || tpkt[1] != 0xF0 {
+        return Err(RemoteDesktopError::Protocol(
+            "expected X.224 Data TPDU for ChannelJoinConfirm".into(),
+        ));
+    }
+    let mcs = &tpkt[3..];
+    if mcs.len() < 6 || mcs[0] != MCS_CHANNEL_JOIN_CFM || mcs[1] != 0 {
+        return Err(RemoteDesktopError::Protocol(
+            "MCS ChannelJoinConfirm failed".into(),
+        ));
+    }
+    if mcs.len() >= 8 {
+        Ok(u16::from_be_bytes([mcs[6], mcs[7]]))
+    } else {
+        Ok(u16::from_be_bytes([mcs[4], mcs[5]]))
+    }
+}
+
+fn encode_mcs_send_data_request(user_id: u16, channel_id: u16, payload: &[u8]) -> Vec<u8> {
+    let init = user_id.saturating_sub(1001);
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.push(MCS_SEND_DATA_REQ);
+    out.extend_from_slice(&init.to_be_bytes());
+    out.extend_from_slice(&channel_id.to_be_bytes());
+    out.push(0x70); // dataPriority = high, segmentation = begin | end
+    push_per_len(&mut out, payload.len());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_mcs_send_data_indication(tpkt: &[u8]) -> Result<(u16, &[u8]), RemoteDesktopError> {
+    if tpkt.len() < 11 || tpkt[1] != 0xF0 {
+        return Err(RemoteDesktopError::Protocol(
+            "expected X.224 Data TPDU for SendDataIndication".into(),
+        ));
+    }
+    let mcs = &tpkt[3..];
+    if mcs.len() < 7 || mcs[0] != MCS_SEND_DATA_IND {
+        return Err(RemoteDesktopError::Protocol(
+            "expected MCS SendDataIndication".into(),
+        ));
+    }
+    let channel_id = u16::from_be_bytes([mcs[3], mcs[4]]);
+    let mut pos = 6;
+    let len = if (mcs[pos] & 0x80) != 0 {
+        if pos.checked_add(1).is_none_or(|p| p >= mcs.len()) {
+            return Err(RemoteDesktopError::Protocol(
+                "truncated MCS SendDataIndication length".into(),
+            ));
+        }
+        let l = (usize::from(mcs[pos] & 0x3F) << 8) | usize::from(mcs[pos + 1]);
+        pos += 2;
+        l
+    } else {
+        let l = usize::from(mcs[pos]);
+        pos += 1;
+        l
+    };
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= mcs.len())
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol("truncated MCS SendDataIndication payload".into())
+        })?;
+    Ok((channel_id, &mcs[pos..end]))
+}
+
+// ---------------------------------------------------------------------------
+// Client Info / Capability Exchange / Fast-Path Input
+// ---------------------------------------------------------------------------
+
+fn utf16le_bytes(s: &str, max_chars: usize) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::new());
+    let mut buf = Zeroizing::new([0u16; 2]);
+    for c in s.chars().take(max_chars) {
+        let slice = c.encode_utf16(&mut *buf);
+        for u in slice {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Build Client Info PDU (`TS_SECURITY_HEADER` + `TS_INFO_PACKET`).
+pub fn encode_client_info_pdu(
+    domain: Option<&str>,
+    username: Option<&str>,
+    password: Option<&Zeroizing<String>>,
+) -> Zeroizing<Vec<u8>> {
+    let dom = utf16le_bytes(domain.unwrap_or(""), 128);
+    let usr = utf16le_bytes(username.unwrap_or(""), 128);
+    let pw = utf16le_bytes(password.map(|p| p.as_str()).unwrap_or(""), 128);
+
+    let mut flags: u32 = 0x0000_0001 // INFO_MOUSE
+        | 0x0000_0010 // INFO_UNICODE
+        | 0x0000_0020 // INFO_MAXIMIZESHELL
+        | 0x0000_0040 // INFO_LOGONERRORS
+        | 0x0000_0200; // INFO_ENABLEWINDOWSKEY
+    if !pw.is_empty() {
+        flags |= 0x0000_0008; // INFO_AUTOLOGON
+    }
+
+    let mut pkt = Zeroizing::new(Vec::with_capacity(64 + dom.len() + usr.len() + pw.len()));
+    // TS_SECURITY_HEADER (4 bytes)
+    pkt.extend_from_slice(&u32::from(SEC_INFO_PKT).to_le_bytes());
+    // TS_INFO_PACKET
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // CodePage
+    pkt.extend_from_slice(&flags.to_le_bytes());
+    pkt.extend_from_slice(&(dom.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&(usr.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&(pw.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // cbAlternateShell
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // cbWorkingDir
+
+    pkt.extend_from_slice(&dom);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&usr);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&pw);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&[0, 0]); // AlternateShell null
+    pkt.extend_from_slice(&[0, 0]); // WorkingDir null
+    pkt
+}
+
+fn push_cap(out: &mut Vec<u8>, cap_type: u16, body: &[u8]) {
+    out.extend_from_slice(&cap_type.to_le_bytes());
+    out.extend_from_slice(&((4 + body.len()) as u16).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u16) -> Vec<u8> {
+    let mut caps = Vec::new();
+    let mut cap_count = 0u16;
+
+    // 1. General (0x0001)
+    let mut gen_cap = [0u8; 20];
+    gen_cap[0..2].copy_from_slice(&1u16.to_le_bytes()); // osMajorType: Windows
+    gen_cap[2..4].copy_from_slice(&3u16.to_le_bytes()); // osMinorType: Windows NT
+    gen_cap[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // protocolVersion
+    gen_cap[12..14].copy_from_slice(&0x040Du16.to_le_bytes()); // extraFlags: FASTPATH_OUTPUT | NO_BITMAP_COMP_HDR | LONG_CREDENTIALS
+    push_cap(&mut caps, 0x0001, &gen_cap);
+    cap_count += 1;
+
+    // 2. Bitmap (0x0002)
+    let mut bmp = [0u8; 24];
+    bmp[0..2].copy_from_slice(&24u16.to_le_bytes()); // preferredBitsPerPixel
+    bmp[2..4].copy_from_slice(&1u16.to_le_bytes()); // receive1BitPerPixel
+    bmp[4..6].copy_from_slice(&1u16.to_le_bytes()); // receive4BitsPerPixel
+    bmp[6..8].copy_from_slice(&1u16.to_le_bytes()); // receive8BitsPerPixel
+    bmp[8..10].copy_from_slice(&width.to_le_bytes());
+    bmp[10..12].copy_from_slice(&height.to_le_bytes());
+    bmp[14..16].copy_from_slice(&1u16.to_le_bytes()); // desktopResizeFlag
+    bmp[16..18].copy_from_slice(&1u16.to_le_bytes()); // bitmapCompressionFlag
+    bmp[19] = 1; // multipleRectangleSupport
+    push_cap(&mut caps, 0x0002, &bmp);
+    cap_count += 1;
+
+    // 3. Order (0x0003) - zero orders (bitmap updates only)
+    let mut ord = [0u8; 84];
+    ord[20..22].copy_from_slice(&1u16.to_le_bytes()); // desktopSaveXGranularity
+    ord[22..24].copy_from_slice(&20u16.to_le_bytes()); // desktopSaveYGranularity
+    ord[26..28].copy_from_slice(&1u16.to_le_bytes()); // maximumOrderLevel
+    ord[30..32].copy_from_slice(&0x002Au16.to_le_bytes()); // orderFlags
+    push_cap(&mut caps, 0x0003, &ord);
+    cap_count += 1;
+
+    // 4. Input (0x000D)
+    let mut inp = [0u8; 84];
+    inp[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // INPUT_FLAG_SCANCODES | FASTPATH_INPUT2
+    inp[4..8].copy_from_slice(&0x0409u32.to_le_bytes()); // keyboardLayout
+    inp[8..12].copy_from_slice(&4u32.to_le_bytes()); // keyboardType
+    inp[16..20].copy_from_slice(&12u32.to_le_bytes()); // keyboardFunctionKey
+    push_cap(&mut caps, 0x000D, &inp);
+    cap_count += 1;
+
+    // 5. Sound (0x000C)
+    push_cap(&mut caps, 0x000C, &[0u8; 4]);
+    cap_count += 1;
+
+    // 6. Control (0x0005)
+    let mut ctl = [0u8; 8];
+    ctl[4..6].copy_from_slice(&2u16.to_le_bytes());
+    ctl[6..8].copy_from_slice(&2u16.to_le_bytes());
+    push_cap(&mut caps, 0x0005, &ctl);
+    cap_count += 1;
+
+    // 7. Window Activation (0x0007)
+    push_cap(&mut caps, 0x0007, &[0u8; 8]);
+    cap_count += 1;
+
+    // 8. Pointer (0x0008)
+    let mut ptr = [0u8; 6];
+    ptr[0..2].copy_from_slice(&1u16.to_le_bytes()); // colorPointerFlag
+    ptr[2..4].copy_from_slice(&20u16.to_le_bytes());
+    ptr[4..6].copy_from_slice(&20u16.to_le_bytes());
+    push_cap(&mut caps, 0x0008, &ptr);
+    cap_count += 1;
+
+    // 9. Share (0x0009)
+    push_cap(&mut caps, 0x0009, &[0u8; 4]);
+    cap_count += 1;
+
+    // 10. Font (0x000E)
+    push_cap(&mut caps, 0x000E, &[1, 0, 0, 0]);
+    cap_count += 1;
+
+    let src_desc = b"RDP\0";
+    let mut pdu = Vec::with_capacity(24 + src_desc.len() + caps.len());
+    // Share Control Header (6 bytes)
+    let total_len = (16 + src_desc.len() + caps.len()) as u16;
+    pdu.extend_from_slice(&total_len.to_le_bytes());
+    pdu.extend_from_slice(&(PDUTYPE_CONFIRMACTIVEPDU | 0x0010).to_le_bytes()); // version 1
+    pdu.extend_from_slice(&user_id.to_le_bytes());
+
+    pdu.extend_from_slice(&share_id.to_le_bytes());
+    pdu.extend_from_slice(&0x03EAu16.to_le_bytes()); // originatorId = 1002
+    pdu.extend_from_slice(&(src_desc.len() as u16).to_le_bytes());
+    pdu.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+    pdu.extend_from_slice(src_desc);
+    pdu.extend_from_slice(&cap_count.to_le_bytes());
+    pdu.extend_from_slice(&0u16.to_le_bytes()); // pad2Octets
+    pdu.extend_from_slice(&caps);
+    pdu
+}
+
+fn encode_share_data_pdu(share_id: u32, user_id: u16, pdu_type2: u8, body: &[u8]) -> Vec<u8> {
+    let total_len = (18 + body.len()) as u16;
+    let mut out = Vec::with_capacity(usize::from(total_len));
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&(PDUTYPE_DATAPDU | 0x0010).to_le_bytes());
+    out.extend_from_slice(&user_id.to_le_bytes());
+    out.extend_from_slice(&share_id.to_le_bytes());
+    out.push(0); // pad1
+    out.push(1); // streamId = STREAM_LOW
+    out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes()); // uncompressedLength
+    out.push(pdu_type2);
+    out.push(0); // compressedType
+    out.extend_from_slice(&0u16.to_le_bytes()); // compressedLength
+    out.extend_from_slice(body);
+    out
+}
+
+fn encode_synchronize_pdu(share_id: u32, user_id: u16) -> Vec<u8> {
+    let mut b = [0u8; 4];
+    b[0..2].copy_from_slice(&1u16.to_le_bytes()); // SYNCMSGTYPE_SYNC
+    b[2..4].copy_from_slice(&1002u16.to_le_bytes());
+    encode_share_data_pdu(share_id, user_id, PDUTYPE2_SYNCHRONIZE, &b)
+}
+
+fn encode_control_pdu(share_id: u32, user_id: u16, action: u16) -> Vec<u8> {
+    let mut b = [0u8; 8];
+    b[0..2].copy_from_slice(&action.to_le_bytes());
+    encode_share_data_pdu(share_id, user_id, PDUTYPE2_CONTROL, &b)
+}
+
+fn encode_font_list_pdu(share_id: u32, user_id: u16) -> Vec<u8> {
+    let mut b = [0u8; 8];
+    b[4..6].copy_from_slice(&0x0003u16.to_le_bytes()); // LISTFLAGS_FIRST | LAST
+    b[6..8].copy_from_slice(&50u16.to_le_bytes()); // entrySize
+    encode_share_data_pdu(share_id, user_id, PDUTYPE2_FONTLIST, &b)
+}
+
+/// Encode a Fast-Path Keyboard Scancode Input PDU (MS-RDPBCGR §2.2.8.1.2).
+pub fn encode_fastpath_scancode(scancode: u8, extended: bool, down: bool) -> Vec<u8> {
+    let mut flags = 0u8;
+    if !down {
+        flags |= FASTPATH_INPUT_KBDFLAGS_RELEASE;
+    }
+    if extended {
+        flags |= FASTPATH_INPUT_KBDFLAGS_EXTENDED;
+    }
+    let event_hdr = (FASTPATH_INPUT_EVENT_SCANCODE << 5) | (flags & 0x1F);
+    let fp_hdr = 1u8 << 2; // 1 event, action = 0 (FASTPATH_INPUT_ACTION_FASTPATH)
+    vec![fp_hdr, 4, event_hdr, scancode]
+}
+
+/// Encode a Fast-Path Mouse Pointer Input PDU (MS-RDPBCGR §2.2.8.1.2.2).
+pub fn encode_fastpath_mouse(x: u16, y: u16, buttons: u8, prev_buttons: &mut u8) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let changed = buttons ^ *prev_buttons;
+
+    // Handle left/right/middle button transitions individually or with movement.
+    for (mask, flag) in [
+        (0x01u8, PTRFLAGS_BUTTON1),
+        (0x02u8, PTRFLAGS_BUTTON3), // RFB bit 1 = middle = RDP button 3
+        (0x04u8, PTRFLAGS_BUTTON2), // RFB bit 2 = right = RDP button 2
+    ] {
+        if (changed & mask) != 0 {
+            let mut pflags = flag;
+            if (buttons & mask) != 0 {
+                pflags |= PTRFLAGS_DOWN;
+            }
+            out.push(encode_fastpath_mouse_raw(pflags, x, y));
+        }
+    }
+
+    // Wheel up/down (RFB bits 3 and 4).
+    if (buttons & 0x08) != 0 {
+        out.push(encode_fastpath_mouse_raw(PTRFLAGS_WHEEL | 0x0078, x, y));
+    }
+    if (buttons & 0x10) != 0 {
+        out.push(encode_fastpath_mouse_raw(
+            PTRFLAGS_WHEEL | PTRFLAGS_WHEEL_NEGATIVE | 0x0078,
+            x,
+            y,
+        ));
+    }
+
+    if out.is_empty() {
+        out.push(encode_fastpath_mouse_raw(PTRFLAGS_MOVE, x, y));
+    }
+
+    *prev_buttons = buttons & 0x07;
+    out
+}
+
+fn encode_fastpath_mouse_raw(pointer_flags: u16, x: u16, y: u16) -> Vec<u8> {
+    let fp_hdr = 1u8 << 2; // 1 event
+    let ev_hdr = FASTPATH_INPUT_EVENT_MOUSE << 5;
+    let mut pkt = Vec::with_capacity(9);
+    pkt.push(fp_hdr);
+    pkt.push(9);
+    pkt.push(ev_hdr);
+    pkt.extend_from_slice(&pointer_flags.to_le_bytes());
+    pkt.extend_from_slice(&x.to_le_bytes());
+    pkt.extend_from_slice(&y.to_le_bytes());
+    pkt
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap Update & RLE Decompression (MS-RDPBCGR §2.2.9.1.1.3.1.2)
+// ---------------------------------------------------------------------------
+
+fn rle_read_pixel(
+    src: &[u8],
+    pos: &mut usize,
+    bpp_bytes: usize,
+) -> Result<[u8; 4], RemoteDesktopError> {
+    let end = pos
+        .checked_add(bpp_bytes)
+        .filter(|&e| e <= src.len())
+        .ok_or_else(|| RemoteDesktopError::Protocol("truncated RDP RLE pixel".into()))?;
+    let px = match bpp_bytes {
+        2 => {
+            let v = u16::from_le_bytes([src[*pos], src[*pos + 1]]);
+            let r = (((v >> 11) & 0x1F) * 255 / 31) as u8;
+            let g = (((v >> 5) & 0x3F) * 255 / 63) as u8;
+            let b = ((v & 0x1F) * 255 / 31) as u8;
+            [b, g, r, 0xff]
+        }
+        3 => [src[*pos], src[*pos + 1], src[*pos + 2], 0xff],
+        4 => [src[*pos], src[*pos + 1], src[*pos + 2], 0xff],
+        _ => {
+            return Err(RemoteDesktopError::Protocol(
+                "unsupported RDP RLE color depth".into(),
+            ));
+        }
+    };
+    *pos = end;
+    Ok(px)
+}
+
+fn rle_xor_px(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], 0xff]
+}
+
+fn rle_decode_bgra(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bits_per_pixel: u16,
+    has_cd_header: bool,
+) -> Result<Vec<u8>, RemoteDesktopError> {
+    let bpp_bytes = match bits_per_pixel {
+        16 => 2usize,
+        24 => 3usize,
+        32 => 4usize,
+        other => {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "unsupported RDP compressed bitmap bpp {other}"
+            )));
+        }
+    };
+    let mut pos = if has_cd_header {
+        if src.len() < 8 {
+            return Err(RemoteDesktopError::Protocol(
+                "truncated RDP TS_CD_HEADER".into(),
+            ));
+        }
+        8usize
+    } else {
+        0usize
+    };
+
+    let total_pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| RemoteDesktopError::Protocol("bitmap pixel count overflow".into()))?;
+    // Decode bottom-up into temp BGRA buffer of exact bounded size `total_pixels * 4`.
+    let mut bottom_up = vec![0u8; total_pixels * 4];
+    let mut px_idx = 0usize;
+    let mut fg_pel = [0xffu8, 0xff, 0xff, 0xff];
+    let mut insert_fg = false;
+
+    let read_u16_count = |buf: &[u8], p: &mut usize| -> Result<usize, RemoteDesktopError> {
+        let end = p
+            .checked_add(2)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| RemoteDesktopError::Protocol("truncated MEGA_MEGA run".into()))?;
+        let c = usize::from(u16::from_le_bytes([buf[*p], buf[*p + 1]]));
+        *p = end;
+        Ok(c)
+    };
+    let read_u8_count = |buf: &[u8], p: &mut usize| -> Result<usize, RemoteDesktopError> {
+        if *p >= buf.len() {
+            return Err(RemoteDesktopError::Protocol("truncated run length".into()));
+        }
+        let c = usize::from(buf[*p]);
+        *p += 1;
+        Ok(c)
+    };
+
+    let prev_row_px = |buf: &[u8], idx: usize| -> [u8; 4] {
+        if idx < width {
+            [0, 0, 0, 0xff]
+        } else {
+            let o = (idx - width) * 4;
+            [buf[o], buf[o + 1], buf[o + 2], 0xff]
+        }
+    };
+
+    let write_px =
+        |buf: &mut [u8], idx: &mut usize, px: [u8; 4]| -> Result<(), RemoteDesktopError> {
+            if *idx >= total_pixels {
+                return Err(RemoteDesktopError::Protocol(
+                    "RDP RLE stream exceeded bitmap bounds".into(),
+                ));
+            }
+            let o = *idx * 4;
+            buf[o..o + 4].copy_from_slice(&px);
+            *idx += 1;
+            Ok(())
+        };
+
+    while pos < src.len() && px_idx < total_pixels {
+        let code = src[pos];
+        pos += 1;
+
+        let mut next_insert_fg = false;
+        match code {
+            // MEGA_MEGA orders (0xF0..=0xFE)
+            0xF0 => {
+                // MEGA_MEGA_BG_RUN
+                let count = read_u16_count(src, &mut pos)?;
+                for i in 0..count {
+                    let base = prev_row_px(&bottom_up, px_idx);
+                    let px = if i == 0 && insert_fg {
+                        rle_xor_px(base, fg_pel)
+                    } else {
+                        base
+                    };
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+                next_insert_fg = true;
+            }
+            0xF1 => {
+                // MEGA_MEGA_FG_RUN
+                let count = read_u16_count(src, &mut pos)?;
+                for _ in 0..count {
+                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xF2 | 0xF7 => {
+                // MEGA_MEGA_FGBG_IMAGE (0xF2) / MEGA_MEGA_SET_FGBG_IMAGE (0xF7)
+                let count = read_u16_count(src, &mut pos)?;
+                if code == 0xF7 {
+                    fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                }
+                let mut left = count;
+                while left > 0 {
+                    if pos >= src.len() {
+                        return Err(RemoteDesktopError::Protocol("truncated FGBG mask".into()));
+                    }
+                    let mask = src[pos];
+                    pos += 1;
+                    let bits = left.min(8);
+                    for bit in 0..bits {
+                        let base = prev_row_px(&bottom_up, px_idx);
+                        let px = if (mask & (1 << bit)) != 0 {
+                            rle_xor_px(base, fg_pel)
+                        } else {
+                            base
+                        };
+                        write_px(&mut bottom_up, &mut px_idx, px)?;
+                    }
+                    left -= bits;
+                }
+            }
+            0xF3 => {
+                // MEGA_MEGA_COLOR_RUN
+                let count = read_u16_count(src, &mut pos)?;
+                let px = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                for _ in 0..count {
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xF4 => {
+                // MEGA_MEGA_COLOR_IMAGE
+                let count = read_u16_count(src, &mut pos)?;
+                for _ in 0..count {
+                    let px = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xF6 => {
+                // MEGA_MEGA_SET_FG_RUN
+                let count = read_u16_count(src, &mut pos)?;
+                fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                for _ in 0..count {
+                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xF8 => {
+                // MEGA_MEGA_DITHERED_RUN
+                let count = read_u16_count(src, &mut pos)?;
+                let a = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                let b = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                for _ in 0..count {
+                    write_px(&mut bottom_up, &mut px_idx, a)?;
+                    write_px(&mut bottom_up, &mut px_idx, b)?;
+                }
+            }
+            0xF9 => {
+                // SPECIAL_FGBG_1
+                let mask = 0x03u8;
+                for bit in 0..8 {
+                    let base = prev_row_px(&bottom_up, px_idx);
+                    let px = if (mask & (1 << bit)) != 0 {
+                        rle_xor_px(base, fg_pel)
+                    } else {
+                        base
+                    };
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xFA => {
+                // SPECIAL_FGBG_2
+                let mask = 0x05u8;
+                for bit in 0..8 {
+                    let base = prev_row_px(&bottom_up, px_idx);
+                    let px = if (mask & (1 << bit)) != 0 {
+                        rle_xor_px(base, fg_pel)
+                    } else {
+                        base
+                    };
+                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                }
+            }
+            0xFD => {
+                // WHITE
+                write_px(&mut bottom_up, &mut px_idx, [0xff, 0xff, 0xff, 0xff])?;
+            }
+            0xFE => {
+                // BLACK
+                write_px(&mut bottom_up, &mut px_idx, [0x00, 0x00, 0x00, 0xff])?;
+            }
+            _ => {
+                // Regular / Lite orders
+                let top3 = code >> 5;
+                if top3 <= 4 {
+                    let mut count = usize::from(code & 0x1F);
+                    if count == 0 {
+                        count = read_u8_count(src, &mut pos)? + 32;
+                    } else if top3 == 2 {
+                        // REGULAR_FGBG_IMAGE encodes length in multiples of 8 (or +1).
+                        count *= 8;
+                    }
+                    match top3 {
+                        0 => {
+                            // REGULAR_BG_RUN
+                            for i in 0..count {
+                                let base = prev_row_px(&bottom_up, px_idx);
+                                let px = if i == 0 && insert_fg {
+                                    rle_xor_px(base, fg_pel)
+                                } else {
+                                    base
+                                };
+                                write_px(&mut bottom_up, &mut px_idx, px)?;
+                            }
+                            next_insert_fg = true;
+                        }
+                        1 => {
+                            // REGULAR_FG_RUN
+                            for _ in 0..count {
+                                let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                                write_px(&mut bottom_up, &mut px_idx, px)?;
+                            }
+                        }
+                        2 => {
+                            // REGULAR_FGBG_IMAGE
+                            let mut left = if (code & 0x1F) == 0 {
+                                // MEGA_FGBG_IMAGE: 1 byte + 1
+                                count - 32 + 1
+                            } else {
+                                count
+                            };
+                            while left > 0 && px_idx < total_pixels {
+                                if pos >= src.len() {
+                                    return Err(RemoteDesktopError::Protocol(
+                                        "truncated FGBG mask".into(),
+                                    ));
+                                }
+                                let mask = src[pos];
+                                pos += 1;
+                                let bits = left.min(8).min(total_pixels - px_idx);
+                                for bit in 0..bits {
+                                    let base = prev_row_px(&bottom_up, px_idx);
+                                    let px = if (mask & (1 << bit)) != 0 {
+                                        rle_xor_px(base, fg_pel)
+                                    } else {
+                                        base
+                                    };
+                                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                                }
+                                left -= left.min(8);
+                            }
+                        }
+                        3 => {
+                            // REGULAR_COLOR_RUN
+                            let px = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                            for _ in 0..count {
+                                write_px(&mut bottom_up, &mut px_idx, px)?;
+                            }
+                        }
+                        4 => {
+                            // REGULAR_COLOR_IMAGE
+                            for _ in 0..count {
+                                let px = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                                write_px(&mut bottom_up, &mut px_idx, px)?;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let top4 = code >> 4;
+                    let low4 = usize::from(code & 0x0F);
+                    match top4 {
+                        0xC => {
+                            // LITE_SET_FG_FG_RUN
+                            let count = if low4 == 0 {
+                                read_u8_count(src, &mut pos)? + 16
+                            } else {
+                                low4
+                            };
+                            fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                            for _ in 0..count {
+                                let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                                write_px(&mut bottom_up, &mut px_idx, px)?;
+                            }
+                        }
+                        0xD => {
+                            // LITE_SET_FG_FGBG_IMAGE
+                            let mut left = if low4 == 0 {
+                                read_u8_count(src, &mut pos)? + 1
+                            } else {
+                                low4 * 8
+                            };
+                            fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                            while left > 0 && px_idx < total_pixels {
+                                if pos >= src.len() {
+                                    return Err(RemoteDesktopError::Protocol(
+                                        "truncated lite FGBG mask".into(),
+                                    ));
+                                }
+                                let mask = src[pos];
+                                pos += 1;
+                                let bits = left.min(8).min(total_pixels - px_idx);
+                                for bit in 0..bits {
+                                    let base = prev_row_px(&bottom_up, px_idx);
+                                    let px = if (mask & (1 << bit)) != 0 {
+                                        rle_xor_px(base, fg_pel)
+                                    } else {
+                                        base
+                                    };
+                                    write_px(&mut bottom_up, &mut px_idx, px)?;
+                                }
+                                left -= left.min(8);
+                            }
+                        }
+                        0xE => {
+                            // LITE_DITHERED_RUN
+                            let count = if low4 == 0 {
+                                read_u8_count(src, &mut pos)? + 16
+                            } else {
+                                low4
+                            };
+                            let a = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                            let b = rle_read_pixel(src, &mut pos, bpp_bytes)?;
+                            for _ in 0..count {
+                                write_px(&mut bottom_up, &mut px_idx, a)?;
+                                write_px(&mut bottom_up, &mut px_idx, b)?;
+                            }
+                        }
+                        _ => {
+                            return Err(RemoteDesktopError::Protocol(format!(
+                                "unsupported RDP RLE order 0x{code:02x}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        insert_fg = next_insert_fg;
+    }
+
+    // Flip bottom-up rows to top-down BGRA.
+    let row_bytes = width * 4;
+    let mut top_down = vec![0u8; total_pixels * 4];
+    for y in 0..height {
+        let src_row = (height - 1 - y) * row_bytes;
+        let dst_row = y * row_bytes;
+        top_down[dst_row..dst_row + row_bytes]
+            .copy_from_slice(&bottom_up[src_row..src_row + row_bytes]);
+    }
+    Ok(top_down)
+}
+
+fn uncompressed_to_bgra(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bits_per_pixel: u16,
+) -> Result<Vec<u8>, RemoteDesktopError> {
+    let bpp_bytes = match bits_per_pixel {
+        16 => 2usize,
+        24 => 3usize,
+        32 => 4usize,
+        other => {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "unsupported RDP uncompressed bitmap bpp {other}"
+            )));
+        }
+    };
+    let expected = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(bpp_bytes))
+        .ok_or_else(|| RemoteDesktopError::Protocol("bitmap byte count overflow".into()))?;
+    if src.len() < expected {
+        return Err(RemoteDesktopError::Protocol(format!(
+            "short RDP bitmap buffer: expected {expected} bytes, got {}",
+            src.len()
+        )));
+    }
+    let mut out = vec![0u8; width * height * 4];
+    let src_stride = width * bpp_bytes;
+    let dst_stride = width * 4;
+    for y in 0..height {
+        // Uncompressed RDP bitmaps are bottom-up.
+        let s_off = (height - 1 - y) * src_stride;
+        let d_off = y * dst_stride;
+        let s_row = &src[s_off..s_off + src_stride];
+        let d_row = &mut out[d_off..d_off + dst_stride];
+        match bpp_bytes {
+            2 => {
+                for x in 0..width {
+                    let v = u16::from_le_bytes([s_row[x * 2], s_row[x * 2 + 1]]);
+                    let r = (((v >> 11) & 0x1F) * 255 / 31) as u8;
+                    let g = (((v >> 5) & 0x3F) * 255 / 63) as u8;
+                    let b = ((v & 0x1F) * 255 / 31) as u8;
+                    let p = &mut d_row[x * 4..x * 4 + 4];
+                    p[0] = b;
+                    p[1] = g;
+                    p[2] = r;
+                    p[3] = 0xff;
+                }
+            }
+            3 => {
+                for x in 0..width {
+                    let p = &mut d_row[x * 4..x * 4 + 4];
+                    p[0] = s_row[x * 3];
+                    p[1] = s_row[x * 3 + 1];
+                    p[2] = s_row[x * 3 + 2];
+                    p[3] = 0xff;
+                }
+            }
+            4 => {
+                for x in 0..width {
+                    let p = &mut d_row[x * 4..x * 4 + 4];
+                    p[0] = s_row[x * 4];
+                    p[1] = s_row[x * 4 + 1];
+                    p[2] = s_row[x * 4 + 2];
+                    p[3] = 0xff;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a `TS_UPDATE_BITMAP_DATA` payload (shared by Fast-Path and Slow-Path) into `fb`.
+pub fn apply_bitmap_update(
+    data: &[u8],
+    fb: &Arc<Mutex<Framebuffer>>,
+) -> Result<Option<DirtyRect>, RemoteDesktopError> {
+    if data.len() < 2 {
+        return Err(RemoteDesktopError::Protocol(
+            "truncated RDP bitmap update".into(),
+        ));
+    }
+    let count = usize::from(u16::from_le_bytes([data[0], data[1]]));
+    if count > MAX_BITMAP_RECTS {
+        return Err(RemoteDesktopError::Protocol(format!(
+            "RDP bitmap rectangle count {count} exceeds limit"
+        )));
+    }
+    let mut pos = 2usize;
+    let mut dirty: Option<DirtyRect> = None;
+    let mut total_decoded_pixels = 0usize;
+
+    for _ in 0..count {
+        let hdr_end = pos
+            .checked_add(18)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("truncated TS_BITMAP_DATA header".into())
+            })?;
+        let left = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let top = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        let right = u16::from_le_bytes([data[pos + 4], data[pos + 5]]);
+        let bottom = u16::from_le_bytes([data[pos + 6], data[pos + 7]]);
+        let width = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
+        let height = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+        let bpp = u16::from_le_bytes([data[pos + 12], data[pos + 13]]);
+        let flags = u16::from_le_bytes([data[pos + 14], data[pos + 15]]);
+        let length = usize::from(u16::from_le_bytes([data[pos + 16], data[pos + 17]]));
+        pos = hdr_end;
+
+        let payload_end = pos
+            .checked_add(length)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("truncated TS_BITMAP_DATA payload".into())
+            })?;
+        let pixels_raw = &data[pos..payload_end];
+        pos = payload_end;
+
+        let rect_w_u32 = u32::from(right)
+            .checked_sub(u32::from(left))
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("invalid RDP bitmap horizontal bounds".into())
+            })?;
+        let rect_h_u32 = u32::from(bottom)
+            .checked_sub(u32::from(top))
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("invalid RDP bitmap vertical bounds".into())
+            })?;
+        let rect_w = u16::try_from(rect_w_u32).map_err(|_| {
+            RemoteDesktopError::Protocol("RDP bitmap destination rect width exceeds u16".into())
+        })?;
+        let rect_h = u16::try_from(rect_h_u32).map_err(|_| {
+            RemoteDesktopError::Protocol("RDP bitmap destination rect height exceeds u16".into())
+        })?;
+
+        validate_dimensions(width, height)?;
+        if rect_w_u32 > u32::from(width)
+            || u32::from(width) > rect_w_u32.saturating_add(16)
+            || u32::from(height) != rect_h_u32
+        {
+            return Err(RemoteDesktopError::Protocol(
+                "RDP bitmap source dimensions do not match destination rect".into(),
+            ));
+        }
+
+        let rect = {
+            let guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.validate_rect(left, top, rect_w, rect_h)?
+        };
+
+        let rect_pixels = usize::from(width)
+            .checked_mul(usize::from(height))
+            .ok_or_else(|| RemoteDesktopError::Protocol("bitmap pixel count overflow".into()))?;
+        total_decoded_pixels = total_decoded_pixels
+            .checked_add(rect_pixels)
+            .filter(|&p| p <= 2 * MAX_FB_PIXELS)
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol(
+                    "RDP bitmap update exceeds cumulative pixel budget".into(),
+                )
+            })?;
+
+        let decoded_full = if (flags & BITMAP_COMPRESSION) != 0 {
+            rle_decode_bgra(
+                pixels_raw,
+                usize::from(width),
+                usize::from(height),
+                bpp,
+                (flags & NO_BITMAP_COMPRESSION_HDR) == 0,
+            )?
+        } else {
+            uncompressed_to_bgra(pixels_raw, usize::from(width), usize::from(height), bpp)?
+        };
+
+        // Crop if source bitmap width > rect_w (RDP scanlines can pad width to multiple of 4).
+        let cropped = if rect_w == width && rect_h == height {
+            decoded_full
+        } else {
+            let mut c = vec![0u8; usize::from(rect_w) * usize::from(rect_h) * 4];
+            let dst_stride = usize::from(rect_w) * 4;
+            let src_stride = usize::from(width) * 4;
+            for y in 0..usize::from(rect_h) {
+                let s = y * src_stride;
+                let d = y * dst_stride;
+                c[d..d + dst_stride].copy_from_slice(&decoded_full[s..s + dst_stride]);
+            }
+            c
+        };
+
+        {
+            let mut guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.write_bgra_rect(rect, &cropped)?;
+        }
+        dirty = Some(match dirty {
+            Some(d) => d.union(rect),
+            None => rect,
+        });
+    }
+
+    Ok(dirty)
+}
+
+// ---------------------------------------------------------------------------
+// TLS Verifier (SHA-256 fingerprint + self-signed / platform verifier)
+// ---------------------------------------------------------------------------
+
+struct RdpCertVerifier {
+    host: String,
+    port: u16,
+    accept_self_signed: bool,
+    callback: Option<CertVerifyCallback>,
+    platform: Option<Arc<dyn ServerCertVerifier>>,
+}
+
+impl std::fmt::Debug for RdpCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdpCertVerifier")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("accept_self_signed", &self.accept_self_signed)
+            .field("has_callback", &self.callback.is_some())
+            .finish()
+    }
+}
+
+impl ServerCertVerifier for RdpCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let mut hasher = Sha256::new();
+        hasher.update(end_entity.as_ref());
+        let digest: [u8; 32] = hasher.finalize().into();
+        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(digest));
+
+        if let Some(cb) = &self.callback {
+            let info = CertificateInfo {
+                host: self.host.clone(),
+                port: self.port,
+                sha256: digest,
+                fingerprint,
+                der_len: end_entity.as_ref().len(),
+            };
+            cb(&info).map_err(rustls::Error::General)?;
+            return Ok(ServerCertVerified::assertion());
+        }
+
+        if self.accept_self_signed {
+            return Ok(ServerCertVerified::assertion());
+        }
+
+        if let Some(platform) = &self.platform {
+            platform.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        } else {
+            Err(rustls::Error::General(
+                "self-signed RDP TLS certificate requires user approval".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tls_connector(
+    config: &RemoteDesktopConfig,
+) -> Result<tokio_rustls::TlsConnector, RemoteDesktopError> {
+    let provider = Arc::new(default_provider());
+    let platform = if !config.tls_accept_self_signed && config.cert_verifier.is_none() {
+        rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
+            .ok()
+            .map(|v| Arc::new(v) as Arc<dyn ServerCertVerifier>)
+    } else {
+        None
+    };
+    let verifier = Arc::new(RdpCertVerifier {
+        host: config.host.clone(),
+        port: config.port,
+        accept_self_signed: config.tls_accept_self_signed,
+        callback: config.cert_verifier.clone(),
+        platform,
+    });
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)))
+}
+
+// ---------------------------------------------------------------------------
+// Session State Machine
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn run_session(
+    config: RemoteDesktopConfig,
+    fb: Arc<Mutex<Framebuffer>>,
+    cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError> {
+    let host = config.host.trim();
+    let mut tcp = tokio::time::timeout(
+        config.connect_timeout,
+        TcpStream::connect((host, config.port)),
+    )
+    .await
+    .map_err(|_| RemoteDesktopError::TimedOut)?
+    .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+
+    // 1. X.224 Connection Request / Confirm + TLS upgrade (strictly TLS-only)
+    let tls_stream = tokio::time::timeout(config.connect_timeout, async {
+        let cr = encode_x224_connection_request(PROTOCOL_SSL, config.username.as_deref());
+        tcp.write_all(&cr)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        tcp.flush()
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+
+        let cc_pdu = read_pdu(&mut tcp).await?;
+        let IncomingPdu::Tpkt(cc_payload) = cc_pdu else {
+            return Err(RemoteDesktopError::Protocol(
+                "expected TPKT X.224 Connection Confirm".into(),
+            ));
+        };
+        let selected = parse_x224_connection_confirm(&cc_payload)?;
+        if selected != SelectedProtocol::Ssl {
+            return Err(RemoteDesktopError::NegotiationFailed(
+                "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+            ));
+        }
+
+        let connector = build_tls_connector(&config)?;
+        let server_name = ServerName::try_from(config.host.trim().to_string())
+            .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
+        connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| RemoteDesktopError::TlsRejected(e.to_string()))
+    })
+    .await
+    .map_err(|_| RemoteDesktopError::TimedOut)??;
+
+    let (r, w) = tokio::io::split(tls_stream);
+    run_after_transport(config, true, BufReader::new(r), w, fb, cmd_rx, ev_tx).await
+}
+
+fn handle_fastpath_payload(
+    payload: &[u8],
+    fb: &Arc<Mutex<Framebuffer>>,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError> {
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let hdr = payload[pos];
+        pos += 1;
+        let update_code = hdr & 0x0F;
+        let frag = (hdr >> 4) & 0x03;
+        let compression = (hdr >> 6) & 0x03;
+        if (compression & FASTPATH_OUTPUT_COMPRESSION_USED) != 0 {
+            return Err(RemoteDesktopError::Protocol(
+                "MPPC-compressed Fast-Path RDP updates are not supported".into(),
+            ));
+        }
+        let len_end = pos
+            .checked_add(2)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("truncated Fast-Path update length".into())
+            })?;
+        let ulen = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
+        pos = len_end;
+        let ubody_end = pos
+            .checked_add(ulen)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol("truncated Fast-Path update payload".into())
+            })?;
+        let ubody = &payload[pos..ubody_end];
+        pos = ubody_end;
+
+        if frag == 0 && update_code == FASTPATH_UPDATETYPE_BITMAP {
+            // MS-RDPBCGR §2.2.9.1.2.1: TS_FP_UPDATE_BITMAP has 2-byte updateType (0x0001) + TS_UPDATE_BITMAP_DATA.
+            let bmp_slice = if ubody.len() >= 4
+                && u16::from_le_bytes([ubody[0], ubody[1]]) == UPDATETYPE_BITMAP
+            {
+                &ubody[2..]
+            } else {
+                ubody
+            };
+            if let Some(dirty) = apply_bitmap_update(bmp_slice, fb)? {
+                send_frame_updated(ev_tx, dirty);
+            }
+        } else if update_code == FASTPATH_UPDATETYPE_SYNCHRONIZE {
+            // No-op sync
+        }
+    }
+    Ok(())
+}
+
+async fn rdp_handshake<R, W>(
+    config: &mut RemoteDesktopConfig,
+    use_tls: bool,
+    reader: &mut R,
+    writer: &mut W,
+    fb: &Arc<Mutex<Framebuffer>>,
+    req_w: u16,
+    req_h: u16,
+) -> Result<(), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // 2. MCS Connect-Initial / Connect-Response
+    let mcs_init = encode_mcs_connect_initial(req_w, req_h, use_tls);
+    let tpkt_init = wrap_x224_data(&mcs_init)?;
+    writer
+        .write_all(&tpkt_init)
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+
+    let IncomingPdu::Tpkt(resp_tpkt) = read_pdu(reader).await? else {
+        return Err(RemoteDesktopError::Protocol(
+            "expected TPKT MCS Connect-Response".into(),
+        ));
+    };
+    let mcs_info = decode_mcs_connect_response(&resp_tpkt)?;
+
+    // 3. Erect Domain + Attach User + Channel Join
+    let erect = wrap_x224_data(&encode_mcs_erect_domain())?;
+    let attach = wrap_x224_data(&encode_mcs_attach_user())?;
+    writer
+        .write_all(&erect)
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    writer
+        .write_all(&attach)
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+
+    let IncomingPdu::Tpkt(attach_cfm) = read_pdu(reader).await? else {
+        return Err(RemoteDesktopError::Protocol(
+            "expected MCS AttachUserConfirm".into(),
+        ));
+    };
+    let user_id = decode_mcs_attach_user_confirm(&attach_cfm)?;
+
+    for chan in [user_id, mcs_info.io_channel] {
+        let join = wrap_x224_data(&encode_mcs_channel_join(user_id, chan))?;
+        writer
+            .write_all(&join)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        let IncomingPdu::Tpkt(join_cfm) = read_pdu(reader).await? else {
+            return Err(RemoteDesktopError::Protocol(
+                "expected MCS ChannelJoinConfirm".into(),
+            ));
+        };
+        let _joined = decode_mcs_channel_join_confirm(&join_cfm)?;
+    }
+
+    // 4. Client Info PDU (zeroize buffers and drop config.password immediately after auth)
+    {
+        let pw = config.password.take();
+        let info_pdu = encode_client_info_pdu(
+            config.domain.as_deref(),
+            config.username.as_deref(),
+            pw.as_ref(),
+        );
+        let mcs_data = Zeroizing::new(encode_mcs_send_data_request(
+            user_id,
+            mcs_info.io_channel,
+            &info_pdu,
+        ));
+        let tpkt = Zeroizing::new(wrap_x224_data(&mcs_data)?);
+        writer
+            .write_all(&tpkt)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    }
+
+    // 5. Wait for Demand Active PDU (handling optional Licensing PDUs along the way, capped)
+    let share_id = {
+        let mut seen = 0usize;
+        loop {
+            if seen >= MAX_HANDSHAKE_PDUS {
+                return Err(RemoteDesktopError::Protocol(
+                    "RDP server did not send Demand Active PDU within handshake limit".into(),
+                ));
+            }
+            seen += 1;
+            let pdu = read_pdu(reader).await?;
+            let IncomingPdu::Tpkt(tpkt) = pdu else {
+                continue;
+            };
+            let (_, body) = decode_mcs_send_data_indication(&tpkt)?;
+            if body.len() < 4 {
+                continue;
+            }
+            // Check if this is a TS_SECURITY_HEADER (license packet) vs Share Control Header.
+            let sec_flags = u16::from_le_bytes([body[0], body[1]]);
+            if (sec_flags & SEC_LICENSE_PKT) != 0 {
+                continue;
+            }
+            if body.len() >= 10 {
+                let pdu_type = u16::from_le_bytes([body[2], body[3]]) & 0x000F;
+                if pdu_type == (PDUTYPE_DEMANDACTIVEPDU & 0x000F) {
+                    let sid = u32::from_le_bytes([body[6], body[7], body[8], body[9]]);
+                    break sid;
+                }
+            }
+        }
+    };
+
+    // 6. Confirm Active + Synchronize + Control + Font List
+    for pdu_bytes in [
+        encode_confirm_active_pdu(share_id, user_id, req_w, req_h),
+        encode_synchronize_pdu(share_id, user_id),
+        encode_control_pdu(share_id, user_id, 4), // CTRLACTION_COOPERATE
+        encode_control_pdu(share_id, user_id, 1), // CTRLACTION_REQUEST_CONTROL
+        encode_font_list_pdu(share_id, user_id),
+    ] {
+        let mcs = encode_mcs_send_data_request(user_id, mcs_info.io_channel, &pdu_bytes);
+        let tpkt = wrap_x224_data(&mcs)?;
+        writer
+            .write_all(&tpkt)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    let _ = fb;
+    Ok(())
+}
+
+/// Drive RDP session from MCS Connect-Initial onwards over any negotiated TLS stream.
+pub async fn run_after_transport<R, W>(
+    mut config: RemoteDesktopConfig,
+    use_tls: bool,
+    mut reader: R,
+    mut writer: W,
+    fb: Arc<Mutex<Framebuffer>>,
+    mut cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if !use_tls {
+        drop(config.password.take());
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+        ));
+    }
+
+    let req_w = config.width.clamp(1, super::MAX_FB_WIDTH);
+    let req_h = config.height.clamp(1, super::MAX_FB_HEIGHT);
+    validate_dimensions(req_w, req_h)?;
+    {
+        let mut guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.resize(req_w, req_h)?;
+    }
+
+    let timeout_dur = config.connect_timeout;
+    let handshake_res = tokio::time::timeout(
+        timeout_dur,
+        rdp_handshake(
+            &mut config,
+            use_tls,
+            &mut reader,
+            &mut writer,
+            &fb,
+            req_w,
+            req_h,
+        ),
+    )
+    .await;
+    drop(config.password.take());
+    handshake_res.map_err(|_| RemoteDesktopError::TimedOut)??;
+
+    let desktop_name = sanitize_text(&config.host, MAX_DESKTOP_NAME_LEN);
+    let _ = ev_tx
+        .send(RemoteDesktopEvent::Connected {
+            desktop_name,
+            width: req_w,
+            height: req_h,
+        })
+        .await;
+
+    let mut view_only = config.view_only;
+    let mut prev_buttons = 0u8;
+
+    loop {
+        tokio::select! {
+            cmd_opt = cmd_rx.recv() => {
+                let Some(cmd) = cmd_opt else {
+                    break;
+                };
+                match cmd {
+                    RemoteDesktopCommand::Disconnect => {
+                        let _ = ev_tx.send(RemoteDesktopEvent::Disconnected("Disconnected".into())).await;
+                        return Ok(());
+                    }
+                    RemoteDesktopCommand::SetViewOnly(v) => {
+                        view_only = v;
+                    }
+                    RemoteDesktopCommand::Pointer { x, y, buttons } => {
+                        if !view_only {
+                            for pkt in encode_fastpath_mouse(x, y, buttons, &mut prev_buttons) {
+                                writer
+                                    .write_all(&pkt)
+                                    .await
+                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
+                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        }
+                    }
+                    RemoteDesktopCommand::Key { scancode, down, .. } => {
+                        if !view_only && scancode != 0 {
+                            let ext = (scancode & 0xE000) != 0 || (scancode & 0x0100) != 0;
+                            let code = (scancode & 0x00FF) as u8;
+                            let pkt = encode_fastpath_scancode(code, ext, down);
+                            writer
+                                .write_all(&pkt)
+                                .await
+                                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        }
+                    }
+                    RemoteDesktopCommand::SendCtrlAltDel => {
+                        if !view_only {
+                            for (code, ext, down) in [
+                                (0x1Du8, false, true),  // Left Ctrl
+                                (0x38u8, false, true),  // Left Alt
+                                (0x53u8, true, true),   // Delete (extended)
+                                (0x53u8, true, false),
+                                (0x38u8, false, false),
+                                (0x1Du8, false, false),
+                            ] {
+                                let pkt = encode_fastpath_scancode(code, ext, down);
+                                writer
+                                    .write_all(&pkt)
+                                    .await
+                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
+                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        }
+                    }
+                    RemoteDesktopCommand::ClientClipboard(_)
+                    | RemoteDesktopCommand::RequestResize { .. } => {}
+                }
+            }
+            pdu_res = read_pdu(&mut reader) => {
+                let pdu = pdu_res?;
+                match pdu {
+                    IncomingPdu::FastPath { payload, .. } => {
+                        handle_fastpath_payload(&payload, &fb, &ev_tx)?;
+                    }
+                    IncomingPdu::Tpkt(tpkt) => {
+                        let Ok((_, body)) = decode_mcs_send_data_indication(&tpkt) else {
+                            continue;
+                        };
+                        if body.len() < 6 {
+                            continue;
+                        }
+                        let pdu_type = u16::from_le_bytes([body[2], body[3]]) & 0x000F;
+                        if pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F) {
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::Disconnected(
+                                    "Server deactivated the RDP session".into(),
+                                ))
+                                .await;
+                            return Ok(());
+                        }
+                        if pdu_type == (PDUTYPE_DATAPDU & 0x000F) && body.len() >= 18 {
+                            let pdu_type2 = body[14];
+                            let data_body = &body[18..];
+                            match pdu_type2 {
+                                PDUTYPE2_UPDATE if data_body.len() >= 2 => {
+                                    let upd_type = u16::from_le_bytes([data_body[0], data_body[1]]);
+                                    if upd_type == UPDATETYPE_BITMAP
+                                        && let Some(dirty) =
+                                            apply_bitmap_update(&data_body[2..], &fb)?
+                                    {
+                                        send_frame_updated(&ev_tx, dirty);
+                                    }
+                                }
+                                PDUTYPE2_SET_ERROR_INFO_PDU if data_body.len() >= 4 => {
+                                    let code = u32::from_le_bytes([
+                                        data_body[0],
+                                        data_body[1],
+                                        data_body[2],
+                                        data_body[3],
+                                    ]);
+                                    if code != 0 {
+                                        let _ = ev_tx
+                                            .send(RemoteDesktopEvent::Disconnected(format!(
+                                                "RDP session ended (code 0x{code:08x})"
+                                            )))
+                                            .await;
+                                        return Ok(());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = ev_tx
+        .send(RemoteDesktopEvent::Disconnected(
+            "Server closed the connection".into(),
+        ))
+        .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_desktop::{RemoteDesktopProtocol, RemoteDesktopSession};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn tpkt_and_x224_negotiation_encoding_and_failures() {
+        let cr = encode_x224_connection_request(PROTOCOL_SSL | PROTOCOL_RDP, Some("alice"));
+        assert_eq!(&cr[0..2], &[0x03, 0x00]);
+        let total = u16::from_be_bytes([cr[2], cr[3]]) as usize;
+        assert_eq!(total, cr.len());
+        assert_eq!(cr[5], 0xE0);
+        assert!(cr.windows(22).any(|w| w == b"Cookie: mstshash=alice"));
+
+        // SSL Confirm
+        let cc_ssl = [
+            0x06, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00,
+            0x00,
+        ];
+        assert_eq!(
+            parse_x224_connection_confirm(&cc_ssl).unwrap(),
+            SelectedProtocol::Ssl
+        );
+
+        // NLA / CredSSP Failure
+        let cc_nla = [
+            0x06,
+            0xD0,
+            0x00,
+            0x00,
+            0x12,
+            0x34,
+            0x00,
+            TYPE_RDP_NEG_FAILURE,
+            0x00,
+            0x08,
+            0x00,
+            0x05,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let err = parse_x224_connection_confirm(&cc_nla).unwrap_err();
+        assert_eq!(err.to_string(), "Server requires CredSSP/NLA");
+
+        // SSL Required Failure
+        let cc_tls = [
+            0x06,
+            0xD0,
+            0x00,
+            0x00,
+            0x12,
+            0x34,
+            0x00,
+            TYPE_RDP_NEG_FAILURE,
+            0x00,
+            0x08,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        assert!(
+            parse_x224_connection_confirm(&cc_tls)
+                .unwrap_err()
+                .to_string()
+                .contains("TLS")
+        );
+    }
+
+    #[test]
+    fn mcs_connect_initial_and_response_roundtrip() {
+        let init = encode_mcs_connect_initial(1280, 720, true);
+        assert_eq!(&init[0..2], &MCS_CONNECT_INITIAL_TAG.to_be_bytes());
+
+        // Construct a valid MCS Connect-Response containing SC_NET io_channel = 1005.
+        let mut sc_blocks = Vec::new();
+        push_gcc_block(
+            &mut sc_blocks,
+            SC_CORE,
+            &[0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
+        );
+        push_gcc_block(&mut sc_blocks, SC_SECURITY, &[0, 0, 0, 0, 0, 0, 0, 0]);
+        push_gcc_block(&mut sc_blocks, SC_NET, &[0xED, 0x03, 0x00, 0x00]); // 1005
+
+        let mut gcc = Vec::from(
+            &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+        );
+        push_per_len(&mut gcc, sc_blocks.len());
+        gcc.extend_from_slice(&sc_blocks);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x0A, 0x01, 0x00]); // rt-successful
+        body.extend_from_slice(&ber_integer(0));
+        body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+        body.extend_from_slice(&ber_octet_string(&gcc));
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+        ber_push_len(&mut resp, body.len());
+        resp.extend_from_slice(&body);
+
+        let mut x224 = vec![0x02, 0xF0, 0x80];
+        x224.extend_from_slice(&resp);
+
+        let info = decode_mcs_connect_response(&x224).unwrap();
+        assert_eq!(info.io_channel, 1005);
+        assert_eq!(info.encryption_method, 0);
+    }
+
+    #[test]
+    fn rle_and_uncompressed_bitmaps_decode_into_framebuffer() {
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+
+        // 1. Uncompressed 24-bpp 2x2 bottom-up at (0, 0)
+        // Bottom row (y=1): [1, 2, 3], [4, 5, 6]
+        // Top row (y=0):    [7, 8, 9], [10, 11, 12]
+        let mut upd = Vec::new();
+        upd.extend_from_slice(&1u16.to_le_bytes()); // 1 rect
+        upd.extend_from_slice(&0u16.to_le_bytes()); // left
+        upd.extend_from_slice(&0u16.to_le_bytes()); // top
+        upd.extend_from_slice(&1u16.to_le_bytes()); // right
+        upd.extend_from_slice(&1u16.to_le_bytes()); // bottom
+        upd.extend_from_slice(&2u16.to_le_bytes()); // width
+        upd.extend_from_slice(&2u16.to_le_bytes()); // height
+        upd.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        upd.extend_from_slice(&0u16.to_le_bytes()); // flags = uncompressed
+        upd.extend_from_slice(&12u16.to_le_bytes());
+        upd.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let dirty = apply_bitmap_update(&upd, &fb).unwrap().unwrap();
+        assert_eq!(
+            dirty,
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2
+            }
+        );
+        {
+            let g = fb.lock().unwrap();
+            assert_eq!(g.pixel_bgra(0, 0), Some([7, 8, 9, 255]));
+            assert_eq!(g.pixel_bgra(1, 0), Some([10, 11, 12, 255]));
+            assert_eq!(g.pixel_bgra(0, 1), Some([1, 2, 3, 255]));
+            assert_eq!(g.pixel_bgra(1, 1), Some([4, 5, 6, 255]));
+        }
+
+        // 2. RLE 24-bpp 2x2 at (2, 2): COLOR_RUN of 4 pixels [0x11, 0x22, 0x33]
+        let rle = [
+            0x64u8, // REGULAR_COLOR_RUN (top3 = 3 -> 0x60 | 4)
+            0x11, 0x22, 0x33,
+        ];
+        let mut rle_upd = Vec::new();
+        rle_upd.extend_from_slice(&1u16.to_le_bytes());
+        rle_upd.extend_from_slice(&2u16.to_le_bytes()); // left
+        rle_upd.extend_from_slice(&2u16.to_le_bytes()); // top
+        rle_upd.extend_from_slice(&3u16.to_le_bytes()); // right
+        rle_upd.extend_from_slice(&3u16.to_le_bytes()); // bottom
+        rle_upd.extend_from_slice(&2u16.to_le_bytes());
+        rle_upd.extend_from_slice(&2u16.to_le_bytes());
+        rle_upd.extend_from_slice(&24u16.to_le_bytes());
+        rle_upd.extend_from_slice(&(BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR).to_le_bytes());
+        rle_upd.extend_from_slice(&(rle.len() as u16).to_le_bytes());
+        rle_upd.extend_from_slice(&rle);
+        apply_bitmap_update(&rle_upd, &fb).unwrap();
+        let g = fb.lock().unwrap();
+        assert_eq!(g.pixel_bgra(2, 2), Some([0x11, 0x22, 0x33, 0xff]));
+        assert_eq!(g.pixel_bgra(3, 3), Some([0x11, 0x22, 0x33, 0xff]));
+    }
+
+    #[test]
+    fn fastpath_scancode_and_mouse_encoding() {
+        let down = encode_fastpath_scancode(0x53, true, true);
+        assert_eq!(down, vec![0x04, 4, FASTPATH_INPUT_KBDFLAGS_EXTENDED, 0x53]);
+        let up = encode_fastpath_scancode(0x53, true, false);
+        assert_eq!(
+            up,
+            vec![
+                0x04,
+                4,
+                FASTPATH_INPUT_KBDFLAGS_EXTENDED | FASTPATH_INPUT_KBDFLAGS_RELEASE,
+                0x53
+            ]
+        );
+
+        let mut prev = 0u8;
+        let pkts = encode_fastpath_mouse(100, 200, 0x01, &mut prev);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(prev, 0x01);
+        assert_eq!(pkts[0][2], FASTPATH_INPUT_EVENT_MOUSE << 5);
+    }
+
+    #[tokio::test]
+    async fn oversized_packet_and_run_after_transport_mock_session() {
+        // Test oversized TPKT/FastPath rejection directly.
+        let oversized_tpkt = [0x03u8, 0x00, 0x00, 0x02]; // length = 2 < 4
+        let mut cursor = std::io::Cursor::new(oversized_tpkt);
+        assert!(read_pdu(&mut cursor).await.is_err());
+
+        let mut cursor2 = std::io::Cursor::new([0x00u8, 0x01]); // length 1 < 2
+        assert!(read_pdu(&mut cursor2).await.is_err());
+
+        // Full in-process mock RDP server over an in-memory duplex stream (simulating post-TLS transport).
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            // MCS Connect-Initial
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let mut sc_blocks = Vec::new();
+            push_gcc_block(
+                &mut sc_blocks,
+                SC_CORE,
+                &[0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
+            );
+            push_gcc_block(&mut sc_blocks, SC_SECURITY, &[0, 0, 0, 0, 0, 0, 0, 0]);
+            push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]); // 1003
+            let mut gcc = Vec::from(
+                &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+            );
+            push_per_len(&mut gcc, sc_blocks.len());
+            gcc.extend_from_slice(&sc_blocks);
+            let mut mcs_body = Vec::new();
+            mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
+            mcs_body.extend_from_slice(&ber_integer(0));
+            mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+            mcs_body.extend_from_slice(&ber_octet_string(&gcc));
+            let mut mcs_resp = Vec::new();
+            mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+            ber_push_len(&mut mcs_resp, mcs_body.len());
+            mcs_resp.extend_from_slice(&mcs_body);
+            srv_w
+                .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                .await
+                .unwrap();
+
+            // Erect Domain + Attach User
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .unwrap();
+
+            // Channel Join user (1006) & io_channel (1003)
+            for chan in [1006u16, 1003u16] {
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                srv_w
+                    .write_all(&wrap_x224_data(&cfm).unwrap())
+                    .await
+                    .unwrap();
+            }
+
+            // Client Info PDU
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+
+            // Send Demand Active PDU (share_id = 0x0001_0001)
+            let mut da = Vec::new();
+            da.extend_from_slice(&26u16.to_le_bytes());
+            da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+            da.extend_from_slice(&1002u16.to_le_bytes());
+            da.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            da.extend_from_slice(&4u16.to_le_bytes()); // sourceDescLen
+            da.extend_from_slice(&4u16.to_le_bytes()); // combinedCapsLen
+            da.extend_from_slice(b"RDP\0");
+            da.extend_from_slice(&0u16.to_le_bytes()); // numCaps
+            da.extend_from_slice(&0u16.to_le_bytes()); // pad
+            da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
+            let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
+            push_per_len(&mut ind, da.len());
+            ind.extend_from_slice(&da);
+            srv_w
+                .write_all(&wrap_x224_data(&ind).unwrap())
+                .await
+                .unwrap();
+
+            // Read Confirm Active + Sync + Cooperate + ReqCtrl + FontList (5 PDUs)
+            for _ in 0..5 {
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+            }
+
+            // Send a Fast-Path Bitmap Update (1x1 pixel at (0,0) = BGR [0xAA, 0xBB, 0xCC])
+            let mut bmp = Vec::new();
+            bmp.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes()); // 1 rect
+            bmp.extend_from_slice(&0u16.to_le_bytes()); // left
+            bmp.extend_from_slice(&0u16.to_le_bytes()); // top
+            bmp.extend_from_slice(&0u16.to_le_bytes()); // right
+            bmp.extend_from_slice(&0u16.to_le_bytes()); // bottom
+            bmp.extend_from_slice(&1u16.to_le_bytes()); // w
+            bmp.extend_from_slice(&1u16.to_le_bytes()); // h
+            bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+            bmp.extend_from_slice(&0u16.to_le_bytes()); // flags
+            bmp.extend_from_slice(&3u16.to_le_bytes()); // len
+            bmp.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+            let mut fp = Vec::new();
+            fp.push(0x00); // Fast-Path Output header
+            let total = 2 + 1 + 2 + bmp.len();
+            fp.push(total as u8);
+            fp.push(FASTPATH_UPDATETYPE_BITMAP); // frag=0, comp=0
+            fp.extend_from_slice(&(bmp.len() as u16).to_le_bytes());
+            fp.extend_from_slice(&bmp);
+            srv_w.write_all(&fp).await.unwrap();
+
+            // Read Fast-Path Scancode input from client
+            let mut inp = [0u8; 4];
+            srv_r.read_exact(&mut inp).await.unwrap();
+            assert_eq!(inp, [0x04, 4, 0x00, 0x1E]);
+        });
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            username: Some("tester".into()),
+            domain: Some("WORKGROUP".into()),
+            password: Some(Zeroizing::new("secret".into())),
+            width: 8,
+            height: 8,
+            ..Default::default()
+        };
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let fb_cli = Arc::clone(&fb);
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(
+                cfg,
+                true,
+                BufReader::new(cli_r),
+                cli_w,
+                fb_cli,
+                cmd_rx,
+                ev_tx,
+            )
+            .await
+        });
+
+        let mut got_connected = false;
+        let mut got_pixel = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await {
+            match ev {
+                RemoteDesktopEvent::Connected { width, height, .. } => {
+                    assert_eq!((width, height), (8, 8));
+                    got_connected = true;
+                }
+                RemoteDesktopEvent::FrameUpdated { .. } => {
+                    let g = fb.lock().unwrap();
+                    assert_eq!(g.pixel_bgra(0, 0), Some([0xAA, 0xBB, 0xCC, 0xff]));
+                    got_pixel = true;
+                }
+                RemoteDesktopEvent::Disconnected(_) => break,
+                _ => {}
+            }
+            if got_connected && got_pixel {
+                break;
+            }
+        }
+        assert!(got_connected && got_pixel);
+        cmd_tx
+            .send(RemoteDesktopCommand::Key {
+                keysym: 0,
+                scancode: 0x1E,
+                down: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[tokio::test]
+    async fn run_session_refuses_plaintext_rdp_downgrade_and_missing_neg_tail() {
+        for send_neg_rsp in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let pdu = read_pdu(&mut sock).await.unwrap();
+                let IncomingPdu::Tpkt(cr) = pdu else {
+                    panic!("expected TPKT CR");
+                };
+                // Verify client requested PROTOCOL_SSL ONLY (no PROTOCOL_RDP fallback).
+                let neg_req = &cr[cr.len() - 8..];
+                assert_eq!(neg_req[0], TYPE_RDP_NEG_REQ);
+                let requested =
+                    u32::from_le_bytes([neg_req[4], neg_req[5], neg_req[6], neg_req[7]]);
+                assert_eq!(requested, PROTOCOL_SSL);
+
+                let cc = if send_neg_rsp {
+                    wrap_tpkt(&[
+                        14,
+                        0xD0,
+                        0x00,
+                        0x00,
+                        0x12,
+                        0x34,
+                        0x00,
+                        TYPE_RDP_NEG_RSP,
+                        0x00,
+                        0x08,
+                        0x00,
+                        0x00,
+                        0x00,
+                        0x00,
+                        0x00,
+                    ])
+                    .unwrap()
+                } else {
+                    // Omit RDP_NEG_RSP tail entirely.
+                    wrap_tpkt(&[6, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00]).unwrap()
+                };
+                sock.write_all(&cc).await.unwrap();
+            });
+
+            let cfg = RemoteDesktopConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "127.0.0.1".into(),
+                port,
+                password: Some(Zeroizing::new("secret".into())),
+                ..Default::default()
+            };
+            let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ev,
+                RemoteDesktopEvent::Disconnected(
+                    "Server refused TLS encryption; plaintext RDP is not allowed.".into()
+                )
+            );
+            srv.await.unwrap();
+        }
+
+        // Direct call to run_after_transport with use_tls = false must also refuse.
+        let (_s, cli) = tokio::io::duplex(256);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let err = run_after_transport(
+            RemoteDesktopConfig::default(),
+            false,
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RemoteDesktopError::NegotiationFailed(
+                "Server refused TLS encryption; plaintext RDP is not allowed.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn apply_bitmap_update_rejects_hostile_20byte_rect_and_enforces_pixel_budget() {
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+
+        // 20-byte hostile TS_BITMAP_DATA: count=1, left=0, top=0, right=65535, bottom=65535,
+        // width=65535, height=65535, len=0. Must return Err cleanly with zero panic / OOM.
+        let mut hostile = Vec::with_capacity(20);
+        hostile.extend_from_slice(&1u16.to_le_bytes()); // count
+        hostile.extend_from_slice(&0u16.to_le_bytes()); // left
+        hostile.extend_from_slice(&0u16.to_le_bytes()); // top
+        hostile.extend_from_slice(&65535u16.to_le_bytes()); // right
+        hostile.extend_from_slice(&65535u16.to_le_bytes()); // bottom
+        hostile.extend_from_slice(&65535u16.to_le_bytes()); // width
+        hostile.extend_from_slice(&65535u16.to_le_bytes()); // height
+        hostile.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        hostile.extend_from_slice(&0u16.to_le_bytes()); // flags
+        hostile.extend_from_slice(&0u16.to_le_bytes()); // length
+        assert_eq!(hostile.len(), 20);
+        assert!(apply_bitmap_update(&hostile, &fb).is_err());
+
+        // Small rect (left=0, right=1, top=0, bottom=1) with width=65535, height=65535 must also fail before allocating.
+        let mut hostile2 = Vec::new();
+        hostile2.extend_from_slice(&1u16.to_le_bytes());
+        hostile2.extend_from_slice(&0u16.to_le_bytes());
+        hostile2.extend_from_slice(&0u16.to_le_bytes());
+        hostile2.extend_from_slice(&1u16.to_le_bytes());
+        hostile2.extend_from_slice(&1u16.to_le_bytes());
+        hostile2.extend_from_slice(&65535u16.to_le_bytes());
+        hostile2.extend_from_slice(&65535u16.to_le_bytes());
+        hostile2.extend_from_slice(&24u16.to_le_bytes());
+        hostile2.extend_from_slice(&0u16.to_le_bytes());
+        hostile2.extend_from_slice(&0u16.to_le_bytes());
+        assert!(apply_bitmap_update(&hostile2, &fb).is_err());
+
+        // Multi-rect cumulative pixel budget (> 2 * MAX_FB_PIXELS): 3 rects of 4096x2048 each.
+        let big_fb = Arc::new(Mutex::new(Framebuffer::new(4096, 2048).unwrap()));
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&3u16.to_le_bytes());
+        for _ in 0..3 {
+            multi.extend_from_slice(&0u16.to_le_bytes());
+            multi.extend_from_slice(&0u16.to_le_bytes());
+            multi.extend_from_slice(&4095u16.to_le_bytes());
+            multi.extend_from_slice(&2047u16.to_le_bytes());
+            multi.extend_from_slice(&4096u16.to_le_bytes());
+            multi.extend_from_slice(&2048u16.to_le_bytes());
+            multi.extend_from_slice(&24u16.to_le_bytes());
+            multi
+                .extend_from_slice(&(BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR).to_le_bytes());
+            multi.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let err = apply_bitmap_update(&multi, &big_fb).unwrap_err();
+        assert!(err.to_string().contains("pixel budget"), "{err}");
+    }
+
+    #[test]
+    fn fastpath_rejects_mppc_compression_and_attach_user_rejects_overflow() {
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        // header byte with FASTPATH_OUTPUT_COMPRESSION_USED (bit 1 of compression = 0x80)
+        let fp_payload = [
+            0x80 | FASTPATH_UPDATETYPE_BITMAP,
+            0x00,
+            0x02,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let err = handle_fastpath_payload(&fp_payload, &fb, &ev_tx).unwrap_err();
+        assert!(err.to_string().contains("MPPC"), "{err}");
+
+        // MCS AttachUserConfirm with user_id offset = u16::MAX must error cleanly, not overflow.
+        let tpkt = [0x02, 0xF0, 0x80, MCS_ATTACH_USER_CFM, 0x00, 0xFF, 0xFF];
+        assert!(decode_mcs_attach_user_confirm(&tpkt).is_err());
+    }
+
+    #[tokio::test]
+    async fn rdp_demand_active_wait_loop_caps_iterations() {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let mut sc_blocks = Vec::new();
+            push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
+            let mut gcc = Vec::from(
+                &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+            );
+            push_per_len(&mut gcc, sc_blocks.len());
+            gcc.extend_from_slice(&sc_blocks);
+            let mut mcs_body = Vec::new();
+            mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
+            mcs_body.extend_from_slice(&ber_integer(0));
+            mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+            mcs_body.extend_from_slice(&ber_octet_string(&gcc));
+            let mut mcs_resp = Vec::new();
+            mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+            ber_push_len(&mut mcs_resp, mcs_body.len());
+            mcs_resp.extend_from_slice(&mcs_body);
+            srv_w
+                .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                .await
+                .unwrap();
+
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .unwrap();
+            for chan in [1006u16, 1003u16] {
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                srv_w
+                    .write_all(&wrap_x224_data(&cfm).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
+
+            // Flood > MAX_HANDSHAKE_PDUS licensing PDUs without sending Demand Active.
+            let lic = [0x80u8, 0x00, 0x00, 0x00]; // SEC_LICENSE_PKT
+            let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
+            push_per_len(&mut ind, lic.len());
+            ind.extend_from_slice(&lic);
+            let pkt = wrap_x224_data(&ind).unwrap();
+            for _ in 0..=MAX_HANDSHAKE_PDUS {
+                if srv_w.write_all(&pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let err = run_after_transport(
+            RemoteDesktopConfig {
+                width: 8,
+                height: 8,
+                ..Default::default()
+            },
+            true,
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("handshake limit"), "{err}");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn rdp_connects_over_ipv6_loopback_tuple() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_pdu(&mut sock).await.unwrap();
+            let cc = wrap_tpkt(&[
+                14,
+                0xD0,
+                0x00,
+                0x00,
+                0x12,
+                0x34,
+                0x00,
+                TYPE_RDP_NEG_RSP,
+                0x00,
+                0x08,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ])
+            .unwrap();
+            sock.write_all(&cc).await.unwrap();
+        });
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "::1".into(),
+            port,
+            ..Default::default()
+        };
+        let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Proves IPv6 TCP connection succeeded and reached X.224 TLS downgrade check.
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::Disconnected(
+                "Server refused TLS encryption; plaintext RDP is not allowed.".into()
+            )
+        );
+        let _ = srv.await;
+    }
+}

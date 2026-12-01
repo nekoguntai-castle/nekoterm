@@ -10,9 +10,11 @@
 //! [`model::safe_name`]; operations use the real bytes.
 
 pub mod board;
+pub mod chmod;
 pub mod dest;
 pub mod dialogs;
 pub mod drag;
+pub mod edit;
 pub mod local;
 pub mod menu;
 pub mod model;
@@ -36,8 +38,9 @@ use futures::future::BoxFuture;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Task, UniformListScrollHandle, Window, div, px,
+    MouseButton, ParentElement, PathPromptOptions, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    px,
 };
 use model::{
     FileEntry, Layout, Listing, LoadState, Mods, OpFolder, Selection, SortKey, TypeFind,
@@ -124,6 +127,8 @@ pub enum FilesEvent {
     Leave,
     /// A right click on a row: the window draws the menu.
     Menu(menu::MenuRequest),
+    /// Unfinished transfer count (`unfinished_transfers()`) changed.
+    TransfersChanged,
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -235,6 +240,29 @@ enum Msg {
         path: RemotePath,
         result: Result<bool, SftpError>,
     },
+    PropertiesLinkTarget {
+        seq: u64,
+        folder: OpFolder,
+        entry: FileEntry,
+        path_text: String,
+        target: Result<Vec<u8>, ()>,
+    },
+    EditStarted {
+        id: u64,
+        epoch: u64,
+        remote_path: RemotePath,
+        display_name: String,
+        local_path: PathBuf,
+        result: Result<edit::DownloadedEdit, edit::EditStartError>,
+    },
+    EditUploaded {
+        id: u64,
+        epoch: u64,
+        stamp: edit::LocalStamp,
+        hash: [u8; 32],
+        snapshot_path: PathBuf,
+        result: Result<edit::EditUploadOutcome, SftpError>,
+    },
 }
 
 struct DeleteRun {
@@ -282,6 +310,7 @@ pub struct FilesView {
     _events: Task<()>,
     path_field: Entity<TextField>,
     _path_sub: Subscription,
+    _path_blur: Option<Subscription>,
     /// The filter box above the list.
     filter_field: Entity<TextField>,
     _filter_sub: Subscription,
@@ -289,6 +318,7 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     panel_scroll: ScrollHandle,
     board: Board,
+    last_unfinished: usize,
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
@@ -299,7 +329,15 @@ pub struct FilesView {
     nav_epoch: u64,
     conflicts: ConflictQueue<ConflictRequest>,
     conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
+    chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
+    edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     conflict_retry: bool,
+    private: bool,
+    edits: edit::EditManager,
+    edit_watch: Option<Task<()>>,
+    edit_poll_busy: bool,
+    edit_poll_epoch: u64,
+    properties_seq: u64,
     delete: Option<DeleteRun>,
     delete_seq: u64,
     attention: bool,
@@ -351,7 +389,12 @@ fn random_key() -> Vec<u8> {
 }
 
 impl FilesView {
-    pub fn new(host: String, queue: TransferQueue, cx: &mut Context<Self>) -> FilesView {
+    pub fn new(
+        host: String,
+        queue: TransferQueue,
+        private: bool,
+        cx: &mut Context<Self>,
+    ) -> FilesView {
         let slot = Arc::new(Slot::new());
         let ep = queue.add_endpoint(Arc::new(SlotProvider(slot.clone())), 2);
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
@@ -401,6 +444,19 @@ impl FilesView {
             }
             FieldEvent::Changed => {}
         });
+        let temporary = crate::app::is_temporary(cx);
+        let store_dir = crate::app::services(cx).and_then(|s| {
+            s.store()
+                .path()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        });
+        let default_dir = (!temporary)
+            .then(|| nekoterm_store::default_data_dir().ok())
+            .flatten();
+        let edits = match edit::resolve_edit_root(store_dir, default_dir, temporary) {
+            Some(dir) => edit::EditManager::new(&dir),
+            None => edit::EditManager::new_ephemeral(),
+        };
         FilesView {
             host,
             link: Link::Connecting,
@@ -421,12 +477,14 @@ impl FilesView {
             _events: events_task,
             path_field,
             _path_sub: sub,
+            _path_blur: None,
             filter_field,
             _filter_sub: filter_sub,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             board: Board::default(),
+            last_unfinished: 0,
             panel_open: false,
             batch_seq: 0,
             batch_of: HashMap::new(),
@@ -435,7 +493,15 @@ impl FilesView {
             nav_epoch: 0,
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
+            chmod_dialog: None,
+            edit_conflict_dialogs: HashMap::new(),
             conflict_retry: false,
+            private,
+            edits,
+            edit_watch: None,
+            edit_poll_busy: false,
+            edit_poll_epoch: 0,
+            properties_seq: 0,
             delete: None,
             delete_seq: 0,
             attention: false,
@@ -483,13 +549,31 @@ impl FilesView {
     pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
         if link != Link::Up {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
+            self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
+            if self.editing_path {
+                self.editing_path = false;
+                self.reset_path_text(cx);
+            }
             self.slot.set(None);
+            self.close_chmod_dialog(cx);
+            self.close_all_edit_conflict_dialogs(cx);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
                 self.list_task = None;
                 self.listing.abandon();
                 self.pending_cwd = None;
+            }
+            if self.edits.has_any() {
+                let had_active = !self.edits.is_empty();
+                self.stop_all_edits(cx);
+                if had_active {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Disconnected: stopped local editing and removed temporary files.".into(),
+                        cx,
+                    );
+                }
             }
         }
         self.link = link;
@@ -561,7 +645,8 @@ impl FilesView {
                 cx.notify();
             }
             BarAction::EditPath => {
-                self.editing_path = self.docked.is_some();
+                self.ensure_path_blur(window, cx);
+                self.editing_path = true;
                 let f = self.path_field.clone();
                 f.update(cx, |f, cx| {
                     f.select_all(cx);
@@ -589,21 +674,89 @@ impl FilesView {
         ]
     }
 
-    /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
-    pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
-        self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.filter_field.read(cx).focus_handle(cx)
+    }
+
+    pub fn unfinished_transfers(&self) -> usize {
+        self.board.unfinished()
+    }
+
+    fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
+        let n = self.board.unfinished();
+        if n != self.last_unfinished {
+            self.last_unfinished = n;
+            cx.emit(FilesEvent::TransfersChanged);
+        }
+    }
+
+    /// Every custom dialog entity currently open for this pane (the root closes them with the pane).
+    pub fn open_dialog_entities(&self) -> Vec<gpui::EntityId> {
+        let mut ids = Vec::new();
+        if let Some((d, _)) = &self.conflict_dialog {
+            ids.push(d.entity_id());
+        }
+        if let Some((d, _)) = &self.chmod_dialog {
+            ids.push(d.entity_id());
+        }
+        for (d, _) in self.edit_conflict_dialogs.values() {
+            ids.push(d.entity_id());
+        }
+        ids
     }
 
     pub fn close_decision(&self) -> CloseDecision {
-        close_decision(&self.board.rows)
+        let base = close_decision(&self.board.rows);
+        let active_edits = self.edits.sessions().len() + self.edits.pending_count();
+        let in_flight: Vec<RemotePath> = self
+            .edits
+            .sessions()
+            .iter()
+            .filter(|s| s.in_flight)
+            .map(|s| s.remote_path.clone())
+            .collect();
+        if active_edits == 0 && in_flight.is_empty() {
+            return base;
+        }
+        let (mut running, queued, paused, failed, mut places) = match base {
+            CloseDecision::Close => (0, 0, 0, 0, Vec::new()),
+            CloseDecision::Ask {
+                running,
+                queued,
+                paused,
+                failed,
+                places,
+                ..
+            } => (running, queued, paused, failed, places),
+        };
+        running += in_flight.len();
+        for rp in in_flight {
+            if let Some(parent) = rp.parent() {
+                let place = path_text(parent.as_bytes());
+                if !place.is_empty() && !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+        }
+        CloseDecision::Ask {
+            running,
+            queued,
+            paused,
+            failed,
+            edits: active_edits,
+            places,
+        }
     }
 
-    /// Cancel every transfer and wait (at most `bound`) for the engine to remove the partial
-    /// files, those of failed transfers too (they are kept for a retry; closing is the end of
-    /// that). The answer says whether everything was cleaned up in time.
+    /// Cancel every transfer and edit session and wait (at most `bound`) for cancelled edit
+    /// uploads and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
         self.shutting_down = true;
-        self.slot.close();
+        self.edit_watch = None;
+        self.edit_poll_busy = false;
+        self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        let stop = self.edits.stop_all();
         // A failed transfer's partial files belong to its ledger: continuing it and cancelling
         // that (as the shutdown does with everything unfinished) is how the engine removes them.
         for id in self.board.to_sweep() {
@@ -611,12 +764,36 @@ impl FilesView {
         }
         let (tx, rx) = oneshot::channel();
         let q = self.queue.clone();
+        let slot = self.slot.clone();
+        let old_dir_async = stop.old_session_dir.clone();
+        let root_async = stop.edit_tmp_root.clone();
+        let handles = stop.upload_handles;
         let spawned = runtime::spawn(async move {
-            let ok = q.shutdown(bound).await;
-            let _ = tx.send(ok);
+            let deadline = tokio::time::Instant::now() + bound;
+            let edit_ok = if handles.is_empty() {
+                true
+            } else {
+                tokio::time::timeout_at(deadline, futures::future::join_all(handles))
+                    .await
+                    .is_ok()
+            };
+            if let Some(dir) = old_dir_async {
+                let _ = tokio::task::spawn_blocking(move || {
+                    edit::cleanup_session_dir(&dir, &root_async)
+                })
+                .await;
+            }
+            slot.close();
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let queue_ok = q.shutdown(rem).await;
+            let _ = tx.send(edit_ok && queue_ok);
         });
         if spawned.is_err() {
-            // No runtime: nothing is running either.
+            // No runtime: nothing async is running either.
+            if let Some(dir) = stop.old_session_dir {
+                edit::cleanup_session_dir(&dir, &stop.edit_tmp_root);
+            }
+            self.slot.close();
             let (tx2, rx2) = oneshot::channel();
             let _ = tx2.send(true);
             return rx2;
@@ -828,6 +1005,198 @@ impl FilesView {
                     ),
                 }
             }
+            Msg::PropertiesLinkTarget {
+                seq,
+                folder,
+                entry,
+                path_text,
+                target,
+            } => {
+                if seq != self.properties_seq
+                    || self.link != Link::Up
+                    || !folder.is_shown(&self.cwd, self.nav_epoch)
+                {
+                    return;
+                }
+                let details = menu::properties_with_target(
+                    &entry,
+                    &path_text,
+                    Some(target.as_deref().map_err(|_| ())),
+                );
+                self.open_properties_dialog(details, cx);
+            }
+            Msg::EditStarted {
+                id,
+                epoch,
+                remote_path,
+                display_name,
+                local_path,
+                result,
+            } => match result {
+                Ok(dl) => {
+                    let activated = self.edits.activate(
+                        id,
+                        epoch,
+                        remote_path,
+                        display_name.clone(),
+                        local_path,
+                        dl.baseline,
+                        dl.local_stamp,
+                        dl.local_hash,
+                    );
+                    if activated {
+                        self.start_edit_watch(cx);
+                        match dl.open_err {
+                            None => self.toast(
+                                ToastLevel::Info,
+                                format!(
+                                    "Editing {display_name} locally. Save in your editor to upload."
+                                ),
+                                cx,
+                            ),
+                            Some(err) => self.toast(
+                                ToastLevel::Warning,
+                                format!(
+                                    "Downloaded {display_name}, but could not open editor: {err}"
+                                ),
+                                cx,
+                            ),
+                        }
+                        cx.notify();
+                    }
+                }
+                Err(e) => {
+                    let stale =
+                        epoch != self.edits.epoch() || matches!(e, edit::EditStartError::Cancelled);
+                    self.edits.cancel_pending(&remote_path, id);
+                    if let Some(dir) = local_path.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    if !stale {
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!("Could not edit {display_name}: {}", e.plain_message()),
+                            cx,
+                        );
+                    }
+                }
+            },
+            Msg::EditUploaded {
+                id,
+                epoch,
+                stamp,
+                hash,
+                snapshot_path,
+                result,
+            } => {
+                self.edits.finish_upload(id, epoch);
+                let Some(session) = self.edits.find_by_id_mut(id) else {
+                    let _ = std::fs::remove_file(&snapshot_path);
+                    return;
+                };
+                if session.epoch != epoch {
+                    let _ = std::fs::remove_file(&snapshot_path);
+                    return;
+                }
+                session.in_flight = false;
+                let display_name = session.display_name.clone();
+                let remote_path = session.remote_path.clone();
+                let local_path = session.local_path.clone();
+                let baseline = session.remote_baseline;
+                match result {
+                    Ok(edit::EditUploadOutcome::Uploaded {
+                        new_baseline,
+                        warning,
+                    }) => {
+                        let _ = std::fs::remove_file(&snapshot_path);
+                        if let Some(old_c) = session.conflict.take() {
+                            let _ = std::fs::remove_file(&old_c.snapshot_path);
+                        }
+                        session.remote_baseline = new_baseline;
+                        session.local_handled = Some(stamp);
+                        session.local_seen = None;
+                        session.local_hash = hash;
+                        self.close_edit_conflict_dialog(id, cx);
+                        match warning {
+                            Some(w) => {
+                                self.toast(ToastLevel::Warning, format!("{display_name}: {w}"), cx)
+                            }
+                            None => self.toast(
+                                ToastLevel::Success,
+                                format!("Uploaded {display_name}"),
+                                cx,
+                            ),
+                        }
+                        if remote_path.parent().as_ref() == Some(&self.cwd)
+                            && self.listing.state != LoadState::Loading
+                        {
+                            self.refresh(cx);
+                        }
+                    }
+                    Ok(edit::EditUploadOutcome::Conflict(kind)) => {
+                        session.local_handled = Some(stamp);
+                        session.local_seen = None;
+                        let msg = match &kind {
+                            edit::RemoteConflict::Changed { .. } => format!(
+                                "\"{display_name}\" changed on the server while you were editing it. Not uploaded so server changes are not lost."
+                            ),
+                            edit::RemoteConflict::Removed => format!(
+                                "\"{display_name}\" was removed on the server while you were editing it. Not uploaded."
+                            ),
+                            edit::RemoteConflict::NotAFile => format!(
+                                "\"{display_name}\" is no longer a regular file on the server. Not uploaded."
+                            ),
+                        };
+                        let snapshot = match kind {
+                            edit::RemoteConflict::Changed { size, mtime } => Some((size, mtime)),
+                            edit::RemoteConflict::Removed => None,
+                            edit::RemoteConflict::NotAFile => {
+                                let _ = std::fs::remove_file(&snapshot_path);
+                                if let Some(old_c) = session.conflict.take() {
+                                    let _ = std::fs::remove_file(&old_c.snapshot_path);
+                                }
+                                self.close_edit_conflict_dialog(id, cx);
+                                self.toast(ToastLevel::Warning, msg, cx);
+                                return;
+                            }
+                        };
+                        if let Some(old_c) = session.conflict.replace(edit::ActiveConflict {
+                            local_stamp: stamp,
+                            local_hash: hash,
+                            snapshot_path: snapshot_path.clone(),
+                        }) && old_c.snapshot_path != snapshot_path
+                        {
+                            let _ = std::fs::remove_file(&old_c.snapshot_path);
+                        }
+                        self.toast(ToastLevel::Warning, msg.clone(), cx);
+                        self.open_edit_conflict_dialog(
+                            id,
+                            epoch,
+                            remote_path,
+                            local_path,
+                            snapshot_path,
+                            baseline,
+                            snapshot,
+                            stamp,
+                            hash,
+                            format!("{msg} Overwrite the remote file with your local copy?"),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&snapshot_path);
+                        // Mark this stamp handled so a failed upload does not auto-retry every
+                        // 2 seconds in an infinite toast loop; saving again in the editor retries.
+                        session.local_handled = Some(stamp);
+                        session.local_seen = None;
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!("Upload of {display_name} failed: {}", plain_error(&e)),
+                            cx,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -902,6 +1271,7 @@ impl FilesView {
         }
         self.nav_epoch += 1;
         if moved {
+            self.properties_seq = self.properties_seq.wrapping_add(1);
             self.clear_filter(cx);
         }
         self.sel.clear();
@@ -919,6 +1289,11 @@ impl FilesView {
 
     /// Show the folder `path` (it is made canonical by the server first).
     pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+        }
         self.start_list(path, true, cx);
     }
 
@@ -948,12 +1323,22 @@ impl FilesView {
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+            cx.notify();
+        }
         if let Some(p) = self.cwd.parent() {
             self.go(p, cx);
         }
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
+        if self.editing_path {
+            self.editing_path = false;
+            self.reset_path_text(cx);
+            cx.notify();
+        }
         match self.home.clone() {
             Some(h) => self.go(h, cx),
             None => self.say("The home folder is not known yet.".into(), true),
@@ -999,6 +1384,20 @@ impl FilesView {
             Some(t) => self.go(t, cx),
             None => self.say("The home folder is not known yet.".into(), true),
         }
+    }
+
+    fn ensure_path_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._path_blur.is_some() {
+            return;
+        }
+        let handle = self.path_field.read(cx).focus_handle(cx);
+        self._path_blur = Some(cx.on_blur(&handle, window, |this, _window, cx| {
+            if this.editing_path {
+                this.editing_path = false;
+                this.reset_path_text(cx);
+                cx.notify();
+            }
+        }));
     }
 
     fn reset_path_text(&mut self, cx: &mut Context<Self>) {
@@ -1070,10 +1469,38 @@ impl FilesView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        let accel = if cfg!(target_os = "macos") {
+            (m.control ^ m.platform) && !m.alt && !m.shift
+        } else {
+            m.control && !m.platform && !m.alt && !m.shift
+        };
+        let key = ks.key.as_str();
         if m.platform {
+            let handled = if accel {
+                match key {
+                    "a" => {
+                        self.sel.select_all(&self.listing);
+                        cx.notify();
+                        true
+                    }
+                    "f" => {
+                        self.bar(BarAction::Filter, window, cx);
+                        true
+                    }
+                    "l" => {
+                        self.bar(BarAction::EditPath, window, cx);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if handled {
+                cx.stop_propagation();
+            }
             return;
         }
-        let key = ks.key.as_str();
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
         let page = 10usize;
@@ -1127,16 +1554,16 @@ impl FilesView {
                 self.delete_prompt(cx);
                 true
             }
-            "a" if m.control && !m.alt && !m.shift => {
+            "a" if accel => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
                 true
             }
-            "f" if m.control && !m.alt && !m.shift => {
+            "f" if accel => {
                 self.bar(BarAction::Filter, window, cx);
                 true
             }
-            "l" if m.control && !m.alt && !m.shift => {
+            "l" if accel => {
                 self.bar(BarAction::EditPath, window, cx);
                 true
             }
@@ -1162,7 +1589,7 @@ impl FilesView {
                     .key_char
                     .as_deref()
                     .and_then(|s| s.chars().next())
-                    .filter(|c| !c.is_control() && !m.control && !m.alt);
+                    .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
                 match ch {
                     Some(c) => {
                         self.find.push(c, Instant::now());
@@ -1194,6 +1621,7 @@ impl FilesView {
     }
 
     fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
         let this = cx.weak_entity();
         let folder = self.here();
         self.prompt(
@@ -1231,6 +1659,7 @@ impl FilesView {
     }
 
     fn rename_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
         let entries = self.sel.entries_in_order(&self.listing);
         let [e] = entries.as_slice() else {
             self.toast(ToastLevel::Info, "Select one item to rename.".into(), cx);
@@ -1311,6 +1740,7 @@ impl FilesView {
     }
 
     fn delete_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
         // What the user is shown is what is deleted: the names with the kind they have now.
         let items: Vec<(Vec<u8>, FileType)> = self
             .sel
@@ -1501,7 +1931,7 @@ impl FilesView {
         }
         let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
         let picked = self.sel.visible_count(&self.listing);
-        let items = menu::remote_items(kind, picked, self.link == Link::Up);
+        let items = menu::remote_items(kind, picked, self.link == Link::Up, !self.private);
         let me = cx.weak_entity();
         cx.emit(FilesEvent::Menu(menu::MenuRequest {
             items,
@@ -1522,7 +1952,9 @@ impl FilesView {
                     self.open_row(row, cx);
                 }
             }
+            Some(Choice::Edit) => self.start_edit_selected(cx),
             Some(Choice::Download) => self.download_selected(cx),
+            Some(Choice::Permissions) => self.show_chmod(cx),
             Some(Choice::Rename) => self.rename_prompt(cx),
             Some(Choice::Delete) => self.delete_prompt(cx),
             Some(Choice::CopyPath) => self.copy_path(cx),
@@ -1534,6 +1966,8 @@ impl FilesView {
     }
 
     fn show_properties(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        let seq = self.properties_seq;
         let Some(e) = self
             .sel
             .cursor_row(&self.listing)
@@ -1542,8 +1976,37 @@ impl FilesView {
         else {
             return;
         };
-        let (path, _) = copyable_path(self.cwd.join(&e.raw).as_bytes());
-        let details = menu::properties(&e, &path);
+        let remote_path = self.cwd.join(&e.raw);
+        let (path_str, _) = copyable_path(remote_path.as_bytes());
+        if e.kind == FileType::Symlink {
+            if let Some(client) = self.slot.get() {
+                let folder = self.here();
+                let tx = self.tx.clone();
+                let _ = runtime::spawn(async move {
+                    let target = client
+                        .readlink(&remote_path)
+                        .await
+                        .map(|rp| rp.as_bytes().to_vec())
+                        .map_err(|_| ());
+                    let _ = tx.unbounded_send(Msg::PropertiesLinkTarget {
+                        seq,
+                        folder,
+                        entry: e,
+                        path_text: path_str,
+                        target,
+                    });
+                });
+            } else {
+                let details = menu::properties_with_target(&e, &path_str, Some(Err(())));
+                self.open_properties_dialog(details, cx);
+            }
+            return;
+        }
+        let details = menu::properties(&e, &path_str);
+        self.open_properties_dialog(details, cx);
+    }
+
+    fn open_properties_dialog(&mut self, details: Vec<(String, String)>, cx: &mut Context<Self>) {
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(
             ConfirmSpec {
                 title: "Properties".into(),
@@ -1557,6 +2020,599 @@ impl FilesView {
                 then: Rc::new(|_w, _cx| {}),
             },
         ))));
+    }
+
+    fn show_chmod(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        if self.link != Link::Up {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let Some(e) = self
+            .sel
+            .cursor_row(&self.listing)
+            .and_then(|r| self.listing.at(r))
+            .cloned()
+        else {
+            return;
+        };
+        if !matches!(e.kind, FileType::File | FileType::Dir) {
+            self.toast(
+                ToastLevel::Warning,
+                "Permissions can only be changed on files and folders.".into(),
+                cx,
+            );
+            return;
+        }
+        self.close_chmod_dialog(cx);
+        let folder = self.here();
+        let raw = e.raw.clone();
+        let (path_display, _) = copyable_path(folder.dir.join(&raw).as_bytes());
+        let dialog = cx.new(|cx| chmod::ChmodDialog::new(path_display, e.kind, e.mode, cx));
+        let sub = cx.subscribe(&dialog, move |this, d, ev: &chmod::ChmodEvent, cx| {
+            let eid = d.entity_id();
+            this.chmod_dialog = None;
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+            if let chmod::ChmodEvent::Apply(mode) = ev {
+                this.apply_chmod(folder.clone(), raw.to_vec(), *mode, cx);
+            }
+            this.focus_list_soon(cx);
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.chmod_dialog = Some((dialog, sub));
+    }
+
+    fn close_chmod_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.chmod_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn apply_chmod(&mut self, folder: OpFolder, raw: Vec<u8>, mode: u32, cx: &mut Context<Self>) {
+        let path = folder.dir.join(&raw);
+        self.run_op(folder, "Permissions", Some(raw), cx, move |c| async move {
+            c.set_permissions(path, mode).await
+        });
+    }
+
+    // ------------------------------------------------------------ local editor
+
+    fn start_edit_selected(&mut self, cx: &mut Context<Self>) {
+        if self.private {
+            self.toast(
+                ToastLevel::Warning,
+                "Editing writes a temporary copy to disk and is disabled in Private tabs.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.link != Link::Up {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        let Some(e) = self
+            .sel
+            .cursor_row(&self.listing)
+            .and_then(|r| self.listing.at(r))
+            .cloned()
+        else {
+            return;
+        };
+        if let Err(why) = edit::check_edit_candidate(&e.raw, e.kind, e.size) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let remote_path = self.cwd.join(&e.raw);
+        let display_name = safe_text(&e.raw);
+        if let Some(existing) = self.edits.find_by_path(&remote_path) {
+            let local_path = existing.local_path.clone();
+            cx.spawn(async move |this, cx| {
+                let err = cx
+                    .background_executor()
+                    .spawn(async move {
+                        nekoterm_core::platform::open_in_editor(&local_path)
+                            .err()
+                            .map(|e| e.to_string())
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| match err {
+                    None => v.toast(
+                        ToastLevel::Info,
+                        format!("Already editing {display_name} locally."),
+                        cx,
+                    ),
+                    Some(msg) => v.toast(
+                        ToastLevel::Warning,
+                        format!("Could not reopen {display_name}: {msg}"),
+                        cx,
+                    ),
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.edits.is_pending(&remote_path) {
+            self.toast(
+                ToastLevel::Info,
+                format!("Already opening {display_name} for editing."),
+                cx,
+            );
+            return;
+        }
+        let (id, epoch, local_path, cancel) = match self.edits.begin_download(&remote_path, &e.raw)
+        {
+            Ok(v) => v,
+            Err(why) => {
+                self.toast(ToastLevel::Warning, why.into(), cx);
+                return;
+            }
+        };
+        let root = self.edits.edit_tmp_root().to_path_buf();
+        let sdir = self.edits.session_dir().to_path_buf();
+        let tx = self.tx.clone();
+        let rp_key = remote_path.clone();
+        match runtime::spawn(async move {
+            let result =
+                edit::download_for_edit(&client, &remote_path, &local_path, &root, &sdir, cancel)
+                    .await;
+            let _ = tx.unbounded_send(Msg::EditStarted {
+                id,
+                epoch,
+                remote_path,
+                display_name,
+                local_path,
+                result,
+            });
+        }) {
+            Ok(h) => {
+                self.edits.set_pending_abort(&rp_key, id, h.abort_handle());
+            }
+            Err(_) => {
+                self.edits.cancel_pending(&rp_key, id);
+                self.toast(
+                    ToastLevel::Error,
+                    "Could not start background download for editing.".into(),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn start_edit_watch(&mut self, cx: &mut Context<Self>) {
+        if self.edits.is_empty() || self.edit_watch.is_some() {
+            return;
+        }
+        self.edit_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(edit::EDIT_POLL_INTERVAL)
+                    .await;
+                let keep_going = this.update(cx, |v, cx| v.poll_edits(cx));
+                if !keep_going.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll_edits(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.edits.is_empty() {
+            self.edit_watch = None;
+            return false;
+        }
+        if self.edit_poll_busy {
+            return true;
+        }
+        let to_check: Vec<(u64, u64, PathBuf)> = self
+            .edits
+            .sessions()
+            .iter()
+            .filter(|s| !s.in_flight)
+            .map(|s| (s.id, s.epoch, s.local_path.clone()))
+            .collect();
+        if to_check.is_empty() {
+            return true;
+        }
+        self.edit_poll_busy = true;
+        let poll_epoch = self.edit_poll_epoch;
+        cx.spawn(async move |this, cx| {
+            let stamps = cx
+                .background_executor()
+                .spawn(async move {
+                    to_check
+                        .into_iter()
+                        .map(|(id, epoch, p)| (id, epoch, edit::stamp_of(&p)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| v.on_edit_polled(poll_epoch, stamps, cx));
+        })
+        .detach();
+        true
+    }
+
+    fn on_edit_polled(
+        &mut self,
+        poll_epoch: u64,
+        stamps: Vec<(u64, u64, Option<edit::LocalStamp>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if poll_epoch != self.edit_poll_epoch {
+            return;
+        }
+        self.edit_poll_busy = false;
+        let mut reads = Vec::new();
+        for (id, epoch, now) in stamps {
+            let Some(s) = self.edits.find_by_id_mut(id) else {
+                continue;
+            };
+            if s.epoch != epoch || s.in_flight {
+                continue;
+            }
+            let (step, seen) = edit::poll_step(s.local_handled, s.local_seen, now);
+            s.local_seen = seen;
+            let (edit::PollStep::Read, Some(stamp)) = (step, now) else {
+                continue;
+            };
+            s.in_flight = true;
+            reads.push((id, epoch, stamp, s.local_path.clone()));
+        }
+        for (id, epoch, stamp, path) in reads {
+            let snap_path = self.edits.next_snapshot_path(id);
+            let snap_ret = snap_path.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { edit::read_edit_snapshot(&path, stamp, &snap_path) })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.on_edit_read(id, epoch, stamp, snap_ret, res, cx)
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn on_edit_read(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        stamp: edit::LocalStamp,
+        snapshot_path: PathBuf,
+        read: Result<[u8; 32], edit::EditReadError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.slot.get() else {
+            let _ = std::fs::remove_file(&snapshot_path);
+            if let Some(s) = self.edits.find_by_id_mut(id)
+                && s.epoch == epoch
+            {
+                s.in_flight = false;
+            }
+            return;
+        };
+        let (remote_path, baseline, hash, display_name) = {
+            let Some(s) = self.edits.find_by_id_mut(id) else {
+                let _ = std::fs::remove_file(&snapshot_path);
+                return;
+            };
+            if s.epoch != epoch {
+                let _ = std::fs::remove_file(&snapshot_path);
+                return;
+            }
+            let hash = match read {
+                Ok(h) => h,
+                Err(edit::EditReadError::TooLarge) => {
+                    let _ = std::fs::remove_file(&snapshot_path);
+                    s.in_flight = false;
+                    s.local_seen = None;
+                    s.local_handled = Some(stamp);
+                    let name = s.display_name.clone();
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!("{name}: The edited file exceeds the 10 MB edit limit."),
+                        cx,
+                    );
+                    return;
+                }
+                Err(edit::EditReadError::ChangedDuringRead) | Err(edit::EditReadError::Io(_)) => {
+                    let _ = std::fs::remove_file(&snapshot_path);
+                    s.in_flight = false;
+                    s.local_seen = None;
+                    return;
+                }
+            };
+            if hash == s.local_hash {
+                let _ = std::fs::remove_file(&snapshot_path);
+                s.in_flight = false;
+                s.local_handled = Some(stamp);
+                s.local_seen = None;
+                return;
+            }
+            let same_conflict = s
+                .conflict
+                .as_ref()
+                .is_some_and(|c| c.local_stamp == stamp && c.local_hash == hash);
+            if same_conflict {
+                let _ = std::fs::remove_file(&snapshot_path);
+                s.in_flight = false;
+                s.local_handled = Some(stamp);
+                s.local_seen = None;
+                return;
+            }
+            (
+                s.remote_path.clone(),
+                s.remote_baseline,
+                hash,
+                s.display_name.clone(),
+            )
+        };
+        let tx = self.tx.clone();
+        let resume_key = self.resume_key.clone();
+        let ctl = nekoterm_core::ssh::sftp::ControlToken::new();
+        let ctl_task = ctl.clone();
+        let snap_task = snapshot_path.clone();
+        match runtime::spawn(async move {
+            let result = edit::upload_from_edit(
+                &client,
+                &remote_path,
+                &snap_task,
+                hash,
+                baseline,
+                None,
+                resume_key,
+                ctl_task,
+            )
+            .await;
+            let _ = tx.unbounded_send(Msg::EditUploaded {
+                id,
+                epoch,
+                stamp,
+                hash,
+                snapshot_path: snap_task,
+                result,
+            });
+        }) {
+            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Err(_) => {
+                let _ = std::fs::remove_file(&snapshot_path);
+                if let Some(s) = self.edits.find_by_id_mut(id)
+                    && s.epoch == epoch
+                {
+                    s.in_flight = false;
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("Could not start upload for {display_name}."),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_edit_conflict_dialog(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        remote_path: RemotePath,
+        local_path: PathBuf,
+        snapshot_path: PathBuf,
+        baseline: edit::RemoteBaseline,
+        expected_remote_snapshot: Option<(Option<u64>, Option<u32>)>,
+        stamp: edit::LocalStamp,
+        hash: [u8; 32],
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_edit_conflict_dialog(id, cx);
+        let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, cx));
+        let sub = cx.subscribe(
+            &dialog,
+            move |this, d, choice: &edit::EditConflictChoice, cx| {
+                let eid = d.entity_id();
+                this.edit_conflict_dialogs.remove(&id);
+                cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+                if *choice == edit::EditConflictChoice::Overwrite {
+                    this.force_upload_edit(
+                        id,
+                        epoch,
+                        remote_path.clone(),
+                        local_path.clone(),
+                        snapshot_path.clone(),
+                        baseline,
+                        expected_remote_snapshot,
+                        stamp,
+                        hash,
+                        cx,
+                    );
+                }
+                this.focus_list_soon(cx);
+            },
+        );
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.edit_conflict_dialogs.insert(id, (dialog, sub));
+    }
+
+    fn close_edit_conflict_dialog(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.edit_conflict_dialogs.remove(&id) {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn close_all_edit_conflict_dialogs(&mut self, cx: &mut Context<Self>) {
+        let dialogs: Vec<_> = self.edit_conflict_dialogs.drain().map(|(_, v)| v).collect();
+        for (d, _) in dialogs {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn force_upload_edit(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        remote_path: RemotePath,
+        local_path: PathBuf,
+        snapshot_path: PathBuf,
+        baseline: edit::RemoteBaseline,
+        expected_remote_snapshot: Option<(Option<u64>, Option<u32>)>,
+        stamp: edit::LocalStamp,
+        hash: [u8; 32],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        let Some(s) = self.edits.find_by_id_mut(id) else {
+            return;
+        };
+        if s.epoch != epoch || s.in_flight {
+            return;
+        }
+        s.in_flight = true;
+        let upload_path = if snapshot_path.exists() {
+            snapshot_path.clone()
+        } else {
+            local_path
+        };
+        let tx = self.tx.clone();
+        let resume_key = self.resume_key.clone();
+        let ctl = nekoterm_core::ssh::sftp::ControlToken::new();
+        let ctl_task = ctl.clone();
+        match runtime::spawn(async move {
+            let result = edit::upload_from_edit(
+                &client,
+                &remote_path,
+                &upload_path,
+                hash,
+                baseline,
+                Some(expected_remote_snapshot),
+                resume_key,
+                ctl_task,
+            )
+            .await;
+            let _ = tx.unbounded_send(Msg::EditUploaded {
+                id,
+                epoch,
+                stamp,
+                hash,
+                snapshot_path,
+                result,
+            });
+        }) {
+            Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
+            Err(_) => {
+                if let Some(s) = self.edits.find_by_id_mut(id)
+                    && s.epoch == epoch
+                {
+                    s.in_flight = false;
+                }
+            }
+        }
+    }
+
+    fn stop_all_edits(&mut self, cx: &mut Context<Self>) {
+        self.edit_watch = None;
+        self.edit_poll_busy = false;
+        self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        self.close_all_edit_conflict_dialogs(cx);
+        let stop = self.edits.stop_all();
+        if stop.old_session_dir.is_some() || !stop.upload_handles.is_empty() {
+            let old_dir = stop.old_session_dir.clone();
+            let root = stop.edit_tmp_root.clone();
+            let handles = stop.upload_handles;
+            if runtime::spawn(async move {
+                if !handles.is_empty() {
+                    let _ =
+                        tokio::time::timeout(SHUTDOWN_BOUND, futures::future::join_all(handles))
+                            .await;
+                }
+                if let Some(dir) = old_dir {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        edit::cleanup_session_dir(&dir, &root);
+                    })
+                    .await;
+                }
+            })
+            .is_err()
+                && let Some(dir) = stop.old_session_dir
+            {
+                let root = stop.edit_tmp_root;
+                cx.background_executor()
+                    .spawn(async move { edit::cleanup_session_dir(&dir, &root) })
+                    .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn active_edits_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sessions = self.edits.sessions();
+        if sessions.is_empty() {
+            return None;
+        }
+        let label = if sessions.len() == 1 {
+            format!("Editing locally: {}", sessions[0].display_name)
+        } else {
+            let names: Vec<&str> = sessions
+                .iter()
+                .take(3)
+                .map(|s| s.display_name.as_str())
+                .collect();
+            let suffix = if sessions.len() > 3 { ", ..." } else { "" };
+            format!(
+                "Editing {} files locally: {}{}",
+                sessions.len(),
+                names.join(", "),
+                suffix
+            )
+        };
+        Some(
+            div()
+                .id("files-active-edits")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .h(px(24.0))
+                .flex_none()
+                .bg(hsla(p.panel))
+                .border_t_1()
+                .border_color(hsla(p.border))
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                .child(self.small_button(
+                    "files-stop-editing",
+                    "Stop editing",
+                    true,
+                    p,
+                    cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                        this.stop_all_edits(cx);
+                        this.toast(
+                            ToastLevel::Info,
+                            "Stopped local editing and removed temporary files.".into(),
+                            cx,
+                        );
+                    }),
+                ))
+                .into_any_element(),
+        )
     }
 
     // ------------------------------------------------------------ transfers
@@ -1605,6 +2661,7 @@ impl FilesView {
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
                 self.panel_open = true;
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -1975,6 +3032,7 @@ impl FilesView {
                     self.dests.insert(new, d);
                 }
                 self.queue.forget(id);
+                self.sync_transfers_event(cx);
             }
             Err(e) => self.toast(
                 ToastLevel::Warning,
@@ -2193,7 +3251,10 @@ impl FilesView {
             if may_finish_history {
                 self.prune_finished_history();
             }
+            self.sync_transfers_event(cx);
             self.schedule_repaint(cx);
+        } else {
+            self.sync_transfers_event(cx);
         }
     }
 
@@ -2244,6 +3305,7 @@ impl FilesView {
             self.close_conflict_dialog(cx);
         }
         self.show_next_conflict(cx);
+        self.sync_transfers_event(cx);
         if outcome.changed {
             self.schedule_repaint(cx);
         }
@@ -2542,10 +3604,6 @@ impl FilesView {
             .focus_handle(cx)
             .is_focused(window);
         let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
-        if self.editing_path && !self.path_field.read(cx).focus_handle(cx).is_focused(window) {
-            self.editing_path = false;
-            self.reset_path_text(cx);
-        }
         let field: Option<AnyElement> = if self.editing_path {
             Some(self.path_field.clone().into_any_element())
         } else if filtering {
@@ -3068,6 +4126,57 @@ impl Render for FilesView {
             None
         };
 
+        let path_or_crumbs: AnyElement = if self.editing_path {
+            self.path_field.clone().into_any_element()
+        } else {
+            let hover = p.hover;
+            let mut bar = div()
+                .id("files-path-bar")
+                .min_h(px(26.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.input_bg))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .text_size(px(13.0))
+                .cursor_text()
+                .on_click(cx.listener(|this, _e: &ClickEvent, w, cx| {
+                    this.bar(BarAction::EditPath, w, cx);
+                }));
+            if self.cwd.is_empty() {
+                bar = bar.child(div().text_color(hsla(p.text_dim)).child("/"));
+            } else {
+                for (i, (text, raw)) in breadcrumbs(self.cwd.as_bytes()).into_iter().enumerate() {
+                    let target = RemotePath::new(raw);
+                    bar = bar.child(
+                        div()
+                            .id(("files-crumb", i))
+                            .cursor_pointer()
+                            .px(px(2.0))
+                            .rounded(px(2.0))
+                            .text_color(hsla(p.accent_fg))
+                            .hover(move |s| s.bg(hsla(hover)))
+                            .child(if i == 0 {
+                                "/".to_string()
+                            } else {
+                                format!("{text}/")
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.go(target.clone(), cx);
+                            })),
+                    );
+                }
+            }
+            bar.into_any_element()
+        };
+
         let nav = div()
             .flex()
             .flex_wrap()
@@ -3098,12 +4207,7 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
             ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .child(self.path_field.clone()),
-            );
+            .child(div().flex_1().min_w(px(140.0)).child(path_or_crumbs));
 
         let actions = div()
             .flex()
@@ -3173,37 +4277,6 @@ impl Render for FilesView {
                     cx.notify();
                 }),
             ));
-
-        // Breadcrumbs: each part goes to its folder (the real bytes, not the drawn text).
-        let mut crumbs = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .px(px(8.0))
-            .pb(px(2.0))
-            .flex_none()
-            .text_size(px(12.0));
-        for (i, (text, raw)) in breadcrumbs(self.cwd.as_bytes()).into_iter().enumerate() {
-            if !self.cwd.is_empty() {
-                let target = RemotePath::new(raw);
-                crumbs = crumbs.child(
-                    div()
-                        .id(("files-crumb", i))
-                        .cursor_pointer()
-                        .px(px(2.0))
-                        .text_color(hsla(p.accent_fg))
-                        .child(if i == 0 {
-                            "/".to_string()
-                        } else {
-                            format!("{text}/")
-                        })
-                        .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
-                            this.go(target.clone(), cx)
-                        })),
-                );
-            }
-        }
 
         let mut header = div()
             .flex()
@@ -3365,7 +4438,7 @@ impl Render for FilesView {
         let view = match head {
             // Docked: one path line; the buttons are the panel's shared toolbar.
             Some(head) => view.overflow_hidden().child(head),
-            None => view.child(nav).child(actions).child(crumbs).child(
+            None => view.child(nav).child(actions).child(
                 div()
                     .px(px(6.0))
                     .pb(px(3.0))
@@ -3373,32 +4446,69 @@ impl Render for FilesView {
                     .child(self.filter_field.clone()),
             ),
         };
-        view.child(header)
+        let mut view = view
+            .child(header)
             .child(body)
-            .child(self.status_line(picked, &p, cx))
-            .child(self.transfers_panel(&p, cx))
+            .child(self.status_line(picked, &p, cx));
+        if let Some(edits_bar) = self.active_edits_bar(&p, cx) {
+            view = view.child(edits_bar);
+        }
+        view.child(self.transfers_panel(&p, cx))
     }
 }
 
 impl Drop for FilesView {
     fn drop(&mut self) {
-        // The pane is gone. Transfers that are still running are cancelled and the engine removes
-        // their partial files on its own, with a bound; nothing waits here.
-        self.slot.close();
+        self.edit_watch = None;
+        self.edit_poll_busy = false;
+        self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        let stop = self.edits.stop_all();
+        // The pane is gone. Transfers and edit uploads that are still running are cancelled and
+        // cleaned up with a bound; nothing blocks the UI thread here.
         let failed = self.board.to_sweep();
-        if !self.shutting_down
+        let need_async = !self.shutting_down
             && (self.board.unfinished() > 0
                 || !failed.is_empty()
-                || self.board.rows.iter().any(|r| r.cleaning))
-        {
+                || self.board.rows.iter().any(|r| r.cleaning)
+                || !stop.upload_handles.is_empty()
+                || stop.old_session_dir.is_some());
+        if need_async {
             for id in failed {
                 let _ = self.queue.requeue(id);
             }
             let q = self.queue.clone();
-            let _ = runtime::spawn(async move {
+            let slot = self.slot.clone();
+            let old_dir = stop.old_session_dir.clone();
+            let root = stop.edit_tmp_root.clone();
+            if runtime::spawn(async move {
+                if !stop.upload_handles.is_empty() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        futures::future::join_all(stop.upload_handles),
+                    )
+                    .await;
+                }
+                if let Some(dir) = old_dir {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        edit::cleanup_session_dir(&dir, &root);
+                    })
+                    .await;
+                }
+                slot.close();
                 let _ = q.shutdown(Duration::from_secs(10)).await;
-            });
+            })
+            .is_err()
+            {
+                if let Some(dir) = stop.old_session_dir {
+                    edit::cleanup_session_dir(&dir, &stop.edit_tmp_root);
+                }
+                self.slot.close();
+            }
         } else {
+            if let Some(dir) = stop.old_session_dir {
+                edit::cleanup_session_dir(&dir, &stop.edit_tmp_root);
+            }
+            self.slot.close();
             self.queue.cancel_all();
         }
     }
@@ -3450,14 +4560,15 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 mod focus_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
 
     /// Every field the Files view can hold the keyboard in is listed in `handles` (see the same
     /// test of the local browser).
     #[gpui::test]
     fn the_remote_browser_lists_every_focusable_child(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
-        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
         cx.update(|_, cx| {
             let v = view.read(cx);
             let listed = v.handles(cx);
@@ -3471,7 +4582,8 @@ mod focus_tests {
     #[gpui::test]
     fn stale_drag_epoch_or_missing_anchor_resolves_empty(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
-        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
         view.update(cx, |v, _| {
             v.cwd = RemotePath::from("/dir-a");
             v.nav_epoch = 1;
@@ -3518,6 +4630,453 @@ mod focus_tests {
             let stale = v.resolve_drag(b"old.txt", FileType::File, view.downgrade(), 1);
             assert!(stale.items.is_empty());
             assert!(stale.label.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn active_edits_are_cleaned_up_on_stop_and_disconnect(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        let local_path = cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/notes.txt");
+                let (id, epoch, lp, _cancel) =
+                    v.edits.begin_download(&remote, b"notes.txt").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"hello").unwrap();
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "notes.txt".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(5),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"hello"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    edit::stamp_of(&lp),
+                    edit::sha256_bytes(b"hello"),
+                ));
+                v.start_edit_watch(cx);
+                assert!(!v.edits.is_empty());
+                assert!(v.edit_watch.is_some());
+                assert!(lp.exists());
+                assert!(matches!(
+                    v.close_decision(),
+                    CloseDecision::Ask { edits: 1, .. }
+                ));
+                // Disconnecting cleans up temp files and stops the poll timer.
+                v.set_link(Link::Down("lost".into()), cx);
+                assert!(v.edits.is_empty());
+                assert!(v.edit_watch.is_none());
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+                lp
+            })
+        });
+        cx.run_until_parked();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while local_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !local_path.exists(),
+            "temp file must be removed on disconnect"
+        );
+    }
+
+    struct FilesKeyHost {
+        view: Entity<FilesView>,
+        propagated: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for FilesKeyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let propagated = self.propagated.clone();
+            div()
+                .size_full()
+                .on_key_down(move |_ev, _w, _cx| {
+                    propagated.set(propagated.get() + 1);
+                })
+                .child(self.view.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_keys_outside_afl_do_not_navigate_delete_or_type_to_find(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let propagated = Rc::new(std::cell::Cell::new(0));
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let prop_in = propagated.clone();
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, cx| {
+            let view = cx.new(|cx| FilesView::new("host".into(), queue, false, cx));
+            FilesKeyHost {
+                view,
+                propagated: prop_in,
+            }
+        });
+        cx.simulate_resize(size(px(800.0), px(500.0)));
+        let view = host.read_with(cx, |h, _| h.view.clone());
+        let events_in = events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_v, ev, _| match ev {
+                FilesEvent::App(_) => events_in.borrow_mut().push("app".into()),
+                FilesEvent::Leave => events_in.borrow_mut().push("leave".into()),
+                FilesEvent::Menu(_) => events_in.borrow_mut().push("menu".into()),
+                FilesEvent::TitleChanged | FilesEvent::Attention | FilesEvent::TransfersChanged => {
+                }
+            })
+            .detach();
+            view.update(cx, |v, _cx| {
+                v.cwd = RemotePath::from("/parent/child");
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![
+                        FileEntry::new(b"alpha.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"charlie.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"kilo.txt".to_vec(), FileType::File, None, None, None),
+                    ],
+                );
+                v.listing.finish(gn, 0);
+                v.sel.move_to(0, false, &v.listing);
+                v.focus.focus(window);
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        for (key, key_char) in [
+            ("k", Some("k")),
+            ("c", Some("c")),
+            ("backspace", None),
+            ("delete", None),
+            ("down", None),
+        ] {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::command(),
+                    key: key.into(),
+                    key_char: key_char.map(Into::into),
+                },
+                is_held: false,
+            });
+            cx.run_until_parked();
+        }
+
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.find.is_active(Instant::now()),
+                "Cmd+K / Cmd+C must not trigger type-to-find"
+            );
+            assert_eq!(
+                v.sel.cursor_row(&v.listing),
+                Some(0),
+                "Cmd+Down / Cmd+K / Cmd+C must not move cursor"
+            );
+            assert_eq!(
+                v.cwd,
+                RemotePath::from("/parent/child"),
+                "Cmd+Backspace must not navigate up"
+            );
+            assert!(v.pending_cwd.is_none());
+        });
+        assert!(
+            events.borrow().is_empty(),
+            "Cmd+Delete must not open delete prompt: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            propagated.get(),
+            5,
+            "unhandled Cmd keys must propagate without stop_propagation"
+        );
+    }
+
+    #[gpui::test]
+    fn private_tabs_refuse_local_editing_with_clear_message(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, true, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.start_edit_selected(cx);
+            });
+        });
+        let guard = toasts.borrow();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].0, ToastLevel::Warning);
+        assert!(guard[0].1.contains("disabled in Private tabs"));
+    }
+
+    #[gpui::test]
+    fn failed_edit_upload_marks_stamp_handled_and_stops_retry_toast_loop(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+
+                // User saves v2 locally; upload fails.
+                let failed_stamp = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let snap = v.edits.next_snapshot_path(id);
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: failed_stamp,
+                        hash: edit::sha256_bytes(b"v2"),
+                        snapshot_path: snap,
+                        result: Err(SftpError::SessionClosed),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    v.edits.find_by_id_mut(id).unwrap().local_handled,
+                    Some(failed_stamp)
+                );
+
+                // Simulate 4 poll ticks seeing the same failed_stamp: zero retries!
+                for _ in 0..4 {
+                    let pe = v.edit_poll_epoch;
+                    v.on_edit_polled(pe, vec![(id, epoch, Some(failed_stamp))], cx);
+                    assert!(!v.edits.find_by_id_mut(id).unwrap().in_flight);
+                }
+            });
+        });
+        let guard = toasts.borrow();
+        assert_eq!(guard.len(), 1, "expected only 1 warning toast: {guard:?}");
+        assert_eq!(guard[0].0, ToastLevel::Warning);
+    }
+
+    #[gpui::test]
+    fn disconnect_closes_open_chmod_dialog(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        let closed: Rc<RefCell<Vec<gpui::EntityId>>> = Rc::new(Default::default());
+        let closed_sub = closed.clone();
+
+        let dialog_id = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::CloseDialogOf(eid)) = ev {
+                    closed_sub.borrow_mut().push(*eid);
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                let entry = FileEntry::new(
+                    b"a.sh".to_vec(),
+                    FileType::File,
+                    Some(10),
+                    Some(0),
+                    Some(0o100_644),
+                );
+                let gn = v.listing.begin(false);
+                v.listing.batch(gn, vec![entry]);
+                v.listing.promote(gn);
+                v.listing.finish(gn, 0);
+                v.sel.click(0, Mods::None, &v.listing);
+                v.show_chmod(cx);
+                let eid = v
+                    .chmod_dialog
+                    .as_ref()
+                    .expect("chmod dialog open")
+                    .0
+                    .entity_id();
+                v.set_link(Link::Connecting, cx);
+                assert!(v.chmod_dialog.is_none());
+                eid
+            })
+        });
+        assert!(closed.borrow().contains(&dialog_id));
+    }
+
+    #[gpui::test]
+    fn stale_remote_properties_symlink_target_is_dropped(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(Default::default());
+        let opened_sub = opened.clone();
+
+        let (stale_seq, current_seq) = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))) = ev {
+                    opened_sub.borrow_mut().push(spec.title.clone());
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.cwd = RemotePath::from("/srv");
+                let entry = FileEntry::new(
+                    b"ln".to_vec(),
+                    FileType::Symlink,
+                    Some(0),
+                    Some(0),
+                    Some(0o120_777),
+                );
+                let gn = v.listing.begin(false);
+                v.listing.batch(gn, vec![entry]);
+                v.listing.promote(gn);
+                v.listing.finish(gn, 0);
+                v.sel.click(0, Mods::None, &v.listing);
+                // First show_properties advances properties_seq; second advances it further.
+                v.show_properties(cx);
+                let stale_seq = v.properties_seq;
+                v.show_properties(cx);
+                let current_seq = v.properties_seq;
+                assert!(current_seq > stale_seq);
+                (stale_seq, current_seq)
+            })
+        });
+        cx.run_until_parked();
+        let base = opened.borrow().len();
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let folder = v.here();
+                let entry = v.listing.at(0).cloned().expect("listing entry");
+
+                // Stale seq response must be dropped.
+                v.on_msg(
+                    Msg::PropertiesLinkTarget {
+                        seq: stale_seq,
+                        folder: folder.clone(),
+                        entry: entry.clone(),
+                        path_text: "/srv/ln".into(),
+                        target: Ok(b"old-target".to_vec()),
+                    },
+                    cx,
+                );
+                // Current seq response opens the dialog.
+                v.on_msg(
+                    Msg::PropertiesLinkTarget {
+                        seq: current_seq,
+                        folder,
+                        entry,
+                        path_text: "/srv/ln".into(),
+                        target: Ok(b"new-target".to_vec()),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().len(), base + 1);
+    }
+
+    #[gpui::test]
+    fn standalone_edit_path_toggles_editing_and_focuses_path_field(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.editing_path);
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                assert!(v.path_field.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn standalone_editing_path_exits_on_blur_and_navigation(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+        cx.simulate_resize(gpui::size(px(800.0), px(400.0)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::Filter, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.editing_path,
+                "moving focus to filter_field must exit editing_path via on_blur"
+            );
+        });
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                v.go_up(cx);
+                assert!(!v.editing_path, "go_up must exit editing_path");
+                v.bar(BarAction::EditPath, window, cx);
+                assert!(v.editing_path);
+                v.set_link(Link::Connecting, cx);
+                assert!(!v.editing_path, "disconnect must exit editing_path");
+            });
         });
     }
 }

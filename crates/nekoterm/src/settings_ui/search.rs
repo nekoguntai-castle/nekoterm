@@ -40,9 +40,16 @@ const HIGHLIGHT: Duration = Duration::from_millis(1800);
 pub const ICON_ROOM: f32 = 28.0;
 pub const HINT_ROOM: f32 = 52.0;
 
-/// Is this the keystroke that jumps to the search field (Ctrl+F, no other modifier)?
+/// Is this the keystroke that jumps to the search field (Ctrl+F, or Cmd+F on macOS)?
 pub fn is_find_chord(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
-    key == "f" && ctrl && !alt && !shift && !platform
+    if key != "f" || alt || shift {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        ctrl ^ platform
+    } else {
+        ctrl && !platform
+    }
 }
 
 /// A search result that is not a registry setting: a row or page of Settings that has its own
@@ -102,6 +109,20 @@ pub const PAGE_HITS: &[PageHit] = &[
             "use global value",
         ],
         section: SettingsSection::Profiles,
+    },
+    PageHit {
+        key: "quick_commands",
+        title: "Quick commands",
+        description: "Saved text commands and snippets sent to the active terminal",
+        keywords: &[
+            "quick command",
+            "snippet",
+            "macro",
+            "command",
+            "text",
+            "paste",
+        ],
+        section: SettingsSection::QuickCommands,
     },
 ];
 
@@ -239,11 +260,15 @@ impl SettingsDialog {
         let l = &self.log_ui;
         let handles = [
             self.search.read(cx).focus_handle(cx),
+            self.locale_select.read(cx).focus_handle(cx),
             self.shell.read(cx).focus_handle(cx),
             self.shell_args.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
             self.export_path.read(cx).focus_handle(cx),
             self.sync_path.read(cx).focus_handle(cx),
+            self.ai_endpoint.read(cx).focus_handle(cx),
+            self.ai_model.read(cx).focus_handle(cx),
+            self.ai_key_input.read(cx).focus_handle(cx),
             l.directory.read(cx).focus_handle(cx),
             l.pattern.read(cx).focus_handle(cx),
             self.size.read(cx).focus_handle(cx),
@@ -251,12 +276,18 @@ impl SettingsDialog {
             self.hist_conn.read(cx).focus_handle(cx),
             self.hist_quick.read(cx).focus_handle(cx),
             self.auto_lock.read(cx).focus_handle(cx),
+            self.ssh_connect_timeout.read(cx).focus_handle(cx),
+            self.ssh_keepalive.read(cx).focus_handle(cx),
             l.rotate.read(cx).focus_handle(cx),
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
+            self.quick.search.read(cx).focus_handle(cx),
+            self.startup_layout.read(cx).focus_handle(cx),
             self.quick.name.read(cx).focus_handle(cx),
             self.quick.text.read(cx).focus_handle(cx),
             self.quick.description.read(cx).focus_handle(cx),
+            self.quick.folder_text.read(cx).focus_handle(cx),
+            self.quick.scope_select.read(cx).focus_handle(cx),
             self.pf.name.read(cx).focus_handle(cx),
             self.pf.font.read(cx).focus_handle(cx),
             self.pf.theme.read(cx).focus_handle(cx),
@@ -264,6 +295,7 @@ impl SettingsDialog {
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
             self.bg.path.read(cx).focus_handle(cx),
+            self.kb_filter.read(cx).focus_handle(cx),
         ];
         if handles.contains(&f) {
             return true;
@@ -439,11 +471,21 @@ impl SettingsDialog {
         let Some(info) = registry::find(key).filter(|i| i.is_resettable()) else {
             return;
         };
+        let prune_trust = key == nekoterm_store::toolbar::SETTING_KEY || key == "keybindings";
         let done = self.apply_now(
             Arc::new(move |s| {
                 info.reset(s);
+                if prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
             }),
-            move |s| info.reset(s),
+            move |s| {
+                let ok = info.reset(s);
+                if ok && prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
+                ok
+            },
             cx,
         );
         if done {
@@ -467,13 +509,25 @@ impl SettingsDialog {
             return; // nothing changed: nothing is written
         }
         let keys: Vec<&'static str> = plan.iter().map(|i| i.key).collect();
+        let prune_trust = keys
+            .iter()
+            .any(|k| *k == nekoterm_store::toolbar::SETTING_KEY || *k == "keybindings");
         let snap = self.snapshot.clone();
         let (plan2, snap2) = (plan.clone(), snap.clone());
         let done = self.apply_now(
             Arc::new(move |s| {
                 registry::restore(&plan, &snap, s);
+                if prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
             }),
-            move |s| registry::restore(&plan2, &snap2, s) == plan2.len(),
+            move |s| {
+                let ok = registry::restore(&plan2, &snap2, s) == plan2.len();
+                if ok && prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
+                ok
+            },
             cx,
         );
         if done {
@@ -533,6 +587,15 @@ impl SettingsDialog {
                     let v = f64::from(self.s.auto_lock_minutes);
                     self.auto_lock.update(cx, |n, cx| n.set_value(v, cx));
                 }
+                crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY => {
+                    let v = crate::connect::mapping::ssh_connect_timeout_secs(&self.s) as f64;
+                    self.ssh_connect_timeout
+                        .update(cx, |n, cx| n.set_value(v, cx));
+                }
+                crate::connect::mapping::SSH_KEEPALIVE_KEY => {
+                    let v = crate::connect::mapping::ssh_keepalive_secs(&self.s) as f64;
+                    self.ssh_keepalive.update(cx, |n, cx| n.set_value(v, cx));
+                }
                 "default_shell" => {
                     let t = self.s.default_shell.clone().unwrap_or_default();
                     self.shell.update(cx, |f, cx| f.set_text(&t, cx));
@@ -576,6 +639,43 @@ impl SettingsDialog {
                 }
                 nekoterm_store::env_label::SETTING_KEY => {
                     self.env_sync_from_settings(cx);
+                }
+                crate::i18n::SETTING_KEY => {
+                    let loc = crate::i18n::from_settings(&self.s).as_setting_str();
+                    self.locale_select
+                        .update(cx, |sel, cx| sel.set_selected(Some(loc), cx));
+                }
+                crate::ai_panel::AI_ENDPOINT_KEY => {
+                    let t = self
+                        .s
+                        .extra
+                        .get(crate::ai_panel::AI_ENDPOINT_KEY)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.ai_endpoint.update(cx, |f, cx| f.set_text(&t, cx));
+                    self.ai_endpoint_err = if t.trim().is_empty() {
+                        None
+                    } else {
+                        nekoterm_core::ai::validate_endpoint_url(&t)
+                            .err()
+                            .map(|e| e.to_string())
+                    };
+                }
+                crate::ai_panel::AI_MODEL_KEY => {
+                    let t = self
+                        .s
+                        .extra
+                        .get(crate::ai_panel::AI_MODEL_KEY)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
+                }
+                crate::layouts_ui::STARTUP_LAYOUT_ID_KEY => {
+                    let v = crate::layouts_ui::startup_layout_id(&self.s);
+                    self.startup_layout
+                        .update(cx, |sel, cx| sel.set_selected(v.as_deref(), cx));
                 }
                 _ => {}
             }
@@ -656,7 +756,11 @@ impl SettingsDialog {
                             .border_1()
                             .border_color(hsla(p.border))
                             .rounded(px(3.0))
-                            .child("Ctrl+F"),
+                            .child(if cfg!(target_os = "macos") {
+                                "Cmd+F"
+                            } else {
+                                "Ctrl+F"
+                            }),
                     ),
             );
         }
@@ -998,6 +1102,10 @@ mod tests {
         assert!(!is_find_chord("f", true, false, true, false));
         assert!(!is_find_chord("f", true, false, false, true));
         assert!(!is_find_chord("g", true, false, false, false));
+        assert_eq!(
+            is_find_chord("f", false, false, false, true),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -1033,11 +1141,33 @@ mod tests {
     }
 
     #[test]
-    fn every_page_hit_opens_the_profiles_section_and_keys_are_unique() {
+    fn search_finds_the_quick_commands_page() {
+        let keys =
+            |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };
+        assert!(keys("quick command").contains(&"quick_commands"));
+        assert!(keys("quick commands").contains(&"quick_commands"));
+        assert!(keys("snippet").contains(&"quick_commands"));
+        assert!(keys("snippets").contains(&"quick_commands"));
+        let hit = search_hits("snippet")
+            .into_iter()
+            .find(|h| h.key() == "quick_commands")
+            .expect("quick_commands hit");
+        assert_eq!(hit.section(), Some(SettingsSection::QuickCommands));
+    }
+
+    #[test]
+    fn every_page_hit_opens_a_known_section_and_keys_are_unique() {
         let mut seen = std::collections::HashSet::new();
         for h in PAGE_HITS {
-            assert_eq!(h.section, SettingsSection::Profiles);
-            assert_eq!(section_label(h.section), "Profiles");
+            assert!(
+                matches!(
+                    h.section,
+                    SettingsSection::Profiles | SettingsSection::QuickCommands
+                ),
+                "{:?}",
+                h.section
+            );
+            assert!(!section_label(h.section).is_empty(), "{}", h.key);
             assert!(seen.insert(h.key), "{}", h.key);
             assert!(
                 registry::find(h.key).is_none(),

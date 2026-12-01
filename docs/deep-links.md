@@ -1,4 +1,4 @@
-# Deep links: registering NekoTerm as the `ssh://` and `telnet://` handler
+# Deep links: registering NekoTerm as the `ssh://`, `telnet://`, `rdp://`, and `vnc://` handler
 
 What the application does with a link is described in [features/links-and-command-line.md](features/links-and-command-line.md). Registering the
 application with the operating system is packaging work and is not done in code. This page records what is needed.
@@ -47,11 +47,12 @@ is the single-instance channel (`single_instance/windows.rs`, unchanged).
 ```
 
 macOS does not pass a link as an argument: it sends an Apple Event (`kAEGetURL`) to the running application, or starts it
-and then sends it. The application must take the URL from that event (in gpui: the platform's open-URL callback) and
-feed it to the same code as the command line: `deep_link::parse_url`, then the confirmation. That is the code to add when
-macOS is built; the confirmation and the parsers do not change. The user chooses the default handler per scheme
-(there is no `xdg-mime`; the bundle only declares that it can).
+and then sends it. `main.rs` wires `Application::on_open_urls` through a bounded `OpenUrlBatch` channel into
+`Root::on_open_urls` (`root/external.rs`), which parses each URL with `deep_link::parse_url`, routes valid links
+through the same `ExternalQueue` and confirmation dialog (Cancel default, quiet-period gate, matching bookmark choice)
+as the command line, and surfaces warning toasts for refused or burst-dropped URLs without echoing untrusted text.
+The user chooses the default handler per scheme (there is no `xdg-mime`; the bundle only declares that it can).
 
 ## Not covered yet
 
-`sftp://`, `rdp://`, `vnc://`; opening a local shell in a directory; running a command from the command line.
+`sftp://`; opening a local shell in a directory; running a command from the command line.

@@ -40,6 +40,8 @@ pub struct CellView {
     /// variation selectors): `zw_len` chars starting at `zw_start` in the row's pool.
     pub zw_start: u32,
     pub zw_len: u8,
+    /// 1-based index into `RowView::links` when this cell carries an OSC 8 hyperlink; 0 = none.
+    pub link: u16,
 }
 
 impl CellView {
@@ -52,6 +54,7 @@ impl CellView {
             bg,
             zw_start: 0,
             zw_len: 0,
+            link: 0,
         }
     }
 
@@ -115,13 +118,16 @@ fn is_blank(c: &CellView) -> bool {
 /// Merge adjacent cells with the same style into segments. Blank cells never
 /// start or end a segment but may sit inside one, so "a b" in one colour is one
 /// segment; wide and narrow glyphs never share a segment because the shaper
-/// positions every glyph of a segment at a fixed advance. A cell that carries
-/// zero-width characters is a segment of its own, shaped naturally; when such a
-/// cell ends in a ZWJ the following cells join it (emoji ZWJ sequences).
-/// `pool` holds the zero-width characters the cells refer to.
+/// positions every glyph of a segment at a fixed advance, and ASCII vs non-ASCII
+/// cells stay separate so programming ligatures on ASCII never mix with
+/// grid-locked non-ASCII glyphs (such as box-drawing borders). A cell that
+/// carries zero-width characters is a segment of its own, shaped naturally;
+/// when such a cell ends in a ZWJ the following cells join it (emoji ZWJ
+/// sequences). `pool` holds the zero-width characters the cells refer to.
 pub fn text_segments(row: &[CellView], pool: &[char]) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     let mut cur: Option<Segment> = None;
+    let mut cur_ascii = false;
     let mut pending_blanks = 0usize;
     // A sequence being extended because the previous cell ended in a ZWJ.
     let mut zwj_open = false;
@@ -163,9 +169,10 @@ pub fn text_segments(row: &[CellView], pool: &[char]) -> Vec<Segment> {
             }
             continue;
         }
-        let joins = cur
-            .as_ref()
-            .is_some_and(|s| s.style == cell.style && s.glyph_cols == cell.width);
+        let cell_ascii = cell.ch.is_ascii();
+        let joins = cur.as_ref().is_some_and(|s| {
+            s.style == cell.style && s.glyph_cols == cell.width && cur_ascii == cell_ascii
+        });
         if joins {
             if let Some(s) = cur.as_mut() {
                 for _ in 0..pending_blanks {
@@ -177,6 +184,7 @@ pub fn text_segments(row: &[CellView], pool: &[char]) -> Vec<Segment> {
             if let Some(s) = cur.take() {
                 out.push(s);
             }
+            cur_ascii = cell_ascii;
             cur = Some(Segment {
                 col,
                 glyph_cols: cell.width,
@@ -396,5 +404,20 @@ mod tests {
             CellView::new(' ', 1, s, BLUE),
         ];
         assert_eq!(bg_spans(&r, BG).len(), 2);
+    }
+
+    #[test]
+    fn ascii_and_non_ascii_split_at_segment_boundaries() {
+        let s = style(FG);
+        let segs = text_segments(&row("│ a != b │", s), &[]);
+        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!((segs[0].col, segs[0].text.as_str()), (0, "│"));
+        assert_eq!((segs[1].col, segs[1].text.as_str()), (2, "a != b"));
+        assert_eq!((segs[2].col, segs[2].text.as_str()), (9, "│"));
+
+        // Non-ASCII borders separated only by spaces stay in one non-ASCII segment.
+        let box_segs = text_segments(&row("│   │", s), &[]);
+        assert_eq!(box_segs.len(), 1);
+        assert_eq!((box_segs[0].col, box_segs[0].text.as_str()), (0, "│   │"));
     }
 }

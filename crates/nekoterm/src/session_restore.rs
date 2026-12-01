@@ -1,0 +1,863 @@
+//! Opt-in "Restore last session on start" (`session-restore.json`, Decision D3).
+//!
+//! Privacy & safety rules:
+//! * Private tabs/panes, Files (SFTP) panes, and "What's new" tabs are NEVER written.
+//! * Passwords, secrets, and live terminal scrollback are NEVER written.
+//! * Titles come only from the bookmark label, sanitized destination, or user-given tab name —
+//!   never from untrusted live terminal titles (OSC 0/2).
+//! * Restored local shell panes start fresh in their validated CWD; remote panes return as
+//!   "Reconnect" placeholders (`NoticeView`) so NekoTerm never opens surprise connections or
+//!   password prompts at launch.
+//! * Files are written atomically with owner-only permissions (`private_file` + `restrict_file`)
+//!   and read with strict size, tab, depth, and pane bounds; corrupt or oversized files are
+//!   ignored cleanly without breaking startup.
+
+use crate::layouts_ui::StartupRestoreMode;
+use crate::ui::panes::{Axis, Layout, PaneId};
+use crate::update::restore::{TabKind, TabRecord};
+use nekoterm_core::update::text;
+use nekoterm_store::layouts::{LayoutAxis, SavedLayout, is_safe_local_cwd};
+use nekoterm_store::util::{
+    has_control_chars, is_unsafe_id_char, strip_password_from_userinfo, valid_id,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub const FILE: &str = "session-restore.json";
+pub const FORMAT: u32 = 1;
+pub const MAX_TABS: usize = 30;
+pub const MAX_PANES_PER_TAB: usize = 32;
+pub const MAX_DEPTH: usize = 12;
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+const TITLE_MAX: usize = 120;
+const QUICK_MAX: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RestoredPaneKind {
+    Local {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Bookmark {
+        id: String,
+        #[serde(default)]
+        label: String,
+    },
+    Quick {
+        text: String,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoredChild {
+    pub node: RestoredNode,
+    pub ratio: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "node", rename_all = "snake_case")]
+pub enum RestoredNode {
+    Leaf(RestoredPaneKind),
+    Split {
+        axis: LayoutAxis,
+        children: Vec<RestoredChild>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoredTab {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub tree: RestoredNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub format: u32,
+    #[serde(default)]
+    pub active: usize,
+    pub tabs: Vec<RestoredTab>,
+}
+
+/// What a live pane supplies for session snapshot capture.
+#[derive(Debug, Clone)]
+pub enum SessionLeafSource {
+    Private,
+    Files,
+    WhatsNew,
+    Local { cwd: Option<String> },
+    Bookmark { id: String, label: String },
+    Quick { text: String, label: String },
+    Reconnect(TabRecord),
+}
+
+fn clean_cwd(cwd: Option<String>) -> Option<String> {
+    let s = cwd?;
+    let t = s.trim();
+    if !is_safe_local_cwd(t) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn clean_quick_text(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.chars().count() > QUICK_MAX
+        || has_control_chars(t)
+        || strip_password_from_userinfo(t) != t
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
+    match kind {
+        RestoredPaneKind::Local { cwd } => Some(RestoredPaneKind::Local {
+            cwd: clean_cwd(cwd),
+        }),
+        RestoredPaneKind::Bookmark { id, label } => {
+            if !valid_id(&id) {
+                return None;
+            }
+            Some(RestoredPaneKind::Bookmark {
+                id,
+                label: text::title(&label, TITLE_MAX),
+            })
+        }
+        RestoredPaneKind::Quick { text: q, label } => {
+            let text = clean_quick_text(&q)?;
+            Some(RestoredPaneKind::Quick {
+                text,
+                label: text::title(&label, TITLE_MAX),
+            })
+        }
+    }
+}
+
+fn normalize_and_clean_node(
+    node: RestoredNode,
+    depth: usize,
+    count: &mut usize,
+) -> Option<RestoredNode> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match node {
+        RestoredNode::Leaf(kind) => {
+            if *count >= MAX_PANES_PER_TAB {
+                return None;
+            }
+            let cleaned = clean_pane_kind(kind)?;
+            *count += 1;
+            Some(RestoredNode::Leaf(cleaned))
+        }
+        RestoredNode::Split { axis, children } => {
+            let mut flat = Vec::with_capacity(children.len());
+            for c in children {
+                let ratio = if c.ratio.is_finite() && c.ratio > 0.0 {
+                    c.ratio
+                } else {
+                    0.01
+                };
+                let Some(child_node) = normalize_and_clean_node(c.node, depth + 1, count) else {
+                    continue;
+                };
+                match child_node {
+                    RestoredNode::Split {
+                        axis: ca,
+                        children: inner,
+                    } if ca == axis && !inner.is_empty() => {
+                        let total: f32 = inner.iter().map(|ic| ic.ratio).sum();
+                        for ic in inner {
+                            flat.push(RestoredChild {
+                                node: ic.node,
+                                ratio: if total > 0.0 {
+                                    ratio * ic.ratio / total
+                                } else {
+                                    ratio
+                                },
+                            });
+                        }
+                    }
+                    other => flat.push(RestoredChild { node: other, ratio }),
+                }
+            }
+            if flat.is_empty() {
+                return None;
+            }
+            let sum: f32 = flat.iter().map(|c| c.ratio).sum();
+            if sum.is_finite() && sum > 0.0 {
+                for c in flat.iter_mut() {
+                    c.ratio /= sum;
+                }
+            }
+            if flat.len() == 1 {
+                Some(flat.remove(0).node)
+            } else {
+                Some(RestoredNode::Split {
+                    axis,
+                    children: flat,
+                })
+            }
+        }
+    }
+}
+
+fn first_kept_pane_title(node: &RestoredNode) -> String {
+    match node {
+        RestoredNode::Leaf(kind) => match kind {
+            RestoredPaneKind::Local { .. } => "Local".to_string(),
+            RestoredPaneKind::Bookmark { label, .. } => {
+                if label.trim().is_empty() {
+                    "Saved connection".to_string()
+                } else {
+                    label.clone()
+                }
+            }
+            RestoredPaneKind::Quick { label, text } => {
+                if !label.trim().is_empty() {
+                    label.clone()
+                } else if !text.trim().is_empty() {
+                    text.clone()
+                } else {
+                    "Quick connect".to_string()
+                }
+            }
+        },
+        RestoredNode::Split { children, .. } => children
+            .first()
+            .map(|c| first_kept_pane_title(&c.node))
+            .unwrap_or_else(|| "Local".to_string()),
+    }
+}
+
+/// Capture one live tab into a `RestoredTab`, returning `None` if every pane in the tab is
+/// private, a Files pane, or a What's new notice.
+pub fn capture_tab(
+    layout: &Layout,
+    tab_title: &str,
+    tab_name: Option<&str>,
+    source_of: &dyn Fn(PaneId) -> SessionLeafSource,
+) -> Option<RestoredTab> {
+    fn walk(
+        layout: &Layout,
+        source_of: &dyn Fn(PaneId) -> SessionLeafSource,
+        saw_private: &mut bool,
+    ) -> Option<RestoredNode> {
+        match layout {
+            Layout::Leaf(id) => match source_of(*id) {
+                SessionLeafSource::Private => {
+                    *saw_private = true;
+                    None
+                }
+                SessionLeafSource::Files | SessionLeafSource::WhatsNew => None,
+                SessionLeafSource::Local { cwd } => {
+                    Some(RestoredNode::Leaf(RestoredPaneKind::Local {
+                        cwd: clean_cwd(cwd),
+                    }))
+                }
+                SessionLeafSource::Bookmark { id, label } => valid_id(&id).then(|| {
+                    RestoredNode::Leaf(RestoredPaneKind::Bookmark {
+                        id,
+                        label: text::title(&label, TITLE_MAX),
+                    })
+                }),
+                SessionLeafSource::Quick { text: q, label } => clean_quick_text(&q).map(|text| {
+                    RestoredNode::Leaf(RestoredPaneKind::Quick {
+                        text,
+                        label: text::title(&label, TITLE_MAX),
+                    })
+                }),
+                SessionLeafSource::Reconnect(rec) => match rec.kind {
+                    TabKind::Local => {
+                        Some(RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }))
+                    }
+                    TabKind::Bookmark { id } => valid_id(&id).then(|| {
+                        RestoredNode::Leaf(RestoredPaneKind::Bookmark {
+                            id,
+                            label: text::title(&rec.title, TITLE_MAX),
+                        })
+                    }),
+                    TabKind::Quick { text: q } => clean_quick_text(&q).map(|text| {
+                        RestoredNode::Leaf(RestoredPaneKind::Quick {
+                            text,
+                            label: text::title(&rec.title, TITLE_MAX),
+                        })
+                    }),
+                },
+            },
+            Layout::Split { axis, children } => {
+                let axis = match axis {
+                    Axis::Horizontal => LayoutAxis::Horizontal,
+                    Axis::Vertical => LayoutAxis::Vertical,
+                };
+                let kept: Vec<RestoredChild> = children
+                    .iter()
+                    .filter_map(|(c, r)| {
+                        walk(c, source_of, saw_private)
+                            .map(|node| RestoredChild { node, ratio: *r })
+                    })
+                    .collect();
+                match kept.len() {
+                    0 => None,
+                    1 => Some(kept.into_iter().next()?.node),
+                    _ => Some(RestoredNode::Split {
+                        axis,
+                        children: kept,
+                    }),
+                }
+            }
+        }
+    }
+
+    let mut saw_private = false;
+    let raw = walk(layout, source_of, &mut saw_private)?;
+    let mut count = 0;
+    let tree = normalize_and_clean_node(raw, 1, &mut count)?;
+    let name = tab_name
+        .and_then(crate::tab_label::clean_name)
+        .filter(|n| !n.chars().any(is_unsafe_id_char));
+    // Never leak a Private origin pane's `tab.title` (e.g. `secret@internal.corp`) into the
+    // snapshot if any pane in the tab was Private; derive title only from kept non-private panes.
+    let title_src = if saw_private {
+        first_kept_pane_title(&tree)
+    } else {
+        tab_title.to_string()
+    };
+    Some(RestoredTab {
+        title: text::title(&title_src, TITLE_MAX),
+        name,
+        tree,
+    })
+}
+
+impl SessionSnapshot {
+    pub fn build(tabs: Vec<RestoredTab>, active: usize) -> Self {
+        let tabs: Vec<RestoredTab> = tabs.into_iter().take(MAX_TABS).collect();
+        let active = if tabs.is_empty() {
+            0
+        } else {
+            active.min(tabs.len() - 1)
+        };
+        SessionSnapshot {
+            format: FORMAT,
+            active,
+            tabs,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// Parse and sanitize a `session-restore.json` byte slice. Returns `None` on oversized,
+/// malformed, or unusable files.
+pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    let raw: SessionSnapshot = serde_json::from_slice(bytes).ok()?;
+    if raw.format != FORMAT {
+        return None;
+    }
+    let mut tabs = Vec::new();
+    for t in raw.tabs.into_iter().take(MAX_TABS) {
+        let mut count = 0;
+        let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count) else {
+            continue;
+        };
+        let name = t
+            .name
+            .as_deref()
+            .and_then(crate::tab_label::clean_name)
+            .filter(|n| !n.chars().any(is_unsafe_id_char));
+        tabs.push(RestoredTab {
+            title: text::title(&t.title, TITLE_MAX),
+            name,
+            tree,
+        });
+    }
+    if tabs.is_empty() {
+        return None;
+    }
+    let active = raw.active.min(tabs.len() - 1);
+    Some(SessionSnapshot {
+        format: FORMAT,
+        active,
+        tabs,
+    })
+}
+
+/// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
+/// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
+/// touching the filesystem for unsafe paths.
+pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
+    let s = raw?.trim();
+    if !is_safe_local_cwd(s) {
+        return None;
+    }
+    #[cfg(unix)]
+    if !s.starts_with('/') {
+        return None;
+    }
+    #[cfg(windows)]
+    if !nekoterm_store::layouts::is_windows_drive_abs(s) {
+        return None;
+    }
+    let p = Path::new(s);
+    p.is_dir().then(|| p.to_path_buf())
+}
+
+/// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
+pub fn instantiate_restored(node: &RestoredNode) -> (Layout, Vec<(PaneId, RestoredPaneKind)>) {
+    fn walk(node: &RestoredNode, leaves: &mut Vec<(PaneId, RestoredPaneKind)>) -> Layout {
+        match node {
+            RestoredNode::Leaf(kind) => {
+                let id = PaneId::alloc();
+                leaves.push((id, kind.clone()));
+                Layout::Leaf(id)
+            }
+            RestoredNode::Split { axis, children } => {
+                let a = match axis {
+                    LayoutAxis::Horizontal => Axis::Horizontal,
+                    LayoutAxis::Vertical => Axis::Vertical,
+                };
+                let kids = children
+                    .iter()
+                    .map(|c| (walk(&c.node, leaves), c.ratio))
+                    .collect();
+                Layout::Split {
+                    axis: a,
+                    children: kids,
+                }
+            }
+        }
+    }
+    let mut leaves = Vec::new();
+    let mut layout = walk(node, &mut leaves);
+    layout.normalize();
+    (layout, leaves)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SAVE_GEN: AtomicU64 = AtomicU64::new(1);
+static FILE_GEN_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn gen_lock() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    FILE_GEN_LOCK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn next_save_gen() -> u64 {
+    SAVE_GEN.fetch_add(1, Ordering::SeqCst)
+}
+
+fn write_locked(dir: &Path, snap: &SessionSnapshot) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    nekoterm_core::platform::private_file(&mut opts);
+    let res = (|| {
+        let mut f = opts.open(&tmp)?;
+        nekoterm_core::platform::restrict_file(&tmp)?;
+        f.write_all(&snap.to_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(FILE))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn remove_locked(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Atomically write `session-restore.json` with owner-only permissions.
+#[cfg(test)]
+pub fn write(dir: &Path, snap: &SessionSnapshot) -> std::io::Result<()> {
+    sync_file(dir, Some(snap))
+}
+
+pub fn remove_gen(dir: &Path, save_gen: u64) {
+    let mut guard = gen_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get(dir).is_some_and(|&last| save_gen <= last) {
+        return;
+    }
+    guard.insert(dir.to_path_buf(), save_gen);
+    let _ = remove_locked(dir);
+}
+
+pub fn sync_file_gen(
+    dir: &Path,
+    snap: Option<&SessionSnapshot>,
+    save_gen: u64,
+) -> std::io::Result<()> {
+    let mut guard = gen_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get(dir).is_some_and(|&last| save_gen <= last) {
+        return Ok(());
+    }
+    guard.insert(dir.to_path_buf(), save_gen);
+    match snap {
+        Some(s) if !s.tabs.is_empty() => write_locked(dir, s),
+        _ => remove_locked(dir),
+    }
+}
+
+#[cfg(test)]
+pub fn sync_file(dir: &Path, snap: Option<&SessionSnapshot>) -> std::io::Result<()> {
+    sync_file_gen(dir, snap, next_save_gen())
+}
+
+pub fn read(dir: &Path) -> Option<SessionSnapshot> {
+    let path = dir.join(FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse(&buf)
+}
+
+/// What startup should open after CLI requests and the one-time update restore have run.
+#[derive(Debug, PartialEq)]
+pub enum StartupAction {
+    /// CLI args or `update-restore.json` already populated tabs (or temporary profile).
+    AlreadyHandled,
+    /// Open one fresh default local shell.
+    DefaultLocal,
+    /// Restore tabs from `session-restore.json`.
+    RestoreSession(SessionSnapshot),
+    /// Open the configured startup layout.
+    OpenLayout(SavedLayout),
+}
+
+pub fn decide_startup(
+    cli_asked: bool,
+    update_restored: bool,
+    temporary: bool,
+    mode: StartupRestoreMode,
+    session_snap: Option<SessionSnapshot>,
+    startup_layout: Option<SavedLayout>,
+) -> StartupAction {
+    if cli_asked || update_restored || temporary {
+        return StartupAction::AlreadyHandled;
+    }
+    match mode {
+        StartupRestoreMode::Off => StartupAction::DefaultLocal,
+        StartupRestoreMode::LastSession => match session_snap {
+            Some(s) if !s.tabs.is_empty() => StartupAction::RestoreSession(s),
+            _ => StartupAction::DefaultLocal,
+        },
+        StartupRestoreMode::Layout => match startup_layout {
+            Some(l) if l.tree.validate().is_ok() => StartupAction::OpenLayout(l),
+            _ => StartupAction::DefaultLocal,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::layouts::{LayoutNode, PaneTemplate};
+
+    #[test]
+    fn private_files_and_whats_new_panes_are_never_captured() {
+        let p_local = PaneId::alloc();
+        let p_priv = PaneId::alloc();
+        let p_files = PaneId::alloc();
+        let p_wn = PaneId::alloc();
+        let p_ssh = PaneId::alloc();
+
+        // Tab with only Private + Files -> None.
+        let priv_only = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![(Layout::Leaf(p_priv), 0.5), (Layout::Leaf(p_files), 0.5)],
+        };
+        assert!(
+            capture_tab(&priv_only, "priv", None, &|id| {
+                if id == p_priv {
+                    SessionLeafSource::Private
+                } else {
+                    SessionLeafSource::Files
+                }
+            })
+            .is_none()
+        );
+
+        // Mixed tab -> keeps only Local + SshQuick, collapses inner split.
+        let mixed = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(p_local), 0.4),
+                (
+                    Layout::Split {
+                        axis: Axis::Vertical,
+                        children: vec![
+                            (Layout::Leaf(p_priv), 0.3),
+                            (Layout::Leaf(p_wn), 0.2),
+                            (Layout::Leaf(p_ssh), 0.5),
+                        ],
+                    },
+                    0.6,
+                ),
+            ],
+        };
+        let tab = capture_tab(&mixed, "work", Some("ops"), &|id| {
+            if id == p_local {
+                SessionLeafSource::Local {
+                    cwd: Some("/tmp".into()),
+                }
+            } else if id == p_priv {
+                SessionLeafSource::Private
+            } else if id == p_wn {
+                SessionLeafSource::WhatsNew
+            } else {
+                SessionLeafSource::Quick {
+                    text: "deploy@web.example:2222".into(),
+                    label: "deploy@web.example".into(),
+                }
+            }
+        })
+        .expect("non-private panes kept");
+        assert_eq!(tab.name.as_deref(), Some("ops"));
+        let RestoredNode::Split { axis, children } = &tab.tree else {
+            panic!("expected split");
+        };
+        assert_eq!(*axis, LayoutAxis::Horizontal);
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            &children[0].node,
+            RestoredNode::Leaf(RestoredPaneKind::Local { cwd: Some(d) }) if d == "/tmp"
+        ));
+        assert!(matches!(
+            &children[1].node,
+            RestoredNode::Leaf(RestoredPaneKind::Quick { text, .. }) if text == "deploy@web.example:2222"
+        ));
+    }
+
+    #[test]
+    fn corrupt_oversized_and_password_bearing_files_are_ignored() {
+        assert!(parse(b"").is_none());
+        assert!(parse(b"not json").is_none());
+        assert!(parse(br#"{"format":99,"tabs":[]}"#).is_none());
+        let big = vec![b' '; MAX_FILE_BYTES as usize + 1];
+        assert!(parse(&big).is_none());
+
+        // Password in Quick text is dropped on parse.
+        let bad_snap = SessionSnapshot::build(
+            vec![RestoredTab {
+                title: "bad".into(),
+                name: None,
+                tree: RestoredNode::Leaf(RestoredPaneKind::Quick {
+                    text: "bob:hunter2@host.example".into(),
+                    label: "host".into(),
+                }),
+            }],
+            0,
+        );
+        assert!(parse(&bad_snap.to_bytes()).is_none());
+    }
+
+    #[test]
+    fn round_trip_respects_tab_and_pane_caps_and_write_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs: Vec<RestoredTab> = (0..MAX_TABS + 5)
+            .map(|i| RestoredTab {
+                title: format!("tab-{i}"),
+                name: None,
+                tree: RestoredNode::Leaf(RestoredPaneKind::Bookmark {
+                    id: format!("b{i}"),
+                    label: format!("server-{i}"),
+                }),
+            })
+            .collect();
+        let snap = SessionSnapshot::build(tabs, 999);
+        assert_eq!(snap.tabs.len(), MAX_TABS);
+        assert_eq!(snap.active, MAX_TABS - 1);
+
+        write(dir.path(), &snap).unwrap();
+        let got = read(dir.path()).expect("readable");
+        assert_eq!(got, snap);
+
+        // Sync None removes it.
+        sync_file(dir.path(), None).unwrap();
+        assert!(!dir.path().join(FILE).exists());
+        assert!(read(dir.path()).is_none());
+    }
+
+    #[test]
+    fn update_restore_takes_precedence_over_startup_restore_and_missing_layout_falls_back() {
+        let snap = SessionSnapshot::build(
+            vec![RestoredTab {
+                title: "t".into(),
+                name: None,
+                tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+            }],
+            0,
+        );
+        let layout = SavedLayout {
+            id: "l1".into(),
+            name: "work".into(),
+            tree: LayoutNode::Leaf(PaneTemplate::local(None, None)),
+            updated_at: 1,
+            reviewed: true,
+        };
+
+        // Update restore ran -> startup restore does NOT run over it.
+        assert_eq!(
+            decide_startup(
+                false,
+                true,
+                false,
+                StartupRestoreMode::LastSession,
+                Some(snap.clone()),
+                Some(layout.clone())
+            ),
+            StartupAction::AlreadyHandled
+        );
+
+        // Off -> DefaultLocal even if session snapshot exists.
+        assert_eq!(
+            decide_startup(
+                false,
+                false,
+                false,
+                StartupRestoreMode::Off,
+                Some(snap.clone()),
+                None
+            ),
+            StartupAction::DefaultLocal
+        );
+
+        // LastSession -> RestoreSession.
+        assert_eq!(
+            decide_startup(
+                false,
+                false,
+                false,
+                StartupRestoreMode::LastSession,
+                Some(snap),
+                None
+            ),
+            StartupAction::RestoreSession(SessionSnapshot::build(
+                vec![RestoredTab {
+                    title: "t".into(),
+                    name: None,
+                    tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+                }],
+                0
+            ))
+        );
+
+        // Layout deleted -> falls back cleanly to DefaultLocal.
+        assert_eq!(
+            decide_startup(false, false, false, StartupRestoreMode::Layout, None, None),
+            StartupAction::DefaultLocal
+        );
+
+        // Valid layout -> OpenLayout.
+        assert_eq!(
+            decide_startup(
+                false,
+                false,
+                false,
+                StartupRestoreMode::Layout,
+                None,
+                Some(layout.clone())
+            ),
+            StartupAction::OpenLayout(layout)
+        );
+    }
+
+    #[test]
+    fn validated_cwd_checks_directory_existence_and_rejects_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().to_string_lossy().into_owned();
+        assert_eq!(validated_cwd(Some(&s)), Some(dir.path().to_path_buf()));
+        assert_eq!(validated_cwd(Some("/nonexistent/nekoterm/path/xyz")), None);
+        assert_eq!(validated_cwd(Some("/tmp\nrm")), None);
+        assert_eq!(validated_cwd(None), None);
+        for bad in [
+            r"\\attacker\share",
+            "//attacker/share",
+            r"\\?\UNC\server\share",
+            r"\\.\pipe\foo",
+            "../etc",
+            "relative/dir",
+        ] {
+            assert_eq!(validated_cwd(Some(bad)), None, "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_tab_with_private_origin_does_not_leak_tab_title() {
+        let p_priv = PaneId::alloc();
+        let p_local = PaneId::alloc();
+        let layout = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![(Layout::Leaf(p_priv), 0.5), (Layout::Leaf(p_local), 0.5)],
+        };
+        let tab = capture_tab(&layout, "secret@internal.corp", None, &|id| {
+            if id == p_priv {
+                SessionLeafSource::Private
+            } else {
+                SessionLeafSource::Local {
+                    cwd: Some("/tmp".into()),
+                }
+            }
+        })
+        .expect("local pane kept");
+        assert!(
+            !tab.title.contains("secret@internal.corp"),
+            "private origin title leaked: {:?}",
+            tab.title
+        );
+        assert_eq!(tab.title, "Local");
+    }
+
+    #[test]
+    fn stale_generation_sync_after_remove_does_not_resurrect_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = SessionSnapshot::build(
+            vec![RestoredTab {
+                title: "t".into(),
+                name: None,
+                tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+            }],
+            0,
+        );
+        let g1 = next_save_gen();
+        let g2 = next_save_gen();
+        // Higher generation remove lands first, then stale lower generation sync runs.
+        remove_gen(dir.path(), g2);
+        sync_file_gen(dir.path(), Some(&snap), g1).unwrap();
+        assert!(!dir.path().join(FILE).exists());
+        assert!(read(dir.path()).is_none());
+    }
+}

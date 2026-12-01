@@ -74,7 +74,9 @@
 //! their default chord when a stored binding would leave them without a working one; the other
 //! binding is the one reported.
 
+use crate::ui::arrange::ArrangeMode;
 use crate::ui::broadcast::Scope as BroadcastScope;
+use crate::ui::floating::SnapZone;
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -83,6 +85,12 @@ use std::sync::OnceLock;
 pub const MAX_BINDINGS: usize = 512;
 /// Longest stored key that is parsed (a bookmark id of 128 characters percent-encoded fits).
 pub const MAX_KEY_LEN: usize = 2048;
+/// Longest serialized action text accepted by [`parse`] (e.g. a 4 KB `send_text` toolbar button).
+pub const MAX_ACTION_LEN: usize = 16 * 1024;
+/// Longest text in `Action::SendText`, in bytes.
+pub const MAX_SEND_TEXT_BYTES: usize = 4096;
+/// Most lines in `Action::SendText`.
+pub const MAX_SEND_TEXT_LINES: usize = 200;
 /// Longest stored chord that is parsed.
 pub const MAX_VALUE_LEN: usize = 64;
 /// Problems listed one by one; further ones are only counted.
@@ -111,6 +119,11 @@ pub enum FontChange {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
+    /// Open a new OS window.
+    NewWindow,
+    /// Move the active tab into a new OS window.
+    MoveTabToNewWindow,
+    NewTabWithShell,
     CloseTab,
     CycleTab {
         direction: TabDirection,
@@ -122,6 +135,7 @@ pub enum Action {
     },
     QuickConnect,
     ToggleSidebar,
+    ToggleQuickCommands,
     FocusSidebar,
     FocusSearch,
     NewBookmark,
@@ -133,12 +147,16 @@ pub enum Action {
     },
     ImportExport,
     SyncNow,
+    ImportSshConfig,
     Secrets,
+    ManageKnownHosts,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
     CancelKeychainWait,
     Themes,
     Reconnect,
+    /// Disconnect/detach this SSH pane's pooled entry and reconnect on a fresh SSH transport.
+    ReconnectFresh,
     ToggleLogging,
     OpenLogFolder,
     /// Serial and telnet tabs: what the status bar offers with the mouse, for the keyboard.
@@ -173,13 +191,23 @@ pub enum Action {
     },
     /// Name the shown tab (an empty name gives it back its automatic label).
     RenameTab,
+    /// Save the active tab's split layout and panes as a reusable named layout.
+    SaveLayout,
+    /// Open a saved workspace layout in a new tab.
+    OpenLayout {
+        id: String,
+    },
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Manage live SSH port forwards (-L/-R/-D) on the active SSH session.
+    PortForwards,
     /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
     FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
+    /// Detach the active pane from a multi-pane tab into a brand-new tab.
+    DetachPane,
     /// Move the keyboard to another pane of the tab.
     FocusPane {
         target: FocusTarget,
@@ -191,6 +219,16 @@ pub enum Action {
     },
     /// Show the active pane alone at the tab's full size, or bring the others back.
     ToggleZoom,
+    /// Detach the active pane into the floating layer, or dock it back into the tiled tree.
+    ToggleFloatPane,
+    /// Arrange all panes in the active tab with a one-shot layout command.
+    Arrange {
+        mode: ArrangeMode,
+    },
+    /// Snap the active pane to an in-window region (floating it first if tiled).
+    SnapPane {
+        zone: SnapZone,
+    },
     /// Start or stop broadcast typing to the panes of the shown tab or of every tab (the same
     /// scope while on stops it; the other scope switches).
     ToggleBroadcast {
@@ -214,6 +252,15 @@ pub enum Action {
     RunQuickCommand {
         id: String,
     },
+    /// Send literal text to the active pane (through the paste path; marked `external`).
+    SendText {
+        text: String,
+        enter: bool,
+    },
+    /// Enter toolbar customize mode.
+    CustomizeToolbar,
+    /// Show or hide the global toolbar.
+    ToggleToolbar,
     /// Look for a newer release now and say what was found (the automatic check stays quiet).
     CheckForUpdates,
     /// Open Settings on the Profiles page.
@@ -224,9 +271,29 @@ pub enum Action {
     ShowShortcuts,
     /// Show the About dialog: version, build, update channel and the last check.
     ShowAbout,
+    /// Start or stop asciinema `.cast` recording for the active pane.
+    ToggleAsciinemaRecord,
+    /// Export the active terminal buffer snapshot as an asciinema `.cast` v2 file.
+    ExportAsciinema,
+    /// Manage keyword highlight & trigger rules.
+    ManageTriggers,
+    /// Generate an SSH keypair and optionally install it on the active SSH host.
+    GenerateSshKey,
+    /// Discover and attach to local Docker containers and Kubernetes pods.
+    Containers,
+    /// Show or hide the right-side AI assistant drawer.
+    ToggleAiAssistant,
+    /// Show or hide the right-side widgets drawer.
+    ToggleWidgets,
+    /// Open the MCP server manager dialog.
+    ManageMcpServers,
+    /// Open the in-pane file sender for XMODEM / YMODEM / ZMODEM (manual start).
+    InbandSendFile,
+    /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
+    InbandReceiveFile,
 }
 
-/// What an argument may hold. (Free text is not here: no action takes any yet.)
+/// What an argument may hold.
 #[derive(Clone, Copy, Debug)]
 pub enum ArgType {
     /// One of these words.
@@ -236,6 +303,8 @@ pub enum ArgType {
     /// An id of a saved item (a bookmark or a quick command): 1..=128 characters, no control, format or bidi characters. Whether the
     /// bookmark exists is checked when the action runs.
     BookmarkId,
+    /// Bounded literal text payload (non-empty after trim, no control characters except `\n` and `\t`).
+    Text { max_bytes: usize, max_lines: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -268,13 +337,64 @@ pub struct KindInfo {
     pub external: bool,
 }
 
-/// Ctrl+Shift+Q on Linux and Windows (plain Ctrl+Q is the terminal's XON / quoted-insert key, which
-/// the shell and its programs need). On macOS the shortcut is Cmd+Q, which the root handles itself
-/// (chords here have no platform key), so no chord is listed.
 #[cfg(not(target_os = "macos"))]
-const QUIT_DEFAULTS: &[&str] = &["ctrl-shift-q"];
+mod os_defaults {
+    pub const NEW_TAB: &[&str] = &["ctrl-shift-t"];
+    pub const CLOSE_TAB: &[&str] = &["ctrl-shift-w"];
+    pub const SETTINGS: &[&str] = &["ctrl-,"];
+    pub const COMMAND_PALETTE: &[&str] = &["ctrl-shift-p"];
+    pub const FONT_INCREASE: &[&str] = &["ctrl-=", "ctrl-shift-=", "ctrl-+"];
+    pub const FONT_DECREASE: &[&str] = &["ctrl--"];
+    pub const FONT_RESET: &[&str] = &["ctrl-0"];
+    /// Ctrl+Shift+Q on Linux and Windows (plain Ctrl+Q is the terminal's XON / quoted-insert key,
+    /// which the shell and its programs need).
+    pub const QUIT: &[&str] = &["ctrl-shift-q"];
+    pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-h"];
+    /// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
+    /// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
+    pub const SWITCH_TAB: [&[&str]; 9] = [
+        &["ctrl-alt-1"],
+        &["ctrl-alt-2"],
+        &["ctrl-alt-3"],
+        &["ctrl-alt-4"],
+        &["ctrl-alt-5"],
+        &["ctrl-alt-6"],
+        &["ctrl-alt-7"],
+        &["ctrl-alt-8"],
+        &["ctrl-alt-9"],
+    ];
+}
+
 #[cfg(target_os = "macos")]
-const QUIT_DEFAULTS: &[&str] = &[];
+mod os_defaults {
+    pub const NEW_TAB: &[&str] = &["cmd-t", "ctrl-shift-t"];
+    pub const CLOSE_TAB: &[&str] = &["cmd-w", "ctrl-shift-w"];
+    pub const SETTINGS: &[&str] = &["cmd-,", "ctrl-,"];
+    pub const COMMAND_PALETTE: &[&str] = &["cmd-shift-p", "ctrl-shift-p"];
+    pub const FONT_INCREASE: &[&str] = &[
+        "cmd-=",
+        "cmd-shift-=",
+        "cmd-+",
+        "ctrl-=",
+        "ctrl-shift-=",
+        "ctrl-+",
+    ];
+    pub const FONT_DECREASE: &[&str] = &["cmd--", "ctrl--"];
+    pub const FONT_RESET: &[&str] = &["cmd-0", "ctrl-0"];
+    pub const QUIT: &[&str] = &["cmd-q"];
+    pub const FIND_IN_TERMINAL: &[&str] = &["cmd-f", "ctrl-shift-h"];
+    pub const SWITCH_TAB: [&[&str]; 9] = [
+        &["cmd-1", "ctrl-alt-1"],
+        &["cmd-2", "ctrl-alt-2"],
+        &["cmd-3", "ctrl-alt-3"],
+        &["cmd-4", "ctrl-alt-4"],
+        &["cmd-5", "ctrl-alt-5"],
+        &["cmd-6", "ctrl-alt-6"],
+        &["cmd-7", "ctrl-alt-7"],
+        &["cmd-8", "ctrl-alt-8"],
+        &["cmd-9", "ctrl-alt-9"],
+    ];
+}
 
 const fn plain(
     id: &'static str,
@@ -291,24 +411,11 @@ const fn plain(
     }
 }
 
-/// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
-/// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
-const SWITCH_DEFAULTS: [&[&str]; 9] = [
-    &["ctrl-alt-1"],
-    &["ctrl-alt-2"],
-    &["ctrl-alt-3"],
-    &["ctrl-alt-4"],
-    &["ctrl-alt-5"],
-    &["ctrl-alt-6"],
-    &["ctrl-alt-7"],
-    &["ctrl-alt-8"],
-    &["ctrl-alt-9"],
-];
-
 /// Registry order is the order of the palette and the keybindings list.
 pub const KINDS: &[KindInfo] = &[
-    plain("new_tab", "New local tab", &["ctrl-shift-t"]),
-    plain("close_tab", "Close tab", &["ctrl-shift-w"]),
+    plain("new_tab", "New local tab", os_defaults::NEW_TAB),
+    plain("new_tab_with_shell", "New tab with shell...", &[]),
+    plain("close_tab", "Close tab", os_defaults::CLOSE_TAB),
     KindInfo {
         id: "cycle_tab",
         title: "Cycle tabs {direction}",
@@ -364,10 +471,15 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "quick_connect",
-        "Quick connect (SSH, telnet, serial)",
+        "Quick connect (SSH, telnet, serial, RDP, VNC)",
         &["ctrl-shift-n"],
     ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
+    plain(
+        "toggle_quick_commands",
+        "Toggle quick commands",
+        &["ctrl-shift-f8"],
+    ),
     plain(
         "focus_sidebar",
         "Focus the bookmark list",
@@ -376,8 +488,12 @@ pub const KINDS: &[KindInfo] = &[
     plain("focus_search", "Search bookmarks", &["ctrl-shift-f"]),
     plain("new_bookmark", "New bookmark", &["ctrl-shift-o"]),
     plain("new_group", "New group", &["ctrl-shift-f6"]),
-    plain("settings", "Settings", &["ctrl-,"]),
-    plain("command_palette", "Command palette", &["ctrl-shift-p"]),
+    plain("settings", "Settings", os_defaults::SETTINGS),
+    plain(
+        "command_palette",
+        "Command palette",
+        os_defaults::COMMAND_PALETTE,
+    ),
     KindInfo {
         id: "change_font_size",
         title: "Change font size ({change})",
@@ -393,25 +509,27 @@ pub const KINDS: &[KindInfo] = &[
                 id: "font_increase",
                 title: "Increase font size",
                 args: &[("change", "increase")],
-                defaults: &["ctrl-=", "ctrl-shift-=", "ctrl-+"],
+                defaults: os_defaults::FONT_INCREASE,
             },
             Preset {
                 id: "font_decrease",
                 title: "Decrease font size",
                 args: &[("change", "decrease")],
-                defaults: &["ctrl--"],
+                defaults: os_defaults::FONT_DECREASE,
             },
             Preset {
                 id: "font_reset",
                 title: "Reset font size",
                 args: &[("change", "reset")],
-                defaults: &["ctrl-0"],
+                defaults: os_defaults::FONT_RESET,
             },
         ],
     },
     plain("import_export", "Import / export", &[]),
     plain("sync_now", "Sync now", &[]),
+    plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
     plain("secrets", "Saved passwords", &[]),
+    plain("manage_known_hosts", "Manage known hosts", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
         "cancel_keychain_wait",
@@ -420,7 +538,25 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
+    plain(
+        "reconnect_fresh",
+        "Reconnect with a new SSH connection",
+        &[],
+    ),
     plain("rename_tab", "Rename tab", &[]),
+    plain("save_layout", "Save tab as layout", &[]),
+    KindInfo {
+        id: "open_layout",
+        title: "Open layout {id}",
+        args: &[ArgSpec {
+            name: "id",
+            ty: ArgType::BookmarkId,
+            default: None,
+        }],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
     plain(
         "files_arrangement",
         "Files: local and remote side by side or stacked",
@@ -436,7 +572,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("telnet_details", "Telnet: show negotiated options", &[]),
     plain("dismiss_notices", "Dismiss this tab's notices", &[]),
     plain("notice_history", "Show this tab's notice history", &[]),
-    plain("quit", "Quit NekoTerm", QUIT_DEFAULTS),
+    plain("quit", "Quit NekoTerm", os_defaults::QUIT),
     KindInfo {
         id: "switch_to_tab",
         title: "Switch to tab {index}",
@@ -528,7 +664,9 @@ pub const KINDS: &[KindInfo] = &[
     // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
+    plain("port_forwards", "Port forwards", &[]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
+    plain("detach_pane", "Detach pane to new tab", &[]),
     KindInfo {
         id: "focus_pane",
         title: "Focus pane {target}",
@@ -627,6 +765,167 @@ pub const KINDS: &[KindInfo] = &[
         "Zoom pane / show all panes",
         &["ctrl-shift-z"],
     ),
+    // Ctrl+Shift+F7: non-AltGr function key (avoids AltGr+F on European Windows layouts; F3-F6
+    // are used by broadcast and new_group).
+    plain(
+        "toggle_float_pane",
+        "Float / dock active pane",
+        &["ctrl-shift-f7"],
+    ),
+    KindInfo {
+        id: "arrange",
+        title: "Arrange panes: {mode}",
+        args: &[ArgSpec {
+            name: "mode",
+            ty: ArgType::Choice(&[
+                "even_columns",
+                "even_rows",
+                "grid",
+                "main_stack",
+                "cascade",
+                "tile",
+            ]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "arrange_columns",
+                title: "Arrange panes in even columns",
+                args: &[("mode", "even_columns")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_rows",
+                title: "Arrange panes in even rows",
+                args: &[("mode", "even_rows")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_grid",
+                title: "Arrange panes in a grid",
+                args: &[("mode", "grid")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_main_stack",
+                title: "Arrange panes as main + stack",
+                args: &[("mode", "main_stack")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_cascade",
+                title: "Cascade panes",
+                args: &[("mode", "cascade")],
+                defaults: &[],
+            },
+            Preset {
+                id: "arrange_tile",
+                title: "Tile all panes",
+                args: &[("mode", "tile")],
+                defaults: &[],
+            },
+        ],
+    },
+    KindInfo {
+        id: "snap_pane",
+        title: "Snap pane to {zone}",
+        args: &[ArgSpec {
+            name: "zone",
+            ty: ArgType::Choice(&[
+                "left_half",
+                "right_half",
+                "top_half",
+                "bottom_half",
+                "top_left",
+                "top_right",
+                "bottom_left",
+                "bottom_right",
+                "left_third",
+                "center_third",
+                "right_third",
+                "full",
+            ]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "snap_left_half",
+                title: "Snap pane to left half",
+                args: &[("zone", "left_half")],
+                defaults: &["ctrl-alt-left"],
+            },
+            Preset {
+                id: "snap_right_half",
+                title: "Snap pane to right half",
+                args: &[("zone", "right_half")],
+                defaults: &["ctrl-alt-right"],
+            },
+            Preset {
+                id: "snap_top_half",
+                title: "Snap pane to top half",
+                args: &[("zone", "top_half")],
+                defaults: &["ctrl-alt-up"],
+            },
+            Preset {
+                id: "snap_bottom_half",
+                title: "Snap pane to bottom half",
+                args: &[("zone", "bottom_half")],
+                defaults: &["ctrl-alt-down"],
+            },
+            Preset {
+                id: "snap_top_left",
+                title: "Snap pane to top-left quarter",
+                args: &[("zone", "top_left")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_top_right",
+                title: "Snap pane to top-right quarter",
+                args: &[("zone", "top_right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_bottom_left",
+                title: "Snap pane to bottom-left quarter",
+                args: &[("zone", "bottom_left")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_bottom_right",
+                title: "Snap pane to bottom-right quarter",
+                args: &[("zone", "bottom_right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_left_third",
+                title: "Snap pane to left third",
+                args: &[("zone", "left_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_center_third",
+                title: "Snap pane to center third",
+                args: &[("zone", "center_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_right_third",
+                title: "Snap pane to right third",
+                args: &[("zone", "right_third")],
+                defaults: &[],
+            },
+            Preset {
+                id: "snap_full",
+                title: "Snap pane to full tab",
+                args: &[("zone", "full")],
+                defaults: &[],
+            },
+        ],
+    },
     // Default chords (rc.4): Ctrl+Shift+F3 (this tab) and F4 (all tabs). Function keys with Ctrl+Shift:
     // no AltGr layout types a character with them (Ctrl+Alt+Shift+letter can be AltGr+Shift+letter), and
     // they are not pressed by a slip. The first run of such a chord asks (see `external` below:
@@ -684,7 +983,12 @@ pub const KINDS: &[KindInfo] = &[
     ),
     // Ctrl+Shift+H: Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and
     // its programs (readline, editors), so the terminal never takes it. Ctrl+Shift+H was free.
-    plain("find_in_terminal", "Find in terminal", &["ctrl-shift-h"]),
+    // On macOS Cmd+F is free and standard.
+    plain(
+        "find_in_terminal",
+        "Find in terminal",
+        os_defaults::FIND_IN_TERMINAL,
+    ),
     plain(
         "show_shell_integration",
         "Show shell integration setup",
@@ -705,6 +1009,33 @@ pub const KINDS: &[KindInfo] = &[
         presets: &[],
         external: true,
     },
+    // Sends literal text to a session, so it is `external`: a button or binding for it that did
+    // not come from this machine's local editor asks before its first run, showing the whole text.
+    // Not listed in the palette (open text + enter args).
+    KindInfo {
+        id: "send_text",
+        title: "Send text: {text}",
+        args: &[
+            ArgSpec {
+                name: "text",
+                ty: ArgType::Text {
+                    max_bytes: MAX_SEND_TEXT_BYTES,
+                    max_lines: MAX_SEND_TEXT_LINES,
+                },
+                default: None,
+            },
+            ArgSpec {
+                name: "enter",
+                ty: ArgType::Choice(&["false", "true"]),
+                default: Some("false"),
+            },
+        ],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
+    plain("customize_toolbar", "Customize toolbar...", &[]),
+    plain("toggle_toolbar", "Show or hide toolbar", &[]),
     plain("check_for_updates", "Check for updates", &[]),
     plain("open_profiles", "Open profiles", &[]),
     plain("report_problem", "Report a problem", &[]),
@@ -715,6 +1046,26 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-/", "ctrl-?"],
     ),
     plain("show_about", "About NekoTerm", &[]),
+    plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
+    plain("export_asciinema", "Export recording (.cast)...", &[]),
+    plain("manage_triggers", "Highlights & triggers...", &[]),
+    plain("generate_ssh_key", "Generate SSH key...", &[]),
+    plain("containers", "Containers (Docker / Kubernetes)...", &[]),
+    plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
+    plain("toggle_widgets", "Toggle widgets drawer", &[]),
+    plain("manage_mcp_servers", "Manage MCP servers", &[]),
+    plain("new_window", "New window", &["ctrl-alt-n"]),
+    plain("move_tab_to_new_window", "Move tab to new window", &[]),
+    plain(
+        "inband_send_file",
+        "Send file (XMODEM / YMODEM / ZMODEM)\u{2026}",
+        &[],
+    ),
+    plain(
+        "inband_receive_file",
+        "Receive file (XMODEM / YMODEM)\u{2026}",
+        &[],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -760,8 +1111,8 @@ pub enum KeyPress {
     IgnoreRepeat,
 }
 
-/// The modifiers of a press, as (control, alt, shift).
-pub type ModKeys = (bool, bool, bool);
+/// The modifiers of a press, as (control, alt, shift, platform).
+pub type ModKeys = (bool, bool, bool, bool);
 
 /// Finds the repeats of a held key. gpui reports `KeyDownEvent::is_held` only on Wayland: on X11 a
 /// held key arrives as a stream of ordinary presses (the releases the server generates between
@@ -819,9 +1170,34 @@ impl KeyRepeat {
     /// Some key went down. If it is not the held one, the hold is over.
     pub fn other_key(&mut self, key: &str) {
         if self.down.as_ref().is_some_and(|(k, _, _)| k != key) {
-            self.down = None;
-            self.released = None;
+            self.clear();
         }
+    }
+
+    /// Clear any held-key state (e.g. when the window loses focus and the release goes elsewhere).
+    pub fn clear(&mut self) {
+        self.down = None;
+        self.released = None;
+    }
+
+    /// Decide whether a press is a key repeat.
+    ///
+    /// On macOS, gpui sets `ev_is_held` accurately from `NSEvent::isARepeat`, and AppKit drops
+    /// `keyUp` while `Cmd` (`mods.3`) is held; using the X11 fallback timer there would swallow a
+    /// deliberate second `Cmd` press within [`Self::WINDOW`].
+    pub fn check_held(
+        &mut self,
+        key: &str,
+        mods: ModKeys,
+        now: std::time::Instant,
+        ev_is_held: bool,
+        use_os_flag_only: bool,
+    ) -> bool {
+        if use_os_flag_only || mods.3 {
+            self.clear();
+            return ev_is_held;
+        }
+        self.press(key, mods, now) || ev_is_held
     }
 }
 
@@ -840,6 +1216,28 @@ fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
 
 use nekoterm_store::util::is_unsafe_id_char;
 
+/// Normalise line breaks in free text sent to a terminal (`\r\n` and `\r` -> `\n`).
+pub fn normalize_send_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Check free text against size, line-count and control-character bounds.
+pub fn check_send_text(v: &str, max_bytes: usize, max_lines: usize) -> Result<(), String> {
+    if v.trim().is_empty() {
+        return Err("must not be empty".into());
+    }
+    if v.len() > max_bytes {
+        return Err(format!("must be at most {max_bytes} bytes"));
+    }
+    if v.split('\n').count() > max_lines {
+        return Err(format!("must be at most {max_lines} lines"));
+    }
+    if v.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err("cannot contain control characters except tabs and line breaks".into());
+    }
+    Ok(())
+}
+
 fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
     match spec.ty {
         ArgType::Choice(words) if words.contains(&v) => Ok(()),
@@ -857,6 +1255,10 @@ fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
         ArgType::BookmarkId => {
             Err("must be 1 to 128 characters without control or hidden characters".into())
         }
+        ArgType::Text {
+            max_bytes,
+            max_lines,
+        } => check_send_text(v, max_bytes, max_lines),
     }
 }
 
@@ -890,6 +1292,29 @@ const FONT_CHANGES: &[(&str, FontChange)] = &[
     ("increase", FontChange::Increase),
     ("decrease", FontChange::Decrease),
     ("reset", FontChange::Reset),
+];
+const BOOLEANS: &[(&str, bool)] = &[("false", false), ("true", true)];
+const ARRANGE_MODES: &[(&str, ArrangeMode)] = &[
+    ("even_columns", ArrangeMode::EvenColumns),
+    ("even_rows", ArrangeMode::EvenRows),
+    ("grid", ArrangeMode::Grid),
+    ("main_stack", ArrangeMode::MainStack),
+    ("cascade", ArrangeMode::Cascade),
+    ("tile", ArrangeMode::Tile),
+];
+const SNAP_ZONES: &[(&str, SnapZone)] = &[
+    ("left_half", SnapZone::LeftHalf),
+    ("right_half", SnapZone::RightHalf),
+    ("top_half", SnapZone::TopHalf),
+    ("bottom_half", SnapZone::BottomHalf),
+    ("top_left", SnapZone::TopLeft),
+    ("top_right", SnapZone::TopRight),
+    ("bottom_left", SnapZone::BottomLeft),
+    ("bottom_right", SnapZone::BottomRight),
+    ("left_third", SnapZone::LeftThird),
+    ("center_third", SnapZone::CenterThird),
+    ("right_third", SnapZone::RightThird),
+    ("full", SnapZone::Full),
 ];
 
 /// The word for a value. A value missing from its table gives a word no schema accepts, so the
@@ -947,6 +1372,9 @@ impl Action {
     fn parts(&self) -> (&'static str, Vec<(&'static str, String)>) {
         match self {
             Action::NewTab => ("new_tab", vec![]),
+            Action::NewWindow => ("new_window", vec![]),
+            Action::MoveTabToNewWindow => ("move_tab_to_new_window", vec![]),
+            Action::NewTabWithShell => ("new_tab_with_shell", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
@@ -958,6 +1386,7 @@ impl Action {
             ),
             Action::QuickConnect => ("quick_connect", vec![]),
             Action::ToggleSidebar => ("toggle_sidebar", vec![]),
+            Action::ToggleQuickCommands => ("toggle_quick_commands", vec![]),
             Action::FocusSidebar => ("focus_sidebar", vec![]),
             Action::FocusSearch => ("focus_search", vec![]),
             Action::NewBookmark => ("new_bookmark", vec![]),
@@ -970,11 +1399,14 @@ impl Action {
             ),
             Action::ImportExport => ("import_export", vec![]),
             Action::SyncNow => ("sync_now", vec![]),
+            Action::ImportSshConfig => ("import_ssh_config", vec![]),
             Action::Secrets => ("secrets", vec![]),
+            Action::ManageKnownHosts => ("manage_known_hosts", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
             Action::Themes => ("themes", vec![]),
             Action::Reconnect => ("reconnect", vec![]),
+            Action::ReconnectFresh => ("reconnect_fresh", vec![]),
             Action::ToggleLogging => ("toggle_logging", vec![]),
             Action::OpenLogFolder => ("open_log_folder", vec![]),
             Action::SerialToggleDtr => ("serial_toggle_dtr", vec![]),
@@ -997,9 +1429,13 @@ impl Action {
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
             ),
             Action::RenameTab => ("rename_tab", vec![]),
+            Action::SaveLayout => ("save_layout", vec![]),
+            Action::OpenLayout { id } => ("open_layout", vec![("id", id.clone())]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
+            Action::DetachPane => ("detach_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
                 vec![("target", word_of(FOCUS_TARGETS, *target))],
@@ -1012,6 +1448,9 @@ impl Action {
                 ],
             ),
             Action::ToggleZoom => ("toggle_zoom", vec![]),
+            Action::ToggleFloatPane => ("toggle_float_pane", vec![]),
+            Action::Arrange { mode } => ("arrange", vec![("mode", word_of(ARRANGE_MODES, *mode))]),
+            Action::SnapPane { zone } => ("snap_pane", vec![("zone", word_of(SNAP_ZONES, *zone))]),
             Action::ToggleBroadcast { scope } => (
                 "toggle_broadcast",
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
@@ -1023,11 +1462,27 @@ impl Action {
             Action::FindInTerminal => ("find_in_terminal", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
+            Action::SendText { text, enter } => (
+                "send_text",
+                vec![("text", text.clone()), ("enter", word_of(BOOLEANS, *enter))],
+            ),
+            Action::CustomizeToolbar => ("customize_toolbar", vec![]),
+            Action::ToggleToolbar => ("toggle_toolbar", vec![]),
             Action::CheckForUpdates => ("check_for_updates", vec![]),
             Action::OpenProfiles => ("open_profiles", vec![]),
             Action::ReportProblem => ("report_problem", vec![]),
             Action::ShowShortcuts => ("show_shortcuts", vec![]),
             Action::ShowAbout => ("show_about", vec![]),
+            Action::ToggleAsciinemaRecord => ("toggle_asciinema_record", vec![]),
+            Action::ExportAsciinema => ("export_asciinema", vec![]),
+            Action::ManageTriggers => ("manage_triggers", vec![]),
+            Action::GenerateSshKey => ("generate_ssh_key", vec![]),
+            Action::Containers => ("containers", vec![]),
+            Action::ToggleAiAssistant => ("toggle_ai_assistant", vec![]),
+            Action::ToggleWidgets => ("toggle_widgets", vec![]),
+            Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
+            Action::InbandSendFile => ("inband_send_file", vec![]),
+            Action::InbandReceiveFile => ("inband_receive_file", vec![]),
         }
     }
 
@@ -1044,10 +1499,19 @@ impl Action {
     fn once_per_press(&self) -> bool {
         matches!(
             self,
-            Action::SplitPane { .. }
+            Action::NewWindow
+                | Action::MoveTabToNewWindow
+                | Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::RenameTab
+                | Action::CustomizeToolbar
+                | Action::ToggleToolbar
+                | Action::ToggleAsciinemaRecord
+                | Action::ExportAsciinema
+                | Action::SaveLayout
+                | Action::PortForwards
         )
     }
 
@@ -1086,6 +1550,14 @@ impl Action {
         }
     }
 
+    /// The saved layout this action opens, for the kind that opens one.
+    pub fn layout_id(&self) -> Option<&str> {
+        match self {
+            Action::OpenLayout { id } => Some(id),
+            _ => None,
+        }
+    }
+
     fn preset(&self) -> Option<&'static Preset> {
         let (k, args) = self.parts();
         kind_by_id(k)?.presets.iter().find(|p| {
@@ -1119,6 +1591,9 @@ impl Action {
 
     /// Human title: the preset's, or the kind's template with the arguments filled in.
     pub fn title(&self) -> String {
+        if let Action::SendText { text, .. } = self {
+            return format!("Send text: {}", crate::ui::display::display_text(text, 40));
+        }
         if let Some(p) = self.preset() {
             return p.title.to_string();
         }
@@ -1129,7 +1604,7 @@ impl Action {
     /// Default chords (only argument-free kinds and presets have any).
     pub fn defaults(&self) -> &'static [&'static str] {
         if let Action::SwitchToTab { index } = self {
-            return SWITCH_DEFAULTS
+            return os_defaults::SWITCH_TAB
                 .get(usize::from(*index).wrapping_sub(1))
                 .copied()
                 .unwrap_or(&[]);
@@ -1242,7 +1717,7 @@ pub fn parse(text: &str) -> Result<Action, ParseError> {
     if text.is_empty() {
         return Err(ParseError::Empty);
     }
-    if text.len() > MAX_KEY_LEN {
+    if text.len() > MAX_ACTION_LEN {
         return Err(ParseError::Syntax("the text is too long"));
     }
     let (id, rest) = match text.split_once(':') {
@@ -1319,6 +1794,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
     };
     let action = match kind.id {
         "new_tab" => Action::NewTab,
+        "new_window" => Action::NewWindow,
+        "move_tab_to_new_window" => Action::MoveTabToNewWindow,
+        "new_tab_with_shell" => Action::NewTabWithShell,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
@@ -1328,6 +1806,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "quick_connect" => Action::QuickConnect,
         "toggle_sidebar" => Action::ToggleSidebar,
+        "toggle_quick_commands" => Action::ToggleQuickCommands,
         "focus_sidebar" => Action::FocusSidebar,
         "focus_search" => Action::FocusSearch,
         "new_bookmark" => Action::NewBookmark,
@@ -1339,11 +1818,14 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "import_export" => Action::ImportExport,
         "sync_now" => Action::SyncNow,
+        "import_ssh_config" => Action::ImportSshConfig,
         "secrets" => Action::Secrets,
+        "manage_known_hosts" => Action::ManageKnownHosts,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
         "themes" => Action::Themes,
         "reconnect" => Action::Reconnect,
+        "reconnect_fresh" => Action::ReconnectFresh,
         "toggle_logging" => Action::ToggleLogging,
         "open_log_folder" => Action::OpenLogFolder,
         "serial_toggle_dtr" => Action::SerialToggleDtr,
@@ -1371,9 +1853,15 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
         "rename_tab" => Action::RenameTab,
+        "save_layout" => Action::SaveLayout,
+        "open_layout" => Action::OpenLayout {
+            id: get("id")?.to_string(),
+        },
         "open_files" => Action::OpenFiles,
+        "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
+        "detach_pane" => Action::DetachPane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
         },
@@ -1385,6 +1873,13 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             })?,
         },
         "toggle_zoom" => Action::ToggleZoom,
+        "toggle_float_pane" => Action::ToggleFloatPane,
+        "arrange" => Action::Arrange {
+            mode: value_of(ARRANGE_MODES, "mode", get("mode")?)?,
+        },
+        "snap_pane" => Action::SnapPane {
+            zone: value_of(SNAP_ZONES, "zone", get("zone")?)?,
+        },
         "toggle_broadcast" => Action::ToggleBroadcast {
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
@@ -1397,11 +1892,27 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
         },
+        "send_text" => Action::SendText {
+            text: get("text")?.to_string(),
+            enter: value_of(BOOLEANS, "enter", get("enter")?)?,
+        },
+        "customize_toolbar" => Action::CustomizeToolbar,
+        "toggle_toolbar" => Action::ToggleToolbar,
         "check_for_updates" => Action::CheckForUpdates,
         "open_profiles" => Action::OpenProfiles,
         "report_problem" => Action::ReportProblem,
         "show_shortcuts" => Action::ShowShortcuts,
         "show_about" => Action::ShowAbout,
+        "toggle_asciinema_record" => Action::ToggleAsciinemaRecord,
+        "export_asciinema" => Action::ExportAsciinema,
+        "manage_triggers" => Action::ManageTriggers,
+        "generate_ssh_key" => Action::GenerateSshKey,
+        "containers" => Action::Containers,
+        "toggle_ai_assistant" => Action::ToggleAiAssistant,
+        "toggle_widgets" => Action::ToggleWidgets,
+        "manage_mcp_servers" => Action::ManageMcpServers,
+        "inband_send_file" => Action::InbandSendFile,
+        "inband_receive_file" => Action::InbandReceiveFile,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -1452,7 +1963,17 @@ pub struct Chord {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub platform: bool,
     pub key: String,
+}
+
+/// Display name for the platform modifier (`Cmd` on macOS, `Super` elsewhere).
+pub fn platform_modifier_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Super"
+    }
 }
 
 impl Chord {
@@ -1465,6 +1986,7 @@ impl Chord {
             ctrl: false,
             alt: false,
             shift: false,
+            platform: false,
             key: String::new(),
         };
         // The key may itself be "-" ("ctrl--"), so split from the left on known modifiers only.
@@ -1479,6 +2001,12 @@ impl Chord {
             } else if let Some(r) = rest.strip_prefix("shift-") {
                 c.shift = true;
                 rest = r;
+            } else if let Some(r) = rest
+                .strip_prefix("cmd-")
+                .or_else(|| rest.strip_prefix("super-"))
+            {
+                c.platform = true;
+                rest = r;
             } else {
                 break;
             }
@@ -1490,12 +2018,19 @@ impl Chord {
         Some(c)
     }
 
-    /// From a key press. `key` is gpui's key name.
+    /// From a key press without the platform modifier. `key` is gpui's key name.
+    #[cfg(test)]
     pub fn from_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Chord {
+        Self::from_modifiers(key, ctrl, alt, shift, false)
+    }
+
+    /// From a key press with all modifiers (`platform` is Cmd on macOS, Super/Win elsewhere).
+    pub fn from_modifiers(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> Chord {
         Chord {
             ctrl,
             alt,
             shift,
+            platform,
             key: key.to_lowercase(),
         }
     }
@@ -1508,13 +2043,16 @@ impl Chord {
         if self.alt {
             s += "alt-";
         }
+        if self.platform {
+            s += "cmd-";
+        }
         if self.shift {
             s += "shift-";
         }
         s + &self.key
     }
 
-    /// Display form, `Ctrl+Shift+T`.
+    /// Display form, `Ctrl+Shift+T` (or `Cmd+Q` on macOS).
     pub fn pretty(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.ctrl {
@@ -1522,6 +2060,9 @@ impl Chord {
         }
         if self.alt {
             parts.push("Alt".into());
+        }
+        if self.platform {
+            parts.push(platform_modifier_label().into());
         }
         if self.shift {
             parts.push("Shift".into());
@@ -1572,8 +2113,8 @@ pub enum BindError {
 pub const ESSENTIAL: &[Action] = &[Action::Settings, Action::CommandPalette];
 
 /// Actions that keep their default chord when a stored binding would leave them without a
-/// working one (a conflict disables both bindings). Those without a default chord (the vault lock,
-/// quit on macOS) have nothing to keep.
+/// working one (a conflict disables both bindings). Those without a default chord (the vault lock)
+/// have nothing to keep.
 pub const PROTECTED: &[Action] = &[
     Action::Settings,
     Action::CommandPalette,
@@ -1581,14 +2122,19 @@ pub const PROTECTED: &[Action] = &[
     Action::LockVault,
 ];
 
-/// Chords that copy and paste in the terminal. (The macOS Cmd+C / Cmd+V have no chord here: a
-/// chord carries no platform key, so they cannot be stored or shadowed.)
+/// Chords that copy, paste, or select all in the terminal.
 pub fn shadows_clipboard(c: &Chord) -> Option<&'static str> {
-    match (c.ctrl, c.alt, c.shift, c.key.as_str()) {
-        (true, false, true, "c" | "v") => Some(
+    #[cfg(target_os = "macos")]
+    if !c.ctrl && !c.alt && !c.shift && c.platform && matches!(c.key.as_str(), "c" | "v" | "a") {
+        return Some(
+            "it would take over Cmd+C / Cmd+V / Cmd+A, which copy, paste and select all in the terminal",
+        );
+    }
+    match (c.ctrl, c.alt, c.shift, c.platform, c.key.as_str()) {
+        (true, false, true, false, "c" | "v") => Some(
             "it would take over Ctrl+Shift+C / Ctrl+Shift+V, which copy and paste in the terminal",
         ),
-        (true, false, false, "insert") | (false, false, true, "insert") => Some(
+        (true, false, false, false, "insert") | (false, false, true, false, "insert") => Some(
             "it would take over Ctrl+Insert / Shift+Insert, which copy and paste in the terminal",
         ),
         _ => None,
@@ -1597,6 +2143,9 @@ pub fn shadows_clipboard(c: &Chord) -> Option<&'static str> {
 
 /// Why a chord that is allowed to be bound still collides with what terminal programs expect.
 pub fn terminal_use(c: &Chord) -> Option<&'static str> {
+    if c.platform {
+        return None;
+    }
     let single = c.key.chars().count() == 1;
     let letter_or_digit = single && c.key.chars().all(|ch| ch.is_ascii_alphanumeric());
     if is_function_key(&c.key) && !c.ctrl && !c.alt && !c.shift {
@@ -1642,10 +2191,22 @@ impl std::fmt::Display for BindError {
         match self {
             BindError::Unparsable => write!(f, "that is not a key combination"),
             BindError::UnknownKey => write!(f, "that is not a key this keyboard can produce"),
-            BindError::NeedsModifier => write!(
-                f,
-                "use Ctrl or Alt with the key; a bare key would be typed into the terminal"
-            ),
+            BindError::NeedsModifier => {
+                #[cfg(target_os = "macos")]
+                {
+                    write!(
+                        f,
+                        "use Cmd, Ctrl or Alt with the key; a bare key would be typed into the terminal"
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    write!(
+                        f,
+                        "use Ctrl or Alt with the key; a bare key would be typed into the terminal"
+                    )
+                }
+            }
             BindError::ReservedByTerminal => write!(
                 f,
                 "Ctrl+letter is used by the shell (Ctrl+C, Ctrl+D, ...); add Shift or Alt"
@@ -1680,12 +2241,13 @@ pub fn chord_rules(c: &Chord) -> Result<(), BindError> {
     if !is_known_key(&c.key) {
         return Err(BindError::UnknownKey);
     }
-    if !c.ctrl && !c.alt && !is_function_key(&c.key) {
+    if !c.ctrl && !c.alt && !c.platform && !is_function_key(&c.key) {
         return Err(BindError::NeedsModifier);
     }
     if c.ctrl
         && !c.alt
         && !c.shift
+        && !c.platform
         && c.key.chars().count() == 1
         && c.key.chars().all(|ch| ch.is_ascii_alphabetic())
     {
@@ -1781,6 +2343,52 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
         "ctrl-shift-f4",
     ),
     (Action::StopBroadcast, "ctrl-shift-f5"),
+    // Floating panes & edge snapping: added with Wave 4 so user bindings on these chords win.
+    (Action::ToggleFloatPane, "ctrl-shift-f7"),
+    (Action::ToggleQuickCommands, "ctrl-shift-f8"),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::LeftHalf,
+        },
+        "ctrl-alt-left",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::RightHalf,
+        },
+        "ctrl-alt-right",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::TopHalf,
+        },
+        "ctrl-alt-up",
+    ),
+    (
+        Action::SnapPane {
+            zone: crate::ui::floating::SnapZone::BottomHalf,
+        },
+        "ctrl-alt-down",
+    ),
+    (Action::NewWindow, "ctrl-alt-n"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 1 }, "cmd-1"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 2 }, "cmd-2"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 3 }, "cmd-3"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 4 }, "cmd-4"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 5 }, "cmd-5"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 6 }, "cmd-6"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 7 }, "cmd-7"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 8 }, "cmd-8"),
+    #[cfg(target_os = "macos")]
+    (Action::SwitchToTab { index: 9 }, "cmd-9"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -2343,6 +2951,11 @@ impl Keymap {
         self.changed(action);
     }
 
+    /// Reset all keybindings (and clear custom, retired and unparsed overrides) to defaults.
+    pub fn reset_all(&mut self) {
+        *self = Self::from_overrides(&BTreeMap::new());
+    }
+
     /// The overrides map to store: only what differs from the defaults, plus every stored
     /// entry that was not applied, unchanged.
     pub fn overrides(&self) -> BTreeMap<String, String> {
@@ -2807,8 +3420,21 @@ mod tests {
         // The switch_to_tab defaults are handled the same way.
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-3")]));
         assert_eq!(k.lookup(&chord("ctrl-alt-3")), Some(Action::NewTab));
-        assert!(k.chords(&Action::SwitchToTab { index: 3 }).is_empty());
+        assert!(
+            !k.chords(&Action::SwitchToTab { index: 3 })
+                .contains(&chord("ctrl-alt-3"))
+        );
         assert!(k.conflicts().is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            let k = Keymap::from_overrides(&map(&[("new_tab", "cmd-3")]));
+            assert_eq!(k.lookup(&chord("cmd-3")), Some(Action::NewTab));
+            assert!(
+                !k.chords(&Action::SwitchToTab { index: 3 })
+                    .contains(&chord("cmd-3"))
+            );
+            assert!(k.conflicts().is_empty());
+        }
     }
 
     #[test]
@@ -2821,17 +3447,29 @@ mod tests {
             assert_eq!(terminal_use(&c), None, "{n}");
             assert!(chord_rules(&c).is_ok());
         }
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             k.label(&Action::SwitchToTab { index: 3 }).as_deref(),
             Some("Ctrl+Alt+3")
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                k.label(&Action::SwitchToTab { index: 3 }).as_deref(),
+                Some("Cmd+3")
+            );
+            assert_eq!(
+                k.lookup(&Chord::parse("cmd-3").expect("chord")),
+                Some(Action::SwitchToTab { index: 3 })
+            );
+        }
         assert!(k.conflicts().is_empty());
         assert!(k.problems().is_empty());
         // A user's own binding of the chord wins over the new default, with no conflict.
         let c = || Chord::parse("ctrl-alt-2").expect("chord");
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-2")]));
         assert_eq!(k.lookup(&c()), Some(Action::NewTab));
-        assert!(k.chords(&Action::SwitchToTab { index: 2 }).is_empty());
+        assert!(!k.chords(&Action::SwitchToTab { index: 2 }).contains(&c()));
         assert!(k.conflicts().is_empty());
         // Moving one to another chord frees the default.
         let k = Keymap::from_overrides(&map(&[("switch_to_tab:index=2", "alt-shift-2")]));
@@ -2897,12 +3535,12 @@ mod tests {
             None,
             "Ctrl+C is the shell's"
         );
-        assert_eq!(
-            k.label(&Action::CommandPalette).as_deref(),
-            Some("Ctrl+Shift+P")
-        );
         #[cfg(not(target_os = "macos"))]
         {
+            assert_eq!(
+                k.label(&Action::CommandPalette).as_deref(),
+                Some("Ctrl+Shift+P")
+            );
             assert_eq!(
                 k.lookup(&Chord::from_key("q", true, false, true)),
                 Some(Action::Quit)
@@ -2913,6 +3551,47 @@ mod tests {
                 "plain Ctrl+Q stays with the shell (XON, quoted insert)"
             );
             assert_eq!(k.label(&Action::Quit).as_deref(), Some("Ctrl+Shift+Q"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                k.label(&Action::CommandPalette).as_deref(),
+                Some("Cmd+Shift+P")
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("p", true, false, true, false)),
+                Some(Action::CommandPalette)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("p", false, false, true, true)),
+                Some(Action::CommandPalette)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("q", false, false, false, true)),
+                Some(Action::Quit)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_key("q", true, false, false)),
+                None,
+                "plain Ctrl+Q stays with the shell (XON, quoted insert)"
+            );
+            assert_eq!(k.label(&Action::Quit).as_deref(), Some("Cmd+Q"));
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("t", false, false, false, true)),
+                Some(Action::NewTab)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("w", false, false, false, true)),
+                Some(Action::CloseTab)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers(",", false, false, false, true)),
+                Some(Action::Settings)
+            );
+            assert_eq!(
+                k.lookup(&Chord::from_modifiers("f", false, false, false, true)),
+                Some(Action::FindInTerminal)
+            );
         }
     }
 
@@ -3262,6 +3941,7 @@ mod tests {
                     ArgType::Choice(w) => w.iter().map(|s| s.to_string()).collect(),
                     ArgType::Int { min, max } => (min..=max).map(|n| n.to_string()).collect(),
                     ArgType::BookmarkId => vec!["x".into(), "a,b=c:d%e f".into()],
+                    ArgType::Text { .. } => vec!["ls -la\n".into(), "a,b=c:d%e f\t1".into()],
                 };
                 // The other required arguments (a kind with two) get a valid first value.
                 let others: Vec<(String, String)> = k
@@ -3272,7 +3952,7 @@ mod tests {
                         let v = match o.ty {
                             ArgType::Choice(w) => w[0].to_string(),
                             ArgType::Int { min, .. } => min.to_string(),
-                            ArgType::BookmarkId => "x".to_string(),
+                            ArgType::BookmarkId | ArgType::Text { .. } => "x".to_string(),
                         };
                         (o.name.to_string(), v)
                     })
@@ -3290,7 +3970,7 @@ mod tests {
                     assert_eq!(parse(&a.text()), Ok(a), "{} {v}", k.id);
                 }
                 // A value outside the set is an error, never another choice.
-                let bad = if matches!(spec.ty, ArgType::BookmarkId) {
+                let bad = if matches!(spec.ty, ArgType::BookmarkId | ArgType::Text { .. }) {
                     ""
                 } else {
                     "zzz"
@@ -3319,63 +3999,90 @@ mod tests {
         fn ordinal(a: &Action) -> usize {
             match a {
                 Action::NewTab => 0,
-                Action::CloseTab => 1,
-                Action::CycleTab { .. } => 2,
-                Action::MoveTab { .. } => 47,
-                Action::QuickConnect => 3,
-                Action::ToggleSidebar => 4,
-                Action::FocusSidebar => 5,
-                Action::FocusSearch => 6,
-                Action::NewBookmark => 7,
-                Action::NewGroup => 8,
-                Action::Settings => 9,
-                Action::CommandPalette => 10,
-                Action::ChangeFontSize { .. } => 11,
-                Action::ImportExport => 12,
-                Action::SyncNow => 55,
-                Action::Secrets => 13,
-                Action::LockVault => 14,
-                Action::Themes => 15,
-                Action::Reconnect => 16,
-                Action::Quit => 17,
-                Action::SwitchToTab { .. } => 18,
-                Action::OpenBookmark { .. } => 19,
-                Action::ToggleLogging => 20,
-                Action::OpenLogFolder => 21,
-                Action::SerialToggleDtr => 22,
-                Action::SerialToggleRts => 23,
-                Action::SerialSendBreak => 24,
-                Action::SerialBaudUp => 25,
-                Action::SerialBaudDown => 26,
-                Action::TelnetDetails => 27,
-                Action::DismissNotices => 28,
-                Action::NoticeHistory => 29,
-                Action::CancelKeychainWait => 30,
-                Action::SplitPane { .. } => 31,
-                Action::ClosePane => 33,
-                Action::FocusPane { .. } => 34,
-                Action::ResizePane { .. } => 35,
-                Action::ToggleZoom => 36,
-                Action::ToggleBroadcast { .. } => 37,
-                Action::StopBroadcast => 38,
-                Action::PreviousPrompt => 39,
-                Action::NextPrompt => 40,
-                Action::CopyLastOutput => 41,
-                Action::ShowShellIntegration => 42,
-                Action::FindInTerminal => 53,
-                Action::OpenFiles => 43,
-                Action::RunQuickCommand { .. } => 44,
-                Action::CheckForUpdates => 45,
-                Action::OpenProfiles => 46,
-                Action::ReportProblem => 48,
-                Action::ShowShortcuts => 49,
-                Action::ShowAbout => 50,
-                Action::SplitPaneLocal { .. } => 51,
-                Action::RenameTab => 52,
-                Action::FilesArrangement => 54,
+                Action::NewWindow => 1,
+                Action::MoveTabToNewWindow => 2,
+                Action::NewTabWithShell => 3,
+                Action::CloseTab => 4,
+                Action::CycleTab { .. } => 5,
+                Action::MoveTab { .. } => 6,
+                Action::QuickConnect => 7,
+                Action::ToggleSidebar => 8,
+                Action::ToggleQuickCommands => 9,
+                Action::FocusSidebar => 10,
+                Action::FocusSearch => 11,
+                Action::NewBookmark => 12,
+                Action::NewGroup => 13,
+                Action::Settings => 14,
+                Action::CommandPalette => 15,
+                Action::ChangeFontSize { .. } => 16,
+                Action::ImportExport => 17,
+                Action::SyncNow => 18,
+                Action::ImportSshConfig => 19,
+                Action::Secrets => 20,
+                Action::ManageKnownHosts => 21,
+                Action::LockVault => 22,
+                Action::CancelKeychainWait => 23,
+                Action::Themes => 24,
+                Action::Reconnect => 25,
+                Action::ReconnectFresh => 26,
+                Action::ToggleLogging => 27,
+                Action::OpenLogFolder => 28,
+                Action::SerialToggleDtr => 29,
+                Action::SerialToggleRts => 30,
+                Action::SerialSendBreak => 31,
+                Action::SerialBaudUp => 32,
+                Action::SerialBaudDown => 33,
+                Action::TelnetDetails => 34,
+                Action::DismissNotices => 35,
+                Action::NoticeHistory => 36,
+                Action::Quit => 37,
+                Action::SwitchToTab { .. } => 38,
+                Action::OpenBookmark { .. } => 39,
+                Action::SplitPane { .. } => 40,
+                Action::SplitPaneLocal { .. } => 41,
+                Action::RenameTab => 42,
+                Action::SaveLayout => 43,
+                Action::OpenLayout { .. } => 44,
+                Action::OpenFiles => 45,
+                Action::PortForwards => 46,
+                Action::FilesArrangement => 47,
+                Action::ClosePane => 48,
+                Action::DetachPane => 49,
+                Action::FocusPane { .. } => 50,
+                Action::ResizePane { .. } => 51,
+                Action::ToggleZoom => 52,
+                Action::ToggleFloatPane => 53,
+                Action::Arrange { .. } => 54,
+                Action::SnapPane { .. } => 55,
+                Action::ToggleBroadcast { .. } => 56,
+                Action::StopBroadcast => 57,
+                Action::PreviousPrompt => 58,
+                Action::NextPrompt => 59,
+                Action::CopyLastOutput => 60,
+                Action::FindInTerminal => 61,
+                Action::ShowShellIntegration => 62,
+                Action::RunQuickCommand { .. } => 63,
+                Action::SendText { .. } => 64,
+                Action::CustomizeToolbar => 65,
+                Action::ToggleToolbar => 66,
+                Action::CheckForUpdates => 67,
+                Action::OpenProfiles => 68,
+                Action::ReportProblem => 69,
+                Action::ShowShortcuts => 70,
+                Action::ShowAbout => 71,
+                Action::ToggleAsciinemaRecord => 72,
+                Action::ExportAsciinema => 73,
+                Action::ManageTriggers => 74,
+                Action::GenerateSshKey => 75,
+                Action::Containers => 76,
+                Action::ToggleAiAssistant => 77,
+                Action::ToggleWidgets => 78,
+                Action::ManageMcpServers => 79,
+                Action::InbandSendFile => 80,
+                Action::InbandReceiveFile => 81,
             }
         }
-        const VARIANTS: usize = 55;
+        const VARIANTS: usize = 82;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3388,7 +4095,7 @@ mod tests {
                     let v = match s.ty {
                         ArgType::Choice(w) => w[0].to_string(),
                         ArgType::Int { min, .. } => min.to_string(),
-                        ArgType::BookmarkId => "x".to_string(),
+                        ArgType::BookmarkId | ArgType::Text { .. } => "x".to_string(),
                     };
                     (s.name.to_string(), v)
                 })
@@ -3423,6 +4130,16 @@ mod tests {
         assert_eq!(names, words("focus_pane", "target"));
         let names: Vec<&str> = RESIZE_DIRECTIONS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("resize_pane", "direction"));
+        let names: Vec<&str> = ARRANGE_MODES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("arrange", "mode"));
+        let names: Vec<&str> = SNAP_ZONES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("snap_pane", "zone"));
+        for m in ArrangeMode::ALL {
+            assert_ne!(word_of(ARRANGE_MODES, m), "?");
+        }
+        for z in SnapZone::ALL {
+            assert_ne!(word_of(SNAP_ZONES, z), "?");
+        }
         // Every value of the enums has a word (the matches are exhaustive).
         for d in [TabDirection::Next, TabDirection::Prev] {
             match d {
@@ -3655,25 +4372,32 @@ mod tests {
         fn decided_external(a: &Action) -> bool {
             match a {
                 Action::NewTab
+                | Action::MoveTabToNewWindow
+                | Action::NewTabWithShell
                 | Action::CloseTab
                 | Action::CycleTab { .. }
                 | Action::MoveTab { .. }
                 | Action::QuickConnect
                 | Action::ToggleSidebar
+                | Action::ToggleQuickCommands
                 | Action::FocusSidebar
                 | Action::FocusSearch
                 | Action::NewBookmark
                 | Action::NewGroup
                 | Action::Settings
+                | Action::NewWindow
                 | Action::CommandPalette
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
                 | Action::SyncNow
+                | Action::ImportSshConfig
                 | Action::Secrets
+                | Action::ManageKnownHosts
                 | Action::LockVault
                 | Action::CancelKeychainWait
                 | Action::Themes
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::ToggleLogging
                 | Action::OpenLogFolder
                 | Action::SerialToggleDtr
@@ -3689,11 +4413,16 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::PortForwards
                 | Action::FilesArrangement
                 | Action::ClosePane
+                | Action::DetachPane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
+                | Action::ToggleFloatPane
+                | Action::Arrange { .. }
+                | Action::SnapPane { .. }
                 | Action::StopBroadcast
                 | Action::PreviousPrompt
                 | Action::NextPrompt
@@ -3705,16 +4434,36 @@ mod tests {
                 | Action::ReportProblem
                 | Action::ShowShortcuts
                 | Action::ShowAbout
-                | Action::SwitchToTab { .. } => false,
+                | Action::SwitchToTab { .. }
+                | Action::CustomizeToolbar
+                | Action::ToggleToolbar
+                | Action::ToggleAsciinemaRecord
+                | Action::ExportAsciinema
+                | Action::ManageTriggers
+                | Action::GenerateSshKey
+                | Action::Containers
+                | Action::ToggleAiAssistant
+                | Action::ToggleWidgets
+                | Action::ManageMcpServers
+                | Action::SaveLayout
+                | Action::InbandSendFile
+                | Action::InbandReceiveFile => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
-                | Action::RunQuickCommand { .. } => true,
+                | Action::RunQuickCommand { .. }
+                | Action::SendText { .. }
+                | Action::OpenLayout { .. } => true,
             }
         }
         let mut samples = listed();
         samples.push(tab(1));
         samples.push(bookmark("x"));
         samples.push(Action::RunQuickCommand { id: "x".into() });
+        samples.push(Action::SendText {
+            text: "ls".into(),
+            enter: true,
+        });
+        samples.push(Action::OpenLayout { id: "x".into() });
         for a in &samples {
             assert_eq!(
                 decided_external(a),
@@ -3773,13 +4522,9 @@ mod tests {
             k.problems()
         );
         // Another action stored on an essential action's default chord loses it, and is reported.
-        #[cfg(not(target_os = "macos"))]
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-,"), ("quit", "ctrl-shift-w")]));
-        #[cfg(target_os = "macos")]
-        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-,")]));
         assert_eq!(k.lookup(&chord("ctrl-,")), Some(Action::Settings));
         assert!(k.problems().iter().any(|p| p.key == "new_tab"));
-        #[cfg(not(target_os = "macos"))]
         assert!(
             k.problems().iter().any(|p| p.key == "quit"),
             "{:?}",
@@ -3843,36 +4588,17 @@ mod tests {
         o.insert("command_palette".to_string(), "f99".to_string());
         o.insert("quit".to_string(), "".to_string());
         let k = Keymap::from_overrides(&o);
-        let essentials: &[Action] = {
-            #[cfg(not(target_os = "macos"))]
-            {
-                &[Action::Settings, Action::CommandPalette, Action::Quit]
-            }
-            #[cfg(target_os = "macos")]
-            {
-                &[Action::Settings, Action::CommandPalette]
-            }
-        };
+        let essentials: &[Action] = &[Action::Settings, Action::CommandPalette, Action::Quit];
         for a in essentials {
             assert!(!k.chords(a).is_empty(), "{a:?} lost its chord");
             assert_eq!(k.chords(a), default_chords(a).as_slice(), "{a:?}");
         }
         let keys: Vec<&str> = k.problems().iter().map(|p| p.key.as_str()).collect();
-        let expected_keys: &[&str] = {
-            #[cfg(not(target_os = "macos"))]
-            {
-                &["settings", "command_palette", "quit"]
-            }
-            #[cfg(target_os = "macos")]
-            {
-                &["settings", "command_palette"]
-            }
-        };
+        let expected_keys: &[&str] = &["settings", "command_palette", "quit"];
         for want in expected_keys {
             assert!(keys.contains(want), "{want} not reported: {keys:?}");
         }
         // Kept verbatim for the file.
-        #[cfg(not(target_os = "macos"))]
         assert_eq!(k.overrides().get("quit").map(String::as_str), Some(""));
         assert_eq!(
             k.overrides().get("settings").map(String::as_str),
@@ -3883,7 +4609,6 @@ mod tests {
                 .refused
                 .is_some()
         );
-        #[cfg(not(target_os = "macos"))]
         assert!(describe_stored("quit", "").refused.is_some());
         assert!(describe_stored("toggle_sidebar", "").refused.is_none());
     }
@@ -3891,7 +4616,6 @@ mod tests {
     #[test]
     fn protected_actions_cannot_be_unbound_but_can_be_rebound() {
         let mut km = Keymap::from_overrides(&BTreeMap::new());
-        #[cfg(not(target_os = "macos"))]
         assert!(km.unbind(&Action::Quit).is_err());
         assert!(km.unbind(&Action::CommandPalette).is_err());
         assert!(km.unbind(&Action::Settings).is_err());
@@ -3912,7 +4636,6 @@ mod tests {
             keys.contains(&"close_tab") && keys.contains(&"quit"),
             "{keys:?}"
         );
-        #[cfg(not(target_os = "macos"))]
         assert!(!k.chords(&Action::Quit).is_empty());
         assert!(
             describe_stored("close_tab", "ctrl-shift-v")
@@ -3980,7 +4703,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
-        let ca = (true, true, false);
+        let ca = (true, true, false, false);
         let mut k = KeyRepeat::default();
         // The press, then the stream of repeats after the initial delay.
         assert!(!k.press("r", ca, ms(0)));
@@ -3997,7 +4720,8 @@ mod tests {
         assert!(!k.press("x", ca, ms(3700)));
         assert!(!k.press("r", ca, ms(3733)));
         // The same key with other modifiers is another press.
-        assert!(!k.press("r", (true, false, false), ms(3766)));
+        assert!(!k.press("r", (true, false, false, false), ms(3766)));
+        assert!(!k.press("r", (false, false, false, true), ms(3790)));
         // A release that never arrives does not lock the key out: any other key ends the hold
         // (the held key itself does not).
         let mut k = KeyRepeat::default();
@@ -4261,5 +4985,228 @@ mod tests {
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
         assert!(!km.remove_problem(&unlisted_key));
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
+    }
+
+    #[test]
+    fn send_text_is_external_bounded_sanitised_and_round_trips() {
+        let a = Action::SendText {
+            text: "uname -a\nuptime".into(),
+            enter: true,
+        };
+        assert!(a.is_external());
+        assert_eq!(a.on_key_press(true), KeyPress::IgnoreRepeat);
+        let serialized = a.text();
+        assert_eq!(parse(&serialized), Ok(a.clone()));
+        assert!(parse("send_text:text=whoami").is_ok());
+        assert_eq!(
+            parse("send_text:text=whoami"),
+            Ok(Action::SendText {
+                text: "whoami".into(),
+                enter: false
+            })
+        );
+        // Empty, control characters, oversized text/lines are rejected.
+        assert!(parse("send_text:text=").is_err());
+        assert!(parse("send_text:text=%20%20").is_err());
+        assert!(parse("send_text:text=bad%1Besc").is_err());
+        assert!(parse("send_text:text=bad%0Dcr").is_err());
+        assert!(
+            parse(&format!(
+                "send_text:text={}",
+                "a".repeat(MAX_SEND_TEXT_BYTES + 1)
+            ))
+            .is_err()
+        );
+        assert!(
+            Action::SendText {
+                text: std::iter::repeat_n("x", MAX_SEND_TEXT_LINES + 1)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                enter: false,
+            }
+            .validate()
+            .is_err()
+        );
+        // Title strips control/bidi chars so untrusted text never injects into single-line UI chrome.
+        let evil = Action::SendText {
+            text: "ls\n\u{202E}rm -rf /".into(),
+            enter: false,
+        };
+        assert!(!evil.title().contains('\n'));
+        assert!(!evil.title().contains('\u{202E}'));
+    }
+
+    #[test]
+    fn floating_and_snap_defaults_are_in_new_defaults_and_non_altgr() {
+        use crate::ui::floating::SnapZone;
+        let expected = [
+            (Action::ToggleFloatPane, "ctrl-shift-f7"),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::LeftHalf,
+                },
+                "ctrl-alt-left",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::RightHalf,
+                },
+                "ctrl-alt-right",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::TopHalf,
+                },
+                "ctrl-alt-up",
+            ),
+            (
+                Action::SnapPane {
+                    zone: SnapZone::BottomHalf,
+                },
+                "ctrl-alt-down",
+            ),
+        ];
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());
+        for (a, c) in &expected {
+            let parsed = chord(c);
+            assert!(
+                !(parsed.ctrl
+                    && parsed.alt
+                    && parsed.key.chars().count() == 1
+                    && parsed.key.chars().all(|ch| ch.is_ascii_alphabetic())),
+                "default chord {c} must not collide with Windows AltGr+letter"
+            );
+            assert_eq!(k.lookup(&parsed), Some(a.clone()), "{c} runs {}", a.text());
+            assert!(
+                NEW_DEFAULTS.iter().any(|(x, y)| x == a && y == c),
+                "{} must be listed in NEW_DEFAULTS",
+                a.text()
+            );
+            // User's own binding on that chord wins over the new default.
+            let custom = Keymap::from_overrides(&map(&[("new_tab", c)]));
+            assert_eq!(custom.lookup(&parsed), Some(Action::NewTab));
+            assert!(custom.chords(a).is_empty());
+            assert!(custom.conflicts().is_empty());
+        }
+    }
+
+    #[test]
+    fn platform_cmd_and_super_chords_parse_format_and_validate() {
+        let q = Chord::parse("cmd-q").expect("cmd-q");
+        assert!(q.platform && !q.ctrl && !q.alt && !q.shift && q.key == "q");
+        assert_eq!(q.to_string_canonical(), "cmd-q");
+        assert_eq!(Chord::parse("super-q"), Some(q.clone()));
+        assert_eq!(
+            Chord::parse("Cmd-Shift-P")
+                .expect("p")
+                .to_string_canonical(),
+            "cmd-shift-p"
+        );
+        assert_eq!(
+            Chord::parse("ctrl-alt-cmd-shift-f1")
+                .expect("all")
+                .to_string_canonical(),
+            "ctrl-alt-cmd-shift-f1"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(q.pretty(), "Cmd+Q");
+            assert_eq!(
+                Chord::parse("cmd-shift-p").expect("p").pretty(),
+                "Cmd+Shift+P"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(q.pretty(), "Super+Q");
+            assert_eq!(
+                Chord::parse("cmd-shift-p").expect("p").pretty(),
+                "Super+Shift+P"
+            );
+        }
+        // Platform modifier satisfies NeedsModifier and never flags terminal_use.
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        for s in ["cmd-k", "super-k", "cmd-alt-a", "cmd-enter", "ctrl-cmd-c"] {
+            let c = Chord::parse(s).expect("parse");
+            assert_eq!(chord_rules(&c), Ok(()), "{s}");
+            assert_eq!(terminal_use(&c), None, "{s}");
+            assert!(km.validate(&Action::NewGroup, s).is_ok(), "{s}");
+        }
+        // Lookup distinguishes platform chords from Ctrl/Alt/bare chords.
+        let mut km = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(km.rebind(&Action::NewGroup, "cmd-k"), Ok("cmd-k".into()));
+        assert_eq!(
+            km.lookup(&Chord::from_modifiers("k", false, false, false, true)),
+            Some(Action::NewGroup)
+        );
+        assert_eq!(km.lookup(&Chord::from_key("k", false, false, false)), None);
+        // Cmd+C / Cmd+V / Cmd+A cannot be hijacked on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            for c in ["cmd-c", "cmd-v", "cmd-a"] {
+                assert!(
+                    matches!(
+                        km.validate_confirmed(&Action::NewGroup, c),
+                        Err(BindError::ShadowsClipboard(_))
+                    ),
+                    "{c}"
+                );
+                let bm = Action::OpenBookmark { id: "a".into() };
+                assert!(
+                    matches!(
+                        km.validate_confirmed(&bm, c),
+                        Err(BindError::ShadowsClipboard(_))
+                    ),
+                    "{c} external"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_cmd_presses_without_keyup_within_window_are_not_swallowed_when_not_held() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let cmd = (false, false, false, true);
+        let mut k = KeyRepeat::default();
+        // Rapidly pressing Cmd+1 twice within 2s without any release event (as AppKit behaves
+        // while Cmd stays held) must not treat the second press (`is_held == false`) as a repeat.
+        assert!(!k.check_held("1", cmd, ms(0), false, false));
+        assert!(!k.check_held("1", cmd, ms(250), false, false));
+        assert!(!k.check_held("1", cmd, ms(500), false, true));
+        // An actual OS-reported auto-repeat (`is_held == true`) is still reported as held.
+        assert!(k.check_held("1", cmd, ms(550), true, true));
+        assert!(k.check_held("1", cmd, ms(580), true, false));
+        // On macOS (`use_os_flag_only = true`), even non-Cmd chords trust `is_held == false` across
+        // repeated presses within 2s without keyUp, and `clear()` resets X11 timer state on blur.
+        let ca = (true, true, false, false);
+        assert!(!k.check_held("r", ca, ms(600), false, true));
+        assert!(!k.check_held("r", ca, ms(800), false, true));
+        assert!(!k.check_held("r", ca, ms(1000), false, false));
+        k.clear();
+        assert!(!k.check_held("r", ca, ms(1100), false, false));
+    }
+
+    #[test]
+    fn reset_all_restores_defaults_and_clears_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("new_tab".to_string(), "ctrl-alt-j".to_string());
+        overrides.insert("open_bookmark:id=bm1".to_string(), "ctrl-alt-b".to_string());
+        overrides.insert("bogus_action".to_string(), "ctrl-alt-z".to_string());
+        let mut km = Keymap::from_overrides(&overrides);
+        assert!(!km.overrides().is_empty());
+        assert!(!km.problems().is_empty());
+
+        km.reset_all();
+        assert!(km.overrides().is_empty());
+        assert!(km.problems().is_empty());
+        assert!(km.conflicts().is_empty());
+        #[cfg(target_os = "macos")]
+        assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Cmd+T"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Ctrl+Shift+T"));
+        assert_eq!(km.lookup(&chord("ctrl-alt-j")), None);
     }
 }

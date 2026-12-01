@@ -35,6 +35,9 @@ struct Entry {
     phase: Phase,
 }
 
+/// An entry extracted during a tab transfer between windows.
+pub struct TakenEntry(Entry);
+
 /// The tabs whose connection came from quick connect, and what each one's offer is doing. `K` is
 /// the tab (pane) id.
 pub struct Tracker<K> {
@@ -186,6 +189,20 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     /// Keep only the tabs `alive` says are still open.
     pub fn retain(&mut self, alive: impl Fn(&K) -> bool) {
         self.map.retain(|k, _| alive(k));
+    }
+
+    /// Take and return entries belonging to `keys` (for transferring a tab to another window).
+    pub fn take_entries(&mut self, keys: &[K]) -> Vec<(K, TakenEntry)> {
+        keys.iter()
+            .filter_map(|k| self.map.remove(k).map(|e| (*k, TakenEntry(e))))
+            .collect()
+    }
+
+    /// Insert entries previously taken from another window's tracker.
+    pub fn insert_entries(&mut self, entries: Vec<(K, TakenEntry)>) {
+        for (k, TakenEntry(e)) in entries {
+            self.map.insert(k, e);
+        }
     }
 }
 

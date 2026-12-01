@@ -76,12 +76,32 @@ impl Destination {
         }
     }
 
+    pub fn new_for_kind(kind: &'static str, host: &str, port: u16, user: &str) -> Destination {
+        let (host, port, user) = crate::secrets::destination(host, port, user);
+        Destination {
+            kind,
+            host,
+            port,
+            user,
+        }
+    }
+
+    pub fn new_rdp(host: &str, port: u16, domain: Option<&str>, user: &str) -> Destination {
+        Self::new_for_kind(
+            "rdp",
+            host,
+            port,
+            &crate::secrets::rdp_destination_user(domain, user),
+        )
+    }
+
     pub fn of_session(s: &Session) -> Destination {
         let (host, port, user) = crate::secrets::session_destination(s);
-        let kind = if matches!(s, Session::Telnet(_)) {
-            "telnet"
-        } else {
-            "ssh"
+        let kind = match s {
+            Session::Telnet(_) => "telnet",
+            Session::Rdp(_) => "rdp",
+            Session::Vnc(_) => "vnc",
+            _ => "ssh",
         };
         Destination {
             kind,
@@ -132,8 +152,10 @@ pub fn binding_for_at(
                 Some(d) => d.binding(),
                 None => Destination::of_session(&b.session).binding(),
             },
-            // Telnet never goes through the ssh_config resolver: its destination is what it says.
-            Session::Telnet(_) => Destination::of_session(&b.session).binding(),
+            // Telnet, RDP and VNC never go through the ssh_config resolver: their destination is what they say.
+            Session::Telnet(_) | Session::Rdp(_) | Session::Vnc(_) => {
+                Destination::of_session(&b.session).binding()
+            }
             other => {
                 let (h, _, u) = crate::secrets::session_destination(other);
                 canonical(&[&other.kind_str(), &h, "0", &u])
@@ -194,16 +216,24 @@ pub enum SecretRead {
 const META_OWNER: &str = "meta:binding";
 const SYNC_META_OWNER: &str = "meta:sync";
 const META_SLOT: &str = "key";
+/// Bookkeeping owner for the AI assistant API key (`meta:ai` + profile id).
+pub const AI_META_OWNER: &str = "meta:ai";
+const AI_META_SLOT: &str = "api-key";
 
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
-    owner == META_OWNER || owner == SYNC_META_OWNER
+    owner == META_OWNER || owner == SYNC_META_OWNER || owner == AI_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
 /// the entry is named after the profile (a random id kept in the database, created once).
 pub(crate) fn binding_key_id_for(profile: &str) -> SecretKey {
     SecretKey::new(META_OWNER, format!("{META_SLOT}-{profile}"))
+}
+
+/// The AI API key entry of one profile (`meta:ai` + profile id).
+pub fn ai_api_key_id_for(profile: &str) -> SecretKey {
+    SecretKey::new(AI_META_OWNER, format!("{AI_META_SLOT}-{profile}"))
 }
 
 /// Migration 4: give the profile its random id.
@@ -414,6 +444,38 @@ impl Store {
 
     pub(crate) fn binding_key_id(&self) -> Result<SecretKey> {
         Ok(binding_key_id_for(&self.profile_id()?))
+    }
+
+    /// Key for the profile's AI API key in the active secret backend (`meta:ai`).
+    pub fn ai_api_key_id(&self) -> Result<SecretKey> {
+        Ok(ai_api_key_id_for(&self.profile_id()?))
+    }
+
+    /// Save the AI API key in `secrets` under `meta:ai`.
+    pub fn save_ai_api_key(&self, secrets: &dyn SecretStore, value: &SecretString) -> Result<()> {
+        let key = self.ai_api_key_id()?;
+        secrets.set(&key, value)
+    }
+
+    /// Delete the AI API key from `secrets`.
+    pub fn delete_ai_api_key(&self, secrets: &dyn SecretStore) -> Result<bool> {
+        let key = self.ai_api_key_id()?;
+        secrets.delete(&key)
+    }
+
+    /// Read the AI API key under `LockToken` / `Leased` (Invariant 1 in `lease.rs`):
+    /// if the vault locks between decryption and use, the lease is wiped immediately.
+    pub fn lease_ai_api_key(
+        &self,
+        secrets: &dyn SecretStore,
+    ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
+        let token = self.lock_token();
+        let key = self.ai_api_key_id()?;
+        let Some(val) = secrets.get(&key)? else {
+            return Ok(None);
+        };
+        let leased = self.lease(token, zeroize::Zeroizing::new(val.expose().to_string()));
+        Ok(Some(leased))
     }
 
     /// Re-record the binding row of `key` under `mac_key` for `value` (migration to a store that
@@ -1389,5 +1451,98 @@ mod tests {
         let id3 = s.profile_id().expect("recreated");
         assert!(!id3.is_empty());
         assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn changing_rdp_domain_refuses_old_saved_password() {
+        let s = Store::open_in_memory().expect("store");
+        let mut rdp = Bookmark::rdp("win", "win.example", "alice");
+        if let Session::Rdp(ref mut r) = rdp.session {
+            r.domain = Some("CORP".into());
+        }
+        let b = s.create_bookmark(rdp).expect("create");
+        let key = SecretKey::password(&b.id);
+        let secrets = Fake::default();
+
+        let expect_corp = Destination::new_rdp("win.example", 3389, Some("corp"), "alice");
+        s.save_secret(
+            &secrets,
+            &key,
+            &SecretString::new("corp-pw"),
+            Some(&expect_corp),
+        )
+        .expect("save under normalized domain");
+        assert_eq!(
+            val(s.read_secret(&secrets, &key, None).expect("read")).as_deref(),
+            Some("corp-pw")
+        );
+
+        // Saving with a different domain expectation is rejected.
+        let expect_other = Destination::new_rdp("win.example", 3389, Some("OTHER"), "alice");
+        assert!(matches!(
+            s.save_secret(
+                &secrets,
+                &key,
+                &SecretString::new("other-pw"),
+                Some(&expect_other)
+            ),
+            Err(Error::DestinationChanged { .. })
+        ));
+
+        // Changing the bookmark's domain to OTHER makes read_secret refuse the old password.
+        let mut moved = b.clone();
+        if let Session::Rdp(ref mut r) = moved.session {
+            r.domain = Some("OTHER".into());
+        }
+        assert!(matches!(
+            s.read_secret(&secrets, &key, Some(&moved)).expect("read"),
+            SecretRead::Unbound
+        ));
+
+        // Clearing the domain also refuses the old domain-bound password.
+        if let Session::Rdp(ref mut r) = moved.session {
+            r.domain = None;
+        }
+        assert!(matches!(
+            s.read_secret(&secrets, &key, Some(&moved)).expect("read"),
+            SecretRead::Unbound
+        ));
+    }
+
+    #[test]
+    fn meta_ai_key_is_marked_as_meta_owner_and_wiped_when_vault_locks() {
+        let s = Store::open_in_memory().expect("store");
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").expect("init");
+        assert!(is_meta_owner(AI_META_OWNER));
+        let key_id = s.ai_api_key_id().expect("ai_api_key_id");
+        assert_eq!(key_id.owner, AI_META_OWNER);
+        assert!(v.list_keys().expect("list").is_empty());
+
+        s.save_ai_api_key(&v, &SecretString::new("sk-secret-key"))
+            .expect("save");
+        // Bookkeeping entries under meta:ai must never appear in user-facing vault.list_keys().
+        assert!(
+            v.list_keys().expect("list").is_empty(),
+            "meta:ai must stay hidden from Saved Passwords"
+        );
+
+        let lease = s.lease_ai_api_key(&v).expect("lease").expect("key present");
+        assert_eq!(
+            lease.with(|k| k.as_str().to_string()).as_deref(),
+            Some("sk-secret-key")
+        );
+
+        // Locking the vault immediately wipes the leased AI API key.
+        v.lock();
+        assert!(lease.was_wiped_by_lock());
+        assert_eq!(lease.with(|k| k.as_str().to_string()), None);
+
+        // Unlocking lets us delete it cleanly.
+        v.unlock("pw").expect("unlock");
+        assert!(s.delete_ai_api_key(&v).expect("delete"));
+        assert!(s.lease_ai_api_key(&v).expect("lease").is_none());
     }
 }

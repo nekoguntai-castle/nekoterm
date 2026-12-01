@@ -4,9 +4,10 @@
 
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
+use std::rc::Rc;
 
 /// What a key press means to a dialog. Enter is *not* here: single-line fields emit
 /// Submit themselves and buttons handle their own Enter/Space, so a dialog confirms
@@ -78,6 +79,7 @@ pub fn modal_frame(
 ) -> gpui::Div {
     let max_h = max_height_for(f32::from(window.viewport_size().height));
     let mut frame = div()
+        .debug_selector(|| "modal-frame".to_string())
         .flex()
         .flex_col()
         .w(px(width))
@@ -104,6 +106,7 @@ pub fn modal_frame(
         )
         .child(
             div()
+                .debug_selector(|| "modal-body".to_string())
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -114,6 +117,7 @@ pub fn modal_frame(
     if let Some(f) = footer {
         frame = frame.child(
             div()
+                .debug_selector(|| "modal-footer".to_string())
                 .flex_none()
                 .px(px(16.0))
                 .py(px(10.0))
@@ -169,9 +173,45 @@ pub fn scrim_alpha(depth: usize) -> f32 {
     (0.5 + 0.2 * depth.min(2) as f32).min(0.85)
 }
 
+/// Whether clicking the dimmed backdrop outside a modal of `kind` should dismiss it.
+/// Non-destructive informational/settings dialogs allow backdrop dismissal; dangerous,
+/// confirmation, auth/unlock, prompt, editor, and custom dialogs NEVER allow accidental dismissal.
+pub fn backdrop_dismisses(kind: &crate::app::DialogKind) -> bool {
+    matches!(
+        kind,
+        crate::app::DialogKind::Settings(_)
+            | crate::app::DialogKind::ShellSetup
+            | crate::app::DialogKind::ReportProblem
+            | crate::app::DialogKind::Shortcuts
+            | crate::app::DialogKind::About
+    )
+}
+
 /// Full-window dimmed backdrop that centres its child and swallows mouse input.
 pub fn backdrop(child: impl IntoElement, depth: usize) -> gpui::Stateful<gpui::Div> {
     backdrop_over(None, child, depth)
+}
+
+/// Callback invoked when clicking the dimmed backdrop outside a dismissable modal.
+pub type DismissFn = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Full-window dimmed backdrop that optionally invokes `on_dismiss` when clicked outside `child`.
+pub fn backdrop_dismissable(
+    child: impl IntoElement,
+    depth: usize,
+    on_dismiss: Option<DismissFn>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut wrap = div().id(("modal-dialog-wrap", depth)).max_w_full();
+    if on_dismiss.is_some() {
+        wrap = wrap
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+    }
+    let mut bd = scrim(depth).child(wrap.child(child));
+    if let Some(dismiss) = on_dismiss {
+        bd = bd.on_click(move |_e, window, cx| dismiss(window, cx));
+    }
+    bd
 }
 
 /// [`backdrop`] with `under` drawn on the scrim and below the dialog: the order is scrim,
@@ -195,7 +235,7 @@ pub fn backdrop_over(
 /// The dimmed, input-swallowing full-window layer that centres what is put in it.
 fn scrim(depth: usize) -> gpui::Stateful<gpui::Div> {
     div()
-        .id("modal-backdrop")
+        .id(("modal-backdrop", depth))
         .absolute()
         .top_0()
         .left_0()
@@ -240,6 +280,79 @@ mod tests {
         assert!((max_height_for(600.0) - 552.0).abs() < 0.01);
         assert_eq!(max_height_for(0.0), 560.0);
         assert_eq!(max_height_for(50.0), 560.0);
+    }
+
+    #[test]
+    fn backdrop_dismissal_allows_non_destructive_and_blocks_confirm_and_auth_dialogs() {
+        use crate::app::{ConfirmSpec, DialogKind, EditTarget, PromptSpec, SettingsSection};
+        use crate::paste_dialog::PasteSpec;
+        use crate::x11::{Answer, AskRequest};
+
+        assert!(backdrop_dismisses(&DialogKind::Settings(
+            SettingsSection::General
+        )));
+        assert!(backdrop_dismisses(&DialogKind::About));
+        assert!(backdrop_dismisses(&DialogKind::Shortcuts));
+        assert!(backdrop_dismisses(&DialogKind::ReportProblem));
+        assert!(backdrop_dismisses(&DialogKind::ShellSetup));
+
+        let confirm = |danger: bool| {
+            DialogKind::Confirm(ConfirmSpec {
+                title: "Confirm".into(),
+                message: "Proceed?".into(),
+                confirm_label: "Yes".into(),
+                danger,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: Vec::new(),
+                then: Rc::new(|_, _| {}),
+            })
+        };
+        assert!(!backdrop_dismisses(&confirm(true)));
+        assert!(!backdrop_dismisses(&confirm(false)));
+
+        assert!(!backdrop_dismisses(&DialogKind::Unlock {
+            reason: "Unlock".into(),
+        }));
+
+        assert!(!backdrop_dismisses(&DialogKind::Paste(PasteSpec {
+            title: "Paste".into(),
+            question: "Paste 5 lines?".into(),
+            preview_text: None,
+            password: false,
+            offer_dont_ask: true,
+            then: Rc::new(|_, _, _| {}),
+        })));
+
+        let (tx, _rx) = futures::channel::oneshot::channel::<Answer>();
+        assert!(!backdrop_dismisses(&DialogKind::X11Trust(
+            crate::app::X11TrustSpec {
+                ask: AskRequest {
+                    key: "k".into(),
+                    title: "host".into(),
+                    label: "host".into(),
+                    reply: crate::x11::AskReply::new(tx),
+                },
+                allow: Rc::new(|_, _| {}),
+            }
+        )));
+
+        assert!(!backdrop_dismisses(&DialogKind::Prompt(PromptSpec {
+            title: "Prompt".into(),
+            label: "Name".into(),
+            initial: String::new(),
+            confirm_label: "OK".into(),
+            allow_empty: false,
+            then: Rc::new(|_, _, _| {}),
+        })));
+
+        assert!(!backdrop_dismisses(&DialogKind::Editor(EditTarget::New {
+            group_id: None,
+            prefill: None,
+        })));
+        assert!(!backdrop_dismisses(&DialogKind::ImportExport));
+        assert!(!backdrop_dismisses(&DialogKind::SecretsManager));
     }
 }
 

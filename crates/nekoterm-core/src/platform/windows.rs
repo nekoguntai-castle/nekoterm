@@ -15,6 +15,32 @@ mod win_foreground;
 #[path = "win_x11peer.rs"]
 mod win_x11peer;
 
+pub(super) fn system_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    // LOCALE_NAME_MAX_LENGTH is 85 UTF-16 code units including the trailing NUL.
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 code units.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let slice = &buf[..(len as usize - 1).min(buf.len())];
+    String::from_utf16(slice)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn bell() {
+    // SAFETY: standard Win32 sound call with a constant flag and no pointers.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0);
+    }
+}
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }
@@ -97,6 +123,41 @@ pub(super) async fn connect_x11_socket(_path: &Path) -> std::io::Result<Box<dyn 
 }
 
 #[cfg(feature = "ssh")]
+pub(super) async fn connect_agent_stream(
+    endpoint: &super::AgentEndpoint,
+) -> std::io::Result<Box<dyn super::LocalIo>> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    match endpoint {
+        super::AgentEndpoint::NamedPipe(path) => {
+            let local_pipe = super::validated_local_pipe(path)?;
+            let mut attempts = 0u32;
+            loop {
+                match ClientOptions::new().open(&local_pipe) {
+                    Ok(client) => return Ok(Box::new(client)),
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < 200 =>
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        super::AgentEndpoint::Pageant => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Pageant does not provide a stream endpoint for agent forwarding; use OpenSSH ssh-agent or a named pipe",
+        )),
+        super::AgentEndpoint::UnixSocket(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain agent sockets are not supported on Windows",
+        )),
+    }
+}
+
+#[cfg(feature = "ssh")]
 pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
@@ -139,6 +200,39 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+/// Open a local file strictly in Notepad (never ShellExecute / Explorer).
+pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+/// Rename `from` to `to` via `MoveFileExW(from, to, 0)` (no `MOVEFILE_REPLACE_EXISTING` flag —
+/// atomically refuses distinct targets even on case-sensitive NTFS while allowing same-file
+/// case-only rename on case-insensitive NTFS).
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if from.as_os_str() == to.as_os_str() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    let f: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let t: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) } == 0 {
+        let e = std::io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, e));
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Give a file the protected DACL (current user, SYSTEM, Administrators; full control). A volume

@@ -3,16 +3,22 @@
 //! term lock briefly (to snapshot the visible grid, resize, scroll or change
 //! the selection); all byte parsing happens on the parser thread.
 
-use crate::session::{Connected, Session, SessionEnd, SessionEvent};
+use crate::session::{Connected, InbandMsg, Session, SessionEnd, SessionEvent};
 use crate::theme::Theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use bytes::Bytes;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
+use nekoterm_core::shell_integration::ShellEvent;
+use nekoterm_core::terminal::asciinema::AsciinemaRecorder;
+use nekoterm_core::terminal::graphics::{
+    GraphicsEvent, GraphicsStore, KittyAssembly, Placement, PlacementCursor, PreparedGraphics,
+    decode_prepared_graphics, decode_prepared_kitty,
+};
+use nekoterm_core::terminal::{StreamEvent, StreamScanner};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,6 +68,12 @@ impl Notifier {
     }
 }
 
+/// An in-band transfer event or collision question queued for the UI thread, in causal order.
+pub enum SharedInband {
+    Msg(InbandMsg),
+    Ask(nekoterm_core::inband::AskRequest),
+}
+
 /// State the parser thread shares with the UI.
 pub struct Shared {
     /// Change signal to the UI (see [`Notifier`]).
@@ -91,6 +103,10 @@ pub struct Shared {
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
+    /// In-band transfer events and collision questions waiting for the UI thread, in causal order.
+    pub inband_queue: Mutex<std::collections::VecDeque<SharedInband>>,
+    /// True once `Terminal` has dropped so late `on_ask` callbacks answer `Skip`.
+    inband_closed: AtomicBool,
     /// The active session log and which trouble notices have already been shown for it. Kept
     /// together under one mutex so `attach_log`/`detach_log` and `tell_log_trouble` are atomic.
     log: Mutex<Option<ActiveLog>>,
@@ -102,8 +118,21 @@ pub struct Shared {
     gate: crate::streams::gate::InputGate,
     /// True once the current log has stopped on an error and its notice was recorded.
     log_stopped: AtomicBool,
+    /// Monotonic counter bumped whenever the emulator emits `TermEvent::Bell`.
+    pub bell_seq: AtomicU64,
     cols: AtomicU16,
     rows: AtomicU16,
+    cell_w_px: AtomicU16,
+    cell_h_px: AtomicU16,
+    /// Inline graphics (Kitty, iTerm2, Sixel) anchored to scrollback lines.
+    /// The terminal lock is always taken before this one, never the other way round.
+    pub graphics: Mutex<GraphicsStore>,
+    /// Whether inline terminal graphics are enabled (`ui.terminal_graphics`).
+    pub terminal_graphics: AtomicBool,
+    /// Active asciinema `.cast` v2 recorder (`None` when stopped).
+    asciinema: Mutex<Option<AsciinemaRecorder>>,
+    /// Atomic mirror of `asciinema.is_some()` for cheap checks in the parser thread & UI.
+    pub casting: AtomicBool,
     /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
     /// output within the quiet time after a resize is not counted).
     pub activity: AtomicBool,
@@ -129,6 +158,16 @@ pub struct Shared {
     pub scrolled_back: AtomicBool,
     /// Mirror of `term.selection.is_some()` for zero-lock keystroke fast path.
     pub has_selection: AtomicBool,
+    /// Active keyword highlight & alert trigger matcher.
+    pub triggers: Mutex<Arc<nekoterm_store::triggers::TriggerMatcher>>,
+    /// Cheap atomic gate for `parse_loop` when no notify/bell trigger rules are active.
+    pub has_alert_triggers: AtomicBool,
+    /// Newly matched `notify` alerts waiting for `TerminalView::on_wake` to drain.
+    pub trigger_alerts: Mutex<Vec<nekoterm_store::triggers::AlertMatch>>,
+    /// Pending OSC 52 clipboard write (at most one bounded value; latest wins).
+    clipboard: Mutex<crate::osc52::ClipboardQueue>,
+    /// Bounded, rate-limited terminal notifications (OSC 9, 777, 99) waiting for the UI.
+    notifications: Mutex<crate::notifications::NotificationQueue>,
     /// Deduplicates background tab-switch scrollback compaction tasks.
     pub compacting: AtomicBool,
 }
@@ -159,13 +198,22 @@ impl Shared {
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
+            inband_queue: Mutex::new(std::collections::VecDeque::new()),
+            inband_closed: AtomicBool::new(false),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
             gate: Default::default(),
             log_stopped: AtomicBool::new(false),
+            bell_seq: AtomicU64::new(0),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
+            cell_w_px: AtomicU16::new(8),
+            cell_h_px: AtomicU16::new(16),
+            graphics: Mutex::new(GraphicsStore::new()),
+            terminal_graphics: AtomicBool::new(true),
+            asciinema: Mutex::new(None),
+            casting: AtomicBool::new(false),
             activity: AtomicBool::new(false),
             bell: AtomicBool::new(false),
             resized_ns: AtomicU64::new(0),
@@ -177,8 +225,33 @@ impl Shared {
             mode_bits: AtomicU32::new(0),
             scrolled_back: AtomicBool::new(false),
             has_selection: AtomicBool::new(false),
+            triggers: Mutex::new(Arc::new(nekoterm_store::triggers::TriggerMatcher::default())),
+            has_alert_triggers: AtomicBool::new(false),
+            trigger_alerts: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(Default::default()),
+            notifications: Mutex::new(Default::default()),
             compacting: AtomicBool::new(false),
         }
+    }
+
+    pub fn push_clipboard(&self, text: String) {
+        if lock(&self.clipboard).push_at(Instant::now(), text) {
+            self.notify.mark();
+        }
+    }
+
+    pub fn take_clipboard(&self) -> Option<String> {
+        lock(&self.clipboard).take()
+    }
+
+    pub fn push_notification(&self, title: String, body: String) {
+        if lock(&self.notifications).push_at(Instant::now(), title, body) {
+            self.notify.mark();
+        }
+    }
+
+    pub fn take_notifications(&self) -> Vec<nekoterm_core::shell_integration::TermNotification> {
+        lock(&self.notifications).take_all()
     }
 
     /// Mirror `Term` mode/scroll/selection state and bump generation counters while holding `term`.
@@ -214,6 +287,112 @@ impl Shared {
         self.has_selection
             .store(term.selection.is_some(), Ordering::Relaxed);
         self.selection_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Update measured cell pixel size for inline graphics placement calculations.
+    pub fn set_cell_px(&self, w: u16, h: u16) {
+        self.cell_w_px.store(w.max(1), Ordering::Relaxed);
+        self.cell_h_px.store(h.max(1), Ordering::Relaxed);
+    }
+
+    /// Update whether inline terminal graphics are enabled (`ui.terminal_graphics`), clearing any
+    /// stored graphics and placements when toggled from `true` to `false`.
+    pub fn set_terminal_graphics(&self, enabled: bool) {
+        let prev = self.terminal_graphics.swap(enabled, Ordering::AcqRel);
+        if prev && !enabled {
+            lock(&self.graphics).clear();
+        }
+    }
+
+    /// Start an asciinema `.cast` recording for this terminal. Returns `false` if already active.
+    pub fn start_asciinema(&self, title: Option<&str>) -> bool {
+        let mut g = lock(&self.asciinema);
+        if g.is_some() {
+            return false;
+        }
+        let cols = self.cols.load(Ordering::Relaxed);
+        let rows = self.rows.load(Ordering::Relaxed);
+        *g = Some(AsciinemaRecorder::start(cols, rows, title));
+        self.casting.store(true, Ordering::Release);
+        true
+    }
+
+    /// Stop an active asciinema recording and return its serialized `.cast` v2 bytes.
+    pub fn stop_asciinema(&self) -> Option<Vec<u8>> {
+        self.casting.store(false, Ordering::Release);
+        lock(&self.asciinema).take().map(AsciinemaRecorder::finish)
+    }
+
+    /// Stop and discard an active asciinema recording without returning or saving its bytes.
+    pub fn discard_asciinema(&self) -> bool {
+        self.casting.store(false, Ordering::Release);
+        lock(&self.asciinema).take().is_some()
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.casting.load(Ordering::Acquire)
+    }
+
+    /// Export a static snapshot of the terminal buffer (scrollback + visible screen) as `.cast` v2.
+    pub fn export_asciinema_snapshot(&self, term: &Term<Listener>, title: Option<&str>) -> Vec<u8> {
+        use alacritty_terminal::index::{Column, Line, Point};
+        let top = term.topmost_line().0;
+        let bottom = term.bottommost_line().0;
+        let last_col = term.last_column();
+        let mut effective_bottom = None;
+        for l in (top..=bottom).rev() {
+            let line = term.bounds_to_string(
+                Point::new(Line(l), Column(0)),
+                Point::new(Line(l), last_col),
+            );
+            if !line.trim_end().is_empty() {
+                effective_bottom = Some(l);
+                break;
+            }
+        }
+        let cols = self.cols.load(Ordering::Relaxed);
+        let rows = self.rows.load(Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let est_bytes = effective_bottom.map_or(0, |end_l| {
+            usize::try_from(end_l.saturating_sub(top).saturating_add(1)).unwrap_or(0)
+                * usize::from(cols.max(1))
+        });
+        let mut writer = nekoterm_core::terminal::asciinema::SnapshotWriter::new(
+            cols, rows, ts, title, est_bytes,
+        );
+        if let Some(end_l) = effective_bottom {
+            for l in top..=end_l {
+                let line = term.bounds_to_string(
+                    Point::new(Line(l), Column(0)),
+                    Point::new(Line(l), last_col),
+                );
+                if !writer.push_line(line.trim_end(), l < end_l) {
+                    break;
+                }
+            }
+        }
+        writer.finish()
+    }
+
+    /// Sync inline graphics state with `grid` and return `(store_gen, visible_placements)`.
+    pub fn graphics_visible(
+        &self,
+        grid: crate::shell_state::GridMeta,
+    ) -> (u64, Vec<(Placement, u32, u32)>) {
+        let mut g = lock(&self.graphics);
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
+        g.sync(grid.epoch, grid.alt_screen, oldest);
+        let first_id = grid.scrolled.saturating_sub(grid.display_offset as i64);
+        let vis = g.visible_placements(first_id, grid.screen_lines, grid.alt_screen);
+        (g.generation(), vis)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(wake: UnboundedSender<()>) -> Shared {
+        Shared::new(80, 24, wake)
     }
 
     /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
@@ -302,6 +481,61 @@ impl Shared {
         lock(&self.title).clone()
     }
 
+    /// Apply a pre-scanned, pre-decoded event at the current cursor position under `term`.
+    fn apply_prepared_event(
+        &self,
+        processor: &mut Processor,
+        term: &mut Term<Listener>,
+        ev: PreparedStreamEvent,
+        session: &dyn Session,
+    ) {
+        match ev {
+            PreparedStreamEvent::Shell(sev) => self.shell_event(term, sev, session),
+            PreparedStreamEvent::Graphics(gev) => {
+                self.graphics_event_prepared(processor, term, gev, session);
+            }
+        }
+    }
+
+    fn graphics_event_prepared(
+        &self,
+        processor: &mut Processor,
+        term: &mut Term<Listener>,
+        ev: PreparedGraphics,
+        session: &dyn Session,
+    ) {
+        if !self.terminal_graphics.load(Ordering::Acquire) {
+            return;
+        }
+        let meta = crate::shell_state::GridMeta::from_term(term);
+        let cursor = term.grid().cursor.point;
+        let line_id = meta.scrolled.saturating_add(i64::from(cursor.line.0));
+        let col = u32::try_from(cursor.column.0).unwrap_or(u32::MAX);
+        let pcur = PlacementCursor {
+            line_id,
+            screen_top_line: meta.scrolled,
+            col,
+            screen_cols: self.cols.load(Ordering::Relaxed).max(1),
+            screen_rows: self.rows.load(Ordering::Relaxed).max(1),
+            cell_w_px: self.cell_w_px.load(Ordering::Relaxed).max(1),
+            cell_h_px: self.cell_h_px.load(Ordering::Relaxed).max(1),
+            alt_screen: meta.alt_screen,
+        };
+        let outcome = {
+            let mut g = lock(&self.graphics);
+            let oldest = meta.scrolled.saturating_sub(meta.history as i64);
+            g.sync(meta.epoch, meta.alt_screen, oldest);
+            g.apply_prepared(ev, pcur)
+        };
+        if outcome.move_cursor_down_rows > 0 {
+            let ind = b"\x1bD".repeat(outcome.move_cursor_down_rows as usize);
+            processor.advance(term, &ind);
+        }
+        if let Some(ack) = outcome.ack {
+            session.write(&ack);
+        }
+    }
+
     /// An event of shell integration found in the output: apply it to what the emulator has
     /// parsed so far (the caller holds the terminal lock and has fed everything up to it).
     fn shell_event(&self, term: &Term<Listener>, ev: ShellEvent, session: &dyn Session) {
@@ -326,6 +560,9 @@ impl Shared {
                 }
                 lock(&self.shell).mark(term, kind, exit)
             }
+            ShellEvent::Notification { title, body } => {
+                self.push_notification(title, body);
+            }
         }
     }
 
@@ -343,6 +580,39 @@ impl Shared {
         }
         self.stream_dirty.store(true, Ordering::SeqCst);
         self.notify.mark();
+    }
+
+    /// Queue a file-collision question from `DirSink::on_ask` and wake the UI.
+    pub fn push_inband_ask(&self, req: nekoterm_core::inband::AskRequest) {
+        if self.inband_closed.load(Ordering::SeqCst) {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+            return;
+        }
+        lock(&self.inband_queue).push_back(SharedInband::Ask(req));
+        if self.inband_closed.load(Ordering::SeqCst) {
+            self.skip_pending_inband_asks();
+            return;
+        }
+        self.notify.mark();
+    }
+
+    /// Answer any queued collision questions with `Skip` while preserving queued transfer events.
+    pub fn skip_pending_inband_asks(&self) {
+        let mut asks = Vec::new();
+        {
+            let mut q = lock(&self.inband_queue);
+            let mut kept = std::collections::VecDeque::with_capacity(q.len());
+            for item in q.drain(..) {
+                match item {
+                    SharedInband::Ask(req) => asks.push(req),
+                    msg @ SharedInband::Msg(_) => kept.push_back(msg),
+                }
+            }
+            *q = kept;
+        }
+        for req in asks {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+        }
     }
 }
 
@@ -391,10 +661,18 @@ impl EventListener for Listener {
             }
             TermEvent::Bell => {
                 self.shared.bell.store(true, Ordering::SeqCst);
+                self.shared.bell_seq.fetch_add(1, Ordering::SeqCst);
                 self.mark_dirty();
             }
-            // Clipboard access from the shell (OSC 52), cursor blink and
-            // mouse-cursor hints are not acted on yet.
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                self.shared.push_clipboard(text);
+            }
+            // ClipboardLoad is ALWAYS refused: never leak local clipboard contents to remote servers.
+            TermEvent::ClipboardLoad(_, _) => {}
+            TermEvent::CursorBlinkingChange => {
+                self.mark_dirty();
+            }
+            // Primary selection writes and mouse-cursor hints are not acted on.
             _ => {}
         }
     }
@@ -457,6 +735,8 @@ pub struct Terminal {
 pub struct EmuOptions {
     pub scrollback_lines: usize,
     pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
+    pub osc52: crate::osc52::Osc52Mode,
 }
 
 impl Default for EmuOptions {
@@ -464,6 +744,8 @@ impl Default for EmuOptions {
         EmuOptions {
             scrollback_lines: SCROLLBACK_LINES,
             cursor_shape: CursorShape::Block,
+            cursor_blink: false,
+            osc52: crate::osc52::Osc52Mode::Write,
         }
     }
 }
@@ -475,7 +757,12 @@ impl EmuOptions {
             scrolling_history: self.scrollback_lines.min(1_000_000),
             default_cursor_style: CursorStyle {
                 shape: self.cursor_shape,
-                blinking: false,
+                blinking: self.cursor_blink,
+            },
+            kitty_keyboard: true,
+            osc52: match self.osc52 {
+                crate::osc52::Osc52Mode::Off => Osc52::Disabled,
+                crate::osc52::Osc52Mode::Write => Osc52::OnlyCopy,
             },
             ..Config::default()
         }
@@ -513,6 +800,7 @@ impl Terminal {
 
     /// [`Terminal::start_logged`], taking over the text of `carry` (the emulator of the session
     /// this one replaces: a reconnect) with a marker line under it, see `history`.
+    #[cfg(test)]
     pub fn start_carrying(
         connected: Connected,
         cols: u16,
@@ -522,9 +810,28 @@ impl Terminal {
         log: Option<nekoterm_core::log::SessionLog>,
         carry: Option<Carried>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
+        Self::start_carrying_with_graphics(connected, cols, rows, theme, opts, log, carry, true)
+    }
+
+    /// [`Terminal::start_carrying`], initializing `ui.terminal_graphics` before the parser thread
+    /// starts so disabled graphics never decode or ACK early arrivals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_carrying_with_graphics(
+        connected: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+        opts: EmuOptions,
+        log: Option<nekoterm_core::log::SessionLog>,
+        carry: Option<Carried>,
+        terminal_graphics: bool,
+    ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
         let theme = Arc::new(Mutex::new(theme));
         let (wake, wake_rx) = unbounded();
         let shared = Arc::new(Shared::new(cols, rows, wake));
+        shared
+            .terminal_graphics
+            .store(terminal_graphics, Ordering::Release);
         let local = matches!(
             connected.session.kind(),
             None | Some(nekoterm_core::stream::SessionKind::Pty)
@@ -648,6 +955,15 @@ impl Terminal {
         *lock(&self.theme) = theme;
     }
 
+    /// Update active trigger rules for background notify/bell matching.
+    pub fn set_triggers(&self, matcher: Arc<nekoterm_store::triggers::TriggerMatcher>) {
+        let has_alerts = matcher.has_alerts();
+        *lock(&self.shared.triggers) = matcher;
+        self.shared
+            .has_alert_triggers
+            .store(has_alerts, Ordering::Release);
+    }
+
     /// Apply scrollback length and default cursor shape to the running emulator.
     pub fn set_options(&self, opts: EmuOptions) {
         {
@@ -689,6 +1005,11 @@ impl Terminal {
             .store(crate::tab_activity::mono_ns(), Ordering::SeqCst);
         self.shared.cols.store(cols, Ordering::Relaxed);
         self.shared.rows.store(rows, Ordering::Relaxed);
+        if self.shared.casting.load(Ordering::Acquire)
+            && let Some(rec) = lock(&self.shared.asciinema).as_mut()
+        {
+            rec.record_resize(cols, rows, Instant::now());
+        }
         {
             let mut term = self.term.lock();
             // Reflow renumbers lines: note where the marks are, resize, put them back.
@@ -716,6 +1037,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.shared.inband_closed.store(true, Ordering::SeqCst);
+        self.shared.skip_pending_inband_asks();
         self.session.close();
     }
 }
@@ -739,16 +1062,35 @@ fn parse_loop(
     let mut end: Option<SessionEnd> = None;
     // Whether the output changes the screen (`tab_activity`), kept across reads.
     let mut scan = crate::tab_activity::ContentScan::default();
+    let mut alert_scan = LineAlertScanner::default();
     let mut content = false;
     // This session's start (a new tab or a reconnect: each has its own parser thread).
     let mut start = crate::tab_activity::StartQuiet::new(crate::tab_activity::mono_ns());
     while end.is_none() {
         let first = events.recv();
+        let matcher = shared
+            .has_alert_triggers
+            .load(Ordering::Acquire)
+            .then(|| lock(&shared.triggers).clone());
+        if matcher.is_none() {
+            alert_scan.reset();
+        }
+        let mut batch_alerts = 0usize;
         match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
             Some(ev) => {
-                take_event(ev, &mut batch, &shared, &mut scan, &mut content);
+                take_event(
+                    ev,
+                    &mut batch,
+                    &shared,
+                    &*listener.session,
+                    &mut scan,
+                    &mut content,
+                    matcher.as_deref(),
+                    &mut alert_scan,
+                    &mut batch_alerts,
+                );
             }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
@@ -756,7 +1098,19 @@ fn parse_loop(
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
                 Some(SessionEvent::End(e)) => end = Some(e),
-                Some(ev) => total += take_event(ev, &mut batch, &shared, &mut scan, &mut content),
+                Some(ev) => {
+                    total += take_event(
+                        ev,
+                        &mut batch,
+                        &shared,
+                        &*listener.session,
+                        &mut scan,
+                        &mut content,
+                        matcher.as_deref(),
+                        &mut alert_scan,
+                        &mut batch_alerts,
+                    )
+                }
                 None => break,
             }
         }
@@ -813,19 +1167,133 @@ fn note_activity(shared: &Shared, start: &mut crate::tab_activity::StartQuiet, c
     }
 }
 
+const MAX_ALERT_LINE_BYTES: usize = 4096;
+const MAX_ALERTS_PER_BATCH: usize = 64;
+const MAX_QUEUED_TRIGGER_ALERTS: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+enum AnsiStripState {
+    #[default]
+    Normal,
+    Esc,
+    EscCharset,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Strips ANSI/OSC control sequences from terminal output and matches complete lines against
+/// active alert triggers without allocating when disabled.
+#[derive(Default)]
+struct LineAlertScanner {
+    state: AnsiStripState,
+    line: Vec<u8>,
+}
+
+impl LineAlertScanner {
+    fn reset(&mut self) {
+        self.state = AnsiStripState::Normal;
+        self.line.clear();
+    }
+
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        matcher: &nekoterm_store::triggers::TriggerMatcher,
+        budget: &mut usize,
+        on_match: &mut impl FnMut(nekoterm_store::triggers::AlertMatch),
+    ) {
+        for &b in bytes {
+            match self.state {
+                AnsiStripState::Normal => match b {
+                    0x1b => self.state = AnsiStripState::Esc,
+                    b'\n' => {
+                        if *budget < MAX_ALERTS_PER_BATCH && !self.line.is_empty() {
+                            let text = String::from_utf8_lossy(&self.line);
+                            for m in matcher.alert_matches(&text) {
+                                if *budget >= MAX_ALERTS_PER_BATCH {
+                                    break;
+                                }
+                                *budget += 1;
+                                on_match(m);
+                            }
+                        }
+                        self.line.clear();
+                    }
+                    b'\r' | 0x00..=0x08 | 0x0b..=0x1a | 0x1c..=0x1f | 0x7f => {}
+                    _ => {
+                        if self.line.len() < MAX_ALERT_LINE_BYTES {
+                            self.line.push(b);
+                        }
+                    }
+                },
+                AnsiStripState::Esc => {
+                    self.state = match b {
+                        b'[' => AnsiStripState::Csi,
+                        b']' | b'P' | b'_' | b'^' | b'X' => AnsiStripState::Osc,
+                        b'(' | b')' | b'*' | b'+' => AnsiStripState::EscCharset,
+                        _ => AnsiStripState::Normal,
+                    };
+                }
+                AnsiStripState::EscCharset => {
+                    self.state = AnsiStripState::Normal;
+                }
+                AnsiStripState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = AnsiStripState::Normal;
+                    }
+                }
+                AnsiStripState::Osc => match b {
+                    0x07 => self.state = AnsiStripState::Normal,
+                    0x1b => self.state = AnsiStripState::OscEsc,
+                    _ => {}
+                },
+                AnsiStripState::OscEsc => {
+                    self.state = if b == b'\\' {
+                        AnsiStripState::Normal
+                    } else if b == 0x1b {
+                        AnsiStripState::OscEsc
+                    } else {
+                        AnsiStripState::Osc
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
 /// notices are parsed but never logged as output; a state change updates the tab's status.
+#[allow(clippy::too_many_arguments)]
 fn take_event(
     ev: SessionEvent,
     batch: &mut Vec<Bytes>,
     shared: &Shared,
+    session: &dyn Session,
     scan: &mut crate::tab_activity::ContentScan,
     content: &mut bool,
+    matcher: Option<&nekoterm_store::triggers::TriggerMatcher>,
+    alert_scan: &mut LineAlertScanner,
+    batch_alerts: &mut usize,
 ) -> usize {
     match ev {
         SessionEvent::Output(b) => {
             // Echo of our own typing (below) is never activity; output that changes the screen is.
             *content |= scan.feed(&b);
+            if let Some(m) = matcher {
+                alert_scan.feed(&b, m, batch_alerts, &mut |hit| {
+                    if hit.bell {
+                        shared.bell.store(true, Ordering::SeqCst);
+                    }
+                    if hit.notify {
+                        let mut q = lock(&shared.trigger_alerts);
+                        if q.len() < MAX_QUEUED_TRIGGER_ALERTS {
+                            q.push(hit);
+                        }
+                    }
+                    shared.notify.mark();
+                });
+            }
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
             shared.gate.output(&b);
@@ -833,6 +1301,18 @@ fn take_event(
                 && let Some(a) = lock(&shared.log).as_ref()
             {
                 a.log.output_bytes(b.clone());
+            }
+            if shared.casting.load(Ordering::Acquire) {
+                let echo_off = shared.gate.is_hidden(&shared.facts(session));
+                let hit_cap = lock(&shared.asciinema)
+                    .as_mut()
+                    .is_some_and(|rec| rec.record_output(&b, echo_off, Instant::now()));
+                if hit_cap {
+                    shared.push_notice(
+                        "Terminal recording (.cast) reached the 64 MiB limit; further output is not recorded."
+                            .into(),
+                    );
+                }
             }
             let n = b.len();
             batch.push(b);
@@ -852,6 +1332,11 @@ fn take_event(
         SessionEvent::State(sc) => {
             lock(&shared.stream).apply(&sc);
             shared.stream_dirty.store(true, Ordering::SeqCst);
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::Inband(msg) => {
+            lock(&shared.inband_queue).push_back(SharedInband::Msg(msg));
             shared.notify.mark();
             0
         }
@@ -941,6 +1426,46 @@ fn tell_log_trouble(shared: &Shared) {
     }
 }
 
+enum PreparedStreamEvent {
+    Shell(ShellEvent),
+    Graphics(PreparedGraphics),
+}
+
+impl PreparedStreamEvent {
+    fn needs_sync_flush(&self) -> bool {
+        matches!(
+            self,
+            PreparedStreamEvent::Shell(ShellEvent::Mark { .. }) | PreparedStreamEvent::Graphics(_)
+        )
+    }
+}
+
+fn prepare_stream_event(shared: &Shared, ev: StreamEvent) -> Option<PreparedStreamEvent> {
+    match ev {
+        StreamEvent::Shell(sev) => Some(PreparedStreamEvent::Shell(sev)),
+        StreamEvent::Graphics(gev) => {
+            if !shared.terminal_graphics.load(Ordering::Acquire) {
+                return None;
+            }
+            let prep = match gev {
+                GraphicsEvent::Kitty(cmd) => {
+                    let asm = {
+                        let mut g = lock(&shared.graphics);
+                        g.assemble_kitty_chunk(cmd)
+                    };
+                    match asm {
+                        KittyAssembly::Buffered => return None,
+                        KittyAssembly::Failed(out) => PreparedGraphics::Outcome(out),
+                        KittyAssembly::Complete(full) => decode_prepared_kitty(full)?,
+                    }
+                }
+                other => decode_prepared_graphics(other)?,
+            };
+            Some(PreparedStreamEvent::Graphics(prep))
+        }
+    }
+}
+
 /// The VT parser and the scanner for shell integration's escape sequences, which the emulator
 /// ignores: the scanner finds them in the bytes about to be parsed, the parser gets the bytes in
 /// pieces that end right after each one, and the event is applied then, when the emulator's
@@ -948,7 +1473,7 @@ fn tell_log_trouble(shared: &Shared) {
 /// slice is one piece, found by one `memchr` for ESC.
 struct Parser {
     processor: Processor,
-    scanner: OscScanner,
+    scanner: StreamScanner,
     session: Arc<dyn Session>,
 }
 
@@ -957,26 +1482,14 @@ impl Parser {
         Parser {
             session,
             processor: Processor::new(),
-            scanner: OscScanner::new(nekoterm_core::platform::local_hostname()),
+            scanner: StreamScanner::new(nekoterm_core::platform::local_hostname()),
         }
-    }
-
-    fn advance(&mut self, term: &mut Term<Listener>, shared: &Shared, data: &[u8]) {
-        let session = &*self.session;
-        crate::shell_state::feed(
-            &mut self.processor,
-            &mut self.scanner,
-            term,
-            data,
-            |term, ev| shared.shell_event(term, ev, session),
-        );
     }
 }
 
-/// Parse `batch` under the terminal lock, releasing it whenever it has been
-/// held for [`MAX_LOCK_HOLD`] so the UI thread can take its turn (the fair
-/// lock hands it to whoever queued first). Time spent waiting for the lock is
-/// counted separately from time spent parsing.
+/// Pre-scan and pre-decode graphics in `batch` outside `term.lock()`, then feed `batch` into the
+/// emulator while holding `term.lock()` for at most [`MAX_LOCK_HOLD`] at a time so the UI thread
+/// can paint and handle input without stalling on image decoding.
 fn parse_batch(
     parser: &mut Parser,
     term: &FairMutex<Term<Listener>>,
@@ -984,16 +1497,63 @@ fn parse_batch(
     batch: &[Bytes],
     last_compacted_scrolled: &mut u64,
 ) {
+    let t_pre = Instant::now();
+    let mut segments: Vec<(Bytes, Option<PreparedStreamEvent>)> = Vec::with_capacity(batch.len());
+    for frame in batch {
+        let mut off = 0usize;
+        while off < frame.len() {
+            let (n, ev) = parser.scanner.scan(&frame[off..]);
+            let seg = frame.slice(off..off + n);
+            let prep = ev.and_then(|e| prepare_stream_event(shared, e));
+            segments.push((seg, prep));
+            off += n;
+        }
+    }
+    let mut parse = t_pre.elapsed();
+
     let mut wait = Duration::ZERO;
-    let mut parse = Duration::ZERO;
     let t = Instant::now();
     let mut guard = term.lock();
     wait += t.elapsed();
     let mut held_since = Instant::now();
-    for frame in batch {
-        for slice in frame.chunks(PARSE_SLICE) {
+    for (seg, mut prep) in segments {
+        if seg.is_empty() {
+            if let Some(ev) = prep {
+                let needs_sync = ev.needs_sync_flush();
+                let session = &*parser.session;
+                let t = Instant::now();
+                crate::shell_state::advance_with_sync(
+                    &mut parser.processor,
+                    &mut guard,
+                    &[],
+                    Some(ev),
+                    needs_sync,
+                    |proc, term, ev| shared.apply_prepared_event(proc, term, ev, session),
+                );
+                parse += t.elapsed();
+            }
+            continue;
+        }
+        let mut chunks = seg.chunks(PARSE_SLICE).peekable();
+        while let Some(slice) = chunks.next() {
+            let ev = if chunks.peek().is_none() {
+                prep.take()
+            } else {
+                None
+            };
+            let needs_sync = ev
+                .as_ref()
+                .is_some_and(PreparedStreamEvent::needs_sync_flush);
+            let session = &*parser.session;
             let t = Instant::now();
-            parser.advance(&mut guard, shared, slice);
+            crate::shell_state::advance_with_sync(
+                &mut parser.processor,
+                &mut guard,
+                slice,
+                ev,
+                needs_sync,
+                |proc, term, ev| shared.apply_prepared_event(proc, term, ev, session),
+            );
             parse += t.elapsed();
             if held_since.elapsed() >= MAX_LOCK_HOLD {
                 shared.sync_term_state(&guard, true);
@@ -2152,6 +2712,301 @@ mod tests {
         r.send("\x1b[?1l");
         settle(&mut r);
         assert!(!r.term.mode().contains(TermMode::APP_CURSOR));
+    }
+
+    #[test]
+    fn disabled_terminal_graphics_skips_decode_cursor_and_ack_and_toggle_clears_store() {
+        let mut r = rig();
+        r.term.shared.set_terminal_graphics(false);
+
+        // Feed Kitty `a=q` and `a=T` with explicit rows (`r=5`).
+        r.send("\x1b_Ga=q,f=32,s=1,v=1,i=1;/wAA/w==\x1b\\\x1b_Ga=T,f=32,s=1,v=1,i=2,c=4,r=5;/wAA/w==\x1b\\done");
+        settle(&mut r);
+
+        assert_eq!(lock(&r.term.shared.graphics).image_count(), 0);
+        assert!(lock(&r.term.shared.graphics).placements().is_empty());
+        assert!(
+            lock(&r.session.written).is_empty(),
+            "disabled graphics must emit zero PTY ACK bytes"
+        );
+        let cursor_row = r.term.term.lock().grid().cursor.point.line.0;
+        assert_eq!(cursor_row, 0, "disabled graphics must not move cursor down");
+
+        // Re-enable, place an image, then toggle back to false -> store clears.
+        r.term.shared.set_terminal_graphics(true);
+        r.send("\x1b_Ga=T,f=32,s=1,v=1,i=3,c=2,r=3;/wAA/w==\x1b\\ok");
+        settle(&mut r);
+        assert_eq!(lock(&r.term.shared.graphics).image_count(), 1);
+        assert_eq!(lock(&r.term.shared.graphics).placements().len(), 1);
+        assert!(!lock(&r.session.written).is_empty());
+
+        r.term.shared.set_terminal_graphics(false);
+        assert_eq!(lock(&r.term.shared.graphics).image_count(), 0);
+        assert!(lock(&r.term.shared.graphics).placements().is_empty());
+    }
+
+    #[test]
+    fn line_alert_scanner_strips_ansi_and_respects_bounds() {
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+        let rules = vec![TriggerRule {
+            id: "r1".into(),
+            name: "Fatal".into(),
+            enabled: true,
+            pattern: "FATAL".into(),
+            is_regex: false,
+            case_sensitive: true,
+            highlight_fg: None,
+            highlight_bg: None,
+            notify: true,
+            bell: true,
+        }];
+        let matcher = TriggerMatcher::compile(&rules);
+        let mut scanner = LineAlertScanner::default();
+        let mut budget = 0usize;
+        let mut hits = Vec::new();
+
+        // Split across chunks with ANSI SGR + OSC title sequences in between.
+        scanner.feed(
+            b"\x1b]0;build\x07\x1b[31mFAT",
+            &matcher,
+            &mut budget,
+            &mut |h| hits.push(h),
+        );
+        assert!(hits.is_empty(), "must wait for newline before alerting");
+        scanner.feed(
+            b"AL\x1b[0m: disk full\r\n",
+            &matcher,
+            &mut budget,
+            &mut |h| hits.push(h),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_name, "Fatal");
+        assert!(hits[0].notify && hits[0].bell);
+
+        // Exceeding MAX_ALERT_LINE_BYTES truncates safely and resets on newline.
+        let long = vec![b'a'; MAX_ALERT_LINE_BYTES + 200];
+        scanner.feed(&long, &matcher, &mut budget, &mut |h| hits.push(h));
+        scanner.feed(b"FATAL\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        assert_eq!(hits.len(), 1, "truncated tail after 4 KiB does not trigger");
+
+        // Subsequent normal line after newline matches again.
+        scanner.feed(b"FATAL ok\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn line_alert_scanner_strips_charset_designate_sequences() {
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+        let rules = vec![
+            TriggerRule {
+                id: "r-b".into(),
+                name: "LetterB".into(),
+                enabled: true,
+                pattern: "^B".into(),
+                is_regex: true,
+                case_sensitive: true,
+                highlight_fg: None,
+                highlight_bg: None,
+                notify: true,
+                bell: false,
+            },
+            TriggerRule {
+                id: "r-exact".into(),
+                name: "ExactOK".into(),
+                enabled: true,
+                pattern: "^OK$".into(),
+                is_regex: true,
+                case_sensitive: true,
+                highlight_fg: None,
+                highlight_bg: None,
+                notify: true,
+                bell: false,
+            },
+        ];
+        let matcher = TriggerMatcher::compile(&rules);
+        let mut scanner = LineAlertScanner::default();
+        let mut budget = 0usize;
+        let mut hits = Vec::new();
+        scanner.feed(b"\x1b(B\x1b)0OK\n", &matcher, &mut budget, &mut |h| {
+            hits.push(h)
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "r-exact");
+    }
+
+    #[test]
+    fn osc52_queues_clipboard_write_drops_oversized_and_refuses_clipboard_load() {
+        let mut r = rig();
+        // "hello" base64 = "aGVsbG8="
+        r.term.shared.notify.clear();
+        r.send("\x1b]52;c;aGVsbG8=\x07");
+        r.next_wake();
+        assert_eq!(r.term.shared.take_clipboard().as_deref(), Some("hello"));
+
+        // ClipboardLoad query (OSC 52;c;?) MUST ALWAYS be refused: no PTY reply is written.
+        r.term.shared.notify.clear();
+        r.send("\x1b]52;c;?\x07\x1b[5n"); // DSR fence so we know parser processed both
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(written.contains("\x1b[0n"));
+        assert!(
+            !written.contains("\x1b]52;"),
+            "ClipboardLoad must never write an OSC 52 reply: {written:?}"
+        );
+
+        // Oversized OSC 52 (> 1 MiB decoded) is dropped safely.
+        let big = "A".repeat(4 * (crate::osc52::MAX_OSC52_BYTES / 3 + 10));
+        r.term.shared.notify.clear();
+        r.send(&format!("\x1b]52;c;{big}\x07\x1b[5n"));
+        r.next_wake();
+        assert!(r.term.shared.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn kitty_keyboard_mode_sequences_update_term_mode() {
+        let mut r = rig();
+        assert!(
+            !r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+        r.term.shared.notify.clear();
+        r.send("\x1b[>1u\x1b[5n");
+        r.next_wake();
+        assert!(
+            r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+        r.term.shared.notify.clear();
+        r.send("\x1b[<u\x1b[5n");
+        r.next_wake();
+        assert!(
+            !r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_stack_overflow_does_not_panic_and_reports_csi_eq_mode() {
+        let mut r = rig();
+        let mut payload = "\x1b[>1u".repeat(4100);
+        payload.push_str("\x1b[5n");
+        r.term.shared.notify.clear();
+        r.send(&payload);
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(
+            written.contains("\x1b[0n"),
+            "expected DSR reply: {written:?}"
+        );
+        assert!(
+            r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+
+        // CSI = 1;1 u followed by CSI ? u must report the active mode bit (1), not 0.
+        r.session.written.lock().unwrap().clear();
+        r.term.shared.notify.clear();
+        r.send("\x1b[<4096u\x1b[=1;1u\x1b[?u\x1b[5n");
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(
+            written.contains("\x1b[?1u"),
+            "expected Kitty mode report \\x1b[?1u: {written:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_osc52_is_rejected_before_emitting_clipboard_store() {
+        #[derive(Clone)]
+        struct RecordingListener(Arc<Mutex<Vec<TermEvent>>>);
+        impl EventListener for RecordingListener {
+            fn send_event(&self, event: TermEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dims = Dims {
+            cols: 80,
+            lines: 24,
+        };
+        let mut term = Term::new(
+            EmuOptions::default().config(),
+            &dims,
+            RecordingListener(events.clone()),
+        );
+        let mut processor: Processor = Processor::new();
+        let big_b64 = "A".repeat(4 * (crate::osc52::MAX_OSC52_BYTES / 3 + 10));
+        let seq = format!("\x1b]52;c;{big_b64}\x07\x1b[5n");
+        processor.advance(&mut term, seq.as_bytes());
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|e| matches!(e, TermEvent::ClipboardStore(..))),
+            "oversized OSC 52 must not emit ClipboardStore"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, TermEvent::PtyWrite(s) if s == "\x1b[0n")),
+            "DSR fence should still be processed"
+        );
+    }
+
+    #[test]
+    fn bell_event_increments_counter_and_wakes_ui() {
+        let mut r = rig();
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 0);
+        r.send("\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 1);
+        r.send("hi\x07\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn decscusr_overrides_cursor_shape_and_resets_to_default() {
+        let mut r = rig();
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
+        // DECSCUSR 6 = steady beam
+        r.send("\x1b[6 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Beam,
+                blinking: false
+            }
+        );
+        // DECSCUSR 3 = blinking underline
+        r.send("\x1b[3 q");
+        settle(&mut r);
+        assert_eq!(
+            r.term.term.lock().cursor_style(),
+            CursorStyle {
+                shape: CursorShape::Underline,
+                blinking: true
+            }
+        );
+        // DECSCUSR 0 = reset to user default
+        r.send("\x1b[0 q");
+        settle(&mut r);
+        assert_eq!(r.term.term.lock().cursor_style().shape, CursorShape::Block);
     }
 
     #[test]

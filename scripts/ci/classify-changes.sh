@@ -150,8 +150,8 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_gui=true
       ;;
 
-    # In-band transfer engine & fixture/tests (crates/nekoterm does not enable feature `inband`;
-    # update this arm if the GUI ever enables in-band transfer).
+    # In-band transfer engine & fixture/tests (GUI enables feature `inband`, so engine changes
+    # also trigger `e2e_gui`).
     crates/nekoterm-core/src/inband/* \
     | crates/nekoterm-core/tests/inband_* \
     | crates/nekoterm-core/tests/fixture/inband/* \
@@ -161,6 +161,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       rust_test=true
       cross_windows=true
       docker=true
+      e2e_gui=true
       ;;
 
     # SSH / SFTP / telnet core integration tests & runners.

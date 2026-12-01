@@ -2,6 +2,7 @@
 //! only helps. Typing narrows the list, Down opens it, Enter takes the highlighted entry (or the
 //! typed text when nothing is highlighted), Esc closes the list first and then cancels.
 
+use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use gpui::{
@@ -26,6 +27,11 @@ pub fn combo_matches(lower: &[String], preferred: usize, query: &str) -> Vec<usi
     out.extend((0..options.len()).filter(|&i| !lower[i].starts_with(&q) && lower[i].contains(&q)));
     out.truncate(MAX_ROWS);
     out
+}
+
+/// Sanitize one combo option for display so hidden format / BiDi override characters cannot spoof UI text.
+pub fn option_display_text(option: &str) -> String {
+    display_text(option, 60)
 }
 
 /// Most entries ever listed (the list scrolls; a font list can hold hundreds).
@@ -125,6 +131,20 @@ impl Combo {
 
     pub fn set_palette(&mut self, p: Palette) {
         self.palette = p;
+    }
+
+    pub fn set_width(&mut self, w: f32) {
+        self.width = w;
+    }
+
+    pub fn set_options(&mut self, options: Vec<String>, preferred: usize, cx: &mut Context<Self>) {
+        self.lower = options.iter().map(|o| o.to_lowercase()).collect();
+        self.options = options;
+        self.preferred = preferred;
+        let q = self.field.read(cx).text().to_string();
+        self.matches = combo_matches(&self.lower, self.preferred, &q);
+        self.hi = None;
+        cx.notify();
     }
 
     /// Close the list (a page switch, Esc).
@@ -277,6 +297,7 @@ impl Render for Combo {
                 }));
             for (m, &oi) in self.matches.iter().enumerate() {
                 let hi = self.hi == Some(m);
+                let label = option_display_text(&self.options[oi]);
                 let mut row = div()
                     .id(("combo-opt", m))
                     .px_2()
@@ -285,7 +306,7 @@ impl Render for Combo {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(if hi { p.selected_text } else { p.text }))
-                    .child(self.options[oi].clone())
+                    .child(label)
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.hi != Some(m) {
                             this.hi = Some(m);
@@ -373,5 +394,49 @@ mod tests {
     #[test]
     fn a_preferred_count_larger_than_the_list_is_clamped() {
         assert_eq!(combo_matches(&o(&["a"]), 5, ""), vec![0]);
+    }
+
+    #[test]
+    fn option_display_text_strips_bidi_override_and_control_chars() {
+        let poisoned = "ops\u{202E}evil\nline2\u{200B}";
+        let clean = option_display_text(poisoned);
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\n'));
+        assert_eq!(clean, "opsevil line2");
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn combo_render_opens_with_sanitized_bidi_option(cx: &mut gpui::TestAppContext) {
+        struct Host {
+            combo: Entity<Combo>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.combo.clone())
+            }
+        }
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let (host, cx): (_, &mut gpui::VisualTestContext) = cx.add_window_view(|_window, cx| {
+            let combo = new_combo(
+                "test-combo",
+                "",
+                "folder",
+                vec!["Ops\u{202E}admin".into()],
+                1,
+                p,
+                cx,
+            );
+            combo.update(cx, |c, cx| c.toggle(cx));
+            Host { combo }
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |h, cx| {
+            let c = h.combo.read(cx);
+            assert!(c.is_open());
+            assert_eq!(c.matches, vec![0]);
+            assert!(!option_display_text(&c.options[0]).contains('\u{202E}'));
+        });
     }
 }

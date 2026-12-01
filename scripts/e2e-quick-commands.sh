@@ -72,7 +72,7 @@ waitfile() { for _ in $(seq $(( ${2:-5} * 5 ))); do [ -e "$1" ] && return 0; sle
 # Settings dialog, Quick commands category (the row after Secrets). The buttons under the list sit
 # 46 px lower for every row in it (247 for an empty list: its message is a little shorter).
 # Settings has a search field above the pages (the content sits 40 px lower than without it).
-open_quick() { key ctrl+comma 1.2; click 165 362 0.8; }
+open_quick() { key ctrl+comma 1.8; click 165 365 0.8; }
 # Find the vertical centre of the primary blue "Add" button (same row as Delete) directly from
 # the window so font wrapping in the intro/empty-state text cannot shift clicks off the row.
 btn_y() {
@@ -306,7 +306,7 @@ def p(k, down): xt.XTestFakeKeyEvent(d, k, 1 if down else 0, 0); x11.XFlush(d)
 c, a, r = kc("Control_L"), kc("Alt_L"), kc("r")
 p(c, True); time.sleep(0.03); p(a, True); time.sleep(0.03); p(r, True)
 time.sleep(float(sys.argv[1]))
-p(r, False); time.sleep(0.05); p(a, False); time.sleep(0.05); p(c, False)
+p(r, False); time.sleep(0.15); p(a, False); time.sleep(0.08); p(c, False)
 x11.XSync(d, 0)
 PY
 }
