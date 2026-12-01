@@ -1028,8 +1028,9 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         message: app::describe_store_error(&e),
         newer_version: false,
     };
-    let profile_existed = store.profile_exists().map_err(fail)?;
-    let mut settings = store.settings().map_err(fail)?;
+    let snap = store.load_startup_snapshot().map_err(fail)?;
+    let profile_existed = snap.profile_existed;
+    let mut settings = snap.settings;
     // Confirmation records of shortcuts that are gone (or made under the old fingerprint) go now,
     // not only when Settings next writes the list.
     if binding_trust::apply(&mut settings.clone(), &[]) {
@@ -1059,13 +1060,11 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
             }
         }
     }
-    let themes = store.list_themes().map_err(fail)?;
-    let profiles = store.list_profiles().map_err(fail)?;
     Ok(Opened {
         store,
         settings,
-        themes,
-        profiles,
+        themes: snap.themes,
+        profiles: snap.profiles,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
         profile_existed,
     })

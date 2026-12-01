@@ -488,24 +488,41 @@ const BUILTINS: &[B] = &[
     },
 ];
 
+const DEFAULT_DARK_UI: UiColors = UiColors {
+    accent: Color::hex(0x2472c8),
+    tab_bar_bg: Color::hex(0x161616),
+    tab_active_bg: Color::hex(0x1e1e1e),
+    tab_text: Color::hex(0xe0e0e0),
+    tab_text_dim: Color::hex(0x8a8a8a),
+};
+
 /// All built-in themes, in display order (dark default first).
 pub fn builtin_themes() -> Vec<Theme> {
     let mut v: Vec<Theme> = BUILTINS.iter().map(B::build).collect();
     // The app's original dark chrome colours, so adopting the store changes nothing visually.
     if let Some(t) = v.first_mut() {
-        t.ui = Some(UiColors {
-            accent: Color::hex(0x2472c8),
-            tab_bar_bg: Color::hex(0x161616),
-            tab_active_bg: Color::hex(0x1e1e1e),
-            tab_text: Color::hex(0xe0e0e0),
-            tab_text_dim: Color::hex(0x8a8a8a),
-        });
+        t.ui = Some(DEFAULT_DARK_UI);
     }
     v
 }
 
 pub fn builtin_theme(id: &str) -> Option<Theme> {
-    builtin_themes().into_iter().find(|t| t.id == id)
+    let idx = BUILTINS.iter().position(|b| b.id == id)?;
+    let mut t = BUILTINS[idx].build();
+    if idx == 0 {
+        t.ui = Some(DEFAULT_DARK_UI);
+    }
+    Some(t)
+}
+
+pub(crate) fn list_user_themes_on(c: &rusqlite::Connection) -> Result<Vec<Theme>> {
+    let mut stmt = c.prepare_cached("SELECT data FROM themes ORDER BY name COLLATE NOCASE, id")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(serde_json::from_str(&r?)?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -521,15 +538,7 @@ impl Store {
     }
 
     pub fn list_user_themes(&self) -> Result<Vec<Theme>> {
-        self.with_conn(|c| {
-            let mut stmt = c.prepare("SELECT data FROM themes ORDER BY name COLLATE NOCASE, id")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(serde_json::from_str(&r?)?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_user_themes_on)
     }
 
     pub fn get_theme(&self, id: &str) -> Result<Theme> {
@@ -537,8 +546,10 @@ impl Store {
             return Ok(t);
         }
         self.with_conn(|c| {
-            let data: Option<String> =
-                optional(c.query_row("SELECT data FROM themes WHERE id = ?1", [id], |r| r.get(0)))?;
+            let data: Option<String> = optional(
+                c.prepare_cached("SELECT data FROM themes WHERE id = ?1")?
+                    .query_row([id], |r| r.get(0)),
+            )?;
             match data {
                 Some(d) => Ok(serde_json::from_str(&d)?),
                 None => Err(Error::not_found("theme", id)),
@@ -574,15 +585,15 @@ impl Store {
             return Err(Error::ReadOnly(theme.id.clone()));
         }
         let n = self.with_conn(|c| {
-            Ok(c.execute(
+            Ok(c.prepare_cached(
                 "UPDATE themes SET name = ?2, updated_at = ?3, data = ?4 WHERE id = ?1",
-                rusqlite::params![
-                    theme.id,
-                    theme.name,
-                    now_ms(),
-                    serde_json::to_string(theme)?
-                ],
-            )?)
+            )?
+            .execute(rusqlite::params![
+                theme.id,
+                theme.name,
+                now_ms(),
+                serde_json::to_string(theme)?
+            ])?)
         })?;
         if n == 0 {
             return Err(Error::not_found("theme", &theme.id));
@@ -594,7 +605,10 @@ impl Store {
         if builtin_theme(id).is_some() {
             return Err(Error::ReadOnly(id.to_string()));
         }
-        let n = self.with_conn(|c| Ok(c.execute("DELETE FROM themes WHERE id = ?1", [id])?))?;
+        let n = self.with_conn(|c| {
+            Ok(c.prepare_cached("DELETE FROM themes WHERE id = ?1")?
+                .execute([id])?)
+        })?;
         if n == 0 {
             return Err(Error::not_found("theme", id));
         }
@@ -611,22 +625,30 @@ impl Store {
 }
 
 pub(crate) fn insert_theme(tx: &rusqlite::Connection, t: &Theme, replace: bool) -> Result<()> {
-    let verb = if replace {
-        "INSERT OR REPLACE"
+    let sql = if replace {
+        "INSERT OR REPLACE INTO themes(id, name, created_at, updated_at, data) VALUES (?1, ?2, ?3, ?3, ?4)"
     } else {
-        "INSERT"
+        "INSERT INTO themes(id, name, created_at, updated_at, data) VALUES (?1, ?2, ?3, ?3, ?4)"
     };
     let now = now_ms();
-    tx.execute(
-        &format!("{verb} INTO themes(id, name, created_at, updated_at, data) VALUES (?1, ?2, ?3, ?3, ?4)"),
-        rusqlite::params![t.id, t.name, now, serde_json::to_string(t)?],
-    )
-    .map_err(|e| match e {
-        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
-            Error::AlreadyExists { kind: "theme", id: t.id.clone() }
-        }
-        e => Error::Db(e),
-    })?;
+    tx.prepare_cached(sql)?
+        .execute(rusqlite::params![
+            t.id,
+            t.name,
+            now,
+            serde_json::to_string(t)?
+        ])
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(f, _)
+                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Error::AlreadyExists {
+                    kind: "theme",
+                    id: t.id.clone(),
+                }
+            }
+            e => Error::Db(e),
+        })?;
     Ok(())
 }
 
@@ -747,5 +769,14 @@ mod tests {
         assert_eq!(s.active_theme().unwrap().name, "Dracula");
         s.update_settings(|c| c.theme_id = "gone".into()).unwrap();
         assert_eq!(s.active_theme().unwrap().id, DEFAULT_DARK_ID);
+    }
+
+    #[test]
+    fn builtin_theme_matches_builtin_themes() {
+        let all = builtin_themes();
+        for t in &all {
+            assert_eq!(builtin_theme(&t.id).as_ref(), Some(t));
+        }
+        assert!(builtin_theme("builtin:missing").is_none());
     }
 }

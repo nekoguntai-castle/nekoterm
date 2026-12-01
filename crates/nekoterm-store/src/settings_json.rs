@@ -64,9 +64,10 @@ pub fn file_settings() -> impl Iterator<Item = &'static SettingInfo> {
 /// ending with a newline.
 pub fn export(s: &AppSettings) -> String {
     let mut out = String::from("{\n");
+    let s_map = settings_object(s);
     let mut entries: Vec<(String, Value)> = vec![(COMMENT_KEY.into(), Value::from(COMMENT))];
     for i in file_settings() {
-        let v = i.stored_value(s);
+        let v = i.stored_value_in(&s_map);
         let v = if v.is_null() {
             i.default.effective_json()
         } else {
@@ -353,7 +354,8 @@ fn import_with(
         );
     };
 
-    let mut map = settings_object(current);
+    let current_map = settings_object(current);
+    let mut map = current_map.clone();
     for (key, value) in &doc {
         if comment_or_untouched(key, value, baseline) {
             continue;
@@ -403,6 +405,7 @@ fn import_with(
         Ok(s) => s,
         Err(_) => return fail(current, report, "a setting has the wrong shape".into()),
     };
+    let settings_map = settings_object(&settings);
 
     for (key, value) in doc
         .iter()
@@ -415,7 +418,10 @@ fn import_with(
         if report.rejected.iter().any(|r| r.key == info.key) {
             continue;
         }
-        if same(&info.stored_value(current), &info.stored_value(&settings)) {
+        if same(
+            &info.stored_value_in(&current_map),
+            &info.stored_value_in(&settings_map),
+        ) {
             report.unchanged.push(info.key.to_string());
         } else {
             report.applied.push(info.key.to_string());

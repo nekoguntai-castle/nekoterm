@@ -80,18 +80,19 @@ fn ident_of(salt: &[u8], verifier_nonce: &[u8]) -> Vec<u8> {
 }
 
 fn read_meta_on(conn: &Connection) -> Result<Option<Meta>> {
-    optional(conn.query_row(
-        "SELECT kdf_m_kib, kdf_t, kdf_p, salt, verifier_nonce, verifier_ct FROM vault_meta WHERE id = 1",
-        [],
-        |r| {
+    optional(
+        conn.prepare_cached(
+            "SELECT kdf_m_kib, kdf_t, kdf_p, salt, verifier_nonce, verifier_ct FROM vault_meta WHERE id = 1",
+        )?
+        .query_row([], |r| {
             Ok(Meta {
                 params: KdfParams { m_kib: r.get(0)?, t: r.get(1)?, p: r.get(2)? },
                 salt: r.get(3)?,
                 verifier_nonce: r.get(4)?,
                 verifier_ct: r.get(5)?,
             })
-        },
-    ))
+        }),
+    )
 }
 
 impl Store {
@@ -178,11 +179,11 @@ impl Vault {
             &crypto::secret_aad(&key.owner, &key.slot),
             value.expose().as_bytes(),
         )?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(owner, slot) DO UPDATE SET nonce = excluded.nonce, ct = excluded.ct, updated_at = excluded.updated_at",
-            params![key.owner, key.slot, nonce.as_slice(), ct, now_ms()],
-        )?;
+        )?
+        .execute(params![key.owner, key.slot, nonce.as_slice(), ct, now_ms()])?;
         crate::secrets::pin_vault_if_unresolved(conn)
     }
 
@@ -192,11 +193,12 @@ impl Vault {
         key: &SecretKey,
     ) -> Result<Option<SecretString>> {
         let k = self.key_on(conn)?;
-        let row: Option<(Vec<u8>, Vec<u8>)> = optional(conn.query_row(
-            "SELECT nonce, ct FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
-            params![key.owner, key.slot],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = optional(
+            conn.prepare_cached(
+                "SELECT nonce, ct FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
+            )?
+            .query_row(params![key.owner, key.slot], |r| Ok((r.get(0)?, r.get(1)?))),
+        )?;
         let Some((nonce, ct)) = row else {
             return Ok(None);
         };
@@ -351,15 +353,16 @@ impl Vault {
                     it.collect::<std::result::Result<_, _>>()?
                 };
                 let now = now_ms();
+                let mut upd = tx.prepare_cached(
+                    "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
+                )?;
                 for (owner, slot, nonce, ct) in rows {
                     let aad = crypto::secret_aad(&owner, &slot);
                     let plain = crypto::open(&old_key, &aad, &nonce, &ct)?;
                     let (n2, c2) = crypto::seal(&new_key, &aad, &plain)?;
-                    tx.execute(
-                        "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
-                        params![owner, slot, n2.as_slice(), c2, now],
-                    )?;
+                    upd.execute(params![owner, slot, n2.as_slice(), c2, now])?;
                 }
+                drop(upd);
                 tx.execute(
                     "UPDATE vault_meta SET kdf_m_kib = ?1, kdf_t = ?2, kdf_p = ?3, salt = ?4, verifier_nonce = ?5, verifier_ct = ?6 WHERE id = 1",
                     params![new_params.m_kib, new_params.t, new_params.p, new_salt.as_slice(), vn.as_slice(), vc],
@@ -404,7 +407,8 @@ impl Vault {
     /// Names (never values) of everything stored.
     pub fn list_keys(&self) -> Result<Vec<SecretKey>> {
         self.store.with_conn(|c| {
-            let mut st = c.prepare("SELECT owner, slot FROM vault_secrets ORDER BY owner, slot")?;
+            let mut st =
+                c.prepare_cached("SELECT owner, slot FROM vault_secrets ORDER BY owner, slot")?;
             let it = st.query_map([], |r| {
                 Ok(SecretKey {
                     owner: r.get(0)?,
@@ -423,7 +427,8 @@ impl Vault {
     /// Delete every secret of `owner`.
     pub fn delete_owner(&self, owner: &str) -> Result<()> {
         self.store.with_conn(|c| {
-            c.execute("DELETE FROM vault_secrets WHERE owner = ?1", [owner])?;
+            c.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1")?
+                .execute([owner])?;
             Ok(())
         })
     }
@@ -486,10 +491,11 @@ impl SecretStore for Vault {
         // Deleting does not need the key, so a locked vault can still drop
         // secrets of removed bookmarks.
         self.store.with_conn(|c| {
-            Ok(c.execute(
-                "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
-                params![key.owner, key.slot],
-            )? > 0)
+            Ok(
+                c.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?
+                    .execute(params![key.owner, key.slot])?
+                    > 0,
+            )
         })
     }
 

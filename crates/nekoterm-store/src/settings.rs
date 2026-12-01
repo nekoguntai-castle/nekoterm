@@ -210,7 +210,7 @@ impl AppSettings {
 }
 
 pub(crate) fn settings_map_on(c: &rusqlite::Connection) -> Result<Map<String, Value>> {
-    let mut stmt = c.prepare("SELECT key, value FROM settings")?;
+    let mut stmt = c.prepare_cached("SELECT key, value FROM settings")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut map = Map::new();
     for row in rows {
@@ -243,8 +243,14 @@ impl Store {
     /// Whether this profile was used before: any settings row, or any bookmark. A profile made
     /// by the very start asking has neither yet.
     pub fn profile_exists(&self) -> Result<bool> {
-        let settings = !self.settings_map()?.is_empty();
-        Ok(settings || self.count_bookmarks()? > 0)
+        self.with_read_tx(|tx| {
+            let exists: i64 = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM settings) OR EXISTS(SELECT 1 FROM bookmarks)",
+                )?
+                .query_row([], |r| r.get(0))?;
+            Ok(exists != 0)
+        })
     }
 
     pub(crate) fn settings_map(&self) -> Result<Map<String, Value>> {
@@ -268,19 +274,20 @@ impl Store {
             f(&mut s);
             let after = s.to_map()?;
             let now = now_ms();
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )?;
             for (k, v) in &after {
                 if before.get(k) != Some(v) {
-                    tx.execute(
-                        "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        rusqlite::params![k, serde_json::to_string(v)?, now],
-                    )?;
+                    upsert.execute(rusqlite::params![k, serde_json::to_string(v)?, now])?;
                     changed.push(k.clone());
                 }
             }
+            let mut del = tx.prepare_cached("DELETE FROM settings WHERE key = ?1")?;
             for k in before.keys() {
                 if !after.contains_key(k) {
-                    tx.execute("DELETE FROM settings WHERE key = ?1", [k])?;
+                    del.execute([k])?;
                     changed.push(k.clone());
                 }
             }
@@ -297,6 +304,32 @@ impl Store {
     /// Set one key by name (for keys not modelled by [`AppSettings`], or for
     /// generic UI code). Unknown keys land in `extra`.
     pub fn set_setting_raw(&self, key: &str, value: Value) -> Result<()> {
+        if !crate::settings_registry::is_typed_row(key) {
+            let changed = self.with_tx(|tx| {
+                let existing: Option<String> = crate::theme::optional(
+                    tx.prepare_cached("SELECT value FROM settings WHERE key = ?1")?
+                        .query_row([key], |r| r.get(0)),
+                )?;
+                let same = existing
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .is_some_and(|old| old == value);
+                if same {
+                    return Ok(false);
+                }
+                tx.prepare_cached(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                )?
+                .execute(rusqlite::params![key, serde_json::to_string(&value)?, now_ms()])?;
+                Ok(true)
+            })?;
+            if changed {
+                self.notify(&SettingsChange {
+                    keys: vec![key.to_string()],
+                });
+            }
+            return Ok(());
+        }
         self.update_settings(|s| {
             let mut m = s.to_map().unwrap_or_default();
             m.insert(key.to_string(), value.clone());
@@ -307,8 +340,12 @@ impl Store {
 
     /// Reset one key to its default (removes the row).
     pub fn reset_setting(&self, key: &str) -> Result<()> {
-        let existed =
-            self.with_tx(|tx| Ok(tx.execute("DELETE FROM settings WHERE key = ?1", [key])? > 0))?;
+        let existed = self.with_tx(|tx| {
+            Ok(tx
+                .prepare_cached("DELETE FROM settings WHERE key = ?1")?
+                .execute([key])?
+                > 0)
+        })?;
         if existed {
             self.notify(&SettingsChange {
                 keys: vec![key.to_string()],
@@ -558,5 +595,53 @@ mod profile_tests {
     #[test]
     fn the_last_run_version_stays_on_this_machine() {
         assert!(!PORTABLE_SETTINGS.contains(&"last_run_version"));
+    }
+
+    #[test]
+    fn set_setting_raw_fast_path_notifies_only_on_change_and_keeps_typed_validation() {
+        let s = Store::open_in_memory().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen2 = seen.clone();
+        s.subscribe_settings(move |c| seen2.lock().unwrap().push(c.keys.clone()));
+
+        s.set_setting_raw("ui.sidebar_width", serde_json::json!(280.0))
+            .unwrap();
+        // Setting the exact same value should not emit a change notification.
+        s.set_setting_raw("ui.sidebar_width", serde_json::json!(280.0))
+            .unwrap();
+        // Changing the value emits one notification.
+        s.set_setting_raw("ui.sidebar_width", serde_json::json!(300.0))
+            .unwrap();
+        // Setting a corrupt raw row gets overwritten cleanly.
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('ui.corrupt', 'not-json', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.set_setting_raw("ui.corrupt", serde_json::json!(true))
+            .unwrap();
+        // Typed row still goes through typed deserialisation / fallback.
+        s.set_setting_raw("font_size", serde_json::json!("bad"))
+            .unwrap();
+        assert_eq!(s.settings().unwrap().font_size, 14.0);
+        assert_eq!(
+            s.settings().unwrap().extra.get("ui.sidebar_width"),
+            Some(&serde_json::json!(300.0))
+        );
+        assert_eq!(
+            s.settings().unwrap().extra.get("ui.corrupt"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                vec!["ui.sidebar_width".to_string()],
+                vec!["ui.sidebar_width".to_string()],
+                vec!["ui.corrupt".to_string()],
+            ]
+        );
     }
 }
