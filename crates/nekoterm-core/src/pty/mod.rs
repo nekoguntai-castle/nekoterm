@@ -28,6 +28,7 @@
 
 use bytes::Bytes;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 pub(crate) mod coalesce;
 
@@ -128,6 +129,79 @@ pub enum Event {
     Data(Bytes),
     /// The last event of every session; its state is final. Nothing follows.
     Exit(State),
+}
+
+impl Event {
+    pub(crate) fn into_session_event(self) -> crate::stream::SessionEvent {
+        match self {
+            Event::Data(b) => crate::stream::SessionEvent::Data(b),
+            Event::Exit(s) => crate::stream::SessionEvent::End(s.into()),
+        }
+    }
+}
+
+/// Internal event target shared by the PTY backends so `stream::spawn_pty` can emit
+/// `SessionEvent` directly without an intermediate `pty-events` forwarding thread.
+#[derive(Clone)]
+pub(crate) enum EventSink {
+    Pty(mpsc::Sender<Event>),
+    Stream(mpsc::Sender<crate::stream::SessionEvent>),
+}
+
+pub(crate) enum EventPermit<'a> {
+    Pty(mpsc::Permit<'a, Event>),
+    Stream(mpsc::Permit<'a, crate::stream::SessionEvent>),
+}
+
+impl EventPermit<'_> {
+    pub(crate) fn send(self, ev: Event) {
+        match self {
+            EventPermit::Pty(p) => p.send(ev),
+            EventPermit::Stream(p) => p.send(ev.into_session_event()),
+        }
+    }
+}
+
+pub(crate) enum TrySendEventError {
+    Full(Event),
+    Closed,
+}
+
+impl EventSink {
+    pub(crate) fn try_send(&self, ev: Event) -> Result<(), TrySendEventError> {
+        match self {
+            EventSink::Pty(tx) => match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(ev);
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(())) => Err(TrySendEventError::Full(ev)),
+                Err(mpsc::error::TrySendError::Closed(())) => Err(TrySendEventError::Closed),
+            },
+            EventSink::Stream(tx) => match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(ev.into_session_event());
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(())) => Err(TrySendEventError::Full(ev)),
+                Err(mpsc::error::TrySendError::Closed(())) => Err(TrySendEventError::Closed),
+            },
+        }
+    }
+
+    pub(crate) async fn reserve(&self) -> Result<EventPermit<'_>, ()> {
+        match self {
+            EventSink::Pty(tx) => tx.reserve().await.map(EventPermit::Pty).map_err(|_| ()),
+            EventSink::Stream(tx) => tx.reserve().await.map(EventPermit::Stream).map_err(|_| ()),
+        }
+    }
+
+    pub(crate) async fn closed(&self) {
+        match self {
+            EventSink::Pty(tx) => tx.closed().await,
+            EventSink::Stream(tx) => tx.closed().await,
+        }
+    }
 }
 
 /// Options for `Session::spawn_with`.

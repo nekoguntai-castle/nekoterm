@@ -29,7 +29,7 @@
 //! UNTESTED on Windows: the logic here is exercised only with fakes.
 
 use super::coalesce::{FrameSink, Out, Stop};
-use super::{CLOSE_GRACE, Event, IN_CHANNEL, OUT_CHANNEL, State};
+use super::{CLOSE_GRACE, Event, EventSink, IN_CHANNEL, State, TrySendEventError};
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -542,6 +542,7 @@ pub(crate) enum ReadStep {
 /// Start the workers for an already running child. The pump starts last, so a failure to
 /// start any thread leaves no pump behind; on failure the child is killed, the console is
 /// closed (detached) and an error is returned (no receiver exists, so there is no event to deliver).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start<O: Os>(
     name: &str,
@@ -553,6 +554,34 @@ pub(crate) fn start<O: Os>(
     timing: Timing,
     spawn: Spawner<'_>,
 ) -> Result<(Engine<O>, mpsc::Receiver<Event>), String> {
+    let (out_tx, out_rx) = mpsc::channel(super::OUT_CHANNEL);
+    let engine = start_with_sink(
+        name,
+        os,
+        pid,
+        pcon,
+        read,
+        write,
+        timing,
+        spawn,
+        EventSink::Pty(out_tx),
+    )?;
+    Ok((engine, out_rx))
+}
+
+/// Start the workers for an already running child with an explicit [`EventSink`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_sink<O: Os>(
+    name: &str,
+    os: O,
+    pid: u32,
+    pcon: O::Pcon,
+    read: impl FnMut(&mut BytesMut) -> ReadStep + Send + 'static,
+    write: impl FnMut(&[u8]) -> std::io::Result<usize> + Send + 'static,
+    timing: Timing,
+    spawn: Spawner<'_>,
+    out_tx: EventSink,
+) -> Result<Engine<O>, String> {
     let core = Arc::new(Core {
         pid,
         os,
@@ -564,7 +593,6 @@ pub(crate) fn start<O: Os>(
         }),
         timing,
     });
-    let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, input_rx) = mpsc::channel(IN_CHANNEL);
     let fail = |what: &str, e: std::io::Error| {
         core.abort_start();
@@ -594,7 +622,7 @@ pub(crate) fn start<O: Os>(
         Box::new(move || pump_main(out_tx, c)),
     )
     .map_err(|e| fail("pump", e))?;
-    Ok((Engine { core, input_tx }, out_rx))
+    Ok(Engine { core, input_tx })
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +714,7 @@ fn writer_main<O: Os>(
 // ---------------------------------------------------------------------------
 
 struct WinSink<O: Os> {
-    tx: mpsc::Sender<Event>,
+    tx: EventSink,
     core: Arc<Core<O>>,
     waker: Waker,
     /// Completes when the receiver is dropped; polled with the pump waker so a consumer
@@ -696,7 +724,7 @@ struct WinSink<O: Os> {
 }
 
 impl<O: Os> WinSink<O> {
-    fn new(tx: mpsc::Sender<Event>, core: Arc<Core<O>>) -> WinSink<O> {
+    fn new(tx: EventSink, core: Arc<Core<O>>) -> WinSink<O> {
         let waker = Waker::from(Arc::new(PumpWake(core.clone())));
         let tx2 = tx.clone();
         WinSink {
@@ -721,11 +749,11 @@ impl<O: Os> WinSink<O> {
     fn send_inner(&mut self, ev: Event, final_event: bool) -> Result<(), Stop> {
         let ev = match self.tx.try_send(ev) {
             Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(TrySendEventError::Closed) => {
                 self.gone = true;
                 return Err(Stop::Gone);
             }
-            Err(mpsc::error::TrySendError::Full(ev)) => ev,
+            Err(TrySendEventError::Full(ev)) => ev,
         };
         let tx = self.tx.clone();
         let mut fut = std::pin::pin!(tx.reserve());
@@ -736,7 +764,7 @@ impl<O: Os> WinSink<O> {
                     permit.send(ev);
                     return Ok(());
                 }
-                Poll::Ready(Err(_)) => {
+                Poll::Ready(Err(())) => {
                     self.gone = true;
                     return Err(Stop::Gone);
                 }
@@ -763,7 +791,7 @@ impl<O: Os> FrameSink for WinSink<O> {
     }
 }
 
-fn pump_main<O: Os>(tx: mpsc::Sender<Event>, core: Arc<Core<O>>) {
+fn pump_main<O: Os>(tx: EventSink, core: Arc<Core<O>>) {
     let mut out = Out::new(WinSink::new(tx, core));
     let end = run(&mut out);
     if matches!(end, State::Closed | State::Failed(_)) {
