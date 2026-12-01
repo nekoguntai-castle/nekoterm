@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Write or check a SHA-256 manifest of the release files (*.zip, *.exe) of a folder.
+  Write or check a SHA-256 manifest of the release files (*.zip, *.exe, *.dmg) of a folder.
 .DESCRIPTION
   Write (default): -Dir <folder> -Manifest <file>  writes "<sha256>  <name>" lines, sorted by name.
   Check:           -Dir <folder> -ManifestDir <folder of SHA256SUMS-*.txt> -Check
-                   fails unless every listed file exists with the listed hash and no *.zip / *.exe in -Dir is unlisted.
+                   fails unless every listed file exists with the listed hash and no *.zip / *.exe / *.dmg in -Dir is unlisted.
   The build jobs write one manifest each; the publish job checks them before anything is signed, so a file
   that changed between the build and the signing (artifact storage, a bad download) is never signed.
 #>
@@ -19,11 +19,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
-$files = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -in '.zip', '.exe' } | Sort-Object Name)
+$files = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -in '.zip', '.exe', '.dmg' } | Sort-Object Name)
 
 if (-not $Check) {
     if (-not $Manifest) { throw '-Manifest is required' }
-    if (-not $files.Count) { throw "no .zip or .exe in $Dir" }
+    if (-not $files.Count) { throw "no .zip, .exe or .dmg in $Dir" }
     $lines = $files | ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent ([IO.Path]::GetFullPath($Manifest))) | Out-Null
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($Manifest), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
