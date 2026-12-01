@@ -81,6 +81,11 @@ pub enum StreamEvent {
     Activity {
         bell: bool,
     },
+    /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
+    Notification {
+        title: String,
+        body: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,6 +569,10 @@ impl StreamView {
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+                ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
+                    title: title.clone(),
+                    body: body.clone(),
+                }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

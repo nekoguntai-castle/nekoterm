@@ -2551,6 +2551,9 @@ impl Root {
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
             ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            ViewEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
         });
         self.push_tab(
             id,
@@ -2714,6 +2717,9 @@ impl Root {
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            SshEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
         });
         let placed = self
             .push_tab(
@@ -2815,6 +2821,9 @@ impl Root {
                 this.connect_pane_again(id, *auto, window, cx)
             }
             StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            StreamEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
             StreamEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -3139,6 +3148,38 @@ impl Root {
         self.broadcast_reconcile(true, cx);
         if self.ws.pane(pane).is_some() {
             self.toast(ToastLevel::Warning, text, cx);
+        }
+    }
+
+    /// A terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) arrived from `pane`. Show a toast
+    /// naming the tab when allowed by `ui.notifications` (never leaking raw untrusted text to logs).
+    fn pane_notification(
+        &mut self,
+        pane: PaneId,
+        title: &str,
+        body: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
+        let focused_active = shown && self.ws.is_active(pane);
+        let mode = crate::notifications::chosen(&self.settings);
+        if !crate::notifications::should_notify(mode, focused_active, window.is_window_active()) {
+            return;
+        }
+        let tab_label = self
+            .ws
+            .tabs
+            .get(tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("Terminal");
+        let text = crate::notifications::format_toast(tab_label, title, body);
+        if !text.is_empty() {
+            self.toast(ToastLevel::Info, text, cx);
         }
     }
 
