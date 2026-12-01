@@ -215,7 +215,7 @@ impl ReportDialog {
 }
 
 impl Render for ReportDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         // The padding is on a frame around the scrolling text, not on the scrolling element: padding
         // inside a scroll area scrolls away, leaving the first and last lines against the border.
@@ -345,6 +345,7 @@ impl Render for ReportDialog {
             }))
             .child(modal_frame(
                 &p,
+                window,
                 "Report a problem",
                 680.0,
                 body,

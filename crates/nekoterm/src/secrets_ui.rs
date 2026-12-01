@@ -623,7 +623,7 @@ impl UnlockDialog {
 }
 
 impl Render for UnlockDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         for f in [&self.pw, &self.confirm] {
             f.update(cx, |f, _| f.set_palette(p));
@@ -747,6 +747,7 @@ impl Render for UnlockDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 title,
                 460.0,
                 body.into_any_element(),
@@ -1404,7 +1405,7 @@ impl SecretsManagerDialog {
 }
 
 impl Render for SecretsManagerDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         for f in [
             &self.reveal_pw,
@@ -1752,6 +1753,7 @@ impl Render for SecretsManagerDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "Saved passwords",
                 780.0,
                 body.into_any_element(),
