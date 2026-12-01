@@ -78,6 +78,7 @@ pub fn modal_frame(
 ) -> gpui::Div {
     let max_h = max_height_for(f32::from(window.viewport_size().height));
     let mut frame = div()
+        .debug_selector(|| "modal-frame".to_string())
         .flex()
         .flex_col()
         .w(px(width))
@@ -104,6 +105,7 @@ pub fn modal_frame(
         )
         .child(
             div()
+                .debug_selector(|| "modal-body".to_string())
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -114,6 +116,7 @@ pub fn modal_frame(
     if let Some(f) = footer {
         frame = frame.child(
             div()
+                .debug_selector(|| "modal-footer".to_string())
                 .flex_none()
                 .px(px(16.0))
                 .py(px(10.0))

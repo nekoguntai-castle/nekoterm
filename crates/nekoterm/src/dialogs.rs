@@ -22,6 +22,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
             | DialogKind::Sync
+            | DialogKind::Triggers
             | DialogKind::Unlock { .. }
     );
     !needs_store || services_ready
@@ -122,6 +123,19 @@ pub fn open(
             let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::Triggers => {
+            let d = cx.new(|cx| crate::triggers_ui::TriggersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::Keygen => {
+            let active = root.active_ssh_target(cx);
+            let d = cx.new(|cx| crate::keygen_ui::KeygenDialog::new(active, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::Containers => {
+            let d = cx.new(|cx| crate::containers_ui::ContainersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
     }
 }
@@ -148,6 +162,10 @@ mod tests {
         assert!(!can_open(&DialogKind::Sync, false, false));
         assert!(can_open(&DialogKind::Sync, true, false));
         assert!(!can_open(&DialogKind::Sync, true, true));
+        assert!(!can_open(&DialogKind::Triggers, false, false));
+        assert!(can_open(&DialogKind::Triggers, true, false));
+        assert!(can_open(&DialogKind::Keygen, false, false));
+        assert!(can_open(&DialogKind::Containers, false, false));
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
     }

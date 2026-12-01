@@ -2401,6 +2401,20 @@ impl Render for Sidebar {
             ))
             .child(with_tooltip(
                 button(
+                    "sb-containers",
+                    "\u{2b21}",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_s, _e, _w, cx| {
+                        cx.emit(AppRequest::Run(crate::actions::Action::Containers))
+                    }),
+                ),
+                "Containers (Docker / Kubernetes)",
+                p,
+            ))
+            .child(with_tooltip(
+                button(
                     "sb-new-bookmark",
                     "+",
                     ButtonKind::Secondary,

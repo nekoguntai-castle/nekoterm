@@ -167,7 +167,13 @@ impl SettingInfo {
             Kind::TextList => value
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string)),
-            Kind::ObjectList => crate::env_label::list_shape_ok(value),
+            Kind::ObjectList => {
+                if self.key == crate::triggers::SETTING_KEY {
+                    crate::triggers::list_shape_ok(value)
+                } else {
+                    crate::env_label::list_shape_ok(value)
+                }
+            }
             Kind::ChordMap => value
                 .as_object()
                 .is_some_and(|o| o.values().all(Value::is_string)),
@@ -659,6 +665,29 @@ const RIGHT_CLICK: &[Choice] = &[
     },
 ];
 
+const LOCALES: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label: "Automatic",
+    },
+    Choice {
+        value: "en",
+        label: "English",
+    },
+    Choice {
+        value: "ja",
+        label: "Japanese",
+    },
+    Choice {
+        value: "zh-CN",
+        label: "Chinese (Simplified)",
+    },
+    Choice {
+        value: "es",
+        label: "Spanish",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -757,6 +786,24 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
+    row(
+        "ui.locale",
+        Kind::Choice(LOCALES),
+        DefaultValue::Absent(&DefaultValue::Text("auto")),
+        Some(Page::General),
+        "Language",
+        "Interface language. Automatic follows your system locale",
+    )
+    .keywords(&[
+        "language",
+        "locale",
+        "translation",
+        "i18n",
+        "japanese",
+        "chinese",
+        "spanish",
+        "english",
+    ]),
     row(
         "ui.tab_numbers",
         Kind::Bool,
@@ -1118,6 +1165,42 @@ static REGISTRY: &[SettingInfo] = &[
         "Pin a compact bar at the top of the terminal showing the running or scrolled command when its prompt scrolls out of view. Absent means on",
     )
     .keywords(&["sticky", "prompt", "command", "block", "header", "osc 133"]),
+    row(
+        "ui.triggers",
+        Kind::ObjectList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        Some(Page::Terminal),
+        "Highlights and triggers",
+        "Highlight matching terminal text and raise notifications or ring the bell",
+    )
+    .keywords(&[
+        "highlight",
+        "trigger",
+        "regex",
+        "pattern",
+        "alert",
+        "notify",
+        "bell",
+    ]),
+    row(
+        "ui.ssh_resource_bar",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Terminal),
+        "Show SSH server resource bar",
+        "Runs a lightweight read-only /proc probe every 5 seconds on live Linux SSH shells (off for Private tabs and Files panes)",
+    )
+    .keywords(&[
+        "ssh",
+        "resource",
+        "cpu",
+        "ram",
+        "memory",
+        "load",
+        "disk",
+        "metrics",
+        "bar",
+    ]),
     row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),

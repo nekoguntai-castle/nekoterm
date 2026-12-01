@@ -8,6 +8,7 @@ use nekoterm_store::Theme;
 use nekoterm_store::profiles::{Profile, Values, resolve};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::theme::DEFAULT_DARK_ID;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 72.0;
@@ -107,6 +108,35 @@ pub fn pick_profile<'a>(
         .or_else(|| default_profile_id.and_then(find))
 }
 
+/// Compiled trigger matcher for `s`, cached by raw `ui.triggers` JSON so repeated
+/// `term_settings()` calls reuse the same `Arc<TriggerMatcher>` pointer when rules haven't changed.
+pub fn compiled_triggers(s: &AppSettings) -> Arc<nekoterm_store::triggers::TriggerMatcher> {
+    static CACHE: OnceLock<
+        Mutex<(
+            Option<serde_json::Value>,
+            Arc<nekoterm_store::triggers::TriggerMatcher>,
+        )>,
+    > = OnceLock::new();
+    let raw = s.extra.get(crate::app::ui_keys::TRIGGERS);
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            None,
+            Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
+        ))
+    });
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.0.as_ref() == raw {
+        return guard.1.clone();
+    }
+    let rules = nekoterm_store::triggers::load_rules(raw);
+    let compiled = Arc::new(nekoterm_store::triggers::TriggerMatcher::compile(&rules));
+    guard.0 = raw.cloned();
+    guard.1 = compiled.clone();
+    compiled
+}
+
 /// Live terminal settings for one tab: the app settings with the tab's profile and the bookmark's
 /// overrides on top, layered by the store's resolver.
 pub fn term_settings(
@@ -116,6 +146,9 @@ pub fn term_settings(
     available: &[String],
 ) -> TermSettings {
     let r = resolve(s, profile, ov).values;
+    let triggers = compiled_triggers(s);
+    let ssh_resource_bar =
+        crate::app::extra_bool(s, crate::app::ui_keys::SSH_RESOURCE_BAR).unwrap_or(false);
     TermSettings {
         font: font_for_setting(&r.font_family, available),
         font_size: clamp_font_size(r.font_size),
@@ -130,6 +163,8 @@ pub fn term_settings(
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,
         min_contrast: 0.0,
+        triggers,
+        ssh_resource_bar,
     }
 }
 
@@ -417,5 +452,32 @@ mod tests {
     fn a_tab_with_its_own_theme_is_told_apart_from_the_saved_one() {
         assert_eq!(tab_theme_override("a", "a"), None);
         assert_eq!(tab_theme_override("a", "b").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn term_settings_reuses_trigger_matcher_arc_when_triggers_unchanged() {
+        let mut s = AppSettings::default();
+        s.extra.insert(
+            crate::app::ui_keys::TRIGGERS.into(),
+            serde_json::json!([{
+                "id": "t-1",
+                "name": "Err",
+                "enabled": true,
+                "pattern": "ERROR",
+                "is_regex": false,
+                "case_sensitive": true,
+                "notify": true,
+                "bell": false
+            }]),
+        );
+        let t1 = term_settings(&s, None, &Values::default(), &fonts());
+        let t2 = term_settings(&s, None, &Values::default(), &fonts());
+        assert!(Arc::ptr_eq(&t1.triggers, &t2.triggers));
+
+        let mut s2 = s.clone();
+        s2.extra.remove(crate::app::ui_keys::TRIGGERS);
+        let t3 = term_settings(&s2, None, &Values::default(), &fonts());
+        assert!(!Arc::ptr_eq(&t1.triggers, &t3.triggers));
+        assert!(t3.triggers.is_empty());
     }
 }

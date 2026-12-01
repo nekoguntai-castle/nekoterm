@@ -6,6 +6,7 @@
 //! `input_tx` sender directly) and the window size is changed with
 //! [`Session::resize`]. The library has no UI or network dependencies.
 
+pub mod containers;
 #[cfg(feature = "inband")]
 pub mod inband;
 pub mod log;

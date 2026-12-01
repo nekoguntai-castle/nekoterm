@@ -24,6 +24,7 @@ use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scroll::scroll_container;
+use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
@@ -636,6 +637,7 @@ pub struct SettingsDialog {
     hist_conn: Entity<NumberField>,
     hist_quick: Entity<NumberField>,
     auto_lock: Entity<NumberField>,
+    locale_select: Entity<Select>,
     shell: Entity<TextField>,
     shell_err: Option<String>,
     shell_args: Entity<TextField>,
@@ -782,6 +784,38 @@ impl SettingsDialog {
         let al = f64::from(s.auto_lock_minutes);
         let auto_lock =
             cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
+        let locale_options: Vec<SelectOption> = crate::i18n::Locale::ALL
+            .iter()
+            .map(|l| SelectOption::new(l.as_setting_str(), l.label()))
+            .collect();
+        let initial_locale = crate::i18n::from_settings(&s).as_setting_str().to_string();
+        let locale_select = cx.new(|cx| {
+            let mut sel = Select::new(locale_options, Some(initial_locale), p, cx);
+            sel.set_width(px(220.0));
+            sel
+        });
+        subs.push(cx.subscribe(
+            &locale_select,
+            |this, _sel, ev: &SelectEvent, cx| match ev {
+                SelectEvent::Changed(val) => {
+                    let v = val.clone();
+                    this.queue(
+                        crate::i18n::SETTING_KEY,
+                        move |s| {
+                            if v == "auto" {
+                                s.extra.remove(crate::i18n::SETTING_KEY);
+                            } else {
+                                s.extra
+                                    .insert(crate::i18n::SETTING_KEY.to_string(), v.clone().into());
+                            }
+                        },
+                        cx,
+                    );
+                    this.flush(cx);
+                    cx.notify();
+                }
+            },
+        ));
         let shell = cx.new(|cx| {
             TextField::new("settings-shell", cx)
                 .placeholder(shell_placeholder(
@@ -1031,6 +1065,7 @@ impl SettingsDialog {
             hist_conn,
             hist_quick,
             auto_lock,
+            locale_select,
             shell,
             shell_err: None,
             shell_args,
@@ -1937,6 +1972,7 @@ impl SettingsDialog {
         self.pf.push_palette(p, cx);
         self.te.push_palette(p, cx);
         self.env.push_palette(p, cx);
+        self.locale_select.update(cx, |s, _| s.set_palette(p));
     }
 
     /// The Updates row with the update mark, the time of the last check and "Check now".
@@ -2121,6 +2157,8 @@ impl SettingsDialog {
     }
 
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use crate::i18n::{Msg, from_settings, t};
+        let locale = from_settings(&self.s);
         let s = &self.s;
         let confirm = s.confirm_on_close;
         let check_updates = s.check_updates;
@@ -2147,10 +2185,21 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .child(section_title("General", p))
+            .child(section_title(t(locale, Msg::SecGeneral), p))
+            .child(self.setting_row(
+                crate::i18n::SETTING_KEY,
+                form_row(
+                    t(locale, Msg::LanguageTitle),
+                    Some(t(locale, Msg::LanguageHint).into()),
+                    self.locale_select.clone(),
+                    p,
+                ),
+                p,
+                cx,
+            ))
             .child(self.check_row("confirm_on_close", checkbox(
                     "confirm-close",
-                    "Ask before closing a window with open sessions",
+                    t(locale, Msg::ConfirmOnClose),
                     confirm,
                     true,
                     p,
@@ -2169,7 +2218,7 @@ impl SettingsDialog {
                 crate::ui::tab_number::KEY,
                 checkbox(
                     "tab-numbers",
-                    "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
+                    t(locale, Msg::ShowTabNumbers),
                     crate::ui::tab_number::enabled(&self.s),
                     true,
                     p,
@@ -2196,7 +2245,7 @@ impl SettingsDialog {
                 crate::tab_activity::KEY,
                 checkbox(
                     "tab-activity",
-                    "Show activity on background tabs",
+                    t(locale, Msg::ShowTabActivity),
                     crate::tab_activity::enabled(&self.s),
                     true,
                     p,
@@ -2254,10 +2303,10 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.toolbar_row(p, cx))
-            .child(section_title("Updates", p))
+            .child(section_title(t(locale, Msg::UpdatesSection), p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",
-                    "Check for updates automatically",
+                    t(locale, Msg::CheckUpdates),
                     check_updates,
                     true,
                     p,
@@ -2274,7 +2323,7 @@ impl SettingsDialog {
             ))
             .child(self.check_row("reopen_tabs_after_update", checkbox(
                     "reopen-tabs-after-update",
-                    "After an update, reopen my tabs",
+                    t(locale, Msg::ReopenTabsAfterUpdate),
                     reopen_tabs,
                     true,
                     p,
@@ -2292,7 +2341,7 @@ impl SettingsDialog {
             .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
-                    "Update channel",
+                    t(locale, Msg::UpdateChannel),
                     Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
                     segmented("update-channel", p, uc_segs),
                     p,
@@ -2302,7 +2351,7 @@ impl SettingsDialog {
             ))
             .child(self.update_status_row(p, cx))
             .child(form_row(
-                "About NekoTerm",
+                t(locale, Msg::AboutApp),
                 Some("the version, the build, the update channel and the time of the last update check".into()),
                 button(
                     "about-open",
@@ -2315,7 +2364,7 @@ impl SettingsDialog {
                 p,
             ))
             .child(form_row(
-                "Report a problem",
+                t(locale, Msg::ReportProblem),
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 button(
                     "report-problem-open",
@@ -2329,10 +2378,10 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(section_title("History", p))
+            .child(section_title(t(locale, Msg::HistorySection), p))
             .child(self.check_row("history_enabled", checkbox(
                     "history-enabled",
-                    "Remember connections and quick-connect entries",
+                    t(locale, Msg::HistoryEnabled),
                     hist,
                     true,
                     p,
@@ -2345,14 +2394,14 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "history_max_connections",
-                form_row("Connections kept", None, self.hist_conn.clone(), p),
+                form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
                 p,
                 cx,
             ))
             .child(self.setting_row(
                 "history_max_quick_connect",
                 form_row(
-                    "Quick-connect entries kept",
+                    t(locale, Msg::QuickConnectKept),
                     None,
                     self.hist_quick.clone(),
                     p,
@@ -2367,7 +2416,7 @@ impl SettingsDialog {
                     .py(px(4.0))
                     .child(button(
                         "clear-conn",
-                        "Clear connection history",
+                        t(locale, Msg::ClearConnHistory),
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -2375,7 +2424,7 @@ impl SettingsDialog {
                     ))
                     .child(button(
                         "clear-quick",
-                        "Clear quick-connect history",
+                        t(locale, Msg::ClearQuickHistory),
                         ButtonKind::Secondary,
                         true,
                         p,
@@ -2807,14 +2856,23 @@ impl SettingsDialog {
                     .text_color(hsla(p.text))
                     .child(format!("{dim_pct}%")),
             );
+        let ssh_bar_on =
+            crate::app::extra_bool(&self.s, crate::app::ui_keys::SSH_RESOURCE_BAR).unwrap_or(false);
+        let live_settings = crate::app::settings(cx);
+        let trigger_count = nekoterm_store::triggers::load_rules(
+            live_settings.extra.get(crate::app::ui_keys::TRIGGERS),
+        )
+        .len();
+        let locale = crate::i18n::from_settings(&self.s);
+        use crate::i18n::{Msg, t};
         div()
             .flex()
             .flex_col()
-            .child(section_title("Font", p))
+            .child(section_title(t(locale, Msg::FontSection), p))
             .child(self.setting_row(
                 "font_family",
                 form_row(
-                    "Font family",
+                    t(locale, Msg::FontFamily),
                     Some("Pick an installed monospace font, or type any name".into()),
                     font_col,
                     p,
@@ -2824,15 +2882,15 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "font_size",
-                form_row("Font size", None, self.size.clone(), p),
+                form_row(t(locale, Msg::FontSize), None, self.size.clone(), p),
                 p,
                 cx,
             ))
-            .child(section_title("Appearance", p))
+            .child(section_title(t(locale, Msg::AppearanceSection), p))
             .child(self.setting_row(
                 "theme_id",
                 form_row(
-                    "Theme",
+                    t(locale, Msg::ThemeLabel),
                     Some("Pick and preview themes on the Themes page".into()),
                     div()
                         .flex()
@@ -2869,13 +2927,13 @@ impl SettingsDialog {
             ))
             .child(self.setting_row_stacked(
                 "cursor_style",
-                form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
+                form_row_stacked(t(locale, Msg::CursorLabel), None, segmented("cursor-style", p, segs), p),
                 p,
                 cx,
             ))
             .child(self.check_row("cursor_blink", checkbox(
                     "cursor-blink",
-                    "Blinking cursor",
+                    t(locale, Msg::CursorBlink),
                     blink,
                     true,
                     p,
@@ -2886,11 +2944,11 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Behaviour", p))
+            .child(section_title(t(locale, Msg::BehaviourSection), p))
             .child(self.setting_row(
                 "scrollback_lines",
                 form_row(
-                    "Scrollback lines",
+                    t(locale, Msg::ScrollbackLines),
                     Some("0 to 1,000,000".into()),
                     self.scrollback.clone(),
                     p,
@@ -2900,7 +2958,7 @@ impl SettingsDialog {
             ))
             .child(self.check_row("copy_on_select", checkbox(
                     "copy-on-select",
-                    "Copy selection to the clipboard automatically",
+                    t(locale, Msg::CopyOnSelect),
                     cos,
                     true,
                     p,
@@ -2915,7 +2973,7 @@ impl SettingsDialog {
                 crate::paste_confirm::KEY,
                 checkbox(
                     "paste-confirm",
-                    "Ask before pasting several lines",
+                    t(locale, Msg::PasteConfirm),
                     crate::paste_confirm::enabled(&self.s),
                     true,
                     p,
@@ -2934,7 +2992,7 @@ impl SettingsDialog {
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
-                    "Right-click",
+                    t(locale, Msg::RightClick),
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
                     p,
@@ -2971,7 +3029,68 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Shell integration", p))
+            .child(self.setting_row(
+                crate::app::ui_keys::TRIGGERS,
+                form_row(
+                    t(locale, Msg::TriggersLabel),
+                    Some(t(locale, Msg::TriggersHint).into()),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(format!("{trigger_count} rule(s)")),
+                        )
+                        .child(button(
+                            "triggers-manage",
+                            t(locale, Msg::TriggersManageBtn),
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|_this, _e, _w, cx| {
+                                cx.emit(AppRequest::Open(DialogKind::Triggers))
+                            }),
+                        )),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::app::ui_keys::SSH_RESOURCE_BAR,
+                checkbox(
+                    "ssh-resource-bar",
+                    t(locale, Msg::SshResourceBarLabel),
+                    ssh_bar_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let next = !ssh_bar_on;
+                        this.queue(
+                            crate::app::ui_keys::SSH_RESOURCE_BAR,
+                            move |s| {
+                                if next {
+                                    s.extra.insert(
+                                        crate::app::ui_keys::SSH_RESOURCE_BAR.to_string(),
+                                        true.into(),
+                                    );
+                                } else {
+                                    s.extra.remove(crate::app::ui_keys::SSH_RESOURCE_BAR);
+                                }
+                            },
+                            cx,
+                        );
+                        this.flush(cx);
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
             .child(self.check_row(
                 crate::appearance::STICKY_PROMPT_KEY,
                 checkbox(
@@ -3003,7 +3122,7 @@ impl SettingsDialog {
             ))
             .child(self.check_row("ui.shell_new_in_cwd", checkbox(
                     "shell-new-in-cwd",
-                    "New tab and split open in the pane's working directory",
+                    t(locale, Msg::NewInCwd),
                     crate::shell_ui::new_in_cwd(&self.s),
                     true,
                     p,
@@ -3045,11 +3164,11 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(section_title("Local shell (this machine only)", p))
+            .child(section_title(t(locale, Msg::LocalShellSection), p))
             .child(self.setting_row(
                 "default_shell",
                 form_row(
-                    "Shell",
+                    t(locale, Msg::ShellLabel),
                     Some("empty uses the system default".into()),
                     shell_col,
                     p,
@@ -3059,7 +3178,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "default_shell_args",
-                form_row("Shell arguments", None, args_col, p),
+                form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
                 p,
                 cx,
             ))
@@ -3633,6 +3752,8 @@ impl SettingsDialog {
                     )),
             );
         }
+        let locale = crate::i18n::from_settings(&self.s);
+        use crate::i18n::{Msg, t};
         div()
             .flex()
             .flex_col()
@@ -3644,6 +3765,22 @@ impl SettingsDialog {
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
+            .child(section_title(t(locale, Msg::SshKeysSection), p))
+            .child(form_row(
+                "SSH keypair",
+                Some("Generate Ed25519 or ECDSA P-256 keys and install on a live SSH host".into()),
+                button(
+                    "open-keygen",
+                    t(locale, Msg::GenerateSshKeyBtn),
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Keygen))
+                    }),
+                ),
+                p,
+            ))
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3703,9 +3840,24 @@ pub fn merge_keybindings(
     out
 }
 
+fn section_msg(s: SettingsSection) -> crate::i18n::Msg {
+    use crate::i18n::Msg;
+    match s {
+        SettingsSection::General => Msg::SecGeneral,
+        SettingsSection::Terminal => Msg::SecTerminal,
+        SettingsSection::Logging => Msg::SecLogging,
+        SettingsSection::Themes => Msg::SecThemes,
+        SettingsSection::Keybindings => Msg::SecKeybindings,
+        SettingsSection::Secrets => Msg::SecSecrets,
+        SettingsSection::QuickCommands => Msg::SecQuickCommands,
+        SettingsSection::Profiles => Msg::SecProfiles,
+    }
+}
+
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        let locale = crate::i18n::from_settings(&self.s);
         self.push_palettes(p, cx);
         let mut nav = div()
             .flex()
@@ -3748,7 +3900,7 @@ impl Render for SettingsDialog {
                     cx.notify();
                     let _ = window;
                 }))
-                .child(*name);
+                .child(crate::i18n::t(locale, section_msg(sec)));
             nav = nav.child(crate::ui::widgets::focus_ring_edge(item, &p));
         }
         let right = scroll_container("settings-pane", &self.scroll, &p)
@@ -3797,7 +3949,7 @@ impl Render for SettingsDialog {
             .into_any_element();
         let close = button(
             "settings-close",
-            "Close",
+            crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
             ButtonKind::Primary,
             true,
             &p,
@@ -3813,8 +3965,15 @@ impl Render for SettingsDialog {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
-                modal_frame(&p, window, "Settings", 780.0, body, Some(footer))
-                    .debug_selector(|| "settings-frame".to_string()),
+                modal_frame(
+                    &p,
+                    window,
+                    crate::i18n::t(locale, crate::i18n::Msg::SettingsTitle),
+                    780.0,
+                    body,
+                    Some(footer),
+                )
+                .debug_selector(|| "settings-frame".to_string()),
             )
     }
 }

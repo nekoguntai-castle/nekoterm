@@ -77,6 +77,10 @@ pub struct TermSettings {
     pub bg_image: Option<crate::bg_image::Paint>,
     /// Minimum text contrast (0 = off); applied through the theme (`Theme::min_contrast`).
     pub min_contrast: f32,
+    /// Compiled keyword highlight and alert trigger rules (`ui.triggers`).
+    pub triggers: Arc<nekoterm_store::triggers::TriggerMatcher>,
+    /// Show live Linux server resource metrics in SSH panes (`ui.ssh_resource_bar`).
+    pub ssh_resource_bar: bool,
 }
 
 impl Default for TermSettings {
@@ -95,6 +99,8 @@ impl Default for TermSettings {
             bg_alpha: 1.0,
             bg_image: None,
             min_contrast: 0.0,
+            triggers: Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
+            ssh_resource_bar: false,
         }
     }
 }
@@ -275,6 +281,8 @@ pub enum ViewEvent {
     Activity {
         bell: bool,
     },
+    /// An alert trigger rule with `notify = true` matched newly arriving output (rate-limited).
+    TriggerAlert(String),
 }
 
 /// Size of one cell in the terminal font.
@@ -383,10 +391,11 @@ struct BgQuad {
     color: gpui::Hsla,
 }
 
-/// Cached shaped text of one row, valid while the row's generation is unchanged.
+/// Cached shaped text of one row, valid while the row's generation and trigger generation are unchanged.
 #[derive(Default)]
 struct RowShape {
     generation: u64,
+    triggers_gen: u64,
     bg: Vec<BgQuad>,
     segs: Vec<(usize, ShapedLine)>,
 }
@@ -578,7 +587,48 @@ pub struct TerminalView {
     local_launch: Option<LocalLaunch>,
     /// Cached sticky prompt state keyed by `(content_gen, sticky_prompt_enabled)`.
     sticky_cache: Option<(u64, bool, Option<crate::shell_state::StickyPrompt>)>,
+    /// Bumped whenever `settings.triggers` changes so cached `RowShape` entries re-shape.
+    triggers_gen: u64,
+    /// Per-rule + cross-rule rate limiter for `TriggerAlert` notifications.
+    trigger_alerts: TriggerRateLimiter,
     _subs: Vec<gpui::Subscription>,
+}
+
+const TRIGGER_ALERT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_TRIGGER_ALERTS_PER_WINDOW: usize = 4;
+
+#[derive(Default)]
+struct TriggerRateLimiter {
+    last_by_rule: std::collections::HashMap<String, Instant>,
+    burst: std::collections::VecDeque<Instant>,
+}
+
+impl TriggerRateLimiter {
+    fn allow(&mut self, rule_id: &str, now: Instant) -> bool {
+        while let Some(&front) = self.burst.front() {
+            if now.saturating_duration_since(front) >= TRIGGER_ALERT_COOLDOWN {
+                self.burst.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.burst.len() >= MAX_TRIGGER_ALERTS_PER_WINDOW {
+            return false;
+        }
+        if self.last_by_rule.len() > 64 {
+            self.last_by_rule
+                .retain(|_, at| now.saturating_duration_since(*at) < TRIGGER_ALERT_COOLDOWN);
+        }
+        let ok = self
+            .last_by_rule
+            .get(rule_id)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= TRIGGER_ALERT_COOLDOWN);
+        if ok {
+            self.last_by_rule.insert(rule_id.to_string(), now);
+            self.burst.push_back(now);
+        }
+        ok
+    }
 }
 
 impl EventEmitter<ViewEvent> for TerminalView {}
@@ -615,6 +665,8 @@ impl TerminalView {
             visible: true,
             local_launch: None,
             sticky_cache: None,
+            triggers_gen: 0,
+            trigger_alerts: TriggerRateLimiter::default(),
             _subs: Vec::new(),
         }
     }
@@ -662,7 +714,7 @@ impl TerminalView {
         // The settings as they are when this session starts (`TermSettings::log`); opening the file
         // happens on the log's writer thread, so nothing here can wait on a disk.
         let log = self.settings.log.as_ref().map(|s| s.open());
-        Terminal::start_carrying_with_graphics(
+        let (term, wake) = Terminal::start_carrying_with_graphics(
             c,
             cols,
             rows,
@@ -671,7 +723,9 @@ impl TerminalView {
             log,
             carry,
             self.settings.terminal_graphics,
-        )
+        )?;
+        term.set_triggers(self.settings.triggers.clone());
+        Ok((term, wake))
     }
 
     /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
@@ -1119,6 +1173,7 @@ impl TerminalView {
         let theme_changed = *theme != *self.theme;
         let emu_changed = settings.emu() != self.settings.emu();
         let prev_graphics = self.settings.terminal_graphics;
+        let triggers_changed = !Arc::ptr_eq(&self.settings.triggers, &settings.triggers);
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
@@ -1130,6 +1185,12 @@ impl TerminalView {
         if prev_graphics && !settings.terminal_graphics {
             self.drop_gpu_images(window);
             self.frame.gfx_placements.clear();
+        }
+        if triggers_changed {
+            self.triggers_gen = self.triggers_gen.wrapping_add(1);
+            if let Some(t) = self.lifecycle.terminal() {
+                t.set_triggers(settings.triggers.clone());
+            }
         }
         if theme_changed {
             self.theme = theme.clone();
@@ -1372,7 +1433,16 @@ impl TerminalView {
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering::SeqCst;
-        let (title_changed, output, bell, shell_check, fresh_notices, exited, stream_dirty) = {
+        let (
+            title_changed,
+            output,
+            bell,
+            shell_check,
+            fresh_notices,
+            fresh_alerts,
+            exited,
+            stream_dirty,
+        ) = {
             let Some(s) = self.lifecycle.running_mut() else {
                 return;
             };
@@ -1404,16 +1474,32 @@ impl TerminalView {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            let fresh_alerts = std::mem::take(
+                &mut *t
+                    .shared
+                    .trigger_alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             (
                 title_changed,
                 output,
                 bell,
                 shell_check,
                 fresh_notices,
+                fresh_alerts,
                 exited,
                 stream_dirty,
             )
         };
+        if !fresh_alerts.is_empty() {
+            let now = Instant::now();
+            for alert in fresh_alerts {
+                if self.trigger_alerts.allow(&alert.rule_id, now) {
+                    cx.emit(ViewEvent::TriggerAlert(alert.rule_name));
+                }
+            }
+        }
         if let Some(title) = title_changed {
             self.title = resolve_title(title, &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
@@ -2537,7 +2623,68 @@ fn can_coalesce_narrow(seg: &crate::runs::Segment) -> bool {
     seg.glyph_cols == 1 && !seg.natural && seg.text.is_ascii()
 }
 
+/// Apply trigger highlight spans to a snapshot row. Returns `None` when disabled or when no
+/// trigger matched (keeping the zero-copy fast path for shaping).
+fn apply_row_highlights(
+    row: &crate::snapshot::RowView,
+    triggers: &nekoterm_store::triggers::TriggerMatcher,
+) -> Option<Vec<CellView>> {
+    if !triggers.has_highlights() {
+        return None;
+    }
+    let mut line = String::with_capacity(row.cells.len());
+    let mut ranges: Vec<(usize, Range<usize>)> = Vec::with_capacity(row.cells.len());
+    for (col, cell) in row.cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        let start = line.len();
+        line.push(cell.ch);
+        line.extend(cell.zerowidth(&row.zw));
+        let end = line.len();
+        ranges.push((col, start..end));
+    }
+    let spans = triggers.highlight_spans(&line);
+    if spans.is_empty() {
+        return None;
+    }
+    let to_rgb = |c: nekoterm_store::Color| alacritty_terminal::vte::ansi::Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    };
+    let mut cells = row.cells.clone();
+    for span in spans {
+        let fg = span.fg.map(to_rgb);
+        let bg = span.bg.map(to_rgb);
+        if fg.is_none() && bg.is_none() {
+            continue;
+        }
+        for (col, range) in &ranges {
+            if range.end > span.byte_start
+                && range.start < span.byte_end
+                && let Some(cell) = cells.get_mut(*col)
+            {
+                if let Some(fg) = fg {
+                    cell.style.fg = fg;
+                }
+                if let Some(bg) = bg {
+                    cell.bg = bg;
+                    if cell.width == 2
+                        && let Some(spacer) = cells.get_mut(*col + 1)
+                        && spacer.width == 0
+                    {
+                        spacer.bg = bg;
+                    }
+                }
+            }
+        }
+    }
+    Some(cells)
+}
+
 /// Shape the text of one row (and its background spans) for painting.
+#[allow(clippy::too_many_arguments)]
 fn shape_row(
     ts: &gpui::WindowTextSystem,
     font: &Font,
@@ -2545,7 +2692,11 @@ fn shape_row(
     theme: &Theme,
     cw: Pixels,
     row: &crate::snapshot::RowView,
+    triggers: &nekoterm_store::triggers::TriggerMatcher,
+    triggers_gen: u64,
 ) -> RowShape {
+    let highlighted = apply_row_highlights(row, triggers);
+    let cells = highlighted.as_deref().unwrap_or(&row.cells);
     let font_size = px(font_size);
     let mut segs: Vec<(usize, ShapedLine)> = Vec::new();
     let mut pending_col = 0usize;
@@ -2564,7 +2715,7 @@ fn shape_row(
         }
     };
 
-    for seg in text_segments(&row.cells, &row.zw) {
+    for seg in text_segments(cells, &row.zw) {
         let mut f = font.clone();
         if seg.style.bold {
             f.weight = FontWeight::BOLD;
@@ -2614,7 +2765,7 @@ fn shape_row(
     }
     flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
 
-    let bg = bg_spans(&row.cells, theme.background)
+    let bg = bg_spans(cells, theme.background)
         .into_iter()
         .map(|s| BgQuad {
             col: s.col,
@@ -2624,6 +2775,7 @@ fn shape_row(
         .collect();
     RowShape {
         generation: row.generation,
+        triggers_gen,
         bg,
         segs,
     }
@@ -2644,9 +2796,15 @@ fn paint_grid(
 ) {
     use std::sync::atomic::Ordering;
     stats::note_paint();
-    let (bg_alpha, bg_image, terminal_graphics) = {
-        let s = &view.read(cx).settings;
-        (s.bg_alpha, s.bg_image.clone(), s.terminal_graphics)
+    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen) = {
+        let v = view.read(cx);
+        (
+            v.settings.bg_alpha,
+            v.settings.bg_image.clone(),
+            v.settings.terminal_graphics,
+            v.settings.triggers.clone(),
+            v.triggers_gen,
+        )
     };
     let (
         font,
@@ -2797,8 +2955,17 @@ fn paint_grid(
         .shapes
         .resize_with(frame.snap.rows.len(), RowShape::default);
     for (row, shape) in frame.snap.rows.iter().zip(frame.shapes.iter_mut()) {
-        if shape.generation != row.generation {
-            *shape = shape_row(&ts, &font, font_size, &theme, cw, row);
+        if shape.generation != row.generation || shape.triggers_gen != triggers_gen {
+            *shape = shape_row(
+                &ts,
+                &font,
+                font_size,
+                &theme,
+                cw,
+                row,
+                &triggers,
+                triggers_gen,
+            );
         }
     }
 
@@ -3508,6 +3675,7 @@ mod tests {
         });
         frame.shapes.push(RowShape {
             generation: 7,
+            triggers_gen: 0,
             bg: Vec::new(),
             segs: Vec::new(),
         });
@@ -3562,5 +3730,89 @@ mod tests {
         assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_REPORT_CLICK));
         assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_DRAG));
         assert!(!sticky_prompt_allowed(false, TermMode::MOUSE_MOTION));
+    }
+
+    #[test]
+    fn apply_row_highlights_colors_matching_cells_and_skips_when_empty() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+
+        let style = crate::runs::TextStyle {
+            fg: Rgb {
+                r: 200,
+                g: 200,
+                b: 200,
+            },
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let bg = Rgb { r: 0, g: 0, b: 0 };
+        let row = crate::snapshot::RowView {
+            cells: "ok ERROR now"
+                .chars()
+                .map(|c| CellView::new(c, 1, style, bg))
+                .collect(),
+            zw: Vec::new(),
+            generation: 1,
+        };
+
+        let empty = TriggerMatcher::default();
+        assert!(apply_row_highlights(&row, &empty).is_none());
+
+        let rules = vec![TriggerRule {
+            id: "e1".into(),
+            name: "Errors".into(),
+            enabled: true,
+            pattern: "ERROR".into(),
+            is_regex: false,
+            case_sensitive: true,
+            highlight_fg: Some("#ff1122".into()),
+            highlight_bg: Some("#331100".into()),
+            notify: false,
+            bell: false,
+        }];
+        let matcher = TriggerMatcher::compile(&rules);
+        let colored = apply_row_highlights(&row, &matcher).expect("matched row");
+        assert_eq!(colored[0].style.fg, style.fg);
+        assert_eq!(
+            colored[3].style.fg,
+            Rgb {
+                r: 0xff,
+                g: 0x11,
+                b: 0x22
+            }
+        );
+        assert_eq!(
+            colored[7].bg,
+            Rgb {
+                r: 0x33,
+                g: 0x11,
+                b: 0x00
+            }
+        );
+        assert_eq!(colored[8].style.fg, style.fg);
+    }
+
+    #[test]
+    fn trigger_rate_limiter_keys_by_rule_id_and_caps_burst_to_four() {
+        let mut limiter = TriggerRateLimiter::default();
+        let t0 = Instant::now();
+        // Distinct rule_ids are allowed up to 4 per 2s window, even if they share a display name.
+        assert!(limiter.allow("id-1", t0));
+        assert!(!limiter.allow("id-1", t0 + std::time::Duration::from_millis(500)));
+        assert!(limiter.allow("id-2", t0 + std::time::Duration::from_millis(10)));
+        assert!(limiter.allow("id-3", t0 + std::time::Duration::from_millis(20)));
+        assert!(limiter.allow("id-4", t0 + std::time::Duration::from_millis(30)));
+        // 5th distinct rule within 2s is capped by the cross-rule burst limit.
+        assert!(!limiter.allow("id-5", t0 + std::time::Duration::from_millis(40)));
+        // After the 2s window passes, alerts are allowed again as older entries expire.
+        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN));
+        assert!(limiter.allow(
+            "id-1",
+            t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
+        ));
     }
 }
