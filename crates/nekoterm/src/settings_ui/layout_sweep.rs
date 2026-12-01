@@ -38,7 +38,7 @@ const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 /// look separately.)
 /// (section, rows, segmented controls)
 const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
-    (SettingsSection::General, 4, 1),
+    (SettingsSection::General, 5, 1),
     (SettingsSection::Terminal, 12, 3),
     (SettingsSection::Logging, 7, 1),
     (SettingsSection::Secrets, 2, 1),

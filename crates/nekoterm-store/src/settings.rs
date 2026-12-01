@@ -400,6 +400,38 @@ impl Store {
     }
 }
 
+/// Read a boolean setting stored under `key` from `<dir>/nekoterm.db` without creating
+/// directories, migrating the schema, or taking a write lock. Returns `default` if the database
+/// does not exist yet, the key is absent, or reading fails.
+pub fn peek_extra_bool_in_dir(dir: &std::path::Path, key: &str, default: bool) -> bool {
+    let path = dir.join(crate::store::DB_FILE_NAME);
+    if !path.is_file() {
+        return default;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&path, flags) else {
+        return default;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    let raw: std::result::Result<String, _> =
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+            r.get(0)
+        });
+    raw.ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+/// Read a boolean setting stored under `key` from the default profile directory (respecting
+/// `NEKOTERM_DATA_DIR`), falling back to `default` when not yet created or unreadable.
+pub fn peek_extra_bool(key: &str, default: bool) -> bool {
+    crate::store::default_data_dir()
+        .ok()
+        .map_or(default, |d| peek_extra_bool_in_dir(&d, key, default))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +675,50 @@ mod profile_tests {
                 vec!["ui.corrupt".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn peek_extra_bool_reads_existing_db_and_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-sub");
+        assert!(peek_extra_bool_in_dir(&missing, "ui.custom_titlebar", true));
+        assert!(!missing.exists(), "peek must not create directories");
+
+        {
+            let s = Store::open_in_dir(dir.path()).unwrap();
+            assert!(peek_extra_bool_in_dir(
+                dir.path(),
+                "ui.custom_titlebar",
+                true
+            ));
+            s.set_setting_raw("ui.custom_titlebar", serde_json::json!(false))
+                .unwrap();
+        }
+        assert!(!peek_extra_bool_in_dir(
+            dir.path(),
+            "ui.custom_titlebar",
+            true
+        ));
+
+        {
+            let s = Store::open_in_dir(dir.path()).unwrap();
+            s.set_setting_raw("ui.custom_titlebar", serde_json::json!("not-a-bool"))
+                .unwrap();
+        }
+        assert!(peek_extra_bool_in_dir(
+            dir.path(),
+            "ui.custom_titlebar",
+            true
+        ));
+
+        {
+            let s = Store::open_in_dir(dir.path()).unwrap();
+            s.reset_setting("ui.custom_titlebar").unwrap();
+        }
+        assert!(peek_extra_bool_in_dir(
+            dir.path(),
+            "ui.custom_titlebar",
+            true
+        ));
     }
 }

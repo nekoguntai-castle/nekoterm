@@ -742,6 +742,8 @@ pub struct Root {
     preview: Option<String>,
     palette: Palette,
     keymap: Keymap,
+    /// Whether this window was created with the custom title bar (creation-only in gpui).
+    custom_titlebar: bool,
     sidebar: Entity<Sidebar>,
     sidebar_visible: bool,
     /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
@@ -1088,7 +1090,12 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
 }
 
 impl Root {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial: Vec<Initial>,
+        custom_titlebar: bool,
+    ) -> Root {
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
         let palette = Palette::from_theme(&themes[0]);
@@ -1144,6 +1151,7 @@ impl Root {
             preview: None,
             palette,
             keymap,
+            custom_titlebar,
             sidebar: sidebar.clone(),
             sidebar_visible: true,
             sidebar_pref: true,
@@ -1259,6 +1267,8 @@ impl Root {
                 this.apply_sidebar_shown(window, cx);
                 this.resize_all(window, cx)
             }));
+        root._subs
+            .push(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
         root._subs
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -7620,7 +7630,7 @@ impl Root {
             };
             area = area.child(h);
         }
-        let hooks = self.tab_hooks(cx);
+        let hooks = self.tab_hooks(crate::ui::titlebar::TitlebarLayout::default(), cx);
         crate::ui::tab_drag::attach_dock_area(area, tab_id, dock_rects, &hooks, &p)
             .into_any_element()
     }
@@ -7895,8 +7905,14 @@ impl Render for Root {
             .collect();
         let this = cx.entity();
         self.reveal_active_tab(cx);
-        let tab_hooks = self.tab_hooks(cx);
-        let (t_sel, t_close, t_new, t_side, t_set) = (
+        let titlebar_layout =
+            crate::ui::titlebar::TitlebarLayout::for_window(window, self.custom_titlebar);
+        let modal_titlebar_overlay = (titlebar_layout.drag_enabled
+            || titlebar_layout.show_window_controls)
+            && (!self.modals.is_empty() || self.palette_view.is_some());
+        let tab_hooks = self.tab_hooks(titlebar_layout, cx);
+        let (t_sel, t_close, t_new, t_side, t_set, t_win_close) = (
+            this.clone(),
             this.clone(),
             this.clone(),
             this.clone(),
@@ -7911,6 +7927,7 @@ impl Render for Root {
                 .px(px(8.0))
                 .mx(px(2.0))
                 .h(px(22.0))
+                .flex_none()
                 .flex()
                 .items_center()
                 .rounded(px(4.0))
@@ -7947,6 +7964,7 @@ impl Render for Root {
             .h(px(TAB_BAR_HEIGHT))
             .flex_none()
             .bg(hsla(p.panel))
+            .children(crate::ui::titlebar::left_inset(titlebar_layout))
             .child(
                 div()
                     .id("toggle-sidebar")
@@ -7998,6 +8016,7 @@ impl Render for Root {
                 &tab_hooks,
                 &self.tab_scroll,
             )))
+            .children(crate::ui::titlebar::drag_spacer(titlebar_layout))
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
@@ -8007,6 +8026,7 @@ impl Render for Root {
                     .id("open-keyboard")
                     .px(px(8.0))
                     .h_full()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -8025,6 +8045,7 @@ impl Render for Root {
                     .id("open-palette")
                     .px(px(8.0))
                     .h_full()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -8043,6 +8064,7 @@ impl Render for Root {
                     .id("open-settings")
                     .px(px(10.0))
                     .h_full()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -8055,7 +8077,19 @@ impl Render for Root {
                     .on_click(move |_e, window, cx| {
                         t_set.update(cx, |r, cx| r.run_action(Action::Settings, window, cx))
                     }),
-            );
+            )
+            .children(if modal_titlebar_overlay {
+                crate::ui::titlebar::window_controls_spacer(titlebar_layout)
+            } else {
+                crate::ui::titlebar::window_controls(
+                    window.is_maximized(),
+                    &p,
+                    titlebar_layout,
+                    move |window, cx| {
+                        t_win_close.update(cx, |r, cx| r.request_quit(window, cx));
+                    },
+                )
+            });
 
         let body = match &self.phase {
             Phase::Failed(f) => self.error_screen(&f.clone(), cx),
@@ -8229,7 +8263,19 @@ impl Render for Root {
                     .child(pv.clone()),
             );
         }
+        if modal_titlebar_overlay {
+            let t_overlay_close = this.clone();
+            root = root.children(crate::ui::titlebar::modal_titlebar_overlay(
+                window.is_maximized(),
+                &p,
+                titlebar_layout,
+                move |window, cx| {
+                    t_overlay_close.update(cx, |r, cx| r.request_quit(window, cx));
+                },
+            ));
+        }
         root.child(self.toasts.clone())
+            .children(crate::ui::titlebar::render_resize_handles(window))
     }
 }
 

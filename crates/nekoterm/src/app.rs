@@ -578,6 +578,7 @@ mod tests {
             crate::term_menu::KEY,
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
+            crate::ui::titlebar::KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }

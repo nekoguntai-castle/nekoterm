@@ -19,6 +19,7 @@ use crate::ui::dock;
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::PaneId;
 use crate::ui::tiles::{Dir, Rect};
+use crate::ui::titlebar::TitlebarLayout;
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, Point, Render, Stateful, StatefulInteractiveElement, Styled,
@@ -61,6 +62,8 @@ pub struct TabHooks {
     pub content: Option<Rect>,
     /// Show the number at the start of each tab (`ui/tab_number.rs`).
     pub numbers: bool,
+    /// Title bar chrome layout (whether trailing empty space drags the window).
+    pub titlebar: TitlebarLayout,
     /// The pointer is over a place a drag could land, or None when it is over none (also called
     /// with None when a drag starts, to forget the last drag's place).
     pub on_hover: HoverFn,

@@ -72,7 +72,11 @@ fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
 
 impl Root {
     /// The strip's hooks: what it needs from this window to drag and to open the menu.
-    pub(super) fn tab_hooks(&mut self, cx: &mut Context<Self>) -> TabHooks {
+    pub(super) fn tab_hooks(
+        &mut self,
+        titlebar: crate::ui::titlebar::TitlebarLayout,
+        cx: &mut Context<Self>,
+    ) -> TabHooks {
         // The place is only meaningful while a drag is on: a drag that ended elsewhere (outside
         // the strip, Escape) leaves it behind and it is never drawn nor used.
         if !cx.has_active_drag() {
@@ -105,6 +109,7 @@ impl Root {
             dock,
             content,
             numbers: tab_number::enabled(&self.settings),
+            titlebar,
             on_hover: Rc::new(move |id, target, window, cx| {
                 a.update(cx, |r, cx| {
                     let next = match target {

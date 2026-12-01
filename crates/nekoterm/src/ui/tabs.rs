@@ -395,7 +395,10 @@ pub fn tab_strip(
         row = row.child(tab_drag::attach_tab(tab, i, tabs.len(), drag, hooks, &p));
     }
     let row = tab_drag::attach_row(
-        row.child(tab_drag::trailing_space(tabs.len(), hooks)),
+        row.child(crate::ui::titlebar::attach_drag_region(
+            tab_drag::trailing_space(tabs.len(), hooks),
+            hooks.titlebar,
+        )),
         hooks,
     );
     div()

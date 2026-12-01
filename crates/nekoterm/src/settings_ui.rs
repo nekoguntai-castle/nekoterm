@@ -2093,6 +2093,40 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.setting_row(
+                crate::ui::titlebar::KEY,
+                form_row(
+                    "Title bar",
+                    Some("Applies to new windows; restart to take effect.".into()),
+                    checkbox(
+                        "custom-titlebar",
+                        "Custom title bar with tabs",
+                        crate::ui::titlebar::enabled(&self.s),
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let on = !crate::ui::titlebar::enabled(&this.s);
+                            this.queue(
+                                crate::ui::titlebar::KEY,
+                                move |s| {
+                                    if on {
+                                        s.extra.remove(crate::ui::titlebar::KEY);
+                                    } else {
+                                        s.extra.insert(
+                                            crate::ui::titlebar::KEY.to_string(),
+                                            false.into(),
+                                        );
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            ))
             .child(section_title("Updates", p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",
