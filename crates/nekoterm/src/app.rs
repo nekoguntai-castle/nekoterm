@@ -191,6 +191,8 @@ pub mod ui_keys {
     pub const SIDEBAR_WIDTH: &str = "ui.sidebar_width";
     pub const SIDEBAR_VISIBLE: &str = "ui.sidebar_visible";
     pub const EXPANDED_GROUPS: &str = "ui.expanded_groups";
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const TOOLBAR: &str = "ui.toolbar";
 }
 
 pub fn extra_f64(s: &AppSettings, key: &str) -> Option<f64> {
@@ -345,7 +347,10 @@ pub enum AppRequest {
     RevokeX11Host(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    QuickCommandsChanged,
     ThemesChanged,
+    /// Close Settings (after flushing) and enter toolbar customize mode with its latest config.
+    CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
     /// Show this theme on the active terminal without saving (None: back to the saved one).
     ThemePreview(Option<String>),
     Run(crate::actions::Action),
@@ -574,6 +579,7 @@ mod tests {
             ui_keys::SIDEBAR_WIDTH,
             ui_keys::SIDEBAR_VISIBLE,
             ui_keys::EXPANDED_GROUPS,
+            ui_keys::TOOLBAR,
             crate::backdrop_setting::KEY,
             crate::term_menu::KEY,
             crate::binding_trust::SETTING_KEY,

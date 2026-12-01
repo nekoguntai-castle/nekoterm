@@ -37,6 +37,7 @@ pub mod stream_model;
 pub mod sync;
 mod sync_fs;
 pub mod theme;
+pub mod toolbar;
 pub mod util;
 pub mod vault;
 

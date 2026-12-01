@@ -56,6 +56,8 @@ pub enum Layer {
     /// The active pane's question shown in the window because the pane is too small for it
     /// (`pane_question`): a dialog like the others, below them and above everything else.
     PaneQuestion,
+    /// Interactive toolbar customize mode (panel + top bar; blocks terminal shortcuts & clicks).
+    ToolbarEditor,
     /// The quick-connect bar.
     QuickConnect,
     /// The bookmark sidebar (keyboard navigation), while the user has the keyboard there.
@@ -75,6 +77,8 @@ pub struct FocusState {
     pub modals: Vec<u64>,
     /// The active pane's question is shown in the window (`pane_question::Place::Window`).
     pub pane_question: bool,
+    /// Interactive toolbar customize mode is open.
+    pub toolbar_editor_open: bool,
     /// A prompt in the active pane of the *active* tab (a prompt in any other pane never counts).
     pub ssh_prompt_in_active_tab: bool,
     pub quick_connect_open: bool,
@@ -91,6 +95,8 @@ impl FocusState {
             Layer::Palette
         } else if let Some(m) = self.modals.last() {
             Layer::Modal(*m)
+        } else if self.toolbar_editor_open {
+            Layer::ToolbarEditor
         } else if self.quick_connect_open {
             Layer::QuickConnect
         } else if self.sidebar_active && self.sidebar_visible {
@@ -117,7 +123,11 @@ impl FocusState {
     pub fn blocks_content(&self) -> bool {
         matches!(
             self.owner(),
-            Layer::Menu | Layer::Palette | Layer::Modal(_) | Layer::PaneQuestion
+            Layer::Menu
+                | Layer::Palette
+                | Layer::Modal(_)
+                | Layer::PaneQuestion
+                | Layer::ToolbarEditor
         )
     }
 }
@@ -276,7 +286,11 @@ pub fn terminal_may_take_click(owner: Option<Layer>) -> bool {
     owner.is_none_or(|o| {
         !matches!(
             o,
-            Layer::Menu | Layer::Palette | Layer::Modal(_) | Layer::PaneQuestion
+            Layer::Menu
+                | Layer::Palette
+                | Layer::Modal(_)
+                | Layer::PaneQuestion
+                | Layer::ToolbarEditor
         )
     })
 }
@@ -464,6 +478,7 @@ mod tests {
                 palette_open: bits & 2 != 0,
                 modals: if bits & 4 != 0 { vec![1] } else { vec![] },
                 pane_question: false,
+                toolbar_editor_open: false,
                 ssh_prompt_in_active_tab: true,
                 quick_connect_open: bits & 8 != 0,
                 sidebar_active: true,
@@ -609,6 +624,7 @@ mod tests {
                 palette_open: bits & 2 != 0,
                 modals: if bits & 4 != 0 { vec![1] } else { vec![] },
                 pane_question: false,
+                toolbar_editor_open: false,
                 ssh_prompt_in_active_tab: bits & 8 != 0,
                 quick_connect_open: bits & 16 != 0,
                 sidebar_active: bits & 4 != 0,
@@ -724,5 +740,23 @@ mod tests {
         assert!(sidebar_menu_is_stale(false, false, false));
         assert!(sidebar_menu_is_stale(true, true, false));
         assert!(sidebar_menu_is_stale(true, false, true));
+    }
+
+    #[test]
+    fn toolbar_editor_blocks_terminal_but_yields_to_modals_and_menus() {
+        let mut s = base();
+        s.quick_connect_open = true;
+        s.sidebar_active = true;
+        s.toolbar_editor_open = true;
+        assert_eq!(s.owner(), Layer::ToolbarEditor);
+        assert!(s.blocks_content());
+        assert!(!terminal_may_have_keys(Some(s.owner())));
+        assert!(!terminal_may_take_click(Some(s.owner())));
+        assert!(!s.keyboard_in_panes());
+        s.modals = vec![1];
+        assert_eq!(s.owner(), Layer::Modal(1));
+        s.modals.clear();
+        s.menu_open = true;
+        assert_eq!(s.owner(), Layer::Menu);
     }
 }

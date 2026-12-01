@@ -63,6 +63,8 @@ pub enum Kind {
     /// A JSON array of objects; what each object holds is checked by the module that owns the
     /// setting (`env_label`).
     ObjectList,
+    /// Global toolbar configuration (`toolbar::ToolbarConfig`).
+    Toolbar,
 }
 
 /// The default, in a form a `static` can hold.
@@ -79,6 +81,7 @@ pub enum DefaultValue {
     Text(&'static str),
     EmptyList,
     EmptyMap,
+    Toolbar,
 }
 
 impl DefaultValue {
@@ -92,6 +95,8 @@ impl DefaultValue {
             DefaultValue::Text(t) => json!(t),
             DefaultValue::EmptyList => json!([]),
             DefaultValue::EmptyMap => json!({}),
+            DefaultValue::Toolbar => serde_json::to_value(crate::toolbar::ToolbarConfig::default())
+                .unwrap_or(Value::Null),
         }
     }
 
@@ -166,6 +171,7 @@ impl SettingInfo {
             Kind::ChordMap => value
                 .as_object()
                 .is_some_and(|o| o.values().all(Value::is_string)),
+            Kind::Toolbar => crate::toolbar::validate_value(value).is_ok(),
         }
     }
 }
@@ -785,6 +791,24 @@ static REGISTRY: &[SettingInfo] = &[
         "window",
         "decorations",
         "tabs",
+    ]),
+    row(
+        crate::toolbar::SETTING_KEY,
+        Kind::Toolbar,
+        DefaultValue::Absent(&DefaultValue::Toolbar),
+        Some(Page::General),
+        "Toolbar",
+        "A bar of quick buttons, dropdown menus and live status widgets below the tab strip",
+    )
+    .keywords(&[
+        "toolbar",
+        "buttons",
+        "customize",
+        "customise",
+        "bar",
+        "widgets",
+        "icons",
+        "labels",
     ]),
     row(
         "check_updates",
@@ -1950,5 +1974,25 @@ mod search_reset_tests {
         restore(&plan, &before, &mut now);
         assert!(now.extra.is_empty());
         assert_eq!(now, before);
+    }
+
+    #[test]
+    fn toolbar_setting_validates_changes_and_resets() {
+        let mut s = AppSettings::default();
+        let row = info(crate::toolbar::SETTING_KEY);
+        assert!(!row.is_changed(&s));
+        assert!(row.is_resettable());
+        assert!(row
+            .check_value(&serde_json::to_value(crate::toolbar::ToolbarConfig::default()).unwrap()));
+        assert!(!row.check_value(&json!({"version": 1, "position": "bottom"})));
+
+        let tb = crate::toolbar::ToolbarConfig {
+            position: crate::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        crate::toolbar::save_to_settings(&mut s, &tb);
+        assert!(row.is_changed(&s));
+        assert!(row.reset(&mut s));
+        assert!(!row.is_changed(&s));
     }
 }

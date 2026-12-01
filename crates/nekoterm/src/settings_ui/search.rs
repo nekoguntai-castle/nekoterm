@@ -439,11 +439,21 @@ impl SettingsDialog {
         let Some(info) = registry::find(key).filter(|i| i.is_resettable()) else {
             return;
         };
+        let prune_trust = key == nekoterm_store::toolbar::SETTING_KEY || key == "keybindings";
         let done = self.apply_now(
             Arc::new(move |s| {
                 info.reset(s);
+                if prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
             }),
-            move |s| info.reset(s),
+            move |s| {
+                let ok = info.reset(s);
+                if ok && prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
+                ok
+            },
             cx,
         );
         if done {
@@ -467,13 +477,25 @@ impl SettingsDialog {
             return; // nothing changed: nothing is written
         }
         let keys: Vec<&'static str> = plan.iter().map(|i| i.key).collect();
+        let prune_trust = keys
+            .iter()
+            .any(|k| *k == nekoterm_store::toolbar::SETTING_KEY || *k == "keybindings");
         let snap = self.snapshot.clone();
         let (plan2, snap2) = (plan.clone(), snap.clone());
         let done = self.apply_now(
             Arc::new(move |s| {
                 registry::restore(&plan, &snap, s);
+                if prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
             }),
-            move |s| registry::restore(&plan2, &snap2, s) == plan2.len(),
+            move |s| {
+                let ok = registry::restore(&plan2, &snap2, s) == plan2.len();
+                if ok && prune_trust {
+                    crate::binding_trust::apply(s, &[]);
+                }
+                ok
+            },
             cx,
         );
         if done {

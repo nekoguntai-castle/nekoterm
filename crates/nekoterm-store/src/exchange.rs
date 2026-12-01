@@ -1360,6 +1360,15 @@ fn apply(
                         continue;
                     }
                 }
+            } else if k == crate::toolbar::SETTING_KEY {
+                if let Err(why) = crate::toolbar::validate_value(v) {
+                    report
+                        .warnings
+                        .push(format!("setting {k:?} skipped: invalid value ({why})"));
+                    report.record("setting", k, k, Action::Invalid);
+                    continue;
+                }
+                v
             } else {
                 v
             };
@@ -1404,6 +1413,16 @@ fn apply(
             };
             if k == "keybindings" {
                 keybinding_details(existing, v, write.is_some(), report);
+            }
+            if k == crate::toolbar::SETTING_KEY && write.is_some() {
+                if let Ok(cfg) = crate::toolbar::validate_value(v) {
+                    let ext = cfg.external_button_count();
+                    if ext > 0 {
+                        report.warnings.push(format!(
+                            "imported toolbar contains {ext} button(s) that send text or run external actions; each asks for confirmation before its first run"
+                        ));
+                    }
+                }
             }
             if let Some(a) = write {
                 tx.execute(
@@ -2710,5 +2729,89 @@ mod tests {
             "replaced vault secret must not be reported as dropped: {:?}",
             rep.secrets_dropped
         );
+    }
+
+    #[test]
+    fn toolbar_round_trips_through_export_and_import_and_warns_on_external_buttons() {
+        let src = Store::open_in_memory().unwrap();
+        let mut tb = crate::toolbar::ToolbarConfig {
+            position: crate::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        tb.add_item(
+            crate::toolbar::ToolbarItem {
+                id: "custom-send".into(),
+                kind: crate::toolbar::ToolbarItemKind::Button {
+                    action: "send_text:text=uptime,enter=true".into(),
+                    icon: Some("send_text".into()),
+                    label: Some("Uptime".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+        tb.add_item(
+            crate::toolbar::ToolbarItem {
+                id: "custom-menu".into(),
+                kind: crate::toolbar::ToolbarItemKind::Menu {
+                    icon: Some("more".into()),
+                    label: "Tools".into(),
+                    items: vec![
+                        crate::toolbar::ToolbarItem {
+                            id: "custom-menu-a".into(),
+                            kind: crate::toolbar::ToolbarItemKind::Button {
+                                action: "new_tab".into(),
+                                icon: None,
+                                label: Some("New".into()),
+                                tooltip: None,
+                            },
+                        },
+                        crate::toolbar::ToolbarItem {
+                            id: "custom-menu-sep".into(),
+                            kind: crate::toolbar::ToolbarItemKind::Separator,
+                        },
+                    ],
+                },
+            },
+            None,
+        );
+        src.update_settings(|s| {
+            crate::toolbar::save_to_settings(s, &tb);
+        })
+        .unwrap();
+
+        let exp = src.export_json(&ExportOptions::default()).unwrap();
+        let dst = Store::open_in_memory().unwrap();
+        let rep = dst.import_json(&exp, &ImportOptions::default()).unwrap();
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("send text or run external actions")),
+            "expected warning on external toolbar buttons, got {:?}",
+            rep.warnings
+        );
+        let loaded = crate::toolbar::load_from_settings(&dst.settings().unwrap());
+        assert_eq!(loaded.position, crate::toolbar::ToolbarPosition::Top);
+        assert!(loaded.find_item("custom-send").is_some());
+        assert!(loaded.find_item("custom-menu-sep").is_some());
+    }
+
+    #[test]
+    fn invalid_toolbar_in_import_is_skipped_not_aborting() {
+        let dst = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        doc.settings.insert(
+            crate::toolbar::SETTING_KEY.into(),
+            serde_json::json!({
+                "version": 999,
+                "position": "top",
+                "label_mode": "icons",
+                "items": []
+            }),
+        );
+        let rep = dst.import(&doc, &ImportOptions::default()).unwrap();
+        assert!(rep.warnings.iter().any(|w| w.contains("ui.toolbar")));
+        let loaded = dst.settings().unwrap();
+        assert!(!loaded.extra.contains_key(crate::toolbar::SETTING_KEY));
     }
 }

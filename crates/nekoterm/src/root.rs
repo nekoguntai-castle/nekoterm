@@ -67,6 +67,7 @@ mod look;
 pub use look::WindowStatus;
 mod quick;
 mod tab_menu;
+mod toolbar;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
@@ -679,6 +680,10 @@ enum ActiveMenu {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
     },
+    Toolbar {
+        menu: Entity<crate::ui::menu::ContextMenu>,
+        _sub: Subscription,
+    },
 }
 
 impl ActiveMenu {
@@ -686,7 +691,9 @@ impl ActiveMenu {
         match self {
             ActiveMenu::Term(m) => m.element().into_any_element(),
             ActiveMenu::Tab(m) => m.element().into_any_element(),
-            ActiveMenu::Files { menu, .. } => menu.clone().into_any_element(),
+            ActiveMenu::Files { menu, .. } | ActiveMenu::Toolbar { menu, .. } => {
+                menu.clone().into_any_element()
+            }
         }
     }
 }
@@ -816,7 +823,10 @@ pub struct Root {
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
-    /// The one root-owned context menu open at a time (terminal, tab strip, or files).
+    toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
+    known_bookmarks: std::collections::HashSet<String>,
+    known_quick_commands: std::collections::HashSet<String>,
+    /// The one root-owned context menu open at a time (terminal, tab strip, files, or toolbar).
     active_menu: Option<ActiveMenu>,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
@@ -1096,6 +1106,28 @@ impl Root {
         initial: Vec<Initial>,
         custom_titlebar: bool,
     ) -> Root {
+        let mut root = Self::new_bare(window, cx, initial, custom_titlebar);
+        root.watch_keychain(cx);
+        root.start_store_open(window, cx);
+        root
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn new_for_test(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Root {
+        let mut root = Self::new_bare(window, cx, Vec::new(), true);
+        // Leave `initial` as `None` so unit tests do not spawn a real login shell PTY.
+        root.initial = None;
+        let opened = load_opened(store, std::path::Path::new("test"));
+        root.on_store_opened(opened, window, cx);
+        root
+    }
+
+    fn new_bare(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial: Vec<Initial>,
+        custom_titlebar: bool,
+    ) -> Root {
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
         let palette = Palette::from_theme(&themes[0]);
@@ -1188,6 +1220,9 @@ impl Root {
             focus_check_pending: false,
             palette_prev: None,
             palette_view: None,
+            toolbar_editor: None,
+            known_bookmarks: std::collections::HashSet::new(),
+            known_quick_commands: std::collections::HashSet::new(),
             active_menu: None,
             tab_scroll: gpui::ScrollHandle::new(),
             tab_seen: (0, 0, 0),
@@ -1282,6 +1317,9 @@ impl Root {
                         this.tab_drag_hover = None;
                         changed = true;
                     }
+                    if let Some((ed, _)) = &this.toolbar_editor {
+                        ed.update(cx, |ed, cx| ed.set_drag_hover(None, cx));
+                    }
                     // Alt-Tab while a sidebar context menu is open: dismiss it here rather than
                     // polling `is_window_active()` on every frame (under Xvfb with no WM a window
                     // can receive clicks before any FocusIn arrives).
@@ -1305,8 +1343,6 @@ impl Root {
         // are built from the loaded settings (default shell, font, theme, ...). Until then the
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
-        root.watch_keychain(cx);
-        root.start_store_open(window, cx);
         root
     }
 
@@ -1539,6 +1575,7 @@ impl Root {
     /// Create the start-up tab(s): one per command-line request, or one local shell. Runs once,
     /// after the store result (settings loaded, or defaults if it failed) is in place.
     fn open_initial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_toolbar_refs(cx);
         let Some(initial) = self.initial.take() else {
             return;
         };
@@ -2082,7 +2119,10 @@ impl Root {
             self.apply_sidebar_shown(window, cx);
         }
         self.refresh_palette(cx);
+        self.refresh_toolbar_refs(cx);
+        self.measured.set(None);
         self.apply_to_panes(window, cx);
+        self.apply_sizes(window, cx);
         self.schedule_auto_lock(cx);
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
@@ -2143,6 +2183,10 @@ impl Root {
         self.palette = Palette::from_theme(t);
         self.look_gen += 1;
         cx.set_global(self.palette);
+        if let Some((ed, _)) = &self.toolbar_editor {
+            let p = self.palette;
+            ed.update(cx, |e, cx| e.set_palette(p, cx));
+        }
     }
 
     /// The renderer's theme for a theme id, with the tab's minimum contrast (0 = off). Cached per
@@ -2251,7 +2295,7 @@ impl Root {
         };
         gpui::size(
             (vp.width - px(side)).max(px(1.0)),
-            (vp.height - px(TAB_BAR_HEIGHT)).max(px(1.0)),
+            (vp.height - px(TAB_BAR_HEIGHT + self.toolbar_height())).max(px(1.0)),
         )
     }
 
@@ -2266,7 +2310,12 @@ impl Root {
         } else {
             0.0
         };
-        Rect::new(x, TAB_BAR_HEIGHT, f32::from(c.width), f32::from(c.height))
+        Rect::new(
+            x,
+            TAB_BAR_HEIGHT + self.toolbar_height(),
+            f32::from(c.width),
+            f32::from(c.height),
+        )
     }
 
     /// The same area with its own corner as the origin (what the panes are laid out in).
@@ -4002,6 +4051,7 @@ impl Root {
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             pane_question: self.window_question(window, cx).is_some(),
+            toolbar_editor_open: self.toolbar_editor.is_some(),
             ssh_prompt_in_active_tab: self
                 .ws
                 .active_pane()
@@ -4025,6 +4075,10 @@ impl Root {
                 .iter()
                 .find(|m| m.id == id)
                 .map(|m| m.focus.clone()),
+            Layer::ToolbarEditor => self
+                .toolbar_editor
+                .as_ref()
+                .map(|(e, _)| e.read(cx).focus_handle(cx)),
             Layer::SshPrompt | Layer::Terminal => {
                 self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx))
             }
@@ -4066,9 +4120,14 @@ impl Root {
             .palette_view
             .as_ref()
             .is_some_and(|(p, _)| inside(&p.read(cx).focus_handle(cx)));
+        let toolbar_editor_inside = self
+            .toolbar_editor
+            .as_ref()
+            .is_some_and(|(e, _)| inside(&e.read(cx).focus_handle(cx)));
         let owner_has = match owner {
             Layer::Menu => true,
             Layer::Palette => palette_inside,
+            Layer::ToolbarEditor => toolbar_editor_inside,
             Layer::Modal(id) => self
                 .modals
                 .iter()
@@ -4103,6 +4162,7 @@ impl Root {
             || self.any_left_has_focus(window, cx)
             || (owner != Layer::QuickConnect && quick_inside)
             || (owner != Layer::Palette && palette_inside)
+            || (owner != Layer::ToolbarEditor && toolbar_editor_inside)
             || self.modals.iter().any(|m| inside(&m.focus));
         if other { Place::Other } else { Place::Unknown }
     }
@@ -4126,7 +4186,9 @@ impl Root {
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
         let container = match owner {
-            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect => self.focus_target(owner, cx),
+            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect | Layer::ToolbarEditor => {
+                self.focus_target(owner, cx)
+            }
             // Tab stays inside the question's dialog.
             Layer::PaneQuestion => self
                 .ws
@@ -4190,7 +4252,7 @@ impl Root {
                                 && h == self.sidebar.read(cx).focus_handle(cx))
                             || self.dock_owns_handle(&h, cx)
                     }
-                    Layer::Modal(_) | Layer::Palette => self
+                    Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
                         .focus_target(owner, cx)
                         .is_some_and(|c| c.contains(&h, window)),
                     Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == h),
@@ -4457,6 +4519,13 @@ impl Root {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.revalidate_offers(cx);
                 self.refresh_tints(window, cx);
+                self.refresh_toolbar_refs(cx);
+            }
+            AppRequest::QuickCommandsChanged => {
+                self.refresh_toolbar_refs(cx);
+            }
+            AppRequest::CustomizeToolbar(cfg) => {
+                self.open_toolbar_editor(Some(cfg), window, cx);
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -4554,10 +4623,8 @@ impl Root {
         match &closed_role {
             ModalRole::Link => self.link_modal_closed(window, cx),
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
-            ModalRole::General
-            | ModalRole::Settings
-            | ModalRole::X11Trust
-            | ModalRole::ShortcutTrust(_) => {}
+            ModalRole::Settings => self.refresh_toolbar_refs(cx),
+            ModalRole::General | ModalRole::X11Trust | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
             self.intent = Some(Intent::Restore(h));
@@ -4994,6 +5061,9 @@ impl Root {
         if action.quick_command_id().is_some() {
             return self.run_bound_quick_command(chord, action, window, cx);
         }
+        if matches!(action, Action::SendText { .. }) {
+            return self.run_bound_send_text(chord, action, window, cx);
+        }
         // An action that opens nothing (starting broadcast typing): the record carries a keyed
         // fingerprint of its fixed word; without the record it asks, saying what it does.
         if let Some(word) = action.fixed_fingerprint() {
@@ -5223,6 +5293,11 @@ impl Root {
             // Run from the palette or Settings: the user's own request. A bound key goes through
             // `run_bound_quick_command` instead (`run_bound_external`).
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
+            Action::SendText { text, enter } => {
+                self.run_send_text(text, enter, false, false, window, cx)
+            }
+            Action::CustomizeToolbar => self.open_toolbar_editor(None, window, cx),
+            Action::ToggleToolbar => self.toggle_toolbar(window, cx),
             Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
@@ -5684,8 +5759,9 @@ impl Root {
         }
         let (id, ps) = self.ws.active_pane()?;
         let q = ps.view.question(cx)?;
-        let in_panes =
-            self.quick.is_none() && !(self.sidebar_visible && self.left_has_focus(window, cx));
+        let in_panes = self.quick.is_none()
+            && self.toolbar_editor.is_none()
+            && !(self.sidebar_visible && self.left_has_focus(window, cx));
         (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
     }
 
@@ -7770,6 +7846,7 @@ impl Render for Root {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
         self.check_files_menu(window, cx);
+        self.check_toolbar_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         self.track_window_question(window, cx);
         let gate_owner = self.focus_state(window, cx).owner();
@@ -7805,7 +7882,8 @@ impl Render for Root {
         let layers = self.modals.len()
             + usize::from(self.palette_view.is_some())
             + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open());
+            + usize::from(self.sidebar.read(cx).menu_open())
+            + usize::from(self.toolbar_editor.is_some());
         if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
             crate::ui::tooltip::modal_opened(cx);
         }
@@ -7825,7 +7903,10 @@ impl Render for Root {
         }
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
-            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
+            t.set_top(crate::ui::toast::toast_top(
+                self.keychain_waiting,
+                self.toolbar_height(),
+            ));
         });
         self.settle_activity();
         let specs: Vec<TabSpec> = self
@@ -8183,6 +8264,9 @@ impl Render for Root {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
             }))
             .child(tab_bar);
+        if let Some(bar) = self.render_global_toolbar(&p, cx) {
+            root = root.child(bar);
+        }
         if let Some(b) = temp_banner {
             root = root.child(b);
         }
@@ -8198,6 +8282,20 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some((ed, _)) = &self.toolbar_editor {
+            root = root.child(
+                div()
+                    .id("toolbar-editor-layer")
+                    .absolute()
+                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height()))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .flex_col()
+                    .child(ed.clone()),
+            );
+        }
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
@@ -8215,7 +8313,7 @@ impl Render for Root {
                 div()
                     .id("keychain-wait")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + 8.0))
+                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height() + 8.0))
                     .left_0()
                     .w_full()
                     .flex()

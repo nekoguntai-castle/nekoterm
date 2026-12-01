@@ -151,7 +151,8 @@ pub const PORTABLE_SETTINGS: &[&str] = &[
 /// is also the JSON settings file's list): generic `ui.*` values whose meaning travels with the
 /// bookmarks. Each one is checked by its own module on import (the user's environment labels:
 /// `env_label::clean_list`).
-pub const EXCHANGE_ONLY_SETTINGS: &[&str] = &[crate::env_label::SETTING_KEY];
+pub const EXCHANGE_ONLY_SETTINGS: &[&str] =
+    &[crate::env_label::SETTING_KEY, crate::toolbar::SETTING_KEY];
 
 /// Whether an export carries, and an import may change, this setting.
 pub fn is_exchanged(key: &str) -> bool {

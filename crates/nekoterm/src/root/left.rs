@@ -1286,6 +1286,7 @@ impl Root {
                 self.sidebar_width,
                 f32::from(window.viewport_size().height)
                     - crate::ui::tabs::TAB_BAR_HEIGHT
+                    - self.toolbar_height()
                     - left_panel::metrics::SHOW_BAR,
             ),
         };
