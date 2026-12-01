@@ -651,6 +651,12 @@ impl<T> Term<T> {
         &mut self.grid
     }
 
+    /// NekoTerm patch: compact trailing default cells in scrollback rows across both primary and
+    /// alternate grids (so primary scrollback is still compacted while `ALT_SCREEN` is active).
+    pub fn compact_scrollback(&mut self) -> usize {
+        self.grid.compact_scrollback() + self.inactive_grid.compact_scrollback()
+    }
+
     /// Resize terminal to new dimensions.
     pub fn resize<S: Dimensions>(&mut self, size: S) {
         let old_cols = self.columns();
@@ -1004,7 +1010,11 @@ impl<T> Term<T> {
             // Remove leading spacers.
             if point.column <= 1 && point.line != self.topmost_line() {
                 let column = self.last_column();
-                self.grid[point.line - 1i32][column].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+                if self.grid[point.line - 1i32].len() > column.0 {
+                    self.grid[point.line - 1i32][column]
+                        .flags
+                        .remove(Flags::LEADING_WIDE_CHAR_SPACER);
+                }
             }
 
             cursor_cell = self.grid.cursor_cell();
@@ -3298,5 +3308,109 @@ mod tests {
         assert_eq!(version_number("0.1.2-dev"), 1_02);
         assert_eq!(version_number("1.2.3-dev"), 1_02_03);
         assert_eq!(version_number("999.99.99"), 9_99_99_99);
+    }
+
+    #[test]
+    fn write_at_cursor_over_wide_char_with_compacted_history_line() {
+        for prev_line_bytes in [b"" as &[u8], b"hello"] {
+            let size = TermSize::new(80, 3);
+            let mut term = Term::new(Config::default(), &size, VoidListener);
+            let mut parser: ansi::Processor = ansi::Processor::new();
+
+            // Write line that scrolls into Line(-1), leaving Line(-1) empty or 5 chars wide.
+            parser.advance(&mut term, prev_line_bytes);
+            parser.advance(&mut term, b"\r\n\r\n\r\n");
+
+            // Put a wide char at (Line(0), Column(0)), then move cursor back to (0, 0) and
+            // compact scrollback so Line(-1).len() is 0 or 5 (< last_column).
+            parser.advance(&mut term, "\x1b[1;1H界\x1b[1;1H".as_bytes());
+            assert!(term.grid().history_size() >= 1);
+            term.grid_mut().compact_scrollback();
+            assert_eq!(term.grid()[Line(-1)].len(), prev_line_bytes.len());
+
+            // Overwriting the wide char at (Line(0), Column(0)) inspects Line(-1)[last_column()]
+            // and must neither panic nor corrupt Line(-1).
+            parser.advance(&mut term, b"A");
+            assert_eq!(term.grid()[Line(0)][Column(0)].c, 'A');
+            assert_eq!(term.grid()[Line(0)][Column(1)].c, ' ');
+        }
+    }
+
+    #[test]
+    fn search_and_bounds_to_string_match_after_compaction() {
+        use crate::term::search::{RegexIter, RegexSearch};
+
+        let size = TermSize::new(80, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        for i in 0..40 {
+            if i % 3 == 0 {
+                parser.advance(&mut term, b"\r\n");
+            } else {
+                parser.advance(&mut term, format!("needle line {i}\r\n").as_bytes());
+            }
+        }
+
+        let top = term.topmost_line();
+        let bottom = term.bottommost_line();
+        let last = term.last_column();
+
+        // Linear selection + block selection past short rows before compaction.
+        let linear_before = term.bounds_to_string(Point::new(top, Column(0)), Point::new(bottom, last));
+        let block_before = term.bounds_to_string(Point::new(top, Column(25)), Point::new(bottom, Column(60)));
+        let mut regex_before = RegexSearch::new("needle").unwrap();
+        let matches_before: Vec<_> =
+            RegexIter::new(Point::new(top, Column(0)), Point::new(bottom, last), Direction::Right, &term, &mut regex_before)
+                .map(|m| (*m.start(), *m.end()))
+                .collect();
+
+        assert!(term.grid_mut().compact_scrollback() > 0);
+
+        let linear_after = term.bounds_to_string(Point::new(top, Column(0)), Point::new(bottom, last));
+        let block_after = term.bounds_to_string(Point::new(top, Column(25)), Point::new(bottom, Column(60)));
+        let mut regex_after = RegexSearch::new("needle").unwrap();
+        let matches_after: Vec<_> =
+            RegexIter::new(Point::new(top, Column(0)), Point::new(bottom, last), Direction::Right, &term, &mut regex_after)
+                .map(|m| (*m.start(), *m.end()))
+                .collect();
+
+        assert_eq!(linear_after, linear_before);
+        assert_eq!(block_after, block_before);
+        assert_eq!(matches_after, matches_before);
+    }
+
+    #[test]
+    fn compact_scrollback_compacts_primary_while_alt_screen_active() {
+        let size = TermSize::new(80, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        for i in 0..30 {
+            parser.advance(&mut term, format!("primary {i}\r\n").as_bytes());
+        }
+        let primary_history = term.grid().history_size();
+        assert!(primary_history >= 20);
+
+        // Switch to alternate screen (primary moves to inactive_grid).
+        parser.advance(&mut term, b"\x1b[?1049h");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        parser.advance(&mut term, b"alt screen content");
+
+        // Compacting while in ALT_SCREEN still compacts primary scrollback on inactive_grid.
+        let freed = term.compact_scrollback();
+        assert!(freed > 0);
+
+        // Exiting alt-screen restores compacted primary grid cleanly with identical content.
+        parser.advance(&mut term, b"\x1b[?1049l");
+        assert!(!term.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.grid().history_size(), primary_history);
+        assert!(term.grid()[Line(-1)].len() < 80);
+        let text = term.bounds_to_string(
+            Point::new(Line(-(primary_history as i32)), Column(0)),
+            Point::new(Line(-1), term.last_column()),
+        );
+        assert!(text.contains("primary 0"));
+        assert!(text.contains("primary 25"));
     }
 }

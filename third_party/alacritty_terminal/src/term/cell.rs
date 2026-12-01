@@ -142,17 +142,21 @@ pub struct Cell {
 impl Default for Cell {
     #[inline]
     fn default() -> Cell {
-        Cell {
-            c: ' ',
-            bg: Color::Named(NamedColor::Background),
-            fg: Color::Named(NamedColor::Foreground),
-            flags: Flags::empty(),
-            extra: None,
-        }
+        Self::DEFAULT
     }
 }
 
 impl Cell {
+    /// NekoTerm patch: constant default cell for zero-allocation out-of-bounds reads on compacted
+    /// scrollback rows.
+    pub const DEFAULT: Cell = Cell {
+        c: ' ',
+        bg: Color::Named(NamedColor::Background),
+        fg: Color::Named(NamedColor::Foreground),
+        flags: Flags::empty(),
+        extra: None,
+    };
+
     /// Zerowidth characters stored in this cell.
     #[inline]
     pub fn zerowidth(&self) -> Option<&[char]> {
@@ -223,6 +227,12 @@ impl Cell {
 
 impl GridCell for Cell {
     #[inline]
+    fn default_cell() -> &'static Self {
+        static DEFAULT_CELL: Cell = Cell::DEFAULT;
+        &DEFAULT_CELL
+    }
+
+    #[inline]
     fn is_empty(&self) -> bool {
         (self.c == ' ' || self.c == '\t')
             && self.bg == Color::Named(NamedColor::Background)
@@ -269,17 +279,22 @@ pub trait LineLength {
 
 impl LineLength for grid::Row<Cell> {
     fn line_length(&self) -> Column {
+        let len = self.len();
+        if len == 0 {
+            return Column(0);
+        }
+
         let mut length = Column(0);
 
-        if self[Column(self.len() - 1)].flags.contains(Flags::WRAPLINE) {
-            return Column(self.len());
+        if self[Column(len - 1)].flags.contains(Flags::WRAPLINE) {
+            return Column(len);
         }
 
         for (index, cell) in self[..].iter().rev().enumerate() {
             if cell.c != ' '
                 || cell.extra.as_ref().map(|extra| extra.zerowidth.is_empty()) == Some(false)
             {
-                length = Column(self.len() - index);
+                length = Column(len - index);
                 break;
             }
         }
@@ -320,5 +335,19 @@ mod tests {
         row[Column(9)].flags.insert(super::Flags::WRAPLINE);
 
         assert_eq!(row.line_length(), Column(10));
+    }
+
+    #[test]
+    fn line_length_works_after_compaction() {
+        let mut blank = Row::<Cell>::new(80);
+        assert!(blank.compact() > 0);
+        assert_eq!(blank.len(), 0);
+        assert_eq!(blank.line_length(), Column(0));
+
+        let mut partial = Row::<Cell>::new(80);
+        partial[Column(4)].c = 'z';
+        assert!(partial.compact() > 0);
+        assert_eq!(partial.len(), 5);
+        assert_eq!(partial.line_length(), Column(5));
     }
 }

@@ -956,9 +956,33 @@ impl TerminalView {
 
     /// Drop cached shaped lines when this tab moves off-screen so hidden tabs do not pin
     /// `ShapedLine` glyph buffers; `snap.rows` and `generation` stay intact for re-shaping on
-    /// return.
-    pub fn evict_cached_shapes(&mut self) {
+    /// return. Also schedules off-thread scrollback compaction for this terminal.
+    pub fn evict_cached_shapes(&mut self, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering;
+
         self.frame.shapes.clear();
+        if let Some(t) = self.lifecycle.terminal() {
+            if t.shared.compacting.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let term = t.term.clone();
+            let shared = t.shared.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    struct ResetOnDrop(Arc<crate::terminal::Shared>);
+                    impl Drop for ResetOnDrop {
+                        fn drop(&mut self) {
+                            self.0.compacting.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = ResetOnDrop(shared);
+                    let freed = crate::terminal::compact_scrollback_term(&term);
+                    if freed >= crate::terminal::COMPACT_TRIM_THRESHOLD_BYTES {
+                        crate::alloc_tuning::trim();
+                    }
+                })
+                .detach();
+        }
     }
 
     /// Start or stop the blink timer to match [`blink_wanted`]. Called on focus and window
