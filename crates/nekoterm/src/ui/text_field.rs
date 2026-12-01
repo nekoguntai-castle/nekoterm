@@ -62,6 +62,7 @@ pub enum EditCmd {
 /// Map a keystroke to a command. `None` means "not ours": plain printable keys fall
 /// through to gpui's input handler (which is also how IME and dead keys arrive), and
 /// unknown shortcuts bubble up to the app.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_for(
     key: &str,
     ctrl: bool,
@@ -69,7 +70,38 @@ pub fn command_for(
     shift: bool,
     multiline: bool,
 ) -> Option<EditCmd> {
+    command_for_os(key, ctrl, alt, shift, false, false, multiline)
+}
+
+/// Platform-aware variant of [`command_for`] that handles macOS `Cmd+...` editing shortcuts.
+pub fn command_for_os(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    is_macos: bool,
+    multiline: bool,
+) -> Option<EditCmd> {
     use EditCmd::*;
+    if platform {
+        if !is_macos || ctrl || alt {
+            return None;
+        }
+        return match (key, shift) {
+            ("a", false) => Some(SelectAll),
+            ("c", _) => Some(Copy),
+            ("x", false) => Some(Cut),
+            ("v", _) => Some(Paste),
+            ("left", s) => Some(Home { extend: s }),
+            ("right", s) => Some(End { extend: s }),
+            ("up", s) if multiline => Some(DocStart { extend: s }),
+            ("down", s) if multiline => Some(DocEnd { extend: s }),
+            ("backspace", _) => Some(DeleteToLineStart),
+            ("enter", _) => Some(Enter),
+            _ => None,
+        };
+    }
     if alt && !ctrl {
         return match key {
             "b" | "left" => Some(WordLeft { extend: shift }),
@@ -431,11 +463,15 @@ impl TextField {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if m.platform {
-            return;
-        }
-        if let Some(cmd) = command_for(&ks.key, m.control, m.alt, m.shift, self.buf.is_multiline())
-        {
+        if let Some(cmd) = command_for_os(
+            &ks.key,
+            m.control,
+            m.alt,
+            m.shift,
+            m.platform,
+            cfg!(target_os = "macos"),
+            self.buf.is_multiline(),
+        ) {
             self.run(cmd, window, cx);
             cx.stop_propagation();
         }
@@ -1077,5 +1113,46 @@ mod tests {
         let b = TextBuffer::with_text(false, "a\u{65e5}b");
         assert_eq!(display_index(&b, true, 0, 4), 2 * BULLET.len());
         assert_eq!(display_index(&b, false, 0, 4), 4);
+    }
+
+    #[test]
+    fn macos_cmd_editing_shortcuts() {
+        assert_eq!(
+            command_for_os("c", false, false, false, true, true, false),
+            Some(Copy)
+        );
+        assert_eq!(
+            command_for_os("v", false, false, false, true, true, false),
+            Some(Paste)
+        );
+        assert_eq!(
+            command_for_os("x", false, false, false, true, true, false),
+            Some(Cut)
+        );
+        assert_eq!(
+            command_for_os("a", false, false, false, true, true, false),
+            Some(SelectAll)
+        );
+        assert_eq!(
+            command_for_os("left", false, false, true, true, true, false),
+            Some(Home { extend: true })
+        );
+        assert_eq!(
+            command_for_os("right", false, false, false, true, true, false),
+            Some(End { extend: false })
+        );
+        assert_eq!(
+            command_for_os("backspace", false, false, false, true, true, false),
+            Some(DeleteToLineStart)
+        );
+        // Unbound Cmd+key does not insert or match; non-macOS ignores platform modifier.
+        assert_eq!(
+            command_for_os("q", false, false, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            command_for_os("c", false, false, false, true, false, false),
+            None
+        );
     }
 }

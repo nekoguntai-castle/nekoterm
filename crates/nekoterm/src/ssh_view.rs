@@ -1030,6 +1030,59 @@ impl SshView {
         }));
     }
 
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_files_for_test(
+        start: SshStart,
+        files_view: Entity<crate::files::FilesView>,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let t = &start.opts.target;
+        let dest = Destination::new(&t.host, t.port, &t.user);
+        let x11 = crate::x11::PaneX11::new(start.x11);
+        SshView {
+            x11,
+            x11_conn: None,
+            x11_popover: false,
+            kept: None,
+            x11_waiting: false,
+            pane_size: None,
+            restart_guard: Default::default(),
+            start,
+            settings: TermSettings::default(),
+            theme: Arc::new(Theme::default()),
+            state: State::Running,
+            log: std::collections::VecDeque::new(),
+            prompt: None,
+            term: None,
+            _term_sub: None,
+            notices: Vec::new(),
+            capture: Arc::new(Mutex::new(TypedCapture::default())),
+            focus: cx.focus_handle(),
+            _focus_in: None,
+            _pump: None,
+            _connect: None,
+            first_saved: None,
+            last_method: None,
+            offer: None,
+            quick_secret: None,
+            files_mode: true,
+            files: Some((dest, files_view)),
+            _files_sub: None,
+            _watch: None,
+            msg_tx: None,
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
+            bound_window: None,
+        }
+    }
+
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
     /// tab and owns the keyboard.
     pub fn has_prompt(&self) -> bool {

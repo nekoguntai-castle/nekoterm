@@ -589,6 +589,11 @@ impl FilesView {
         ]
     }
 
+    #[cfg(test)]
+    pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.filter_field.read(cx).focus_handle(cx)
+    }
+
     /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
     pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
         self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
@@ -1070,10 +1075,38 @@ impl FilesView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        let accel = if cfg!(target_os = "macos") {
+            (m.control ^ m.platform) && !m.alt && !m.shift
+        } else {
+            m.control && !m.platform && !m.alt && !m.shift
+        };
+        let key = ks.key.as_str();
         if m.platform {
+            let handled = if accel {
+                match key {
+                    "a" => {
+                        self.sel.select_all(&self.listing);
+                        cx.notify();
+                        true
+                    }
+                    "f" => {
+                        self.bar(BarAction::Filter, window, cx);
+                        true
+                    }
+                    "l" => {
+                        self.bar(BarAction::EditPath, window, cx);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if handled {
+                cx.stop_propagation();
+            }
             return;
         }
-        let key = ks.key.as_str();
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
         let page = 10usize;
@@ -1127,16 +1160,16 @@ impl FilesView {
                 self.delete_prompt(cx);
                 true
             }
-            "a" if m.control && !m.alt && !m.shift => {
+            "a" if accel => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
                 true
             }
-            "f" if m.control && !m.alt && !m.shift => {
+            "f" if accel => {
                 self.bar(BarAction::Filter, window, cx);
                 true
             }
-            "l" if m.control && !m.alt && !m.shift => {
+            "l" if accel => {
                 self.bar(BarAction::EditPath, window, cx);
                 true
             }
@@ -1162,7 +1195,7 @@ impl FilesView {
                     .key_char
                     .as_deref()
                     .and_then(|s| s.chars().next())
-                    .filter(|c| !c.is_control() && !m.control && !m.alt);
+                    .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
                 match ch {
                     Some(c) => {
                         self.find.push(c, Instant::now());
@@ -3450,7 +3483,7 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 mod focus_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
 
     /// Every field the Files view can hold the keyboard in is listed in `handles` (see the same
     /// test of the local browser).
@@ -3519,5 +3552,112 @@ mod focus_tests {
             assert!(stale.items.is_empty());
             assert!(stale.label.is_empty());
         });
+    }
+
+    struct FilesKeyHost {
+        view: Entity<FilesView>,
+        propagated: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for FilesKeyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let propagated = self.propagated.clone();
+            div()
+                .size_full()
+                .on_key_down(move |_ev, _w, _cx| {
+                    propagated.set(propagated.get() + 1);
+                })
+                .child(self.view.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_keys_outside_afl_do_not_navigate_delete_or_type_to_find(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let propagated = Rc::new(std::cell::Cell::new(0));
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let prop_in = propagated.clone();
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, cx| {
+            let view = cx.new(|cx| FilesView::new("host".into(), queue, cx));
+            FilesKeyHost {
+                view,
+                propagated: prop_in,
+            }
+        });
+        cx.simulate_resize(size(px(800.0), px(500.0)));
+        let view = host.read_with(cx, |h, _| h.view.clone());
+        let events_in = events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_v, ev, _| match ev {
+                FilesEvent::App(_) => events_in.borrow_mut().push("app".into()),
+                FilesEvent::Leave => events_in.borrow_mut().push("leave".into()),
+                FilesEvent::Menu(_) => events_in.borrow_mut().push("menu".into()),
+                FilesEvent::TitleChanged | FilesEvent::Attention => {}
+            })
+            .detach();
+            view.update(cx, |v, _cx| {
+                v.cwd = RemotePath::from("/parent/child");
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![
+                        FileEntry::new(b"alpha.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"charlie.txt".to_vec(), FileType::File, None, None, None),
+                        FileEntry::new(b"kilo.txt".to_vec(), FileType::File, None, None, None),
+                    ],
+                );
+                v.listing.finish(gn, 0);
+                v.sel.move_to(0, false, &v.listing);
+                v.focus.focus(window);
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        for (key, key_char) in [
+            ("k", Some("k")),
+            ("c", Some("c")),
+            ("backspace", None),
+            ("delete", None),
+            ("down", None),
+        ] {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::command(),
+                    key: key.into(),
+                    key_char: key_char.map(Into::into),
+                },
+                is_held: false,
+            });
+            cx.run_until_parked();
+        }
+
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.find.is_active(Instant::now()),
+                "Cmd+K / Cmd+C must not trigger type-to-find"
+            );
+            assert_eq!(
+                v.sel.cursor_row(&v.listing),
+                Some(0),
+                "Cmd+Down / Cmd+K / Cmd+C must not move cursor"
+            );
+            assert_eq!(
+                v.cwd,
+                RemotePath::from("/parent/child"),
+                "Cmd+Backspace must not navigate up"
+            );
+            assert!(v.pending_cwd.is_none());
+        });
+        assert!(
+            events.borrow().is_empty(),
+            "Cmd+Delete must not open delete prompt: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            propagated.get(),
+            5,
+            "unhandled Cmd keys must propagate without stop_propagation"
+        );
     }
 }

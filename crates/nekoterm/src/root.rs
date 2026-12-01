@@ -10,6 +10,7 @@
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
 mod external;
+pub use external::{MAX_OPEN_URL_BATCHES, OpenUrlBatch, OpenUrlSendError, enqueue_open_url_batch};
 
 use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
 use crate::app::{
@@ -1365,6 +1366,8 @@ impl Root {
                     this.sync_focus(window, cx);
                     cx.notify();
                 } else {
+                    // Any key release while another window is active will not arrive here.
+                    this.key_repeat.clear();
                     let mut changed = false;
                     if cx.has_active_drag() && this.active_tab_drag.is_some() {
                         // Cancel stale tab drags (e.g. Alt-Tab mid-drag) unless the pointer is
@@ -1415,6 +1418,11 @@ impl Root {
                 }
             }));
         root
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Root {
+        Self::new_shell_init(window, cx)
     }
 
     /// Open what the command line (or a later launch for the same profile) asked for.
@@ -5690,6 +5698,30 @@ impl Root {
         );
     }
 
+    fn find_in_focused_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_has_focus(window, cx) {
+            if let Some(side) = self.focused_dock_side(window, cx) {
+                self.files_active = side;
+                self.bar_act_on(side, crate::files::BarAction::Filter, window, cx);
+            }
+            return;
+        }
+        if let Some(files) = self.ws.active_pane().and_then(|(_, p)| p.view.files(cx)) {
+            files.update(cx, |v, cx| {
+                v.bar(crate::files::BarAction::Filter, window, cx)
+            });
+            return;
+        }
+        match self.active_view(cx) {
+            Some(v) => v.update(cx, |v, cx| v.open_find(window, cx)),
+            None => self.toast(
+                ToastLevel::Info,
+                "There is no terminal text to search in this pane yet.".into(),
+                cx,
+            ),
+        }
+    }
+
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
         // Arguments can come from an imported settings file: check them again before running.
         if let Err(e) = a.validate() {
@@ -5758,14 +5790,7 @@ impl Root {
             Action::StopBroadcast => self.stop_broadcast(window, cx),
             Action::PreviousPrompt => self.jump_prompt(true, cx),
             Action::NextPrompt => self.jump_prompt(false, cx),
-            Action::FindInTerminal => match self.active_view(cx) {
-                Some(v) => v.update(cx, |v, cx| v.open_find(window, cx)),
-                None => self.toast(
-                    ToastLevel::Info,
-                    "There is no terminal text to search in this pane yet.".into(),
-                    cx,
-                ),
-            },
+            Action::FindInTerminal => self.find_in_focused_target(window, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             // Run from the palette or Settings: the user's own request. A bound key goes through
@@ -7950,23 +7975,6 @@ impl Root {
         let m = ks.modifiers;
         // Every key press passes here: another key ends the hold of the one before it.
         self.key_repeat.other_key(&ks.key);
-        if m.platform {
-            // Cmd+Q on macOS (not run or seen on a Mac here); other Cmd chords are the system's.
-            #[cfg(target_os = "macos")]
-            if ks.key == "q"
-                && !m.control
-                && !m.alt
-                && !m.shift
-                && !self.focus_state(window, cx).blocks_content()
-            {
-                cx.stop_propagation();
-                let wid = self.window_id;
-                cx.defer(move |cx| {
-                    crate::window_hub::request_app_quit(false, wid, cx);
-                });
-            }
-            return;
-        }
         let state = self.focus_state(window, cx);
         let owner = state.owner();
         // Refresh the gate before any terminal sees this key (ui/focus.rs rule 3).
@@ -7990,6 +7998,7 @@ impl Root {
             && !m.control
             && !m.alt
             && !m.shift
+            && !m.platform
             && !self.dock_has_focus(window, cx)
         {
             self.intent = Some(Intent::ActivePane);
@@ -8000,21 +8009,31 @@ impl Root {
         // Plain Esc is never taken here: with the terminal as the keyboard owner it belongs to
         // the program in it (an editor, a pager). A keychain wait is ended by the bar's Cancel
         // button or the "Cancel waiting for the system keychain" action.
-        if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
+        if state.blocks_content()
+            || (!m.control && !m.alt && !m.platform) && !is_function_key(&ks.key)
+        {
             return;
         }
         // AltGr+digit on a layout gpui does not recognise: text, not a shortcut (see the function).
-        if ctrl_alt_is_text(&ks.key, ks.key_char.as_deref(), m.control, m.alt, m.shift) {
+        if !m.platform
+            && ctrl_alt_is_text(&ks.key, ks.key_char.as_deref(), m.control, m.alt, m.shift)
+        {
             return;
         }
-        let chord = Chord::from_key(&ks.key, m.control, m.alt, m.shift);
+        let chord = Chord::from_modifiers(&ks.key, m.control, m.alt, m.shift, m.platform);
         let Some(action) = self.keymap.lookup(&chord) else {
             return;
         };
         cx.stop_propagation();
         // A held key repeats: an action that reaches beyond the window runs once per press.
-        let mods = (m.control, m.alt, m.shift);
-        let held = self.key_repeat.press(&ks.key, mods, Instant::now()) || ev.is_held;
+        let mods = (m.control, m.alt, m.shift, m.platform);
+        let held = self.key_repeat.check_held(
+            &ks.key,
+            mods,
+            Instant::now(),
+            ev.is_held,
+            cfg!(target_os = "macos"),
+        );
         if action.on_key_press(held) == crate::actions::KeyPress::IgnoreRepeat {
             return;
         }
@@ -9839,5 +9858,218 @@ mod tests {
             &ModalRole::Settings,
             [ModalRole::Settings].iter()
         ));
+    }
+
+    #[cfg(not(windows))]
+    mod cmd_f_routing_tests {
+        use super::super::*;
+        use crate::session::{EventSource, Session, SessionEvent};
+        use gpui::{KeyDownEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
+        use nekoterm_core::ssh::sftp::TransferQueue;
+        use std::sync::mpsc::{Receiver, channel};
+
+        struct NullSession;
+        impl Session for NullSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+
+        struct NullEvents(Receiver<SessionEvent>);
+        impl EventSource for NullEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        #[gpui::test]
+        fn cmd_f_routes_to_focused_files_filter_and_not_terminal_find(cx: &mut TestAppContext) {
+            let (root, cx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+            cx.simulate_resize(size(px(1000.0), px(640.0)));
+            cx.run_until_parked();
+
+            // 1. Add a terminal tab, docked LocalView, and a tabbed Files pane.
+            let (_tx, rx) = channel();
+            let (term, local_view, tabbed_files, tabbed_files_pane_id, term_pane_id) =
+                cx.update(|window, cx| {
+                    let term = cx.new(|cx| {
+                        TerminalView::from_connected_with(
+                            crate::view::TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            "term".into(),
+                            Connected {
+                                session: Arc::new(NullSession),
+                                events: Box::new(NullEvents(rx)),
+                            },
+                            None,
+                            80,
+                            24,
+                            cx,
+                        )
+                    });
+                    let queue = TransferQueue::new(Default::default()).expect("queue");
+                    let tabbed_files =
+                        cx.new(|cx| crate::files::FilesView::new("tab-host".into(), queue, cx));
+                    let start = SshStart::from_args(&SshArgs {
+                        target: "tab-host".into(),
+                        ..Default::default()
+                    })
+                    .expect("ssh start");
+                    let ssh_files =
+                        cx.new(|cx| SshView::new_files_for_test(start, tabbed_files.clone(), cx));
+
+                    let (term_id, files_id, local_view) = root.update(cx, |r, cx| {
+                        let term_id = PaneId::alloc();
+                        let t_sub = cx.subscribe(&term, |_, _, _, _| {});
+                        r.push_tab(
+                            term_id,
+                            Pane::Local(term.clone()),
+                            "term".into(),
+                            None,
+                            Layers::default(),
+                            LogMeta::default(),
+                            None,
+                            t_sub,
+                            Placement::NewTab,
+                            window,
+                            cx,
+                        );
+                        let files_id = PaneId::alloc();
+                        let f_sub = cx.subscribe(&ssh_files, |_, _, _, _| {});
+                        r.push_tab(
+                            files_id,
+                            Pane::Ssh(ssh_files.clone()),
+                            "files".into(),
+                            None,
+                            Layers::default(),
+                            LogMeta::default(),
+                            None,
+                            f_sub,
+                            Placement::NewTab,
+                            window,
+                            cx,
+                        );
+                        r.panel.mode = crate::left_panel::PanelMode::Files;
+                        r.panel.side = crate::left_panel::FilesSide::Local;
+                        r.sidebar_visible = true;
+                        r.ensure_local(window, cx);
+                        let local_view = r.local.as_ref().expect("local view").0.clone();
+                        (term_id, files_id, local_view)
+                    });
+                    window.refresh();
+                    (term, local_view, tabbed_files, files_id, term_id)
+                });
+            cx.run_until_parked();
+
+            let cmd_f = || KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: if cfg!(target_os = "macos") {
+                        Modifiers::command()
+                    } else {
+                        Modifiers {
+                            control: true,
+                            shift: true,
+                            ..Modifiers::none()
+                        }
+                    },
+                    key: if cfg!(target_os = "macos") {
+                        "f".into()
+                    } else {
+                        "h".into()
+                    },
+                    key_char: None,
+                },
+                is_held: false,
+            };
+
+            // Case A: Docked LocalView focused -> Find action focuses LocalView filter, NOT terminal Find.
+            cx.update(|window, cx| {
+                let term_tab = root
+                    .read(cx)
+                    .ws
+                    .tab_index_of(term_pane_id)
+                    .expect("term tab");
+                root.update(cx, |r, cx| {
+                    r.select(term_tab, window, cx);
+                    r.focus_dock(window, cx);
+                });
+                window.refresh();
+            });
+            cx.run_until_parked();
+
+            cx.simulate_event(cmd_f());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let local_filter = local_view.read(cx).filter_focus(cx);
+                assert!(
+                    local_filter.is_focused(window),
+                    "Find in docked LocalView must focus its filter field"
+                );
+                assert!(
+                    !term.read(cx).find_open(),
+                    "Terminal Find must stay closed when dock LocalView is focused"
+                );
+                assert!(
+                    root.read(cx).toasts.read(cx).items().is_empty(),
+                    "No 'no terminal text' toast should appear"
+                );
+            });
+
+            // Case B: Tabbed Files pane active & focused -> Find action focuses tabbed Files filter.
+            cx.update(|window, cx| {
+                let files_tab = root
+                    .read(cx)
+                    .ws
+                    .tab_index_of(tabbed_files_pane_id)
+                    .expect("files tab");
+                root.update(cx, |r, cx| {
+                    r.select(files_tab, window, cx);
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                });
+                window.refresh();
+            });
+            cx.run_until_parked();
+
+            cx.simulate_event(cmd_f());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let files_filter = tabbed_files.read(cx).filter_focus(cx);
+                assert!(
+                    files_filter.is_focused(window),
+                    "Find in tabbed Files pane must focus its filter field"
+                );
+                assert!(!term.read(cx).find_open());
+                assert!(
+                    root.read(cx).toasts.read(cx).items().is_empty(),
+                    "No 'no terminal text' toast should appear in tabbed Files pane"
+                );
+            });
+
+            // Case C: Terminal tab active & focused -> Find action opens terminal Find.
+            cx.update(|window, cx| {
+                let term_tab = root
+                    .read(cx)
+                    .ws
+                    .tab_index_of(term_pane_id)
+                    .expect("term tab");
+                root.update(cx, |r, cx| {
+                    r.select(term_tab, window, cx);
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                });
+                window.refresh();
+            });
+            cx.run_until_parked();
+
+            cx.simulate_event(cmd_f());
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert!(
+                    term.read(cx).find_open(),
+                    "Find in a terminal tab must still open terminal Find"
+                );
+            });
+        }
     }
 }

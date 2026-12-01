@@ -699,9 +699,41 @@ impl Root {
         }
     }
 
-    /// A command of the toolbar, on the side it acts on.
-    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
-        match self.acting_side() {
+    /// Which docked file browser currently holds keyboard focus (`Local` or `Remote`), if any.
+    pub(super) fn focused_dock_side(&self, window: &Window, cx: &gpui::App) -> Option<Which> {
+        let (show_local, show_remote) = self.dock_shown_sides();
+        let in_local = show_local
+            && self.local.as_ref().is_some_and(|(l, _)| {
+                l.read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx))
+            });
+        if in_local {
+            return Some(Which::Local);
+        }
+        let in_remote = show_remote
+            && self.shown_remote(cx).is_some_and(|(_, f)| {
+                f.read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx))
+            });
+        if in_remote {
+            return Some(Which::Remote);
+        }
+        None
+    }
+
+    /// Run a command of the toolbar on a specific docked side.
+    pub(super) fn bar_act_on(
+        &mut self,
+        side: Which,
+        a: BarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match side {
             Which::Local => {
                 if let Some((l, _)) = &self.local {
                     let l = l.clone();
@@ -715,6 +747,11 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    /// A command of the toolbar, on the side it acts on.
+    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.bar_act_on(self.acting_side(), a, window, cx);
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
@@ -966,8 +1003,20 @@ impl Root {
                 "Show hidden files"
             },
         ));
-        items.push(MenuItem::new("bar-filter", "Filter this folder").shortcut("Ctrl+F"));
-        items.push(MenuItem::new("bar-path", "Type a path").shortcut("Ctrl+L"));
+        items.push(MenuItem::new("bar-filter", "Filter this folder").shortcut(
+            if cfg!(target_os = "macos") {
+                "Cmd+F"
+            } else {
+                "Ctrl+F"
+            },
+        ));
+        items.push(MenuItem::new("bar-path", "Type a path").shortcut(
+            if cfg!(target_os = "macos") {
+                "Cmd+L"
+            } else {
+                "Ctrl+L"
+            },
+        ));
         if self.panel.side == FilesSide::Both {
             let item = match self.panel.arrange {
                 Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack local above remote"),

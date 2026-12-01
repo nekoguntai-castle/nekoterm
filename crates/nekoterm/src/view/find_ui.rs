@@ -124,6 +124,11 @@ impl TerminalView {
             .is_some_and(|f| f.field.focus_handle(cx).is_focused(window))
     }
 
+    #[cfg(test)]
+    pub(crate) fn find_open(&self) -> bool {
+        self.find.is_some()
+    }
+
     /// Open the find bar (or take the keyboard to it again, with its text selected). A selection
     /// of one short line in the grid becomes the query.
     pub fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {

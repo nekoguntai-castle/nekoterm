@@ -1524,6 +1524,24 @@ impl TerminalView {
         let ks = &ev.keystroke;
         let m = Self::mods(ks);
         if ks.modifiers.platform {
+            #[cfg(target_os = "macos")]
+            if !self.lifecycle.is_ended() && !m.ctrl && !m.alt && !m.shift {
+                match ks.key.as_str() {
+                    "c" => {
+                        self.copy(cx);
+                        cx.stop_propagation();
+                    }
+                    "v" => {
+                        self.paste(cx);
+                        cx.stop_propagation();
+                    }
+                    "a" => {
+                        self.select_all(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         if self.lifecycle.is_ended() {

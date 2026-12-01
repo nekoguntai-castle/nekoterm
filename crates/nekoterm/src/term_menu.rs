@@ -161,16 +161,29 @@ const LABEL_CHARS: usize = 24;
 /// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
 /// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
 /// (A link under the cursor with no selection also gets Open link, on top.)
+#[cfg(target_os = "macos")]
+const COPY_SHORTCUT: &str = "Cmd+C";
+#[cfg(not(target_os = "macos"))]
+const COPY_SHORTCUT: &str = "Ctrl+Shift+C";
+
+#[cfg(target_os = "macos")]
+const PASTE_SHORTCUT: &str = "Cmd+V";
+#[cfg(not(target_os = "macos"))]
+const PASTE_SHORTCUT: &str = "Ctrl+Shift+V";
+
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();
     if has_sel {
-        v.push(MenuItem::new("copy", "Copy").shortcut("Ctrl+Shift+C"));
+        v.push(MenuItem::new("copy", "Copy").shortcut(COPY_SHORTCUT));
     } else if st.url.is_some() {
         v.push(MenuItem::new("open_link", "Open link"));
     }
-    v.push(MenuItem::new("paste", "Paste").shortcut("Ctrl+Shift+V"));
-    v.push(MenuItem::new("select_all", "Select all"));
+    v.push(MenuItem::new("paste", "Paste").shortcut(PASTE_SHORTCUT));
+    let select_all = MenuItem::new("select_all", "Select all");
+    #[cfg(target_os = "macos")]
+    let select_all = select_all.shortcut("Cmd+A");
+    v.push(select_all);
     let mut find = MenuItem::new("find", "Find in terminal");
     if let Some(k) = &st.keys.find {
         find = find.shortcut(k.clone());
