@@ -4,29 +4,40 @@
 //! to the store (nothing, when it is private).
 //!
 //! The form composes the same text the bar always took (`[user@]host[:port]`, `telnet://host[:port]`,
-//! `serial:<port>[?baud=N]`) and hands it to the existing parsers (`streams::quick::parse`,
-//! `SshStart::from_args`), so there is one place that decides what an address means. The history
-//! stores that text, so an entry made from the form is the same as one typed.
+//! `serial:<port>[?baud=N]`, `rdp://[user@]host[:port]`, `vnc://host[:port]`) and hands it to the
+//! existing parsers (`streams::quick::parse`, `deep_link::parse_url`, `SshStart::from_args`), so
+//! there is one place that decides what an address means. The history stores that text, so an
+//! entry made from the form is the same as one typed.
 
+use crate::remote_desktop_view::RemoteDesktopPlan;
 use crate::ssh_view::{
     PASSWORD_IN_TARGET, SshArgs, SshStart, strip_target_password, user_has_password,
 };
 use crate::streams::StreamPlan;
 use nekoterm_core::ssh::{SessionHostKeys, SshConfig, parse_target};
+use nekoterm_store::model::{RdpSession, VncSession};
 use nekoterm_store::{Bookmark, Session, Store};
 use std::sync::Arc;
 
-/// A way to connect. RDP and VNC are added here later: a label, a default port, which fields apply,
-/// and the address form `compose` and `absorb` know them by.
+/// A way to connect: a label, a default port, which fields apply, and the address form `compose`
+/// and `absorb` know them by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     Ssh,
     Telnet,
     Serial,
+    Rdp,
+    Vnc,
 }
 
 /// The protocols the form offers, in order.
-pub const PROTOCOLS: [Protocol; 3] = [Protocol::Ssh, Protocol::Telnet, Protocol::Serial];
+pub const PROTOCOLS: [Protocol; 5] = [
+    Protocol::Ssh,
+    Protocol::Telnet,
+    Protocol::Serial,
+    Protocol::Rdp,
+    Protocol::Vnc,
+];
 
 impl Protocol {
     pub fn label(self) -> &'static str {
@@ -34,6 +45,8 @@ impl Protocol {
             Protocol::Ssh => "SSH",
             Protocol::Telnet => "Telnet",
             Protocol::Serial => "Serial",
+            Protocol::Rdp => "RDP",
+            Protocol::Vnc => "VNC",
         }
     }
 
@@ -43,6 +56,8 @@ impl Protocol {
             Protocol::Ssh => Some(22),
             Protocol::Telnet => Some(23),
             Protocol::Serial => None,
+            Protocol::Rdp => Some(3389),
+            Protocol::Vnc => Some(5900),
         }
     }
 
@@ -52,6 +67,8 @@ impl Protocol {
             Protocol::Ssh => "user@host:port, or an ssh_config alias",
             Protocol::Telnet => "host, or telnet://host:port",
             Protocol::Serial => "COM3 or /dev/ttyUSB0, or serial:port?baud=9600",
+            Protocol::Rdp => "user@host:port, or rdp://user@host:port",
+            Protocol::Vnc => "host:port, or vnc://host:port",
         }
     }
 
@@ -60,7 +77,7 @@ impl Protocol {
     }
 
     pub fn uses_user(self) -> bool {
-        self == Protocol::Ssh
+        matches!(self, Protocol::Ssh | Protocol::Rdp)
     }
 
     pub fn uses_baud(self) -> bool {
@@ -74,6 +91,10 @@ impl Protocol {
             Protocol::Telnet
         } else if l.starts_with("serial:") {
             Protocol::Serial
+        } else if l.starts_with("rdp://") {
+            Protocol::Rdp
+        } else if l.starts_with("vnc://") {
+            Protocol::Vnc
         } else {
             Protocol::Ssh
         }
@@ -253,12 +274,64 @@ pub fn compose(f: &Fields) -> Result<String, String> {
                 format!("serial:{dev}?baud={baud}")
             })
         }
+        Protocol::Rdp => {
+            let host = strip_prefix_ci(host, "rdp://");
+            if host.is_empty() {
+                return Err("Enter a host name or an address.".into());
+            }
+            if user_has_password(f.user.trim()) {
+                return Err(PASSWORD_IN_TARGET.into());
+            }
+            if host.contains(['/', '?', '#']) {
+                return Ok(format!("rdp://{host}"));
+            }
+            let (u, h, p) = parse_target(host);
+            if h.is_empty() {
+                return Err("Enter a host name or an address.".into());
+            }
+            if u.as_deref().is_some_and(user_has_password) {
+                return Ok(format!("rdp://{host}"));
+            }
+            let user = u.or_else(|| Some(f.user.trim().to_string()).filter(|u| !u.is_empty()));
+            let port = match p {
+                Some(p) => Some(p),
+                None => port_of(&f.port)?,
+            };
+            let mut out = String::from("rdp://");
+            if let Some(u) = user {
+                out.push_str(&u);
+                out.push('@');
+            }
+            match port {
+                Some(p) => out.push_str(&format!("{}:{p}", bracketed(&h))),
+                None => out.push_str(&bracketed(&h)),
+            }
+            Ok(out)
+        }
+        Protocol::Vnc => {
+            let host = strip_prefix_ci(host, "vnc://");
+            if host.is_empty() {
+                return Err("Enter a host name or an address.".into());
+            }
+            if host.contains(['@', '/', '?', '#']) {
+                return Ok(format!("vnc://{host}"));
+            }
+            let (h, p) = split_host_port(host);
+            let port = match p {
+                Some(p) => port_of(&p)?,
+                None => port_of(&f.port)?,
+            };
+            Ok(match port {
+                Some(p) => format!("vnc://{}:{p}", bracketed(&h)),
+                None => format!("vnc://{}", bracketed(&h)),
+            })
+        }
     }
 }
 
 /// What typing `text` into the host field turns the form into, when it is an address of another
-/// protocol (`telnet://...`, `serial:...`): the protocol follows and the parts go to their fields.
-/// `None` for anything else (including SSH text, which stays where it was typed).
+/// protocol (`telnet://...`, `serial:...`, `rdp://...`, `vnc://...`): the protocol follows and
+/// the parts go to their fields. `None` for anything else (including SSH text).
 pub fn absorb(text: &str, current: &Fields) -> Option<Fields> {
     let t = text.trim();
     let mut f = current.clone();
@@ -267,6 +340,32 @@ pub fn absorb(text: &str, current: &Fields) -> Option<Fields> {
             let rest = &t["telnet://".len()..];
             let (h, p) = split_host_port(rest);
             f.protocol = Protocol::Telnet;
+            f.host = h;
+            f.port = p.unwrap_or_default();
+            f.user.clear();
+            Some(f)
+        }
+        Protocol::Rdp => {
+            let rest = &t["rdp://".len()..];
+            f.protocol = Protocol::Rdp;
+            if rest.contains(['/', '?', '#'])
+                || rest.rsplit_once('@').is_some_and(|(u, _)| u.contains(':'))
+            {
+                f.host = rest.to_string();
+                f.port.clear();
+                f.user.clear();
+            } else {
+                let (u, h, p) = parse_target(rest);
+                f.host = h;
+                f.port = p.map(|p| p.to_string()).unwrap_or_default();
+                f.user = u.unwrap_or_default();
+            }
+            Some(f)
+        }
+        Protocol::Vnc => {
+            let rest = &t["vnc://".len()..];
+            let (h, p) = split_host_port(rest);
+            f.protocol = Protocol::Vnc;
             f.host = h;
             f.port = p.unwrap_or_default();
             f.user.clear();
@@ -309,6 +408,8 @@ pub fn describe(text: &str) -> (Protocol, String) {
     let target = match p {
         Protocol::Ssh => t.to_string(),
         Protocol::Telnet => t["telnet://".len()..].trim_end_matches('/').to_string(),
+        Protocol::Rdp => t["rdp://".len()..].trim_end_matches('/').to_string(),
+        Protocol::Vnc => t["vnc://".len()..].trim_end_matches('/').to_string(),
         Protocol::Serial => {
             let rest = &t["serial:".len()..];
             let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -324,10 +425,100 @@ pub fn describe(text: &str) -> (Protocol, String) {
     (p, target)
 }
 
+fn rdp_vnc_redacted(text: &str) -> Option<String> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("rdp://").map(|_| &t[6..]) {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (auth, tail) = rest.split_at(end);
+        let (user, host) = auth.rsplit_once('@')?;
+        let clean_user = user.split(':').next().unwrap_or("");
+        return Some(if clean_user.is_empty() {
+            format!("{}{host}{tail}", &t[..6])
+        } else {
+            format!("{}{clean_user}@{host}{tail}", &t[..6])
+        });
+    }
+    if let Some(rest) = lower.strip_prefix("vnc://").map(|_| &t[6..]) {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (auth, tail) = rest.split_at(end);
+        let (_, host) = auth.rsplit_once('@')?;
+        return Some(format!("{}{host}{tail}", &t[..6]));
+    }
+    None
+}
+
+fn parse_rdp_vnc(text: &str) -> Option<Result<RemoteDesktopPlan, Refusal>> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if !lower.starts_with("rdp://") && !lower.starts_with("vnc://") {
+        return None;
+    }
+    let parsed = match crate::deep_link::parse_url(t) {
+        Ok(p) => p,
+        Err(e) => {
+            return Some(Err(Refusal {
+                replace_text: rdp_vnc_redacted(t),
+                message: format!("{e}."),
+            }));
+        }
+    };
+    match parsed.scheme {
+        crate::deep_link::Scheme::Rdp => {
+            let s = RdpSession {
+                host: parsed.host.clone(),
+                port: parsed.port_or_default(),
+                username: parsed.user.unwrap_or_default(),
+                ..Default::default()
+            };
+            Some(Ok(RemoteDesktopPlan::from_rdp(parsed.host, None, &s, None)))
+        }
+        crate::deep_link::Scheme::Vnc => {
+            let s = VncSession {
+                host: parsed.host.clone(),
+                port: parsed.port_or_default(),
+                ..Default::default()
+            };
+            Some(Ok(RemoteDesktopPlan::from_vnc(parsed.host, None, &s, None)))
+        }
+        _ => None,
+    }
+}
+
 /// The bookmark the editor opens with when a quick connect is saved: the same host, port, user (or
-/// telnet / serial settings) the address names. Nothing secret ever: a password in the address is
-/// refused here as it is everywhere.
+/// telnet / serial / RDP / VNC settings) the address names. Nothing secret ever: a password in the
+/// address is refused here as it is everywhere.
 pub fn bookmark_for(text: &str) -> Result<Bookmark, String> {
+    if let Some(r) = parse_rdp_vnc(text) {
+        let plan = r.map_err(|e| e.message)?;
+        let port = plan.port;
+        return Ok(match plan.protocol {
+            nekoterm_core::remote_desktop::RemoteDesktopProtocol::Rdp => {
+                let title = if port == 3389 {
+                    plan.host.clone()
+                } else {
+                    format!("{}:{port}", plan.host)
+                };
+                let mut b = Bookmark::rdp(title, plan.host, plan.username);
+                if let Session::Rdp(ref mut s) = b.session {
+                    s.port = port;
+                }
+                b
+            }
+            nekoterm_core::remote_desktop::RemoteDesktopProtocol::Vnc => {
+                let title = if port == 5900 {
+                    plan.host.clone()
+                } else {
+                    format!("{}:{port}", plan.host)
+                };
+                let mut b = Bookmark::vnc(title, plan.host);
+                if let Session::Vnc(ref mut s) = b.session {
+                    s.port = port;
+                }
+                b
+            }
+        });
+    }
     if let Some(r) = crate::streams::quick::parse(text) {
         let plan = r?;
         let title = plan.host();
@@ -363,6 +554,7 @@ pub fn bookmark_for(text: &str) -> Result<Bookmark, String> {
 pub enum Prepared {
     Ssh(Box<SshStart>),
     Stream(Box<StreamPlan>),
+    RemoteDesktop(Box<RemoteDesktopPlan>),
 }
 
 /// Why an address was not accepted, and what to show in the field instead (the address without a
@@ -387,6 +579,13 @@ pub fn prepare_in(
     private: bool,
     load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
 ) -> Result<Prepared, Refusal> {
+    // `rdp://` and `vnc://` are not SSH addresses.
+    if let Some(r) = parse_rdp_vnc(text) {
+        return r.map(|mut plan| {
+            plan.private = private;
+            Prepared::RemoteDesktop(Box::new(plan))
+        });
+    }
     // `telnet://host[:port]` and `serial:<port>[?baud=...]` are not SSH addresses.
     if let Some(r) = crate::streams::quick::parse(text) {
         return match r {
@@ -458,6 +657,7 @@ impl Prepared {
         match self {
             Prepared::Ssh(s) => s.private,
             Prepared::Stream(p) => p.private,
+            Prepared::RemoteDesktop(p) => p.private,
         }
     }
 
@@ -496,10 +696,78 @@ mod tests {
     fn protocols_are_listed_with_their_defaults() {
         assert_eq!(
             PROTOCOLS.map(|p| (p.label(), p.default_port())),
-            [("SSH", Some(22)), ("Telnet", Some(23)), ("Serial", None)]
+            [
+                ("SSH", Some(22)),
+                ("Telnet", Some(23)),
+                ("Serial", None),
+                ("RDP", Some(3389)),
+                ("VNC", Some(5900)),
+            ]
         );
-        assert!(Protocol::Ssh.uses_user() && !Protocol::Telnet.uses_user());
+        assert!(Protocol::Ssh.uses_user() && Protocol::Rdp.uses_user());
+        assert!(!Protocol::Telnet.uses_user() && !Protocol::Vnc.uses_user());
         assert!(Protocol::Serial.uses_baud() && !Protocol::Serial.uses_port());
+    }
+
+    #[test]
+    fn rdp_and_vnc_compose_absorb_prepare_and_bookmark() {
+        let mut r = f(Protocol::Rdp, "win.example");
+        r.user = "alice".into();
+        r.port = "3390".into();
+        let composed = compose(&r).unwrap();
+        assert_eq!(composed, "rdp://alice@win.example:3390");
+        let absorbed = absorb(&composed, &Fields::default()).unwrap();
+        assert_eq!(absorbed.protocol, Protocol::Rdp);
+        assert_eq!(absorbed.user, "alice");
+        assert_eq!(absorbed.host, "win.example");
+        assert_eq!(absorbed.port, "3390");
+
+        let mut v = f(Protocol::Vnc, "mac.example");
+        v.port = "5901".into();
+        let v_composed = compose(&v).unwrap();
+        assert_eq!(v_composed, "vnc://mac.example:5901");
+        let v_abs = absorb(&v_composed, &Fields::default()).unwrap();
+        assert_eq!(v_abs.protocol, Protocol::Vnc);
+        assert_eq!(v_abs.host, "mac.example");
+        assert_eq!(v_abs.port, "5901");
+
+        let Ok(Prepared::RemoteDesktop(rp)) = prepare_in(&composed, true, no_config) else {
+            panic!("rdp");
+        };
+        assert!(rp.private);
+        assert_eq!(
+            (rp.host.as_str(), rp.port, rp.username.as_str()),
+            ("win.example", 3390, "alice")
+        );
+
+        let Ok(Prepared::RemoteDesktop(vp)) = prepare_in(&v_composed, false, no_config) else {
+            panic!("vnc");
+        };
+        assert!(!vp.private);
+        assert_eq!((vp.host.as_str(), vp.port), ("mac.example", 5901));
+
+        // Embedded password in RDP or VNC quick connect is refused and redacted.
+        let Err(refusal) = prepare_in("rdp://alice:hunter2@win.example", false, no_config) else {
+            panic!("refused");
+        };
+        assert_eq!(
+            refusal.replace_text.as_deref(),
+            Some("rdp://alice@win.example")
+        );
+        assert!(!refusal.message.contains("hunter2"));
+        let Err(refusal) = prepare_in("vnc://bob:hunter2@mac.example", false, no_config) else {
+            panic!("refused");
+        };
+        assert_eq!(refusal.replace_text.as_deref(), Some("vnc://mac.example"));
+
+        let bm = bookmark_for("rdp://alice@win.example:3390").unwrap();
+        assert!(
+            matches!(bm.session, Session::Rdp(s) if s.host == "win.example" && s.port == 3390 && s.username == "alice")
+        );
+        let bm_vnc = bookmark_for("vnc://mac.example:5901").unwrap();
+        assert!(
+            matches!(bm_vnc.session, Session::Vnc(s) if s.host == "mac.example" && s.port == 5901)
+        );
     }
 
     #[test]

@@ -718,6 +718,45 @@ fn entry_lines(
                 false,
             ));
         }
+        Session::Rdp(r) => {
+            let user = if r.username.trim().is_empty() {
+                String::new()
+            } else if let Some(d) = text_set(&r.domain) {
+                format!("{d}\\{}@", r.username)
+            } else {
+                format!("{}@", r.username)
+            };
+            out.push(DetailLine::new(
+                l("Connects to (RDP)"),
+                quote(&format!("{user}{}:{}", r.host, r.port), 200),
+                false,
+            ));
+            if r.view_only {
+                out.push(DetailLine::new(l("Mode"), "view-only", false));
+            }
+            if r.tls_accept_self_signed {
+                out.push(DetailLine::new(
+                    l("TLS"),
+                    "accepts self-signed server certificates",
+                    true,
+                ));
+            }
+        }
+        Session::Vnc(v) => {
+            let user = if v.username.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}@", v.username)
+            };
+            out.push(DetailLine::new(
+                l("Connects to (VNC)"),
+                quote(&format!("{user}{}:{}", v.host, v.port), 200),
+                false,
+            ));
+            if v.view_only {
+                out.push(DetailLine::new(l("Mode"), "view-only", false));
+            }
+        }
         Session::Unknown(_) => out.push(DetailLine::new(
             l("Session"),
             "a kind this version does not know (it will not connect)",

@@ -107,7 +107,19 @@ impl Dialled {
 #[derive(Clone)]
 pub enum Resolved {
     Ssh(Box<crate::ssh_view::SshStart>),
-    Telnet { host: String, port: u16 },
+    Telnet {
+        host: String,
+        port: u16,
+    },
+    Rdp {
+        user: Option<String>,
+        host: String,
+        port: u16,
+    },
+    Vnc {
+        host: String,
+        port: u16,
+    },
 }
 
 impl Resolved {
@@ -118,8 +130,13 @@ impl Resolved {
                 host: s.opts.target.host.clone(),
                 port: s.opts.target.port,
             },
-            Resolved::Telnet { host, port } => Dialled {
+            Resolved::Telnet { host, port } | Resolved::Vnc { host, port } => Dialled {
                 user: None,
+                host: host.clone(),
+                port: *port,
+            },
+            Resolved::Rdp { user, host, port } => Dialled {
+                user: user.clone(),
                 host: host.clone(),
                 port: *port,
             },
@@ -139,7 +156,7 @@ pub fn ssh_args(t: &Target) -> SshArgs {
     }
 }
 
-/// Resolve a checked target once: SSH through ssh_config (`load` supplies it), telnet as it is.
+/// Resolve a checked target once: SSH through ssh_config (`load` supplies it), others as they are.
 pub fn resolve_target(
     t: &Target,
     load: impl FnOnce() -> Result<std::sync::Arc<nekoterm_core::ssh::SshConfig>, String>,
@@ -150,6 +167,15 @@ pub fn resolve_target(
             load,
         )?)),
         Scheme::Telnet => Resolved::Telnet {
+            host: t.host.clone(),
+            port: t.port_or_default(),
+        },
+        Scheme::Rdp => Resolved::Rdp {
+            user: t.user.clone(),
+            host: t.host.clone(),
+            port: t.port_or_default(),
+        },
+        Scheme::Vnc => Resolved::Vnc {
             host: t.host.clone(),
             port: t.port_or_default(),
         },
@@ -168,8 +194,11 @@ pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
         "Open a connection to {}? This link came from outside NekoTerm.",
         d.text()
     );
-    if t.scheme == Scheme::Telnet {
-        m.push_str(" Telnet is not encrypted.");
+    match t.scheme {
+        Scheme::Telnet => m.push_str(" Telnet is not encrypted."),
+        Scheme::Vnc => m.push_str(" Standard VNC sessions are not encrypted."),
+        Scheme::Rdp => m.push_str(" Remote Desktop (RDP)."),
+        Scheme::Ssh => {}
     }
     let mut lines = Vec::new();
     if d.host != t.host || d.port != t.port_or_default() {
@@ -427,6 +456,27 @@ impl Root {
                     Ok(plan) => self.open_stream(plan, window, cx),
                     Err(e) => self.toast(ToastLevel::Warning, e, cx),
                 }
+            }
+            Resolved::Rdp { user, host, port } => {
+                let s = nekoterm_store::model::RdpSession {
+                    host: host.clone(),
+                    port,
+                    username: user.unwrap_or_default(),
+                    ..Default::default()
+                };
+                let plan =
+                    crate::remote_desktop_view::RemoteDesktopPlan::from_rdp(host, None, &s, None);
+                self.open_remote_desktop(plan, window, cx);
+            }
+            Resolved::Vnc { host, port } => {
+                let s = nekoterm_store::model::VncSession {
+                    host: host.clone(),
+                    port,
+                    ..Default::default()
+                };
+                let plan =
+                    crate::remote_desktop_view::RemoteDesktopPlan::from_vnc(host, None, &s, None);
+                self.open_remote_desktop(plan, window, cx);
             }
         }
     }

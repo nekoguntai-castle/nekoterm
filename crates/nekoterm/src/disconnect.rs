@@ -393,14 +393,18 @@ pub enum FormKind {
     Telnet { has_user: bool },
     /// The device name.
     Serial,
+    /// RDP host, port and user name.
+    Rdp,
+    /// VNC host and port.
+    Vnc,
 }
 
 impl FormKind {
     pub fn labels(self) -> &'static [&'static str] {
         match self {
-            FormKind::Ssh => &["Host", "Port", "User"],
+            FormKind::Ssh | FormKind::Rdp => &["Host", "Port", "User"],
             FormKind::Telnet { has_user: true } => &["Host", "Port", "User"],
-            FormKind::Telnet { has_user: false } => &["Host", "Port"],
+            FormKind::Telnet { has_user: false } | FormKind::Vnc => &["Host", "Port"],
             FormKind::Serial => &["Device"],
         }
     }
@@ -479,13 +483,17 @@ pub fn validate(kind: FormKind, values: &[String]) -> Result<Target, FormError> 
     if wants_user && user.is_empty() {
         return Err(FormError::UserEmpty);
     }
-    if user.len() > 128 || !plain(user) {
+    if !matches!(kind, FormKind::Vnc) && (user.len() > 128 || !plain(user)) {
         return Err(FormError::UserInvalid);
     }
     Ok(Target {
         host: host.into(),
         port,
-        user: user.into(),
+        user: if matches!(kind, FormKind::Vnc) {
+            String::new()
+        } else {
+            user.into()
+        },
     })
 }
 

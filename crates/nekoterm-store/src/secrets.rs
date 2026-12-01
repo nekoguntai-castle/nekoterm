@@ -168,14 +168,29 @@ fn resolve_destination(host: &str, port: u16, user: &str) -> (String, u16, Strin
     }
 }
 
+/// Format an RDP user principal for secret destination binding, including normalized domain when set.
+pub fn rdp_destination_user(domain: Option<&str>, user: &str) -> String {
+    let user = user.trim();
+    match domain.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => format!("{}\\{user}", d.to_lowercase()),
+        None => user.to_string(),
+    }
+}
+
 pub(crate) fn session_destination(s: &Session) -> (String, u16, String) {
     match s {
         Session::Ssh(x) => {
             let (h, p, u) = resolve_destination(&x.host, x.port, &x.username);
             destination(&h, p, &u)
         }
-        // Telnet never goes through the ssh_config resolver.
+        // Telnet, RDP and VNC never go through the ssh_config resolver.
         Session::Telnet(x) => destination(&x.host, x.port, x.login_user()),
+        Session::Rdp(x) => destination(
+            &x.host,
+            x.port,
+            &rdp_destination_user(x.domain.as_deref(), &x.username),
+        ),
+        Session::Vnc(x) => destination(&x.host, x.port, &x.username),
         other => destination(other.host(), 0, other.username()),
     }
 }
@@ -199,6 +214,12 @@ pub fn describe_session_destination(s: &Session) -> String {
             describe_destination(&h, p, &u)
         }
         Session::Telnet(x) => describe_destination(&x.host, x.port, x.login_user()),
+        Session::Rdp(x) => describe_destination(
+            &x.host,
+            x.port,
+            &rdp_destination_user(x.domain.as_deref(), &x.username),
+        ),
+        Session::Vnc(x) => describe_destination(&x.host, x.port, &x.username),
         other => {
             let u = other.username();
             if u.is_empty() {

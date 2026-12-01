@@ -106,6 +106,18 @@ pub fn destination_of_session(s: &Session) -> Option<String> {
         )),
         Session::Telnet(x) => Some(format!("telnet|{}|{}", x.host.to_lowercase(), x.port)),
         Session::Serial(x) => Some(format!("serial|{}|{}", x.port.to_lowercase(), x.baud)),
+        Session::Rdp(x) => Some(format!(
+            "rdp|{}|{}|{}",
+            x.host.to_lowercase(),
+            x.port,
+            x.username.to_lowercase()
+        )),
+        Session::Vnc(x) => Some(format!(
+            "vnc|{}|{}|{}",
+            x.host.to_lowercase(),
+            x.port,
+            x.username.to_lowercase()
+        )),
         Session::Local(_) | Session::Unknown(_) => None,
     }
 }

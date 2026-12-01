@@ -403,7 +403,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "quick_connect",
-        "Quick connect (SSH, telnet, serial)",
+        "Quick connect (SSH, telnet, serial, RDP, VNC)",
         &["ctrl-shift-n"],
     ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),

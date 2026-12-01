@@ -1003,6 +1003,8 @@ pub(crate) fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
             }
         }
         Session::Serial(s) => scrub_map(&mut s.extra, &label, "session", warnings),
+        Session::Rdp(r) => scrub_map(&mut r.extra, &label, "session", warnings),
+        Session::Vnc(v) => scrub_map(&mut v.extra, &label, "session", warnings),
         Session::Unknown(v) => scrub(v, &label, "session", warnings),
     }
 }

@@ -1,5 +1,5 @@
-//! Links and command-line destinations: `ssh://[user@]host[:port]`, `telnet://[host]...` and the
-//! `user@host[:port]` of `--connect`.
+//! Links and command-line destinations: `ssh://[user@]host[:port]`, `telnet://[host]...`,
+//! `rdp://[user@]host[:port]`, `vnc://host[:port]` and the `user@host[:port]` of `--connect`.
 //!
 //! A link is **external input**: it comes from a web page, a chat message or another program.
 //! These parsers are pure, strict and refuse instead of ignoring. Everything that is not plainly
@@ -29,6 +29,8 @@ const MAX_USER_LEN: usize = 64;
 pub enum Scheme {
     Ssh,
     Telnet,
+    Rdp,
+    Vnc,
 }
 
 impl Scheme {
@@ -36,6 +38,8 @@ impl Scheme {
         match self {
             Scheme::Ssh => 22,
             Scheme::Telnet => 23,
+            Scheme::Rdp => 3389,
+            Scheme::Vnc => 5900,
         }
     }
 }
@@ -57,6 +61,7 @@ pub enum LinkError {
     BadPort,
     BadIpv6,
     TelnetUser,
+    VncUser,
 }
 
 impl fmt::Display for LinkError {
@@ -67,7 +72,9 @@ impl fmt::Display for LinkError {
             LinkError::NotPlainAscii => {
                 "the address has spaces, control characters or characters outside plain ASCII"
             }
-            LinkError::UnknownScheme => "only ssh:// and telnet:// addresses are accepted",
+            LinkError::UnknownScheme => {
+                "only ssh://, telnet://, rdp:// and vnc:// addresses are accepted"
+            }
             LinkError::PasswordInLink => {
                 "passwords in links are not accepted (NekoTerm asks for the password itself)"
             }
@@ -86,6 +93,7 @@ impl fmt::Display for LinkError {
             LinkError::TelnetUser => {
                 "a telnet address has no user name: the login is typed in the session, or use a bookmark"
             }
+            LinkError::VncUser => "a vnc:// address does not carry a user name",
         })
     }
 }
@@ -145,6 +153,23 @@ impl Target {
             }
             Scheme::Telnet => format!(
                 "telnet://{}:{}",
+                self.host_for_display(),
+                self.port_or_default()
+            ),
+            Scheme::Rdp => {
+                let user = self
+                    .user
+                    .as_ref()
+                    .map(|u| format!("{u}@"))
+                    .unwrap_or_default();
+                format!(
+                    "rdp://{user}{}:{}",
+                    self.host_for_display(),
+                    self.port_or_default()
+                )
+            }
+            Scheme::Vnc => format!(
+                "vnc://{}:{}",
                 self.host_for_display(),
                 self.port_or_default()
             ),
@@ -295,6 +320,9 @@ fn parse_authority(scheme: Scheme, rest: &str) -> Result<Target, LinkError> {
     if scheme == Scheme::Telnet && user.is_some() {
         return Err(LinkError::TelnetUser);
     }
+    if scheme == Scheme::Vnc && user.is_some() {
+        return Err(LinkError::VncUser);
+    }
     Ok(Target {
         scheme,
         user,
@@ -316,12 +344,15 @@ fn precheck(text: &str) -> Result<(), LinkError> {
     Ok(())
 }
 
-/// Parse `ssh://[user@]host[:port][/]` or `telnet://host[:port][/]`.
+/// Parse `ssh://[user@]host[:port][/]`, `telnet://host[:port][/]`,
+/// `rdp://[user@]host[:port][/]`, or `vnc://host[:port][/]`.
 pub fn parse_url(text: &str) -> Result<Target, LinkError> {
     precheck(text)?;
     let (scheme, rest) = match text.split_once("://") {
         Some((s, rest)) if s.eq_ignore_ascii_case("ssh") => (Scheme::Ssh, rest),
         Some((s, rest)) if s.eq_ignore_ascii_case("telnet") => (Scheme::Telnet, rest),
+        Some((s, rest)) if s.eq_ignore_ascii_case("rdp") => (Scheme::Rdp, rest),
+        Some((s, rest)) if s.eq_ignore_ascii_case("vnc") => (Scheme::Vnc, rest),
         _ => return Err(LinkError::UnknownScheme),
     };
     parse_authority(scheme, rest)
@@ -399,6 +430,14 @@ pub fn matching_bookmark(
                 s.host.trim().eq_ignore_ascii_case(&t.host)
                     && s.port == t.port_or_default()
                     && s.login.is_none()
+            }
+            (Session::Rdp(s), Scheme::Rdp) => {
+                s.host.trim().eq_ignore_ascii_case(&t.host)
+                    && s.port == t.port_or_default()
+                    && s.username.trim() == t.user.as_deref().unwrap_or("")
+            }
+            (Session::Vnc(s), Scheme::Vnc) => {
+                s.host.trim().eq_ignore_ascii_case(&t.host) && s.port == t.port_or_default()
             }
             _ => false,
         })
@@ -774,7 +813,7 @@ mod tests {
             let body: String = (0..len)
                 .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
                 .collect();
-            for prefix in ["ssh://", "telnet://", ""] {
+            for prefix in ["ssh://", "telnet://", "rdp://", "vnc://", ""] {
                 let s = format!("{prefix}{body}");
                 for t in [parse_url(&s), parse_connect(&s)].into_iter().flatten() {
                     accepted += 1;
@@ -786,7 +825,9 @@ mod tests {
                         assert!(!text.starts_with('-'), "{s:?} -> {text:?}");
                         assert!(
                             !text.contains([';', '\\', '?', '#', '/'])
-                                || text.starts_with("telnet://"),
+                                || text.starts_with("telnet://")
+                                || text.starts_with("rdp://")
+                                || text.starts_with("vnc://"),
                             "{s:?} -> {text:?}"
                         );
                     }
@@ -798,6 +839,49 @@ mod tests {
         assert!(
             accepted > 100,
             "the fuzz reached accepted inputs: {accepted}"
+        );
+    }
+
+    #[test]
+    fn rdp_and_vnc_links_are_parsed_strictly() {
+        let r = ok("rdp://alice@win.example:3390/");
+        assert_eq!(r.scheme, Scheme::Rdp);
+        assert_eq!(r.user.as_deref(), Some("alice"));
+        assert_eq!(r.host, "win.example");
+        assert_eq!(r.port_or_default(), 3390);
+        assert_eq!(r.quick_text(), "rdp://alice@win.example:3390");
+
+        let r_def = ok("RDP://host.example");
+        assert_eq!(r_def.port_or_default(), 3389);
+        assert_eq!(r_def.quick_text(), "rdp://host.example:3389");
+
+        let v = ok("vnc://[fe80::1]:5901");
+        assert_eq!(v.scheme, Scheme::Vnc);
+        assert_eq!(v.host, "fe80::1");
+        assert_eq!(v.port_or_default(), 5901);
+        assert_eq!(v.quick_text(), "vnc://[fe80::1]:5901");
+
+        let v_def = ok("vnc://mac.local");
+        assert_eq!(v_def.port_or_default(), 5900);
+
+        // Embedded passwords and hostile forms are always refused.
+        assert_eq!(
+            refused("rdp://alice:pw@win.example"),
+            LinkError::PasswordInLink
+        );
+        assert_eq!(
+            refused("vnc://bob:pw@mac.example"),
+            LinkError::PasswordInLink
+        );
+        assert_eq!(refused("vnc://bob@mac.example"), LinkError::VncUser);
+        assert_eq!(refused("rdp://-host"), LinkError::HostIsAnOption);
+        assert_eq!(
+            refused("vnc://host/path?a=1"),
+            LinkError::PathQueryOrFragment
+        );
+        assert_eq!(
+            refused("rdp://b\u{fc}cher.example"),
+            LinkError::NotPlainAscii
         );
     }
 }

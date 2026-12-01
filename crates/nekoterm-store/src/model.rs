@@ -22,8 +22,23 @@ pub type Extra = Map<String, Value>;
 fn t() -> bool {
     true
 }
+fn is_true(b: &bool) -> bool {
+    *b
+}
 fn default_ssh_port() -> u16 {
     22
+}
+fn default_rdp_port() -> u16 {
+    3389
+}
+fn default_vnc_port() -> u16 {
+    5900
+}
+fn default_rdp_width() -> u16 {
+    1280
+}
+fn default_rdp_height() -> u16 {
+    720
 }
 fn default_term() -> String {
     "xterm-256color".into()
@@ -49,6 +64,8 @@ pub enum SessionKind {
     Ssh,
     Telnet,
     Serial,
+    Rdp,
+    Vnc,
 }
 
 /// The one table of session tags (`"type"` in JSON, `kind` in SQL).
@@ -57,6 +74,8 @@ const KINDS: &[(SessionKind, &str)] = &[
     (SessionKind::Ssh, "ssh"),
     (SessionKind::Telnet, "telnet"),
     (SessionKind::Serial, "serial"),
+    (SessionKind::Rdp, "rdp"),
+    (SessionKind::Vnc, "vnc"),
 ];
 
 impl SessionKind {
@@ -73,6 +92,8 @@ impl SessionKind {
         match self {
             SessionKind::Ssh => Some(22),
             SessionKind::Telnet => Some(23),
+            SessionKind::Rdp => Some(3389),
+            SessionKind::Vnc => Some(5900),
             SessionKind::Local | SessionKind::Serial => None,
         }
     }
@@ -371,6 +392,138 @@ pub struct LocalSession {
     pub extra: Extra,
 }
 
+/// Remote Desktop Protocol (RDP) bookmark details. Passwords live in the secret store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RdpSession {
+    pub host: String,
+    #[serde(default = "default_rdp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub view_only: bool,
+    #[serde(default = "t", skip_serializing_if = "is_true")]
+    pub scale_to_fit: bool,
+    #[serde(default = "default_rdp_width")]
+    pub width: u16,
+    #[serde(default = "default_rdp_height")]
+    pub height: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_accept_self_signed: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for RdpSession {
+    fn default() -> Self {
+        RdpSession {
+            host: String::new(),
+            port: default_rdp_port(),
+            username: String::new(),
+            domain: None,
+            view_only: false,
+            scale_to_fit: true,
+            width: default_rdp_width(),
+            height: default_rdp_height(),
+            tls_accept_self_signed: false,
+            extra: Extra::new(),
+        }
+    }
+}
+
+impl RdpSession {
+    pub fn problem(&self) -> Option<String> {
+        if self.host.trim().is_empty() {
+            return Some("an RDP bookmark needs a host".into());
+        }
+        if crate::util::has_control_chars(&self.host) || self.host.chars().any(char::is_whitespace)
+        {
+            return Some("the host must not contain spaces or control characters".into());
+        }
+        if self.port == 0 {
+            return Some("the port must be 1 to 65535".into());
+        }
+        if crate::util::has_control_chars(&self.username) {
+            return Some(
+                "the user name must not contain control characters (it is one line of plain text)"
+                    .into(),
+            );
+        }
+        if self
+            .domain
+            .as_deref()
+            .is_some_and(crate::util::has_control_chars)
+        {
+            return Some(
+                "the domain must not contain control characters (it is one line of plain text)"
+                    .into(),
+            );
+        }
+        if self.width == 0
+            || self.height == 0
+            || self.width > 4096
+            || self.height > 4096
+            || (usize::from(self.width) * usize::from(self.height)) > 8_388_608
+        {
+            return Some("the RDP desktop resolution must be between 1x1 and 4096x2048".into());
+        }
+        None
+    }
+}
+
+/// VNC (RFB) bookmark details. Passwords live in the secret store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VncSession {
+    pub host: String,
+    #[serde(default = "default_vnc_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub view_only: bool,
+    #[serde(default = "t", skip_serializing_if = "is_true")]
+    pub scale_to_fit: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for VncSession {
+    fn default() -> Self {
+        VncSession {
+            host: String::new(),
+            port: default_vnc_port(),
+            username: String::new(),
+            view_only: false,
+            scale_to_fit: true,
+            extra: Extra::new(),
+        }
+    }
+}
+
+impl VncSession {
+    pub fn problem(&self) -> Option<String> {
+        if self.host.trim().is_empty() {
+            return Some("a VNC bookmark needs a host".into());
+        }
+        if crate::util::has_control_chars(&self.host) || self.host.chars().any(char::is_whitespace)
+        {
+            return Some("the host must not contain spaces or control characters".into());
+        }
+        if self.port == 0 {
+            return Some("the port must be 1 to 65535".into());
+        }
+        if crate::util::has_control_chars(&self.username) {
+            return Some(
+                "the user name must not contain control characters (it is one line of plain text)"
+                    .into(),
+            );
+        }
+        None
+    }
+}
+
 /// Connection details, one variant per session type. Serialised as an object
 /// with a `"type"` tag. A session type this build does not know is kept
 /// verbatim as [`Session::Unknown`]: listed read-only, never connected, never rewritten.
@@ -384,6 +537,8 @@ pub enum Session {
     Ssh(SshSession),
     Telnet(TelnetSession),
     Serial(SerialSession),
+    Rdp(RdpSession),
+    Vnc(VncSession),
     /// A "type" this build does not know.
     Unknown(Value),
 }
@@ -395,6 +550,8 @@ impl Session {
             Session::Ssh(_) => SessionKind::Ssh.as_str().into(),
             Session::Telnet(_) => SessionKind::Telnet.as_str().into(),
             Session::Serial(_) => SessionKind::Serial.as_str().into(),
+            Session::Rdp(_) => SessionKind::Rdp.as_str().into(),
+            Session::Vnc(_) => SessionKind::Vnc.as_str().into(),
             Session::Unknown(v) => v
                 .get("type")
                 .and_then(Value::as_str)
@@ -408,6 +565,8 @@ impl Session {
             Session::Ssh(_) => Some(SessionKind::Ssh),
             Session::Telnet(_) => Some(SessionKind::Telnet),
             Session::Serial(_) => Some(SessionKind::Serial),
+            Session::Rdp(_) => Some(SessionKind::Rdp),
+            Session::Vnc(_) => Some(SessionKind::Vnc),
             Session::Unknown(_) => None,
         }
     }
@@ -417,6 +576,8 @@ impl Session {
             Session::Ssh(s) => &s.host,
             Session::Telnet(s) => &s.host,
             Session::Serial(s) => &s.port,
+            Session::Rdp(s) => &s.host,
+            Session::Vnc(s) => &s.host,
             Session::Local(_) => "",
             Session::Unknown(v) => v.get("host").and_then(Value::as_str).unwrap_or(""),
         }
@@ -425,6 +586,8 @@ impl Session {
         match self {
             Session::Ssh(s) => &s.username,
             Session::Telnet(s) => s.login_user(),
+            Session::Rdp(s) => &s.username,
+            Session::Vnc(s) => &s.username,
             Session::Serial(_) => "",
             Session::Local(_) => "",
             Session::Unknown(v) => v.get("username").and_then(Value::as_str).unwrap_or(""),
@@ -447,6 +610,8 @@ impl Serialize for Session {
             Session::Ssh(x) => to_tagged(SessionKind::Ssh, x),
             Session::Telnet(x) => to_tagged(SessionKind::Telnet, x),
             Session::Serial(x) => to_tagged(SessionKind::Serial, x),
+            Session::Rdp(x) => to_tagged(SessionKind::Rdp, x),
+            Session::Vnc(x) => to_tagged(SessionKind::Vnc, x),
             Session::Unknown(v) => v.clone(),
         };
         v.serialize(s)
@@ -464,7 +629,7 @@ impl<'de> Deserialize<'de> for Session {
         let Some(kind) = SessionKind::parse(&tag) else {
             return Ok(Session::Unknown(v));
         };
-        // Telnet and serial records may have been written by other builds in another shape: one that
+        // Telnet, serial, RDP and VNC records may have been written by other builds in another shape: one that
         // does not fit today's stays what it was (kept verbatim, listed read-only); it never fails the list.
         let original = v.clone();
         if let Value::Object(m) = &mut v {
@@ -478,6 +643,14 @@ impl<'de> Deserialize<'de> for Session {
             },
             SessionKind::Serial => match serde_json::from_value(v) {
                 Ok(x) => Session::Serial(x),
+                Err(_) => Session::Unknown(original),
+            },
+            SessionKind::Rdp => match serde_json::from_value(v) {
+                Ok(x) => Session::Rdp(x),
+                Err(_) => Session::Unknown(original),
+            },
+            SessionKind::Vnc => match serde_json::from_value(v) {
+                Ok(x) => Session::Vnc(x),
                 Err(_) => Session::Unknown(original),
             },
             SessionKind::Local => Session::Local(serde_json::from_value(v).map_err(e)?),
@@ -712,6 +885,31 @@ impl Bookmark {
         )
     }
 
+    pub fn rdp(
+        title: impl Into<String>,
+        host: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Bookmark {
+        Bookmark::new(
+            title,
+            Session::Rdp(RdpSession {
+                host: host.into(),
+                username: user.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    pub fn vnc(title: impl Into<String>, host: impl Into<String>) -> Bookmark {
+        Bookmark::new(
+            title,
+            Session::Vnc(VncSession {
+                host: host.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
     pub fn kind_str(&self) -> String {
         self.session.kind_str()
     }
@@ -751,7 +949,7 @@ impl Bookmark {
                     out.push(Risk::PasswordWithoutEchoCheck);
                 }
             }
-            Session::Serial(_) | Session::Unknown(_) => {}
+            Session::Serial(_) | Session::Rdp(_) | Session::Vnc(_) | Session::Unknown(_) => {}
         }
         if self
             .log
@@ -940,7 +1138,7 @@ mod tests {
         // Every shape an unknown session can have: extra fields, nesting, no tag, odd value types.
         let sessions = [
             json!({"type": "quantum", "host": "q", "entangled": true, "nested": {"a": [1, {"b": null}]}, "n": 1.5}),
-            json!({"type": "rdp", "host": "r", "domain": "corp", "password": "kept-verbatim-here"}),
+            json!({"type": "spice", "host": "r", "domain": "corp", "password": "kept-verbatim-here"}),
             json!({"host": "no-tag"}),
             json!("a bare string"),
             json!(null),
@@ -1021,13 +1219,50 @@ mod tests {
 
     #[test]
     fn the_removed_session_kinds_are_unknown_now() {
-        for tag in ["rdp", "vnc", "spice", "ftp"] {
+        for tag in ["spice", "ftp"] {
             let b: Bookmark = serde_json::from_value(
                 json!({"id": "1", "title": "x", "session": {"type": tag, "host": "h"}}),
             )
             .unwrap();
             assert!(matches!(b.session, Session::Unknown(_)), "{tag}");
             assert_eq!(b.session.kind_str(), tag);
+        }
+    }
+
+    #[test]
+    fn rdp_and_vnc_defaults_and_round_trip() {
+        let r: Bookmark = serde_json::from_value(
+            json!({"id": "1", "title": "win", "session": {"type": "rdp", "host": "r.lan"}}),
+        )
+        .unwrap();
+        assert!(
+            matches!(&r.session, Session::Rdp(x) if x.port == 3389 && x.scale_to_fit && !x.view_only)
+        );
+        let v: Bookmark = serde_json::from_value(
+            json!({"id": "2", "title": "mac", "session": {"type": "vnc", "host": "v.lan"}}),
+        )
+        .unwrap();
+        assert!(
+            matches!(&v.session, Session::Vnc(x) if x.port == 5900 && x.scale_to_fit && !x.view_only)
+        );
+        for s in [
+            Session::Rdp(RdpSession {
+                host: "rdp.lan".into(),
+                username: "alice".into(),
+                domain: Some("CORP".into()),
+                view_only: true,
+                ..Default::default()
+            }),
+            Session::Vnc(VncSession {
+                host: "vnc.lan".into(),
+                port: 5901,
+                scale_to_fit: false,
+                ..Default::default()
+            }),
+        ] {
+            let b = Bookmark::new("t", s);
+            let back: Bookmark = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(b, back);
         }
     }
 
@@ -1050,7 +1285,9 @@ mod tests {
         }
         assert_eq!(SessionKind::parse("ssh"), Some(SessionKind::Ssh));
         assert_eq!(SessionKind::parse("telnet"), Some(SessionKind::Telnet));
-        assert_eq!(SessionKind::parse("rdp"), None);
+        assert_eq!(SessionKind::parse("rdp"), Some(SessionKind::Rdp));
+        assert_eq!(SessionKind::parse("vnc"), Some(SessionKind::Vnc));
+        assert_eq!(SessionKind::parse("spice"), None);
         assert_eq!(SessionKind::Local.as_str(), "local");
     }
 

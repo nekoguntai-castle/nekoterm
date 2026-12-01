@@ -1,4 +1,4 @@
-# Deep links: registering NekoTerm as the `ssh://` and `telnet://` handler
+# Deep links: registering NekoTerm as the `ssh://`, `telnet://`, `rdp://`, and `vnc://` handler
 
 What the application does with a link is described in [features/links-and-command-line.md](features/links-and-command-line.md). Registering the
 application with the operating system is packaging work and is not done in code. This page records what is needed.
@@ -54,4 +54,4 @@ macOS is built; the confirmation and the parsers do not change. The user chooses
 
 ## Not covered yet
 
-`sftp://`, `rdp://`, `vnc://`; opening a local shell in a directory; running a command from the command line.
+`sftp://`; opening a local shell in a directory; running a command from the command line.
