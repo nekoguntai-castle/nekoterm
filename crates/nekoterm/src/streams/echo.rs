@@ -178,9 +178,60 @@ fn skip_escape(data: &[u8], i: usize) -> usize {
     }
 }
 
+/// Strip ANSI CSI, OSC, and 2-byte ESC sequences so styled prompts (e.g.
+/// `\x1b[1mPassword: \x1b[0m` or `Password: \x1b[K`) are still recognised as password prompts.
+fn strip_ansi(tail: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tail.len());
+    let mut i = 0;
+    while i < tail.len() {
+        if tail[i] != 0x1b {
+            out.push(tail[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= tail.len() {
+            break;
+        }
+        match tail[i] {
+            b'[' => {
+                // CSI: ESC [ <param/intermediate 0x20..=0x3f>* <final 0x40..=0x7e>
+                i += 1;
+                while i < tail.len() && !(0x40..=0x7e).contains(&tail[i]) {
+                    i += 1;
+                }
+                if i < tail.len() {
+                    i += 1;
+                }
+            }
+            b']' => {
+                // OSC: ESC ] ... (BEL | ESC \)
+                i += 1;
+                while i < tail.len() {
+                    if tail[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if tail[i] == 0x1b && i + 1 < tail.len() && tail[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                // 2-byte ESC sequence.
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// `Password:`, `password for bob:`, `Enter passphrase?`: the last thing the server wrote asks for a secret.
 pub fn looks_like_password_prompt(tail: &[u8]) -> bool {
-    let text: String = tail
+    let clean = strip_ansi(tail);
+    let text: String = clean
         .iter()
         .filter(|b| (0x20..0x7f).contains(*b))
         .map(|b| b.to_ascii_lowercase() as char)
@@ -325,5 +376,21 @@ mod tests {
         assert!(e.at_password);
         e.on_output(b" ok\r\n$ ");
         assert!(!e.at_password);
+    }
+
+    #[test]
+    fn looks_like_password_prompt_ignores_ansi_escape_sequences() {
+        assert!(looks_like_password_prompt(b"\x1b[1mPassword: \x1b[0m"));
+        assert!(looks_like_password_prompt(b"Password: \x1b[K"));
+        assert!(looks_like_password_prompt(
+            b"\x1b]0;router\x07\x1b[33mEnter passphrase?\x1b[0m "
+        ));
+        let mut e = LocalEcho::default();
+        e.on_output(b"\x1b[1mPassword: \x1b[0m");
+        let t = e.typed(b"s3cr3t");
+        assert!(
+            t.echo.is_empty(),
+            "styled password prompt must suppress local echo"
+        );
     }
 }

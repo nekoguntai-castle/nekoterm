@@ -198,10 +198,22 @@ struct Manifest {
 }
 
 fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
-    let text = match fs::read_to_string(dir.join(MANIFEST)) {
+    let manifest_path = dir.join(MANIFEST);
+    let text = match fs::read_to_string(&manifest_path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", dir.join(MANIFEST).display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Read-only fallback when a previous install was interrupted mid-swap leaving
+            // `install-manifest.txt.nt-old`; never mutate the directory before confirmation.
+            let old_path = with_ext(&manifest_path, ".nt-old");
+            match fs::symlink_metadata(&old_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    fs::read_to_string(&old_path)
+                        .map_err(|e| format!("cannot read {}: {e}", old_path.display()))?
+                }
+                _ => return Ok(None),
+            }
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", manifest_path.display())),
     };
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some(MANIFEST_HEADER) {
@@ -528,9 +540,20 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
             Ok(()) => done.push((fin.clone(), had_old)),
             Err(e) => {
                 for (f, had) in done.iter().rev() {
-                    let _ = fs::remove_file(f);
+                    if let Err(re) = remove_file_retry(f) {
+                        log(&format!(
+                            "warning: rollback could not remove {}: {re}",
+                            f.display()
+                        ));
+                    }
                     if *had {
-                        let _ = fs::rename(with_ext(f, ".nt-old"), f);
+                        let backup = with_ext(f, ".nt-old");
+                        if let Err(re) = rename_retry(&backup, f) {
+                            log(&format!(
+                                "warning: rollback could not restore {}: {re}",
+                                f.display()
+                            ));
+                        }
                     }
                 }
                 cleanup_new();
@@ -713,11 +736,16 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
         sweep_leftovers(&dir);
     }
     commit_files(&dir, &files).map_err(s2f)?;
-    // Files an older version had and this one lacks.
+    // Files an older version had and this one lacks (refuse to follow symlinks/junctions).
     if let Some(m) = &old {
         for rel in &m.files {
             if !files.iter().any(|(r, _)| r.eq_ignore_ascii_case(rel)) {
-                let _ = fs::remove_file(dir.join(rel));
+                match check_no_links(&dir, rel) {
+                    Ok(()) => {
+                        let _ = remove_file_retry(&dir.join(rel));
+                    }
+                    Err(e) => log(&format!("warning: skipped obsolete file {rel}: {e}")),
+                }
             }
         }
     }
@@ -778,7 +806,7 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             );
         }
         if sys::ask(&msg, false) {
-            if let Err(e) = Command::new(&exe_path).current_dir(&workdir).spawn() {
+            if let Err(e) = sys::launch_unelevated(&exe_path, &workdir) {
                 log(&format!("could not start NekoTerm: {e}"));
             }
         }
@@ -816,7 +844,12 @@ fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
     }
     if let Some(p) = std::env::var_os("USERPROFILE") {
         let p = PathBuf::from(p);
-        if same(&dd, &p) || p.starts_with(&dd) {
+        let norm_dd = sys::canon(&dd);
+        let norm_p = sys::canon(&p);
+        let is_ancestor = norm_p
+            .strip_prefix(&norm_dd)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/'));
+        if same(&dd, &p) || is_ancestor {
             return Err(format!(
                 "refusing to purge {} (the profile folder or a parent of it)",
                 dd.display()
@@ -934,6 +967,22 @@ fn uninstall(o: &Options) -> R<()> {
             _ => default_dir()?,
         },
     };
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fail(format!(
+                "{} is not a NekoTerm installation made by NekoTerm Setup (no {MANIFEST}). Nothing was removed.",
+                dir.display()
+            ));
+        }
+        Err(e) => return fail(format!("cannot examine {}: {e}", dir.display())),
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return fail(format!(
+                "refusing to uninstall from {} (a file or a link). Nothing was removed.",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+    }
     let m = match read_manifest(&dir).map_err(s2f)? {
         Some(m) => m,
         None => return fail(format!("{} is not a NekoTerm installation made by NekoTerm Setup (no {MANIFEST}). Nothing was removed.", dir.display())),

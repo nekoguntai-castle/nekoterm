@@ -402,8 +402,39 @@ pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
     }
 }
 
+const MAX_THEME_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
-    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!(
+            "cannot read {}: not a regular file",
+            path.display()
+        ));
+    }
+    if md.len() > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "cannot read {}: theme file exceeds {} bytes",
+            path.display(),
+            MAX_THEME_FILE_BYTES
+        ));
+    }
+    let mut data = Vec::with_capacity((md.len() as usize).min(64 * 1024));
+    file.take(MAX_THEME_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if data.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "cannot read {}: theme file exceeds {} bytes",
+            path.display(),
+            MAX_THEME_FILE_BYTES
+        ));
+    }
     parse_theme_bytes(path, &data)
 }
 
@@ -920,9 +951,9 @@ impl SettingsDialog {
 
     /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
     /// info has not loaded (or the bookmark does not exist).
-    fn fingerprint_of(&self, a: &Action) -> Option<String> {
+    fn fingerprint_of(&self, a: &Action, cx: &App) -> Option<String> {
         if let Some(word) = a.fixed_fingerprint() {
-            return Some(word.to_string());
+            return crate::app::services(cx).map(|svc| svc.trust_key().fixed_fingerprint(word));
         }
         a.bookmark_id()
             .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
@@ -1310,6 +1341,7 @@ impl SettingsDialog {
             return;
         }
         let me = cx.entity();
+        let id = t.id.clone();
         cx.emit(AppRequest::Open(DialogKind::Prompt(PromptSpec {
             title: "Rename theme".into(),
             label: "New name".into(),
@@ -1317,7 +1349,7 @@ impl SettingsDialog {
             allow_empty: false,
             confirm_label: "Rename".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
-                let mut t = t.clone();
+                let id = id.clone();
                 me.update(cx, |d, cx| {
                     if !d.theme_op.begin() {
                         return;
@@ -1325,10 +1357,14 @@ impl SettingsDialog {
                     with_store(
                         cx,
                         move |svc| {
-                            t.name = name;
-                            svc.store()
-                                .update_theme(&t)
-                                .map(|_| t.id.clone())
+                            let store = svc.store();
+                            let mut fresh = store
+                                .get_theme(&id)
+                                .map_err(|e| crate::app::describe_store_error(&e))?;
+                            fresh.name = name;
+                            store
+                                .update_theme(&fresh)
+                                .map(|_| fresh.id.clone())
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
                         |this, r, cx| this.theme_op_done(r, "Theme renamed.", false, cx),
@@ -1433,7 +1469,7 @@ impl SettingsDialog {
         if let Some((a, c)) = bound.filter(|(a, _)| a.is_external())
             && let Some(c) = Chord::parse(c)
         {
-            match self.fingerprint_of(a) {
+            match self.fingerprint_of(a, cx) {
                 Some(fp) => add.push(binding_trust::record(&c, a, &fp)),
                 None => self.record_when_known(c, a.clone(), cx),
             }

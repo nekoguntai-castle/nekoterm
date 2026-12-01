@@ -145,7 +145,11 @@ fn main() -> std::process::ExitCode {
     let mut initial: Vec<root::Initial> = Vec::new();
     let mut stream_texts: Vec<String> = Vec::new();
     let mut opens: Vec<deep_link::Open> = Vec::new();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // macOS LaunchServices passes `-psn_0_...` when launching an app bundle.
+    if cfg!(target_os = "macos") {
+        argv.retain(|a| !a.starts_with("-psn_"));
+    }
     // The older forms (`ssh`, `telnet`, `serial`, `--selftest`) keep their own parsing; every
     // other command line is the launcher form (`cli.rs`: a link, --bookmark, --connect, --help).
     let older = matches!(
@@ -284,7 +288,21 @@ fn main() -> std::process::ExitCode {
     }
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_in = failed.clone();
-    Application::new().run(move |cx| {
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let gpui_app = Application::new();
+    // macOS delivers `ssh://` and `telnet://` deep links via Apple Events (`application:openURLs:`)
+    // rather than argv; buffer them through the channel so URLs arriving during launch are handled
+    // once the window is ready.
+    gpui_app.on_open_urls(move |urls| {
+        let _ = url_tx.unbounded_send(urls);
+    });
+    gpui_app.on_reopen(|cx| {
+        cx.activate(true);
+        if let Some(w) = cx.windows().first() {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+        }
+    });
+    gpui_app.run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
         let opened = cx.open_window(
             WindowOptions {
@@ -311,6 +329,34 @@ fn main() -> std::process::ExitCode {
         })
         .detach();
         cx.activate(true);
+        {
+            use futures::StreamExt;
+            let root_urls = root;
+            cx.spawn(async move |cx| {
+                while let Some(urls) = url_rx.next().await {
+                    let open: Vec<deep_link::Open> = urls
+                        .into_iter()
+                        .filter(|u| deep_link::parse_url(u).is_ok())
+                        .map(deep_link::Open::Url)
+                        .collect();
+                    if open.is_empty() {
+                        continue;
+                    }
+                    let req = single_instance::Request {
+                        ssh: Vec::new(),
+                        stream: Vec::new(),
+                        open,
+                    };
+                    if root_urls
+                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if let Some(mut rx) = requests {
             use futures::StreamExt;
             cx.spawn(async move |cx| {

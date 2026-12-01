@@ -594,21 +594,24 @@ impl<F: Held> Machine<F> {
                         .into(),
                 );
             }
-            Phase::Checking { .. } => {
-                // The running check no longer matters: the app is leaving.
-                self.check_id += 1;
-            }
-            Phase::Idle => {}
+            Phase::Checking { .. } | Phase::Idle => {}
         }
         let Some(f) = self.verified.as_ref() else {
             return Err("There is no verified installer to start.".into());
         };
         if let Err(why) = f.revalidate() {
             self.drop_file();
+            if matches!(self.phase, Phase::Checking { .. }) {
+                self.check_id += 1;
+            }
             self.phase = Phase::Idle;
             return Err(format!(
                 "The downloaded installer is gone ({why}). Click Install to download it again."
             ));
+        }
+        if matches!(self.phase, Phase::Checking { .. }) {
+            // The running check no longer matters: the app is leaving.
+            self.check_id += 1;
         }
         self.phase = Phase::Quitting;
         Ok(())
@@ -1554,5 +1557,23 @@ mod tests {
                 .is_none()
         );
         assert_eq!(m.phase(), Phase::Checking { manual: false });
+    }
+
+    #[test]
+    fn commit_quit_without_verified_file_does_not_wedge_checking() {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        assert_eq!(m.phase(), Phase::Checking { manual: false });
+        // Calling commit_quit while Checking with no verified file must fail without invalidating
+        // `id`, so the in-flight check can still complete and return `phase` to `Idle`.
+        assert!(m.commit_quit(0).is_err());
+        assert!(
+            m.finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::Same)))
+                .is_some(),
+            "in-flight check must not be orphaned"
+        );
+        assert_eq!(m.phase(), Phase::Idle);
     }
 }

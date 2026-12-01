@@ -266,7 +266,9 @@ fn serve(
     tx: mpsc::UnboundedSender<Request>,
     stop: Arc<AtomicBool>,
 ) {
-    let listener = Arc::new(listener);
+    // Keep `listener` uniquely owned on this thread so its Drop (unlinking the socket / hand-over
+    // file) always finishes before `Guard::drop` joins this thread and releases `_lock`.
+    let greeter = listener.greeter();
     let in_flight = Arc::new(AtomicUsize::new(0));
     loop {
         let accepted = listener.accept();
@@ -286,8 +288,8 @@ fn serve(
             in_flight.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (listener, token, tx, in_flight_t) = (
-            listener.clone(),
+        let (greeter, token, tx, in_flight_t) = (
+            greeter.clone(),
             token.clone(),
             tx.clone(),
             in_flight.clone(),
@@ -295,7 +297,7 @@ fn serve(
         let spawned = std::thread::Builder::new()
             .name("handover-conn".into())
             .spawn(move || {
-                answer(&listener, conn, &token, &tx);
+                answer(&greeter, conn, &token, &tx);
                 in_flight_t.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
@@ -305,12 +307,12 @@ fn serve(
 }
 
 fn answer(
-    listener: &backend::Listener,
+    greeter: &backend::Greeter,
     conn: backend::Conn,
     token: &str,
     tx: &mpsc::UnboundedSender<Request>,
 ) {
-    let Ok(mut conn) = listener.greet(conn) else {
+    let Ok(mut conn) = greeter.greet(conn) else {
         return;
     };
     let _ = backend::set_timeouts(&conn, IO_TIMEOUT);

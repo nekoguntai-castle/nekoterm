@@ -909,6 +909,7 @@ fn pf_percent_slider(
 impl SettingsDialog {
     /// A profile's picture: check it off the UI thread, then store its path in the profile.
     pub(super) fn pf_pick_image(&mut self, cx: &mut Context<Self>) {
+        let target_id = self.pf.selected.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -923,16 +924,22 @@ impl SettingsDialog {
                 return;
             };
             let _ = this.update(cx, |_d, cx| {
+                let target_id = target_id.clone();
                 crate::app::bg(
                     cx,
-                    move || bg_image::check_file(&path).map(|_| path),
-                    |this: &mut SettingsDialog, r, cx| match r {
-                        Ok(p) => this.pf_set_value(
-                            bg_image::KEY,
-                            Some(json!(p.display().to_string())),
-                            cx,
-                        ),
-                        Err(e) => this.pf_show_error(e, cx),
+                    move || {
+                        let s = path.display().to_string();
+                        bg_image::check_path_text(&s)?;
+                        bg_image::check_file(&path).map(|_| s)
+                    },
+                    move |this: &mut SettingsDialog, r, cx| {
+                        if this.pf.selected != target_id {
+                            return;
+                        }
+                        match r {
+                            Ok(s) => this.pf_set_value(bg_image::KEY, Some(json!(s)), cx),
+                            Err(e) => this.pf_show_error(e, cx),
+                        }
                     },
                 );
             });

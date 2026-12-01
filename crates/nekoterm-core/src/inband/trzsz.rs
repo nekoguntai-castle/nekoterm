@@ -1133,7 +1133,7 @@ impl Trz {
             let from = self.scan.min(self.buf.len());
             let Some(p) = self.buf[from..].iter().position(|&b| b == b'\n') else {
                 self.scan = self.buf.len();
-                let cap = if self.buf.starts_with(b"#DATA:") {
+                let cap = if self.st == St::RData || self.buf.starts_with(b"#DATA:") {
                     MAX_DATA_LINE
                 } else {
                     MAX_LINE
@@ -1584,7 +1584,7 @@ impl Trz {
         let Some(n) = self.parse_int(io, payload) else {
             return;
         };
-        if n == 0 || n as usize > MAX_BIN {
+        if n == 0 || n > MAX_BIN as u64 {
             return self.fail(
                 io,
                 FailReason::Protocol("bad data length".into()),
@@ -1655,7 +1655,6 @@ impl Trz {
                 Some("Check MD5 failed"),
             );
         }
-        io.out.extend_from_slice(&line_out("SUCC", &enc_str(&ours)));
         let size = r.size;
         let discard = r.discard;
         let was_open = r.open;
@@ -1673,6 +1672,8 @@ impl Trz {
                 }
             }
         }
+        // Only tell the remote the file succeeded after flush & atomic publish succeeded.
+        io.out.extend_from_slice(&line_out("SUCC", &enc_str(&ours)));
         if !discard {
             self.batch.end_file(
                 io,
@@ -1981,6 +1982,9 @@ impl Trz {
                     return;
                 }
                 self.drop_current(io, &FailReason::Io("cancelled".into()));
+                if let Path::Recv(r) = &mut self.path {
+                    r.sink.transfer_over(false);
+                }
                 self.flush_partial_chunk(io);
                 io.out
                     .extend_from_slice(&line_out("fail", &enc_str(b"Stopped")));

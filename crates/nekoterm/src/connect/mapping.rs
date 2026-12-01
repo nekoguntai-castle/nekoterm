@@ -252,6 +252,10 @@ pub struct ConnectPlan {
     pub warnings: Vec<String>,
     pub title: String,
     pub hops: Vec<HopRef>,
+    /// Bookmark id that owns `options.proxy` (`b.id` when the target bookmark defines its own
+    /// proxy, or the first jump-host bookmark's id when inherited from it). `None` when the proxy
+    /// comes from `ssh_config` or there is no proxy.
+    pub proxy_owner: Option<String>,
     /// X11 forwarding this connection asks for and where that came from. `options.forward_x11`
     /// stays off in the plan: the tab switches it on at connect time, when it knows whether
     /// there is a local display, and decides trusted or restricted once the host key is known.
@@ -531,6 +535,9 @@ struct Hop {
     title: String,
 }
 
+/// Hard cap on total expanded hops across a jump-host DAG to prevent exponential blowup.
+const MAX_TOTAL_HOPS: usize = 16;
+
 /// Jump hops of `b` (and, first, of every bookmark it references), in traversal order.
 fn collect_hops(
     b: &Bookmark,
@@ -541,6 +548,11 @@ fn collect_hops(
     out: &mut Vec<Hop>,
 ) -> Result<(), PlanError> {
     for j in &s.jump_chain {
+        if out.len() >= MAX_TOTAL_HOPS {
+            return Err(PlanError::JumpTooDeep {
+                title: b.title.clone(),
+            });
+        }
         match j {
             JumpHost::Inline(h) => {
                 check_names(&b.title, &h.host, &h.username)?;
@@ -596,6 +608,11 @@ fn collect_hops(
                 chain.push(jb.id.clone());
                 collect_hops(&jb, js, lookup, cfg, chain, out)?;
                 chain.pop();
+                if out.len() >= MAX_TOTAL_HOPS {
+                    return Err(PlanError::JumpTooDeep {
+                        title: b.title.clone(),
+                    });
+                }
                 // A saved jump host is looked up in ssh_config like any saved host. Only its
                 // endpoint counts: its own ProxyJump / proxy are not applied to a hop.
                 let (ep, _) = endpoint_of_session(&jb.title, js, cfg)?;
@@ -768,6 +785,7 @@ pub fn plan_from_bookmark(
 
     // Proxy: the target bookmark's own, else the first hop's.
     let mut proxy = s.proxy.clone();
+    let mut proxy_owner = proxy.as_ref().map(|_| b.id.clone());
     for (i, h) in hops.iter().enumerate() {
         let Some(hp) = &h.proxy else { continue };
         if i != 0 {
@@ -778,7 +796,10 @@ pub fn plan_from_bookmark(
             });
         }
         match &proxy {
-            None => proxy = Some(hp.clone()),
+            None => {
+                proxy = Some(hp.clone());
+                proxy_owner = Some(h.r.owner.clone());
+            }
             Some(own) if own == hp => {}
             Some(_) => {
                 return Err(PlanError::JumpProxy {
@@ -909,6 +930,7 @@ pub fn plan_from_bookmark(
         warnings: Vec::new(),
         title: b.title.clone(),
         hops: hop_refs,
+        proxy_owner,
         x11: x11_plan,
     })
 }
@@ -2135,5 +2157,67 @@ mod tests {
             p1.target_destination().map(|d| d.parts().0.to_string()),
             Some(p1.options.target.host.clone())
         );
+    }
+
+    #[test]
+    fn diamond_jump_dag_is_capped_by_max_total_hops() {
+        // 5-level diamond where each level references the next twice -> 2^5 = 32 > MAX_TOTAL_HOPS.
+        let mut map = std::collections::HashMap::new();
+        for lvl in (0..=5).rev() {
+            let mut s = SshSession {
+                host: format!("h{lvl}.example"),
+                username: "u".into(),
+                ..Default::default()
+            };
+            if lvl < 5 {
+                let next_id = format!("b{}", lvl + 1);
+                s.jump_chain.push(JumpHost::Bookmark {
+                    bookmark_id: next_id.clone(),
+                });
+                s.jump_chain.push(JumpHost::Bookmark {
+                    bookmark_id: next_id,
+                });
+            }
+            let mut bm = Bookmark::new(format!("b{lvl}"), Session::Ssh(s));
+            bm.id = format!("b{lvl}");
+            map.insert(bm.id.clone(), bm);
+        }
+        let lookup = |id: &str| map.get(id).cloned();
+        let err = plan_from_bookmark(&map["b0"], &lookup, &PlanDefaults::default())
+            .expect_err("diamond DAG exceeding MAX_TOTAL_HOPS must fail");
+        assert!(matches!(err, PlanError::JumpTooDeep { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn inherited_first_hop_proxy_records_proxy_owner() {
+        let mut jump = Bookmark::new(
+            "bastion",
+            Session::Ssh(SshSession {
+                host: "b.example".into(),
+                username: "u".into(),
+                proxy: Some(StoreProxy::Socks5 {
+                    host: "proxy.example".into(),
+                    port: 1080,
+                    username: Some("px".into()),
+                }),
+                ..Default::default()
+            }),
+        );
+        jump.id = "jump-bm".into();
+        let mut target = Bookmark::new(
+            "app",
+            Session::Ssh(SshSession {
+                host: "app.example".into(),
+                username: "u".into(),
+                jump_chain: vec![JumpHost::Bookmark {
+                    bookmark_id: "jump-bm".into(),
+                }],
+                ..Default::default()
+            }),
+        );
+        target.id = "target-bm".into();
+        let lookup = |id: &str| (id == "jump-bm").then(|| jump.clone());
+        let p = plan_from_bookmark(&target, &lookup, &PlanDefaults::default()).expect("plan");
+        assert_eq!(p.proxy_owner.as_deref(), Some("jump-bm"));
     }
 }

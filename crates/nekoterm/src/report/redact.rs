@@ -653,7 +653,11 @@ fn secret_kind(key: &str) -> Option<Kind> {
         "secret_key",
         "otp",
     ];
-    if REST.contains(&k.as_str()) || ["password", "passphrase"].iter().any(|s| k.ends_with(s)) {
+    if REST.contains(&k.as_str())
+        || ["password", "passphrase", "authorization", "cookie"]
+            .iter()
+            .any(|s| k.ends_with(s))
+    {
         return Some(Kind::Rest);
     }
     if VALUE.contains(&k.as_str()) || ["token", "secret", "_key"].iter().any(|s| k.ends_with(s)) {
@@ -765,9 +769,8 @@ fn token(t: &str) -> (String, Next) {
     if t.is_empty() {
         return (String::new(), Next::Nothing);
     }
-    if t.trim_end_matches([':', '='])
-        .eq_ignore_ascii_case("bearer")
-    {
+    let bare_auth = t.trim_end_matches([':', '=']);
+    if bare_auth.eq_ignore_ascii_case("bearer") || bare_auth.eq_ignore_ascii_case("basic") {
         return (t.to_string(), Next::Arm(Kind::Value));
     }
     if let Some(p) = t.find("://") {
@@ -827,8 +830,10 @@ fn word(w: &str) -> String {
 /// A URL inside a token. The part before the scheme is processed as a word.
 fn url_token(t: &str, p: usize) -> String {
     let start = t[..p]
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let (prefix, scheme) = (&t[..start], &t[start..p]);
     if let Some(pe) = prefix.strip_suffix('=')
         && secret_kind(pe).is_some()
@@ -896,12 +901,12 @@ fn classify(w: &str) -> Option<String> {
     if is_fingerprint(w) {
         return Some(w.to_string());
     }
-    // user@host[:port], also an e-mail address
+    // user[:password]@host[:port], also an e-mail address
     if let Some(a) = w.find('@') {
         let (u, h) = (&w[..a], &w[a + 1..]);
         let user_ok = !u.is_empty()
             && u.chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%'));
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%' | ':'));
         if user_ok && !h.is_empty() && !h.contains('@') {
             let hostpart = h.split(['/']).next().unwrap_or("");
             let (_, port) = split_host_port(hostpart);
@@ -916,6 +921,21 @@ fn classify(w: &str) -> Option<String> {
     }
     if let Some(r) = fqdn(w) {
         return Some(r);
+    }
+    // OpenSSH bracketed non-default-port notation: `[host.example]:2222`, `[10.0.0.5]:2222`,
+    // or `[user@host]`.
+    if let Some(inner) = w.strip_prefix('[')
+        && let Some(e) = inner.find(']')
+    {
+        let inside = &inner[..e];
+        let tail = &inner[e + 1..];
+        let tail_ok = tail.is_empty() || (tail.starts_with(':') && is_port(&tail[1..]));
+        if tail_ok
+            && !inside.is_empty()
+            && let Some(r) = classify(inside)
+        {
+            return Some(format!("[{r}]{tail}"));
+        }
     }
     long_token(w)
 }
@@ -1475,5 +1495,42 @@ mod tests {
         // Placeholders are not mangled by a second pass.
         let once = red.line("al@pc and /pc/al/z");
         assert_eq!(red.line(&once), once);
+    }
+
+    #[test]
+    fn multibyte_char_before_url_does_not_panic() {
+        let red = Redactor::new(Context::default());
+        for s in [
+            "—https://secret.example.com/path",
+            "→ssh://alice@prod.internal:2222",
+            "接続先https://corp.example/api",
+            "日://x",
+        ] {
+            let out = red.line(s);
+            assert!(!out.contains("secret.example.com"), "{out:?}");
+            assert!(!out.contains("prod.internal"), "{out:?}");
+            assert!(!out.contains("corp.example"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn redacts_bracketed_hosts_userinfo_password_proxy_auth_and_set_cookie() {
+        let red = Redactor::new(Context::default());
+        let b = red.line("known_hosts [prod.corp.internal]:2222 and [10.0.0.5]:2222");
+        assert!(
+            !b.contains("prod.corp.internal") && !b.contains("10.0.0.5"),
+            "{b:?}"
+        );
+        let u = red.line("connect alice:hunter2@db.example.com:5432");
+        assert!(
+            !u.contains("alice") && !u.contains("hunter2") && !u.contains("db.example.com"),
+            "{u:?}"
+        );
+        let pa = red.line("Proxy-Authorization: Basic dXNlcjpwYXNz");
+        assert!(!pa.contains("dXNlcjpwYXNz"), "{pa:?}");
+        let sc = red.line("Set-Cookie: session=abc123; HttpOnly");
+        assert!(!sc.contains("abc123"), "{sc:?}");
+        let bas = red.line("auth Basic dXNlcjpwYXNz ok");
+        assert!(!bas.contains("dXNlcjpwYXNz"), "{bas:?}");
     }
 }

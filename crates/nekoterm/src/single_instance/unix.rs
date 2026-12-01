@@ -19,16 +19,73 @@ pub struct Listener {
     path: PathBuf,
 }
 
+#[derive(Clone, Default)]
+pub struct Greeter;
+
 pub type Conn = UnixStream;
 
 const MAX_SOCKET_PATH: usize = 100;
 
-/// FNV-1a over the data folder's text, as 16 hex digits: a stable short name for the profile.
+/// Verify that the connecting peer on a Unix domain socket has the same effective UID as this
+/// process (`SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD).
+fn verify_peer_uid(c: &Conn) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let my_uid = unsafe { libc::geteuid() };
+    let fd = c.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` point to valid storage of size `sizeof(ucred)`.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cred.uid != my_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer uid mismatch",
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        // SAFETY: `euid` and `egid` are valid out-pointers for `getpeereid`.
+        if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if euid != my_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer uid mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// FNV-1a over the canonical data folder's text, as 16 hex digits: a stable short name for the profile.
 fn profile_hash(dir: &Path) -> String {
     // Spelled differently, the same folder is the same profile.
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in dir.as_os_str().as_encoded_bytes() {
+    for b in canon.as_os_str().as_encoded_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -55,33 +112,52 @@ fn private_dir(dir: &Path) -> io::Result<PathBuf> {
 
 /// Where the socket of the profile in `data_dir` is.
 pub fn socket_path(data_dir: &Path) -> io::Result<PathBuf> {
-    let direct = data_dir.join("run").join("nekoterm.sock");
+    // Canonicalize first so two spellings of one profile (symlink, relative path, `..`) always
+    // make the same direct-vs-fallback choice.
+    let canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let direct = canon.join("run").join("nekoterm.sock");
     if direct.as_os_str().len() < MAX_SOCKET_PATH {
         return Ok(direct);
     }
-    let name = format!("nekoterm-{}.sock", profile_hash(data_dir));
-    let base = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        // SAFETY: as above.
-        None => private_dir(
-            &std::env::temp_dir().join(format!("nekoterm-{}", unsafe { libc::geteuid() })),
-        )?,
-    };
-    let p = base.join(name);
-    if p.as_os_str().len() >= MAX_SOCKET_PATH {
-        return Err(io::Error::other(
-            "no short enough place for the hand-over socket",
-        ));
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let hash = profile_hash(&canon);
+    let long_name = format!("nekoterm-{hash}.sock");
+    let short_name = format!("nekoterm-{hash}.s");
+    let sub = format!("nt-{uid}");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(d).join(&sub));
     }
-    Ok(p)
+    candidates.push(std::env::temp_dir().join(&sub));
+    let tmp = PathBuf::from("/tmp").join(&sub);
+    if !candidates.contains(&tmp) {
+        candidates.push(tmp);
+    }
+    let mut last_err = None;
+    for dir in candidates {
+        let p = [long_name.as_str(), short_name.as_str()]
+            .into_iter()
+            .map(|n| dir.join(n))
+            .find(|p| p.as_os_str().len() < MAX_SOCKET_PATH);
+        let Some(p) = p else {
+            continue;
+        };
+        match private_dir(&dir) {
+            Ok(_) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| io::Error::other("no short enough place for the hand-over socket")))
 }
 
 /// Bind the socket (the caller holds the profile lock, so a file already there is a leftover).
 pub fn listen(data_dir: &Path) -> io::Result<(Listener, String)> {
     let path = socket_path(data_dir)?;
-    // The folder that holds the socket must be private before the socket exists in it.
-    if path == data_dir.join("run").join("nekoterm.sock") {
-        private_dir(&data_dir.join("run"))?;
+    // The folder that holds the socket must always be private (0700, owned by us) before bind.
+    if let Some(parent) = path.parent() {
+        private_dir(parent)?;
     }
     let _ = std::fs::remove_file(&path);
     let inner = UnixListener::bind(&path)?;
@@ -94,8 +170,15 @@ impl Listener {
         self.inner.accept().map(|(c, _)| c)
     }
 
-    /// Nothing to answer on a Unix socket (the file's mode is the protection).
+    pub fn greeter(&self) -> Greeter {
+        Greeter
+    }
+}
+
+impl Greeter {
+    /// Verify the peer's UID via kernel credentials before accepting any hand-over request.
     pub fn greet(&self, c: Conn) -> io::Result<Conn> {
+        verify_peer_uid(&c)?;
         Ok(c)
     }
 }

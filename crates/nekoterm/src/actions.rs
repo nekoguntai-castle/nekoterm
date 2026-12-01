@@ -3753,9 +3753,13 @@ mod tests {
             k.problems()
         );
         // Another action stored on an essential action's default chord loses it, and is reported.
+        #[cfg(not(target_os = "macos"))]
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-,"), ("quit", "ctrl-shift-w")]));
+        #[cfg(target_os = "macos")]
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-,")]));
         assert_eq!(k.lookup(&chord("ctrl-,")), Some(Action::Settings));
         assert!(k.problems().iter().any(|p| p.key == "new_tab"));
+        #[cfg(not(target_os = "macos"))]
         assert!(
             k.problems().iter().any(|p| p.key == "quit"),
             "{:?}",
@@ -3819,21 +3823,47 @@ mod tests {
         o.insert("command_palette".to_string(), "f99".to_string());
         o.insert("quit".to_string(), "".to_string());
         let k = Keymap::from_overrides(&o);
-        for a in [Action::Settings, Action::CommandPalette, Action::Quit] {
-            assert!(!k.chords(&a).is_empty(), "{a:?} lost its chord");
-            assert_eq!(k.chords(&a), default_chords(&a).as_slice(), "{a:?}");
+        let essentials: &[Action] = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                &[Action::Settings, Action::CommandPalette, Action::Quit]
+            }
+            #[cfg(target_os = "macos")]
+            {
+                &[Action::Settings, Action::CommandPalette]
+            }
+        };
+        for a in essentials {
+            assert!(!k.chords(a).is_empty(), "{a:?} lost its chord");
+            assert_eq!(k.chords(a), default_chords(a).as_slice(), "{a:?}");
         }
         let keys: Vec<&str> = k.problems().iter().map(|p| p.key.as_str()).collect();
-        for want in ["settings", "command_palette", "quit"] {
-            assert!(keys.contains(&want), "{want} not reported: {keys:?}");
+        let expected_keys: &[&str] = {
+            #[cfg(not(target_os = "macos"))]
+            {
+                &["settings", "command_palette", "quit"]
+            }
+            #[cfg(target_os = "macos")]
+            {
+                &["settings", "command_palette"]
+            }
+        };
+        for want in expected_keys {
+            assert!(keys.contains(want), "{want} not reported: {keys:?}");
         }
         // Kept verbatim for the file.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(k.overrides().get("quit").map(String::as_str), Some(""));
+        assert_eq!(
+            k.overrides().get("settings").map(String::as_str),
+            Some("ctrl-alt-nosuchkey")
+        );
         assert!(
             describe_stored("settings", "ctrl-alt-nosuchkey")
                 .refused
                 .is_some()
         );
+        #[cfg(not(target_os = "macos"))]
         assert!(describe_stored("quit", "").refused.is_some());
         assert!(describe_stored("toggle_sidebar", "").refused.is_none());
     }
@@ -3841,7 +3871,9 @@ mod tests {
     #[test]
     fn protected_actions_cannot_be_unbound_but_can_be_rebound() {
         let mut km = Keymap::from_overrides(&BTreeMap::new());
+        #[cfg(not(target_os = "macos"))]
         assert!(km.unbind(&Action::Quit).is_err());
+        assert!(km.unbind(&Action::CommandPalette).is_err());
         assert!(km.unbind(&Action::Settings).is_err());
         assert!(km.rebind(&Action::Settings, "ctrl-alt-j").is_ok());
         assert_eq!(km.label(&Action::Settings).as_deref(), Some("Ctrl+Alt+J"));
@@ -3860,6 +3892,7 @@ mod tests {
             keys.contains(&"close_tab") && keys.contains(&"quit"),
             "{keys:?}"
         );
+        #[cfg(not(target_os = "macos"))]
         assert!(!k.chords(&Action::Quit).is_empty());
         assert!(
             describe_stored("close_tab", "ctrl-shift-v")

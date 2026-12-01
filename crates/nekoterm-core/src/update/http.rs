@@ -121,13 +121,13 @@ fn resolve(from: &Uri, location: &str) -> Result<String, UpdateError> {
     if location.len() > 4096 {
         return Err(UpdateError::BadRedirect("an address that long".into()));
     }
-    if location.contains("://") {
-        return Ok(location.to_string());
-    }
     if location.starts_with('/') && !location.starts_with("//") {
         let scheme = from.scheme_str().unwrap_or("https");
         let auth = from.authority().map(|a| a.as_str()).unwrap_or("");
         return Ok(format!("{scheme}://{auth}{location}"));
+    }
+    if location.contains("://") {
+        return Ok(location.to_string());
     }
     Err(UpdateError::BadRedirect(
         "an address NekoTerm cannot follow".into(),
@@ -163,6 +163,10 @@ mod tests {
         assert_eq!(
             resolve(&from, "/c/d?x=1").unwrap(),
             "https://github.com/c/d?x=1"
+        );
+        assert_eq!(
+            resolve(&from, "/download?next=https://example.test/ok").unwrap(),
+            "https://github.com/download?next=https://example.test/ok"
         );
         assert!(resolve(&from, "//evil.test/x").is_err());
         assert!(resolve(&from, "c/d").is_err());

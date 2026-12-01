@@ -97,6 +97,7 @@ pub(crate) struct Opened {
 pub(crate) async fn open(
     proxy: Option<&Proxy>,
     prompter: &Arc<dyn Prompter>,
+    deadline: &super::handler::Deadline,
     host: &str,
     port: u16,
     user: &str,
@@ -119,9 +120,15 @@ pub(crate) async fn open(
                 }
                 other => other,
             })?;
-            let asked =
-                ask_proxy_password(prompter, ph, *pp, username.as_deref(), password.is_none())
-                    .await;
+            let asked = deadline
+                .asking(ask_proxy_password(
+                    prompter,
+                    ph,
+                    *pp,
+                    username.as_deref(),
+                    password.is_none(),
+                ))
+                .await;
             let creds = username.as_deref().map(|u| {
                 (
                     u,
@@ -147,9 +154,15 @@ pub(crate) async fn open(
                 }
                 other => other,
             })?;
-            let asked =
-                ask_proxy_password(prompter, ph, *pp, username.as_deref(), password.is_none())
-                    .await;
+            let asked = deadline
+                .asking(ask_proxy_password(
+                    prompter,
+                    ph,
+                    *pp,
+                    username.as_deref(),
+                    password.is_none(),
+                ))
+                .await;
             let creds = username.as_deref().map(|u| {
                 (
                     u,
@@ -362,7 +375,8 @@ pub(crate) async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     if code == "200" {
         Ok(())
     } else {
-        Err(perr(format!("HTTP proxy refused CONNECT: {status_line}")))
+        let safe = crate::platform::quote_untrusted(status_line, 120);
+        Err(perr(format!("HTTP proxy refused CONNECT: {safe}")))
     }
 }
 

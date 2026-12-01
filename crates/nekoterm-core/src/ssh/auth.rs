@@ -312,7 +312,15 @@ fn identity_filter(ep: &Endpoint) -> Option<Vec<PublicKey>> {
     }
     let mut v = Vec::new();
     for p in &ep.identity_files {
-        let mut pubp = p.clone().into_os_string();
+        let expanded = match p.to_str() {
+            Some(s) => super::util::expand_tilde(s),
+            None => p.clone(),
+        };
+        if let Ok(k) = russh::keys::load_public_key(&expanded) {
+            v.push(k);
+            continue;
+        }
+        let mut pubp = expanded.into_os_string();
         pubp.push(".pub");
         if let Ok(k) = russh::keys::load_public_key(PathBuf::from(pubp)) {
             v.push(k);
@@ -343,9 +351,9 @@ async fn agent_identities(
     let mut agent = connect_agent(choice)
         .await
         .map_err(|e| agent_unusable(&endpoint, e))?;
-    let ids = agent
-        .request_identities()
+    let ids = tokio::time::timeout(AGENT_CONNECT_TIMEOUT, agent.request_identities())
         .await
+        .map_err(|_| format!("agent {endpoint}: timed out listing keys"))?
         .map_err(|e| format!("agent: listing keys failed: {}", agent_text(&e)))?;
     Ok((agent, ids))
 }

@@ -585,12 +585,17 @@ mod tests {
     fn local_spec_layers_bookmark_over_settings_over_default() {
         let mut settings = AppSettings::default();
         let base = local_spawn_spec(None, &settings, 80, 24);
-        settings.default_shell = Some("/bin/zsh".into());
+        let custom_shell = if base.exec == "/bin/zsh" {
+            "/bin/bash"
+        } else {
+            "/bin/zsh"
+        };
+        settings.default_shell = Some(custom_shell.into());
         settings.default_shell_args = vec!["-l".into()];
         let s = local_spawn_spec(None, &settings, 80, 24);
         assert_eq!(
             (s.exec.as_str(), s.args.clone()),
-            ("/bin/zsh", vec!["-l".to_string()])
+            (custom_shell, vec!["-l".to_string()])
         );
         assert_ne!(base.exec, s.exec);
         let l = LocalSession {
@@ -614,7 +619,7 @@ mod tests {
         let s2 = local_spawn_spec(Some(&l2), &settings, 80, 24);
         assert_eq!(
             (s2.exec.as_str(), s2.args),
-            ("/bin/zsh", vec!["--x".to_string()])
+            (custom_shell, vec!["--x".to_string()])
         );
     }
 

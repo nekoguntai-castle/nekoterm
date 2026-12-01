@@ -100,6 +100,14 @@ enum Cond {
     Always,
     Host(Vec<String>),
     Match(Vec<(bool, Criterion)>),
+    And(Box<Cond>, Box<Cond>),
+}
+
+fn and_cond(outer: Cond, inner: Cond) -> Cond {
+    match outer {
+        Cond::Always => inner,
+        _ => Cond::And(Box::new(outer), Box::new(inner)),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +315,7 @@ fn cond_matches(c: &Cond, f: &Facts<'_>) -> bool {
     match c {
         Cond::Always => true,
         Cond::Host(pats) => match_list(pats, f.original),
+        Cond::And(a, b) => cond_matches(a, f) && cond_matches(b, f),
         Cond::Match(cs) => cs.iter().all(|(neg, c)| {
             let r = match c {
                 Criterion::All | Criterion::Final => true,
@@ -472,7 +481,7 @@ impl SshConfig {
                     self.push(std::mem::replace(
                         &mut cur,
                         Block {
-                            cond: Cond::Host(args),
+                            cond: and_cond(inherit.clone(), Cond::Host(args)),
                             dirs: Vec::new(),
                             file: file.to_path_buf(),
                             line: line_no,
@@ -484,7 +493,7 @@ impl SshConfig {
                     self.push(std::mem::replace(
                         &mut cur,
                         Block {
-                            cond: Cond::Match(crit),
+                            cond: and_cond(inherit.clone(), Cond::Match(crit)),
                             dirs: Vec::new(),
                             file: file.to_path_buf(),
                             line: line_no,
@@ -587,11 +596,14 @@ impl SshConfig {
     }
 
     /// Collect directives applying to `alias`, in order, honouring `Match` facts
-    /// that depend on earlier `HostName`/`User` directives.
-    fn collect(&self, alias: &str, local: &str) -> Vec<&Directive> {
+    /// that depend on earlier `HostName`/`User` directives (and any explicit CLI/bookmark user).
+    fn collect(&self, alias: &str, local: &str, explicit_user: Option<&str>) -> Vec<&Directive> {
         let mut host = alias.to_string();
-        let mut user = local.to_string();
-        let (mut got_host, mut got_user) = (false, false);
+        let (mut user, mut got_user) = match explicit_user.filter(|u| !u.is_empty()) {
+            Some(u) => (u.to_string(), true),
+            None => (local.to_string(), false),
+        };
+        let mut got_host = false;
         let mut out = Vec::new();
         for b in &self.blocks {
             let facts = Facts {
@@ -626,7 +638,7 @@ impl SshConfig {
     }
 
     fn raw_values(&self, alias: &str, key: &str) -> Vec<String> {
-        self.collect(alias, &local_user())
+        self.collect(alias, &local_user(), None)
             .into_iter()
             .filter(|d| d.key == key)
             .map(|d| d.args.join(" "))
@@ -652,7 +664,7 @@ impl SshConfig {
         depth: usize,
     ) -> Result<ResolvedHost, SshError> {
         let local = local_user();
-        let dirs = self.collect(alias, &local);
+        let dirs = self.collect(alias, &local, user);
         let mut warnings = Vec::new();
         let first = |k: &str| {
             dirs.iter()
@@ -829,27 +841,35 @@ impl SshConfig {
             "pubkeyacceptedalgorithms",
             "pubkeyacceptedkeytypes",
         ] {
-            for d in all(k) {
-                for v in d.args.iter().flat_map(|a| a.split(',')) {
-                    let v = v.trim_start_matches(['+', '-', '^']);
-                    if LEGACY.contains(&v) && !d.args.iter().any(|a| a.starts_with('-')) {
-                        opts.legacy_algorithms = true;
+            // OpenSSH uses first-match-wins for algorithm lists; `-a,b` removes every algorithm
+            // in that argument, and an individual `-algo` token removes only that algorithm.
+            if let Some(d) = dirs.iter().find(|d| d.key == k) {
+                for a in &d.args {
+                    if a.starts_with('-') {
+                        continue;
+                    }
+                    for v in a.split(',') {
+                        if v.starts_with('-') {
+                            continue;
+                        }
+                        let v = v.trim_start_matches(['+', '^']);
+                        if LEGACY.contains(&v) {
+                            opts.legacy_algorithms = true;
+                        }
                     }
                 }
             }
         }
         // Forwards.
         // No bind address means loopback only (`None`); `*:port` is the explicit way to expose it.
-        let split_bind = |s: &str| -> (Option<String>, u16) {
+        let split_bind = |s: &str| -> Option<(Option<String>, u16)> {
             match s.rsplit_once(':') {
                 Some((h, p)) => {
                     let h = h.trim_matches(['[', ']']);
-                    (
-                        (!h.is_empty()).then(|| h.to_string()),
-                        p.parse().unwrap_or(0),
-                    )
+                    let port: u16 = p.parse().ok()?;
+                    Some(((!h.is_empty()).then(|| h.to_string()), port))
                 }
-                None => (None, s.parse().unwrap_or(0)),
+                None => Some((None, s.parse().ok()?)),
             }
         };
         for (k, kind) in [("localforward", 0), ("remoteforward", 1)] {
@@ -857,12 +877,19 @@ impl SshConfig {
                 let (Some(l), Some(r)) = (d.args.first(), d.args.get(1)) else {
                     continue;
                 };
-                let (bind_host, bind_port) = split_bind(l);
+                let Some((bind_host, bind_port)) = split_bind(l) else {
+                    warnings.push(format!("{k}: ignored invalid bind port in '{l}'"));
+                    continue;
+                };
                 let (dest_host, dest_port) = match r.rsplit_once(':') {
-                    Some((h, p)) => (
-                        h.trim_matches(['[', ']']).to_string(),
-                        p.parse().unwrap_or(0),
-                    ),
+                    Some((h, p)) => match p.parse::<u16>() {
+                        Ok(port) => (h.trim_matches(['[', ']']).to_string(), port),
+                        Err(_) => {
+                            warnings
+                                .push(format!("{k}: ignored invalid destination port in '{r}'"));
+                            continue;
+                        }
+                    },
                     None => continue,
                 };
                 opts.forwards.push(if kind == 0 {
@@ -884,7 +911,12 @@ impl SshConfig {
         }
         for d in all("dynamicforward") {
             if let Some(l) = d.args.first() {
-                let (bind_host, bind_port) = split_bind(l);
+                let Some((bind_host, bind_port)) = split_bind(l) else {
+                    warnings.push(format!(
+                        "dynamicforward: ignored invalid bind port in '{l}'"
+                    ));
+                    continue;
+                };
                 opts.forwards.push(ForwardSpec::Dynamic {
                     bind_host,
                     bind_port,
@@ -909,6 +941,15 @@ impl SshConfig {
                 hop.known_hosts = r.options.known_hosts.clone();
                 hop.strict_host_key_checking = Some(r.options.strict_host_key_checking);
                 hop.hash_known_hosts = Some(r.options.hash_known_hosts);
+                if opts.jumps.is_empty() {
+                    if opts.proxy.is_none() {
+                        opts.proxy = r.options.proxy;
+                    }
+                } else if r.options.proxy.is_some() {
+                    warnings.push(format!(
+                        "ProxyCommand on intermediate jump host '{jhost}' is ignored"
+                    ));
+                }
                 opts.jumps.extend(r.options.jumps);
                 opts.jumps.push(hop);
                 warnings.extend(r.warnings);
@@ -917,7 +958,7 @@ impl SshConfig {
                 warnings.push("ProxyCommand ignored because ProxyJump is set".into());
             }
         } else if let Some(c) = command {
-            // Not expanded here: `%h %n %r` come from user-controlled strings, so they are
+            // Not expanded here: `%h %n %p %r` come from user-controlled strings, so they are
             // substituted (and checked) when the command is about to run, in transport.rs.
             opts.proxy = Some(Proxy::Command {
                 command: c,
@@ -944,12 +985,42 @@ fn first_joined(dirs: &[&Directive], key: &str) -> Option<String> {
 /// A host alias from ssh_config that is not itself a host name is checked later by
 /// [`SshConfig::resolve`], against the `HostName` it maps to.
 pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u16>), SshError> {
-    let (u, h, p) = parse_target(s);
-    if let Some(u) = &u {
+    let (user, rest) = match s.rsplit_once('@') {
+        Some((u, r)) if !u.is_empty() => (Some(u.to_string()), r),
+        _ => (None, s),
+    };
+    let (h, p) = if let Some(r) = rest.strip_prefix('[') {
+        let (h, tail) = r
+            .split_once(']')
+            .ok_or_else(|| SshError::Config("unclosed '[' in host target".into()))?;
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            let port: u16 = ps
+                .parse()
+                .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
+            Some(port)
+        } else {
+            return Err(SshError::Config(format!(
+                "unexpected text after ']' in host target: '{tail}'"
+            )));
+        };
+        (h.to_string(), port)
+    } else if let Some((h, ps)) = rest.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let port: u16 = ps
+            .parse()
+            .map_err(|_| SshError::Config(format!("invalid port '{ps}'")))?;
+        (h.to_string(), Some(port))
+    } else {
+        (rest.to_string(), None)
+    };
+    if let Some(u) = &user {
         names::check_user(u)?;
     }
     names::check_host(&h)?;
-    Ok((u, h, p))
+    Ok((user, h, p))
 }
 
 /// `[user@]host[:port]` (also `[v6]:port`). Does not check the names: see [`parse_target_checked`].
@@ -1489,6 +1560,88 @@ mod tests {
                 .target
                 .port,
             2200
+        );
+    }
+
+    #[test]
+    fn legacy_algorithms_does_not_trigger_on_negated_token_or_lower_priority_block() {
+        let c = cfg(
+            "Host prod\n  HostKeyAlgorithms ssh-ed25519,-ssh-rsa\n  Ciphers chacha20-poly1305@openssh.com,-aes128-cbc\nHost *\n  Ciphers +aes128-cbc\n",
+        );
+        let prod = c.resolve("prod", None, None).expect("prod");
+        assert!(
+            !prod.options.legacy_algorithms,
+            "negating -ssh-rsa / -aes128-cbc or falling through to Host * must not enable legacy algorithms"
+        );
+        let other = c.resolve("other", None, None).expect("other");
+        assert!(
+            other.options.legacy_algorithms,
+            "Host * with +aes128-cbc still enables legacy algorithms for unmatched hosts"
+        );
+    }
+
+    #[test]
+    fn conditional_include_does_not_leak_included_host_wildcard_to_other_hosts() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lab = dir.path().join("lab.conf");
+        std::fs::write(&lab, "Host *\n  User labuser\n  StrictHostKeyChecking no\n").expect("w");
+        let main = dir.path().join("config");
+        std::fs::write(&main, "Host lab-*\n  Include lab.conf\n").expect("w");
+        let c = SshConfig::load(&main).expect("load");
+        let l = c.resolve("lab-1", None, None).expect("lab");
+        assert_eq!(l.options.target.user, "labuser");
+        assert_eq!(
+            l.options.strict_host_key_checking,
+            StrictHostKeyChecking::No
+        );
+        let p = c.resolve("prod.example.com", None, None).expect("prod");
+        assert_ne!(p.options.target.user, "labuser");
+        assert_ne!(
+            p.options.strict_host_key_checking,
+            StrictHostKeyChecking::No
+        );
+    }
+
+    #[test]
+    fn match_user_honours_explicit_user_override() {
+        let c = cfg("Match user deploy\n  Port 2222\n");
+        let r = c.resolve("app.example", Some("deploy"), None).expect("r");
+        assert_eq!(r.options.target.port, 2222);
+        let r2 = c.resolve("app.example", Some("other"), None).expect("r2");
+        assert_eq!(r2.options.target.port, 22);
+    }
+
+    #[test]
+    fn proxy_jump_propagates_first_hops_proxy_command() {
+        let c = cfg(
+            "Host bastion\n  HostName b.example\n  ProxyCommand nc %h %p\nHost app\n  HostName a.example\n  ProxyJump bastion\n",
+        );
+        let r = c.resolve("app", None, None).expect("r");
+        assert!(matches!(
+            r.options.proxy,
+            Some(Proxy::Command { ref command, .. }) if command == "nc %h %p"
+        ));
+    }
+
+    #[test]
+    fn invalid_forward_ports_are_skipped_with_warning_not_port_zero() {
+        let c = cfg("Host h\n  LocalForward 8080 localhost:http\n  DynamicForward badport\n");
+        let r = c.resolve("h", None, None).expect("r");
+        assert!(r.options.forwards.is_empty());
+        assert!(r.warnings.len() >= 2, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn parse_target_checked_rejects_bad_ports_and_garbage_after_bracket() {
+        assert!(parse_target_checked("example.com:99999").is_err());
+        assert!(parse_target_checked("example.com:abc").is_err());
+        assert!(parse_target_checked("[::1]:99999").is_err());
+        assert!(parse_target_checked("[::1]garbage").is_err());
+        assert!(!names::valid_host("foo:bar%baz"));
+        assert!(names::valid_host("fe80::1%en0"));
+        assert_eq!(
+            parse_target_checked("[::1]:2222").unwrap(),
+            (None, "::1".into(), Some(2222))
         );
     }
 }
