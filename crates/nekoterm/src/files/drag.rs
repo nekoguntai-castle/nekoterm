@@ -102,12 +102,39 @@ pub fn drop_folder(base: &Place, name: &[u8], kind: FileType) -> Place {
 
 /// The names a drag started on row `name` carries: the whole selection when the row is part of
 /// it, else only that row.
+#[cfg(test)]
 pub fn dragged_names(selected: &[Vec<u8>], name: &[u8]) -> Vec<Vec<u8>> {
     if selected.iter().any(|s| s == name) {
         selected.to_vec()
     } else {
         vec![name.to_vec()]
     }
+}
+
+/// The items a drag started on `(anchor_raw, anchor_kind)` carries: every visible selected entry
+/// in listing order when the anchor is part of the visible selection, else only the anchor.
+pub fn items_for_drag(
+    sel: &super::model::Selection,
+    listing: &super::model::Listing,
+    anchor_raw: &[u8],
+    anchor_kind: FileType,
+) -> Vec<Item> {
+    if sel.is_selected(anchor_raw) {
+        let entries = sel.entries_in_order(listing);
+        if entries.iter().any(|e| e.raw.as_ref() == anchor_raw) {
+            return entries
+                .into_iter()
+                .map(|e| Item {
+                    raw: e.raw.to_vec(),
+                    kind: e.kind,
+                })
+                .collect();
+        }
+    }
+    vec![Item {
+        raw: anchor_raw.to_vec(),
+        kind: anchor_kind,
+    }]
 }
 
 /// The one line the drag shows next to the pointer. `shown_first` is already drawn through the
@@ -225,6 +252,36 @@ mod tests {
         assert_eq!(dragged_names(&sel, b"b"), sel);
         assert_eq!(dragged_names(&sel, b"c"), vec![b"c".to_vec()]);
         assert_eq!(dragged_names(&[], b"c"), vec![b"c".to_vec()]);
+    }
+
+    #[test]
+    fn items_for_drag_uses_visible_selection_in_listing_order_or_anchor_only() {
+        use super::super::model::{FileEntry, Listing, Mods, Selection};
+        let mut l = Listing::default();
+        let g = l.begin(false);
+        l.batch(
+            g,
+            vec![
+                FileEntry::new(b"sub".to_vec(), FileType::Dir, None, None, None),
+                FileEntry::new(b"b.txt".to_vec(), FileType::File, Some(2), None, None),
+                FileEntry::new(b"a.txt".to_vec(), FileType::File, Some(1), None, None),
+                FileEntry::new(b".hidden".to_vec(), FileType::File, Some(1), None, None),
+            ],
+        );
+        l.finish(g, 0);
+        let mut sel = Selection::default();
+        // Select sub (row 0) and b.txt (row 2).
+        sel.click(0, Mods::None, &l);
+        sel.click(2, Mods::Ctrl, &l);
+        assert_eq!(
+            items_for_drag(&sel, &l, b"b.txt", FileType::File),
+            vec![it("sub", FileType::Dir), it("b.txt", FileType::File)]
+        );
+        // Dragging an unselected row drags only that row.
+        assert_eq!(
+            items_for_drag(&sel, &l, b"a.txt", FileType::File),
+            vec![it("a.txt", FileType::File)]
+        );
     }
 
     #[test]
