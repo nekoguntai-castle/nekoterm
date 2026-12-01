@@ -133,6 +133,7 @@ impl fmt::Debug for QuickCommandInput {
 /// The fingerprint of what a quick command will send: the text and the Enter flag (the name and
 /// description change nothing that is sent). Stable across builds.
 pub fn content_fingerprint(text: &str, enter: bool) -> String {
+    use std::fmt::Write;
     let mut h = Sha256::new();
     h.update(b"nekoterm-quick-command-v1\0");
     h.update([u8::from(enter)]);
@@ -140,7 +141,7 @@ pub fn content_fingerprint(text: &str, enter: bool) -> String {
     let d = h.finalize();
     let mut s = String::with_capacity(64);
     for b in d.iter() {
-        s.push_str(&format!("{b:02x}"));
+        let _ = write!(s, "{b:02x}");
     }
     s
 }
@@ -233,7 +234,11 @@ impl QuickCommandInput {
 
 // ---- raw access (shared with the importer; callers hold a transaction) --------------------
 
-const COLS: &str = "id, name, text, enter, description, sort_order, reviewed_fp";
+macro_rules! cols {
+    () => {
+        "id, name, text, enter, description, sort_order, reviewed_fp"
+    };
+}
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuickCommand> {
     let mut q = QuickCommand {
@@ -251,30 +256,44 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuickCommand> {
 }
 
 pub(crate) fn get_raw(c: &Connection, id: &str) -> Result<Option<QuickCommand>> {
-    optional(c.query_row(
-        &format!("SELECT {COLS} FROM quick_commands WHERE id = ?1"),
-        [id],
-        row,
-    ))
+    optional(
+        c.prepare_cached(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM quick_commands WHERE id = ?1"
+        ))?
+        .query_row([id], row),
+    )
 }
 
 pub(crate) fn list_raw(c: &Connection) -> Result<Vec<QuickCommand>> {
-    let mut st = c.prepare(&format!(
-        "SELECT {COLS} FROM quick_commands ORDER BY sort_order, created_at, id"
+    let mut st = c.prepare_cached(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM quick_commands ORDER BY sort_order, created_at, id"
     ))?;
     let it = st.query_map([], row)?;
     Ok(it.collect::<std::result::Result<_, _>>()?)
 }
 
+pub(crate) fn list_ids_raw(c: &Connection) -> Result<Vec<String>> {
+    let mut st =
+        c.prepare_cached("SELECT id FROM quick_commands ORDER BY sort_order, created_at, id")?;
+    let it = st.query_map([], |r| r.get(0))?;
+    Ok(it.collect::<std::result::Result<_, _>>()?)
+}
+
 pub(crate) fn count_raw(c: &Connection) -> Result<usize> {
-    let n: i64 = c.query_row("SELECT COUNT(*) FROM quick_commands", [], |r| r.get(0))?;
+    let n: i64 = c
+        .prepare_cached("SELECT COUNT(*) FROM quick_commands")?
+        .query_row([], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
 fn next_order(c: &Connection) -> Result<i64> {
-    let m: Option<i64> = c.query_row("SELECT MAX(sort_order) FROM quick_commands", [], |r| {
-        r.get(0)
-    })?;
+    let m: Option<i64> = c
+        .prepare_cached("SELECT MAX(sort_order) FROM quick_commands")?
+        .query_row([], |r| r.get(0))?;
     Ok(m.map_or(0, |m| m.saturating_add(1)))
 }
 
@@ -284,20 +303,20 @@ pub(crate) fn insert_raw(c: &Connection, q: &QuickCommand, reviewed: bool) -> Re
         return Err(QuickCommandError::TooMany.into());
     }
     let now = now_ms();
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO quick_commands(id, name, text, enter, description, sort_order, reviewed_fp, created_at, updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-        params![
-            q.id,
-            q.name,
-            q.text,
-            i64::from(q.enter),
-            q.description,
-            q.sort_order,
-            reviewed.then(|| q.fingerprint()),
-            now
-        ],
-    )?;
+    )?
+    .execute(params![
+        q.id,
+        q.name,
+        q.text,
+        i64::from(q.enter),
+        q.description,
+        q.sort_order,
+        reviewed.then(|| q.fingerprint()),
+        now
+    ])?;
     Ok(())
 }
 
@@ -305,10 +324,11 @@ pub(crate) fn insert_raw(c: &Connection, q: &QuickCommand, reviewed: bool) -> Re
 /// mark is untouched here: it follows the content by construction, and an app edit sets it
 /// separately.
 pub(crate) fn update_raw(c: &Connection, id: &str, v: &QuickCommandInput) -> Result<()> {
-    let n = c.execute(
-        "UPDATE quick_commands SET name = ?2, text = ?3, enter = ?4, description = ?5, updated_at = ?6 WHERE id = ?1",
-        params![id, v.name, v.text, i64::from(v.enter), v.description, now_ms()],
-    )?;
+    let n = c
+        .prepare_cached(
+            "UPDATE quick_commands SET name = ?2, text = ?3, enter = ?4, description = ?5, updated_at = ?6 WHERE id = ?1",
+        )?
+        .execute(params![id, v.name, v.text, i64::from(v.enter), v.description, now_ms()])?;
     if n == 0 {
         return Err(Error::not_found("quick command", id));
     }
@@ -316,20 +336,16 @@ pub(crate) fn update_raw(c: &Connection, id: &str, v: &QuickCommandInput) -> Res
 }
 
 fn set_reviewed(c: &Connection, id: &str, fp: Option<String>) -> Result<()> {
-    c.execute(
-        "UPDATE quick_commands SET reviewed_fp = ?2 WHERE id = ?1",
-        params![id, fp],
-    )?;
+    c.prepare_cached("UPDATE quick_commands SET reviewed_fp = ?2 WHERE id = ?1")?
+        .execute(params![id, fp])?;
     Ok(())
 }
 
 /// Give the commands positions 0, 1, 2, ... in their current order.
 fn renumber(c: &Connection) -> Result<()> {
-    for (i, q) in list_raw(c)?.iter().enumerate() {
-        c.execute(
-            "UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1",
-            params![q.id, i as i64],
-        )?;
+    let mut upd = c.prepare_cached("UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1")?;
+    for (i, id) in list_ids_raw(c)?.iter().enumerate() {
+        upd.execute(params![id, i as i64])?;
     }
     Ok(())
 }
@@ -342,12 +358,9 @@ pub(crate) fn next_order_raw(c: &Connection) -> Result<i64> {
 /// `name (copy)`, `name (copy 2)`, ... the first one that fits the name limit and that no other
 /// command carries.
 pub(crate) fn copy_name(c: &Connection, name: &str) -> Result<String> {
-    let taken = |cand: &str| -> Result<bool> {
-        let n: i64 = c.query_row(
-            "SELECT COUNT(*) FROM quick_commands WHERE name = ?1",
-            [cand],
-            |r| r.get(0),
-        )?;
+    let mut st = c.prepare_cached("SELECT COUNT(*) FROM quick_commands WHERE name = ?1")?;
+    let mut taken = |cand: &str| -> Result<bool> {
+        let n: i64 = st.query_row([cand], |r| r.get(0))?;
         Ok(n > 0)
     };
     for n in 1..10_000 {
@@ -446,19 +459,19 @@ impl Store {
             // Same position as the original, ordered after it by creation time and id; then the
             // list is renumbered with the copy directly below the original.
             insert_raw(tx, &copy, copy.reviewed)?;
-            let mut order: Vec<String> = list_raw(tx)?.into_iter().map(|q| q.id).collect();
+            let mut order = list_ids_raw(tx)?;
             order.retain(|x| x != &copy.id);
             let at = order
                 .iter()
                 .position(|x| x == id)
                 .map_or(order.len(), |i| i + 1);
             order.insert(at, copy.id.clone());
+            let mut upd =
+                tx.prepare_cached("UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1")?;
             for (i, oid) in order.iter().enumerate() {
-                tx.execute(
-                    "UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1",
-                    params![oid, i as i64],
-                )?;
+                upd.execute(params![oid, i as i64])?;
             }
+            drop(upd);
             get_raw(tx, &copy.id)?.ok_or_else(|| Error::not_found("quick command", &copy.id))
         })
     }
@@ -466,7 +479,9 @@ impl Store {
     /// Delete a command. Returns whether it existed. Its id is never given out again.
     pub fn delete_quick_command(&self, id: &str) -> Result<bool> {
         self.with_tx(|tx| {
-            let n = tx.execute("DELETE FROM quick_commands WHERE id = ?1", [id])?;
+            let n = tx
+                .prepare_cached("DELETE FROM quick_commands WHERE id = ?1")?
+                .execute([id])?;
             if n > 0 {
                 renumber(tx)?;
             }
@@ -478,7 +493,7 @@ impl Store {
     /// changed.
     pub fn move_quick_command(&self, id: &str, dir: Move) -> Result<bool> {
         self.with_tx(|tx| {
-            let mut order: Vec<String> = list_raw(tx)?.into_iter().map(|q| q.id).collect();
+            let mut order = list_ids_raw(tx)?;
             let Some(i) = order.iter().position(|x| x == id) else {
                 return Err(Error::not_found("quick command", id));
             };
@@ -493,11 +508,10 @@ impl Store {
             }
             let item = order.remove(i);
             order.insert(j, item);
+            let mut upd =
+                tx.prepare_cached("UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1")?;
             for (k, oid) in order.iter().enumerate() {
-                tx.execute(
-                    "UPDATE quick_commands SET sort_order = ?2 WHERE id = ?1",
-                    params![oid, k as i64],
-                )?;
+                upd.execute(params![oid, k as i64])?;
             }
             Ok(true)
         })

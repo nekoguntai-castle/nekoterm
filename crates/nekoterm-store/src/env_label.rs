@@ -2,13 +2,13 @@
 //! bookmark, a folder (group) or a profile and inherited downward (bookmark over folder over
 //! profile). The tab strip turns the label into a mark (`nekoterm::tab_mark`).
 //!
-//! Where things are kept, and why no schema change was needed:
+//! Where things are kept:
 //!
 //! * The label of a bookmark or a folder is one text value, the label's id, under the key
 //!   [`EXTRA_KEY`] in the generic `extra` map both already have (it survives a build that does
 //!   not know it, like every unknown field). The sidebar needs a bookmark's label without
-//!   parsing the whole document, so [`crate::BookmarkSummary::env_label`] is read with
-//!   `json_extract` in the summary query.
+//!   parsing the whole document, so [`crate::BookmarkSummary::env_label`] is stored in a
+//!   denormalised `env_label` column maintained on write.
 //! * The label of a profile is the profile value [`PROFILE_KEY`] (`Scope::Profile`).
 //! * The built-in labels are fixed. The user's own labels are the setting [`SETTING_KEY`]: a
 //!   list of `{id, name, short, color, badge}`. A built-in's id may appear there too, and then only

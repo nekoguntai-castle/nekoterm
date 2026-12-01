@@ -374,7 +374,8 @@ fn log_all(r: &Resolved, profile_id: Option<&str>) {
 /// [`resolve`] without the log line, for a caller that holds a lock (no output under the
 /// database connection).
 fn resolve_quiet(global: &AppSettings, profile: Option<&Profile>, overrides: &Values) -> Resolved {
-    let mut map = global.to_map().unwrap_or_default();
+    let global_map = global.to_map().unwrap_or_default();
+    let mut map = global_map.clone();
     let mut source = BTreeMap::new();
     let mut skipped = Vec::new();
     let layers: [(Layer, Option<&Values>); 2] = [
@@ -386,7 +387,7 @@ fn resolve_quiet(global: &AppSettings, profile: Option<&Profile>, overrides: &Va
         else {
             continue;
         };
-        let mut from = if info.is_changed(global) {
+        let mut from = if info.differs_in(&global_map) {
             Layer::Global
         } else {
             Layer::Default
@@ -519,7 +520,11 @@ pub struct DeleteProfileReport {
 // Rows
 // ---------------------------------------------------------------------------
 
-const COLS: &str = "id, name, sort_order, data, created_at, updated_at";
+macro_rules! cols {
+    () => {
+        "id, name, sort_order, data, created_at, updated_at"
+    };
+}
 
 fn row_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     let data: String = r.get(3)?;
@@ -539,19 +544,20 @@ fn row_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
 }
 
 pub(crate) fn list_raw(c: &Connection) -> Result<Vec<Profile>> {
-    let mut st = c.prepare(&format!(
-        "SELECT {COLS} FROM profiles ORDER BY sort_order, created_at, id"
+    let mut st = c.prepare_cached(concat!(
+        "SELECT ",
+        cols!(),
+        " FROM profiles ORDER BY sort_order, created_at, id"
     ))?;
     let rows = st.query_map([], row_profile)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 pub(crate) fn get_raw(c: &Connection, id: &str) -> Result<Option<Profile>> {
-    optional(c.query_row(
-        &format!("SELECT {COLS} FROM profiles WHERE id = ?1"),
-        [id],
-        row_profile,
-    ))
+    optional(
+        c.prepare_cached(concat!("SELECT ", cols!(), " FROM profiles WHERE id = ?1"))?
+            .query_row([id], row_profile),
+    )
 }
 
 /// The id of the profile named `name` (case-insensitively), other than `except`.
@@ -560,20 +566,23 @@ pub(crate) fn id_by_name(
     name: &str,
     except: Option<&str>,
 ) -> Result<Option<String>> {
-    optional(c.query_row(
-        "SELECT id FROM profiles WHERE name_key = ?1 AND id IS NOT ?2",
-        params![fold(name), except],
-        |r| r.get(0),
-    ))
+    optional(
+        c.prepare_cached("SELECT id FROM profiles WHERE name_key = ?1 AND id IS NOT ?2")?
+            .query_row(params![fold(name), except], |r| r.get(0)),
+    )
 }
 
 fn count_raw(c: &Connection) -> Result<usize> {
-    let n: i64 = c.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+    let n: i64 = c
+        .prepare_cached("SELECT COUNT(*) FROM profiles")?
+        .query_row([], |r| r.get(0))?;
     Ok(n as usize)
 }
 
 fn next_order(c: &Connection) -> Result<i64> {
-    let max: Option<i64> = c.query_row("SELECT MAX(sort_order) FROM profiles", [], |r| r.get(0))?;
+    let max: Option<i64> = c
+        .prepare_cached("SELECT MAX(sort_order) FROM profiles")?
+        .query_row([], |r| r.get(0))?;
     Ok(max.map(|m| m + 1).unwrap_or(0))
 }
 
@@ -605,34 +614,35 @@ fn taken(name: &str) -> Error {
 }
 
 pub(crate) fn insert_raw(c: &Connection, p: &Profile) -> Result<()> {
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO profiles(id, name, name_key, sort_order, data, created_at, updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            p.id,
-            p.name,
-            fold(&p.name),
-            p.sort_order,
-            serde_json::to_string(&p.values)?,
-            p.created_at,
-            p.updated_at
-        ],
-    )?;
+    )?
+    .execute(params![
+        p.id,
+        p.name,
+        fold(&p.name),
+        p.sort_order,
+        serde_json::to_string(&p.values)?,
+        p.created_at,
+        p.updated_at
+    ])?;
     Ok(())
 }
 
 /// Replace name and values of the profile `p.id`; keeps its position and creation time.
 pub(crate) fn update_content_raw(c: &Connection, p: &Profile) -> Result<()> {
-    let n = c.execute(
-        "UPDATE profiles SET name = ?2, name_key = ?3, data = ?4, updated_at = ?5 WHERE id = ?1",
-        params![
+    let n = c
+        .prepare_cached(
+            "UPDATE profiles SET name = ?2, name_key = ?3, data = ?4, updated_at = ?5 WHERE id = ?1",
+        )?
+        .execute(params![
             p.id,
             p.name,
             fold(&p.name),
             serde_json::to_string(&p.values)?,
             p.updated_at
-        ],
-    )?;
+        ])?;
     if n == 0 {
         return Err(Error::not_found("profile", &p.id));
     }
@@ -790,11 +800,9 @@ impl Store {
             if current.iter().map(|p| &p.id).eq(ids.iter()) {
                 return Ok(false);
             }
+            let mut upd = tx.prepare_cached("UPDATE profiles SET sort_order = ?2 WHERE id = ?1")?;
             for (i, id) in ids.iter().enumerate() {
-                tx.execute(
-                    "UPDATE profiles SET sort_order = ?2 WHERE id = ?1",
-                    params![id, i as i64],
-                )?;
+                upd.execute(params![id, i as i64])?;
             }
             Ok(true)
         })?;
@@ -853,43 +861,58 @@ impl Store {
     /// when it was this profile. One [`ProfileChange`] says all of it.
     pub fn delete_profile(&self, id: &str) -> Result<DeleteProfileReport> {
         let report = self.with_tx(|tx| {
-            if tx.execute("DELETE FROM profiles WHERE id = ?1", [id])? == 0 {
+            if tx
+                .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
+                .execute([id])?
+                == 0
+            {
                 return Err(Error::not_found("profile", id));
             }
             let mut bookmarks_cleared = 0;
-            let mut st = tx.prepare(
-                "SELECT id, data FROM bookmarks WHERE json_valid(data) AND json_extract(data, '$.profile_id') = ?1",
-            )?;
-            let rows: Vec<(String, String)> = st
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?;
-            drop(st);
+            let rows: Vec<(String, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, data FROM bookmarks WHERE profile_id = ?1")?;
+                let v = st
+                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                v
+            };
             let now = now_ms();
+            let mut upd = tx.prepare_cached(
+                "UPDATE bookmarks SET profile_id = NULL, data = ?2, updated_at = ?3 WHERE id = ?1",
+            )?;
+            let mut clear_col =
+                tx.prepare_cached("UPDATE bookmarks SET profile_id = NULL WHERE id = ?1")?;
             for (bid, data) in rows {
                 let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&data) else {
+                    clear_col.execute([&bid])?;
                     continue;
                 };
                 if obj.get("profile_id").and_then(Value::as_str) != Some(id) {
+                    clear_col.execute([&bid])?;
                     continue;
                 }
                 obj.remove("profile_id");
                 obj.insert("updated_at".into(), Value::from(now));
-                tx.execute(
-                    "UPDATE bookmarks SET data = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![bid, serde_json::to_string(&Value::Object(obj))?, now],
-                )?;
+                upd.execute(params![
+                    bid,
+                    serde_json::to_string(&Value::Object(obj))?,
+                    now
+                ])?;
                 bookmarks_cleared += 1;
             }
-            let stored: Option<String> = optional(tx.query_row(
-                "SELECT value FROM settings WHERE key = 'default_profile_id'",
-                [],
-                |r| r.get(0),
-            ))?;
+            drop(clear_col);
+            drop(upd);
+            let stored: Option<String> = optional(
+                tx.prepare_cached("SELECT value FROM settings WHERE key = 'default_profile_id'")?
+                    .query_row([], |r| r.get(0)),
+            )?;
             let was_default = stored
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .is_some_and(|v| v.as_str() == Some(id));
             if was_default {
-                tx.execute("DELETE FROM settings WHERE key = 'default_profile_id'", [])?;
+                tx.prepare_cached("DELETE FROM settings WHERE key = 'default_profile_id'")?
+                    .execute([])?;
             }
             Ok(DeleteProfileReport {
                 bookmarks_cleared,
@@ -922,11 +945,10 @@ impl Store {
                     return Err(Error::not_found("profile", id));
                 }
             }
-            let stored: Option<String> = optional(tx.query_row(
-                "SELECT value FROM settings WHERE key = 'default_profile_id'",
-                [],
-                |r| r.get(0),
-            ))?;
+            let stored: Option<String> = optional(
+                tx.prepare_cached("SELECT value FROM settings WHERE key = 'default_profile_id'")?
+                    .query_row([], |r| r.get(0)),
+            )?;
             let current = stored
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v.as_str().map(str::to_string));
@@ -934,12 +956,15 @@ impl Store {
                 return Ok(false);
             }
             match id {
-                Some(id) => tx.execute(
-                    "INSERT INTO settings(key, value, updated_at) VALUES ('default_profile_id', ?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![serde_json::to_string(id)?, now_ms()],
-                )?,
-                None => tx.execute("DELETE FROM settings WHERE key = 'default_profile_id'", [])?,
+                Some(id) => tx
+                    .prepare_cached(
+                        "INSERT INTO settings(key, value, updated_at) VALUES ('default_profile_id', ?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    )?
+                    .execute(params![serde_json::to_string(id)?, now_ms()])?,
+                None => tx
+                    .prepare_cached("DELETE FROM settings WHERE key = 'default_profile_id'")?
+                    .execute([])?,
             };
             Ok(true)
         })?;
@@ -1623,5 +1648,35 @@ mod tests {
         let rep = store.delete_profile(escaped_id).unwrap();
         assert_eq!(rep.bookmarks_cleared, 1);
         assert_eq!(store.get_bookmark(&bid).unwrap().profile_id, None);
+    }
+
+    #[test]
+    fn delete_profile_clears_stale_profile_id_column_when_data_is_malformed() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.create_profile("Temp", Map::new()).unwrap();
+        s.with_raw_for_tests(|c| {
+            c.execute(
+                "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data, profile_id)
+                 VALUES ('bad-json', 'ssh', 'bad', 'h', 'u', '', 0, 1, 1, 0, 'bad\nh\nu\n', '{broken json', ?1)",
+                [&p.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let rep = s.delete_profile(&p.id).unwrap();
+        assert_eq!(rep.bookmarks_cleared, 0);
+
+        s.with_raw_for_tests(|c| {
+            let (col, data): (Option<String>, String) = c.query_row(
+                "SELECT profile_id, data FROM bookmarks WHERE id = 'bad-json'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(col, None);
+            assert_eq!(data, "{broken json");
+            Ok(())
+        })
+        .unwrap();
     }
 }

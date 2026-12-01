@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 7);
+    assert_eq!(MIGRATIONS.len(), 8);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 7);
+    assert_eq!(migrations::latest_version(), 8);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 7);
-    assert_eq!(user_version(&path), 7);
+    assert_eq!(s.schema_version().unwrap(), 8);
+    assert_eq!(user_version(&path), 8);
     // Every table works.
     let v = s
         .vault()
@@ -78,7 +78,7 @@ fn reopening_keeps_data_and_version() {
     };
     for _ in 0..3 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 7);
+        assert_eq!(s.schema_version().unwrap(), 8);
         assert_eq!(s.get_bookmark(&id).unwrap().title, "keep");
         assert_eq!(s.settings().unwrap().font_size, 21.0);
     }
@@ -121,7 +121,7 @@ fn failed_migration_rolls_back_and_keeps_old_version() {
         .unwrap()
         .execute_batch("DROP TABLE vault_secrets;")
         .unwrap();
-    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 7);
+    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 8);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn a_database_from_a_newer_build_is_refused_untouched() {
             err,
             nekoterm_store::Error::SchemaTooNew {
                 found: 99,
-                supported: 7
+                supported: 8
             }
         ),
         "{err:?}"
@@ -216,7 +216,7 @@ fn migration_5_makes_old_telnet_and_serial_rows_first_class() {
         c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES ('t', 'password', x'00', x'00', 1)", []).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 7);
+    assert_eq!(s.schema_version().unwrap(), 8);
     let sums = s.list_summaries().unwrap();
     let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
     assert_eq!(
@@ -329,7 +329,7 @@ fn migration_6_adds_quick_commands_to_a_version_5_database() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 7);
+    assert_eq!(s.schema_version().unwrap(), 8);
     assert_eq!(s.settings().unwrap().font_size, 19.0, "old data kept");
     assert!(s.list_quick_commands().unwrap().is_empty());
     let q = s
@@ -344,4 +344,162 @@ fn migration_6_adds_quick_commands_to_a_version_5_database() {
     // Reopening changes nothing.
     let s = Store::open(&path).unwrap();
     assert_eq!(s.list_quick_commands().unwrap().len(), 1);
+}
+
+#[test]
+fn migration_8_backfills_bookmark_summary_cols_and_creates_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v7.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 7).unwrap();
+        assert_eq!(user_version(&path), 7);
+        let ins = "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data)
+                   VALUES (?1, 'ssh', ?1, 'h', 'u', '', 0, 1, 1, 0, ?1, ?2)";
+        // 1. Valid env_label (built-in and custom) and valid profile_id
+        c.execute(
+            ins,
+            rusqlite::params![
+                "both",
+                r#"{"id":"both","title":"both","env_label":"production","profile_id":"prof-1","session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            rusqlite::params![
+                "custom-label",
+                r#"{"id":"custom-label","title":"custom-label","env_label":"c-lab1","session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+        // 2. Non-string or invalid env_label / profile_id should be ignored (remain NULL)
+        c.execute(
+            ins,
+            rusqlite::params![
+                "bad-vals",
+                r#"{"id":"bad-vals","title":"bad-vals","env_label":123,"profile_id":"bad\u200bid","session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            rusqlite::params![
+                "bad-label-str",
+                r#"{"id":"bad-label-str","title":"bad-label-str","env_label":"not_valid!","profile_id":["arr"],"session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+        // 3. Malformed JSON and non-object JSON mentioning the keys should be skipped cleanly
+        c.execute(
+            ins,
+            rusqlite::params!["malformed", "{\"env_label\": \"production\", broken"],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            rusqlite::params!["non-obj", "[\"env_label\", \"profile_id\"]"],
+        )
+        .unwrap();
+        // 4. Plain row without either key
+        c.execute(
+            ins,
+            rusqlite::params![
+                "plain",
+                r#"{"id":"plain","title":"plain","session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+        // 5. Legacy row whose title contains a newline
+        c.execute(
+            "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data)
+             VALUES ('multiline', 'ssh', ?1, 'h', 'u', '', 0, 1, 1, 0, ?2, ?3)",
+            rusqlite::params![
+                "Prod\nAlpha",
+                "prod\nalpha\nh\nu\n",
+                r#"{"id":"multiline","title":"Prod\nAlpha","session":{"type":"ssh","host":"h"}}"#
+            ],
+        )
+        .unwrap();
+    }
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 8);
+    assert_eq!(user_version(&path), 8);
+
+    // Check summary columns via Store API and raw SQL columns.
+    let sums = s.list_summaries().unwrap();
+    let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(get("both").env_label.as_deref(), Some("production"));
+    assert_eq!(get("both").profile_id.as_deref(), Some("prof-1"));
+    assert_eq!(get("custom-label").env_label.as_deref(), Some("c-lab1"));
+    assert_eq!(get("custom-label").profile_id, None);
+    assert_eq!(get("bad-vals").env_label, None);
+    assert_eq!(get("bad-vals").profile_id, None);
+    assert_eq!(get("bad-label-str").env_label, None);
+    assert_eq!(get("bad-label-str").profile_id, None);
+    assert_eq!(get("malformed").env_label, None);
+    assert_eq!(get("non-obj").env_label, None);
+    assert_eq!(get("plain").env_label, None);
+    assert_eq!(s.env_label_uses("production").unwrap(), 1);
+    assert_eq!(s.env_label_uses("c-lab1").unwrap(), 1);
+
+    // Verify all 7 new indexes exist and redundant v1 indexes were dropped.
+    let c = Connection::open(&path).unwrap();
+    for idx in [
+        "bookmarks_group_order",
+        "bookmarks_last_used_present",
+        "bookmarks_profile",
+        "bookmarks_env_label",
+        "groups_parent_order",
+        "history_connections_bookmark",
+        "history_quick_connect_used",
+    ] {
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "missing index {idx}");
+    }
+    for dropped in [
+        "bookmarks_group",
+        "bookmarks_last_used",
+        "groups_parent",
+        "history_connections_at",
+    ] {
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [dropped],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "redundant index {dropped} should be dropped");
+    }
+    let ml_search: String = c
+        .query_row(
+            "SELECT search_text FROM bookmarks WHERE id = 'multiline'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ml_search.starts_with("prod alpha\n"),
+        "expected normalised multiline title in search_text, got {ml_search:?}"
+    );
+
+    // Reopening at v8 is a fast no-op and keeps foreign_keys enabled.
+    drop(c);
+    drop(s);
+    let s2 = Store::open(&path).unwrap();
+    assert_eq!(s2.schema_version().unwrap(), 8);
+    s2.with_raw_for_tests(|c| {
+        let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert_eq!(fk, 1);
+        Ok(())
+    })
+    .unwrap();
 }

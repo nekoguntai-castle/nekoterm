@@ -328,6 +328,15 @@ fn main() -> std::process::ExitCode {
             }
         })
         .detach();
+        cx.on_app_quit(|cx| {
+            let store = cx.try_global::<app::Services>().map(|s| s.store().clone());
+            cx.background_executor().spawn(async move {
+                if let Some(s) = store {
+                    let _ = s.close_gracefully();
+                }
+            })
+        })
+        .detach();
         cx.activate(true);
         {
             use futures::StreamExt;

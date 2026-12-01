@@ -78,7 +78,7 @@ fn a_schema_6_database_migrates_and_keeps_the_bookmark_settings() {
         );
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 7);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     let full = s.get_bookmark("full").unwrap();
     assert_eq!(
         Value::Object(full.overrides.clone()),
@@ -138,7 +138,7 @@ fn reopening_keeps_overrides_and_the_version() {
         s.create_bookmark(b).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 7);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     assert_eq!(
         s.list_bookmarks().unwrap()[0].overrides["font_size"],
         json!(12)

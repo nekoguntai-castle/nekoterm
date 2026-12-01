@@ -291,39 +291,39 @@ pub(crate) struct BindingRow {
 }
 
 fn read_row(conn: &Connection, key: &SecretKey) -> Result<Option<BindingRow>> {
-    optional(conn.query_row(
-        "SELECT dest, mac FROM secret_bindings WHERE owner = ?1 AND slot = ?2",
-        params![key.owner, key.slot],
-        |r| {
+    optional(
+        conn.prepare_cached(
+            "SELECT dest, mac FROM secret_bindings WHERE owner = ?1 AND slot = ?2",
+        )?
+        .query_row(params![key.owner, key.slot], |r| {
             Ok(BindingRow {
                 dest: r.get(0)?,
                 mac: r.get(1)?,
             })
-        },
-    ))
+        }),
+    )
 }
 
 fn write_row(conn: &Connection, key: &SecretKey, dest: &str, mac: Option<&[u8]>) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO secret_bindings(owner, slot, dest, mac) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(owner, slot) DO UPDATE SET dest = excluded.dest, mac = excluded.mac",
-        params![key.owner, key.slot, dest, mac],
-    )?;
+    )?
+    .execute(params![key.owner, key.slot, dest, mac])?;
     Ok(())
 }
 
 /// Forget the binding of a secret that was deleted.
 pub(crate) fn forget_binding(conn: &Connection, key: &SecretKey) -> Result<()> {
-    conn.execute(
-        "DELETE FROM secret_bindings WHERE owner = ?1 AND slot = ?2",
-        params![key.owner, key.slot],
-    )?;
+    conn.prepare_cached("DELETE FROM secret_bindings WHERE owner = ?1 AND slot = ?2")?
+        .execute(params![key.owner, key.slot])?;
     Ok(())
 }
 
 /// Forget every binding of a bookmark that was deleted.
 pub(crate) fn forget_owner(conn: &Connection, owner: &str) -> Result<()> {
-    conn.execute("DELETE FROM secret_bindings WHERE owner = ?1", [owner])?;
+    conn.prepare_cached("DELETE FROM secret_bindings WHERE owner = ?1")?
+        .execute([owner])?;
     Ok(())
 }
 
@@ -396,8 +396,18 @@ impl Store {
     /// profile's binding key in a secret store that several profiles share.
     pub fn profile_id(&self) -> Result<String> {
         self.with_conn(|c| {
-            c.execute("INSERT OR IGNORE INTO profile_meta(key, value) SELECT 'profile_id', lower(hex(randomblob(16)))", [])?;
-            Ok(c.query_row("SELECT value FROM profile_meta WHERE key = 'profile_id'", [], |r| r.get(0))?)
+            if let Some(id) = optional(
+                c.prepare_cached("SELECT value FROM profile_meta WHERE key = 'profile_id'")?
+                    .query_row([], |r| r.get(0)),
+            )? {
+                return Ok(id);
+            }
+            c.prepare_cached(
+                "INSERT OR IGNORE INTO profile_meta(key, value) SELECT 'profile_id', lower(hex(randomblob(16)))",
+            )?
+            .execute([])?;
+            Ok(c.prepare_cached("SELECT value FROM profile_meta WHERE key = 'profile_id'")?
+                .query_row([], |r| r.get(0))?)
         })
     }
 
@@ -967,7 +977,13 @@ mod tests {
             crate::migrations::migrate_to(&mut c, 1).expect("v1");
             let b = Bookmark::ssh("t", "legacy.example", "alice");
             bm_id = b.id.clone();
-            crate::bookmarks::insert_raw(&c, &b).expect("insert");
+            let data = serde_json::to_string(&b).expect("json");
+            c.execute(
+                "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data)
+                 VALUES (?1, 'ssh', ?2, 'legacy.example', 'alice', '', 0, 1, 1, 0, 't\nlegacy.example\nalice', ?3)",
+                params![b.id, b.title, data],
+            )
+            .expect("insert");
             c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES (?1, 'password', x'00', x'00', 0)", [&b.id]).expect("row");
         }
         let s = Store::open(&path2).expect("open migrates");
@@ -1356,5 +1372,21 @@ mod tests {
             val(s.read_secret(&ext, &k, None).expect("read")).as_deref(),
             Some("pw")
         );
+    }
+
+    #[test]
+    fn profile_id_reads_without_write_and_recreates_if_missing() {
+        let s = Store::open_in_memory().expect("store");
+        let id1 = s.profile_id().expect("id1");
+        let id2 = s.profile_id().expect("id2");
+        assert_eq!(id1, id2);
+        s.with_raw_for_tests(|c| {
+            c.execute("DELETE FROM profile_meta WHERE key = 'profile_id'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let id3 = s.profile_id().expect("recreated");
+        assert!(!id3.is_empty());
+        assert_ne!(id1, id3);
     }
 }

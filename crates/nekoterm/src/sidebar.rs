@@ -794,14 +794,13 @@ impl Sidebar {
         let q = self.query.clone();
         with_store(
             cx,
-            move |svc| svc.store().search_bookmarks(&q, Some(SEARCH_LIMIT)),
+            move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT)),
             move |this, r, cx| {
                 if g != this.search_gen {
                     return;
                 }
                 match r {
-                    Some(Ok(hits)) => {
-                        let ids: Vec<String> = hits.into_iter().map(|b| b.id).collect();
+                    Some(Ok(ids)) => {
                         this.filter = Some(filter_set(&ids));
                         this.rebuild(cx);
                     }

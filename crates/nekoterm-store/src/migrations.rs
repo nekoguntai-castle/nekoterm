@@ -178,7 +178,98 @@ CREATE INDEX profiles_order ON profiles(sort_order);
 ",
         apply: Some(crate::profiles::migrate_terminal_rows),
     },
+    Migration {
+        version: 8,
+        name: "bookmark summary columns and query indexes",
+        sql: "
+ALTER TABLE bookmarks ADD COLUMN env_label TEXT;
+ALTER TABLE bookmarks ADD COLUMN profile_id TEXT;
+DROP INDEX IF EXISTS bookmarks_group;
+DROP INDEX IF EXISTS bookmarks_last_used;
+DROP INDEX IF EXISTS groups_parent;
+DROP INDEX IF EXISTS history_connections_at;
+CREATE INDEX bookmarks_group_order ON bookmarks(group_id, sort_order, title COLLATE NOCASE);
+CREATE INDEX bookmarks_last_used_present ON bookmarks(last_used_at DESC) WHERE last_used_at IS NOT NULL;
+CREATE INDEX bookmarks_profile ON bookmarks(profile_id) WHERE profile_id IS NOT NULL;
+CREATE INDEX bookmarks_env_label ON bookmarks(env_label) WHERE env_label IS NOT NULL;
+CREATE INDEX groups_parent_order ON groups(parent_id, sort_order, name COLLATE NOCASE);
+CREATE INDEX history_connections_bookmark ON history_connections(bookmark_id) WHERE bookmark_id IS NOT NULL;
+CREATE INDEX history_quick_connect_used ON history_quick_connect(used_at DESC);
+",
+        apply: Some(backfill_bookmark_summary_cols),
+    },
 ];
+
+/// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,
+/// and normalise newlines in `title` within `search_text`.
+/// Malformed JSON, non-object documents, and invalid/non-string values are ignored cleanly.
+fn backfill_bookmark_summary_cols(conn: &Connection) -> Result<()> {
+    use serde_json::Value;
+    let mut updates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT id, data FROM bookmarks WHERE instr(data, '\"env_label\"') > 0 OR instr(data, '\"profile_id\"') > 0",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let data: String = r.get(1)?;
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&data) else {
+                continue;
+            };
+            let env_label = obj
+                .get("env_label")
+                .and_then(Value::as_str)
+                .filter(|s| crate::env_label::valid_ref(s))
+                .map(str::to_string);
+            let profile_id = obj
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .filter(|s| crate::util::valid_id(s))
+                .map(str::to_string);
+            if env_label.is_some() || profile_id.is_some() {
+                updates.push((id, env_label, profile_id));
+            }
+        }
+    }
+    if !updates.is_empty() {
+        let mut upd =
+            conn.prepare("UPDATE bookmarks SET env_label = ?2, profile_id = ?3 WHERE id = ?1")?;
+        for (id, env_label, profile_id) in updates {
+            upd.execute(rusqlite::params![id, env_label, profile_id])?;
+        }
+    }
+
+    let mut search_updates: Vec<(String, String)> = Vec::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT id, title, host, username, tags FROM bookmarks WHERE instr(title, char(10)) > 0",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let title: String = r.get(1)?;
+            let host: String = r.get(2)?;
+            let username: String = r.get(3)?;
+            let tags: String = r.get(4)?;
+            let search = crate::util::fold(&format!(
+                "{}\n{}\n{}\n{}",
+                title.replace('\n', " "),
+                host,
+                username,
+                tags
+            ));
+            search_updates.push((id, search));
+        }
+    }
+    if !search_updates.is_empty() {
+        let mut upd = conn.prepare("UPDATE bookmarks SET search_text = ?2 WHERE id = ?1")?;
+        for (id, search) in search_updates {
+            upd.execute(rusqlite::params![id, search])?;
+        }
+    }
+    Ok(())
+}
 
 /// Migration 5: telnet and serial bookmarks are first-class now. Rows of those kinds written
 /// before (kept as opaque records) get the list columns (`host`, `username`, `search_text`) a
@@ -250,7 +341,13 @@ pub fn migrate_to(conn: &mut Connection, target: u32) -> Result<()> {
             supported: latest_version(),
         });
     }
-    for m in MIGRATIONS.iter().filter(|m| m.version <= target) {
+    if first >= target {
+        return Ok(());
+    }
+    for m in MIGRATIONS
+        .iter()
+        .filter(|m| m.version > first && m.version <= target)
+    {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = current_version(&tx)?;
         if current > latest_version() {

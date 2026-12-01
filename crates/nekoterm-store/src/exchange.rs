@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use crate::binding::SecretRead;
 use crate::bookmarks::{
     get_group_raw, get_raw, group_exists, insert_group_raw, insert_raw, update_group_raw,
-    update_raw,
+    update_raw_with_stored,
 };
 use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
@@ -1243,7 +1243,7 @@ fn apply(
         let mut old_bookmark = None;
         let res = if a == Action::Updated {
             old_bookmark = get_raw(tx, &nb.id)?;
-            update_raw(tx, &nb)
+            update_raw_with_stored(tx, &nb, old_bookmark.as_ref().map(|o| &o.overrides))
         } else {
             insert_raw(tx, &nb)
         };
