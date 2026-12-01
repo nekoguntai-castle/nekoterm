@@ -1,22 +1,38 @@
 # alacritty_terminal 0.26.0, patched for NekoTerm
 
 This is the unmodified `alacritty_terminal` 0.26.0 release from crates.io (`src/`, `Cargo.toml`,
-`README.md`, the licence; without `tests/`, `CHANGELOG.md` and the lock file) plus one small patch
-(`NEKOTERM.patch`, a unified diff against the release, one file, about 30 added lines). The
-workspace `Cargo.toml` selects it with `[patch.crates-io]`, and `crates/nekoterm/Cargo.toml` pins
-the dependency with `=0.26.0` so a bare `cargo update` cannot move it away from what is patched
-here.
+`README.md`, the licence; without `tests/`, `CHANGELOG.md` and the lock file) plus NekoTerm's
+patch (`NEKOTERM.patch`, a unified diff against the release). The workspace `Cargo.toml` selects it
+with `[patch.crates-io]`, and `crates/nekoterm/Cargo.toml` pins the dependency with `=0.26.0` so a
+bare `cargo update` cannot move it away from what is patched here.
 
 ## What the patch adds
 
-All in `src/grid/mod.rs`, each marked "NekoTerm patch": two counters on `Grid` and their accessors.
+Each addition is marked "NekoTerm patch":
 
-- `scrolled_lines()`: lines that moved from the scrolling region into history since the grid was
-  created. It keeps counting when the history limit drops the oldest lines. `scrolled_lines() + line`
-  is a number for a row that does not change while the row scrolls, which command marks (shell
-  integration) need: the emulator offers no other way to know how far the content moved once the
-  history is full.
-- `epoch()`: bumped when the grid is reset (RIS), so the numbers taken before it are void.
+1. **Grid scroll/reset counters (`src/grid/mod.rs`)**:
+   - `scrolled_lines()`: lines that moved from the scrolling region into history since the grid was
+     created. It keeps counting when the history limit drops the oldest lines. `scrolled_lines() + line`
+     is a number for a row that does not change while the row scrolls, which command marks (shell
+     integration) need: the emulator offers no other way to know how far the content moved once the
+     history is full.
+   - `epoch()`: bumped when the grid is reset (RIS), so the numbers taken before it are void.
+
+2. **Opt-in lossless scrollback row compaction (`src/grid/mod.rs`, `src/grid/row.rs`, `src/grid/storage.rs`, `src/grid/resize.rs`, `src/term/cell.rs`, `src/term/mod.rs`)**:
+   - `Term::compact_scrollback(&mut self) -> usize` and `Grid::compact_scrollback(&mut self) -> usize`:
+     compacts trailing default cells (`*cell == *T::default_cell()`) from scrollback history rows
+     (`Line < 0`) across both primary and inactive (alt-screen) grids via `Row::compact`, and trims
+     excess unused resize-cache rows beyond `len + 64` (plus oversized outer `Vec` capacity) via
+     `Storage::trim_unused_cache`. `Row<T>` retains its 4-`usize` (32-byte) layout required by
+     `Storage::swap`.
+   - `GridCell::default_cell() -> &'static Self` and `Cell::DEFAULT`: transparent out-of-bounds
+     read fallback in `Index<Column> for Row<T>`, with `PartialEq for Row<T>` treating trailing
+     default cells as equal, and guards in `LineLength::line_length`, `Row::reset`,
+     `Row::reset_to_len` (used in `Grid::scroll_up` and `Grid::scroll_down`), `Grid::grow_lines`,
+     `Grid::grow_columns`, and `Term::write_at_cursor`.
+   - Never relies on `Row::occ` or `Cell::is_empty()` for trimming, so BCE colored backgrounds,
+     tabs, SGR flags, `WRAPLINE`, `LEADING_WIDE_CHAR_SPACER`, and `CellExtra` (hyperlinks,
+     underline color, zerowidth) are preserved losslessly.
 
 Marks inside a synchronized update (mode 2026) need nothing from this crate: they use `vte`'s own
 public `Processor::stop_sync` and `sync_bytes_count` (see `feed` in
