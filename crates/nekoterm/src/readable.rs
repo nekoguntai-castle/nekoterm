@@ -11,7 +11,6 @@ use crate::ui::palette;
 use alacritty_terminal::vte::ansi::Rgb;
 use nekoterm_store::Color;
 use nekoterm_store::settings::AppSettings;
-use std::sync::OnceLock;
 
 pub const KEY: &str = "ui.min_contrast";
 /// The ratio "automatic" uses (WCAG AA for normal text).
@@ -57,32 +56,19 @@ pub fn effective(m: MinContrast, has_image: bool, see_through: bool) -> f32 {
     }
 }
 
-fn lut() -> &'static [f32; 256] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut t = [0.0f32; 256];
-        for (i, v) in t.iter_mut().enumerate() {
-            let s = i as f32 / 255.0;
-            *v = if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            };
-        }
-        t
-    })
+#[inline]
+fn to_color(c: Rgb) -> Color {
+    Color::new(c.r, c.g, c.b)
 }
 
+#[cfg(test)]
 fn lum(c: Rgb) -> f32 {
-    let t = lut();
-    0.2126 * t[c.r as usize] + 0.7152 * t[c.g as usize] + 0.0722 * t[c.b as usize]
+    palette::luminance(to_color(c))
 }
 
 /// WCAG contrast ratio of two colours, 1 to 21.
 pub fn ratio(a: Rgb, b: Rgb) -> f32 {
-    let (la, lb) = (lum(a), lum(b));
-    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    palette::contrast(to_color(a), to_color(b))
 }
 
 /// `fg` itself when it already has `min` contrast on `bg` (or `min` is 0), else the nearest
@@ -91,15 +77,74 @@ pub fn ensure(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
     if min <= 1.0 || ratio(fg, bg) >= min {
         return fg;
     }
-    let c = palette::ensure_contrast(
-        Color::new(fg.r, fg.g, fg.b),
-        Color::new(bg.r, bg.g, bg.b),
-        min,
-    );
+    let c = palette::adjust_contrast(to_color(fg), to_color(bg), min);
     Rgb {
         r: c.r,
         g: c.g,
         b: c.b,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContrastSlot {
+    key: u64,
+    out: Rgb,
+}
+
+impl ContrastSlot {
+    const EMPTY: Self = Self {
+        key: u64::MAX,
+        out: Rgb { r: 0, g: 0, b: 0 },
+    };
+}
+
+/// Stack-allocated contrast adjustment cache for one [`Snapshot::update`] pass (zero heap
+/// allocations): a 1-slot MRU hit plus a 128-entry direct-mapped table keyed by `(fg, bg)`.
+pub struct ContrastCache {
+    min: f32,
+    last: ContrastSlot,
+    table: [ContrastSlot; 128],
+}
+
+impl ContrastCache {
+    pub fn new(min: f32) -> Self {
+        Self {
+            min,
+            last: ContrastSlot::EMPTY,
+            table: [ContrastSlot::EMPTY; 128],
+        }
+    }
+
+    #[inline]
+    fn key(fg: Rgb, bg: Rgb) -> u64 {
+        (u64::from(fg.r) << 40)
+            | (u64::from(fg.g) << 32)
+            | (u64::from(fg.b) << 24)
+            | (u64::from(bg.r) << 16)
+            | (u64::from(bg.g) << 8)
+            | u64::from(bg.b)
+    }
+
+    #[inline]
+    pub fn ensure(&mut self, fg: Rgb, bg: Rgb) -> Rgb {
+        if self.min <= 1.0 {
+            return fg;
+        }
+        let key = Self::key(fg, bg);
+        if self.last.key == key {
+            return self.last.out;
+        }
+        let idx = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize;
+        let slot = &mut self.table[idx];
+        let out = if slot.key == key {
+            slot.out
+        } else {
+            let computed = ensure(fg, bg, self.min);
+            *slot = ContrastSlot { key, out: computed };
+            computed
+        };
+        self.last = ContrastSlot { key, out };
+        out
     }
 }
 
@@ -199,6 +244,32 @@ mod tests {
             // Every listed value is understood (not silently "auto").
             let m = parse(ch.value);
             assert_eq!(m == MinContrast::Auto, ch.value == "auto", "{}", ch.value);
+        }
+    }
+
+    #[test]
+    fn contrast_cache_matches_uncached_ensure_exactly() {
+        let colors = [
+            rgb(0, 0, 0),
+            rgb(255, 255, 255),
+            rgb(0x1e, 0x1e, 0x1e),
+            rgb(0x30, 0x30, 0x40),
+            rgb(0xdd, 0xdd, 0xdd),
+            rgb(0x77, 0x77, 0x77),
+            rgb(0x80, 0x80, 0x80),
+            rgb(0xe0, 0xe0, 0xa0),
+            rgb(0x12, 0x80, 0xe0),
+        ];
+        for min in [0.0, 3.0, 4.5, 7.0, 21.0] {
+            let mut cache = ContrastCache::new(min);
+            // Run twice so both cold misses, MRU hits, and table hits are exercised.
+            for _pass in 0..2 {
+                for &fg in &colors {
+                    for &bg in &colors {
+                        assert_eq!(cache.ensure(fg, bg), ensure(fg, bg, min), "min={min}");
+                    }
+                }
+            }
         }
     }
 }

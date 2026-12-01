@@ -4106,6 +4106,7 @@ dependencies = [
  "hmac 0.13.0",
  "image",
  "libc",
+ "memchr",
  "nekoterm-core",
  "nekoterm-store",
  "raw-window-handle",

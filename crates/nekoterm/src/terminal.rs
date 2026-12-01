@@ -8,12 +8,12 @@ use crate::theme::Theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use bytes::Bytes;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -117,6 +117,18 @@ pub struct Shared {
     /// A prompt mark (OSC 133;A or B) was parsed since the parser thread last looked: the
     /// session's start-up quiet time ends (`tab_activity::StartQuiet`).
     prompt_mark: AtomicBool,
+    /// Bumped on every grid/scroll change (`parse_batch`, `resize`, `set_options`, `scroll_display`).
+    pub content_gen: AtomicU64,
+    /// Bumped only on grid mutations (`parse_batch`, `resize`, `set_options`), not `scroll_display`.
+    pub grid_gen: AtomicU64,
+    /// Bumped whenever `term.selection` is changed from the UI thread.
+    pub selection_gen: AtomicU64,
+    /// Mirror of `term.mode().bits()` for lock-free reads from the UI thread.
+    pub mode_bits: AtomicU32,
+    /// Mirror of `term.grid().display_offset() != 0` for zero-lock keystroke fast path.
+    pub scrolled_back: AtomicBool,
+    /// Mirror of `term.selection.is_some()` for zero-lock keystroke fast path.
+    pub has_selection: AtomicBool,
 }
 
 struct ActiveLog {
@@ -157,7 +169,48 @@ impl Shared {
             resized_ns: AtomicU64::new(0),
             resize_quiet_ns: AtomicU64::new(crate::tab_activity::RESIZE_QUIET_NS),
             prompt_mark: AtomicBool::new(false),
+            content_gen: AtomicU64::new(1),
+            grid_gen: AtomicU64::new(1),
+            selection_gen: AtomicU64::new(1),
+            mode_bits: AtomicU32::new(0),
+            scrolled_back: AtomicBool::new(false),
+            has_selection: AtomicBool::new(false),
         }
+    }
+
+    /// Mirror `Term` mode/scroll/selection state and bump generation counters while holding `term`.
+    pub fn sync_term_state(&self, term: &Term<Listener>, grid_mutated: bool) {
+        self.mode_bits.store(term.mode().bits(), Ordering::Relaxed);
+        self.scrolled_back
+            .store(term.grid().display_offset() != 0, Ordering::Relaxed);
+        self.has_selection
+            .store(term.selection.is_some(), Ordering::Relaxed);
+        if grid_mutated {
+            self.grid_gen.fetch_add(1, Ordering::Release);
+        }
+        self.content_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Update scroll state and bump `content_gen` (without bumping `grid_gen`) after `scroll_display`.
+    pub fn bump_scroll(&self, term: &Term<Listener>) {
+        self.scrolled_back
+            .store(term.grid().display_offset() != 0, Ordering::Relaxed);
+        self.content_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current grid dimensions mirrored atomically for lock-free snapshot checks.
+    pub fn size(&self) -> (usize, usize) {
+        (
+            usize::from(self.cols.load(Ordering::Relaxed)),
+            usize::from(self.rows.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Update selection state and bump `selection_gen` after changing `term.selection`.
+    pub fn bump_selection(&self, term: &Term<Listener>) {
+        self.has_selection
+            .store(term.selection.is_some(), Ordering::Relaxed);
+        self.selection_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
@@ -485,6 +538,9 @@ impl Terminal {
             // its last batch is waited for. The marker line comes with the first output.
             crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config());
         }
+        shared
+            .mode_bits
+            .store(fresh.mode().bits(), Ordering::Relaxed);
         let term = Arc::new(FairMutex::new(fresh));
 
         let events = connected.events;
@@ -524,16 +580,17 @@ impl Terminal {
             .echo_off(&self.shared.facts(&*self.session))
     }
 
+    /// Current terminal mode flags, read lock-free from the mirrored atomic.
+    pub fn mode(&self) -> TermMode {
+        TermMode::from_bits_truncate(self.shared.mode_bits.load(Ordering::Relaxed))
+    }
+
     /// Paste `text` the way this terminal's program asked for it: wrapped in `ESC [ 200 ~` ...
     /// `ESC [ 201 ~` when it turned bracketed paste on, bare otherwise. The whole paste is ONE
     /// write, so the start marker, the text and the end marker can never be split from each other
     /// on the way to a session (a lone ESC in front of a shell's read can be taken as the Escape key).
     pub fn paste(&self, text: &str) {
-        let bracketed = self
-            .term
-            .lock()
-            .mode()
-            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
         self.type_input(&crate::view::paste_bytes(text, bracketed));
     }
 
@@ -568,7 +625,11 @@ impl Terminal {
 
     /// Apply scrollback length and default cursor shape to the running emulator.
     pub fn set_options(&self, opts: EmuOptions) {
-        self.term.lock().set_options(opts.config());
+        {
+            let mut term = self.term.lock();
+            term.set_options(opts.config());
+            self.shared.sync_term_state(&term, true);
+        }
         self.shared.notify.mark();
     }
 
@@ -615,6 +676,7 @@ impl Terminal {
                 None if alt => shell.marks.clear(),
                 None => {}
             }
+            self.shared.sync_term_state(&term, true);
         }
         self.session.resize(cols, rows);
     }
@@ -671,7 +733,9 @@ fn parse_loop(
         if !batch.is_empty() {
             if std::mem::take(&mut marker_due) {
                 let (h, m) = crate::clock::local_hour_minute();
-                crate::history::write_marker(&mut term.lock(), &crate::history::marker_text(h, m));
+                let mut guard = term.lock();
+                crate::history::write_marker(&mut guard, &crate::history::marker_text(h, m));
+                shared.sync_term_state(&guard, true);
             }
             parse_batch(&mut parser, &term, &shared, &batch);
             shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
@@ -888,6 +952,7 @@ fn parse_batch(
             parser.advance(&mut guard, shared, slice);
             parse += t.elapsed();
             if held_since.elapsed() >= MAX_LOCK_HOLD {
+                shared.sync_term_state(&guard, true);
                 drop(guard);
                 let t = Instant::now();
                 guard = term.lock();
@@ -896,6 +961,7 @@ fn parse_batch(
             }
         }
     }
+    shared.sync_term_state(&guard, true);
     drop(guard);
     shared
         .parse_ns
@@ -2008,5 +2074,22 @@ mod tests {
             text.contains(crate::streams::gate::MARKER),
             "hidden marker must be written when the password is accepted: {text:?}"
         );
+    }
+
+    #[test]
+    fn atomic_mode_and_content_gen_track_parser_updates() {
+        let mut r = rig();
+        let g0 = r.term.shared.content_gen.load(Ordering::Acquire);
+        let mg0 = r.term.shared.grid_gen.load(Ordering::Acquire);
+        assert!(!r.term.mode().contains(TermMode::APP_CURSOR));
+        r.send("\x1b[?1h\x1b[?2004h");
+        settle(&mut r);
+        assert!(r.term.mode().contains(TermMode::APP_CURSOR));
+        assert!(r.term.mode().contains(TermMode::BRACKETED_PASTE));
+        assert!(r.term.shared.content_gen.load(Ordering::Acquire) > g0);
+        assert!(r.term.shared.grid_gen.load(Ordering::Acquire) > mg0);
+        r.send("\x1b[?1l");
+        settle(&mut r);
+        assert!(!r.term.mode().contains(TermMode::APP_CURSOR));
     }
 }

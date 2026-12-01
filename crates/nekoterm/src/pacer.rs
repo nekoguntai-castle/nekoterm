@@ -50,6 +50,12 @@ impl Pacer {
         self.last_paint = Some(now);
     }
 
+    /// The user pressed a key: leave flood pacing immediately so Ctrl+C or typing echoes within
+    /// [`FRAME_INTERVAL`] instead of waiting out [`FLOOD_INTERVAL`].
+    pub fn on_input(&mut self) {
+        self.flooding = false;
+    }
+
     #[cfg(test)]
     pub fn is_flooding(&self) -> bool {
         self.flooding
@@ -115,5 +121,21 @@ mod tests {
         p.painted(t0, 0);
         p.painted(t0 + Duration::from_millis(5), 10 << 20);
         assert!(p.delay(t0 + Duration::from_millis(5)) <= FLOOD_INTERVAL);
+    }
+
+    #[test]
+    fn on_input_clears_flooding_immediately() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new();
+        p.painted(t0, 0);
+        p.painted(t0 + Duration::from_millis(5), 4 << 20);
+        assert!(p.is_flooding());
+        assert!(p.delay(t0 + Duration::from_millis(6)) > FRAME_INTERVAL);
+        p.on_input();
+        assert!(!p.is_flooding());
+        assert_eq!(
+            p.delay(t0 + Duration::from_millis(6)),
+            FRAME_INTERVAL - Duration::from_millis(1)
+        );
     }
 }

@@ -697,6 +697,8 @@ pub struct Root {
     /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
     /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
     broadcast: Broadcast,
+    /// Last `broadcast.is_on()` state mirrored onto pane `TerminalView`s.
+    broadcast_views_on: bool,
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
@@ -1113,6 +1115,7 @@ impl Root {
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
+            broadcast_views_on: false,
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
             next_id: 1,
@@ -2340,6 +2343,7 @@ impl Root {
                 } else {
                     // The user is on another tab by now: the pane joined its own tab (and is that
                     // tab's active pane); nothing here takes the shown tab or the keyboard.
+                    self.sync_pane_visibility(cx);
                     self.refresh_titles(window, cx);
                 }
                 // The layout changed: every pane of the tab gets its new size once.
@@ -2595,6 +2599,7 @@ impl Root {
                 );
             }
             SshEvent::Established => {
+                this.sync_pane_visibility(cx);
                 this.quick_established(id, cx);
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (title_for_history.clone(), target.clone());
@@ -2717,6 +2722,7 @@ impl Root {
                 this.close_pane(id, window, cx)
             }
             StreamEvent::Established => {
+                this.sync_pane_visibility(cx);
                 this.quick_established(id, cx);
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (label.clone(), target.clone());
@@ -3362,12 +3368,52 @@ impl Root {
         cx.notify();
     }
 
+    pub(super) fn sync_pane_visibility(&self, cx: &mut Context<Self>) {
+        let active_tab = self.ws.active;
+        let mut updates = Vec::new();
+        for (ti, tab) in self.ws.tabs.iter().enumerate() {
+            let on_tab = ti == active_tab;
+            let zoomed = tab.zoomed;
+            for id in tab.layout.leaves() {
+                if let Some(ps) = self.ws.pane(id)
+                    && let Some(tv) = ps.view.terminal(cx)
+                {
+                    let vis = crate::tab_activity::on_screen(on_tab, zoomed, id);
+                    updates.push((tv, vis));
+                }
+            }
+        }
+        for (tv, vis) in updates {
+            tv.update(cx, |v, cx| v.set_visible(vis, cx));
+        }
+    }
+
+    fn sync_broadcast_views(&mut self, cx: &mut Context<Self>) {
+        let on = self.broadcast.is_on();
+        if !on && !self.broadcast_views_on {
+            return;
+        }
+        self.broadcast_views_on = on;
+        let views: Vec<_> = self
+            .ws
+            .panes()
+            .filter_map(|(id, p)| {
+                let active = on && self.broadcast.contains(id);
+                p.view.terminal(cx).map(|tv| (tv, active))
+            })
+            .collect();
+        for (v, active) in views {
+            v.update(cx, |v, _| v.set_broadcast_active(active));
+        }
+    }
+
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.ws.tabs.len() {
             return;
         }
         let was = self.ws.active;
         self.ws.active = idx;
+        self.sync_pane_visibility(cx);
         self.broadcast_reconcile(true, cx);
         if was != idx && self.preview.is_some() {
             // A theme preview belongs to the tab it was shown on.
@@ -3526,6 +3572,7 @@ impl Root {
         if self.ws.activate_pane(id).is_none() {
             return false;
         }
+        self.sync_pane_visibility(cx);
         if prev_zoom.is_some() && self.ws.tabs[tab].zoomed.is_none() {
             self.apply_sizes(window, cx);
         }
@@ -3886,6 +3933,7 @@ impl Root {
                 if tab == self.ws.active && was_active {
                     self.intent = Some(Intent::ActivePane);
                 }
+                self.sync_pane_visibility(cx);
                 // The survivors take the freed space.
                 self.apply_sizes(window, cx);
                 self.refresh_titles(window, cx);
@@ -5184,6 +5232,7 @@ impl Root {
         };
         // A split is of the tiled layout: zoom ends first.
         if self.ws.end_zoom(tab) {
+            self.sync_pane_visibility(cx);
             self.apply_sizes(window, cx);
             cx.notify();
         }
@@ -5373,6 +5422,7 @@ impl Root {
                         && let Some(tab) = self.ws.tab_index_of(f)
                         && self.ws.end_zoom(tab)
                     {
+                        self.sync_pane_visibility(cx);
                         self.apply_sizes(window, cx);
                     }
                     self.focus_pane(f, window, cx);
@@ -5390,6 +5440,7 @@ impl Root {
         let mut at = Placement::NewTab;
         if is_ssh && let Some(tab) = self.ws.tab_index_of(target) {
             if self.ws.end_zoom(tab) {
+                self.sync_pane_visibility(cx);
                 self.apply_sizes(window, cx);
                 cx.notify();
             }
@@ -5442,6 +5493,7 @@ impl Root {
             return;
         };
         if self.ws.end_zoom(tab) {
+            self.sync_pane_visibility(cx);
             self.apply_sizes(window, cx);
             cx.notify();
         }
@@ -5465,7 +5517,9 @@ impl Root {
         let Some(tab) = self.ws.tab_index_of(id) else {
             return;
         };
-        self.ws.end_zoom(tab);
+        if self.ws.end_zoom(tab) {
+            self.sync_pane_visibility(cx);
+        }
         let area = self.tile_box(window);
         self.ws.tabs[tab]
             .layout
@@ -5641,6 +5695,7 @@ impl Root {
         };
         let prompts = self.prompt_panes(tab, cx);
         if panes::zoom_hides_prompt(Some(zoomed), &prompts) && self.ws.end_zoom(tab) {
+            self.sync_pane_visibility(cx);
             self.apply_sizes(window, cx);
             cx.notify();
             return true;
@@ -5702,6 +5757,7 @@ impl Root {
 
     /// Say why broadcast ended by itself.
     fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
+        self.sync_broadcast_views(cx);
         if let Some(e) = ended {
             self.toast(ToastLevel::Info, e.message().into(), cx);
         }
@@ -5999,11 +6055,13 @@ impl Root {
             };
             self.toast(ToastLevel::Info, why.into(), cx);
         }
+        self.sync_broadcast_views(cx);
         cx.notify();
     }
 
     fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.broadcast.stop() {
+            self.sync_broadcast_views(cx);
             cx.notify();
         }
     }
@@ -6027,6 +6085,7 @@ impl Root {
         }
         match self.ws.toggle_zoom(self.ws.active) {
             Some(_) => {
+                self.sync_pane_visibility(cx);
                 self.apply_sizes(window, cx);
                 cx.notify();
             }
