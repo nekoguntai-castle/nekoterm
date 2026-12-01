@@ -141,9 +141,10 @@ pub fn load_saved_secrets(
     let mut read = |key: &SecretKey,
                     label: &str,
                     what: &str,
+                    against: Option<&Bookmark>,
                     dest: Option<&nekoterm_store::Destination>|
      -> Result<Option<Secret>, nekoterm_store::Error> {
-        Ok(match store.read_secret_at(secrets, key, Some(b), dest)? {
+        Ok(match store.read_secret_at(secrets, key, against, dest)? {
             SecretRead::Value(v) => to_secret(v),
             SecretRead::Absent => None,
             SecretRead::Unbound => {
@@ -173,10 +174,11 @@ pub fn load_saved_secrets(
                 SecretKey::passphrase(&hop.owner),
             ),
         };
-        if let Some(s) = read(&pw, &hop.label, "password", hop.dest.as_ref())? {
+        let against = (hop.owner == b.id).then_some(b);
+        if let Some(s) = read(&pw, &hop.label, "password", against, hop.dest.as_ref())? {
             out.passwords.insert(hop.index, s);
         }
-        if let Some(s) = read(&pp, &hop.label, "key passphrase", None)? {
+        if let Some(s) = read(&pp, &hop.label, "key passphrase", against, None)? {
             out.passphrases.insert(hop.index, s);
         }
     }
@@ -184,10 +186,13 @@ pub fn load_saved_secrets(
         plan.options.proxy,
         Some(Proxy::Socks5 { .. } | Proxy::HttpConnect { .. })
     ) {
+        let owner = plan.proxy_owner.as_deref().unwrap_or(&b.id);
+        let against = (owner == b.id).then_some(b);
         out.proxy_password = read(
-            &SecretKey::proxy_password(&b.id),
+            &SecretKey::proxy_password(owner),
             "the proxy",
             "proxy password",
+            against,
             None,
         )?;
     }

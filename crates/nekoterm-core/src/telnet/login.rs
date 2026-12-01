@@ -184,6 +184,10 @@ impl Login {
         })
     }
 
+    pub(crate) fn reset_start(&mut self, now: Instant) {
+        self.started = now;
+    }
+
     pub(crate) fn tick(&mut self, now: Instant) {
         if self.active() && now.duration_since(self.started) >= self.script.timeout {
             self.state = if self.state == LoginState::WaitingForEcho {
@@ -199,7 +203,10 @@ impl Login {
     /// lowercased (prompts with colours or stray control bytes still match).
     pub(crate) fn feed_text(&mut self, run: &[u8], now: Instant) {
         self.tick(now);
-        if !self.active() || run.is_empty() {
+        // Also buffer incoming bytes while `Sending` if another step remains: a fast local server
+        // can reply with the next prompt before the writer thread calls `mark_written`.
+        let accept = self.active() || (self.sending() && self.step < self.script.steps.len());
+        if !accept || run.is_empty() {
             return;
         }
         self.scanned = self.scanned.saturating_add(run.len());
@@ -477,5 +484,24 @@ mod tests {
             observe(&mut l, b"Password: ", false, now).as_deref(),
             Some(&b"hunter2\r"[..])
         );
+    }
+
+    #[test]
+    fn prompt_arriving_while_sending_is_buffered_and_matched_after_mark_written() {
+        let now = Instant::now();
+        let mut l = login(prov());
+        l.feed_text(b"login: ", now);
+        let first = l.resolve(true, now).expect("username sent");
+        assert_eq!(first.bytes, b"bob\r");
+        assert_eq!(l.state, LoginState::Sending);
+        // Fast server replies with `Password: ` BEFORE the writer calls `mark_written`.
+        l.feed_text(b"Password: ", now);
+        assert!(l.resolve(true, now).is_none(), "must wait for mark_written");
+        l.mark_written(first.tag);
+        assert_eq!(l.state, LoginState::Waiting);
+        let second = l
+            .resolve(true, now)
+            .expect("buffered password prompt matched");
+        assert_eq!(second.bytes, b"hunter2\r");
     }
 }

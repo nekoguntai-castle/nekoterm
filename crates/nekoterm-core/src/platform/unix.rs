@@ -13,18 +13,48 @@ pub(super) fn user_name() -> Option<String> {
     }
     // SAFETY: getuid never fails.
     let uid = unsafe { libc::getuid() };
-    // SAFETY: getpwuid returns null or a pointer to static storage that we copy out of immediately.
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if !pw.is_null() && !(*pw).pw_name.is_null() {
-            return Some(
-                std::ffi::CStr::from_ptr((*pw).pw_name)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+    lookup_passwd_name(uid)
+}
+
+/// Thread-safe `getpwuid_r` lookup for `uid`, growing the buffer on `ERANGE`.
+fn lookup_passwd_name(uid: libc::uid_t) -> Option<String> {
+    let mut cap = 1024usize;
+    const MAX_CAP: usize = 64 * 1024;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid pointers with matching length `buf.len()`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` populated `pwd` and pointed `pw_name` into `buf`.
+            let pw_name = unsafe { (*result).pw_name };
+            if pw_name.is_null() {
+                return None;
+            }
+            // SAFETY: `pw_name` is a NUL-terminated C string living in `buf`.
+            let s = unsafe { std::ffi::CStr::from_ptr(pw_name) }
+                .to_string_lossy()
+                .into_owned();
+            return (!s.is_empty()).then_some(s);
         }
+        if rc == libc::ERANGE && cap < MAX_CAP {
+            cap = (cap * 2).min(MAX_CAP);
+            continue;
+        }
+        return None;
     }
-    None
 }
 
 /// Linux: `/proc/<pid>/stat` names the terminal's foreground process group (field 8, `tpgid`),
@@ -220,13 +250,31 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     let prog = "open";
     #[cfg(not(target_os = "macos"))]
     let prog = "xdg-open";
-    std::process::Command::new(prog)
-        .arg(dir)
+    // Guard relative paths starting with `-` so `open`/`xdg-open` never parses them as options.
+    let arg = if dir.is_relative()
+        && dir
+            .as_os_str()
+            .as_encoded_bytes()
+            .first()
+            .is_some_and(|b| *b == b'-')
+    {
+        Path::new(".").join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    let mut child = std::process::Command::new(prog)
+        .arg(&arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    // Reap the launcher process so repeated invocations never accumulate zombies.
+    let _ = std::thread::Builder::new()
+        .name("open-fm-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 pub(super) fn copy_permissions(

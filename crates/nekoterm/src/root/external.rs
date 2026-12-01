@@ -182,6 +182,49 @@ pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
     (m, lines)
 }
 
+/// Extra warning lines for `ssh_config` actions that a link confirmation must disclose
+/// (`ProxyCommand` executes a local program; `ProxyJump` and port forwards change routing).
+pub fn ssh_config_details(resolved: &Resolved) -> Vec<DetailLine> {
+    let Resolved::Ssh(start) = resolved else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(nekoterm_core::ssh::Proxy::Command { command, .. }) = &start.opts.proxy {
+        lines.push(DetailLine {
+            label: "Your ssh_config runs a ProxyCommand on this machine".into(),
+            text: crate::ui::display::display_text(command, 240),
+            danger: true,
+        });
+    }
+    if !start.opts.jumps.is_empty() {
+        let hops: Vec<String> = start
+            .opts
+            .jumps
+            .iter()
+            .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
+            .collect();
+        lines.push(DetailLine {
+            label: "Your ssh_config connects through jump host(s)".into(),
+            text: crate::ui::display::display_text(&hops.join(" -> "), 240),
+            danger: false,
+        });
+    }
+    if !start.opts.forwards.is_empty() {
+        let fwds: Vec<String> = start
+            .opts
+            .forwards
+            .iter()
+            .map(crate::connect::mapping::describe_spec)
+            .collect();
+        lines.push(DetailLine {
+            label: "Your ssh_config opens port forward(s)".into(),
+            text: crate::ui::display::display_text(&fwds.join("; "), 240),
+            danger: false,
+        });
+    }
+    lines
+}
+
 impl Root {
     /// A request from outside (the command line, or a hand-over): queue it and handle what can
     /// be handled now.
@@ -255,6 +298,7 @@ impl Root {
                 Err(e) => {
                     root.toast(ToastLevel::Warning, format!("A link was refused: {e}."), cx);
                     root.external.finish();
+                    root.pump_external(window, cx);
                 }
             },
         );
@@ -282,7 +326,8 @@ impl Root {
                 }),
             }
         });
-        let (message, details) = question(&target, &resolved.dialled());
+        let (message, mut details) = question(&target, &resolved.dialled());
+        details.extend(ssh_config_details(&resolved));
         let shown = target.clone();
         let spec = app::ConfirmSpec {
             title: "Open a link?".into(),
@@ -340,13 +385,20 @@ impl Root {
                 return;
             }
         };
-        let resolved = resolve_target(&target, || {
-            nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
-        });
-        match resolved {
-            Ok(r) => self.open_resolved(&target, r, window, cx),
-            Err(e) => self.toast(ToastLevel::Warning, e, cx),
-        }
+        let t = target.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                resolve_target(&t, || {
+                    nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
+                })
+            },
+            move |root: &mut Root, resolved, window, cx| match resolved {
+                Ok(r) => root.open_resolved(&target, r, window, cx),
+                Err(e) => root.toast(ToastLevel::Warning, e, cx),
+            },
+        );
     }
 
     /// Connect to a target that was resolved once: SSH goes to SSH, telnet to the stream path.

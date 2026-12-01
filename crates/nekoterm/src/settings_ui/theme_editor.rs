@@ -121,7 +121,7 @@ impl SettingsDialog {
             },
             move |this, r, cx| match r {
                 Some(Ok(())) => {
-                    if let Some(d) = this.te.draft.as_mut() {
+                    if let Some(d) = this.te.draft.as_mut().filter(|d| d.id() == snapshot.id) {
                         d.mark_saved(&snapshot);
                     }
                     this.te.msg = Some((true, "Colours saved.".into()));

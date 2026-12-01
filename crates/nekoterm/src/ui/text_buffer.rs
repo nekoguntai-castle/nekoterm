@@ -312,6 +312,7 @@ impl TextBuffer {
         if !self.multiline {
             return 0;
         }
+        let off = self.snap(off.min(self.text.len()));
         self.text[..off].rfind('\n').map_or(0, |i| i + 1)
     }
 
@@ -319,6 +320,7 @@ impl TextBuffer {
         if !self.multiline {
             return self.text.len();
         }
+        let off = self.snap(off.min(self.text.len()));
         self.text[off..]
             .find('\n')
             .map_or(self.text.len(), |i| off + i)
@@ -326,6 +328,7 @@ impl TextBuffer {
 
     /// Line index (0 based) and column (in graphemes) of a byte offset.
     pub fn line_col(&self, off: usize) -> (usize, usize) {
+        let off = self.snap(off.min(self.text.len()));
         let ls = self.line_start(off);
         let line = self.text[..ls].matches('\n').count();
         (line, self.text[ls..off].graphemes(true).count())
@@ -638,16 +641,57 @@ impl TextBuffer {
         let r = range
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        let start = r.start.min(self.text.len());
+        let start = self.snap(r.start.min(self.text.len()));
         self.replace_range(r, text);
-        let inserted = self.cursor - start.min(self.cursor);
-        self.marked = (inserted > 0).then(|| start..start + inserted);
+        let end = self.cursor.max(start);
+        let inserted = end - start;
+        self.marked = (inserted > 0).then_some(start..end);
         match sel {
             Some(s) if inserted > 0 => {
-                self.anchor = (start + s.start).min(start + inserted);
-                self.cursor = (start + s.end).min(start + inserted);
+                let a = self.snap((start + s.start).min(end));
+                let c = self.snap((start + s.end).min(end));
+                self.anchor = a;
+                self.cursor = c;
             }
             _ => {}
+        }
+    }
+
+    /// Variant of [`Self::ime_mark`] taking `sel` in UTF-16 code units relative to the actual
+    /// inserted (cleaned & truncated) text so multiline/charset/max_chars transformations never
+    /// produce invalid UTF-8 byte offsets.
+    pub fn ime_mark_utf16(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        sel_utf16: Option<Range<usize>>,
+    ) {
+        let r = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        let start = self.snap(r.start.min(self.text.len()));
+        self.replace_range(r, text);
+        let end = self.cursor.max(start);
+        let inserted = end - start;
+        self.marked = (inserted > 0).then_some(start..end);
+        if let Some(s) = sel_utf16
+            && inserted > 0
+        {
+            let slice = &self.text[start..end];
+            let utf16_in = |u_off: usize| -> usize {
+                let mut u = 0;
+                for (i, c) in slice.char_indices() {
+                    if u >= u_off {
+                        return i;
+                    }
+                    u += c.len_utf16();
+                }
+                slice.len()
+            };
+            let a = self.snap(start + utf16_in(s.start));
+            let c = self.snap(start + utf16_in(s.end));
+            self.anchor = a;
+            self.cursor = c;
         }
     }
 
@@ -966,5 +1010,28 @@ mod tests {
         assert_eq!(b.cursor(), 0);
         b.set_cursor(99, false);
         assert_eq!(b.cursor(), 4);
+    }
+
+    #[test]
+    fn ime_mark_utf16_handles_multiline_and_grapheme_boundaries_without_panicking() {
+        let mut m = TextBuffer::new(true);
+        // UTF-16 offset 1..1 inside "\nあ" must land on the boundary after '\n', never inside 'あ'.
+        m.ime_mark_utf16(None, "\n\u{3042}", Some(1..1));
+        assert!(m.text().is_char_boundary(m.cursor()));
+        assert!(m.text().is_char_boundary(m.anchor()));
+        let _ = m.line_col(m.cursor());
+        if let Some(mr) = m.marked() {
+            assert!(m.text().is_char_boundary(mr.start));
+            assert!(m.text().is_char_boundary(mr.end));
+            let _ = m.range_to_utf16(&mr);
+        }
+
+        // Mid-grapheme replacement start must snap before setting `marked`.
+        let mut g = TextBuffer::with_text(false, "e\u{301}");
+        g.ime_mark_utf16(Some(1..3), "\u{3042}", Some(0..1));
+        let mr = g.marked().expect("marked");
+        assert!(g.text().is_char_boundary(mr.start));
+        assert!(g.text().is_char_boundary(mr.end));
+        let _ = g.range_to_utf16(&mr);
     }
 }

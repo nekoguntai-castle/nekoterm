@@ -77,10 +77,25 @@ pub fn valid_host(h: &str) -> bool {
     if h.is_empty() || h.len() > 255 || h.starts_with('-') {
         return false;
     }
-    let v6 = h.contains(':');
-    h.chars().all(|c| {
-        c.is_alphanumeric() || matches!(c, '.' | '-' | '_') || (v6 && matches!(c, ':' | '%'))
-    })
+    if h.contains(':') {
+        let (addr, zone) = match h.split_once('%') {
+            Some((a, z)) => (a, Some(z)),
+            None => (h, None),
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match zone {
+            None => true,
+            Some(z) => {
+                !z.is_empty()
+                    && z.chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            }
+        };
+    }
+    h.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// Login name: no control or whitespace characters, no leading `-`. Shell metacharacters

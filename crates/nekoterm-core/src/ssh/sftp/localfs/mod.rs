@@ -722,8 +722,12 @@ mod tests {
         tx.send(()).unwrap();
         assert!(inflight.drained(Duration::from_secs(5)).await);
         assert_eq!(inflight.count(), 0);
-        // A probe of a case-sensitive directory says so, and leaves nothing behind.
+        // The case-sensitivity probe answers cleanly (false on Linux ext4/tmpfs; true on default
+        // macOS APFS) and leaves no probe file behind.
+        #[cfg(target_os = "linux")]
         assert_eq!(dir.probe_case_insensitive(), Some(false));
+        #[cfg(not(target_os = "linux"))]
+        assert!(dir.probe_case_insensitive().is_some());
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
     }
 }

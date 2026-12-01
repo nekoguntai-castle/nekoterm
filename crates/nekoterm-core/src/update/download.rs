@@ -106,7 +106,31 @@ impl VerifiedFile {
     pub fn discard(self) {
         let VerifiedFile { path, hold, .. } = self;
         drop(hold);
-        let _ = std::fs::remove_file(&path);
+        remove_file_retry(&path);
+    }
+}
+
+/// Remove a file, retrying briefly on Windows when an antivirus scanner temporarily holds a
+/// sharing lock (`ERROR_SHARING_VIOLATION` / os error 32).
+fn remove_file_retry(path: &Path) {
+    #[cfg(windows)]
+    {
+        for attempt in 0..6u8 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) if e.raw_os_error() == Some(32) && attempt < 5 => {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        25 * u64::from(attempt + 1),
+                    ));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -171,7 +195,7 @@ impl Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for p in &self.paths {
-            let _ = std::fs::remove_file(p);
+            remove_file_retry(p);
         }
     }
 }

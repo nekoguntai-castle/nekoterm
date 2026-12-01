@@ -285,10 +285,7 @@ impl DestInfo {
     /// The name the item is meant to have (the real bytes).
     pub fn name(&self) -> Vec<u8> {
         match &self.at {
-            Where::Local(p) => p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned().into_bytes())
-                .unwrap_or_default(),
+            Where::Local(p) => p.file_name().map(super::local::raw_of).unwrap_or_default(),
             Where::Remote(p) => p.file_name().map(<[u8]>::to_vec).unwrap_or_default(),
         }
     }
@@ -344,7 +341,17 @@ pub async fn find_leftovers(
     };
     let gone = |e: &SftpError| match e {
         SftpError::Status { code, .. } => *code == StatusCode::NO_SUCH_FILE,
-        SftpError::Local { message, .. } => message.to_lowercase().contains("no such file"),
+        SftpError::Local { message, .. } => {
+            if let Place::Local(dir) = &place
+                && !dir.exists()
+            {
+                return true;
+            }
+            let low = message.to_lowercase();
+            low.contains("no such file")
+                || low.contains("cannot find the file")
+                || low.contains("cannot find the path")
+        }
         _ => false,
     };
     let found = if tree {

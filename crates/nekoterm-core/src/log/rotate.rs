@@ -87,7 +87,7 @@ pub(super) fn numbered(path: &Path, n: usize) -> PathBuf {
 }
 
 /// Where the oldest file waits during a shift.
-fn parked(path: &Path) -> PathBuf {
+pub(super) fn parked(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".rotating");
     PathBuf::from(s)
