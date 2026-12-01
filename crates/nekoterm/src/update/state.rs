@@ -367,7 +367,7 @@ impl<F: Held> Machine<F> {
         self.record.skipped = skipped;
     }
 
-    fn settle(&mut self, now: u64) {
+    pub fn settle(&mut self, now: u64) {
         if self.phase == Phase::Started
             && may_start_installer(self.started_at.map(|t| now.saturating_sub(t)))
         {
@@ -695,6 +695,19 @@ pub fn proceed_after_download(details_dialog_on_top: bool, quit_in_progress: boo
 /// person at that moment.
 pub fn ask_about_sessions(install: bool, confirm_on_close: bool, live: usize) -> bool {
     live > 0 && (install || confirm_on_close)
+}
+
+/// True when an automatic check that filtered out a skipped version was joined by a manual check
+/// and came back with only that skipped release, so the controller should immediately re-check
+/// without the skip filter instead of telling the user to check again.
+pub fn should_recheck_without_skip(
+    phase: Phase,
+    filtered_skipped: bool,
+    result: &Result<CheckOutcome, UpdateError>,
+) -> bool {
+    filtered_skipped
+        && matches!(phase, Phase::Checking { manual: true })
+        && matches!(result, Ok(CheckOutcome::NoUpdate(NoUpdate::Skipped)))
 }
 
 /// Should the schedule start an automatic check now?
@@ -1575,5 +1588,57 @@ mod tests {
             "in-flight check must not be orphaned"
         );
         assert_eq!(m.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn settle_exits_started_guard_and_queues_pending_channel_recheck() {
+        let (mut m, _) = ready();
+        m.commit_quit(100).unwrap();
+        m.installer_started(100);
+        assert_eq!(m.phase(), Phase::Started);
+
+        // Changing channel during Started defers the recheck until the guard expires.
+        assert!(changed(&mut m, Some(Channel::ReleaseCandidates)));
+        m.settle(100 + INSTALLER_WAIT_SECS - 1);
+        assert_eq!(m.phase(), Phase::Started);
+        assert!(!m.take_recheck());
+
+        // Once the 70 s guard elapses, settle transitions back to Idle and triggers the recheck.
+        m.settle(100 + INSTALLER_WAIT_SECS);
+        assert_eq!(m.phase(), Phase::Idle);
+        assert!(m.offer().is_none());
+        assert!(m.take_recheck());
+    }
+
+    #[test]
+    fn manual_check_joining_inflight_auto_check_rechecks_when_only_skipped() {
+        let mut m = machine();
+        // Record 0.2.0 as skipped.
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        m.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+            .expect("report");
+        assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
+
+        // Start an automatic check (filtered_skipped = true), then upgrade it to manual while in flight.
+        let Start::Started(id) = m.start_check(false, 10) else {
+            panic!()
+        };
+        assert_eq!(m.start_check(true, 11), Start::Joined);
+        let skipped_res = Ok(CheckOutcome::NoUpdate(NoUpdate::Skipped));
+        assert!(should_recheck_without_skip(m.phase(), true, &skipped_res));
+        assert!(!should_recheck_without_skip(m.phase(), false, &skipped_res));
+        assert!(m.finish_check(id, skipped_res).is_some());
+
+        // The immediate manual follow-up runs with filtered_skipped = false and announces 0.2.0.
+        let Start::Started(id2) = m.start_check(true, 12) else {
+            panic!()
+        };
+        let rep = m
+            .finish_check(id2, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+            .expect("report");
+        assert!(rep.announce);
+        assert!(rep.open_details);
     }
 }

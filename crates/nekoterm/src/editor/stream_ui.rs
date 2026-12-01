@@ -18,12 +18,38 @@ use nekoterm_store::model::{
     LogKind, SerialEol, SerialFlow, SerialParity, TelnetBinary, TelnetEnter,
 };
 
+/// Lifecycle of serial port enumeration: explicit state prevents re-scanning on every render when
+/// the machine has zero serial ports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PortScan {
+    #[default]
+    Unloaded,
+    Loading,
+    Loaded(Vec<PortInfo>),
+    Failed(String),
+}
+
+impl PortScan {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, PortScan::Loading)
+    }
+
+    pub fn should_auto_scan(&self) -> bool {
+        matches!(self, PortScan::Unloaded)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            PortScan::Failed(e) => Some(e.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// The enumerated serial ports and the combo that lists them.
 pub struct StreamUi {
     pub port_select: Entity<Select>,
-    pub ports: Vec<PortInfo>,
-    pub loading: bool,
-    pub error: Option<String>,
+    pub scan: PortScan,
     pub _sub: Subscription,
 }
 
@@ -51,15 +77,13 @@ impl StreamUi {
                     let v = v.clone();
                     f.update(cx, |f, cx| f.set_text(&v, cx));
                 }
-                this.touched.insert("s_port".into());
+                this.mark_touched("s_port");
                 this.on_changed(cx);
             },
         );
         StreamUi {
             port_select,
-            ports: Vec::new(),
-            loading: false,
-            error: None,
+            scan: PortScan::Unloaded,
             _sub: sub,
         }
     }
@@ -68,18 +92,16 @@ impl StreamUi {
 impl BookmarkEditor {
     /// Enumerate the serial ports on a background thread and fill the combo.
     pub(super) fn refresh_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.st_ui.loading {
+        if self.st_ui.scan.is_loading() {
             return;
         }
-        self.st_ui.loading = true;
-        self.st_ui.error = None;
+        self.st_ui.scan = PortScan::Loading;
         cx.notify();
         bg_in(
             window,
             cx,
             || nekoterm_core::serial::list_ports().map_err(|e| e.to_string()),
             |this, r, _window, cx| {
-                this.st_ui.loading = false;
                 match r {
                     Ok(ports) => {
                         let mut opts = vec![SelectOption::new(
@@ -104,14 +126,15 @@ impl BookmarkEditor {
                         }));
                         let cur = this.m.st.serial_port.clone();
                         let sel = ports.iter().any(|p| p.name == cur).then_some(cur);
-                        this.st_ui.ports = ports;
+                        this.st_ui.scan = PortScan::Loaded(ports);
                         this.st_ui.port_select.update(cx, |s, cx| {
                             s.set_options(opts, cx);
                             s.set_selected(Some(sel.as_deref().unwrap_or("")), cx);
                         });
                     }
                     Err(e) => {
-                        this.st_ui.error = Some(format!("Could not list the serial ports: {e}"))
+                        this.st_ui.scan =
+                            PortScan::Failed(format!("Could not list the serial ports: {e}"));
                     }
                 }
                 cx.notify();
@@ -315,11 +338,12 @@ impl BookmarkEditor {
     ) -> gpui::AnyElement {
         let p = self.palette;
         let st = self.m.st.clone();
-        if self.st_ui.ports.is_empty() && !self.st_ui.loading && self.st_ui.error.is_none() {
+        if self.st_ui.scan.should_auto_scan() {
             self.refresh_ports(window, cx);
         }
         let mut c = div().flex().flex_col();
         c = c.child(section_title("Port", &p));
+        let loading = self.st_ui.scan.is_loading();
         let combo = div()
             .flex()
             .flex_col()
@@ -332,13 +356,9 @@ impl BookmarkEditor {
                     .child(self.st_ui.port_select.clone())
                     .child(button(
                         "ports-refresh",
-                        if self.st_ui.loading {
-                            "Searching..."
-                        } else {
-                            "Refresh"
-                        },
+                        if loading { "Searching..." } else { "Refresh" },
                         ButtonKind::Secondary,
-                        !self.st_ui.loading,
+                        !loading,
                         &p,
                         cx.listener(|this, _e, w, cx| this.refresh_ports(w, cx)),
                     )),
@@ -350,8 +370,8 @@ impl BookmarkEditor {
             combo,
             &p,
         ));
-        if let Some(e) = &self.st_ui.error {
-            c = c.child(message(e.clone(), p.warn));
+        if let Some(e) = self.st_ui.scan.error() {
+            c = c.child(message(e.to_string(), p.warn));
         }
         c = c.child(form_row(
             "Baud rate",
@@ -523,5 +543,29 @@ impl BookmarkEditor {
             c = c.child(message("Warning: typed input includes passwords typed at prompts that do not echo. They would be written to the log in plain text.", p.danger));
         }
         c.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_port_scan_result_does_not_retrigger_auto_scan() {
+        let mut scan = PortScan::default();
+        assert!(scan.should_auto_scan());
+        assert!(!scan.is_loading());
+        scan = PortScan::Loading;
+        assert!(!scan.should_auto_scan());
+        assert!(scan.is_loading());
+        // Zero detected serial ports must settle in Loaded(empty), not re-trigger auto-scan.
+        scan = PortScan::Loaded(Vec::new());
+        assert!(!scan.should_auto_scan());
+        assert!(!scan.is_loading());
+        assert_eq!(scan.error(), None);
+        // A failure also does not loop auto-scan and exposes its error.
+        scan = PortScan::Failed("permission denied".into());
+        assert!(!scan.should_auto_scan());
+        assert_eq!(scan.error(), Some("permission denied"));
     }
 }
