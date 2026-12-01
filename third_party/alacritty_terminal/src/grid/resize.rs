@@ -60,6 +60,14 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             self.scroll_up(&(Line(0)..Line(target as i32)), delta);
         }
 
+        // NekoTerm patch: re-expand any compacted history rows pulled into the visible viewport.
+        for l in 0..self.lines {
+            let line = Line(l as i32);
+            if self.raw[line].len() < self.columns {
+                self.raw[line].grow(self.columns);
+            }
+        }
+
         // Move cursor down for every line pulled from history.
         self.saved_cursor.point.line += from_history;
         self.cursor.point.line += from_history;
@@ -147,7 +155,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             let len = min(row.len(), num_wrapped);
 
             // Insert leading spacer when there's not enough room for reflowing wide char.
-            let mut cells = if row[Column(len - 1)].flags().contains(Flags::WIDE_CHAR) {
+            let mut cells = if len == 0 {
+                Vec::new()
+            } else if row[Column(len - 1)].flags().contains(Flags::WIDE_CHAR) {
                 num_wrapped -= 1;
 
                 let mut cells = row.front_split_off(len - 1);
