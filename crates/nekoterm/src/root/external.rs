@@ -347,21 +347,16 @@ impl Root {
                 this.update(cx, |r_, cx| r_.open_resolved(&t, r, window, cx))
             }),
         };
-        self.link_modal = Some(self.next_modal);
-        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        if self
+            .open_dialog_with_role(DialogKind::Confirm(spec), ModalRole::Link, window, cx)
+            .is_none()
+        {
+            self.link_modal_closed(window, cx);
+        }
     }
 
     /// The dialog about a link closed (any way): the next request may be handled.
-    pub(super) fn link_modal_closed(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.link_modal != Some(id) {
-            return;
-        }
-        self.link_modal = None;
+    pub(super) fn link_modal_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.external.finish();
         // After the answer's own action (deferred by the dialog) has run.
         let this = cx.entity();

@@ -64,37 +64,70 @@ impl Ended {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Broadcast {
-    scope: Option<Scope>,
-    /// Scope `Tab`: the id of the tab it was started in.
-    tab: Option<u64>,
-    /// The members, in the order they were given. At least two while `scope` is `Some`.
-    set: Vec<PaneId>,
-    /// Members that stopped being eligible (alive, not receiving, not coming back).
-    left: Vec<PaneId>,
+/// The active scope of a running broadcast: either one specific tab (by id) or every tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveScope {
+    Tab(u64),
+    All,
 }
+
+impl ActiveScope {
+    fn kind(self) -> Scope {
+        match self {
+            ActiveScope::Tab(_) => Scope::Tab,
+            ActiveScope::All => Scope::All,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum BroadcastState {
+    #[default]
+    Off,
+    On {
+        scope: ActiveScope,
+        /// The members, in the order they were given. Always at least two.
+        set: Vec<PaneId>,
+        /// Members that stopped being eligible (alive, not receiving, not coming back).
+        left: Vec<PaneId>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Broadcast(BroadcastState);
 
 impl Broadcast {
     pub fn is_on(&self) -> bool {
-        self.scope.is_some()
+        matches!(self.0, BroadcastState::On { .. })
     }
 
     pub fn scope(&self) -> Option<Scope> {
-        self.scope
+        match &self.0 {
+            BroadcastState::Off => None,
+            BroadcastState::On { scope, .. } => Some(scope.kind()),
+        }
     }
 
     pub fn members(&self) -> &[PaneId] {
-        if self.is_on() { &self.set } else { &[] }
+        match &self.0 {
+            BroadcastState::Off => &[],
+            BroadcastState::On { set, .. } => set,
+        }
     }
 
     pub fn contains(&self, id: PaneId) -> bool {
-        self.is_on() && self.set.contains(&id)
+        match &self.0 {
+            BroadcastState::Off => false,
+            BroadcastState::On { set, .. } => set.contains(&id),
+        }
     }
 
     /// Panes that left the broadcast and are still open.
     pub fn left(&self) -> &[PaneId] {
-        if self.is_on() { &self.left } else { &[] }
+        match &self.0 {
+            BroadcastState::Off => &[],
+            BroadcastState::On { left, .. } => left,
+        }
     }
 
     fn begin(&mut self, scope: Scope, tab: u64, panes: &[PaneId], eligible: &[PaneId]) -> bool {
@@ -116,10 +149,15 @@ impl Broadcast {
             self.stop();
             return false;
         }
-        self.scope = Some(scope);
-        self.tab = (scope == Scope::Tab).then_some(tab);
-        self.set = set;
-        self.left = left;
+        let active_scope = match scope {
+            Scope::Tab => ActiveScope::Tab(tab),
+            Scope::All => ActiveScope::All,
+        };
+        self.0 = BroadcastState::On {
+            scope: active_scope,
+            set,
+            left,
+        };
         true
     }
 
@@ -134,7 +172,7 @@ impl Broadcast {
         all: &[PaneId],
         eligible: &[PaneId],
     ) -> Toggled {
-        if self.scope == Some(scope) {
+        if self.scope() == Some(scope) {
             self.stop();
             return Toggled::Stopped;
         }
@@ -152,10 +190,7 @@ impl Broadcast {
     /// The stop action and the Stop button. True when it was on.
     pub fn stop(&mut self) -> bool {
         let was = self.is_on();
-        self.scope = None;
-        self.tab = None;
-        self.set.clear();
-        self.left.clear();
+        self.0 = BroadcastState::Off;
         was
     }
 
@@ -171,32 +206,33 @@ impl Broadcast {
         eligible: &[PaneId],
         shown_tab: Option<u64>,
     ) -> Option<Ended> {
-        if !self.is_on() {
+        if let BroadcastState::On { set, left, .. } = &mut self.0 {
+            set.retain(|p| live.contains(p));
+            left.retain(|p| live.contains(p));
+            let gone: Vec<PaneId> = set
+                .iter()
+                .filter(|p| !eligible.contains(p))
+                .copied()
+                .collect();
+            set.retain(|p| eligible.contains(p));
+            left.extend(gone);
+        } else {
             return None;
         }
-        self.set.retain(|p| live.contains(p));
-        self.left.retain(|p| live.contains(p));
-        let gone: Vec<PaneId> = self
-            .set
-            .iter()
-            .filter(|p| !eligible.contains(p))
-            .copied()
-            .collect();
-        self.set.retain(|p| eligible.contains(p));
-        self.left.extend(gone);
         self.check_end(shown_tab)
     }
 
     /// Members whose input gate disagreed with the source's: they leave now.
     pub fn leave(&mut self, ids: &[PaneId]) -> Option<Ended> {
-        if !self.is_on() {
-            return None;
-        }
-        for id in ids {
-            if let Some(i) = self.set.iter().position(|p| p == id) {
-                self.set.remove(i);
-                self.left.push(*id);
+        if let BroadcastState::On { set, left, .. } = &mut self.0 {
+            for id in ids {
+                if let Some(i) = set.iter().position(|p| p == id) {
+                    set.remove(i);
+                    left.push(*id);
+                }
             }
+        } else {
+            return None;
         }
         self.check_end(None)
     }
@@ -211,15 +247,24 @@ impl Broadcast {
     }
 
     fn check_end(&mut self, shown_tab: Option<u64>) -> Option<Ended> {
-        if self.scope == Some(Scope::Tab) && shown_tab.is_some_and(|t| Some(t) != self.tab) {
+        let ended = match &self.0 {
+            BroadcastState::Off => None,
+            BroadcastState::On { scope, set, .. } => {
+                if let ActiveScope::Tab(tab) = *scope
+                    && shown_tab.is_some_and(|t| t != tab)
+                {
+                    Some(Ended::SwitchedTab)
+                } else if set.len() < 2 {
+                    Some(Ended::TooFew)
+                } else {
+                    None
+                }
+            }
+        };
+        if ended.is_some() {
             self.stop();
-            return Some(Ended::SwitchedTab);
         }
-        if self.set.len() < 2 {
-            self.stop();
-            return Some(Ended::TooFew);
-        }
-        None
+        ended
     }
 }
 
@@ -253,7 +298,7 @@ pub fn targets(
     if !b.contains(active) || !eligible.contains(&active) {
         return Vec::new();
     }
-    let in_scope = |p: &PaneId| b.scope != Some(Scope::Tab) || shown_tab.contains(p);
+    let in_scope = |p: &PaneId| b.scope() != Some(Scope::Tab) || shown_tab.contains(p);
     if !in_scope(&active) {
         return Vec::new();
     }
@@ -842,5 +887,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn off_variant_holds_no_residual_state_across_all_end_paths() {
+        let p = ids(3);
+        let mut b = on(Scope::Tab, &p);
+        assert!(matches!(
+            b.0,
+            BroadcastState::On {
+                scope: ActiveScope::Tab(1),
+                ..
+            }
+        ));
+        assert!(b.stop());
+        assert_eq!(b.0, BroadcastState::Off);
+        assert!(b.members().is_empty() && b.left().is_empty() && b.scope().is_none());
+
+        let mut b = on(Scope::Tab, &p);
+        assert_eq!(b.reconcile(&p, &p, Some(99)), Some(Ended::SwitchedTab));
+        assert_eq!(b.0, BroadcastState::Off);
+
+        let mut b = on(Scope::All, &p[..2]);
+        assert_eq!(b.leave(&[p[0]]), Some(Ended::TooFew));
+        assert_eq!(b.0, BroadcastState::Off);
+
+        let mut b = on(Scope::All, &p);
+        assert_eq!(b.active_closed(p[1]), Some(Ended::ActivePaneClosed));
+        assert_eq!(b.0, BroadcastState::Off);
     }
 }

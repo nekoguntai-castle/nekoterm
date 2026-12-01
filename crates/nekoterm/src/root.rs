@@ -408,8 +408,20 @@ struct Opened {
     profile_existed: bool,
 }
 
+/// What role a modal plays on the root's stack, replacing parallel sidecar `Option<u64>` fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModalRole {
+    General,
+    Settings,
+    Link,
+    X11Trust,
+    UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
+    ShortcutTrust(String),
+}
+
 struct ModalEntry {
     id: u64,
+    role: ModalRole,
     view: AnyView,
     focus: FocusHandle,
     /// What had the keyboard before this dialog opened (restored when it closes, if still valid).
@@ -419,6 +431,33 @@ struct ModalEntry {
     /// Called when the vault was unlocked (dialogs that list secrets reload).
     on_unlock: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     _sub: Option<Subscription>,
+}
+
+/// Whether a shortcut trust check or its confirmation dialog is already in flight for `key`.
+fn shortcut_is_pending<'a>(
+    lookups: &std::collections::HashSet<String>,
+    mut roles: impl Iterator<Item = &'a ModalRole>,
+    key: &str,
+) -> bool {
+    lookups.contains(key)
+        || roles.any(|role| matches!(role, ModalRole::ShortcutTrust(k) if k == key))
+}
+
+/// Whether closing a modal with `closed_role` should clear a live theme preview given the
+/// remaining modal roles on the stack.
+fn should_drop_preview<'a>(
+    closed_role: &ModalRole,
+    mut remaining: impl Iterator<Item = &'a ModalRole>,
+) -> bool {
+    let mut any_left = false;
+    let mut any_settings_left = false;
+    for role in &mut remaining {
+        any_left = true;
+        if matches!(role, ModalRole::Settings) {
+            any_settings_left = true;
+        }
+    }
+    !any_left || (matches!(closed_role, ModalRole::Settings) && !any_settings_left)
 }
 
 /// Where a bookmark connection goes.
@@ -641,8 +680,6 @@ pub struct Root {
     quick_saves: crate::quick_save::Tracker<PaneId>,
     /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
     external: external::ExternalQueue,
-    /// The modal id of the question about a link, while it is open.
-    link_modal: Option<u64>,
     /// Source of tab ids (strip operations only; sessions are identified by `PaneId`).
     next_id: u64,
     phase: Phase,
@@ -708,8 +745,6 @@ pub struct Root {
     /// The newest settings read that had started when the panel's last write landed: reads up to
     /// it are older than the panel (`left_panel::on_reload`).
     panel_written_gen: u64,
-    /// The generation of the settings read being applied (None: the start-up read).
-    applying_read: Option<u64>,
     /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
     focus_seen: Option<crate::left_panel::Which>,
     /// The panel's last plan and what it was made from (for the divider drags and nudges).
@@ -734,19 +769,12 @@ pub struct Root {
     /// How many covering layers (dialogs, palette, menus) the last frame had.
     layers_seen: usize,
     next_modal: u64,
-    /// What had focus when the next dialog was opened (taken by `push_modal`).
-    prev_for_next_modal: Option<FocusHandle>,
-    /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
-    /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
-    shortcut_pending: Option<(String, Option<u64>)>,
-    /// Connections waiting to be asked about trusted X11 forwarding, oldest first, and the modal id
-    /// of the question on screen. Questions are asked one at a time and only when no other dialog
-    /// is open (see `pump_x11_asks`).
+    /// Shortcuts whose async trust lookup is currently in flight (`chord action`). Once a
+    /// confirmation dialog opens, ownership moves to `ModalRole::ShortcutTrust(key)` on `modals`.
+    shortcut_lookups: std::collections::HashSet<String>,
+    /// Connections waiting to be asked about trusted X11 forwarding, oldest first. Questions are
+    /// asked one at a time and only when no other dialog is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
-    x11_modal: Option<u64>,
-    /// The Settings dialog's modal id: a theme preview belongs to it and ends with it, even
-    /// when another dialog is still open.
-    settings_modal: Option<u64>,
     /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
     key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
@@ -770,18 +798,12 @@ pub struct Root {
     /// The panes of the shown tab that had a header strip when last drawn; a change means their
     /// sizes must be applied again (`layout_view`).
     headed: Vec<PaneId>,
-    /// While a tab is dragged: its id and the strip slot the pointer is over.
-    tab_drop: Option<(u64, usize)>,
-    /// While a tab is dragged over the terminal area: its id and the side of the pane it would dock
-    /// on (`root/tab_menu.rs`, `ui/dock.rs`).
-    dock_drop: Option<(u64, PaneId, tiles::Dir, bool)>,
+    /// While a tab is dragged: either the strip slot or the terminal dock zone the pointer is over
+    /// (`root/tab_menu.rs`, `ui/dock.rs`), never both at once.
+    tab_drag_hover: Option<tab_menu::TabDragHover>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
-    /// The modal id of the Unlock dialog opened for `pending` (one at a time).
-    unlock_modal: Option<u64>,
-    /// The same dialog, typed, so the queue can tell it what is waiting.
-    unlock_dialog: Option<Entity<crate::secrets_ui::UnlockDialog>>,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
     /// The profile was used before this start (settings or bookmarks existed): with an older
@@ -1062,7 +1084,6 @@ impl Root {
             broadcast: Broadcast::default(),
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
-            link_modal: None,
             next_id: 1,
             phase: Phase::Opening,
             initial: None,
@@ -1101,7 +1122,6 @@ impl Root {
             prefer_bookmarks: false,
             panel_loaded: false,
             panel_written_gen: 0,
-            applying_read: None,
             focus_seen: None,
             last_plan: Rc::new(Cell::new(None)),
             remote_extra: 0.0,
@@ -1113,11 +1133,8 @@ impl Root {
             modals: Vec::new(),
             layers_seen: 0,
             next_modal: 1,
-            prev_for_next_modal: None,
-            shortcut_pending: None,
+            shortcut_lookups: std::collections::HashSet::new(),
             x11_asks: std::collections::VecDeque::new(),
-            x11_modal: None,
-            settings_modal: None,
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
@@ -1130,13 +1147,10 @@ impl Root {
             tab_seen: (0, 0),
             tab_reveal: 0,
             headed: Vec::new(),
-            tab_drop: None,
-            dock_drop: None,
+            tab_drag_hover: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
-            unlock_modal: None,
-            unlock_dialog: None,
             temporary: false,
             profile_existed: false,
             update: update.clone(),
@@ -1201,8 +1215,7 @@ impl Root {
                     // Alt-Tab in the middle of a tab drag: the release would go to another
                     // window and the drag would stay, with its ghost and insertion line.
                     cx.stop_active_drag(window);
-                    this.tab_drop = None;
-                    this.dock_drop = None;
+                    this.tab_drag_hover = None;
                     cx.notify();
                 }
             }));
@@ -1429,6 +1442,7 @@ impl Root {
                     Arc::new(o.settings),
                     Arc::new(o.themes),
                     Arc::new(o.profiles),
+                    None,
                     window,
                     cx,
                 );
@@ -1897,9 +1911,7 @@ impl Root {
                     .unwrap_or_else(|| root.profiles.clone());
                 let (settings, themes) = (Arc::new(settings), Arc::new(themes));
                 if full || *settings != *root.settings || *themes != *root.themes {
-                    root.applying_read = Some(generation);
-                    root.apply_settings(settings, themes, profiles, window, cx);
-                    root.applying_read = None;
+                    root.apply_settings(settings, themes, profiles, Some(generation), window, cx);
                 } else {
                     crate::mark_cache::assign_profiles(
                         &mut root.profiles,
@@ -1920,6 +1932,7 @@ impl Root {
         settings: Arc<AppSettings>,
         themes: Arc<Vec<StoreTheme>>,
         profiles: Arc<Vec<Profile>>,
+        read_gen: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1972,7 +1985,7 @@ impl Root {
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
         }
-        self.load_panel(&settings, window, cx);
+        self.load_panel(&settings, read_gen, window, cx);
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
             self.sidebar_pref = v;
             self.apply_sidebar_shown(window, cx);
@@ -3452,13 +3465,11 @@ impl Root {
             return;
         }
         let ctl = self.update.clone();
+        // Capture what had focus before UpdateDialog::new moves focus onto its Later button.
+        let prev = self.take_modal_prev(window, cx);
         let d = cx.new(|cx| crate::update::dialog::UpdateDialog::new(ctl, window, cx));
         self.update_dialog = Some(d.downgrade());
-        self.prev_for_next_modal = window.focused(cx);
-        self.palette_view = None;
-        self.palette_prev = None;
-        self.push_modal(d, window, cx);
-        self.prev_for_next_modal = None;
+        self.push_modal(d, ModalRole::General, prev, window, cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -4139,7 +4150,7 @@ impl Root {
                 }
                 // Queued connects start only when the Unlock dialog opened *for them* succeeded;
                 // an unlock done for another purpose (Settings, the secrets manager) starts nothing.
-                if source.is_some() && source == self.unlock_modal {
+                if source.is_some() && source == self.unlock_queue_modal().map(|(id, _)| id) {
                     self.start_pending(window, cx);
                 }
             }
@@ -4151,9 +4162,25 @@ impl Root {
         cx.notify();
     }
 
-    /// The modal just pushed is the Settings dialog (see `settings_modal`).
-    pub(crate) fn mark_settings_modal(&mut self) {
-        self.settings_modal = self.modals.last().map(|m| m.id);
+    fn shortcut_is_pending(&self, key: &str) -> bool {
+        shortcut_is_pending(
+            &self.shortcut_lookups,
+            self.modals.iter().map(|m| &m.role),
+            key,
+        )
+    }
+
+    fn unlock_queue_modal(&self) -> Option<(u64, Entity<crate::secrets_ui::UnlockDialog>)> {
+        self.modals.iter().find_map(|m| match &m.role {
+            ModalRole::UnlockQueue(d) => Some((m.id, d.clone())),
+            _ => None,
+        })
+    }
+
+    fn set_modal_role(&mut self, id: u64, role: ModalRole) {
+        if let Some(m) = self.modals.iter_mut().find(|m| m.id == id) {
+            m.role = role;
+        }
     }
 
     /// Tell Settings which theme the active tab really uses when that is not the saved one.
@@ -4197,24 +4224,22 @@ impl Root {
         self.quick_editor_closed(id, cx);
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
-        self.link_modal_closed(id, window, cx);
-        if self.x11_modal == Some(id) {
-            self.x11_modal = None;
-        }
-        if self.unlock_modal == Some(id) {
-            self.unlock_modal = None;
-            self.unlock_dialog = None;
-            self.cancel_pending(cx);
+        let closed_role = entry.role.clone();
+        match &closed_role {
+            ModalRole::Link => self.link_modal_closed(window, cx),
+            ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
+            ModalRole::General
+            | ModalRole::Settings
+            | ModalRole::X11Trust
+            | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
             self.intent = Some(Intent::Restore(h));
         }
         drop(entry);
-        let was_settings = self.settings_modal == Some(id);
-        if was_settings {
-            self.settings_modal = None;
-        }
-        if (self.modals.is_empty() || was_settings) && self.preview.is_some() {
+        if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role))
+            && self.preview.is_some()
+        {
             self.set_preview(None, window, cx);
         }
         self.sync_focus(window, cx);
@@ -4295,11 +4320,11 @@ impl Root {
                             this.update(cx, |r, cx| r.remember_x11_host(rec, cx))
                         }),
                     };
-                    let before = self.modals.len();
-                    self.open_dialog(DialogKind::X11Trust(spec), window, cx);
-                    if self.modals.len() > before {
+                    if self
+                        .open_dialog_id(DialogKind::X11Trust(spec), window, cx)
+                        .is_some()
+                    {
                         eprintln!("nekoterm: x11 trust question shown");
-                        self.x11_modal = self.modals.last().map(|m| m.id);
                         break;
                     }
                     // The dialog could not be opened (storage not ready): its request was dropped
@@ -4363,20 +4388,59 @@ impl Root {
         );
     }
 
+    /// Dismiss any open command palette and return the focus handle that should be restored when
+    /// the newly-opened modal closes (never the doomed palette's own focus handle).
+    fn take_modal_prev(&mut self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
+        if self.palette_view.take().is_some() {
+            self.palette_prev.take()
+        } else {
+            self.palette_prev = None;
+            window.focused(cx)
+        }
+    }
+
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.prev_for_next_modal = window.focused(cx);
-        self.palette_view = None;
-        self.palette_prev = None;
-        crate::dialogs::open(self, kind, window, cx);
-        self.prev_for_next_modal = None;
+        let _ = self.open_dialog_id(kind, window, cx);
+    }
+
+    fn open_dialog_id(
+        &mut self,
+        kind: DialogKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if !crate::dialogs::can_open(&kind, self.services_ready()) {
+            return None;
+        }
+        let prev = self.take_modal_prev(window, cx);
+        let before = self.modals.len();
+        crate::dialogs::open(self, kind, prev, window, cx);
+        let pushed = (self.modals.len() > before)
+            .then(|| self.modals.last().map(|m| m.id))
+            .flatten();
         self.sync_focus(window, cx);
         cx.notify();
+        pushed
+    }
+
+    fn open_dialog_with_role(
+        &mut self,
+        kind: DialogKind,
+        role: ModalRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let id = self.open_dialog_id(kind, window, cx)?;
+        self.set_modal_role(id, role);
+        Some(id)
     }
 
     /// Show `dialog` as the topmost modal (called by `dialogs::open`).
     pub(crate) fn push_modal<T>(
         &mut self,
         dialog: Entity<T>,
+        role: ModalRole,
+        prev: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
@@ -4394,9 +4458,9 @@ impl Root {
                 other => this.handle_request(other.clone(), Some(id), window, cx),
             },
         );
-        let prev = self.prev_for_next_modal.take();
         self.modals.push(ModalEntry {
             id,
+            role,
             view: dialog.into(),
             focus,
             prev,
@@ -4424,12 +4488,17 @@ impl Root {
     }
 
     /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
-    pub(crate) fn push_custom_modal(&mut self, view: AnyView, focus: FocusHandle) {
+    pub(crate) fn push_custom_modal(
+        &mut self,
+        view: AnyView,
+        focus: FocusHandle,
+        prev: Option<FocusHandle>,
+    ) {
         let id = self.next_modal;
         self.next_modal += 1;
-        let prev = self.prev_for_next_modal.take();
         self.modals.push(ModalEntry {
             id,
+            role: ModalRole::General,
             view,
             focus,
             prev,
@@ -4492,20 +4561,19 @@ impl Root {
     /// Returns whether the dialog is open afterwards. When it could not be opened the queue is
     /// dropped (offers go back to plain offers), so callers must not mark anything as waiting.
     fn open_unlock(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.unlock_modal.is_some() {
+        if self.unlock_queue_modal().is_some() {
             self.sync_unlock_dialog(window, cx);
             return true;
         }
-        let before = self.modals.len();
-        self.open_dialog(DialogKind::Unlock { reason }, window, cx);
-        if self.modals.len() > before {
-            self.unlock_modal = self.modals.last().map(|m| m.id);
-            self.unlock_dialog = self.modals.last().and_then(|m| {
+        if let Some(id) = self.open_dialog_id(DialogKind::Unlock { reason }, window, cx)
+            && let Some(dialog) = self.modals.iter().find(|m| m.id == id).and_then(|m| {
                 m.view
                     .clone()
                     .downcast::<crate::secrets_ui::UnlockDialog>()
                     .ok()
-            });
+            })
+        {
+            self.set_modal_role(id, ModalRole::UnlockQueue(dialog));
             self.sync_unlock_dialog(window, cx);
             true
         } else {
@@ -4518,10 +4586,12 @@ impl Root {
     /// it, and when nothing waits any more (the offer was dismissed, its tab closed, the vault
     /// locked under it) it closes itself.
     fn sync_unlock_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.unlock_modal else { return };
+        let Some((id, d)) = self.unlock_queue_modal() else {
+            return;
+        };
         if self.pending.is_empty() {
             self.remove_modal(id, window, cx);
-        } else if let Some(d) = &self.unlock_dialog {
+        } else {
             let purposes = self.pending.purposes();
             d.update(cx, |d, cx| d.set_purposes(purposes, cx));
         }
@@ -4539,8 +4609,7 @@ impl Root {
     /// The Unlock dialog opened for the queue succeeded: run what was waiting.
     fn start_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.pending.take_all();
-        if let Some(id) = self.unlock_modal.take() {
-            self.unlock_dialog = None;
+        if let Some((id, _)) = self.unlock_queue_modal() {
             self.remove_modal(id, window, cx);
         }
         for p in items {
@@ -4596,6 +4665,10 @@ impl Root {
             {
                 return self.run_action(action, window, cx);
             }
+            let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
+            if self.shortcut_is_pending(&pending_key) {
+                return;
+            }
             let this = cx.entity();
             let spec = app::ConfirmSpec {
                 title: "Run this keyboard shortcut?".into(),
@@ -4625,7 +4698,12 @@ impl Root {
                     })
                 }),
             };
-            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            self.open_dialog_with_role(
+                DialogKind::Confirm(spec),
+                ModalRole::ShortcutTrust(pending_key),
+                window,
+                cx,
+            );
             return;
         }
         let Some(id) = action.bookmark_id().map(str::to_string) else {
@@ -4648,13 +4726,10 @@ impl Root {
             return;
         };
         let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
-        if let Some((k, modal)) = &self.shortcut_pending
-            && *k == pending_key
-            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
-        {
+        if self.shortcut_is_pending(&pending_key) {
             return;
         }
-        self.shortcut_pending = Some((pending_key.clone(), None));
+        self.shortcut_lookups.insert(pending_key.clone());
         let records = binding_trust::records(&self.settings);
         let lookup_id = id.clone();
         app::bg_in(
@@ -4667,7 +4742,7 @@ impl Root {
                 Some(binding_trust::Trust::of(svc.trust_key(), &r))
             },
             move |root: &mut Root, trust, window, cx| {
-                root.shortcut_pending = None;
+                root.shortcut_lookups.remove(&pending_key);
                 let Some(trust) = trust else {
                     root.toast(
                         ToastLevel::Error,
@@ -4712,8 +4787,12 @@ impl Root {
                         })
                     }),
                 };
-                root.open_dialog(DialogKind::Confirm(spec), window, cx);
-                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
+                root.open_dialog_with_role(
+                    DialogKind::Confirm(spec),
+                    ModalRole::ShortcutTrust(pending_key),
+                    window,
+                    cx,
+                );
             },
         );
     }
@@ -5353,7 +5432,7 @@ impl Root {
         let focus = view.dialog_focus(cx)?;
         let p = self.palette;
         let id = q.id;
-        let frame = crate::ui::modal::modal_frame(&p, title, 640.0, body, None);
+        let frame = crate::ui::modal::modal_frame(&p, window, title, 640.0, body, None);
         let dialog = div()
             .id("pane-question")
             .track_focus(&focus)
@@ -7276,7 +7355,6 @@ impl Render for Root {
                 });
             });
         }
-        crate::ui::modal::set_max_height(f32::from(window.viewport_size().height) * 0.92);
         let modal_open = !self.modals.is_empty();
         // A dialog, the palette or a menu that opened since the last frame drops the tooltips
         // that were showing (their element is now covered, and gpui keeps such a tooltip).
@@ -8246,5 +8324,67 @@ mod tests {
         // Only a replace can be stale this way.
         assert!(!stale_replace(&Dest::NewTab, false));
         assert!(!stale_replace(&Dest::Pane(old), false));
+    }
+
+    #[test]
+    fn concurrent_shortcut_trust_checks_do_not_clobber_each_other() {
+        let mut lookups = std::collections::HashSet::new();
+        let mut modal_roles: Vec<ModalRole> = Vec::new();
+        lookups.insert("ctrl-1 open-a".into());
+        lookups.insert("ctrl-2 open-b".into());
+        assert!(shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-1 open-a"
+        ));
+        assert!(shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-2 open-b"
+        ));
+
+        // Shortcut A finishes lookup and opens its modal: shortcut B remains guarded in flight.
+        lookups.remove("ctrl-1 open-a");
+        modal_roles.push(ModalRole::ShortcutTrust("ctrl-1 open-a".into()));
+        assert!(shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-1 open-a"
+        ));
+        assert!(shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-2 open-b"
+        ));
+
+        // Closing shortcut A's modal unblocks only shortcut A while shortcut B is still pending.
+        modal_roles.clear();
+        assert!(!shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-1 open-a"
+        ));
+        assert!(shortcut_is_pending(
+            &lookups,
+            modal_roles.iter(),
+            "ctrl-2 open-b"
+        ));
+    }
+
+    #[test]
+    fn preview_drops_when_last_modal_or_last_settings_modal_closes() {
+        assert!(should_drop_preview(&ModalRole::General, [].iter()));
+        assert!(!should_drop_preview(
+            &ModalRole::General,
+            [ModalRole::Settings].iter()
+        ));
+        assert!(should_drop_preview(
+            &ModalRole::Settings,
+            [ModalRole::General].iter()
+        ));
+        assert!(!should_drop_preview(
+            &ModalRole::Settings,
+            [ModalRole::Settings].iter()
+        ));
     }
 }

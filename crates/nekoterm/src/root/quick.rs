@@ -403,13 +403,10 @@ impl Root {
             return;
         };
         let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
-        if let Some((k, modal)) = &self.shortcut_pending
-            && *k == pending_key
-            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
-        {
+        if self.shortcut_is_pending(&pending_key) {
             return;
         }
-        self.shortcut_pending = Some((pending_key.clone(), None));
+        self.shortcut_lookups.insert(pending_key.clone());
         let records = binding_trust::records(&self.settings);
         let want = id.clone();
         app::bg_in(
@@ -417,7 +414,7 @@ impl Root {
             cx,
             move || lookup(&svc, &want, None),
             move |root: &mut Root, r, window, cx| {
-                root.shortcut_pending = None;
+                root.shortcut_lookups.remove(&pending_key);
                 let (q, bound) = match r {
                     Ok(v) => v,
                     Err(Lookup::Gone) => return root.quick_command_gone(id, window, cx),
@@ -460,8 +457,12 @@ impl Root {
                         })
                     }),
                 };
-                root.open_dialog(DialogKind::Confirm(spec), window, cx);
-                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
+                root.open_dialog_with_role(
+                    DialogKind::Confirm(spec),
+                    ModalRole::ShortcutTrust(pending_key),
+                    window,
+                    cx,
+                );
             },
         );
     }

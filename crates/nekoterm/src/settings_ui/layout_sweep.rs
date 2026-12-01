@@ -14,7 +14,7 @@
 //! Windows).
 
 use super::*;
-use crate::ui::modal::{backdrop, raw_max_height, set_max_height};
+use crate::ui::modal::backdrop;
 use crate::ui::widgets::{
     probe_counts, probe_epoch, probe_text, reset_probe_numbers, segment, segmented,
 };
@@ -137,7 +137,6 @@ fn sweep_page(
         let dialog = cx.new(|cx| SettingsDialog::new(section, window, cx));
         Host { dialog }
     });
-    set_max_height(win.1 * 0.92);
     cx.simulate_resize(size(px(win.0), px(win.1)));
     redraw(cx);
     let dialog = host.read_with(cx, |h, _| h.dialog.clone());
@@ -358,20 +357,8 @@ fn show_every_look_control(d: &mut SettingsDialog) {
         .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
 }
 
-/// Puts the dialog height limit (a process-wide value) back when the test ends, pass or fail.
-struct RestoreMaxHeight(f32);
-
-impl Drop for RestoreMaxHeight {
-    fn drop(&mut self) {
-        set_max_height(self.0);
-    }
-}
-
-/// One test for both sizes: the dialog's height limit is a process-wide value (`set_max_height`),
-/// so two tests running side by side would change each other's window.
 #[gpui::test]
 fn every_settings_page_is_laid_out_at_the_normal_and_the_smallest_size(cx: &mut TestAppContext) {
-    let _restore = RestoreMaxHeight(raw_max_height());
     let mut problems = Vec::new();
     sweep(cx, NORMAL, &mut problems);
     sweep(cx, SMALLEST, &mut problems);
