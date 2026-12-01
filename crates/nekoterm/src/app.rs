@@ -276,6 +276,14 @@ pub struct X11TrustSpec {
     pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// The danger confirmation before SSH agent forwarding is enabled for a host (`agent_fwd_dialog`).
+#[derive(Clone)]
+pub struct AgentFwdTrustSpec {
+    pub ask: crate::agent_fwd::AskRequest,
+    /// Run when the user chooses "Remember for this host" (remembers the host key).
+    pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -302,6 +310,8 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// SSH agent forwarding for a host key: cancel / skip / allow once / remember.
+    AgentFwdTrust(AgentFwdTrustSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
     Prompt(PromptSpec),
@@ -342,6 +352,8 @@ pub enum AppRequest {
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
     /// The root applies it to its own copy of the list at once and writes the store.
     RevokeX11Host(String),
+    /// Settings: forget a host that was allowed SSH agent forwarding (by host key fingerprint).
+    RevokeAgentFwdHost(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
     ThemesChanged,
@@ -577,6 +589,7 @@ mod tests {
             crate::term_menu::KEY,
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
+            crate::agent_fwd::SETTING_KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }

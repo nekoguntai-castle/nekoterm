@@ -472,7 +472,7 @@ pub fn normalize_pipe_name(s: &str) -> Option<String> {
 /// Accepted ambiguity: because a backslash is not doubled, a value that ends in a backslash
 /// shows it right before the closing quote (`"C:\dir\"`, which reads like an escaped quote),
 /// and a literal `\n` typed by the user looks like an escaped line feed.
-pub(crate) fn quote_untrusted(s: &str, max: usize) -> String {
+pub fn quote_untrusted(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max) + 4);
     out.push('"');
     let mut chars = s.chars();
@@ -563,6 +563,44 @@ pub fn agent_choice_with(
 /// [`agent_choice_with`] for this OS and the real environment.
 pub fn agent_choice(explicit: Option<&Path>) -> Result<Option<AgentChoice>, String> {
     agent_choice_with(explicit, std::env::var_os("SSH_AUTH_SOCK"), cfg!(windows))
+}
+
+/// Sanitised one-line description of an [`AgentEndpoint`] for UI display and logs.
+pub fn sanitize_agent_endpoint(endpoint: &AgentEndpoint) -> String {
+    match endpoint {
+        AgentEndpoint::UnixSocket(p) | AgentEndpoint::NamedPipe(p) => {
+            quote_untrusted(&p.to_string_lossy(), 120)
+        }
+        AgentEndpoint::Pageant => "Pageant".to_string(),
+    }
+}
+
+/// Validate that `path` is a local Windows named pipe (`\\.\pipe\...`) before opening it.
+/// Rejects remote UNC pipe paths (`\\server\pipe\...`) with `PermissionDenied` so callers
+/// cannot authenticate over SMB to an untrusted host.
+#[cfg_attr(not(all(windows, feature = "ssh")), allow(dead_code))]
+pub(crate) fn validated_local_pipe(path: &Path) -> std::io::Result<String> {
+    let raw = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-UTF-8 Windows named pipe path",
+        )
+    })?;
+    normalize_pipe_name(raw).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-local or invalid Windows named pipe path",
+        )
+    })
+}
+
+/// Connect a bidirectional byte stream to the local SSH agent endpoint.
+/// Pageant does not provide a socket or named-pipe stream and returns `Unsupported`.
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_agent_stream(
+    endpoint: &AgentEndpoint,
+) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_agent_stream(endpoint).await
 }
 
 // -------------------------------------------------------------- file security
@@ -1066,5 +1104,21 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains('\x1b') && !e.contains('\n'));
+    }
+
+    #[test]
+    fn local_pipe_validator_rejects_remote_unc_and_accepts_local_pipe() {
+        let err = validated_local_pipe(Path::new(r"\\evil\pipe\openssh-ssh-agent")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err_slash =
+            validated_local_pipe(Path::new("//evil/pipe/openssh-ssh-agent")).unwrap_err();
+        assert_eq!(err_slash.kind(), std::io::ErrorKind::PermissionDenied);
+
+        assert_eq!(
+            validated_local_pipe(Path::new(r"\\.\pipe\openssh-ssh-agent"))
+                .expect("local pipe accepted"),
+            r"\\.\pipe\openssh-ssh-agent"
+        );
     }
 }

@@ -417,6 +417,7 @@ pub(crate) enum ModalRole {
     Settings,
     Link,
     X11Trust,
+    AgentFwdTrust,
     UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
     ShortcutTrust(String),
 }
@@ -806,6 +807,9 @@ pub struct Root {
     /// Connections waiting to be asked about trusted X11 forwarding, oldest first. Questions are
     /// asked one at a time and only when no other dialog is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    /// Connections waiting to be asked about SSH agent forwarding, oldest first.
+    agent_fwd_asks:
+        std::collections::VecDeque<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
     /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
     key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
@@ -1172,6 +1176,7 @@ impl Root {
             next_modal: 1,
             shortcut_lookups: std::collections::HashSet::new(),
             x11_asks: std::collections::VecDeque::new(),
+            agent_fwd_asks: std::collections::VecDeque::new(),
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
@@ -2638,6 +2643,9 @@ impl Root {
                 this.sync_unlock_dialog(window, cx);
             }
             SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
+            SshEvent::AgentFwdAsk(req) => {
+                this.agent_fwd_ask(req.clone(), v.downgrade(), window, cx)
+            }
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
@@ -4350,6 +4358,7 @@ impl Root {
             ),
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
+            AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.revalidate_offers(cx);
@@ -4454,6 +4463,7 @@ impl Root {
             ModalRole::General
             | ModalRole::Settings
             | ModalRole::X11Trust
+            | ModalRole::AgentFwdTrust
             | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
@@ -4467,9 +4477,10 @@ impl Root {
         }
         self.sync_focus(window, cx);
         cx.notify();
-        // Whatever dialog just went, the next waiting X11 question may now be asked.
+        // Whatever dialog just went, the next waiting X11 or agent-forwarding question may now be asked.
         if self.modals.is_empty() {
             self.pump_x11_asks(window, cx);
+            self.pump_agent_fwd_asks(window, cx);
         }
     }
 
@@ -4622,6 +4633,124 @@ impl Root {
         }
     }
 
+    // ------------------------------------------------------ SSH agent forwarding questions
+
+    fn agent_fwd_ask(
+        &mut self,
+        req: crate::agent_fwd::AskRequest,
+        pane: gpui::WeakEntity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_fwd_asks.push_back((req, pane));
+        self.pump_agent_fwd_asks(window, cx);
+    }
+
+    fn pump_agent_fwd_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        loop {
+            let step = {
+                let recs = crate::agent_fwd::records(&self.settings, svc.trust_key());
+                let pending: Vec<crate::agent_fwd::Pending<'_>> = self
+                    .agent_fwd_asks
+                    .iter()
+                    .map(|(a, _)| crate::agent_fwd::Pending {
+                        key: &a.key,
+                        gone: a.reply.is_gone(),
+                    })
+                    .collect();
+                crate::agent_fwd::next_step(
+                    &pending,
+                    &|k| crate::agent_fwd::is_remembered(&recs, k),
+                    !self.modals.is_empty(),
+                )
+            };
+            use crate::agent_fwd::Step;
+            match step {
+                Step::Idle | Step::Wait => break,
+                Step::Drop(i) => {
+                    self.agent_fwd_asks.remove(i);
+                }
+                Step::Remembered(i) => {
+                    if let Some((ask, _)) = self.agent_fwd_asks.remove(i) {
+                        eprintln!("nekoterm: agent forwarding answered from the remembered list");
+                        ask.reply.send(crate::agent_fwd::Answer::Remembered);
+                    }
+                }
+                Step::Show(i) => {
+                    let Some((ask, _)) = self.agent_fwd_asks.remove(i) else {
+                        break;
+                    };
+                    let this = cx.entity();
+                    let rec = crate::agent_fwd::record(svc.trust_key(), &ask.key, &ask.label);
+                    let spec = app::AgentFwdTrustSpec {
+                        ask,
+                        allow: std::rc::Rc::new(move |_window, cx| {
+                            let rec = rec.clone();
+                            this.update(cx, |r, cx| r.remember_agent_fwd_host(rec, cx))
+                        }),
+                    };
+                    if self
+                        .open_dialog_id(DialogKind::AgentFwdTrust(spec), window, cx)
+                        .is_some()
+                    {
+                        eprintln!("nekoterm: agent forwarding trust question shown");
+                        break;
+                    }
+                }
+            }
+        }
+        for (ask, pane) in &self.agent_fwd_asks {
+            if !ask.reply.is_gone() {
+                let _ = pane.update(cx, |v, cx| v.set_agent_fwd_waiting(true, cx));
+            }
+        }
+    }
+
+    fn remember_agent_fwd_host(&mut self, record: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::remember(std::sync::Arc::make_mut(&mut self.settings), &record);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        crate::agent_fwd::remember(st, &record);
+                    })
+                    .ok()
+            },
+            |_, _, _| {},
+        );
+    }
+
+    fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::revoke(std::sync::Arc::make_mut(&mut self.settings), &fingerprint);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        crate::agent_fwd::revoke(st, &fingerprint);
+                    })
+                    .map(|_| ())
+            },
+            |this, r, cx| {
+                if let Some(Err(e)) = r {
+                    this.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "Revoked for now, but it could not be saved ({}). It may come back after a restart.",
+                            app::describe_store_error(&e)
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.open_dialog_id(kind, window, cx);
     }
@@ -6886,6 +7015,7 @@ impl Root {
                     destination,
                     notices,
                     x11: plan.x11,
+                    agent_forwarding: plan.agent_forwarding,
                     files: matches!(dest, Dest::Files(_)),
                     private: false,
                     pending_history: None,

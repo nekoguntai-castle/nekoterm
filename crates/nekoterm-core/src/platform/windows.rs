@@ -97,6 +97,41 @@ pub(super) async fn connect_x11_socket(_path: &Path) -> std::io::Result<Box<dyn 
 }
 
 #[cfg(feature = "ssh")]
+pub(super) async fn connect_agent_stream(
+    endpoint: &super::AgentEndpoint,
+) -> std::io::Result<Box<dyn super::LocalIo>> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    match endpoint {
+        super::AgentEndpoint::NamedPipe(path) => {
+            let local_pipe = super::validated_local_pipe(path)?;
+            let mut attempts = 0u32;
+            loop {
+                match ClientOptions::new().open(&local_pipe) {
+                    Ok(client) => return Ok(Box::new(client)),
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < 200 =>
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        super::AgentEndpoint::Pageant => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Pageant does not provide a stream endpoint for agent forwarding; use OpenSSH ssh-agent or a named pipe",
+        )),
+        super::AgentEndpoint::UnixSocket(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain agent sockets are not supported on Windows",
+        )),
+    }
+}
+
+#[cfg(feature = "ssh")]
 pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }

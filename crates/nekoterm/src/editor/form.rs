@@ -93,6 +93,8 @@ pub struct FormModel {
     pub legacy: bool,
     /// X11 forwarding (off / restricted / trusted).
     pub x11: nekoterm_store::model::X11Mode,
+    /// Forward the local SSH agent to the remote host.
+    pub agent_forwarding: bool,
     pub forwards: Vec<FwdForm>,
     pub term: String,
     // shared by SSH and Local
@@ -249,6 +251,7 @@ impl FormModel {
             keepalive_max: String::new(),
             legacy: false,
             x11: nekoterm_store::model::X11Mode::Off,
+            agent_forwarding: false,
             forwards: Vec::new(),
             term: "xterm-256color".into(),
             start_dir: String::new(),
@@ -333,6 +336,7 @@ impl FormModel {
                 m.keepalive_max = s.keepalive_max.map(|v| v.to_string()).unwrap_or_default();
                 m.legacy = s.legacy_algorithms;
                 m.x11 = s.x11;
+                m.agent_forwarding = s.agent_forwarding;
                 m.forwards = s
                     .forwards
                     .iter()
@@ -617,6 +621,7 @@ impl FormModel {
         s.keepalive_max = self.keepalive_max.trim().parse().ok();
         s.legacy_algorithms = self.legacy;
         s.x11 = self.x11;
+        s.agent_forwarding = self.agent_forwarding;
         s.start_directory = opt(&self.start_dir);
         s.startup_input = opt(&self.startup_input);
         s.env = env;

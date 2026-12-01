@@ -225,6 +225,9 @@ pub struct ConnectOptions {
     /// `XAuthLocation`, parsed for compatibility and otherwise unused: the authority file is read
     /// directly and no `xauth` program is ever started.
     pub xauth_location: Option<PathBuf>,
+    /// SSH agent forwarding (`ForwardAgent`, `ssh -A`): request it on shell sessions when
+    /// explicitly enabled. Default is `false` (off everywhere).
+    pub forward_agent: bool,
     /// Host keys accepted for this session only (a private connection): when set, an accepted
     /// new or changed key is kept here and never written to `known_hosts`; the file is still
     /// read and a key recorded there is verified as usual. Not stored or exported.
@@ -258,6 +261,7 @@ impl Default for ConnectOptions {
             x11_xauthority: None,
             allow_remote_display: false,
             xauth_location: None,
+            forward_agent: false,
             session_trust: None,
         }
     }

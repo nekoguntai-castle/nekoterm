@@ -1319,6 +1319,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.trusted_agent_hosts",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Hosts allowed SSH agent forwarding",
+        "records of host keys the user allowed to receive SSH agent forwarding",
+    )
+    .secret(),
+    row(
         "last_run_version",
         Kind::Text,
         DefaultValue::Unset,

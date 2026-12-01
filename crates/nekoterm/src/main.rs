@@ -16,6 +16,8 @@ mod version_res;
 #[macro_use]
 mod diag_log;
 mod actions;
+mod agent_fwd;
+mod agent_fwd_dialog;
 mod alloc_tuning;
 mod app;
 mod appearance;
