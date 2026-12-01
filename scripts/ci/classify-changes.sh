@@ -87,7 +87,9 @@ while IFS= read -r f || [ -n "$f" ]; do
     | .gitignore | .gitattributes | .editorconfig \
     | .github/* \
     | scripts/windows/* \
+    | scripts/macos/* \
     | scripts/ci/conpty-nupkg.sha256 | scripts/ci/minisign.sha256 \
+    | packaging/macos/* \
     | packaging/windows/README.txt \
     | packaging/windows/licenses/ConPTY-* \
     | packaging/windows/licenses/spdx/* \
