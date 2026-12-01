@@ -240,7 +240,7 @@ impl ConfirmDialog {
 }
 
 impl Render for ConfirmDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div()
             .flex()
@@ -355,6 +355,7 @@ impl Render for ConfirmDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 self.spec.title.clone(),
                 width,
                 body.into_any_element(),
@@ -434,7 +435,7 @@ impl PromptDialog {
 }
 
 impl Render for PromptDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
         let mut body = div()
@@ -482,6 +483,7 @@ impl Render for PromptDialog {
             }))
             .child(modal_frame(
                 &p,
+                window,
                 self.spec.title.clone(),
                 420.0,
                 body.into_any_element(),

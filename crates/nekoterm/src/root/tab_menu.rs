@@ -22,10 +22,38 @@ impl TabMenu {
     }
 }
 
-/// The place the strip last showed, if it is for the tab that was released: a drop that reports
-/// another tab than the one hovered over is ignored (nothing moves).
-fn dropped_place(place: Option<(u64, usize)>, id: u64) -> Option<(u64, usize)> {
-    place.filter(|(d, _)| *d == id)
+/// What a dragged tab is currently hovering over: either a strip insertion slot or a terminal-area
+/// dock zone, never both at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabDragHover {
+    Strip {
+        tab_id: u64,
+        slot: usize,
+    },
+    Dock {
+        tab_id: u64,
+        pane: PaneId,
+        dir: Dir,
+        allowed: bool,
+    },
+}
+
+/// The strip slot hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
+fn strip_drop_slot(hover: Option<TabDragHover>, id: u64) -> Option<usize> {
+    match hover {
+        Some(TabDragHover::Strip { tab_id, slot }) if tab_id == id => Some(slot),
+        _ => None,
+    }
+}
+
+/// The dock zone hovered by `id`, or `None` if nothing or a different tab/zone is hovered.
+fn dock_drop_target(hover: Option<TabDragHover>, id: u64) -> Option<(PaneId, Dir)> {
+    match hover {
+        Some(TabDragHover::Dock {
+            tab_id, pane, dir, ..
+        }) if tab_id == id => Some((pane, dir)),
+        _ => None,
+    }
 }
 
 /// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
@@ -48,16 +76,30 @@ impl Root {
         // The place is only meaningful while a drag is on: a drag that ended elsewhere (outside
         // the strip, Escape) leaves it behind and it is never drawn nor used.
         if !cx.has_active_drag() {
-            self.tab_drop = None;
-            self.dock_drop = None;
+            self.tab_drag_hover = None;
         }
-        let indicator = self.tab_drop.and_then(|(id, slot)| {
-            let from = self.ws.tab_index_by_id(id)?;
-            tab_drag::drop_move(from, slot, self.ws.tabs.len()).map(|_| slot)
-        });
-        let dock = self.dock_drop.map(|(_, pane, dir, ok)| (pane, dir, ok));
+        let indicator = match self.tab_drag_hover {
+            Some(TabDragHover::Strip { tab_id, slot }) => {
+                let from = self.ws.tab_index_by_id(tab_id);
+                from.and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
+                    .map(|_| slot)
+            }
+            _ => None,
+        };
+        let dock = match self.tab_drag_hover {
+            Some(TabDragHover::Dock {
+                pane, dir, allowed, ..
+            }) => Some((pane, dir, allowed)),
+            _ => None,
+        };
         let content = self.measured.get();
-        let (a, b, c, d) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
+        let (a, b_strip, b_dock, c, d) = (
+            cx.entity(),
+            cx.entity(),
+            cx.entity(),
+            cx.entity(),
+            cx.entity(),
+        );
         TabHooks {
             indicator,
             dock,
@@ -65,26 +107,32 @@ impl Root {
             numbers: tab_number::enabled(&self.settings),
             on_hover: Rc::new(move |id, target, window, cx| {
                 a.update(cx, |r, cx| {
-                    let now = match target {
-                        Some(DropTarget::Slot(s)) => Some((id, s)),
-                        _ => None,
-                    };
-                    let dock = match target {
-                        Some(DropTarget::Dock { pane, dir }) => {
-                            let ok = r.dock_allowed(id, pane, dir, window, cx);
-                            Some((id, pane, dir, ok))
+                    let next = match target {
+                        Some(DropTarget::Slot(slot)) => {
+                            Some(TabDragHover::Strip { tab_id: id, slot })
                         }
-                        _ => None,
+                        Some(DropTarget::Dock { pane, dir }) => {
+                            let allowed = r.dock_allowed(id, pane, dir, window, cx);
+                            Some(TabDragHover::Dock {
+                                tab_id: id,
+                                pane,
+                                dir,
+                                allowed,
+                            })
+                        }
+                        None => None,
                     };
-                    if r.tab_drop != now || r.dock_drop != dock {
-                        r.tab_drop = now;
-                        r.dock_drop = dock;
+                    if r.tab_drag_hover != next {
+                        r.tab_drag_hover = next;
                         cx.notify();
                     }
                 })
             }),
-            on_drop: Rc::new(move |id, window, cx| {
-                b.update(cx, |r, cx| r.drop_tab(id, window, cx))
+            on_strip_drop: Rc::new(move |id, window, cx| {
+                b_strip.update(cx, |r, cx| r.drop_on_strip(id, window, cx))
+            }),
+            on_dock_drop: Rc::new(move |id, window, cx| {
+                b_dock.update(cx, |r, cx| r.drop_on_dock(id, window, cx))
             }),
             on_rename: Rc::new(move |id, window, cx| {
                 d.update(cx, |r, cx| {
@@ -101,25 +149,29 @@ impl Root {
         }
     }
 
-    /// A dragged tab was released over the strip (move it to where the line was) or over the
-    /// terminal area (dock it beside the pane the overlay showed).
-    fn drop_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dragged, pane, dir, _)) = self.dock_drop.take() {
-            self.tab_drop = None;
-            if dragged == id {
-                self.dock_tab_onto(id, pane, dir, window, cx);
-            }
+    /// A dragged tab was released over the strip: move it only if the active hover is a strip slot
+    /// for this tab.
+    fn drop_on_strip(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = strip_drop_slot(self.tab_drag_hover.take(), id) else {
             cx.notify();
             return;
-        }
-        let Some((dragged, slot)) = dropped_place(self.tab_drop.take(), id) else {
-            return;
         };
-        if let Some(from) = self.ws.tab_index_by_id(dragged)
+        if let Some(from) = self.ws.tab_index_by_id(id)
             && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
         {
             self.move_tab_to(from, to, window, cx);
         }
+        cx.notify();
+    }
+
+    /// A dragged tab was released over the terminal dock area: dock it only if the active hover is
+    /// a dock target for this tab.
+    fn drop_on_dock(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((pane, dir)) = dock_drop_target(self.tab_drag_hover.take(), id) else {
+            cx.notify();
+            return;
+        };
+        self.dock_tab_onto(id, pane, dir, window, cx);
         cx.notify();
     }
 
@@ -384,9 +436,23 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_for_another_tab_than_the_one_shown_is_ignored() {
-        assert_eq!(dropped_place(Some((7, 2)), 7), Some((7, 2)));
-        assert_eq!(dropped_place(Some((7, 2)), 8), None);
-        assert_eq!(dropped_place(None, 7), None);
+    fn drop_helpers_enforce_zone_and_tab_id() {
+        let pane = PaneId::alloc();
+        let strip = Some(TabDragHover::Strip { tab_id: 7, slot: 2 });
+        let dock = Some(TabDragHover::Dock {
+            tab_id: 7,
+            pane,
+            dir: Dir::Right,
+            allowed: true,
+        });
+        assert_eq!(strip_drop_slot(strip, 7), Some(2));
+        assert_eq!(strip_drop_slot(strip, 8), None);
+        assert_eq!(strip_drop_slot(dock, 7), None);
+        assert_eq!(strip_drop_slot(None, 7), None);
+
+        assert_eq!(dock_drop_target(dock, 7), Some((pane, Dir::Right)));
+        assert_eq!(dock_drop_target(dock, 8), None);
+        assert_eq!(dock_drop_target(strip, 7), None);
+        assert_eq!(dock_drop_target(None, 7), None);
     }
 }

@@ -2976,7 +2976,7 @@ impl Render for SettingsDialog {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(
-                modal_frame(&p, "Settings", 780.0, body, Some(footer))
+                modal_frame(&p, window, "Settings", 780.0, body, Some(footer))
                     .debug_selector(|| "settings-frame".to_string()),
             )
     }

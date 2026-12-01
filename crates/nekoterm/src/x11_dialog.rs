@@ -120,7 +120,7 @@ impl Drop for X11TrustDialog {
 }
 
 impl Render for X11TrustDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let title = crate::ui::display::display_text(&self.spec.ask.title, 80);
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
@@ -198,6 +198,7 @@ impl Render for X11TrustDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "Allow trusted X11 forwarding?",
                 640.0,
                 body.into_any_element(),

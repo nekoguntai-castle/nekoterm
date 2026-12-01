@@ -165,7 +165,7 @@ impl ShellSetupDialog {
 }
 
 impl Render for ShellSetupDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let segs = ShellKind::ALL
             .into_iter()
@@ -258,6 +258,7 @@ impl Render for ShellSetupDialog {
             }))
             .child(modal_frame(
                 &p,
+                window,
                 "Shell integration setup",
                 640.0,
                 body,

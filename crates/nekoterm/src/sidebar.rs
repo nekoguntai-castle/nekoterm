@@ -2411,7 +2411,7 @@ impl GroupDeleteDialog {
 }
 
 impl Render for GroupDeleteDialog {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.palette = p;
         let body =
@@ -2464,7 +2464,14 @@ impl Render for GroupDeleteDialog {
                     cx.stop_propagation();
                 }
             }))
-            .child(modal_frame(&p, "Delete group", 520.0, body, Some(footer)))
+            .child(modal_frame(
+                &p,
+                window,
+                "Delete group",
+                520.0,
+                body,
+                Some(footer),
+            ))
     }
 }
 
@@ -2501,7 +2508,7 @@ impl MoveDialog {
 }
 
 impl Render for MoveDialog {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.palette = p;
         self.select.update(cx, |s, _| s.set_palette(p));
@@ -2543,6 +2550,7 @@ impl Render for MoveDialog {
             }))
             .child(modal_frame(
                 &p,
+                window,
                 self.title.clone(),
                 420.0,
                 body,

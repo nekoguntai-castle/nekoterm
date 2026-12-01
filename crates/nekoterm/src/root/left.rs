@@ -105,6 +105,7 @@ impl Root {
     pub(super) fn load_panel(
         &mut self,
         settings: &AppSettings,
+        read_gen: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -123,7 +124,7 @@ impl Root {
         let current = self
             .panel_loaded
             .then_some((self.panel, self.panel_saved_mode));
-        let read = self.applying_read.unwrap_or(u64::MAX);
+        let read = read_gen.unwrap_or(u64::MAX);
         if let Some((state, saved)) =
             left_panel::on_reload(current, stored, read, self.panel_written_gen)
         {

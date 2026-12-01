@@ -219,7 +219,7 @@ impl PasteDialog {
 }
 
 impl Render for PasteDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div()
             .flex()
@@ -316,6 +316,7 @@ impl Render for PasteDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 crate::ui::display::display_text(&self.spec.title, 120),
                 640.0,
                 body.into_any_element(),

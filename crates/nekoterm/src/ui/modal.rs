@@ -59,39 +59,30 @@ pub fn dialog_key(
     Some(k)
 }
 
-static MAX_HEIGHT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Tallest a dialog may be (the root sets it from the window height on every render; a
-/// percentage `max_h` does not resolve through the dialog entities' own root elements).
-pub fn set_max_height(px_height: f32) {
-    MAX_HEIGHT_BITS.store(px_height.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The value `set_max_height` last stored, 0 when none (the sweep test puts it back).
-#[cfg(test)]
-pub(crate) fn raw_max_height() -> f32 {
-    f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-fn max_height() -> f32 {
-    let v = f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed));
+/// Tallest a dialog may be for a window of height `viewport_height` (a percentage `max_h` does not
+/// resolve through dialog entities' own root elements). Falls back to 560 px if the viewport has
+/// not been laid out yet.
+pub fn max_height_for(viewport_height: f32) -> f32 {
+    let v = viewport_height * 0.92;
     if v >= 100.0 { v } else { 560.0 }
 }
 
 /// The dialog box. `body` fills the middle; `footer` holds the buttons.
 pub fn modal_frame(
     p: &Palette,
+    window: &gpui::Window,
     title: impl Into<SharedString>,
     width: f32,
     body: AnyElement,
     footer: Option<AnyElement>,
 ) -> gpui::Div {
+    let max_h = max_height_for(f32::from(window.viewport_size().height));
     let mut frame = div()
         .flex()
         .flex_col()
         .w(px(width))
         .max_w_full()
-        .max_h(px(max_height()))
+        .max_h(px(max_h))
         .bg(hsla(p.raised))
         .border_1()
         .border_color(hsla(p.border))
@@ -241,6 +232,14 @@ mod tests {
             "Ctrl+Tab is the app's tab switcher"
         );
         assert_eq!(modal_key("a", false, false, false), None);
+    }
+
+    #[test]
+    fn max_height_for_uses_viewport_with_small_fallback() {
+        assert!((max_height_for(1000.0) - 920.0).abs() < 0.01);
+        assert!((max_height_for(600.0) - 552.0).abs() < 0.01);
+        assert_eq!(max_height_for(0.0), 560.0);
+        assert_eq!(max_height_for(50.0), 560.0);
     }
 }
 

@@ -187,6 +187,7 @@ impl Render for ConflictDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "File already exists".to_string(),
                 520.0,
                 body.into_any_element(),

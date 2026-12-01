@@ -64,7 +64,7 @@ impl ShortcutsDialog {
 }
 
 impl Render for ShortcutsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
         // The live keymap, read every time the sheet is drawn.
@@ -167,6 +167,7 @@ impl Render for ShortcutsDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "Keyboard shortcuts",
                 560.0,
                 body.into_any_element(),
@@ -204,7 +205,7 @@ impl AboutDialog {
 }
 
 impl Render for AboutDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div().flex().flex_col().gap(px(6.0));
         for (label, value) in discover::about_rows(&self.info) {
@@ -264,6 +265,7 @@ impl Render for AboutDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "About NekoTerm",
                 460.0,
                 body.into_any_element(),

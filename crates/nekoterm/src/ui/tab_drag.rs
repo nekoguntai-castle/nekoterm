@@ -64,8 +64,10 @@ pub struct TabHooks {
     /// The pointer is over a place a drag could land, or None when it is over none (also called
     /// with None when a drag starts, to forget the last drag's place).
     pub on_hover: HoverFn,
-    /// The tab with this id was dropped on the strip.
-    pub on_drop: DropFn,
+    /// The tab with this id was dropped on the tab strip.
+    pub on_strip_drop: DropFn,
+    /// The tab with this id was dropped on the tiled terminal area to dock as a split.
+    pub on_dock_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
     /// Double click on the tab with this id: rename it.
@@ -149,7 +151,7 @@ pub fn attach_tab(
     let (hover, hover_start, dropped, menu) = (
         hooks.on_hover.clone(),
         hooks.on_hover.clone(),
-        hooks.on_drop.clone(),
+        hooks.on_strip_drop.clone(),
         hooks.on_menu.clone(),
     );
     let mut tab = tab
@@ -195,7 +197,7 @@ pub fn attach_tab(
 
 /// The empty space after the last tab: a drop there lands after it.
 pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
-    let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_drop.clone());
+    let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_strip_drop.clone());
     div()
         .id("tab-drop-end")
         .relative()
@@ -241,7 +243,7 @@ pub fn attach_dock_area(
     p: &Palette,
 ) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
-    let dropped = hooks.on_drop.clone();
+    let dropped = hooks.on_dock_drop.clone();
     let shown = hooks.dock.and_then(|(pane, dir, ok)| {
         let r = panes.iter().find(|(id, _)| *id == pane)?.1;
         Some((dock::zone_rect(r, dir), ok))
