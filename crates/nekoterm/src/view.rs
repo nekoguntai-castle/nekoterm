@@ -4,7 +4,7 @@
 use crate::keys::{Mods, key_to_bytes};
 use crate::mouse::{self, Button, Kind, Report, Wheel};
 use crate::pacer::Pacer;
-use crate::runs::{BgSpan, CellView, Underline, bg_spans, text_segments};
+use crate::runs::{CellView, Underline, bg_spans, text_segments};
 use crate::session::{Connected, LocalSession, SessionEnd};
 use crate::snapshot::{Snapshot, grid_point, selection_cols};
 use crate::stats;
@@ -367,12 +367,28 @@ pub fn status_line(end: &SessionEnd) -> String {
     }
 }
 
+/// Precomputed background quad of a row.
+struct BgQuad {
+    col: usize,
+    cols: usize,
+    color: gpui::Hsla,
+}
+
 /// Cached shaped text of one row, valid while the row's generation is unchanged.
 #[derive(Default)]
 struct RowShape {
     generation: u64,
-    bg: Vec<BgSpan>,
+    bg: Vec<BgQuad>,
     segs: Vec<(usize, ShapedLine)>,
+}
+
+/// Cached shaped glyph under the focused block cursor.
+struct CursorGlyph {
+    row_gen: u64,
+    col: usize,
+    font_size_bits: u32,
+    color: alacritty_terminal::vte::ansi::Rgb,
+    line: ShapedLine,
 }
 
 /// Everything painting keeps between frames.
@@ -380,6 +396,11 @@ struct RowShape {
 struct Frame {
     snap: Snapshot,
     shapes: Vec<RowShape>,
+    gutter: Vec<(usize, bool)>,
+    snap_gen: u64,
+    snap_grid_gen: u64,
+    sel_gen: u64,
+    cursor_glyph: Option<CursorGlyph>,
 }
 
 /// How a local tab starts its shell: builds the spawn spec for a grid size, and optionally
@@ -416,6 +437,14 @@ struct LiveSession {
     shell_flush: Option<gpui::Task<()>>,
     /// The directory last shown for this pane (what `shown_dir` said when the host last heard).
     shell_shown: Option<(WorkingDir, bool)>,
+    /// A background `platform::foreground(pid)` check is running right now.
+    shell_checking: bool,
+    /// Another check was requested while `shell_checking` was true.
+    shell_recheck: bool,
+    /// Repaint pacer shared with the keystroke handler so input resets flooding immediately.
+    pacer: std::rc::Rc<std::cell::RefCell<Pacer>>,
+    /// Output arrived while `!visible`; flushed once on becoming visible.
+    hidden_dirty: bool,
     blink: BlinkPhase,
     blink_task: Option<gpui::Task<()>>,
     /// Output or typing happened: restart the blink timer at the next sync so the cursor stays solid.
@@ -430,6 +459,7 @@ struct LiveSession {
 struct EndedSession {
     terminal: Terminal,
     end: SessionEnd,
+    shell_shown: Option<(WorkingDir, bool)>,
     scroll_acc: f32,
     selecting: SelectGesture,
 }
@@ -527,6 +557,10 @@ pub struct TerminalView {
     pub title: String,
     /// A local shell that Enter can start again after it ended.
     restartable: bool,
+    /// Broadcast typing is active on this window, so `on_key_down` reads `tcgetattr` and emits `ViewEvent::Typed`.
+    broadcast_active: bool,
+    /// Whether this pane is currently on screen (not on a background tab or behind a zoom).
+    visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
     _subs: Vec<gpui::Subscription>,
@@ -562,6 +596,8 @@ impl TerminalView {
             default_title: title.clone(),
             title,
             restartable,
+            broadcast_active: false,
+            visible: true,
             local_launch: None,
             _subs: Vec::new(),
         }
@@ -664,21 +700,112 @@ impl TerminalView {
     }
 
     /// The directory to show for this terminal (window title, tab label), and whether it is a
-    /// path of this machine. For a local shell the OS has a say, and a report cannot outlive the
-    /// program that printed it (`shell_state::shown_dir`). Text for display, never a path to
-    /// act on.
+    /// path of this machine. Returns the cached directory synchronously without blocking the UI
+    /// thread (`check_shell_dir` refreshes it in the background).
     pub fn shown_dir(&self) -> Option<(WorkingDir, bool)> {
-        let t = self.lifecycle.terminal()?;
-        let pid = t.session.local_pid();
-        let os = pid.and_then(nekoterm_core::platform::foreground);
-        let reported = t
-            .shared
-            .shell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cwd
-            .clone();
-        crate::shell_state::shown_dir(pid.is_some(), os.as_ref(), reported.as_ref())
+        match &self.lifecycle {
+            ViewLifecycle::Running(s) => s.shell_shown.clone(),
+            ViewLifecycle::Ended(s) => s.shell_shown.clone(),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
+    /// Refresh `shell_shown` off the UI thread (for local shells via `platform::foreground`) or
+    /// directly from reported CWD (for remote sessions). Emits `ViewEvent::TitleChanged` only
+    /// when the displayed directory actually changed.
+    fn check_shell_dir(&mut self, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(s) = self.lifecycle.running_mut() else {
+            return;
+        };
+        let reported_changed = s.terminal.shared.shell_dirty.swap(false, SeqCst);
+        s.shell_emitted = Some(Instant::now());
+        s.shell_flush = None;
+        let pid = s.terminal.session.local_pid();
+        if let Some(pid) = pid {
+            if s.shell_checking {
+                s.shell_recheck = true;
+                return;
+            }
+            s.shell_checking = true;
+            s.shell_recheck = false;
+            let token = s.token;
+            let shared = s.terminal.shared.clone();
+            cx.spawn(async move |this, cx| {
+                let shown = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let os = nekoterm_core::platform::foreground(pid);
+                        let reported = shared
+                            .shell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cwd
+                            .clone();
+                        crate::shell_state::shown_dir(true, os.as_ref(), reported.as_ref())
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    let Some(s) = v.lifecycle.running_mut() else {
+                        return;
+                    };
+                    if s.token != token {
+                        return;
+                    }
+                    s.shell_checking = false;
+                    let emit = if shown != s.shell_shown {
+                        s.shell_shown = shown;
+                        true
+                    } else {
+                        false
+                    };
+                    let recheck = std::mem::take(&mut s.shell_recheck);
+                    if emit {
+                        cx.emit(ViewEvent::TitleChanged);
+                    }
+                    if recheck {
+                        v.check_shell_dir(cx);
+                    }
+                });
+            })
+            .detach();
+        } else if reported_changed {
+            let reported = s
+                .terminal
+                .shared
+                .shell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cwd
+                .clone();
+            let shown = crate::shell_state::shown_dir(false, None, reported.as_ref());
+            if shown != s.shell_shown {
+                s.shell_shown = shown;
+                cx.emit(ViewEvent::TitleChanged);
+            }
+        }
+    }
+
+    /// Update whether broadcast typing is active on this window.
+    pub fn set_broadcast_active(&mut self, active: bool) {
+        self.broadcast_active = active;
+    }
+
+    /// Update whether this pane is visible on screen; flushes missed output notifications once
+    /// when becoming visible again.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let dirty = self
+            .lifecycle
+            .running_mut()
+            .is_some_and(|s| std::mem::take(&mut s.hidden_dirty));
+        if visible && dirty {
+            self.find_follow_output(cx);
+            cx.notify();
+        }
     }
 
     /// Where a new local shell opened from this pane starts: the OS's word for the directory of
@@ -700,6 +827,9 @@ impl TerminalView {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .jump(&mut term, back);
+        if moved {
+            t.shared.bump_scroll(&term);
+        }
         drop(term);
         if moved {
             cx.notify();
@@ -903,16 +1033,18 @@ impl TerminalView {
         match started {
             Ok((terminal, mut wake_rx)) => {
                 let shared = terminal.shared.clone();
+                let is_local = terminal.session.local_pid().is_some();
+                let pacer = std::rc::Rc::new(std::cell::RefCell::new(Pacer::new()));
+                let task_pacer = pacer.clone();
                 let wake_task = cx.spawn(async move |this, cx| {
-                    let mut pacer = Pacer::new();
                     while wake_rx.next().await.is_some() {
                         // A wake-up after an idle gap repaints at once; one that follows a
                         // recent repaint (or, in a flood, a longer interval) waits it out.
-                        let wait = pacer.delay(Instant::now());
+                        let wait = task_pacer.borrow().delay(Instant::now());
                         if !wait.is_zero() {
                             cx.background_executor().timer(wait).await;
                         }
-                        pacer.painted(
+                        task_pacer.borrow_mut().painted(
                             Instant::now(),
                             shared.bytes.load(std::sync::atomic::Ordering::Relaxed),
                         );
@@ -933,11 +1065,18 @@ impl TerminalView {
                     shell_emitted: None,
                     shell_flush: None,
                     shell_shown: None,
+                    shell_checking: false,
+                    shell_recheck: false,
+                    pacer,
+                    hidden_dirty: false,
                     blink: BlinkPhase::default(),
                     blink_task: None,
                     blink_restart: false,
                     blink_expired: false,
                 }));
+                if is_local {
+                    self.check_shell_dir(cx);
+                }
             }
             Err(e) => self.lifecycle = ViewLifecycle::Failed(e),
         }
@@ -1018,7 +1157,7 @@ impl TerminalView {
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering::SeqCst;
-        let (title_changed, output, bell, shell_check, fresh_notices, exited) = {
+        let (title_changed, output, bell, shell_check, fresh_notices, exited, stream_dirty) = {
             let Some(s) = self.lifecycle.running_mut() else {
                 return;
             };
@@ -1041,6 +1180,7 @@ impl TerminalView {
             let output = t.shared.activity.swap(false, SeqCst);
             let bell = t.shared.bell.swap(false, SeqCst);
             let shell_check = t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some();
+            let stream_dirty = t.shared.stream_dirty.load(SeqCst);
             // One place drains the queue, for every kind of tab; the host decides where it shows.
             let fresh_notices = std::mem::take(
                 &mut *t
@@ -1056,6 +1196,7 @@ impl TerminalView {
                 shell_check,
                 fresh_notices,
                 exited,
+                stream_dirty,
             )
         };
         if let Some(title) = title_changed {
@@ -1078,25 +1219,7 @@ impl TerminalView {
                 .map(|at| SHELL_EMIT_GAP.saturating_sub(now.saturating_duration_since(at)))
                 .filter(|w| !w.is_zero());
             match wait {
-                None => {
-                    let shown = self.shown_dir();
-                    let emit = if let Some(s) = self.lifecycle.running_mut() {
-                        let reported = s.terminal.shared.shell_dirty.swap(false, SeqCst);
-                        s.shell_emitted = Some(now);
-                        s.shell_flush = None;
-                        if reported || shown != s.shell_shown {
-                            s.shell_shown = shown;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if emit {
-                        cx.emit(ViewEvent::TitleChanged);
-                    }
-                }
+                None => self.check_shell_dir(cx),
                 Some(w)
                     if self
                         .lifecycle
@@ -1109,7 +1232,7 @@ impl TerminalView {
                             if let Some(s) = v.lifecycle.running_mut() {
                                 s.shell_flush = None;
                             }
-                            v.on_wake(cx);
+                            v.check_shell_dir(cx);
                         });
                     });
                     if let Some(s) = self.lifecycle.running_mut() {
@@ -1139,14 +1262,26 @@ impl TerminalView {
                 self.lifecycle = ViewLifecycle::Ended(Box::new(EndedSession {
                     terminal: s.terminal,
                     end: end.clone(),
+                    shell_shown: s.shell_shown,
                     scroll_acc: 0.0,
                     selecting: SelectGesture::default(),
                 }));
                 cx.emit(ViewEvent::Ended(end));
             }
         }
-        self.find_follow_output(cx);
-        cx.notify();
+        let decision = wake_notify(self.visible, stream_dirty);
+        if decision.defer_hidden
+            && !exited
+            && let Some(s) = self.lifecycle.running_mut()
+        {
+            s.hidden_dirty = true;
+        }
+        if decision.follow_find {
+            self.find_follow_output(cx);
+        }
+        if decision.notify || exited {
+            cx.notify();
+        }
     }
 
     /// Start the shell again in this tab (local tabs whose shell ended).
@@ -1183,7 +1318,7 @@ impl TerminalView {
     fn mode(&self) -> TermMode {
         self.lifecycle
             .terminal()
-            .map_or(TermMode::NONE, |t| *t.term.lock().mode())
+            .map_or(TermMode::NONE, Terminal::mode)
     }
 
     fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -1193,6 +1328,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
+            t.shared.bump_scroll(&term);
             cx.notify();
         }
     }
@@ -1203,12 +1339,16 @@ impl TerminalView {
         {
             return;
         }
-        let hidden = self.input_echo_off();
-        self.send_text(text, cx);
-        cx.emit(ViewEvent::Typed(Typed::Text {
-            text: text.to_string(),
-            hidden,
-        }));
+        if self.broadcast_active {
+            let hidden = self.input_echo_off();
+            self.send_text(text, cx);
+            cx.emit(ViewEvent::Typed(Typed::Text {
+                text: text.to_string(),
+                hidden,
+            }));
+        } else {
+            self.send_text(text, cx);
+        }
     }
 
     /// Is what is typed here right now hidden (a no-echo password, a password prompt)?
@@ -1226,17 +1366,46 @@ impl TerminalView {
             .is_some_and(|t| t.input_echo_off_now())
     }
 
+    /// Clear scrollback offset and selection under a single lock, if either is active.
+    fn clear_scroll_and_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
+        if self.frame.snap.display_offset == 0
+            && self.frame.snap.selection.is_none()
+            && !t
+                .shared
+                .scrolled_back
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && !t
+                .shared
+                .has_selection
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut term = t.term.lock();
+        let mut changed = false;
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            t.shared.bump_scroll(&term);
+            changed = true;
+        }
+        if term.selection.take().is_some() {
+            t.shared.bump_selection(&term);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// Write typed text to the session (no keyboard-owner check: the caller decided).
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.lifecycle.running() {
             s.terminal.type_input(text.as_bytes());
         }
-        self.scroll_to_bottom(cx);
-        if let Some(t) = self.lifecycle.terminal()
-            && t.term.lock().selection.take().is_some()
-        {
-            cx.notify();
-        }
+        self.clear_scroll_and_selection(cx);
     }
 
     /// Encode a key with THIS terminal's modes and send it. False when the key sends nothing.
@@ -1262,14 +1431,7 @@ impl TerminalView {
             return false;
         };
         t.type_input(&bytes);
-        let mut term = t.term.lock();
-        if term.grid().display_offset() != 0 {
-            term.scroll_display(Scroll::Bottom);
-            cx.notify();
-        }
-        if term.selection.take().is_some() {
-            cx.notify();
-        }
+        self.clear_scroll_and_selection(cx);
         true
     }
 
@@ -1328,12 +1490,13 @@ impl TerminalView {
         if self.find_has_focus(w, cx) {
             return;
         }
-        if let Some(s) = self.lifecycle.running_mut()
-            && (s.blink_task.is_some() || s.blink_expired)
-        {
-            // Solid cursor right after a key press; the next paint restarts the period.
-            s.blink.reset();
-            s.blink_restart = true;
+        if let Some(s) = self.lifecycle.running_mut() {
+            if s.blink_task.is_some() || s.blink_expired {
+                // Solid cursor right after a key press; the next paint restarts the period.
+                s.blink.reset();
+                s.blink_restart = true;
+            }
+            s.pacer.borrow_mut().on_input();
         }
         let ks = &ev.keystroke;
         let m = Self::mods(ks);
@@ -1362,20 +1525,26 @@ impl TerminalView {
                 _ => None,
             };
             if let (Some(s), Some(t)) = (page, self.lifecycle.terminal()) {
-                t.term.lock().scroll_display(s);
+                let mut term = t.term.lock();
+                term.scroll_display(s);
+                t.shared.bump_scroll(&term);
                 cx.notify();
                 return;
             }
         }
-        // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
-        let hidden = self.input_echo_off();
-        if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
-            cx.emit(ViewEvent::Typed(Typed::Key {
-                key: ks.key.clone(),
-                key_char: ks.key_char.clone(),
-                mods: m,
-                hidden,
-            }));
+        if self.broadcast_active {
+            // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
+            let hidden = self.input_echo_off();
+            if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
+                cx.emit(ViewEvent::Typed(Typed::Key {
+                    key: ks.key.clone(),
+                    key_char: ks.key_char.clone(),
+                    mods: m,
+                    hidden,
+                }));
+                cx.stop_propagation();
+            }
+        } else if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
             cx.stop_propagation();
         }
     }
@@ -1416,6 +1585,7 @@ impl TerminalView {
         );
         sel.update(GridPoint::new(bottom, last), Side::Right);
         term.selection = Some(sel);
+        t.shared.bump_selection(&term);
         cx.notify();
     }
 
@@ -1423,7 +1593,9 @@ impl TerminalView {
         let Some(t) = self.lifecycle.terminal() else {
             return;
         };
-        t.term.lock().selection = None;
+        let mut term = t.term.lock();
+        term.selection = None;
+        t.shared.bump_selection(&term);
         cx.notify();
     }
 
@@ -1504,7 +1676,7 @@ impl TerminalView {
             return false;
         };
         let (col, row, _) = l.cell_at(pos);
-        let mode = *s.terminal.term.lock().mode();
+        let mode = s.terminal.mode();
         let r = Report {
             kind,
             col,
@@ -1558,7 +1730,9 @@ impl TerminalView {
             }
             Wheel::Scrollback => {
                 if let Some(t) = self.lifecycle.terminal() {
-                    t.term.lock().scroll_display(Scroll::Delta(n as i32));
+                    let mut term = t.term.lock();
+                    term.scroll_display(Scroll::Delta(n as i32));
+                    t.shared.bump_scroll(&term);
                     cx.notify();
                 }
             }
@@ -1612,6 +1786,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         term.selection = Some(Selection::new(ty, p, side));
+        t.shared.bump_selection(&term);
         drop(term);
         if let Some(sel) = self.lifecycle.selecting_mut() {
             sel.press();
@@ -1652,6 +1827,7 @@ impl TerminalView {
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         if let Some(sel) = term.selection.as_mut() {
             sel.update(p, side);
+            t.shared.bump_selection(&term);
             cx.notify();
         }
     }
@@ -1687,6 +1863,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             term.selection = None;
+            t.shared.bump_selection(&term);
             cx.notify();
             return;
         }
@@ -1965,7 +2142,6 @@ impl Render for TerminalView {
             .overflow_hidden()
             .relative()
             .size_full()
-            .bg(bg)
             .track_focus(&self.focus)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2004,6 +2180,36 @@ impl Render for TerminalView {
 // Painting
 // ---------------------------------------------------------------------------
 
+/// What `TerminalView::on_wake` should do for the current visibility and stream state.
+/// When hidden, grid repaints and find rescans are deferred until visible again, except when
+/// `stream_dirty` is set so `StreamView`'s `cx.observe` still processes login/session state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WakeNotify {
+    notify: bool,
+    follow_find: bool,
+    defer_hidden: bool,
+}
+
+fn wake_notify(visible: bool, stream_dirty: bool) -> WakeNotify {
+    if visible {
+        WakeNotify {
+            notify: true,
+            follow_find: true,
+            defer_hidden: false,
+        }
+    } else {
+        WakeNotify {
+            notify: stream_dirty,
+            follow_find: false,
+            defer_hidden: true,
+        }
+    }
+}
+
+fn can_coalesce_narrow(seg: &crate::runs::Segment) -> bool {
+    seg.glyph_cols == 1 && !seg.natural && seg.text.is_ascii()
+}
+
 /// Shape the text of one row (and its background spans) for painting.
 fn shape_row(
     ts: &gpui::WindowTextSystem,
@@ -2014,7 +2220,23 @@ fn shape_row(
     row: &crate::snapshot::RowView,
 ) -> RowShape {
     let font_size = px(font_size);
-    let mut segs = Vec::new();
+    let mut segs: Vec<(usize, ShapedLine)> = Vec::new();
+    let mut pending_col = 0usize;
+    let mut pending_next_col = 0usize;
+    let mut pending_text = String::new();
+    let mut pending_runs: Vec<TextRun> = Vec::new();
+
+    let flush_pending = |segs: &mut Vec<(usize, ShapedLine)>,
+                         col: usize,
+                         text: &mut String,
+                         runs: &mut Vec<TextRun>| {
+        if !text.is_empty() {
+            let t = std::mem::take(text);
+            let r = std::mem::take(runs);
+            segs.push((col, ts.shape_line(t.into(), font_size, &r, Some(cw))));
+        }
+    };
+
     for seg in text_segments(&row.cells, &row.zw) {
         let mut f = font.clone();
         if seg.style.bold {
@@ -2041,15 +2263,41 @@ fn shape_row(
             underline,
             strikethrough,
         };
-        let force = (!seg.natural).then(|| cw * f32::from(seg.glyph_cols));
-        segs.push((
-            seg.col,
-            ts.shape_line(seg.text.into(), font_size, &[run], force),
-        ));
+        if can_coalesce_narrow(&seg) {
+            let cols = seg.text.len();
+            if !pending_text.is_empty() && seg.col == pending_next_col {
+                pending_text.push_str(&seg.text);
+                pending_runs.push(run);
+                pending_next_col += cols;
+            } else {
+                flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
+                pending_col = seg.col;
+                pending_next_col = seg.col + cols;
+                pending_text = seg.text;
+                pending_runs.push(run);
+            }
+        } else {
+            flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
+            let force = (!seg.natural).then(|| cw * f32::from(seg.glyph_cols));
+            segs.push((
+                seg.col,
+                ts.shape_line(seg.text.into(), font_size, &[run], force),
+            ));
+        }
     }
+    flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
+
+    let bg = bg_spans(&row.cells, theme.background)
+        .into_iter()
+        .map(|s| BgQuad {
+            col: s.col,
+            cols: s.cols,
+            color: hsla(s.color),
+        })
+        .collect();
     RowShape {
         generation: row.generation,
-        bg: bg_spans(&row.cells, theme.background),
+        bg,
         segs,
     }
 }
@@ -2067,6 +2315,7 @@ fn paint_grid(
     window: &mut Window,
     cx: &mut App,
 ) {
+    use std::sync::atomic::Ordering;
     stats::note_paint();
     let (bg_alpha, bg_image) = {
         let s = &view.read(cx).settings;
@@ -2107,9 +2356,10 @@ fn paint_grid(
             blink_on,
         )
     });
-    window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
+    let theme_bg = hsla(theme.background);
+    window.paint_quad(fill(bounds, with_alpha(theme_bg, bg_alpha)));
     if let Some(img) = &bg_image {
-        crate::bg_image::paint(window, bounds, img, hsla(theme.background));
+        crate::bg_image::paint(window, bounds, img, theme_bg);
     }
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);
@@ -2121,26 +2371,58 @@ fn paint_grid(
     }
 
     // Copy what changed out of the emulator, then draw without the lock.
-    let gutter: Vec<(usize, bool)>;
-    let marks: Vec<(usize, std::ops::RangeInclusive<usize>, bool)>;
+    let cur_content_gen = shared.content_gen.load(Ordering::Acquire);
+    let cur_sel_gen = shared.selection_gen.load(Ordering::Acquire);
+    let (expected_cols, expected_rows) = shared.size();
+    if frame.snap_gen == cur_content_gen
+        && frame.snap.cols == expected_cols
+        && frame.snap.rows.len() == expected_rows
     {
-        let mut t = term.lock();
-        let (cols, rows) = {
-            use alacritty_terminal::grid::Dimensions;
-            (t.columns(), t.screen_lines())
+        if frame.sel_gen != cur_sel_gen {
+            let t = term.lock();
+            frame.snap.sync_selection(&t);
+            frame.sel_gen = shared.selection_gen.load(Ordering::Acquire);
+        }
+    } else {
+        let (meta, rows, refreshed) = {
+            let mut t = term.lock();
+            let (cols, rows) = {
+                use alacritty_terminal::grid::Dimensions;
+                (t.columns(), t.screen_lines())
+            };
+            let locked_content_gen = shared.content_gen.load(Ordering::Acquire);
+            let locked_grid_gen = shared.grid_gen.load(Ordering::Acquire);
+            let locked_sel_gen = shared.selection_gen.load(Ordering::Acquire);
+            let pure_scroll = frame.snap_gen != 0 && locked_grid_gen == frame.snap_grid_gen;
+            let refreshed = frame
+                .snap
+                .update_incremental(&mut t, &theme, cols, rows, pure_scroll);
+            frame.snap_gen = locked_content_gen;
+            frame.snap_grid_gen = locked_grid_gen;
+            frame.sel_gen = locked_sel_gen;
+            (crate::shell_state::GridMeta::from_term(&t), rows, refreshed)
         };
-        frame.snap.update(&mut t, &theme, cols, rows);
-        let first_row = crate::find::stable_row(
-            &t,
-            alacritty_terminal::index::Line(-(t.grid().display_offset() as i32)),
-        );
-        marks = view.read(cx).find_marks(first_row, rows, cols);
-        gutter = shared
+        if refreshed.scroll_delta != 0 && frame.shapes.len() == rows {
+            if refreshed.scroll_delta > 0 {
+                frame.shapes.rotate_left(refreshed.scroll_delta as usize);
+            } else {
+                frame
+                    .shapes
+                    .rotate_right((-refreshed.scroll_delta) as usize);
+            }
+        }
+        frame.gutter = shared
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .gutter(&t);
+            .gutter_for(meta);
     }
+
+    let marks = view.read(cx).find_marks(
+        frame.snap.first_stable_row,
+        frame.snap.rows.len(),
+        frame.snap.cols,
+    );
     let ts = window.text_system().clone();
     let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
     frame
@@ -2152,6 +2434,12 @@ fn paint_grid(
         }
     }
 
+    let sel_color = hsla(theme.selection);
+    let mark_cur_fill = with_alpha(hsla(theme.ansi[11]), 0.6);
+    let mark_cur_outline = hsla(theme.foreground);
+    let mark_fill = with_alpha(hsla(theme.ansi[3]), 0.35);
+    let mut mark_idx = 0usize;
+
     for (r, (row, shape)) in frame.snap.rows.iter().zip(&frame.shapes).enumerate() {
         let y = origin.y + lh * r as f32;
         for span in &shape.bg {
@@ -2159,23 +2447,24 @@ fn paint_grid(
                 point(origin.x + cw * span.col as f32, y),
                 size(cw * span.cols as f32, lh),
             );
-            window.paint_quad(fill(b, hsla(span.color)));
+            window.paint_quad(fill(b, span.color));
         }
-        for (_, cols, current) in marks.iter().filter(|m| m.0 == r) {
+        while mark_idx < marks.len() && marks[mark_idx].0 < r {
+            mark_idx += 1;
+        }
+        while mark_idx < marks.len() && marks[mark_idx].0 == r {
+            let (_, ref cols, current) = marks[mark_idx];
             let b = Bounds::new(
                 point(origin.x + cw * *cols.start() as f32, y),
                 size(cw * (cols.end() - cols.start() + 1) as f32, lh),
             );
-            if *current {
-                window.paint_quad(fill(b, with_alpha(hsla(theme.ansi[11]), 0.6)));
-                window.paint_quad(outline(
-                    b,
-                    hsla(theme.foreground),
-                    gpui::BorderStyle::default(),
-                ));
+            if current {
+                window.paint_quad(fill(b, mark_cur_fill));
+                window.paint_quad(outline(b, mark_cur_outline, gpui::BorderStyle::default()));
             } else {
-                window.paint_quad(fill(b, with_alpha(hsla(theme.ansi[3]), 0.35)));
+                window.paint_quad(fill(b, mark_fill));
             }
+            mark_idx += 1;
         }
         if let Some(sel) = &frame.snap.selection
             && let Some(cols) = selection_cols(sel, r, frame.snap.display_offset, &row.cells)
@@ -2184,7 +2473,7 @@ fn paint_grid(
                 point(origin.x + cw * *cols.start() as f32, y),
                 size(cw * (cols.end() - cols.start() + 1) as f32, lh),
             );
-            window.paint_quad(fill(b, hsla(theme.selection)));
+            window.paint_quad(fill(b, sel_color));
         }
         for (col, line) in &shape.segs {
             let _ = line.paint(point(origin.x + cw * *col as f32, y), lh, window, cx);
@@ -2192,18 +2481,21 @@ fn paint_grid(
     }
 
     // A thin mark in the left margin at each prompt line; red when the command failed.
-    for (row, failed) in gutter {
-        let color = if failed {
-            theme.indexed(9)
-        } else {
-            theme.foreground
-        };
-        let alpha = if failed { 0.95 } else { 0.4 };
+    let gutter_failed_color = with_alpha(hsla(theme.indexed(9)), 0.95);
+    let gutter_ok_color = with_alpha(hsla(theme.foreground), 0.4);
+    for &(row, failed) in &frame.gutter {
         let b = Bounds::new(
             point(bounds.origin.x, origin.y + lh * row as f32 + px(1.0)),
             size(px(2.0), (lh - px(2.0)).max(px(1.0))),
         );
-        window.paint_quad(fill(b, with_alpha(hsla(color), alpha)));
+        window.paint_quad(fill(
+            b,
+            if failed {
+                gutter_failed_color
+            } else {
+                gutter_ok_color
+            },
+        ));
     }
 
     let cursor_shown = !blinking || blink_on;
@@ -2220,25 +2512,44 @@ fn paint_grid(
                     && let Some(cell) = row.cells.get(c.col)
                     && !(cell.ch == ' ' && cell.zw_len == 0)
                 {
-                    let mut f = font.clone();
-                    if cell.style.bold {
-                        f.weight = FontWeight::BOLD;
+                    let cursor_text_rgb = theme.cursor_text.unwrap_or(theme.background);
+                    let font_size_bits = font_size.to_bits();
+                    let hit = frame.cursor_glyph.as_ref().is_some_and(|cg| {
+                        cg.row_gen == row.generation
+                            && cg.col == c.col
+                            && cg.font_size_bits == font_size_bits
+                            && cg.color == cursor_text_rgb
+                    });
+                    if !hit {
+                        let mut f = font.clone();
+                        if cell.style.bold {
+                            f.weight = FontWeight::BOLD;
+                        }
+                        if cell.style.italic {
+                            f.style = FontStyle::Italic;
+                        }
+                        let text = cell_text(cell, &row.zw);
+                        let run = TextRun {
+                            len: text.len(),
+                            font: f,
+                            color: hsla(cursor_text_rgb),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let force = (cell.zw_len == 0).then(|| cw * f32::from(cell.width.max(1)));
+                        let line = ts.shape_line(text.into(), px(font_size), &[run], force);
+                        frame.cursor_glyph = Some(CursorGlyph {
+                            row_gen: row.generation,
+                            col: c.col,
+                            font_size_bits,
+                            color: cursor_text_rgb,
+                            line,
+                        });
                     }
-                    if cell.style.italic {
-                        f.style = FontStyle::Italic;
+                    if let Some(cg) = &frame.cursor_glyph {
+                        let _ = cg.line.paint(point(x, y), lh, window, cx);
                     }
-                    let text = cell_text(cell, &row.zw);
-                    let run = TextRun {
-                        len: text.len(),
-                        font: f,
-                        color: hsla(theme.cursor_text.unwrap_or(theme.background)),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let force = (cell.zw_len == 0).then(|| cw * f32::from(cell.width.max(1)));
-                    let line = ts.shape_line(text.into(), px(font_size), &[run], force);
-                    let _ = line.paint(point(x, y), lh, window, cx);
                 }
             }
             (CursorShape::Block | CursorShape::HollowBlock, false)
@@ -2582,5 +2893,83 @@ mod tests {
         assert_eq!(display_cols("\u{65e5}\u{672c}"), 4);
         assert_eq!(display_cols("e\u{301}"), 1);
         assert_eq!(utf16_len("a\u{1f600}"), 3);
+    }
+
+    #[test]
+    fn hidden_wake_notifies_only_when_stream_dirty() {
+        assert_eq!(
+            wake_notify(true, false),
+            WakeNotify {
+                notify: true,
+                follow_find: true,
+                defer_hidden: false,
+            }
+        );
+        assert_eq!(
+            wake_notify(false, false),
+            WakeNotify {
+                notify: false,
+                follow_find: false,
+                defer_hidden: true,
+            }
+        );
+        assert_eq!(
+            wake_notify(false, true),
+            WakeNotify {
+                notify: true,
+                follow_find: false,
+                defer_hidden: true,
+            }
+        );
+    }
+
+    #[test]
+    fn coalescing_requires_narrow_non_natural_ascii() {
+        use crate::runs::{Segment, TextStyle, Underline};
+        use alacritty_terminal::vte::ansi::Rgb;
+        let style = TextStyle {
+            fg: Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            bold: false,
+            italic: false,
+            underline: Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let ascii = Segment {
+            col: 0,
+            glyph_cols: 1,
+            text: "abc".into(),
+            style,
+            natural: false,
+        };
+        let utf8 = Segment {
+            col: 3,
+            glyph_cols: 1,
+            text: "café".into(),
+            style,
+            natural: false,
+        };
+        let wide = Segment {
+            col: 7,
+            glyph_cols: 2,
+            text: "日".into(),
+            style,
+            natural: false,
+        };
+        let nat = Segment {
+            col: 9,
+            glyph_cols: 1,
+            text: "e\u{301}".into(),
+            style,
+            natural: true,
+        };
+        assert!(can_coalesce_narrow(&ascii));
+        assert!(!can_coalesce_narrow(&utf8));
+        assert!(!can_coalesce_narrow(&wide));
+        assert!(!can_coalesce_narrow(&nat));
     }
 }

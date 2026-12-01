@@ -11,8 +11,8 @@
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
-use alacritty_terminal::term::Term;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::{Term, TermMode};
 
 /// The most matches kept. A search that finds more says so ("10000+") and still works over the
 /// first ones; it never grows without bound on a pattern like `.`.
@@ -88,6 +88,14 @@ pub struct Finder {
     /// The query or options changed since the list was made: the next search picks a fresh
     /// current match instead of keeping the old one.
     fresh: bool,
+    /// Cached compiled `RegexSearch` for `(query, opts)` so output refreshes don't recompile.
+    compiled: Option<(String, FindOptions, RegexSearch)>,
+    /// Grid metadata from the last completed scan, for incremental tail refreshes.
+    last_epoch: u64,
+    last_cols: usize,
+    last_screen_lines: usize,
+    last_alt_screen: bool,
+    last_scrolled: Option<i64>,
     /// A search that is still going (see [`Scan`]); the list above is the one before it.
     scan: Option<Scan>,
     scan_prev: Option<Span>,
@@ -165,6 +173,52 @@ impl Finder {
         while !self.advance(term, std::time::Duration::MAX) {}
     }
 
+    /// Compile and cache the regex for the current query and options (safe to call without
+    /// holding the terminal lock).
+    pub fn prepare(&mut self) {
+        if self.query.is_empty() {
+            self.compiled = None;
+            self.error = None;
+            return;
+        }
+        if self
+            .compiled
+            .as_ref()
+            .is_some_and(|(q, o, _)| q == &self.query && *o == self.opts)
+        {
+            self.error = None;
+            return;
+        }
+        // If an earlier scan for the same (query, opts) owns the compiled regex, take it back.
+        if let Some(mut old_scan) = self.scan.take()
+            && old_scan.key.as_ref() == Some(&(self.query.clone(), self.opts))
+            && let Some(r) = old_scan.regex.take()
+        {
+            self.compiled = Some((self.query.clone(), self.opts, r));
+            self.error = None;
+            return;
+        }
+        match RegexSearch::new(&pattern(&self.query, self.opts)) {
+            Ok(r) => {
+                self.compiled = Some((self.query.clone(), self.opts, r));
+                self.error = None;
+            }
+            Err(why) => {
+                self.compiled = None;
+                self.matches.clear();
+                self.current = None;
+                self.truncated = false;
+                self.last_scrolled = None;
+                self.error = Some(short_reason(&*why));
+            }
+        }
+    }
+
+    /// Force the next search to rescan the whole grid (after a resize or session replacement).
+    pub fn invalidate_incremental(&mut self) {
+        self.last_scrolled = None;
+    }
+
     /// Start a search. A new query (or new options) picks the match nearest above `anchor` (the
     /// bottom of what is shown; the first match when none is above), because what people look for
     /// is usually recent; a search of the same query (output arrived, a resize) keeps the current
@@ -174,20 +228,29 @@ impl Finder {
         self.scan_prev = self.current();
         self.scan_fresh = std::mem::take(&mut self.fresh);
         self.scan_anchor = Some(anchor);
-        self.stopped_at = None;
-        match Scan::new(&self.query, self.opts) {
-            Ok(s) => {
-                self.error = None;
-                self.scan = Some(s);
-            }
-            Err(why) => {
-                self.scan = None;
-                self.matches.clear();
-                self.current = None;
-                self.truncated = false;
-                self.error = Some(why);
-            }
+        let was_stopped = self.stopped_at.take().is_some();
+        self.prepare();
+        if self.error.is_some() {
+            self.scan = None;
+            return;
         }
+        let regex = self.compiled.take();
+        let incremental =
+            (!self.scan_fresh && !self.truncated && !was_stopped && self.error.is_none())
+                .then_some(self.last_scrolled)
+                .flatten()
+                .map(|s| {
+                    (
+                        self.last_epoch,
+                        self.last_cols,
+                        self.last_screen_lines,
+                        self.last_alt_screen,
+                        s,
+                    )
+                });
+        let mut s = Scan::from_compiled(regex);
+        s.incremental = incremental;
+        self.scan = Some(s);
     }
 
     /// Work on the search for at most `budget` (the caller holds the terminal's lock only for the
@@ -196,38 +259,121 @@ impl Finder {
         let Some(scan) = self.scan.as_mut() else {
             return true;
         };
+        if scan.started_at_scrolled.is_none() {
+            let base = i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX);
+            let epoch = term.grid().epoch();
+            let cols = term.columns();
+            let screen_lines = term.screen_lines();
+            let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+            scan.started_at_scrolled = Some(base);
+            scan.epoch = epoch;
+            scan.cols = cols;
+            scan.screen_lines = screen_lines;
+            scan.alt_screen = alt_screen;
+            if let Some((prev_epoch, prev_cols, prev_rows, prev_alt, prev_scrolled)) =
+                scan.incremental.take()
+                && epoch == prev_epoch
+                && cols == prev_cols
+                && screen_lines == prev_rows
+                && alt_screen == prev_alt
+                && base >= prev_scrolled
+            {
+                let top = base.saturating_add(i64::from(term.topmost_line().0));
+                let bottom = base.saturating_add(i64::from(term.bottommost_line().0));
+                let mut from = prev_scrolled.max(top).min(bottom.saturating_add(1));
+                let last_col = term.last_column();
+                let mut backed = 0;
+                while from > top
+                    && backed < MAX_WRAP_EXTEND
+                    && term.grid()[Line((from - 1 - base) as i32)][last_col]
+                        .flags
+                        .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
+                {
+                    from -= 1;
+                    backed += 1;
+                }
+                if from > top && backed < MAX_WRAP_EXTEND {
+                    let lo = self.matches.partition_point(|m| m.start.row < top);
+                    let hi = lo + self.matches[lo..].partition_point(|m| m.end.row < from);
+                    scan.prefix_keep = Some((lo, hi));
+                    scan.next_row = from;
+                    scan.existing_matches = hi.saturating_sub(lo);
+                }
+            }
+        } else if scan.prefix_keep.is_some()
+            && (term.grid().epoch() != scan.epoch
+                || term.columns() != scan.cols
+                || term.screen_lines() != scan.screen_lines
+                || term.mode().contains(TermMode::ALT_SCREEN) != scan.alt_screen
+                || i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX)
+                    < scan.started_at_scrolled.unwrap_or(0))
+        {
+            // Grid reset, resized, or switched screens mid-scan: fall back to a clean full scan.
+            scan.prefix_keep = None;
+            scan.existing_matches = 0;
+            scan.spans.clear();
+            scan.next_row = i64::MIN;
+            scan.steps = 0;
+            scan.truncated = false;
+            scan.stopped_at = None;
+            scan.epoch = term.grid().epoch();
+            scan.cols = term.columns();
+            scan.screen_lines = term.screen_lines();
+            scan.alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+            scan.started_at_scrolled =
+                Some(i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX));
+        }
         if !scan.step(term, budget) {
             return false;
         }
-        let Some(scan) = self.scan.take() else {
+        let Some(mut scan) = self.scan.take() else {
             return true;
         };
+        if let (Some((q, o)), Some(r)) = (scan.key.take(), scan.regex.take())
+            && q == self.query
+            && o == self.opts
+        {
+            self.compiled = Some((q, o, r));
+        }
         if scan.empty {
             self.matches.clear();
             self.current = None;
             self.truncated = false;
+            self.last_scrolled = None;
             self.error = Some("The pattern matches empty text".to_string());
             return true;
         }
-        self.matches = scan.spans;
+        if let Some((lo, hi)) = scan.prefix_keep {
+            self.matches.drain(hi..);
+            self.matches.drain(..lo);
+            let cur_top = stable_row(term, term.topmost_line());
+            let drop_scrolled = self.matches.partition_point(|m| m.start.row < cur_top);
+            if drop_scrolled > 0 {
+                self.matches.drain(..drop_scrolled);
+            }
+            self.matches.extend(scan.spans);
+        } else {
+            self.matches = scan.spans;
+        }
+        self.last_epoch = scan.epoch;
+        self.last_cols = scan.cols;
+        self.last_screen_lines = scan.screen_lines;
+        self.last_alt_screen = scan.alt_screen;
+        self.last_scrolled = scan.started_at_scrolled;
         self.truncated = scan.truncated;
         self.stopped_at = scan.stopped_at;
         let (previous, fresh) = (self.scan_prev.take(), self.scan_fresh);
         let anchor = self.scan_anchor.take().unwrap_or(Pos { row: 0, col: 0 });
         self.current = match previous {
             _ if self.matches.is_empty() => None,
-            Some(prev) if !fresh => self
-                .matches
-                .iter()
-                .position(|m| *m == prev)
-                .or_else(|| self.matches.iter().position(|m| m.start >= prev.start))
-                .or(Some(self.matches.len() - 1)),
-            _ => Some(
-                self.matches
-                    .iter()
-                    .rposition(|m| m.start <= anchor)
-                    .unwrap_or(0),
-            ),
+            Some(prev) if !fresh => {
+                let i = self.matches.partition_point(|m| m.start < prev.start);
+                Some(i.min(self.matches.len() - 1))
+            }
+            _ => {
+                let k = self.matches.partition_point(|m| m.start <= anchor);
+                Some(k.saturating_sub(1))
+            }
         };
         true
     }
@@ -346,10 +492,10 @@ fn pattern(query: &str, opts: FindOptions) -> String {
 }
 
 /// How long one slice of a search may hold the terminal for.
-pub const SLICE: std::time::Duration = std::time::Duration::from_millis(20);
+pub const SLICE: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Lines searched between two looks at the clock.
-const CHUNK_LINES: i64 = 400;
+const CHUNK_LINES: i64 = 200;
 
 /// The most regex hits (empty ones included) one search looks at before it stops.
 const MAX_STEPS: usize = 100_000;
@@ -363,9 +509,18 @@ const MAX_WRAP_EXTEND: i64 = 10_000;
 /// rows (see the module doc), so output arriving between two pieces does not move the place.
 #[derive(Debug)]
 pub struct Scan {
+    key: Option<(String, FindOptions)>,
     regex: Option<RegexSearch>,
     next_row: i64,
     spans: Vec<Span>,
+    existing_matches: usize,
+    prefix_keep: Option<(usize, usize)>,
+    incremental: Option<(u64, usize, usize, bool, i64)>,
+    started_at_scrolled: Option<i64>,
+    epoch: u64,
+    cols: usize,
+    screen_lines: usize,
+    alt_screen: bool,
     steps: usize,
     truncated: bool,
     stopped_at: Option<usize>,
@@ -375,24 +530,43 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// An empty query has nothing to find; `Err` is a short reason for a pattern that does not
-    /// compile.
-    pub fn new(query: &str, opts: FindOptions) -> Result<Scan, String> {
-        let regex = if query.is_empty() {
-            None
-        } else {
-            Some(RegexSearch::new(&pattern(query, opts)).map_err(|e| short_reason(&*e))?)
+    fn from_compiled(compiled: Option<(String, FindOptions, RegexSearch)>) -> Scan {
+        let (key, regex) = match compiled {
+            Some((q, o, r)) => (Some((q, o)), Some(r)),
+            None => (None, None),
         };
-        Ok(Scan {
+        Scan {
             done: regex.is_none(),
+            key,
             regex,
             next_row: i64::MIN,
             spans: Vec::new(),
+            existing_matches: 0,
+            prefix_keep: None,
+            incremental: None,
+            started_at_scrolled: None,
+            epoch: 0,
+            cols: 0,
+            screen_lines: 0,
+            alt_screen: false,
             steps: 0,
             truncated: false,
             stopped_at: None,
             empty: false,
-        })
+        }
+    }
+
+    /// An empty query has nothing to find; `Err` is a short reason for a pattern that does not
+    /// compile.
+    #[cfg(test)]
+    pub fn new(query: &str, opts: FindOptions) -> Result<Scan, String> {
+        let compiled = if query.is_empty() {
+            None
+        } else {
+            let r = RegexSearch::new(&pattern(query, opts)).map_err(|e| short_reason(&*e))?;
+            Some((query.to_string(), opts, r))
+        };
+        Ok(Self::from_compiled(compiled))
     }
 
     /// Search on for at most `budget` (checked between chunks of lines). `true` when finished.
@@ -433,7 +607,7 @@ impl Scan {
                     self.done = true;
                     break;
                 }
-                if self.spans.len() == MAX_MATCHES {
+                if self.existing_matches + self.spans.len() == MAX_MATCHES {
                     self.truncated = true;
                     self.stopped_at = Some(MAX_MATCHES);
                     self.done = true;
@@ -907,5 +1081,130 @@ mod tests {
         assert_eq!(offset_to_show(-48, 50, 10, 100, 2), None);
         // With no history to scroll there is nothing to do.
         assert_eq!(offset_to_show(0, 0, 10, 0, 2), None);
+    }
+
+    #[test]
+    fn incremental_tail_scan_matches_full_scan_and_reuses_compiled_regex() {
+        let mut t = term_with(12, 4, 20, &lines(10, |i| format!("hit {i} tail")));
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.prepare();
+        assert!(f.compiled.is_some());
+        f.search(&t, viewport_anchor(&t));
+        assert!(f.compiled.is_some(), "compiled regex returned to cache");
+        assert_eq!(f.len(), 10);
+
+        // Appending wrapped lines and scrolling history incrementally matches a fresh full scan.
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        proc.advance(
+            &mut t,
+            b"0123456789abcdefghijhit wrapped\r\nhit 10\r\nhit 11\r\n",
+        );
+        f.search(&t, viewport_anchor(&t));
+        assert!(f.compiled.is_some());
+
+        let (full, trunc) = find_all(&t, "hit", opts(false, false)).expect("full");
+        assert!(!trunc);
+        assert_eq!(f.matches, full);
+
+        // Editing the live screen in place (CR overwrite) also updates matches accurately.
+        proc.advance(&mut t, b"\rhit live");
+        f.search(&t, viewport_anchor(&t));
+        let (full2, _) = find_all(&t, "hit", opts(false, false)).expect("full2");
+        assert_eq!(f.matches, full2);
+
+        // Pushing past history_size prunes scrolled-off matches cleanly.
+        proc.advance(&mut t, lines(30, |i| format!("hit trim {i}")).as_bytes());
+        f.search(&t, viewport_anchor(&t));
+        let (full3, _) = find_all(&t, "hit", opts(false, false)).expect("full3");
+        assert_eq!(f.matches, full3);
+
+        // Full reset (RIS) changes grid epoch and falls back to a clean full scan.
+        proc.advance(&mut t, b"\x1bchit reset\r\n");
+        f.search(&t, viewport_anchor(&t));
+        let (full4, _) = find_all(&t, "hit", opts(false, false)).expect("full4");
+        assert_eq!(f.matches, full4);
+    }
+
+    #[test]
+    fn advance_partition_point_keeps_and_recovers_current_match() {
+        let mut t = term_with(30, 4, 4, &lines(5, |i| format!("m {i}")));
+        let mut f = Finder::new();
+        f.set_query("m ");
+        f.search(&t, viewport_anchor(&t));
+        // Pick match at index 2 (not first, not last).
+        f.current = Some(2);
+        let kept = f.current().expect("kept");
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        proc.advance(&mut t, b"m 5\r\n");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.current(), Some(kept));
+
+        // When all matches before the current match are gone and current scrolled off, pick 0.
+        proc.advance(&mut t, lines(8, |i| format!("m new {i}")).as_bytes());
+        f.search(&t, viewport_anchor(&t));
+        assert!(f.current().is_some());
+    }
+
+    #[test]
+    fn stopped_search_does_not_reuse_incremental_tail() {
+        let mut t = term_with(30, 4, 20, &lines(8, |i| format!("hit {i}")));
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.len(), 8);
+
+        // Simulate a prior search that stopped early (e.g. MAX_STEPS or MAX_MATCHES):
+        // the next begin() must not schedule an incremental tail scan.
+        f.stopped_at = Some(MAX_STEPS);
+        f.matches.truncate(2);
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        proc.advance(&mut t, b"hit 8\r\n");
+        f.begin(viewport_anchor(&t));
+        assert!(
+            f.scan.as_ref().unwrap().incremental.is_none(),
+            "stopped_at must disable incremental reuse"
+        );
+        while !f.advance(&t, std::time::Duration::MAX) {}
+        assert_eq!(f.len(), 9, "full rescan recovered all matches");
+    }
+
+    #[test]
+    fn alt_screen_and_height_resize_invalidate_incremental_reuse() {
+        let mut t = term_with(20, 4, 50, &lines(10, |i| format!("hit {i}")));
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.len(), 10);
+
+        // Entering the alternate screen changes alt_screen (even with same epoch/cols/rows):
+        // matches must reflect ONLY the alternate screen, never stale primary scrollback.
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        proc.advance(&mut t, b"\x1b[?1049hhit alt\r\n");
+        f.search(&t, viewport_anchor(&t));
+        let (full_alt, _) = find_all(&t, "hit", opts(false, false)).expect("alt");
+        assert_eq!(f.matches, full_alt);
+        assert_eq!(f.len(), 1);
+
+        // Leaving the alternate screen returns to primary: must also rescan cleanly.
+        proc.advance(&mut t, b"\x1b[?1049l");
+        f.search(&t, viewport_anchor(&t));
+        let (full_pri, _) = find_all(&t, "hit", opts(false, false)).expect("pri");
+        assert_eq!(f.matches, full_pri);
+        assert_eq!(f.len(), 10);
+
+        // Height-only resize (same cols=20, rows 4 -> 6) changes screen_lines and moves lines
+        // between scrollback and live screen: must rescan rather than keeping stale prefix.
+        t.resize(Dims(20, 6));
+        f.search(&t, viewport_anchor(&t));
+        let (full_resized, _) = find_all(&t, "hit", opts(false, false)).expect("resized");
+        assert_eq!(f.matches, full_resized);
+
+        // Explicit invalidate_incremental() also forces a full rescan.
+        f.invalidate_incremental();
+        f.begin(viewport_anchor(&t));
+        assert!(f.scan.as_ref().unwrap().incremental.is_none());
+        while !f.advance(&t, std::time::Duration::MAX) {}
+        assert_eq!(f.matches, full_resized);
     }
 }
