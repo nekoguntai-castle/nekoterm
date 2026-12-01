@@ -34,6 +34,8 @@ pub fn open(
     if !can_open(&kind, root.services_ready()) {
         return;
     }
+    let dismissable = crate::ui::modal::backdrop_dismisses(&kind);
+    let mut settings_dismiss = None;
     match kind {
         DialogKind::Editor(t) => {
             let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
@@ -49,6 +51,7 @@ pub fn open(
                 d.attach_update(ctl, cx);
                 d
             });
+            settings_dismiss = Some(d.clone());
             root.push_modal(d, ModalRole::Settings, prev, window, cx);
         }
         DialogKind::SecretsManager => {
@@ -108,6 +111,15 @@ pub fn open(
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
+    }
+    if dismissable {
+        if let Some(d) = settings_dismiss {
+            root.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.close_from_backdrop(cx));
+            }));
+        } else {
+            root.allow_backdrop_dismiss_for_top(cx);
+        }
     }
 }
 

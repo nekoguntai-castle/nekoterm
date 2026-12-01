@@ -14,9 +14,9 @@ use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented_fit};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
 pub enum QuickEvent {
@@ -26,6 +26,23 @@ pub enum QuickEvent {
         private: bool,
     },
     Cancel,
+}
+
+/// Turn a history entry (`[user@]host[:port]`, `telnet://...`, `serial:...`) into form fields
+/// so the user can inspect or adjust them before connecting.
+pub fn fields_from_suggestion(text: &str) -> Fields {
+    let t = text.trim();
+    if let Some(f) = quick_form::absorb(t, &Fields::default()) {
+        return f;
+    }
+    let (user, host, port) = nekoterm_core::ssh::parse_target(t);
+    Fields {
+        protocol: Protocol::Ssh,
+        host: if host.is_empty() { t.to_string() } else { host },
+        port: port.map(|p| p.to_string()).unwrap_or_default(),
+        user: user.unwrap_or_default(),
+        baud: String::new(),
+    }
 }
 
 /// History entries that start with (or contain) what was typed, most recent first, capped.
@@ -238,6 +255,18 @@ impl QuickConnect {
         cx.notify();
     }
 
+    /// Populate all form fields from a history suggestion without connecting.
+    fn fill_suggestion(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let f = fields_from_suggestion(text);
+        self.apply(&f, cx);
+        self.error = None;
+        self.selected = None;
+        let typed = self.host.read(cx).text().to_string();
+        self.shown = suggestions(&self.history, &typed, 6);
+        self.host.update(cx, |t, _| t.focus(window));
+        cx.notify();
+    }
+
     /// Enter: connect to the highlighted suggestion, else to what the form says.
     fn submit(&mut self, cx: &mut Context<Self>) {
         let private = self.private;
@@ -389,43 +418,99 @@ impl Render for QuickConnect {
                             .child("Quick connect"),
                     )
                     .child(div().flex_1().child(self.host.clone()))
-                    .child(button(
-                        "qc-save",
-                        "Save as bookmark",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| {
-                            let f = this.fields(cx);
-                            if f.host.trim().is_empty() {
-                                return;
-                            }
-                            match quick_form::compose(&f) {
-                                Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
-                                Err(e) => this.compose_failed(e, cx),
-                            }
-                        }),
-                    )),
+                    .child(
+                        button(
+                            "qc-save",
+                            "Save as bookmark",
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                            cx.listener(|this, _e, _w, cx| {
+                                let f = this.fields(cx);
+                                if f.host.trim().is_empty() {
+                                    return;
+                                }
+                                match quick_form::compose(&f) {
+                                    Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
+                                    Err(e) => this.compose_failed(e, cx),
+                                }
+                            }),
+                        )
+                        .debug_selector(|| "qc-save".to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("qc-close")
+                            .debug_selector(|| "qc-close".to_string())
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_color(hsla(p.text_dim))
+                            .hover({
+                                let (hover, text) = (p.hover, p.text);
+                                move |s| s.bg(hsla(hover)).text_color(hsla(text))
+                            })
+                            .tooltip(crate::ui::tooltip::tooltip("Close (Esc)", p))
+                            .child("\u{00d7}")
+                            .on_click(cx.listener(|_this, _e, _w, cx| cx.emit(QuickEvent::Cancel))),
+                    ),
             )
             .child(options);
         for (i, s) in self.shown.iter().enumerate() {
             let sel = self.selected == Some(i);
             let text = s.clone();
+            let fill_text = s.clone();
+            let fill_hover = p.hover;
+            let fill_text_color = p.text;
             col = col.child(
                 div()
                     .id(("qc-suggest", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(2.0))
                     .rounded(px(3.0))
                     .cursor_pointer()
                     .bg(hsla(if sel { p.selected } else { p.raised }))
                     .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
-                    .child(s.clone())
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        cx.emit(QuickEvent::Connect {
-                            text: text.clone(),
-                            private: this.private,
-                        })
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(s.clone()))
+                    .child(
+                        div()
+                            .id(("qc-suggest-fill", i))
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                            .hover(move |st| {
+                                st.bg(hsla(fill_hover)).text_color(hsla(fill_text_color))
+                            })
+                            .tooltip(crate::ui::tooltip::tooltip(
+                                "Populate fields without connecting (or Shift+click)",
+                                p,
+                            ))
+                            .child("Fill")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _e: &ClickEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.fill_suggestion(&fill_text, w, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                        if ev.modifiers().shift {
+                            this.fill_suggestion(&text, w, cx);
+                        } else {
+                            cx.emit(QuickEvent::Connect {
+                                text: text.clone(),
+                                private: this.private,
+                            });
+                        }
                     })),
             );
         }
@@ -471,5 +556,49 @@ mod tests {
         assert!(suggestions(&h(), "WEB-STAGING", 6).is_empty());
         assert_eq!(suggestions(&h(), "ROOT", 6), vec!["root@10.0.0.5"]);
         assert!(suggestions(&h(), "zzz", 6).is_empty());
+    }
+
+    #[test]
+    fn fields_from_suggestion_parses_ssh_telnet_and_serial_targets() {
+        assert_eq!(
+            fields_from_suggestion("deploy@app.example.com:2222"),
+            Fields {
+                protocol: Protocol::Ssh,
+                host: "app.example.com".into(),
+                port: "2222".into(),
+                user: "deploy".into(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("web-staging"),
+            Fields {
+                protocol: Protocol::Ssh,
+                host: "web-staging".into(),
+                port: String::new(),
+                user: String::new(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("telnet://switch.local:2323"),
+            Fields {
+                protocol: Protocol::Telnet,
+                host: "switch.local".into(),
+                port: "2323".into(),
+                user: String::new(),
+                baud: String::new(),
+            }
+        );
+        assert_eq!(
+            fields_from_suggestion("serial:/dev/ttyUSB0?baud=115200"),
+            Fields {
+                protocol: Protocol::Serial,
+                host: "/dev/ttyUSB0".into(),
+                port: String::new(),
+                user: String::new(),
+                baud: "115200".into(),
+            }
+        );
     }
 }

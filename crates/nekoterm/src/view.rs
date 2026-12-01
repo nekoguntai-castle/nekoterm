@@ -367,6 +367,19 @@ pub fn status_line(end: &SessionEnd) -> String {
     }
 }
 
+/// Banner text shown on an ended local pane, naming the live `close_pane` binding if bound.
+pub fn ended_banner_text(end: &SessionEnd, close_key: Option<&str>) -> String {
+    match close_key {
+        Some(k) if !k.is_empty() => {
+            format!(
+                "{}  Press Enter to restart, {k} to close this pane.",
+                status_line(end)
+            )
+        }
+        _ => format!("{}  Press Enter to restart.", status_line(end)),
+    }
+}
+
 /// Precomputed background quad of a row.
 struct BgQuad {
     col: usize,
@@ -2122,6 +2135,9 @@ impl Render for TerminalView {
         }
         let entity = cx.entity();
         let prepaint_entity = entity.clone();
+        let close_key = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .and_then(|k| k.0.label(&crate::actions::Action::ClosePane));
         let banner = self
             .lifecycle
             .ended()
@@ -2132,10 +2148,7 @@ impl Render for TerminalView {
                 } else {
                     self.theme.ansi[11]
                 };
-                let msg = format!(
-                    "{}  Press Enter to restart, Ctrl+Shift+X to close this pane.",
-                    status_line(end)
-                );
+                let msg = ended_banner_text(end, close_key.as_deref());
                 crate::banner::end_banner_sized(
                     &self.theme,
                     self.font.family.clone(),
@@ -2779,6 +2792,23 @@ mod tests {
         assert_eq!(
             status_line(&SessionEnd::Signaled("SEGV".into())),
             "[killed by signal SEGV]"
+        );
+    }
+
+    #[test]
+    fn ended_banner_uses_custom_close_pane_binding_and_omits_when_unbound() {
+        let mut o = std::collections::BTreeMap::new();
+        o.insert("close_pane".to_string(), "ctrl-alt-k".to_string());
+        let custom = crate::actions::Keymap::from_overrides(&o);
+        let key = custom.label(&crate::actions::Action::ClosePane);
+        let msg = ended_banner_text(&SessionEnd::Exited(1), key.as_deref());
+        assert!(msg.contains("Ctrl+Alt+K to close this pane."), "{msg}");
+        assert!(!msg.contains("Ctrl+Shift+X"), "{msg}");
+
+        let plain = ended_banner_text(&SessionEnd::Exited(1), None);
+        assert_eq!(
+            plain,
+            "[process exited with status 1]  Press Enter to restart."
         );
     }
 

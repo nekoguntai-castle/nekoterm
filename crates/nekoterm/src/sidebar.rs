@@ -2147,13 +2147,16 @@ impl Sidebar {
                 .flex_col()
                 .overflow_y_scroll();
             if rows.is_empty() {
+                let quick_key = cx
+                    .try_global::<crate::app::KeymapGlobal>()
+                    .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
                 list = list.child(
                     div()
                         .px(px(10.0))
                         .py(px(6.0))
                         .text_size(px(12.0))
                         .text_color(hsla(p.text_dim))
-                        .child("Nothing yet. Bookmarks you open and connections made with Quick connect (Ctrl+Shift+N) appear here, unless you tick Private."),
+                        .child(quick_connect_recent_empty_text(quick_key.as_deref())),
                 );
             }
             for (i, r) in rows.iter().enumerate() {
@@ -2285,6 +2288,9 @@ impl Sidebar {
         let files_key = cx
             .try_global::<crate::app::KeymapGlobal>()
             .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
+        let quick_key = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .and_then(|k| k.0.label(&crate::actions::Action::QuickConnect));
         div()
             .id("sb-welcome")
             .size_full()
@@ -2331,7 +2337,7 @@ impl Sidebar {
                 div()
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
-                    .child("Tip: Quick connect (Ctrl+Shift+N) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."),
+                    .child(quick_connect_empty_tip(quick_key.as_deref())),
             )
             .child(
                 div()
@@ -2378,6 +2384,16 @@ impl Render for Sidebar {
         let app_profiles = crate::app::profiles(cx);
         let labels = self.env_labels_cached(&app_settings);
 
+        let quick_tip = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .map(|k| {
+                crate::discover::action_tip(
+                    &k.0,
+                    "Quick connect",
+                    &crate::actions::Action::QuickConnect,
+                )
+            })
+            .unwrap_or_else(|| "Quick connect".to_string());
         let header = div()
             .flex()
             .flex_row()
@@ -2396,7 +2412,7 @@ impl Render for Sidebar {
                         cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
                     }),
                 ),
-                "Quick connect (Ctrl+Shift+N)",
+                quick_tip,
                 p,
             ))
             .child(with_tooltip(
@@ -3540,9 +3556,29 @@ pub(crate) fn next_age_tick(
         .min()
 }
 
+fn quick_connect_empty_tip(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!(
+            "Tip: Quick connect ({k}) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."
+        ),
+        None => "Tip: Quick connect reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace.".to_string(),
+    }
+}
+
+fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!(
+            "Nothing yet. Bookmarks you open and connections made with Quick connect ({k}) appear here, unless you tick Private."
+        ),
+        None => "Nothing yet. Bookmarks you open and connections made with Quick connect appear here, unless you tick Private.".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod files_tip_tests {
-    use super::{files_tip, next_age_tick};
+    use super::{
+        files_tip, next_age_tick, quick_connect_empty_tip, quick_connect_recent_empty_text,
+    };
     use std::time::Duration;
 
     #[test]
@@ -3611,5 +3647,36 @@ mod files_tip_tests {
             Some(Duration::from_millis(i64::MAX as u64))
         );
         assert!(next_age_tick(i64::MAX, [i64::MIN]).is_some());
+    }
+
+    #[test]
+    fn quick_connect_hints_and_tooltip_use_custom_keybindings() {
+        let mut o = std::collections::BTreeMap::new();
+        o.insert("quick_connect".to_string(), "ctrl-alt-q".to_string());
+        let km = crate::actions::Keymap::from_overrides(&o);
+        let tip = crate::discover::action_tip(
+            &km,
+            "Quick connect",
+            &crate::actions::Action::QuickConnect,
+        );
+        assert_eq!(tip, "Quick connect (Ctrl+Alt+Q)");
+        let key = km.label(&crate::actions::Action::QuickConnect);
+        assert!(quick_connect_empty_tip(key.as_deref()).contains("(Ctrl+Alt+Q)"));
+        assert!(!quick_connect_empty_tip(key.as_deref()).contains("Ctrl+Shift+N"));
+        assert!(quick_connect_recent_empty_text(key.as_deref()).contains("(Ctrl+Alt+Q)"));
+        assert!(!quick_connect_recent_empty_text(key.as_deref()).contains("Ctrl+Shift+N"));
+
+        o.insert("quick_connect".to_string(), String::new());
+        let unbound = crate::actions::Keymap::from_overrides(&o);
+        assert_eq!(
+            crate::discover::action_tip(
+                &unbound,
+                "Quick connect",
+                &crate::actions::Action::QuickConnect
+            ),
+            "Quick connect"
+        );
+        assert!(!quick_connect_empty_tip(None).contains('('));
+        assert!(!quick_connect_recent_empty_text(None).contains('('));
     }
 }

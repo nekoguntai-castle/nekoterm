@@ -101,6 +101,8 @@ pub struct MenuState {
 /// The shortcut text for the entries that close or zoom a pane; `None` when unbound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneKeys {
+    pub copy: Option<String>,
+    pub paste: Option<String>,
     pub zoom: Option<String>,
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
@@ -108,6 +110,24 @@ pub struct PaneKeys {
     pub last_output: Option<String>,
     pub previous_prompt: Option<String>,
     pub next_prompt: Option<String>,
+}
+
+impl PaneKeys {
+    /// Collect live shortcut labels from `keymap` (and terminal clipboard chords).
+    pub fn from_keymap(keymap: &crate::actions::Keymap) -> Self {
+        use crate::actions::{Action, Chord};
+        Self {
+            copy: Some(Chord::from_key("c", true, false, true).pretty()),
+            paste: Some(Chord::from_key("v", true, false, true).pretty()),
+            zoom: keymap.label(&Action::ToggleZoom),
+            close_pane: keymap.label(&Action::ClosePane),
+            close_tab: keymap.label(&Action::CloseTab),
+            find: keymap.label(&Action::FindInTerminal),
+            last_output: keymap.label(&Action::CopyLastOutput),
+            previous_prompt: keymap.label(&Action::PreviousPrompt),
+            next_prompt: keymap.label(&Action::NextPrompt),
+        }
+    }
 }
 
 /// What a menu entry does.
@@ -165,11 +185,19 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();
     if has_sel {
-        v.push(MenuItem::new("copy", "Copy").shortcut("Ctrl+Shift+C"));
+        let mut copy = MenuItem::new("copy", "Copy");
+        if let Some(k) = &st.keys.copy {
+            copy = copy.shortcut(k.clone());
+        }
+        v.push(copy);
     } else if st.url.is_some() {
         v.push(MenuItem::new("open_link", "Open link"));
     }
-    v.push(MenuItem::new("paste", "Paste").shortcut("Ctrl+Shift+V"));
+    let mut paste = MenuItem::new("paste", "Paste");
+    if let Some(k) = &st.keys.paste {
+        paste = paste.shortcut(k.clone());
+    }
+    v.push(paste);
     v.push(MenuItem::new("select_all", "Select all"));
     let mut find = MenuItem::new("find", "Find in terminal");
     if let Some(k) = &st.keys.find {
@@ -987,5 +1015,32 @@ mod tests {
         let r = row("https://a.example/\u{3042}\0b end");
         assert_eq!(url_in_row(&r, 2).as_deref(), Some(want));
         assert_eq!(url_in_row(&r, 19).as_deref(), Some(want));
+    }
+
+    #[test]
+    fn copy_and_paste_menu_items_use_keys_from_state() {
+        let mut s = st(Some("hello"), None, false);
+        s.keys = PaneKeys {
+            copy: Some("Alt+C".into()),
+            paste: Some("Alt+V".into()),
+            ..PaneKeys::default()
+        };
+        assert_eq!(
+            entry(&s, "copy").expect("copy").shortcut.as_deref(),
+            Some("Alt+C")
+        );
+        assert_eq!(
+            entry(&s, "paste").expect("paste").shortcut.as_deref(),
+            Some("Alt+V")
+        );
+
+        s.keys = PaneKeys::default();
+        assert_eq!(entry(&s, "copy").expect("copy").shortcut, None);
+        assert_eq!(entry(&s, "paste").expect("paste").shortcut, None);
+
+        let km = crate::actions::Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let from_km = PaneKeys::from_keymap(&km);
+        assert_eq!(from_km.copy.as_deref(), Some("Ctrl+Shift+C"));
+        assert_eq!(from_km.paste.as_deref(), Some("Ctrl+Shift+V"));
     }
 }

@@ -2339,6 +2339,11 @@ impl Keymap {
         self.changed(action);
     }
 
+    /// Reset all keybindings (and clear custom, retired and unparsed overrides) to defaults.
+    pub fn reset_all(&mut self) {
+        *self = Self::from_overrides(&BTreeMap::new());
+    }
+
     /// The overrides map to store: only what differs from the defaults, plus every stored
     /// entry that was not applied, unchanged.
     pub fn overrides(&self) -> BTreeMap<String, String> {
@@ -4255,5 +4260,23 @@ mod tests {
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
         assert!(!km.remove_problem(&unlisted_key));
         assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
+    }
+
+    #[test]
+    fn reset_all_restores_defaults_and_clears_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("new_tab".to_string(), "ctrl-alt-n".to_string());
+        overrides.insert("open_bookmark:id=bm1".to_string(), "ctrl-alt-b".to_string());
+        overrides.insert("bogus_action".to_string(), "ctrl-alt-z".to_string());
+        let mut km = Keymap::from_overrides(&overrides);
+        assert!(!km.overrides().is_empty());
+        assert!(!km.problems().is_empty());
+
+        km.reset_all();
+        assert!(km.overrides().is_empty());
+        assert!(km.problems().is_empty());
+        assert!(km.conflicts().is_empty());
+        assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Ctrl+Shift+T"));
+        assert_eq!(km.lookup(&chord("ctrl-alt-n")), None);
     }
 }

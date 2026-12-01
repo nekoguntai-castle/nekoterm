@@ -48,15 +48,7 @@ impl Root {
             same_host,
             panes: tab.map_or(1, |t| t.layout.leaves().len()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
-            keys: term_menu::PaneKeys {
-                zoom: self.keymap.label(&Action::ToggleZoom),
-                close_pane: self.keymap.label(&Action::ClosePane),
-                close_tab: self.keymap.label(&Action::CloseTab),
-                find: self.keymap.label(&Action::FindInTerminal),
-                last_output: self.keymap.label(&Action::CopyLastOutput),
-                previous_prompt: self.keymap.label(&Action::PreviousPrompt),
-                next_prompt: self.keymap.label(&Action::NextPrompt),
-            },
+            keys: term_menu::PaneKeys::from_keymap(&self.keymap),
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));

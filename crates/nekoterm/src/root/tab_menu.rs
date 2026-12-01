@@ -57,14 +57,24 @@ fn dock_drop_target(hover: Option<TabDragHover>, id: u64) -> Option<(PaneId, Dir
 }
 
 /// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
-fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
+fn menu_items(idx: usize, len: usize, keymap: &Keymap) -> Vec<MenuItem> {
+    let mut left = MenuItem::new("move_left", "Move tab left")
+        .enabled(tab_drag::step(idx, false, len).is_some());
+    if let Some(k) = keymap.label(&Action::MoveTab {
+        direction: crate::actions::TabMove::Left,
+    }) {
+        left = left.shortcut(k);
+    }
+    let mut right = MenuItem::new("move_right", "Move tab right")
+        .enabled(tab_drag::step(idx, true, len).is_some());
+    if let Some(k) = keymap.label(&Action::MoveTab {
+        direction: crate::actions::TabMove::Right,
+    }) {
+        right = right.shortcut(k);
+    }
     vec![
-        MenuItem::new("move_left", "Move tab left")
-            .shortcut("Ctrl+Alt+PageUp")
-            .enabled(tab_drag::step(idx, false, len).is_some()),
-        MenuItem::new("move_right", "Move tab right")
-            .shortcut("Ctrl+Alt+PageDown")
-            .enabled(tab_drag::step(idx, true, len).is_some()),
+        left,
+        right,
         MenuItem::new("rename", "Rename tab").separator(),
         MenuItem::new("close", "Close tab"),
     ]
@@ -346,7 +356,7 @@ impl Root {
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
-        let items = menu_items(idx, self.ws.tabs.len());
+        let items = menu_items(idx, self.ws.tabs.len(), &self.keymap);
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
@@ -432,16 +442,18 @@ mod tests {
 
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
         let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true]);
-        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true]);
-        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true]);
-        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true]);
+        assert_eq!(on(&menu_items(0, 3, &km)), [false, true, true, true]);
+        assert_eq!(on(&menu_items(1, 3, &km)), [true, true, true, true]);
+        assert_eq!(on(&menu_items(2, 3, &km)), [true, false, true, true]);
+        assert_eq!(on(&menu_items(0, 1, &km)), [false, false, true, true]);
     }
 
     #[test]
     fn the_menu_offers_rename_before_close() {
-        let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let ids: Vec<String> = menu_items(0, 1, &km).into_iter().map(|i| i.id).collect();
         assert_eq!(ids, ["move_left", "move_right", "rename", "close"]);
     }
 
@@ -464,5 +476,24 @@ mod tests {
         assert_eq!(dock_drop_target(dock, 8), None);
         assert_eq!(dock_drop_target(strip, 7), None);
         assert_eq!(dock_drop_target(None, 7), None);
+    }
+
+    #[test]
+    fn move_items_use_custom_keybindings_and_omit_when_unbound() {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("move_tab_left".to_string(), "ctrl-alt-h".to_string());
+        overrides.insert("move_tab_right".to_string(), "ctrl-alt-l".to_string());
+        let custom = Keymap::from_overrides(&overrides);
+        let items = menu_items(1, 3, &custom);
+        assert_eq!(items[0].shortcut.as_deref(), Some("Ctrl+Alt+H"));
+        assert_eq!(items[1].shortcut.as_deref(), Some("Ctrl+Alt+L"));
+
+        let mut unbound_map = std::collections::BTreeMap::new();
+        unbound_map.insert("move_tab_left".to_string(), String::new());
+        unbound_map.insert("move_tab_right".to_string(), String::new());
+        let unbound = Keymap::from_overrides(&unbound_map);
+        let items = menu_items(1, 3, &unbound);
+        assert_eq!(items[0].shortcut, None);
+        assert_eq!(items[1].shortcut, None);
     }
 }
