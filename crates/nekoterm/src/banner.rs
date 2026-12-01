@@ -428,6 +428,8 @@ mod tests {
             FormKind::Telnet { has_user: true },
             FormKind::Telnet { has_user: false },
             FormKind::Serial,
+            FormKind::Rdp,
+            FormKind::Vnc,
         ] {
             for i in 0..kind.labels().len() {
                 assert!(

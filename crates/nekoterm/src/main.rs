@@ -62,6 +62,7 @@ mod quick_run;
 mod quick_save;
 mod readable;
 mod recent;
+mod remote_desktop_view;
 mod report;
 mod report_ui;
 mod root;

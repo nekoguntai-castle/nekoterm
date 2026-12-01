@@ -28,6 +28,7 @@ use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
 use crate::quick_save;
+use crate::remote_desktop_view::{RemoteDesktopPlan, RemoteDesktopView, RemoteDesktopViewEvent};
 use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
@@ -82,6 +83,8 @@ enum Pane {
     Ssh(Entity<SshView>),
     /// A telnet or serial tab.
     Stream(Entity<StreamView>),
+    /// A VNC or RDP graphical desktop tab.
+    RemoteDesktop(Entity<RemoteDesktopView>),
     /// A tab with no session: "What's new", or a Reconnect tab after an update (`notice_view`).
     Notice(Entity<NoticeView>),
 }
@@ -92,6 +95,7 @@ impl Pane {
             Pane::Local(v) => v.read(cx).title.clone(),
             Pane::Ssh(v) => v.read(cx).title(cx),
             Pane::Stream(v) => v.read(cx).title(cx),
+            Pane::RemoteDesktop(v) => v.read(cx).title(),
             Pane::Notice(v) => v.read(cx).title(),
         }
     }
@@ -114,6 +118,7 @@ impl Pane {
             Pane::Local(v) => v.focus_handle(cx),
             Pane::Ssh(v) => v.focus_handle(cx),
             Pane::Stream(v) => v.focus_handle(cx),
+            Pane::RemoteDesktop(v) => v.focus_handle(cx),
             Pane::Notice(v) => v.focus_handle(cx),
         }
     }
@@ -122,6 +127,7 @@ impl Pane {
             Pane::Local(v) => v.clone().into_any_element(),
             Pane::Ssh(v) => v.clone().into_any_element(),
             Pane::Stream(v) => v.clone().into_any_element(),
+            Pane::RemoteDesktop(v) => v.clone().into_any_element(),
             Pane::Notice(v) => v.clone().into_any_element(),
         }
     }
@@ -131,6 +137,7 @@ impl Pane {
             Pane::Local(v) => v.read(cx).handles(cx),
             Pane::Ssh(v) => v.read(cx).handles(cx),
             Pane::Stream(v) => v.read(cx).handles(cx),
+            Pane::RemoteDesktop(v) => v.read(cx).handles(cx),
             Pane::Notice(v) => v.read(cx).handles(),
         }
     }
@@ -138,6 +145,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.read(cx).has_prompt(),
             Pane::Stream(v) => v.read(cx).has_prompt(),
+            Pane::RemoteDesktop(v) => v.read(cx).has_prompt(),
             Pane::Local(_) | Pane::Notice(_) => false,
         }
     }
@@ -146,10 +154,12 @@ impl Pane {
     fn needs_close_question(&self, cx: &gpui::App) -> bool {
         match self {
             Pane::Local(v) => v.read(cx).needs_close_question(),
-            Pane::Ssh(_) | Pane::Stream(_) => crate::close_ask::needs_question(
-                self.is_live(cx),
-                crate::close_ask::Session::Remote,
-            ),
+            Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
+                crate::close_ask::needs_question(
+                    self.is_live(cx),
+                    crate::close_ask::Session::Remote,
+                )
+            }
             Pane::Notice(_) => false,
         }
     }
@@ -164,6 +174,7 @@ impl Pane {
                 .read(cx)
                 .terminal_view()
                 .is_some_and(|t| t.read(cx).is_running()),
+            Pane::RemoteDesktop(v) => v.read(cx).is_live(),
             Pane::Notice(_) => false,
         }
     }
@@ -181,7 +192,7 @@ impl Pane {
                 let s = v.read(cx);
                 s.at_terminal(cx) && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
             }
-            Pane::Notice(_) => false,
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
         }
     }
     /// The logging settings the next session of this pane starts with (the running log is untouched).
@@ -190,7 +201,7 @@ impl Pane {
             Pane::Local(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
             Pane::Ssh(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
             Pane::Stream(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
-            Pane::Notice(_) => {}
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => {}
         }
     }
     /// The file browser, when this pane is one and it is up.
@@ -210,6 +221,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.read(cx).question(cx),
             Pane::Stream(v) => v.read(cx).question(cx),
+            Pane::RemoteDesktop(v) => v.read(cx).question(cx),
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
@@ -223,6 +235,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => Some(v.read(cx).dialog_focus()),
             Pane::Stream(v) => Some(v.read(cx).dialog_focus()),
+            Pane::RemoteDesktop(v) => Some(v.read(cx).dialog_focus()),
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
@@ -231,6 +244,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => Some(v.read(cx).question_focus(cx)),
             Pane::Stream(v) => Some(v.read(cx).question_focus(cx)),
+            Pane::RemoteDesktop(v) => Some(v.read(cx).question_focus(cx)),
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
@@ -239,6 +253,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.read(cx).question_handles(cx),
             Pane::Stream(v) => v.read(cx).question_handles(cx),
+            Pane::RemoteDesktop(v) => v.read(cx).question_handles(cx),
             Pane::Local(_) | Pane::Notice(_) => Vec::new(),
         }
     }
@@ -247,6 +262,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.read(cx).answered(),
             Pane::Stream(v) => v.read(cx).answered(),
+            Pane::RemoteDesktop(v) => v.read(cx).answered(),
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
@@ -259,6 +275,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.update(cx, |v, cx| v.window_body(id, cx)),
             Pane::Stream(v) => v.update(cx, |v, cx| v.window_body(id, cx)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.window_body(id, cx)),
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
@@ -273,6 +290,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.update(cx, |v, cx| v.window_key(id, ev, window, cx)),
             Pane::Stream(v) => v.update(cx, |v, cx| v.window_key(id, ev, window, cx)),
+            Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.window_key(id, ev, window, cx)),
             Pane::Local(_) | Pane::Notice(_) => {}
         }
     }
@@ -282,7 +300,7 @@ impl Pane {
             Pane::Local(v) => Some(v.clone()),
             Pane::Ssh(v) => v.read(cx).terminal_view(),
             Pane::Stream(v) => v.read(cx).terminal_view(),
-            Pane::Notice(_) => None,
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
         }
     }
 }
@@ -335,7 +353,10 @@ impl PaneState {
                 pane_label(&v.read(cx).current_label())
             }
             Pane::Stream(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
-            Pane::Ssh(_) | Pane::Stream(_) => pane_label(&self.open_label),
+            Pane::RemoteDesktop(v) if v.read(cx).is_edited() => {
+                pane_label(&v.read(cx).current_label())
+            }
+            Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => pane_label(&self.open_label),
             Pane::Notice(_) => self.view.view_label(cx),
         }
     }
@@ -345,6 +366,7 @@ impl PaneState {
         match &self.view {
             Pane::Ssh(v) => v.read(cx).is_edited(),
             Pane::Stream(v) => v.read(cx).is_edited(),
+            Pane::RemoteDesktop(v) => v.read(cx).is_edited(),
             Pane::Local(_) | Pane::Notice(_) => false,
         }
     }
@@ -355,7 +377,7 @@ impl PaneState {
         let (kind, files) = match &self.view {
             Pane::Local(_) => (PaneKind::Local, false),
             Pane::Ssh(v) => (PaneKind::Remote, v.read(cx).is_files_pane()),
-            Pane::Stream(_) => (PaneKind::Remote, false),
+            Pane::Stream(_) | Pane::RemoteDesktop(_) => (PaneKind::Remote, false),
             Pane::Notice(_) => (PaneKind::Other, false),
         };
         SplitSource {
@@ -2312,6 +2334,7 @@ impl Root {
                     Pane::Local(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
                     Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
                     Pane::Stream(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
+                    Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.apply(&s, t, cx)),
                     Pane::Notice(_) => {}
                 }
             }
@@ -3002,6 +3025,105 @@ impl Root {
         self.mark_private(placed, private, cx)
     }
 
+    /// A VNC or RDP remote desktop tab for `plan`.
+    fn open_remote_desktop(
+        &mut self,
+        plan: RemoteDesktopPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_remote_desktop_at(plan, Placement::NewTab, window, cx);
+    }
+
+    /// A VNC or RDP remote desktop pane at `at`.
+    fn open_remote_desktop_at(
+        &mut self,
+        plan: RemoteDesktopPlan,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        crate::report::seen::note_connection(plan.host(), &plan.username, &plan.label);
+        let id = PaneId::alloc();
+        let Some(size) = self.plan_placement(id, at, window, cx) else {
+            plan.release_password();
+            return None;
+        };
+        cx.set_global(ContentArea(size));
+        let ov = plan.terminal.clone();
+        let meta = LogMeta {
+            overrides: None,
+            host: plan.host.clone(),
+            kind: plan.kind_label(),
+            title: plan.label.clone(),
+            stopped: true,
+        };
+        let settings = self.term_settings(&ov, cx);
+        let tid = self.theme_id_of(&ov, None, true).to_string();
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
+        let private = plan.private;
+        let (label, bookmark_id, target, kind) = (
+            plan.label.clone(),
+            plan.bookmark_id.clone(),
+            plan.target(),
+            plan.kind_label(),
+        );
+        let view =
+            cx.new(|cx| RemoteDesktopView::new(plan, settings, theme, Some(size), window, cx));
+        let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
+            RemoteDesktopViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+            RemoteDesktopViewEvent::Close => {
+                this.pane_closes_itself(id);
+                this.close_pane(id, window, cx);
+            }
+            RemoteDesktopViewEvent::Established => {
+                this.sync_pane_visibility(cx);
+                this.quick_established(id, cx);
+                if !v.read(cx).is_edited()
+                    && let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
+                {
+                    let (t, tgt) = (label.clone(), target.clone());
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            let _ = s.store().touch_bookmark(&b);
+                            let _ = s.store().record_connection(Some(&b), &t, kind, &tgt);
+                        },
+                        |root, _, cx| {
+                            root.sidebar.update(cx, |s, cx| s.reload(cx));
+                        },
+                    );
+                }
+            }
+            RemoteDesktopViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
+            RemoteDesktopViewEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
+            RemoteDesktopViewEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            RemoteDesktopViewEvent::Bell => this.pane_activity(id, true, cx),
+            RemoteDesktopViewEvent::ClaimKeyboard => {
+                if this.ws.is_active(id) {
+                    this.intent = Some(Intent::ActivePane);
+                    this.sync_focus(window, cx);
+                }
+            }
+        });
+        let title = view.read(cx).title();
+        let placed = self
+            .push_tab(
+                id,
+                Pane::RemoteDesktop(view),
+                title,
+                bookmark_id,
+                ov,
+                meta,
+                sub,
+                at,
+                window,
+                cx,
+            )
+            .then_some(id);
+        self.mark_private(placed, private)
+    }
+
     /// Run `f` on the active pane when it is a telnet or serial session (the palette's bar actions).
     fn with_stream(
         &mut self,
@@ -3390,7 +3512,7 @@ impl Root {
             .chain(self.docks.iter().map(|d| (d.id, &d.state)))
             .filter_map(|(id, p)| match &p.view {
                 Pane::Ssh(v) => v.read(cx).offer_target().map(|(b, d)| (id, b, d)),
-                Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
+                Pane::Local(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
             })
             .collect();
         if offers.is_empty() {
@@ -3518,6 +3640,16 @@ impl Root {
         if let Pane::Stream(v) = &ps.view {
             // Only a request made now may restart this pane if it is still alive when the answer comes.
             v.update(cx, |v, _| v.mark_reconnect());
+            match ps.bookmark_id.clone() {
+                Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+                None => {
+                    let v = v.clone();
+                    v.update(cx, |v, cx| v.restart_same(window, cx));
+                }
+            }
+            return;
+        }
+        if let Pane::RemoteDesktop(v) = &ps.view {
             match ps.bookmark_id.clone() {
                 Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
                 None => {
@@ -3705,6 +3837,7 @@ impl Root {
                     }
                 }
                 Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
+                Pane::RemoteDesktop(v) => v.update(cx, |v, _| v.set_pane_size(sz)),
                 Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
@@ -4129,6 +4262,9 @@ impl Root {
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(term_view) = view.terminal(cx) {
             term_view.update(cx, |v, _| v.drop_gpu_images(window));
+        }
+        if let Pane::RemoteDesktop(v) = view {
+            v.update(cx, |v, cx| v.teardown(Some(window), cx));
         }
         if let Some(f) = view.files(cx) {
             // Its conflict question dies with it: the dialog must not stay behind with no owner.
@@ -4622,8 +4758,10 @@ impl Root {
     /// the secrets held by open dialogs. Queued connects stay: they wait for the unlock.
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
         for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, cx| v.clear_secrets(cx));
+            match &p.view {
+                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                _ => {}
             }
         }
         for d in &self.docks {
@@ -5695,7 +5833,12 @@ impl Root {
                 let target = self
                     .ws
                     .active_pane()
-                    .filter(|(_, p)| matches!(p.view, Pane::Ssh(_) | Pane::Stream(_)))
+                    .filter(|(_, p)| {
+                        matches!(
+                            p.view,
+                            Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_)
+                        )
+                    })
                     .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
                 if let Some((id, title, live)) = target {
                     // Reconnecting a live session ends it: ask first, like closing the tab does.
@@ -7217,6 +7360,9 @@ impl Root {
         }
         let placed = match prepared {
             quick_form::Prepared::Stream(plan) => self.open_stream_at(*plan, at, window, cx),
+            quick_form::Prepared::RemoteDesktop(plan) => {
+                self.open_remote_desktop_at(*plan, at, window, cx)
+            }
             quick_form::Prepared::Ssh(start) => self.open_ssh_at(
                 *start,
                 SavedSecrets::default(),
@@ -7578,8 +7724,10 @@ impl Root {
                 v.update(cx, |v, _| v.end_reconnect());
             }
             if stale_replace(&dest, notice.is_some()) {
-                if let Prepared::Stream(plan) = r {
-                    plan.release_password();
+                match r {
+                    Prepared::Stream(plan) => plan.release_password(),
+                    Prepared::RemoteDesktop(plan) => plan.release_password(),
+                    _ => {}
                 }
                 return;
             }
@@ -7589,8 +7737,10 @@ impl Root {
         if let Some(target) = split_target(&dest)
             && self.ws.pane(target).is_none()
         {
-            if let Prepared::Stream(plan) = r {
-                plan.release_password();
+            match r {
+                Prepared::Stream(plan) => plan.release_password(),
+                Prepared::RemoteDesktop(plan) => plan.release_password(),
+                _ => {}
             }
             self.toast(
                 ToastLevel::Info,
@@ -7608,6 +7758,9 @@ impl Root {
                 bookmark_title: bookmark.title.clone(),
             },
             Prepared::Stream(plan) if plan.is_stale() => Prepared::NeedsUnlock {
+                bookmark_title: plan.label.clone(),
+            },
+            Prepared::RemoteDesktop(plan) if plan.is_stale() => Prepared::NeedsUnlock {
                 bookmark_title: plan.label.clone(),
             },
             other => other,
@@ -7662,6 +7815,9 @@ impl Root {
                     match &ps.view {
                         Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
                         Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                        Pane::RemoteDesktop(v) => {
+                            v.update(cx, |v, cx| v.reconnect_question_open(cx))
+                        }
                         _ => {}
                     }
                 }
@@ -7672,14 +7828,19 @@ impl Root {
         let fingerprint = r.trust().map(|t| t.fingerprint.clone());
         // Files need an SSH login: any other kind of bookmark says so.
         if matches!(dest, Dest::Files(_))
-            && matches!(r, Prepared::Stream(_) | Prepared::Local { .. })
+            && matches!(
+                r,
+                Prepared::Stream(_) | Prepared::RemoteDesktop(_) | Prepared::Local { .. }
+            )
         {
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.dock_opening
                     .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
             }
-            if let Prepared::Stream(plan) = r {
-                plan.release_password();
+            match r {
+                Prepared::Stream(plan) => plan.release_password(),
+                Prepared::RemoteDesktop(plan) => plan.release_password(),
+                _ => {}
             }
             self.toast(
                 ToastLevel::Info,
@@ -7724,7 +7885,10 @@ impl Root {
                         .pane(id)
                         .and_then(|p| match &p.view {
                             Pane::Ssh(v) => Some((id, v.clone())),
-                            Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
+                            Pane::Local(_)
+                            | Pane::Stream(_)
+                            | Pane::RemoteDesktop(_)
+                            | Pane::Notice(_) => None,
                         })
                         .or_else(|| self.dock_view(id).map(|v| (id, v))),
                     Dest::ActiveIfDead => match self.ws.active_pane() {
@@ -7839,6 +8003,57 @@ impl Root {
                     }
                     None => {
                         if let Some(id) = self.open_stream_at(*plan, dest.placement(), window, cx) {
+                            self.note_opened_fingerprint(id, fingerprint);
+                            self.close_replaced(&dest, Some(id), window, cx);
+                        }
+                    }
+                }
+            }
+            Prepared::RemoteDesktop(plan) => {
+                let existing = match dest {
+                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
+                        Pane::RemoteDesktop(v) => Some((id, v.clone())),
+                        _ => None,
+                    }),
+                    Dest::ActiveIfDead => match self.ws.active_pane() {
+                        Some((
+                            id,
+                            PaneState {
+                                view: Pane::RemoteDesktop(v),
+                                bookmark_id: Some(b),
+                                ..
+                            },
+                        )) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                            && v.read(cx).is_ended() =>
+                        {
+                            Some((id, v.clone()))
+                        }
+                        _ => None,
+                    },
+                    Dest::NewTab
+                    | Dest::Replace(_)
+                    | Dest::SaveOffer(_)
+                    | Dest::Split { .. }
+                    | Dest::Files(_) => None,
+                };
+                match existing {
+                    Some((pane, v)) => {
+                        if let Some(p) = self.ws.pane_mut(pane) {
+                            p.fingerprint = fingerprint.clone();
+                        }
+                        if matches!(dest, Dest::ActiveIfDead) {
+                            self.intent = Some(Intent::ActivePane);
+                        }
+                        v.update(cx, |v, cx| v.restart(*plan, window, cx))
+                    }
+                    None if matches!(dest, Dest::Pane(_)) => {
+                        plan.release_password();
+                        self.reconnect_dropped(&dest, cx);
+                    }
+                    None => {
+                        if let Some(id) =
+                            self.open_remote_desktop_at(*plan, dest.placement(), window, cx)
+                        {
                             self.note_opened_fingerprint(id, fingerprint);
                             self.close_replaced(&dest, Some(id), window, cx);
                         }

@@ -36,11 +36,13 @@
   <array>
     <dict>
       <key>CFBundleURLName</key>
-      <string>SSH and telnet links</string>
+      <string>SSH, telnet, RDP and VNC links</string>
       <key>CFBundleURLSchemes</key>
       <array>
         <string>ssh</string>
         <string>telnet</string>
+        <string>rdp</string>
+        <string>vnc</string>
       </array>
     </dict>
   </array>

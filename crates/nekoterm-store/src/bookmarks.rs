@@ -110,6 +110,16 @@ pub(crate) fn validate(
                 return Err(Error::Invalid(why));
             }
         }
+        Session::Rdp(r) => {
+            if let Some(why) = r.problem() {
+                return Err(Error::Invalid(why));
+            }
+        }
+        Session::Vnc(v) => {
+            if let Some(why) = v.problem() {
+                return Err(Error::Invalid(why));
+            }
+        }
         Session::Ssh(s) => {
             if s.host.trim().is_empty() {
                 return Err(Error::Invalid("ssh bookmark needs a host".into()));

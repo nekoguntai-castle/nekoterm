@@ -12,6 +12,8 @@ pub mod inband;
 pub mod log;
 pub mod platform;
 mod pty;
+#[cfg(feature = "remote-desktop")]
+pub mod remote_desktop;
 #[cfg(feature = "serial")]
 pub mod serial;
 pub mod shell;

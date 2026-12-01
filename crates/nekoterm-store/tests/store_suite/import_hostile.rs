@@ -65,7 +65,7 @@ fn credentials_in_extras_at_every_depth_are_dropped_with_a_warning_naming_the_ke
             "nested": {"deeper": [{"client_secret": "HOSTILE-E", "fine": true}], "kbd_interactive_answers": ["HOSTILE-F"]},
             "jump_chain": [{"kind": "inline", "id": "j1", "host": "j", "auth_password": "HOSTILE-G"}]},
     }, {
-        "id": "b2", "title": "unknown kind", "session": {"type": "rdp", "host": "r", "password": "HOSTILE-H", "domain": "corp"}
+        "id": "b2", "title": "unknown kind", "session": {"type": "spice", "host": "r", "password": "HOSTILE-H", "domain": "corp"}
     }]);
     let r = s
         .import_json(&doc_of(doc), &ImportOptions::default())
@@ -539,7 +539,7 @@ fn unknown_sessions_survive_database_and_export_round_trips_verbatim() {
 fn legacy_session_types_import_as_unknown_not_as_errors() {
     let s = Store::open_in_memory().unwrap();
     let doc = doc_of(json!([
-        {"id": "t", "title": "rdp box", "session": {"type": "rdp", "host": "t", "domain": "corp"}},
+        {"id": "t", "title": "spice box", "session": {"type": "spice", "host": "t", "domain": "corp"}},
         {"id": "bad", "title": "odd telnet", "session": {"type": "telnet", "host": "t", "port": "x"}}
     ]));
     let r = s.import_json(&doc, &ImportOptions::default()).unwrap();
@@ -698,4 +698,108 @@ fn a_telnet_login_that_skips_the_echo_check_is_flagged_in_the_preview() {
     let safe = telnet_over_ssh_doc(json!({"username": "u"}));
     let r = s.import_json(&safe, &opts).unwrap();
     assert!(r.risky.is_empty(), "{:?}", r.risky);
+}
+
+#[test]
+fn rdp_and_vnc_bookmarks_crud_binding_and_export_import() {
+    use nekoterm_store::model::{RdpSession, VncSession};
+    use nekoterm_store::SecretRead;
+
+    let s = Store::open_in_memory().unwrap();
+    let v = vault_of(&s);
+
+    let rdp = s
+        .create_bookmark(Bookmark::new(
+            "WinBox",
+            Session::Rdp(RdpSession {
+                host: "win.example".into(),
+                port: 3389,
+                username: "alice".into(),
+                domain: Some("CORP".into()),
+                view_only: true,
+                scale_to_fit: false,
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+    let vnc = s
+        .create_bookmark(Bookmark::new(
+            "MacBox",
+            Session::Vnc(VncSession {
+                host: "mac.example".into(),
+                port: 5901,
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+
+    let rdp_key = SecretKey::password(&rdp.id);
+    let vnc_key = SecretKey::password(&vnc.id);
+    s.save_secret(&v, &rdp_key, &SecretString::new("rdp-pw-1"), None)
+        .unwrap();
+    s.save_secret(&v, &vnc_key, &SecretString::new("vnc-pw-2"), None)
+        .unwrap();
+
+    assert!(matches!(
+        s.read_secret(&v, &rdp_key, Some(&rdp)).unwrap(),
+        SecretRead::Value(ref x) if x.expose() == "rdp-pw-1"
+    ));
+    assert!(matches!(
+        s.read_secret(&v, &vnc_key, Some(&vnc)).unwrap(),
+        SecretRead::Value(ref x) if x.expose() == "vnc-pw-2"
+    ));
+
+    // Switching protocol at the exact same host/port/user makes the binding Unbound and drops it on update.
+    let mut switched = rdp.clone();
+    switched.session = Session::Vnc(VncSession {
+        host: "win.example".into(),
+        port: 3389,
+        username: "alice".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        s.read_secret(&v, &rdp_key, Some(&switched)).unwrap(),
+        SecretRead::Unbound
+    ));
+    let (_, dropped) = s.update_bookmark_with_report(&switched).unwrap();
+    assert!(dropped.contains(&rdp_key));
+
+    // Re-restore RDP bookmark & secret and test encrypted export/import round-trip.
+    s.update_bookmark(&rdp).unwrap();
+    s.save_secret(&v, &rdp_key, &SecretString::new("rdp-pw-1"), None)
+        .unwrap();
+
+    let exported = s
+        .export_json(&ExportOptions {
+            secrets: Some((&v, "export-passphrase")),
+            kdf: nekoterm_store::crypto::KdfParams::weak_for_tests(),
+        })
+        .unwrap();
+    assert!(!exported.contains("rdp-pw-1"));
+    assert!(!exported.contains("vnc-pw-2"));
+
+    let dst = Store::open_in_memory().unwrap();
+    let dst_v = vault_of(&dst);
+    let report = dst
+        .import_json(
+            &exported,
+            &ImportOptions {
+                passphrase: Some("export-passphrase"),
+                secrets: Some(&dst_v),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.bookmarks.created, 2);
+    assert_eq!(report.secrets_imported, 2);
+
+    let rdp2 = dst.get_bookmark(&rdp.id).unwrap();
+    assert!(matches!(
+        &rdp2.session,
+        Session::Rdp(x) if x.domain.as_deref() == Some("CORP") && x.view_only && !x.scale_to_fit
+    ));
+    assert!(matches!(
+        dst.read_secret(&dst_v, &rdp_key, Some(&rdp2)).unwrap(),
+        SecretRead::Value(ref x) if x.expose() == "rdp-pw-1"
+    ));
 }

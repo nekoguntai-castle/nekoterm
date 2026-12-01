@@ -301,7 +301,7 @@ pub fn body_kind(nodes_empty: bool, rows_empty: bool, query_empty: bool) -> Body
 
 /// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
 pub fn kind_available(kind: &str) -> bool {
-    matches!(kind, "ssh" | "local" | "telnet" | "serial")
+    matches!(kind, "ssh" | "local" | "telnet" | "serial" | "rdp" | "vnc")
 }
 
 pub fn kind_glyph(kind: &str) -> &'static str {
@@ -310,6 +310,8 @@ pub fn kind_glyph(kind: &str) -> &'static str {
         "local" => "$",
         "telnet" => ">",
         "serial" => "#",
+        "rdp" => "R",
+        "vnc" => "V",
         _ => "?",
     }
 }
@@ -3139,13 +3141,16 @@ mod tests {
                 && kind_available("local")
                 && kind_available("telnet")
                 && kind_available("serial")
+                && kind_available("rdp")
+                && kind_available("vnc")
         );
-        for k in ["rdp", "vnc", "spice", "ftp", "weird"] {
+        for k in ["spice", "ftp", "weird"] {
             assert!(!kind_available(k), "{k}");
             assert_eq!(kind_glyph(k), "?", "{k}");
         }
         assert_eq!(kind_glyph("ssh"), "@");
         assert_eq!((kind_glyph("telnet"), kind_glyph("serial")), (">", "#"));
+        assert_eq!((kind_glyph("rdp"), kind_glyph("vnc")), ("R", "V"));
         assert_eq!(duplicate_title("web"), "web (copy)");
     }
 

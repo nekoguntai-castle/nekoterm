@@ -486,6 +486,7 @@ fn secrets_belong(kind: &Kind, telnet_login: bool) -> (bool, bool, bool, bool) {
     match kind {
         Kind::Ssh => (true, true, true, true),
         Kind::Telnet => (telnet_login, false, false, false),
+        Kind::Rdp | Kind::Vnc => (true, false, false, false),
         _ => (false, false, false, false),
     }
 }
@@ -938,6 +939,9 @@ impl BookmarkEditor {
             "startup_input" => "one line, typed into the shell after login",
             "s_port" => "/dev/ttyUSB0 or COM3",
             "s_baud" => "115200",
+            "rdp_domain" => "optional (e.g. CORP)",
+            "rdp_width" => "1280",
+            "rdp_height" => "720",
             "shell" => "empty = the default shell",
             "args" => "e.g. -l",
             "font_family" => "empty = global setting",
@@ -957,7 +961,13 @@ impl BookmarkEditor {
     fn is_numeric_id(id: &str) -> bool {
         matches!(
             id,
-            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max" | "s_baud"
+            "port"
+                | "proxy_port"
+                | "keepalive_interval"
+                | "keepalive_max"
+                | "s_baud"
+                | "rdp_width"
+                | "rdp_height"
         ) || id.ends_with(".port")
             || id.ends_with("bind_port")
             || id.ends_with("dest_port")
@@ -2075,7 +2085,7 @@ impl BookmarkEditor {
             None,
             {
                 if new {
-                    segmented(
+                    segmented_fit(
                         "kind",
                         &p,
                         vec![
@@ -2115,6 +2125,24 @@ impl BookmarkEditor {
                                     this.switch_kind(Kind::Serial, w, cx);
                                 }),
                             ),
+                            segment(
+                                "kind-rdp",
+                                "RDP",
+                                self.m.kind == Kind::Rdp,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Rdp, w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-vnc",
+                                "VNC",
+                                self.m.kind == Kind::Vnc,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Vnc, w, cx);
+                                }),
+                            ),
                         ],
                     )
                     .into_any_element()
@@ -2123,6 +2151,8 @@ impl BookmarkEditor {
                         Kind::Ssh => "SSH",
                         Kind::Telnet => "Telnet",
                         Kind::Serial => "Serial",
+                        Kind::Rdp => "RDP",
+                        Kind::Vnc => "VNC",
                         _ => "Local shell",
                     };
                     div()
@@ -2788,6 +2818,141 @@ impl BookmarkEditor {
         col.into_any_element()
     }
 
+    fn remote_desktop_section(&mut self, is_rdp: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title(
+            if is_rdp {
+                "RDP Connection"
+            } else {
+                "VNC Connection"
+            },
+            &p,
+        ));
+        c = c.child(self.row("Host", "host", None));
+        c = c.child(form_row(
+            "Port",
+            None,
+            div().w(px(110.0)).child(self.field("port")),
+            &p,
+        ));
+        if is_rdp {
+            c = c.child(self.row("User name", "user", Some("Optional; prompted if omitted.")));
+            c = c.child(self.row("Domain", "rdp_domain", None));
+        }
+        if let Some(pr) = &self.status.problem {
+            let mut warn = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(message(pr.clone(), p.warn));
+            if self.status.unlock {
+                warn = warn.child(button(
+                    "unlock-rd",
+                    "Unlock...",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
+                ));
+            }
+            c = c.child(warn);
+        }
+        let pw = self.password.clone();
+        c = c.child(self.secret_row(
+            "Password",
+            &pw,
+            self.status.password,
+            self.remove_password,
+            cx,
+            |t| t.remove_password = !t.remove_password,
+        ));
+        c = c.child(form_row(
+            "",
+            Some(
+                "Stored in the system keychain or the encrypted vault, never in the bookmark."
+                    .into(),
+            ),
+            checkbox(
+                "reveal-rd",
+                "Show what I type",
+                self.reveal,
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    this.reveal = !this.reveal;
+                    let r = this.reveal;
+                    let hop: Vec<_> = this.hop_pw.values().cloned().collect();
+                    for f in [&this.password, &this.passphrase, &this.proxy_password]
+                        .into_iter()
+                        .chain(hop.iter())
+                    {
+                        f.update(cx, |f, cx| {
+                            f.set_masked(true, cx);
+                            f.set_reveal(r, cx);
+                        });
+                    }
+                    cx.notify();
+                }),
+            ),
+            &p,
+        ));
+        c = c.child(section_title("Display & Input", &p));
+        c = c.child(form_row(
+            "Scale",
+            None,
+            self.check(
+                "rd-scale-to-fit".into(),
+                "Scale desktop to fit pane",
+                m.rd_scale_to_fit,
+                cx,
+                |m, v| m.rd_scale_to_fit = v,
+            ),
+            &p,
+        ));
+        c = c.child(form_row(
+            "View-only",
+            None,
+            self.check(
+                "rd-view-only".into(),
+                "Disable keyboard and mouse input",
+                m.rd_view_only,
+                cx,
+                |m, v| m.rd_view_only = v,
+            ),
+            &p,
+        ));
+        if is_rdp {
+            let res = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(90.0)).child(self.field("rdp_width")))
+                .child(div().text_color(hsla(p.text_dim)).child("x"))
+                .child(div().w(px(90.0)).child(self.field("rdp_height")));
+            c = c.child(form_row(
+                "Resolution",
+                Some("Requested desktop size (up to 4096x2048).".into()),
+                res,
+                &p,
+            ));
+            c = c.child(form_row(
+                "TLS",
+                Some("Enable only for trusted hosts with self-signed certificates.".into()),
+                self.check(
+                    "rdp-tls-self".into(),
+                    "Accept self-signed certificates",
+                    m.rdp_tls_accept_self_signed,
+                    cx,
+                    |m, v| m.rdp_tls_accept_self_signed = v,
+                ),
+                &p,
+            ));
+        }
+        c.into_any_element()
+    }
+
     fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let mut c = div().flex().flex_col();
@@ -2999,12 +3164,16 @@ impl Render for BookmarkEditor {
                 content = content.child(match self.m.kind {
                     Kind::Telnet => self.telnet_section(cx),
                     Kind::Serial => self.serial_section(window, cx),
+                    Kind::Rdp => self.remote_desktop_section(true, cx),
+                    Kind::Vnc => self.remote_desktop_section(false, cx),
                     _ => self.local_section(cx),
                 });
                 content = content.child(self.details(cx));
             }
-            content = content.child(self.logging_section(cx));
-            content = content.child(self.overrides());
+            if !matches!(self.m.kind, Kind::Rdp | Kind::Vnc) {
+                content = content.child(self.logging_section(cx));
+                content = content.child(self.overrides());
+            }
         }
         let blocking = has_blocking(&self.errors);
         // The test report lives at the end of the scrolling body (it can be long).
@@ -3327,6 +3496,17 @@ mod tests {
             t.password.is_none(),
             "no automatic login: the password field is hidden, nothing is saved"
         );
+        for k in [Kind::Rdp, Kind::Vnc] {
+            let mut t = mk();
+            t.retain_for(&k, false);
+            assert!(
+                t.password.is_some()
+                    && t.passphrase.is_none()
+                    && t.proxy_password.is_none()
+                    && t.hops.is_empty(),
+                "{k:?}"
+            );
+        }
         for k in [Kind::Serial, Kind::Local] {
             let mut t = mk();
             t.retain_for(&k, true);

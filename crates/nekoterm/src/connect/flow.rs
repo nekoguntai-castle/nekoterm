@@ -8,13 +8,15 @@ use super::{
 };
 use crate::app::Services;
 use crate::binding_trust::{self, Trust};
+use crate::remote_desktop_view::RemoteDesktopPlan;
 use nekoterm_core::SpawnSpec;
 use nekoterm_store::model::{LocalSession, Session};
 use nekoterm_store::secrets::{BackendKind, BackendState};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::util::has_control_chars;
-use nekoterm_store::{Bookmark, Error as StoreError};
+use nekoterm_store::{Bookmark, Error as StoreError, SecretKey, SecretRead};
 use std::ffi::OsString;
+use zeroize::Zeroizing;
 
 /// Result of preparing a bookmark for connecting.
 pub enum Prepared {
@@ -32,6 +34,8 @@ pub enum Prepared {
     },
     /// A telnet or serial bookmark (`streams::plan`).
     Stream(Box<crate::streams::StreamPlan>),
+    /// An RDP or VNC remote desktop bookmark.
+    RemoteDesktop(Box<RemoteDesktopPlan>),
     /// The vault holds secrets for this bookmark but is locked.
     NeedsUnlock {
         bookmark_title: String,
@@ -45,6 +49,7 @@ impl Prepared {
         match self {
             Prepared::Ssh { trust, .. } | Prepared::Local { trust, .. } => Some(trust),
             Prepared::Stream(plan) => plan.trust.as_deref(),
+            Prepared::RemoteDesktop(plan) => plan.trust.as_deref(),
             Prepared::NeedsUnlock { .. } | Prepared::Failed(_) => None,
         }
     }
@@ -144,6 +149,9 @@ pub fn prepare(
                 }
                 other => other,
             };
+        }
+        Session::Rdp(_) | Session::Vnc(_) => {
+            return prepare_remote_desktop(services, bookmark, token, trust);
         }
         other => {
             return Prepared::Failed(format!(
@@ -258,6 +266,105 @@ pub fn prepare(
             }
         }
     }
+}
+
+/// Prepare an RDP or VNC bookmark for connecting, loading its destination-bound password into a
+/// lease if stored.
+fn prepare_remote_desktop(
+    services: &Services,
+    bookmark: Bookmark,
+    token: nekoterm_store::lease::LockToken,
+    trust: Box<Trust>,
+) -> Prepared {
+    let title = bookmark.title.clone();
+    let label = if title.is_empty() {
+        "remote desktop".to_string()
+    } else {
+        title.clone()
+    };
+    let id = bookmark.id.clone();
+    let mut plan = match &bookmark.session {
+        Session::Rdp(r) => {
+            if let Some(why) = r.problem() {
+                return Prepared::Failed(format!("\"{title}\": {why}."));
+            }
+            RemoteDesktopPlan::from_rdp(label.clone(), Some(id.clone()), r, None)
+        }
+        Session::Vnc(v) => {
+            if let Some(why) = v.problem() {
+                return Prepared::Failed(format!("\"{title}\": {why}."));
+            }
+            RemoteDesktopPlan::from_vnc(label.clone(), Some(id.clone()), v, None)
+        }
+        _ => return Prepared::Failed("This bookmark is not an RDP or VNC session.".into()),
+    };
+    plan.trust = Some(trust);
+    plan.terminal = crate::appearance::Layers::of(&bookmark);
+
+    let store = services.store();
+    let secrets = match services.secret_store() {
+        Ok(s) => s,
+        Err(e) => {
+            plan.notices.extend(keychain_note(
+                "Saved passwords are unavailable",
+                services,
+                &e,
+            ));
+            return Prepared::RemoteDesktop(Box::new(plan));
+        }
+    };
+    if secrets.kind() == BackendKind::Vault {
+        let keys = store.vault().list_keys().unwrap_or_default();
+        if !keys
+            .iter()
+            .any(|k| k.owner == id && k.slot == nekoterm_store::secrets::slots::PASSWORD)
+        {
+            return Prepared::RemoteDesktop(Box::new(plan));
+        }
+        match secrets.state() {
+            Ok(BackendState::Ready) => {}
+            Ok(BackendState::Locked) => {
+                return Prepared::NeedsUnlock {
+                    bookmark_title: title,
+                };
+            }
+            Ok(BackendState::NotInitialised) => return Prepared::RemoteDesktop(Box::new(plan)),
+            Err(e) => plan.notices.push(crate::app::describe_store_error(&e)),
+        }
+    }
+    match store.read_secret(secrets.as_ref(), &SecretKey::password(&id), Some(&bookmark)) {
+        Ok(SecretRead::Value(v)) if !v.is_empty() => {
+            if secrets.kind() == BackendKind::Keychain {
+                reset_keychain_note();
+            }
+            plan.password = Some(store.lease(token, Zeroizing::new(v.expose().to_string())));
+            if plan.is_stale() {
+                return Prepared::NeedsUnlock {
+                    bookmark_title: title,
+                };
+            }
+        }
+        Ok(SecretRead::Unbound) => plan.notices.push(format!(
+            "The saved password for {label} was not used: it was saved for a different address or user name. Enter it again."
+        )),
+        Ok(_) => {}
+        Err(StoreError::VaultLocked | StoreError::VaultChanged) => {
+            return Prepared::NeedsUnlock {
+                bookmark_title: title,
+            };
+        }
+        Err(e) => {
+            if matches!(e, StoreError::BackendChanged) {
+                services.forget_secret_store();
+            }
+            plan.notices.extend(keychain_note(
+                "Saved passwords could not be read",
+                services,
+                &e,
+            ));
+        }
+    }
+    Prepared::RemoteDesktop(Box::new(plan))
 }
 
 /// `SpawnSpec` for a local bookmark (or the plain "new tab" when `l` is `None`), honouring
@@ -487,9 +594,9 @@ mod tests {
     #[test]
     fn unknown_bookmarks_are_explained_not_connected() {
         let (svc, store) = services_with_vault();
-        let raw = serde_json::json!({"type": "rdp", "host": "h", "port": 3389});
+        let raw = serde_json::json!({"type": "spice", "host": "h", "port": 5900});
         let b = store
-            .create_bookmark(Bookmark::new("rdp box", Session::Unknown(raw.clone())))
+            .create_bookmark(Bookmark::new("spice box", Session::Unknown(raw.clone())))
             .expect("create");
         assert!(
             matches!(prepare(&svc, &b.id, &PlanDefaults::default(), None), Prepared::Failed(m) if m.contains("not supported by this version"))
@@ -503,6 +610,79 @@ mod tests {
             serde_json::to_value(store.get_bookmark(&b.id).expect("get").session).expect("json"),
             raw
         );
+    }
+
+    #[test]
+    fn rdp_and_vnc_bookmarks_bind_passwords_and_respect_vault_lock() {
+        let (svc, store) = services_with_vault();
+        let v = weak_vault(&store);
+        v.init("correct horse battery").expect("init");
+        let rdp = store
+            .create_bookmark(Bookmark::rdp("win", "win.example", "alice"))
+            .expect("rdp");
+        store
+            .save_secret(
+                &v,
+                &SecretKey::password(&rdp.id),
+                &SecretString::new("rdp-pw"),
+                None,
+            )
+            .expect("save");
+        v.lock();
+        assert!(matches!(
+            prepare(&svc, &rdp.id, &PlanDefaults::default(), None),
+            Prepared::NeedsUnlock { .. }
+        ));
+        v.unlock("correct horse battery").expect("unlock");
+        match prepare(&svc, &rdp.id, &PlanDefaults::default(), None) {
+            Prepared::RemoteDesktop(plan) => {
+                assert_eq!(
+                    plan.protocol,
+                    nekoterm_core::remote_desktop::RemoteDesktopProtocol::Rdp
+                );
+                assert_eq!(plan.host, "win.example");
+                assert_eq!(plan.port, 3389);
+                assert_eq!(
+                    plan.password
+                        .as_ref()
+                        .and_then(|p| p.with(|s| s.as_str().to_string()))
+                        .as_deref(),
+                    Some("rdp-pw")
+                );
+            }
+            _ => panic!("expected RemoteDesktop plan"),
+        }
+        // Changing the RDP host invalidates the binding without using the old secret.
+        let mut moved = store.get_bookmark(&rdp.id).expect("get");
+        if let Session::Rdp(ref mut s) = moved.session {
+            s.host = "other.example".into();
+        }
+        let mut b2 = store.get_bookmark(&rdp.id).expect("get");
+        b2.session = moved.session;
+        let _ = store.with_raw_for_tests(|c| {
+            c.execute("UPDATE secret_bindings SET dest = 'wrong-dest'", [])
+                .map(|_| ())
+        });
+        match prepare(&svc, &rdp.id, &PlanDefaults::default(), None) {
+            Prepared::RemoteDesktop(plan) => {
+                assert!(plan.password.is_none());
+                assert!(!plan.notices.is_empty());
+            }
+            _ => panic!("expected RemoteDesktop plan"),
+        }
+        let vnc = store
+            .create_bookmark(Bookmark::vnc("mac-vnc", "mac.example"))
+            .expect("vnc");
+        match prepare(&svc, &vnc.id, &PlanDefaults::default(), None) {
+            Prepared::RemoteDesktop(plan) => {
+                assert_eq!(
+                    plan.protocol,
+                    nekoterm_core::remote_desktop::RemoteDesktopProtocol::Vnc
+                );
+                assert_eq!(plan.port, 5900);
+            }
+            _ => panic!("expected VNC RemoteDesktop plan"),
+        }
     }
 
     #[test]

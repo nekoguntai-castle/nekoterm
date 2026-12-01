@@ -58,8 +58,9 @@ usage: nekoterm [URL]
        nekoterm serial <port> [baud]
        nekoterm --selftest <output-dir>
 
-  URL                  ssh://[user@]host[:port] or telnet://host[:port]. A link comes from outside
-                       NekoTerm, so the window asks before it connects (default: Cancel).
+  URL                  ssh://[user@]host[:port], telnet://host[:port], rdp://[user@]host[:port],
+                       or vnc://host[:port]. A link comes from outside NekoTerm, so the window asks
+                       before it connects (default: Cancel).
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
   --                   end of options

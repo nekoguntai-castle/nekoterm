@@ -76,12 +76,32 @@ impl Destination {
         }
     }
 
+    pub fn new_for_kind(kind: &'static str, host: &str, port: u16, user: &str) -> Destination {
+        let (host, port, user) = crate::secrets::destination(host, port, user);
+        Destination {
+            kind,
+            host,
+            port,
+            user,
+        }
+    }
+
+    pub fn new_rdp(host: &str, port: u16, domain: Option<&str>, user: &str) -> Destination {
+        Self::new_for_kind(
+            "rdp",
+            host,
+            port,
+            &crate::secrets::rdp_destination_user(domain, user),
+        )
+    }
+
     pub fn of_session(s: &Session) -> Destination {
         let (host, port, user) = crate::secrets::session_destination(s);
-        let kind = if matches!(s, Session::Telnet(_)) {
-            "telnet"
-        } else {
-            "ssh"
+        let kind = match s {
+            Session::Telnet(_) => "telnet",
+            Session::Rdp(_) => "rdp",
+            Session::Vnc(_) => "vnc",
+            _ => "ssh",
         };
         Destination {
             kind,
@@ -132,8 +152,10 @@ pub fn binding_for_at(
                 Some(d) => d.binding(),
                 None => Destination::of_session(&b.session).binding(),
             },
-            // Telnet never goes through the ssh_config resolver: its destination is what it says.
-            Session::Telnet(_) => Destination::of_session(&b.session).binding(),
+            // Telnet, RDP and VNC never go through the ssh_config resolver: their destination is what they say.
+            Session::Telnet(_) | Session::Rdp(_) | Session::Vnc(_) => {
+                Destination::of_session(&b.session).binding()
+            }
             other => {
                 let (h, _, u) = crate::secrets::session_destination(other);
                 canonical(&[&other.kind_str(), &h, "0", &u])
@@ -1389,5 +1411,61 @@ mod tests {
         let id3 = s.profile_id().expect("recreated");
         assert!(!id3.is_empty());
         assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn changing_rdp_domain_refuses_old_saved_password() {
+        let s = Store::open_in_memory().expect("store");
+        let mut rdp = Bookmark::rdp("win", "win.example", "alice");
+        if let Session::Rdp(ref mut r) = rdp.session {
+            r.domain = Some("CORP".into());
+        }
+        let b = s.create_bookmark(rdp).expect("create");
+        let key = SecretKey::password(&b.id);
+        let secrets = Fake::default();
+
+        let expect_corp = Destination::new_rdp("win.example", 3389, Some("corp"), "alice");
+        s.save_secret(
+            &secrets,
+            &key,
+            &SecretString::new("corp-pw"),
+            Some(&expect_corp),
+        )
+        .expect("save under normalized domain");
+        assert_eq!(
+            val(s.read_secret(&secrets, &key, None).expect("read")).as_deref(),
+            Some("corp-pw")
+        );
+
+        // Saving with a different domain expectation is rejected.
+        let expect_other = Destination::new_rdp("win.example", 3389, Some("OTHER"), "alice");
+        assert!(matches!(
+            s.save_secret(
+                &secrets,
+                &key,
+                &SecretString::new("other-pw"),
+                Some(&expect_other)
+            ),
+            Err(Error::DestinationChanged { .. })
+        ));
+
+        // Changing the bookmark's domain to OTHER makes read_secret refuse the old password.
+        let mut moved = b.clone();
+        if let Session::Rdp(ref mut r) = moved.session {
+            r.domain = Some("OTHER".into());
+        }
+        assert!(matches!(
+            s.read_secret(&secrets, &key, Some(&moved)).expect("read"),
+            SecretRead::Unbound
+        ));
+
+        // Clearing the domain also refuses the old domain-bound password.
+        if let Session::Rdp(ref mut r) = moved.session {
+            r.domain = None;
+        }
+        assert!(matches!(
+            s.read_secret(&secrets, &key, Some(&moved)).expect("read"),
+            SecretRead::Unbound
+        ));
     }
 }
