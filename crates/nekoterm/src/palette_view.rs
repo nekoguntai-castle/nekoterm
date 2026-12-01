@@ -230,18 +230,6 @@ pub fn filter_all_entries_with_shells_and_layouts(
         .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, Entry::Action(a))))
         .collect();
     let mut base = v.len() + listed().len();
-    for (i, q) in quick.iter().enumerate() {
-        let by_name = match_score(query, &q.title());
-        let by_description = if q.description.trim().is_empty() {
-            None
-        } else {
-            match_score(query, &q.description).map(|s| s + DESCRIPTION_PENALTY)
-        };
-        if let Some(s) = by_name.into_iter().chain(by_description).min() {
-            v.push((s, base + i, Entry::Quick(q.clone())));
-        }
-    }
-    base += quick.len();
     for (i, l) in layouts.iter().enumerate() {
         if let Some(s) = match_score(query, &l.title()) {
             v.push((s, base + i, Entry::Layout(l.clone())));
@@ -256,6 +244,18 @@ pub fn filter_all_entries_with_shells_and_layouts(
         }
     }
     base += shells.len();
+    for (i, q) in quick.iter().enumerate() {
+        let by_name = match_score(query, &q.title());
+        let by_description = if q.description.trim().is_empty() {
+            None
+        } else {
+            match_score(query, &q.description).map(|s| s + DESCRIPTION_PENALTY)
+        };
+        if let Some(s) = by_name.into_iter().chain(by_description).min() {
+            v.push((s, base + i, Entry::Quick(q.clone())));
+        }
+    }
+    base += quick.len();
     if !query.trim().is_empty() {
         for (i, t) in tabs.iter().enumerate() {
             let clean = t.clean_title();
@@ -933,6 +933,41 @@ mod tests {
             hits[0].request(),
             AppRequest::OpenShellProfile(p) if p.id == "wsl:Ubuntu"
         ));
+    }
+
+    #[test]
+    fn empty_query_places_quick_commands_last_after_layouts_and_shells() {
+        let shells = vec![nekoterm_core::shell::ShellProfile {
+            id: "sh:tmux".into(),
+            name: "tmux".into(),
+            exec: "/usr/bin/tmux".into(),
+            args: Vec::new(),
+            kind: nekoterm_core::shell::ShellKind::Wsl,
+        }];
+        let layouts = vec![LayoutEntry {
+            id: "lay-1".into(),
+            name: "Dev".into(),
+            panes: 2,
+        }];
+        let quick = vec![
+            QuickEntry {
+                id: "q1".into(),
+                name: "alpha".into(),
+                description: String::new(),
+            },
+            QuickEntry {
+                id: "q2".into(),
+                name: "zzz last one".into(),
+                description: String::new(),
+            },
+        ];
+        let hits =
+            filter_all_entries_with_shells_and_layouts("", &quick, &layouts, &shells, &[], &[]);
+        assert!(
+            matches!(hits.last(), Some(Entry::Quick(q)) if q.id == "q2"),
+            "empty query must end with the last quick command so Up wraps to it: {:?}",
+            hits.last()
+        );
     }
 
     fn tab(tab_id: u64, index: usize, title: &str, protocol: &str) -> TabEntry {

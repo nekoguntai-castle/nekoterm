@@ -2034,7 +2034,6 @@ mod tests {
         assert_eq!(next_baud(300, -1), None);
     }
 
-    #[cfg(not(windows))]
     fn test_telnet_plan(host: &str, port: u16) -> StreamPlan {
         StreamPlan {
             target: StreamTarget::Telnet {

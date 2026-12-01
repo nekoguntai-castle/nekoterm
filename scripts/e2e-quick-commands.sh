@@ -306,7 +306,7 @@ def p(k, down): xt.XTestFakeKeyEvent(d, k, 1 if down else 0, 0); x11.XFlush(d)
 c, a, r = kc("Control_L"), kc("Alt_L"), kc("r")
 p(c, True); time.sleep(0.03); p(a, True); time.sleep(0.03); p(r, True)
 time.sleep(float(sys.argv[1]))
-p(r, False); time.sleep(0.05); p(a, False); time.sleep(0.05); p(c, False)
+p(r, False); time.sleep(0.15); p(a, False); time.sleep(0.08); p(c, False)
 x11.XSync(d, 0)
 PY
 }

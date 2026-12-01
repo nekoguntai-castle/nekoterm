@@ -383,12 +383,18 @@ pub(crate) async fn start(
                 None => ShellEnd::ClosedByRemote,
             }
         };
-        let owner = {
-            let mut slot = lock_keep(&keep_r);
-            slot.ended = true;
-            slot.owner.take()
-        };
-        drop(owner);
+        // Keep the connection owner alive across `ShellEvent::End` when X11 forwarding was armed
+        // on this shell so the caller's end handler can call `x11_halt()` and politely close open
+        // X11 channels (`write.close().await`) before the connection drops. Non-X11 shells release
+        // their lease immediately so pooled `lease_count()` drops as soon as the shell exits.
+        if _x11.is_none() {
+            let owner = {
+                let mut slot = lock_keep(&keep_r);
+                slot.ended = true;
+                slot.owner.take()
+            };
+            drop(owner);
+        }
         let _ = out_tx.send(ShellEvent::End(end)).await;
     });
 
