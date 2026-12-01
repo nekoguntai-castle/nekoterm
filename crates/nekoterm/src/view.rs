@@ -919,6 +919,14 @@ impl TerminalView {
     /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
     /// something was copied; `None` when there is no such output.
     pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let (text, cut) = self.last_command_output()?;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        Some(cut)
+    }
+
+    /// Read the last finished command's output (if shell integration captured it) without touching
+    /// the clipboard.
+    pub fn last_command_output(&self) -> Option<(String, bool)> {
         let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
         let found = t
@@ -928,9 +936,54 @@ impl TerminalView {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_output(&term);
         drop(term);
-        let (text, cut) = found.filter(|(s, _)| !s.is_empty())?;
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        Some(cut)
+        found.filter(|(s, _)| !s.is_empty())
+    }
+
+    /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing.
+    /// Returns empty when no terminal exists or input is hidden (password prompt).
+    pub fn visible_context_text(&self, max_bytes: usize) -> String {
+        if self.input_hidden() {
+            return String::new();
+        }
+        let Some(t) = self.lifecycle.terminal() else {
+            return String::new();
+        };
+        let term = t.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let mut lines = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let p = grid_point(0, r, grid.display_offset());
+            if p.line < grid.topmost_line() || p.line > grid.bottommost_line() {
+                continue;
+            }
+            let mut line = String::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &grid[p.line][alacritty_terminal::index::Column(c)];
+                if !cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+                {
+                    line.push(cell.c);
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        drop(term);
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let joined = lines.join("\n");
+        if joined.len() <= max_bytes {
+            joined
+        } else {
+            let mut start = joined.len() - max_bytes;
+            while !joined.is_char_boundary(start) && start < joined.len() {
+                start += 1;
+            }
+            joined[start..].to_string()
+        }
     }
 
     /// Select the output of the finished command block whose prompt is at `prompt_line`.

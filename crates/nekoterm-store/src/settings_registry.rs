@@ -688,6 +688,36 @@ const LOCALES: &[Choice] = &[
     },
 ];
 
+const AI_PROVIDERS: &[Choice] = &[
+    Choice {
+        value: "disabled",
+        label: "Disabled",
+    },
+    Choice {
+        value: "openai_compat",
+        label: "OpenAI-compatible",
+    },
+    Choice {
+        value: "anthropic",
+        label: "Anthropic",
+    },
+];
+
+const AI_KEY_SOURCES: &[Choice] = &[
+    Choice {
+        value: "none",
+        label: "None",
+    },
+    Choice {
+        value: "vault",
+        label: "Vault / Keychain",
+    },
+    Choice {
+        value: "env",
+        label: "Env variable",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -939,6 +969,56 @@ static REGISTRY: &[SettingInfo] = &[
         "Checks on startup and periodically whether the sync file has a newer revision, and notifies without overwriting local data",
     )
     .keywords(&["sync", "auto", "check", "update", "cloud"]),
+    row(
+        "ui.ai_provider",
+        Kind::Choice(AI_PROVIDERS),
+        DefaultValue::Absent(&DefaultValue::Text("disabled")),
+        Some(Page::General),
+        "AI assistant provider",
+        "Disabled by default; choose OpenAI-compatible or Anthropic when ready to use the AI panel. Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "assistant", "llm", "ollama", "openai", "anthropic"]),
+    row(
+        "ui.ai_endpoint",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::General),
+        "AI endpoint URL",
+        "Base URL for the AI provider (https:// for remote hosts, or http://localhost for local models). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "endpoint", "url", "ollama", "llm", "base"]),
+    row(
+        "ui.ai_model",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::General),
+        "AI model",
+        "Model identifier (e.g. llama3.2, gpt-4o-mini, claude-sonnet-4-5). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "model", "llm"]),
+    row(
+        "ui.ai_key_source",
+        Kind::Choice(AI_KEY_SOURCES),
+        DefaultValue::Absent(&DefaultValue::Text("none")),
+        Some(Page::General),
+        "AI API key source",
+        "Where to read the AI API key from (encrypted storage / keychain, or NEKOTERM_AI_API_KEY env var). Machine-local",
+    )
+    .secret()
+    .keywords(&["ai", "api key", "key", "token", "secret", "keychain", "env"]),
+    row(
+        "ui.mcp_servers",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("[]")),
+        Some(Page::General),
+        "MCP servers",
+        "External stdio MCP servers (disabled and unconfirmed by default; machine-local, never exported)",
+    )
+    .secret()
+    .keywords(&["mcp", "model context protocol", "tools", "servers", "ai"]),
     // Terminal page
     row(
         "font_family",

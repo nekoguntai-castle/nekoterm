@@ -261,6 +261,10 @@ impl StreamView {
         self.plan.kind()
     }
 
+    pub fn stream_kind(&self) -> super::plan::StreamKind {
+        self.plan.kind()
+    }
+
     #[cfg(all(test, not(windows)))]
     pub(crate) fn new_for_test(
         plan: StreamPlan,
@@ -299,7 +303,6 @@ impl StreamView {
             answered: None,
         }
     }
-
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
     }

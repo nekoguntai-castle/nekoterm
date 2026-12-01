@@ -216,16 +216,24 @@ pub enum SecretRead {
 const META_OWNER: &str = "meta:binding";
 const SYNC_META_OWNER: &str = "meta:sync";
 const META_SLOT: &str = "key";
+/// Bookkeeping owner for the AI assistant API key (`meta:ai` + profile id).
+pub const AI_META_OWNER: &str = "meta:ai";
+const AI_META_SLOT: &str = "api-key";
 
 /// Is this a bookkeeping entry of the store rather than a user secret?
 pub fn is_meta_owner(owner: &str) -> bool {
-    owner == META_OWNER || owner == SYNC_META_OWNER
+    owner == META_OWNER || owner == SYNC_META_OWNER || owner == AI_META_OWNER
 }
 
 /// The binding key of one profile. The OS keychain is shared by every profile of the user, so
 /// the entry is named after the profile (a random id kept in the database, created once).
 pub(crate) fn binding_key_id_for(profile: &str) -> SecretKey {
     SecretKey::new(META_OWNER, format!("{META_SLOT}-{profile}"))
+}
+
+/// The AI API key entry of one profile (`meta:ai` + profile id).
+pub fn ai_api_key_id_for(profile: &str) -> SecretKey {
+    SecretKey::new(AI_META_OWNER, format!("{AI_META_SLOT}-{profile}"))
 }
 
 /// Migration 4: give the profile its random id.
@@ -436,6 +444,38 @@ impl Store {
 
     pub(crate) fn binding_key_id(&self) -> Result<SecretKey> {
         Ok(binding_key_id_for(&self.profile_id()?))
+    }
+
+    /// Key for the profile's AI API key in the active secret backend (`meta:ai`).
+    pub fn ai_api_key_id(&self) -> Result<SecretKey> {
+        Ok(ai_api_key_id_for(&self.profile_id()?))
+    }
+
+    /// Save the AI API key in `secrets` under `meta:ai`.
+    pub fn save_ai_api_key(&self, secrets: &dyn SecretStore, value: &SecretString) -> Result<()> {
+        let key = self.ai_api_key_id()?;
+        secrets.set(&key, value)
+    }
+
+    /// Delete the AI API key from `secrets`.
+    pub fn delete_ai_api_key(&self, secrets: &dyn SecretStore) -> Result<bool> {
+        let key = self.ai_api_key_id()?;
+        secrets.delete(&key)
+    }
+
+    /// Read the AI API key under `LockToken` / `Leased` (Invariant 1 in `lease.rs`):
+    /// if the vault locks between decryption and use, the lease is wiped immediately.
+    pub fn lease_ai_api_key(
+        &self,
+        secrets: &dyn SecretStore,
+    ) -> Result<Option<std::sync::Arc<crate::lease::Leased<zeroize::Zeroizing<String>>>>> {
+        let token = self.lock_token();
+        let key = self.ai_api_key_id()?;
+        let Some(val) = secrets.get(&key)? else {
+            return Ok(None);
+        };
+        let leased = self.lease(token, zeroize::Zeroizing::new(val.expose().to_string()));
+        Ok(Some(leased))
     }
 
     /// Re-record the binding row of `key` under `mac_key` for `value` (migration to a store that
@@ -1467,5 +1507,42 @@ mod tests {
             s.read_secret(&secrets, &key, Some(&moved)).expect("read"),
             SecretRead::Unbound
         ));
+    }
+
+    #[test]
+    fn meta_ai_key_is_marked_as_meta_owner_and_wiped_when_vault_locks() {
+        let s = Store::open_in_memory().expect("store");
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").expect("init");
+        assert!(is_meta_owner(AI_META_OWNER));
+        let key_id = s.ai_api_key_id().expect("ai_api_key_id");
+        assert_eq!(key_id.owner, AI_META_OWNER);
+        assert!(v.list_keys().expect("list").is_empty());
+
+        s.save_ai_api_key(&v, &SecretString::new("sk-secret-key"))
+            .expect("save");
+        // Bookkeeping entries under meta:ai must never appear in user-facing vault.list_keys().
+        assert!(
+            v.list_keys().expect("list").is_empty(),
+            "meta:ai must stay hidden from Saved Passwords"
+        );
+
+        let lease = s.lease_ai_api_key(&v).expect("lease").expect("key present");
+        assert_eq!(
+            lease.with(|k| k.as_str().to_string()).as_deref(),
+            Some("sk-secret-key")
+        );
+
+        // Locking the vault immediately wipes the leased AI API key.
+        v.lock();
+        assert!(lease.was_wiped_by_lock());
+        assert_eq!(lease.with(|k| k.as_str().to_string()), None);
+
+        // Unlocking lets us delete it cleanly.
+        v.unlock("pw").expect("unlock");
+        assert!(s.delete_ai_api_key(&v).expect("delete"));
+        assert!(s.lease_ai_api_key(&v).expect("lease").is_none());
     }
 }

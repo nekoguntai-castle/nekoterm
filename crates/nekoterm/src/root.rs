@@ -806,6 +806,10 @@ pub struct Root {
     /// The user opened the panel while the window was narrow.
     sidebar_forced: bool,
     sidebar_width: f32,
+    ai_panel: Entity<crate::ai_panel::AiPanel>,
+    ai_panel_visible: bool,
+    widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
+    widgets_panel_visible: bool,
     /// What the left panel shows and how it is split (remembered in the settings).
     panel: crate::left_panel::PanelState,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1214,6 +1218,8 @@ impl Root {
         )));
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let ai_panel = cx.new(|cx| crate::ai_panel::AiPanel::new(window, cx));
+        let widgets_panel = cx.new(|cx| crate::widgets_panel::WidgetsPanel::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
         cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         let update = cx.new(|_| crate::update::UpdateController::new());
@@ -1252,6 +1258,10 @@ impl Root {
             sidebar_pref: true,
             sidebar_forced: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            ai_panel: ai_panel.clone(),
+            ai_panel_visible: false,
+            widgets_panel: widgets_panel.clone(),
+            widgets_panel_visible: false,
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -1343,6 +1353,20 @@ impl Root {
             window,
             |this, _s, req: &AppRequest, window, cx| {
                 this.handle_request(req.clone(), None, window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &ai_panel,
+            window,
+            |this, _p, ev: &crate::ai_panel::AiPanelEvent, window, cx| {
+                this.on_ai_panel_event(ev.clone(), window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &widgets_panel,
+            window,
+            |this, _p, ev: &crate::widgets_panel::WidgetsPanelEvent, window, cx| {
+                this.on_widgets_panel_event(ev.clone(), window, cx)
             },
         ));
         // The update mark in the tab bar follows the controller.
@@ -2371,6 +2395,14 @@ impl Root {
         self.toast(ToastLevel::Info, format!("Trigger: {rule_name}"), cx);
     }
 
+    fn active_right_drawer_width(&self, window: &Window) -> f32 {
+        if self.ai_panel_visible || self.widgets_panel_visible {
+            right_drawer_width(f32::from(window.viewport_size().width))
+        } else {
+            0.0
+        }
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
         let side = if self.sidebar_visible {
@@ -2378,8 +2410,9 @@ impl Root {
         } else {
             0.0
         };
+        let right = self.active_right_drawer_width(window);
         gpui::size(
-            (vp.width - px(side)).max(px(1.0)),
+            (vp.width - px(side + right)).max(px(1.0)),
             (vp.height - px(TAB_BAR_HEIGHT + self.toolbar_height())).max(px(1.0)),
         )
     }
@@ -3554,7 +3587,7 @@ impl Root {
         // from a layer the user is typing in (ui/focus.rs rule 5).
         let user_elsewhere = matches!(
             self.focus_state(window, cx).owner(),
-            Layer::Sidebar | Layer::QuickConnect
+            Layer::Sidebar | Layer::QuickConnect | Layer::AiPanel | Layer::WidgetsPanel
         );
         if !user_elsewhere && self.ws.is_active(pane) {
             self.intent = Some(Intent::ActivePane);
@@ -3788,9 +3821,20 @@ impl Root {
         });
     }
 
-    /// The window or the sidebar changed size: forget the painted area (the estimate stands in
-    /// until the next paint measures it again) and size every pane.
+    /// The window or the sidebar/drawer changed size: forget the painted area (the estimate
+    /// stands in until the next paint measures it again) and size every pane.
     fn resize_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_panel_visible
+            && self.widgets_panel_visible
+            && f32::from(window.viewport_size().height) < 600.0
+        {
+            if self.widgets_panel_has_focus(window, cx) && !self.ai_panel_has_focus(window, cx) {
+                self.ai_panel_visible = false;
+            } else {
+                self.widgets_panel_visible = false;
+            }
+            self.sync_focus(window, cx);
+        }
         self.measured.set(None);
         self.apply_sizes(window, cx);
     }
@@ -4506,6 +4550,42 @@ impl Root {
     // See `ui/focus.rs` for the invariant. `sync_focus` is the only function that moves focus
     // between layers and tabs; everything else sets state (or an `Intent`) and calls it.
 
+    fn ai_panel_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.ai_panel_visible
+            && self
+                .ai_panel
+                .read(cx)
+                .focus_handles(cx)
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+    }
+
+    fn any_ai_panel_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.ai_panel
+            .read(cx)
+            .focus_handles(cx)
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+    }
+
+    fn widgets_panel_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.widgets_panel_visible
+            && self
+                .widgets_panel
+                .read(cx)
+                .focus_handles(cx)
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+    }
+
+    fn any_widgets_panel_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.widgets_panel
+            .read(cx)
+            .focus_handles(cx)
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+    }
+
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
         FocusState {
             menu_open: self.sidebar.read(cx).menu_open() || self.active_menu.is_some(),
@@ -4520,6 +4600,10 @@ impl Root {
             quick_connect_open: self.quick.is_some(),
             sidebar_active: self.left_has_focus(window, cx),
             sidebar_visible: self.sidebar_visible,
+            ai_panel_active: self.ai_panel_has_focus(window, cx),
+            ai_panel_visible: self.ai_panel_visible,
+            widgets_panel_active: self.widgets_panel_has_focus(window, cx),
+            widgets_panel_visible: self.widgets_panel_visible,
         }
     }
 
@@ -4548,6 +4632,8 @@ impl Root {
                 .as_ref()
                 .map(|(q, _)| q.read(cx).focus_handle(cx)),
             Layer::Sidebar => Some(self.sidebar.read(cx).focus_handle(cx)),
+            Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
+            Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
             Layer::PaneQuestion => self
                 .ws
                 .active_pane()
@@ -4567,6 +4653,8 @@ impl Root {
             .map(|(_, p)| p.view.handles(cx))
             .unwrap_or_default();
         let sidebar_has = self.left_has_focus(window, cx);
+        let ai_has = self.ai_panel_has_focus(window, cx);
+        let widgets_has = self.widgets_panel_has_focus(window, cx);
         // The pane that holds gpui's focus, when it is one (any of its handles).
         let holder = self
             .ws
@@ -4602,6 +4690,8 @@ impl Root {
             Layer::Terminal => active_handles.contains(&cur) || cur == self.split_focus,
             Layer::QuickConnect => quick_inside,
             Layer::Sidebar => sidebar_has,
+            Layer::AiPanel => ai_has,
+            Layer::WidgetsPanel => widgets_has,
         };
         if owner_has {
             return Place::Owner;
@@ -4621,6 +4711,8 @@ impl Root {
             !matches!(owner, Layer::Terminal | Layer::SshPrompt) && active_handles.contains(&cur);
         let other = active_pane_not_owner
             || self.any_left_has_focus(window, cx)
+            || (owner != Layer::AiPanel && self.any_ai_panel_has_focus(window, cx))
+            || (owner != Layer::WidgetsPanel && self.any_widgets_panel_has_focus(window, cx))
             || (owner != Layer::QuickConnect && quick_inside)
             || (owner != Layer::Palette && palette_inside)
             || (owner != Layer::ToolbarEditor && toolbar_editor_inside)
@@ -4638,6 +4730,22 @@ impl Root {
         self.sync_focus_with(false, window, cx);
     }
 
+    fn active_container_for(&self, owner: Layer, cx: &gpui::App) -> Option<FocusHandle> {
+        match owner {
+            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect | Layer::ToolbarEditor => {
+                self.focus_target(owner, cx)
+            }
+            Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
+            Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
+            // Tab stays inside the question's dialog.
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .and_then(|(_, p)| p.view.dialog_focus(cx)),
+            _ => None,
+        }
+    }
+
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4646,25 +4754,17 @@ impl Root {
         self.end_zoom_over_prompt(self.ws.active, window, cx);
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
-        let container = match owner {
-            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect | Layer::ToolbarEditor => {
-                self.focus_target(owner, cx)
-            }
-            // Tab stays inside the question's dialog.
-            Layer::PaneQuestion => self
-                .ws
-                .active_pane()
-                .and_then(|(_, p)| p.view.dialog_focus(cx)),
-            _ => None,
-        };
-        cx.set_global(ActiveContainer(container));
         if let Some(intent) = self.intent.take()
             && self.apply_intent(intent, owner, window, cx)
         {
             let owner = self.focus_state(window, cx).owner();
             KeyboardGate::set(cx, owner);
+            let container = self.active_container_for(owner, cx);
+            cx.set_global(ActiveContainer(container));
             return;
         }
+        let container = self.active_container_for(owner, cx);
+        cx.set_global(ActiveContainer(container));
         let Some(target) = self.focus_target(owner, cx) else {
             return;
         };
@@ -4684,7 +4784,14 @@ impl Root {
     ) -> bool {
         let target = match intent {
             Intent::ActivePane
-                if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar) =>
+                if matches!(
+                    owner,
+                    Layer::Terminal
+                        | Layer::SshPrompt
+                        | Layer::Sidebar
+                        | Layer::AiPanel
+                        | Layer::WidgetsPanel
+                ) =>
             {
                 self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx))
             }
@@ -4693,9 +4800,38 @@ impl Root {
                 .active_pane()
                 .and_then(|(_, p)| p.view.question_focus(cx)),
             Intent::Sidebar
-                if matches!(owner, Layer::Terminal | Layer::Sidebar) && self.bookmarks_shown() =>
+                if matches!(
+                    owner,
+                    Layer::Terminal | Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel
+                ) && self.bookmarks_shown() =>
             {
                 Some(self.sidebar.read(cx).focus_handle(cx))
+            }
+            Intent::AiPanel
+                if self.ai_panel_visible
+                    && matches!(
+                        owner,
+                        Layer::Terminal
+                            | Layer::SshPrompt
+                            | Layer::Sidebar
+                            | Layer::AiPanel
+                            | Layer::WidgetsPanel
+                    ) =>
+            {
+                Some(self.ai_panel.read(cx).primary_focus_handle(cx))
+            }
+            Intent::WidgetsPanel
+                if self.widgets_panel_visible
+                    && matches!(
+                        owner,
+                        Layer::Terminal
+                            | Layer::SshPrompt
+                            | Layer::Sidebar
+                            | Layer::AiPanel
+                            | Layer::WidgetsPanel
+                    ) =>
+            {
+                Some(self.widgets_panel.read(cx).primary_focus_handle(cx))
             }
             Intent::Dock(h)
                 if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar)
@@ -4712,6 +4848,10 @@ impl Root {
                             || (self.bookmarks_shown()
                                 && h == self.sidebar.read(cx).focus_handle(cx))
                             || self.dock_owns_handle(&h, cx)
+                            || (self.ai_panel_visible
+                                && self.ai_panel.read(cx).focus_handles(cx).contains(&h))
+                            || (self.widgets_panel_visible
+                                && self.widgets_panel.read(cx).focus_handles(cx).contains(&h))
                     }
                     Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
                         .focus_target(owner, cx)
@@ -4721,7 +4861,7 @@ impl Root {
                         .ws
                         .active_pane()
                         .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&h)),
-                    Layer::Sidebar | Layer::Menu => false,
+                    Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel | Layer::Menu => false,
                 };
                 valid.then_some(h)
             }
@@ -5772,6 +5912,9 @@ impl Root {
             Action::ManageTriggers => self.open_dialog(DialogKind::Triggers, window, cx),
             Action::GenerateSshKey => self.open_dialog(DialogKind::Keygen, window, cx),
             Action::Containers => self.open_dialog(DialogKind::Containers, window, cx),
+            Action::ToggleAiAssistant => self.toggle_ai_panel(window, cx),
+            Action::ToggleWidgets => self.toggle_widgets_panel(window, cx),
+            Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -5998,6 +6141,300 @@ impl Root {
             ),
         };
         self.toast(level, text.into(), cx);
+    }
+
+    fn toggle_ai_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_panel_visible = !self.ai_panel_visible;
+        if self.ai_panel_visible {
+            if f32::from(window.viewport_size().height) < 600.0 {
+                self.widgets_panel_visible = false;
+            }
+            self.intent = Some(Intent::AiPanel);
+        } else if self.any_ai_panel_has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.resize_all(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_widgets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.widgets_panel_visible = !self.widgets_panel_visible;
+        if self.widgets_panel_visible {
+            if f32::from(window.viewport_size().height) < 600.0 {
+                self.ai_panel_visible = false;
+            }
+            self.intent = Some(Intent::WidgetsPanel);
+        } else if self.any_widgets_panel_has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.resize_all(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn active_pane_is_private(&self, _cx: &gpui::App) -> bool {
+        self.ws
+            .tabs
+            .get(self.ws.active)
+            .is_some_and(|t| self.tab_is_private(t))
+    }
+
+    fn active_pane_context(&self, cx: &gpui::App) -> crate::ai_panel::ActivePaneContext {
+        let is_private = self.active_pane_is_private(cx);
+        let input_hidden = self.ws.active_pane().is_some_and(|(_, p)| {
+            p.view.has_prompt(cx)
+                || p.view
+                    .terminal(cx)
+                    .is_some_and(|t| t.read(cx).input_hidden())
+        });
+        let context_text = if !is_private && !input_hidden && self.ai_panel.read(cx).wants_context()
+        {
+            self.active_view(cx).and_then(|v| {
+                let tv = v.read(cx);
+                tv.last_command_output()
+                    .map(|(s, _)| s)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let vis = tv.visible_context_text(8 * 1024);
+                        (!vis.trim().is_empty()).then_some(vis)
+                    })
+            })
+        } else {
+            None
+        };
+        crate::ai_panel::ActivePaneContext {
+            is_private,
+            input_hidden,
+            context_text,
+        }
+    }
+
+    fn on_ai_panel_event(
+        &mut self,
+        ev: crate::ai_panel::AiPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ai_panel::AiPanelEvent;
+        match ev {
+            AiPanelEvent::Close => {
+                self.ai_panel_visible = false;
+                self.intent = Some(Intent::ActivePane);
+                self.resize_all(window, cx);
+                self.sync_focus(window, cx);
+                cx.notify();
+            }
+            AiPanelEvent::SubmitPrompt => {
+                let ctx = self.active_pane_context(cx);
+                self.ai_panel
+                    .update(cx, |panel, cx| panel.execute_send(ctx, cx));
+            }
+            AiPanelEvent::InsertCommand(cmd) => self.ai_insert_command(cmd, window, cx),
+            AiPanelEvent::RunCommand(cmd) => self.ai_run_command(cmd, window, cx),
+            AiPanelEvent::OpenSettings(sec) => {
+                self.open_dialog(DialogKind::Settings(sec), window, cx)
+            }
+            AiPanelEvent::ManageMcp => self.open_dialog(DialogKind::McpServers, window, cx),
+            AiPanelEvent::OpenDialog(kind) => self.open_dialog(kind, window, cx),
+            AiPanelEvent::Toast(level, msg) => self.toast(level, msg, cx),
+        }
+    }
+
+    fn on_widgets_panel_event(
+        &mut self,
+        ev: crate::widgets_panel::WidgetsPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::widgets_panel::WidgetsPanelEvent;
+        match ev {
+            WidgetsPanelEvent::Close => {
+                self.widgets_panel_visible = false;
+                self.intent = Some(Intent::ActivePane);
+                self.resize_all(window, cx);
+                self.sync_focus(window, cx);
+                cx.notify();
+            }
+            WidgetsPanelEvent::Toast(level, msg) => self.toast(level, msg, cx),
+        }
+    }
+
+    fn ai_insert_command(&mut self, cmd: String, window: &mut Window, cx: &mut Context<Self>) {
+        let clean = crate::view::quick_text_bytes(&cmd);
+        if clean.trim().is_empty() {
+            return;
+        }
+        let Some(src) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no active terminal pane to insert into.".into(),
+                cx,
+            );
+            return;
+        };
+        let gate = self.quick_gate(src, cx);
+        if let Some(r) = crate::quick_run::gate_refusal(gate) {
+            self.toast(
+                ToastLevel::Info,
+                crate::quick_run::refusal_message("AI command", r),
+                cx,
+            );
+            return;
+        }
+        let is_private = self.active_pane_is_private(cx);
+        if !ai_insert_needs_confirm(is_private, &cmd, &clean) {
+            if let Some(t) = self.ws.pane(src).and_then(|p| p.view.terminal(cx))
+                && t.update(cx, |v, cx| v.paste_text(&clean, cx))
+            {
+                self.toast(
+                    ToastLevel::Info,
+                    "Inserted command into active terminal (Enter not pressed).".into(),
+                    cx,
+                );
+            }
+            return;
+        }
+        let session = self.quick_session(src, cx);
+        let this = cx.entity();
+        let clean_send = clean.clone();
+        let message = ai_insert_warning_message(is_private, &cmd, &clean);
+        let spec = app::ConfirmSpec {
+            title: "Insert command into terminal?".into(),
+            message,
+            confirm_label: "Insert (no Enter)".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: crate::quick_review::detail_rows(&clean, false),
+            then: Rc::new(move |_w, cx| {
+                let text = clean_send.clone();
+                this.update(cx, |r, cx| {
+                    if r.ws.active_pane_id() != Some(src) || r.quick_session(src, cx) != session {
+                        r.toast(
+                            ToastLevel::Info,
+                            "Active pane or session changed: command was not inserted.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    if let Some(refusal) = crate::quick_run::gate_refusal(r.quick_gate(src, cx)) {
+                        r.toast(
+                            ToastLevel::Info,
+                            crate::quick_run::refusal_message("AI command", refusal),
+                            cx,
+                        );
+                        return;
+                    }
+                    if let Some(t) = r.ws.pane(src).and_then(|p| p.view.terminal(cx)) {
+                        let _ = t.update(cx, |v, cx| v.paste_text(&text, cx));
+                    }
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    fn ai_run_command(&mut self, cmd: String, window: &mut Window, cx: &mut Context<Self>) {
+        let clean = crate::view::quick_text_bytes(&cmd);
+        if clean.trim().is_empty() {
+            return;
+        }
+        let Some(src) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no active terminal pane to run this command in.".into(),
+                cx,
+            );
+            return;
+        };
+        let gate = self.quick_gate(src, cx);
+        if let Some(r) = crate::quick_run::gate_refusal(gate) {
+            self.toast(
+                ToastLevel::Info,
+                crate::quick_run::refusal_message("AI command", r),
+                cx,
+            );
+            return;
+        }
+        let session = self.quick_session(src, cx);
+        let this = cx.entity();
+        let clean_send = clean.clone();
+        let spec = app::ConfirmSpec {
+            title: "Run AI-suggested command in terminal?".into(),
+            message: format!(
+                "The text below will be sent to the active terminal and Enter will be pressed. Review every line first ({}).",
+                crate::quick_review::summary(&clean)
+            ),
+            confirm_label: "Run in terminal".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: crate::quick_review::detail_rows(&clean, true),
+            then: Rc::new(move |_w, cx| {
+                let text = clean_send.clone();
+                this.update(cx, |r, cx| {
+                    if r.ws.active_pane_id() != Some(src) || r.quick_session(src, cx) != session {
+                        r.toast(
+                            ToastLevel::Info,
+                            "Active pane or session changed: command was not run.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    if let Some(refusal) = crate::quick_run::gate_refusal(r.quick_gate(src, cx)) {
+                        r.toast(
+                            ToastLevel::Info,
+                            crate::quick_run::refusal_message("AI command", refusal),
+                            cx,
+                        );
+                        return;
+                    }
+                    if let Some(t) = r.ws.pane(src).and_then(|p| p.view.terminal(cx)) {
+                        t.update(cx, |v, cx| v.run_text(&text, true, cx));
+                    }
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    fn fleet_summary(&self, cx: &gpui::App) -> crate::widgets_panel::FleetSummary {
+        let mut out = crate::widgets_panel::FleetSummary {
+            tabs: self.ws.tabs.len(),
+            broadcast_label: match self.broadcast.scope() {
+                None => "Off".into(),
+                Some(broadcast::Scope::Tab) => "This tab".into(),
+                Some(broadcast::Scope::All) => "All tabs".into(),
+            },
+            ..Default::default()
+        };
+        for (_, ps) in self.ws.panes() {
+            match &ps.view {
+                Pane::Local(_) => out.local_panes += 1,
+                Pane::Ssh(v) => {
+                    if let Some(f) = v.read(cx).files_view() {
+                        out.files_panes += 1;
+                        out.active_transfers += f.read(cx).close_decision().unfinished();
+                    } else {
+                        out.ssh_panes += 1;
+                    }
+                }
+                Pane::Stream(v) => match v.read(cx).stream_kind() {
+                    crate::streams::plan::StreamKind::Telnet => out.telnet_panes += 1,
+                    crate::streams::plan::StreamKind::Serial => out.serial_panes += 1,
+                },
+                Pane::Notice(_) => {}
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = d.state.view.files(cx) {
+                out.active_transfers += f.read(cx).close_decision().unfinished();
+            }
+        }
+        out
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -6282,7 +6719,9 @@ impl Root {
         let q = ps.view.question(cx)?;
         let in_panes = self.quick.is_none()
             && self.toolbar_editor.is_none()
-            && !(self.sidebar_visible && self.left_has_focus(window, cx));
+            && !(self.sidebar_visible && self.left_has_focus(window, cx))
+            && !self.ai_panel_has_focus(window, cx)
+            && !self.widgets_panel_has_focus(window, cx);
         (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
     }
 
@@ -6330,7 +6769,7 @@ impl Root {
         // away from a layer the user is typing in (the quick-connect bar, the sidebar).
         if !matches!(
             self.focus_state(window, cx).owner(),
-            Layer::Sidebar | Layer::QuickConnect
+            Layer::Sidebar | Layer::QuickConnect | Layer::AiPanel | Layer::WidgetsPanel
         ) {
             self.intent = Some(Intent::ActivePane);
         }
@@ -8146,13 +8585,13 @@ impl Root {
             cx.stop_propagation();
             return;
         }
-        // Esc in the sidebar hands the keyboard back to the terminal.
-        if owner == Layer::Sidebar
+        // Esc in the sidebar or right-side drawers hands the keyboard back to the terminal.
+        if ((owner == Layer::Sidebar && !self.dock_has_focus(window, cx))
+            || matches!(owner, Layer::AiPanel | Layer::WidgetsPanel))
             && ks.key == "escape"
             && !m.control
             && !m.alt
             && !m.shift
-            && !self.dock_has_focus(window, cx)
         {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
@@ -9377,6 +9816,13 @@ impl Render for Root {
             ));
         });
         self.settle_activity();
+        let active_private = self.active_pane_is_private(cx);
+        self.ai_panel
+            .update(cx, |panel, _| panel.set_pane_private(active_private));
+        if self.widgets_panel_visible {
+            let fleet = self.fleet_summary(cx);
+            self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
+        }
         let specs: Vec<TabSpec> = self
             .ws
             .tabs
@@ -9699,7 +10145,35 @@ impl Render for Root {
                             },
                         ));
                 }
-                row.child(content).into_any_element()
+                row.child(content)
+                    .when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
+                        let drawer_w = self.active_right_drawer_width(window);
+                        let mut drawer =
+                            div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
+                        if self.widgets_panel_visible {
+                            let h_cls = if self.ai_panel_visible {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .border_b_1()
+                                        .border_color(hsla(p.border))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            } else {
+                                drawer.child(
+                                    div().flex_1().min_h_0().child(self.widgets_panel.clone()),
+                                )
+                            };
+                            drawer = h_cls;
+                        }
+                        if self.ai_panel_visible {
+                            drawer =
+                                drawer.child(div().flex_1().min_h_0().child(self.ai_panel.clone()));
+                        }
+                        d.child(drawer)
+                    })
+                    .into_any_element()
             }
         };
 
@@ -9858,6 +10332,42 @@ impl Render for Root {
 /// another tab, never the closing of its own.
 fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
     closed_tab != active_tab
+}
+
+pub(crate) fn right_drawer_width(viewport_width: f32) -> f32 {
+    let max_w = if viewport_width < 800.0 { 280.0 } else { 340.0 };
+    (viewport_width * 0.42).clamp(240.0, max_w)
+}
+
+pub(crate) fn ai_insert_needs_confirm(is_private: bool, cmd: &str, clean: &str) -> bool {
+    let multiline = nekoterm_store::quick_commands::has_line_break(clean);
+    let has_invisible = cmd.chars().any(crate::quick_review::is_invisible);
+    is_private || multiline || has_invisible
+}
+
+pub(crate) fn ai_insert_warning_message(is_private: bool, cmd: &str, clean: &str) -> String {
+    let multiline = nekoterm_store::quick_commands::has_line_break(clean);
+    let has_invisible = cmd.chars().any(crate::quick_review::is_invisible);
+    let mut parts = Vec::new();
+    if is_private {
+        parts.push("The active tab is Private.");
+    }
+    if multiline {
+        parts.push("This command contains multiple lines (a line break may run a line).");
+    }
+    if has_invisible {
+        parts.push("This command contains invisible, non-ASCII space, or bidirectional control characters (shown escaped below).");
+    }
+    if parts.is_empty() {
+        parts.push("Confirm before inserting this text into the active terminal (Enter will not be pressed).");
+    } else {
+        parts.push("Confirm before inserting without Enter.");
+    }
+    format!(
+        "{} {}",
+        parts.join(" "),
+        crate::quick_review::summary(clean)
+    )
 }
 
 #[cfg(test)]
@@ -10703,5 +11213,33 @@ mod tests {
             let shrunk = r.ws.tabs[1].floating_pane(p2).unwrap().rect;
             assert!((shrunk.w - 0.50).abs() < 1e-5);
         });
+    }
+
+    #[test]
+    fn ai_insert_triggers_confirm_for_bidi_and_combines_private_multiline_warnings() {
+        let bidi = "echo hi\u{202E}txt";
+        let bidi_clean = crate::view::quick_text_bytes(bidi);
+        assert!(super::ai_insert_needs_confirm(false, bidi, &bidi_clean));
+        let bidi_msg = super::ai_insert_warning_message(false, bidi, &bidi_clean);
+        assert!(bidi_msg.contains("bidirectional") || bidi_msg.contains("invisible"));
+
+        let plain = "ls -la";
+        let plain_clean = crate::view::quick_text_bytes(plain);
+        assert!(!super::ai_insert_needs_confirm(false, plain, &plain_clean));
+        assert!(super::ai_insert_needs_confirm(true, plain, &plain_clean));
+
+        let multi = "echo one\necho two";
+        let multi_clean = crate::view::quick_text_bytes(multi);
+        let combined = super::ai_insert_warning_message(true, multi, &multi_clean);
+        assert!(combined.contains("Private"), "{combined}");
+        assert!(combined.contains("multiple lines"), "{combined}");
+    }
+
+    #[test]
+    fn right_drawer_width_scales_within_bounds_for_small_and_large_viewports() {
+        assert_eq!(super::right_drawer_width(640.0), 640.0 * 0.42);
+        assert_eq!(super::right_drawer_width(780.0), 280.0);
+        assert_eq!(super::right_drawer_width(1280.0), 340.0);
+        assert_eq!(super::right_drawer_width(400.0), 240.0);
     }
 }

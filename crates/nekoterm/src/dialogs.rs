@@ -24,6 +24,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::Sync
             | DialogKind::Triggers
             | DialogKind::Unlock { .. }
+            | DialogKind::McpServers
     );
     !needs_store || services_ready
 }
@@ -134,6 +135,10 @@ pub fn open(
         }
         DialogKind::Containers => {
             let d = cx.new(|cx| crate::containers_ui::ContainersDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::McpServers => {
+            let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),

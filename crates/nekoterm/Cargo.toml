@@ -15,7 +15,7 @@ path = "src/main.rs"
 update-test-hooks = ["nekoterm-core/update-test-hooks"]
 
 [dependencies]
-nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "remote-desktop"] }
+nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "remote-desktop", "ai", "mcp"] }
 nekoterm-store = { path = "../nekoterm-store" }
 alacritty_terminal = "=0.26.0"
 url = "2"

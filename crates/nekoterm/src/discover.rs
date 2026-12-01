@@ -111,7 +111,10 @@ pub fn group_of(a: &Action) -> Group {
         | Action::OpenProfiles
         | Action::ReportProblem
         | Action::ShowShortcuts
-        | Action::ShowAbout => Group::Application,
+        | Action::ShowAbout
+        | Action::ToggleAiAssistant
+        | Action::ToggleWidgets
+        | Action::ManageMcpServers => Group::Application,
     }
 }
 
