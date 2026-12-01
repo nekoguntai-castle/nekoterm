@@ -58,9 +58,10 @@ mod rotate;
 pub mod strip;
 
 use crate::stream::SessionEvent;
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -198,11 +199,12 @@ struct Counters {
     rotations: AtomicU64,
     overlong: AtomicU64,
     stopped: AtomicBool,
+    trouble: AtomicBool,
 }
 
 enum Item {
     /// Bytes and the time they were queued.
-    Data(Vec<u8>, SystemTime),
+    Data(Bytes, SystemTime),
     /// A line written by the caller (a marker such as "input not logged"), on a line of its own.
     Note(String),
     /// Where the first drop of an episode happened; the writer reads `unreported` when it gets here.
@@ -296,6 +298,13 @@ impl SessionLog {
             utf8_out: Utf8Clean::new(),
             stamp: SystemTime::now(),
             rotation_failed: None,
+            utf8_buf: Vec::new(),
+            stripped: Vec::new(),
+            clean: Vec::new(),
+            line_out: Vec::new(),
+            ts_cache: None,
+            dirty: false,
+            dirty_since: None,
         };
         let pending = match opened {
             Some((f, p)) => {
@@ -321,6 +330,7 @@ impl SessionLog {
             lock(&inner.status).state =
                 LogState::Failed(format!("could not start the log writer: {e}"));
             inner.c.stopped.store(true, Ordering::Release);
+            inner.c.trouble.store(true, Ordering::Release);
             *lock(&inner.done) = true;
         }
         SessionLog { inner, log_input }
@@ -367,7 +377,7 @@ impl SessionLog {
         self.inner.cv.notify_one();
     }
 
-    fn push(&self, bytes: &[u8]) {
+    fn push_bytes(&self, bytes: Bytes) {
         if bytes.is_empty() {
             return;
         }
@@ -383,6 +393,7 @@ impl SessionLog {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             c.unreported
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            c.trouble.store(true, Ordering::Release);
             if !q.marker_queued && !c.stopped.load(Ordering::Acquire) {
                 q.marker_queued = true;
                 q.items.push_back(Item::Marker);
@@ -393,20 +404,30 @@ impl SessionLog {
         }
         c.bytes_in.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         q.bytes += bytes.len();
-        q.items.push_back(Item::Data(bytes.to_vec(), stamp));
+        q.items.push_back(Item::Data(bytes, stamp));
         drop(q);
         self.inner.cv.notify_one();
     }
 
+    /// Lock-free check for whether any drop, write error, or rotation error has been recorded.
+    pub fn has_trouble(&self) -> bool {
+        self.inner.c.trouble.load(Ordering::Acquire)
+    }
+
     /// Session output (what the terminal shows). Never blocks.
     pub fn output(&self, bytes: &[u8]) {
-        self.push(bytes);
+        self.output_bytes(Bytes::copy_from_slice(bytes));
+    }
+
+    /// Session output from an existing [`Bytes`] buffer (zero-copy onto the queue). Never blocks.
+    pub fn output_bytes(&self, bytes: Bytes) {
+        self.push_bytes(bytes);
     }
 
     /// What the user typed. Ignored unless the config enabled [`LogConfig::log_input`].
     pub fn input(&self, bytes: &[u8]) {
         if self.log_input {
-            self.push(bytes);
+            self.push_bytes(Bytes::copy_from_slice(bytes));
         }
     }
 
@@ -415,7 +436,7 @@ impl SessionLog {
     /// input is logged through [`input`](Self::input) when input logging is on.
     pub fn event(&self, ev: &SessionEvent) {
         if let SessionEvent::Data(b) = ev {
-            self.push(b);
+            self.output_bytes(b.clone());
         }
     }
 
@@ -724,10 +745,33 @@ const IDLE_FLUSH: Duration = Duration::from_secs(1);
 /// After a failed rotation: try again once this much more was written, or this much time passed.
 const RETRY_BYTES: u64 = 64 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+const LOG_BUF_CAP: usize = 64 * 1024;
+const MAX_SCRATCH_CAP: usize = 512 * 1024;
+
+fn clear_bounded(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_SCRATCH_CAP {
+        buf.shrink_to(LOG_BUF_CAP);
+    }
+}
+
+enum TsBytes {
+    Stack([u8; 27]),
+    Heap(Vec<u8>),
+}
+
+impl TsBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            TsBytes::Stack(b) => b,
+            TsBytes::Heap(v) => v,
+        }
+    }
+}
 
 struct Writer {
     cfg: LogConfig,
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     size: u64,
     line: Line,
     stripper: Stripper,
@@ -738,11 +782,46 @@ struct Writer {
     /// The last rotation failed: file size and time then. Rotation is not tried again until the
     /// file has grown by [`RETRY_BYTES`] or [`RETRY_AFTER`] has passed.
     rotation_failed: Option<(u64, Instant)>,
+    utf8_buf: Vec<u8>,
+    stripped: Vec<u8>,
+    clean: Vec<u8>,
+    line_out: Vec<u8>,
+    ts_cache: Option<(u64, u32, [u8; 27])>,
+    /// True when `file` (`BufWriter`) or `line.buf` has data not yet flushed to the OS.
+    dirty: bool,
+    /// When `dirty` first became true since the last flush.
+    dirty_since: Option<Instant>,
 }
 
 impl Writer {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn clear_dirty(&mut self) {
+        self.dirty = false;
+        self.dirty_since = None;
+    }
+
+    fn flush_buf(&mut self, inner: &Inner) {
+        if let Some(f) = self.file.as_mut()
+            && let Err(e) = f.flush()
+        {
+            self.fail(e, inner);
+            return;
+        }
+        if self.line.buf.is_empty() {
+            self.clear_dirty();
+        } else {
+            self.dirty = true;
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
     fn run(mut self, inner: &Inner) {
-        let mut stripped = Vec::new();
         loop {
             let item = {
                 let mut q = lock(&inner.q);
@@ -758,15 +837,25 @@ impl Writer {
                     if q.closed {
                         break None;
                     }
-                    let (g, t) = inner
-                        .cv
-                        .wait_timeout(q, IDLE_FLUSH)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    q = g;
-                    if t.timed_out() && q.items.is_empty() {
-                        drop(q);
-                        self.idle(inner);
-                        q = lock(&inner.q);
+                    if !self.dirty && self.line.buf.is_empty() {
+                        q = inner
+                            .cv
+                            .wait(q)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    } else {
+                        let wait = self
+                            .dirty_since
+                            .map_or(IDLE_FLUSH, |t| IDLE_FLUSH.saturating_sub(t.elapsed()));
+                        let (g, t) = inner
+                            .cv
+                            .wait_timeout(q, wait)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q = g;
+                        if t.timed_out() && q.items.is_empty() {
+                            drop(q);
+                            self.idle(inner);
+                            q = lock(&inner.q);
+                        }
                     }
                 }
             };
@@ -776,7 +865,7 @@ impl Writer {
             match item {
                 Some(Item::Data(d, stamp)) => {
                     self.stamp = stamp;
-                    self.data(&d, &mut stripped, inner);
+                    self.data(&d, inner);
                 }
                 Some(Item::Note(t)) => self.note_line(&t, inner),
                 Some(Item::Marker) => {
@@ -786,6 +875,9 @@ impl Writer {
                     }
                 }
                 None => break,
+            }
+            if self.dirty_since.is_some_and(|t| t.elapsed() >= IDLE_FLUSH) {
+                self.flush_buf(inner);
             }
         }
         // Flush at the end: the partial last line, then the OS buffers.
@@ -801,9 +893,12 @@ impl Writer {
             self.text_bytes(&clean, inner);
             self.finish_open_line(inner);
         }
-        if let Some(f) = self.file.as_mut() {
-            let _ = f.flush();
-            let _ = f.sync_data();
+        if let Some(mut f) = self.file.take() {
+            if let Err(e) = f.flush() {
+                self.fail(e, inner);
+            } else {
+                let _ = f.get_ref().sync_data();
+            }
         }
     }
 
@@ -811,6 +906,8 @@ impl Writer {
         let msg = e.to_string();
         inner.c.stopped.store(true, Ordering::Release);
         self.file = None;
+        self.clear_dirty();
+        self.line.buf.clear();
         // Nothing more will be written: what waits in the queue goes (and is counted), so a log
         // that never opened does not hold megabytes.
         let mut q = lock(&inner.q);
@@ -824,6 +921,7 @@ impl Writer {
         q.bytes = 0;
         q.marker_queued = false;
         inner.c.dropped_bytes.fetch_add(lost, Ordering::Relaxed);
+        inner.c.trouble.store(true, Ordering::Release);
         drop(q);
         transition(inner, LogState::Failed(msg));
     }
@@ -831,7 +929,8 @@ impl Writer {
     /// Take over a file that is open.
     fn adopt(&mut self, f: File, path: PathBuf, inner: &Inner) {
         self.size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        self.file = Some(f);
+        self.file = Some(BufWriter::with_capacity(LOG_BUF_CAP, f));
+        self.clear_dirty();
         *lock(&inner.path) = path.clone();
         self.cfg.path = path;
         transition(inner, LogState::Running);
@@ -848,7 +947,7 @@ impl Writer {
         }
     }
 
-    fn data(&mut self, d: &[u8], scratch: &mut Vec<u8>, inner: &Inner) {
+    fn data(&mut self, d: &[u8], inner: &Inner) {
         if self.file.is_none() {
             return;
         }
@@ -858,20 +957,38 @@ impl Writer {
                 // Valid UTF-8 first (so the stripper never sees a raw 8-bit C1 byte), then the
                 // escape stripper, then valid UTF-8 again: the stripper works on bytes and can
                 // drop the lead byte of a character that starts inside a malformed sequence.
-                scratch.clear();
-                self.utf8.feed(d, scratch);
-                let mut stripped = Vec::with_capacity(scratch.len());
-                self.stripper.feed(scratch, &mut stripped);
-                let mut clean = Vec::with_capacity(stripped.len() + 4);
-                self.utf8_out.feed(&stripped, &mut clean);
+                let mut utf8_buf = std::mem::take(&mut self.utf8_buf);
+                let mut stripped = std::mem::take(&mut self.stripped);
+                let mut clean = std::mem::take(&mut self.clean);
+
+                clear_bounded(&mut stripped);
+                if !self.utf8.has_held() && std::str::from_utf8(d).is_ok() {
+                    self.stripper.feed(d, &mut stripped);
+                } else {
+                    clear_bounded(&mut utf8_buf);
+                    self.utf8.feed(d, &mut utf8_buf);
+                    self.stripper.feed(&utf8_buf, &mut stripped);
+                }
+
                 let over = self.stripper.take_overlong();
+                if !self.utf8_out.has_held() && std::str::from_utf8(&stripped).is_ok() {
+                    self.text_bytes(&stripped, inner);
+                } else {
+                    clear_bounded(&mut clean);
+                    self.utf8_out.feed(&stripped, &mut clean);
+                    self.text_bytes(&clean, inner);
+                }
                 if over > 0 {
                     // Text before the abandoned sequence goes first, then the note.
-                    self.text_bytes(&clean, inner);
-                    clean.clear();
                     self.note_overlong(over, inner);
                 }
-                self.text_bytes(&clean, inner);
+
+                clear_bounded(&mut utf8_buf);
+                clear_bounded(&mut stripped);
+                clear_bounded(&mut clean);
+                self.utf8_buf = utf8_buf;
+                self.stripped = stripped;
+                self.clean = clean;
             }
         }
     }
@@ -916,17 +1033,47 @@ impl Writer {
         if self.cfg.mode == LogMode::Text && self.file.is_some() {
             self.flush_line(false, inner);
         }
-        if let Some(f) = self.file.as_mut() {
-            let _ = f.flush();
+        if let Some(f) = self.file.as_mut()
+            && let Err(e) = f.flush()
+        {
+            self.fail(e, inner);
+            return;
         }
+        self.clear_dirty();
     }
 
     /// Feed stripped text through the line filter.
     fn text_bytes(&mut self, s: &[u8], inner: &Inner) {
-        for &b in s {
+        let mut i = 0;
+        while i < s.len() {
             if self.file.is_none() {
                 return;
             }
+            if !self.line.after_cr {
+                let cap = MAX_LINE.saturating_sub(self.line.buf.len());
+                let rest = &s[i..];
+                let limit = rest.len().min(cap);
+                let run = rest[..limit]
+                    .iter()
+                    .position(|&b| !((0x20..=0x7e).contains(&b) || b == b'\t'))
+                    .unwrap_or(limit);
+                if run > 0 {
+                    let stamp = self.stamp;
+                    let l = &mut self.line;
+                    if l.buf.is_empty() && l.started.is_none() {
+                        l.started = Some(stamp);
+                    }
+                    l.buf.extend_from_slice(&rest[..run]);
+                    self.mark_dirty();
+                    i += run;
+                    if self.line.buf.len() >= MAX_LINE {
+                        self.flush_line(false, inner);
+                    }
+                    continue;
+                }
+            }
+            let b = s[i];
+            i += 1;
             let l = &mut self.line;
             if l.after_cr {
                 l.after_cr = false;
@@ -962,7 +1109,8 @@ impl Writer {
             l.started = Some(stamp);
         }
         l.buf.push(b);
-        if l.buf.len() >= MAX_LINE {
+        self.mark_dirty();
+        if self.line.buf.len() >= MAX_LINE {
             self.flush_line(false, inner);
         }
     }
@@ -978,27 +1126,53 @@ impl Writer {
         self.flush_line(true, inner);
     }
 
+    fn format_timestamp(&mut self, t: SystemTime) -> TsBytes {
+        let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let secs = d.as_secs();
+        let millis = d.subsec_millis();
+        if let Some((c_secs, c_ms, mut buf)) = self.ts_cache
+            && c_secs == secs
+        {
+            if c_ms != millis {
+                write_3digits(&mut buf[21..24], millis);
+                self.ts_cache = Some((secs, millis, buf));
+            }
+            return TsBytes::Stack(buf);
+        }
+        if let Some(buf) = format_timestamp_stack(secs, millis) {
+            self.ts_cache = Some((secs, millis, buf));
+            TsBytes::Stack(buf)
+        } else {
+            TsBytes::Heap(timestamp(t).into_bytes())
+        }
+    }
+
     /// Write the current line. `newline`: terminate it; otherwise it stays open (idle flush).
     fn flush_line(&mut self, newline: bool, inner: &Inner) {
         let stamp = self.stamp;
-        let l = &mut self.line;
-        if l.buf.is_empty() && !newline {
+        if self.line.buf.is_empty() && !newline {
             return;
         }
-        if l.buf.is_empty() && newline && l.started.is_none() && !l.continued {
+        if self.line.buf.is_empty()
+            && newline
+            && self.line.started.is_none()
+            && !self.line.continued
+        {
             // An empty line: still a line (timestamp too, so the timeline stays readable).
-            l.started = Some(stamp);
+            self.line.started = Some(stamp);
         }
         let ts = if self.cfg.timestamps {
-            l.started.map(|t| timestamp(t).into_bytes())
+            self.line.started.map(|t| self.format_timestamp(t))
         } else {
             None
         };
-        let mut out = Vec::with_capacity(l.buf.len() + 32);
+        let mut out = std::mem::take(&mut self.line_out);
+        clear_bounded(&mut out);
+        let l = &mut self.line;
         if !l.continued
             && let Some(t) = &ts
         {
-            out.extend_from_slice(t);
+            out.extend_from_slice(t.as_slice());
         }
         out.extend_from_slice(&l.buf);
         // A line that continues an earlier fragment starts the new file, if this write rotates,
@@ -1012,7 +1186,9 @@ impl Writer {
         } else {
             l.continued = true;
         }
-        self.write(&out, rotated_prefix.as_deref(), inner);
+        self.write(&out, rotated_prefix.as_ref().map(TsBytes::as_slice), inner);
+        clear_bounded(&mut out);
+        self.line_out = out;
     }
 
     /// Append `data`. If this rotates the file, `after_rotation` is written first in the new file.
@@ -1038,6 +1214,7 @@ impl Writer {
                     // The files could not be shifted: keep appending to the current file and
                     // try again later.
                     *lock(&inner.rotation_error) = Some(e.to_string());
+                    inner.c.trouble.store(true, Ordering::Release);
                     self.rotation_failed = Some((self.size, Instant::now()));
                 }
                 Err(e) => {
@@ -1046,7 +1223,8 @@ impl Writer {
                 }
             }
             if rotated && let Some(p) = after_rotation {
-                let mut v = p.to_vec();
+                let mut v = Vec::with_capacity(p.len() + data.len());
+                v.extend_from_slice(p);
                 v.extend_from_slice(data);
                 joined = v;
                 data = &joined;
@@ -1056,6 +1234,9 @@ impl Writer {
         match f.write_all(data) {
             Ok(()) => {
                 self.size += data.len() as u64;
+                if !data.is_empty() {
+                    self.mark_dirty();
+                }
                 inner
                     .c
                     .bytes_written
@@ -1082,7 +1263,7 @@ impl Writer {
         // Check everything before touching anything. A failure here is fatal: the path was
         // swapped, or a rotated name is somebody else's file.
         if let Some(f) = self.file.as_ref()
-            && !path_is_file(&self.cfg.path, f)
+            && !path_is_file(&self.cfg.path, f.get_ref())
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1094,11 +1275,12 @@ impl Writer {
         }
         rotation_target_ok(&rotate::parked(&self.cfg.path))?;
         self.file = None;
+        self.clear_dirty();
         if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
             // The files are as they were: carry on with the log we had.
             return match open_private(&self.cfg.path, false) {
                 Ok(f) => {
-                    self.file = Some(f);
+                    self.file = Some(BufWriter::with_capacity(LOG_BUF_CAP, f));
                     Ok(Rotation::Failed(e))
                 }
                 Err(e2) => Err(io::Error::new(
@@ -1107,7 +1289,10 @@ impl Writer {
                 )),
             };
         }
-        self.file = Some(open_private(&self.cfg.path, true)?);
+        self.file = Some(BufWriter::with_capacity(
+            LOG_BUF_CAP,
+            open_private(&self.cfg.path, true)?,
+        ));
         self.size = 0;
         inner.c.rotations.fetch_add(1, Ordering::Relaxed);
         Ok(Rotation::Done)
@@ -1120,10 +1305,18 @@ enum Rotation {
     Failed(io::Error),
 }
 
-/// `[YYYY-MM-DD HH:MM:SS.mmmZ] ` in UTC, without a date library.
-pub(crate) fn timestamp(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs();
+fn write_2digits(dst: &mut [u8], v: u64) {
+    dst[0] = b'0' + (v / 10) as u8;
+    dst[1] = b'0' + (v % 10) as u8;
+}
+
+fn write_3digits(dst: &mut [u8], v: u32) {
+    dst[0] = b'0' + (v / 100) as u8;
+    dst[1] = b'0' + ((v / 10) % 10) as u8;
+    dst[2] = b'0' + (v % 10) as u8;
+}
+
+fn format_timestamp_parts(secs: u64) -> (i64, u64, u64, u64, u64, u64) {
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days as i64 + 719_468;
@@ -1135,13 +1328,44 @@ pub(crate) fn timestamp(t: SystemTime) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "[{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}Z] ",
+    (
+        year,
+        month as u64,
+        day as u64,
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60,
-        d.subsec_millis()
     )
+}
+
+fn format_timestamp_stack(secs: u64, millis: u32) -> Option<[u8; 27]> {
+    let (year, month, day, hour, min, sec) = format_timestamp_parts(secs);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let y = year as u64;
+    let mut b = *b"[0000-00-00 00:00:00.000Z] ";
+    write_2digits(&mut b[1..3], y / 100);
+    write_2digits(&mut b[3..5], y % 100);
+    write_2digits(&mut b[6..8], month);
+    write_2digits(&mut b[9..11], day);
+    write_2digits(&mut b[12..14], hour);
+    write_2digits(&mut b[15..17], min);
+    write_2digits(&mut b[18..20], sec);
+    write_3digits(&mut b[21..24], millis);
+    Some(b)
+}
+
+/// `[YYYY-MM-DD HH:MM:SS.mmmZ] ` in UTC, without a date library.
+pub(crate) fn timestamp(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let millis = d.subsec_millis();
+    if let Some(b) = format_timestamp_stack(secs, millis) {
+        return String::from_utf8(b.to_vec()).unwrap_or_default();
+    }
+    let (year, month, day, hour, min, sec) = format_timestamp_parts(secs);
+    format!("[{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{millis:03}Z] ")
 }
 
 #[cfg(test)]
@@ -1201,6 +1425,146 @@ mod tests {
                 1,
                 "on_change must fire exactly once on open"
             );
+        }
+    }
+
+    #[test]
+    fn cached_timestamp_matches_timestamp_byte_for_byte() {
+        let mut w = Writer {
+            cfg: LogConfig::new("unused"),
+            file: None,
+            size: 0,
+            line: Line::default(),
+            stripper: Stripper::new(),
+            utf8: Utf8Clean::new(),
+            utf8_out: Utf8Clean::new(),
+            stamp: UNIX_EPOCH,
+            rotation_failed: None,
+            utf8_buf: Vec::new(),
+            stripped: Vec::new(),
+            clean: Vec::new(),
+            line_out: Vec::new(),
+            ts_cache: None,
+            dirty: false,
+            dirty_since: None,
+        };
+        let instants = [
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::from_millis(951_782_400_123),
+            UNIX_EPOCH + Duration::from_millis(951_782_400_123), // same ms cache hit
+            UNIX_EPOCH + Duration::from_millis(951_782_400_987), // same second, different ms
+            UNIX_EPOCH + Duration::from_secs(1_798_243_199),
+            UNIX_EPOCH + Duration::from_millis(4_102_444_800_045),
+        ];
+        for t in instants {
+            let expected = timestamp(t);
+            let cached = w.format_timestamp(t);
+            assert_eq!(cached.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn bufwriter_flushes_on_idle_rotate_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.log");
+        // Max bytes 100 triggers rotation once flushed bytes exceed 100.
+        let log = SessionLog::open(LogConfig::new(&path).rotate(100, 2)).unwrap();
+        log.output(b"first-chunk\n");
+        // Wait past IDLE_FLUSH (1s) so idle() flushes the BufWriter to disk while still open.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if std::fs::read(&path).unwrap_or_default() == b"first-chunk\n" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"first-chunk\n");
+        assert!(!log.has_trouble());
+
+        // Now write enough to trigger rotation; rotate() must flush prior buffered bytes first.
+        log.output(&[b'a'; 80]);
+        log.output(&[b'b'; 40]);
+        let st = log.finish();
+        assert_eq!(st.rotations, 1);
+        assert!(st.error.is_none());
+        let rotated = std::fs::read(dir.path().join("session.log.1")).unwrap();
+        assert_eq!(rotated.len(), b"first-chunk\n".len() + 80);
+        let current = std::fs::read(&path).unwrap();
+        assert_eq!(current, vec![b'b'; 40]);
+    }
+
+    #[test]
+    fn output_bytes_and_event_zero_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ev.log");
+        let log = SessionLog::open(LogConfig::new(&path)).unwrap();
+        log.output_bytes(Bytes::from_static(b"hello "));
+        log.event(&SessionEvent::Data(Bytes::from_static(b"world\n")));
+        log.event(&SessionEvent::Echo(Bytes::from_static(b"ignored")));
+        let st = log.finish();
+        assert_eq!(st.bytes_written, 12);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world\n");
+        assert_eq!(st.dropped_bytes, 0);
+    }
+
+    #[test]
+    fn trouble_flag_tracks_queue_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drop.log");
+        let mut cfg = LogConfig::new(&path).debug_stall(Duration::from_millis(80));
+        cfg.queue_bytes = 16;
+        let log = SessionLog::open(cfg).unwrap();
+        assert!(!log.has_trouble());
+        log.output(b"12345678");
+        log.output(&[b'x'; 32]); // exceeds queue_bytes -> dropped
+        assert!(log.has_trouble());
+        let st = log.finish();
+        assert_eq!(st.dropped_bytes, 32);
+    }
+
+    #[test]
+    fn text_bytes_ascii_fast_path_preserves_line_and_control_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("text.log");
+        let log = SessionLog::open(LogConfig::new(&path).text()).unwrap();
+        // Printable ASCII, tab, control byte (0x01, 0x7f) dropped, backspace over ASCII and UTF-8,
+        // lone CR, and CRLF.
+        log.output(b"ab\x01c\x7fd\te\x08f\r\n");
+        log.output(b"\xc3\xa9\x08x\r");
+        log.output(b"y\n");
+        // Line longer than MAX_LINE splits at MAX_LINE cleanly.
+        let mut long = vec![b'z'; MAX_LINE + 10];
+        long.push(b'\n');
+        log.output(&long);
+        let st = log.finish();
+        assert!(st.error.is_none());
+        let got = std::fs::read_to_string(&path).unwrap();
+        let mut expected = String::from("abcd\tf\nxy\n");
+        expected.push_str(&"z".repeat(MAX_LINE + 10));
+        expected.push('\n');
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn bufwriter_flushes_steady_trickle_within_idle_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trickle.log");
+        let log = SessionLog::open(LogConfig::new(&path).text()).unwrap();
+        // Send small completed lines every 150 ms (~1.35 s total, well below 64 KiB BufWriter cap).
+        for i in 0..9 {
+            log.output(format!("ping {i}\n").as_bytes());
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.is_empty(),
+            "steady trickle must be flushed to disk within IDLE_FLUSH before close"
+        );
+        let st = log.finish();
+        assert!(st.error.is_none());
+        let final_content = std::fs::read_to_string(&path).unwrap();
+        for i in 0..9 {
+            assert!(final_content.contains(&format!("ping {i}\n")));
         }
     }
 }

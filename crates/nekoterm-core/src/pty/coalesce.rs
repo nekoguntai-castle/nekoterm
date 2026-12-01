@@ -95,6 +95,25 @@ impl<S: FrameSink> Out<S> {
         r
     }
 
+    /// Zero-copy fast path when `pending` is empty and a single `Bytes` chunk can flush right
+    /// away. Returns `None` if coalescing or holding a partial UTF-8 tail is needed.
+    pub(crate) fn try_passthrough(&mut self, b: &Bytes, now: Instant) -> Option<Result<(), Stop>> {
+        if !self.pending.is_empty() || b.is_empty() {
+            return None;
+        }
+        let idle = self
+            .last_flush
+            .is_none_or(|t| now.duration_since(t) >= WINDOW);
+        if (idle || b.len() >= FLUSH_SIZE) && incomplete_tail_len(b) == 0 {
+            self.deadline = None;
+            let r = self.sink.send_data(b.clone());
+            self.last_flush = Some(Instant::now());
+            Some(r)
+        } else {
+            None
+        }
+    }
+
     /// Decide what to do after bytes were appended to `pending` at time `now`.
     pub(crate) fn after_read(&mut self, now: Instant) -> Result<(), Stop> {
         let idle = self

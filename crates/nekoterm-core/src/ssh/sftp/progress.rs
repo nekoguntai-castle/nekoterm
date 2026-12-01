@@ -162,6 +162,8 @@ pub(crate) struct Tracker {
     pub counters: Arc<Counters>,
     start: Instant,
     interval: Duration,
+    interval_ms: u64,
+    last_emit_ms: AtomicU64,
     state: Mutex<TrackerState>,
     current: Mutex<Option<Untrusted>>,
     sink: Sink,
@@ -176,10 +178,14 @@ struct TrackerState {
 
 impl Tracker {
     pub fn new(interval: Duration, sink: Sink) -> Tracker {
+        let interval = interval.max(Duration::from_millis(10));
+        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
         Tracker {
             counters: Arc::new(Counters::new()),
             start: Instant::now(),
-            interval: interval.max(Duration::from_millis(10)),
+            interval,
+            interval_ms,
+            last_emit_ms: AtomicU64::new(u64::MAX),
             state: Mutex::new(TrackerState {
                 est: RateEstimator::new(),
                 last_emit: None,
@@ -272,6 +278,15 @@ impl Tracker {
     }
 
     fn maybe_emit(&self, force: bool) {
+        if !force {
+            let last = self.last_emit_ms.load(Ordering::Relaxed);
+            if last != u64::MAX {
+                let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if now_ms.saturating_sub(last) < self.interval_ms {
+                    return;
+                }
+            }
+        }
         let now = Instant::now();
         let snap = {
             let mut st = self
@@ -286,6 +301,8 @@ impl Tracker {
                 return;
             }
             st.last_emit = Some(now);
+            let ms = u64::try_from(now.duration_since(self.start).as_millis()).unwrap_or(u64::MAX);
+            self.last_emit_ms.store(ms, Ordering::Relaxed);
             self.build(&mut st, now)
         };
         (self.sink)(snap);

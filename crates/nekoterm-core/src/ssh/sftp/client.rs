@@ -217,7 +217,8 @@ struct Shared {
     opts: SftpOptions,
     ext: Extensions,
     limits: Mutex<Limits>,
-    last_rx: Mutex<Instant>,
+    start: Instant,
+    last_rx_ms: AtomicU64,
     /// Next send sequence number, and the highest one that has been answered.
     next_seq: AtomicU64,
     /// The highest sequence number answered, per [`RequestClass`].
@@ -239,6 +240,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn touch_rx(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_rx_ms.store(ms, Ordering::Release);
+    }
+
+    fn last_rx_elapsed(&self) -> Duration {
+        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_rx_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
     fn failure(&self) -> Option<SftpError> {
         lock(&self.failed).clone()
     }
@@ -322,7 +334,7 @@ impl SftpClient {
             .await
             .map_err(SftpError::Ssh)?;
         ch.request_subsystem("sftp").await.map_err(SftpError::Ssh)?;
-        let stream = ch.into_stream();
+        let (rd, wr) = ch.into_stream().split();
         let mut opts = opts;
         if opts.identity.is_none() {
             // The address and the host key the server proved: another server behind the same
@@ -332,7 +344,7 @@ impl SftpClient {
                 None => conn.peer().to_string(),
             });
         }
-        SftpClient::from_stream_inner(stream, opts, Some(conn.clone())).await
+        SftpClient::from_parts(rd, wr, opts, Some(conn.clone())).await
     }
 
     /// Run SFTP over any byte stream (a pipe to `sftp-server`, an in-memory stream in tests).
@@ -340,18 +352,20 @@ impl SftpClient {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        SftpClient::from_stream_inner(stream, opts, None).await
+        let (rd, wr) = tokio::io::split(stream);
+        SftpClient::from_parts(rd, wr, opts, None).await
     }
 
-    async fn from_stream_inner<S>(
-        stream: S,
+    async fn from_parts<R, W>(
+        mut rd: R,
+        mut wr: W,
         opts: SftpOptions,
         conn: Option<Arc<SshConnection>>,
     ) -> Result<SftpClient, SftpError>
     where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
     {
-        let (mut rd, mut wr) = tokio::io::split(stream);
         // Version exchange, before any task exists.
         let mut init = Wr::new(FXP_INIT, 4);
         init.u32(3);
@@ -362,7 +376,7 @@ impl SftpClient {
             wr.flush()
                 .await
                 .map_err(|e| SftpError::ConnectionLost(e.to_string()))?;
-            let frame = read_frame(&mut rd, 64 * 1024, &mut None).await?;
+            let frame = read_frame(&mut rd, 64 * 1024, None).await?;
             parse_version(&frame)
         };
         let ext = match tokio::time::timeout(opts.handshake_timeout, hs).await {
@@ -388,7 +402,8 @@ impl SftpClient {
                 max_handles: None,
                 from_server: false,
             }),
-            last_rx: Mutex::new(Instant::now()),
+            start: Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),
             answered_seq: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             handle_sem: Mutex::new(None),
@@ -406,17 +421,40 @@ impl SftpClient {
         // Writer.
         let shw = sh.clone();
         let writer = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if let Err(e) = wr.write_all(&frame).await {
-                    shw.fail(SftpError::ConnectionLost(e.to_string()));
-                    return;
+            const COALESCE_LIMIT: usize = 32 * 1024;
+            let mut batch = Vec::new();
+            while let Some(first) = rx.recv().await {
+                let mut next = Some(first);
+                while let Some(frame) = next.take().or_else(|| rx.try_recv().ok()) {
+                    if frame.len() >= COALESCE_LIMIT {
+                        if !batch.is_empty() {
+                            if let Err(e) = wr.write_all(&batch).await {
+                                shw.fail(SftpError::ConnectionLost(e.to_string()));
+                                return;
+                            }
+                            batch.clear();
+                        }
+                        if let Err(e) = wr.write_all(&frame).await {
+                            shw.fail(SftpError::ConnectionLost(e.to_string()));
+                            return;
+                        }
+                    } else {
+                        if batch.len() + frame.len() > COALESCE_LIMIT {
+                            if let Err(e) = wr.write_all(&batch).await {
+                                shw.fail(SftpError::ConnectionLost(e.to_string()));
+                                return;
+                            }
+                            batch.clear();
+                        }
+                        batch.extend_from_slice(&frame);
+                    }
                 }
-                // Batch whatever is already queued before flushing.
-                while let Ok(more) = rx.try_recv() {
-                    if let Err(e) = wr.write_all(&more).await {
+                if !batch.is_empty() {
+                    if let Err(e) = wr.write_all(&batch).await {
                         shw.fail(SftpError::ConnectionLost(e.to_string()));
                         return;
                     }
+                    batch.clear();
                 }
                 if let Err(e) = wr.flush().await {
                     shw.fail(SftpError::ConnectionLost(e.to_string()));
@@ -430,15 +468,19 @@ impl SftpClient {
         let shr = sh.clone();
         let reader = tokio::spawn(async move {
             loop {
-                let mut progress = Some(&shr.last_rx);
-                let frame = match read_frame(&mut rd, shr.opts.max_packet, &mut progress).await {
+                let frame = match read_frame(
+                    &mut rd,
+                    shr.opts.max_packet,
+                    Some((&shr.start, &shr.last_rx_ms)),
+                )
+                .await
+                {
                     Ok(f) => f,
                     Err(e) => {
                         shr.fail(e);
                         return;
                     }
                 };
-                *lock(&shr.last_rx) = Instant::now();
                 let (id, reply) = match parse_reply(frame) {
                     Ok(x) => x,
                     Err(WireError(why)) => {
@@ -484,7 +526,7 @@ impl SftpClient {
                     });
                     (!p.is_empty(), stuck)
                 };
-                if stuck || (waiting && lock(&sh.last_rx).elapsed() > sh.opts.request_timeout) {
+                if stuck || (waiting && sh.last_rx_elapsed() > sh.opts.request_timeout) {
                     sh.fail(SftpError::Timeout { op: "request" });
                     return;
                 }
@@ -605,7 +647,7 @@ impl SftpClient {
                 return Err(e);
             }
             if p.is_empty() {
-                *lock(&sh.last_rx) = Instant::now();
+                sh.touch_rx();
             }
             let seq = sh.next_seq.fetch_add(1, Ordering::Relaxed);
             p.insert(
@@ -672,8 +714,19 @@ impl SftpClient {
         handle: &[u8],
         extra: impl FnOnce(&mut Wr),
     ) -> Result<Reply, SftpError> {
+        self.handle_request_with_cap(op, ty, handle, 0, extra).await
+    }
+
+    async fn handle_request_with_cap(
+        &self,
+        op: &'static str,
+        ty: u8,
+        handle: &[u8],
+        extra_cap: usize,
+        extra: impl FnOnce(&mut Wr),
+    ) -> Result<Reply, SftpError> {
         self.request(op, |id| {
-            let mut w = Wr::new(ty, handle.len() + 32);
+            let mut w = Wr::new(ty, handle.len() + 32 + extra_cap);
             w.u32(id).string(handle);
             extra(&mut w);
             w.finish()
@@ -1314,7 +1367,7 @@ fn parse_version(frame: &[u8]) -> Result<Extensions, SftpError> {
 async fn read_frame<R: AsyncRead + Unpin>(
     rd: &mut R,
     cap: usize,
-    progress: &mut Option<&Mutex<Instant>>,
+    progress: Option<(&Instant, &AtomicU64)>,
 ) -> Result<Bytes, SftpError> {
     let mut lenb = [0u8; 4];
     rd.read_exact(&mut lenb).await.map_err(|e| {
@@ -1346,8 +1399,9 @@ async fn read_frame<R: AsyncRead + Unpin>(
                 "the server closed the SFTP channel in the middle of a packet".into(),
             ));
         }
-        if let Some(p) = progress {
-            *lock(p) = Instant::now();
+        if let Some((start, last_rx_ms)) = progress {
+            let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            last_rx_ms.store(ms, Ordering::Release);
         }
     }
     Ok(buf.freeze())
@@ -1419,7 +1473,7 @@ impl SftpFile {
         }
         let r = self
             .client
-            .handle_request("write", FXP_WRITE, &self.handle, |w| {
+            .handle_request_with_cap("write", FXP_WRITE, &self.handle, data.len(), |w| {
                 w.u64(offset).string(data);
             })
             .await?;

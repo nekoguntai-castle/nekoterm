@@ -288,6 +288,13 @@ fn defuse_short_alias(name: &str) -> String {
 /// case-insensitive file systems do (upper then lower, so `ß` and `SS` meet) and, on macOS,
 /// normalised to NFC.
 pub fn fold_key(name: &str, rules: LocalNameRules) -> String {
+    if name.is_ascii() {
+        return if rules.case_insensitive {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        };
+    }
     use unicode_normalization::UnicodeNormalization;
     let base: String = if rules.unicode_insensitive {
         name.nfc().collect()
@@ -357,7 +364,12 @@ impl NameSet {
     pub fn claim(&mut self, name: &str, rules: LocalNameRules) -> (String, bool) {
         let rules = self.eff(rules);
         let key = fold_key(name, rules);
-        if self.used.insert(key.clone()) || self.generated.remove(&key) {
+        let claimed = if self.generated.is_empty() {
+            self.used.insert(key)
+        } else {
+            self.used.insert(key.clone()) || self.generated.remove(&key)
+        };
+        if claimed {
             return (name.to_string(), false);
         }
         let mut n = 2u32;
