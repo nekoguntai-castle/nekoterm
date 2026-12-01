@@ -1153,9 +1153,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_8_creates_layouts_table_and_crud_works() {
+    fn migration_9_creates_layouts_table_and_crud_works() {
         let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 8);
+        assert_eq!(
+            s.schema_version().unwrap(),
+            crate::migrations::latest_version()
+        );
 
         let tree = split(
             LayoutAxis::Horizontal,
