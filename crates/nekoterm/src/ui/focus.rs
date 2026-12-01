@@ -62,6 +62,10 @@ pub enum Layer {
     QuickConnect,
     /// The bookmark sidebar (keyboard navigation), while the user has the keyboard there.
     Sidebar,
+    /// The right-side AI assistant drawer, while the user has focus there.
+    AiPanel,
+    /// The right-side widgets drawer, while the user has focus there.
+    WidgetsPanel,
     /// A password / host-key prompt inside the active pane of the active tab.
     SshPrompt,
     /// The active terminal.
@@ -85,6 +89,12 @@ pub struct FocusState {
     /// The user moved focus into the sidebar (click or shortcut) and has not left it.
     pub sidebar_active: bool,
     pub sidebar_visible: bool,
+    /// The user moved focus into the AI assistant drawer and has not left it.
+    pub ai_panel_active: bool,
+    pub ai_panel_visible: bool,
+    /// The user moved focus into the widgets drawer and has not left it.
+    pub widgets_panel_active: bool,
+    pub widgets_panel_visible: bool,
 }
 
 impl FocusState {
@@ -101,6 +111,10 @@ impl FocusState {
             Layer::QuickConnect
         } else if self.sidebar_active && self.sidebar_visible {
             Layer::Sidebar
+        } else if self.ai_panel_active && self.ai_panel_visible {
+            Layer::AiPanel
+        } else if self.widgets_panel_active && self.widgets_panel_visible {
+            Layer::WidgetsPanel
         } else if self.pane_question {
             // Never above the quick-connect bar or the sidebar: a question does not take typing
             // from them (the root does not even show the dialog then, `pane_question::place_with`).
@@ -225,6 +239,10 @@ pub enum Intent {
     ActivePane,
     /// Focus the sidebar list.
     Sidebar,
+    /// Focus the right-side AI assistant drawer input.
+    AiPanel,
+    /// Focus the right-side widgets drawer.
+    WidgetsPanel,
     /// Focus a currently shown browser in the docked Files view.
     Dock(FocusHandle),
     /// Give focus back to what had it before an overlay opened. Used only when that handle
@@ -483,6 +501,7 @@ mod tests {
                 quick_connect_open: bits & 8 != 0,
                 sidebar_active: true,
                 sidebar_visible: bits & 16 == 0,
+                ..FocusState::default()
             };
             let expected = if s.menu_open {
                 Layer::Menu
@@ -629,6 +648,7 @@ mod tests {
                 quick_connect_open: bits & 16 != 0,
                 sidebar_active: bits & 4 != 0,
                 sidebar_visible: true,
+                ..FocusState::default()
             };
             let overlay = s.menu_open
                 || s.palette_open
@@ -758,5 +778,29 @@ mod tests {
         s.modals.clear();
         s.menu_open = true;
         assert_eq!(s.owner(), Layer::Menu);
+    }
+
+    #[test]
+    fn ai_and_widgets_drawers_take_keyboard_only_when_visible_and_active() {
+        let mut s = base();
+        s.ai_panel_active = true;
+        s.ai_panel_visible = false;
+        assert_eq!(s.owner(), Layer::Terminal);
+        s.ai_panel_visible = true;
+        assert_eq!(s.owner(), Layer::AiPanel);
+        assert!(!s.keyboard_in_panes());
+        assert!(!terminal_may_have_keys(Some(s.owner())));
+        assert!(terminal_may_take_click(Some(s.owner())));
+
+        s.modals.push(10);
+        assert_eq!(s.owner(), Layer::Modal(10));
+        s.modals.clear();
+
+        s.ai_panel_active = false;
+        s.widgets_panel_visible = true;
+        s.widgets_panel_active = true;
+        assert_eq!(s.owner(), Layer::WidgetsPanel);
+        assert!(!terminal_may_have_keys(Some(s.owner())));
+        assert!(terminal_may_take_click(Some(s.owner())));
     }
 }

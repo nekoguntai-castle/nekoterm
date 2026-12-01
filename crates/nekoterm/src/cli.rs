@@ -19,6 +19,8 @@ pub enum Cli {
     Version,
     License,
     ThirdParty,
+    /// Run a headless read-only stdio MCP JSON-RPC 2.0 server (`nekoterm --mcp`).
+    Mcp,
     /// Start (or hand over to the running instance) with at most one thing to open.
     Run(Option<Open>),
 }
@@ -56,6 +58,7 @@ usage: nekoterm [URL]
        nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
        nekoterm telnet <host[:port]>
        nekoterm serial <port> [baud]
+       nekoterm --mcp
        nekoterm --selftest <output-dir>
 
   URL                  ssh://[user@]host[:port], telnet://host[:port], rdp://[user@]host[:port],
@@ -63,6 +66,7 @@ usage: nekoterm [URL]
                        before it connects (default: Cancel).
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
+  --mcp                run a read-only stdio MCP server (no GUI, zero secrets)
   --                   end of options
   -h, --help           show this help and exit
   -V, --version        show the version and exit
@@ -130,8 +134,9 @@ where
 {
     let mut it = args.into_iter();
     let mut open: Option<Open> = None;
-    let set = |o: Open, open: &mut Option<Open>| -> Result<(), CliError> {
-        if open.is_some() {
+    let mut mcp = false;
+    let set = |o: Open, open: &mut Option<Open>, mcp: bool| -> Result<(), CliError> {
+        if mcp || open.is_some() {
             return Err(CliError::OnlyOne);
         }
         *open = Some(o);
@@ -141,7 +146,7 @@ where
     while let Some(a) = it.next() {
         let a = a.as_ref();
         if options_ended || !a.starts_with('-') || a == "-" {
-            set(Open::Url(checked_url(a)?), &mut open)?;
+            set(Open::Url(checked_url(a)?), &mut open, mcp)?;
             continue;
         }
         // `--name=value` is the same as `--name value`.
@@ -155,6 +160,12 @@ where
             "-V" | "--version" if inline.is_none() => return Ok(Cli::Version),
             "--license" if inline.is_none() => return Ok(Cli::License),
             "--third-party" if inline.is_none() => return Ok(Cli::ThirdParty),
+            "--mcp" if inline.is_none() => {
+                if open.is_some() {
+                    return Err(CliError::OnlyOne);
+                }
+                mcp = true;
+            }
             "--bookmark" => {
                 let v = match inline {
                     Some(v) => v,
@@ -164,7 +175,7 @@ where
                         .ok_or(CliError::MissingValue("--bookmark"))?,
                 };
                 deep_link::check_bookmark_name(&v).map_err(refuse)?;
-                set(Open::Bookmark(v), &mut open)?;
+                set(Open::Bookmark(v), &mut open, mcp)?;
             }
             "--connect" => {
                 let v = match inline {
@@ -175,7 +186,7 @@ where
                         .ok_or(CliError::MissingValue("--connect"))?,
                 };
                 deep_link::parse_connect(&v).map_err(|e| refuse(format!("--connect: {e}")))?;
-                set(Open::Connect(v), &mut open)?;
+                set(Open::Connect(v), &mut open, mcp)?;
             }
             _ => {
                 // An option that was not understood might be a password typed into the wrong
@@ -184,7 +195,11 @@ where
             }
         }
     }
-    Ok(Cli::Run(open))
+    if mcp {
+        Ok(Cli::Mcp)
+    } else {
+        Ok(Cli::Run(open))
+    }
 }
 
 fn checked_url(a: &str) -> Result<String, CliError> {
@@ -215,6 +230,7 @@ mod tests {
         assert_eq!(p(&["-V"]), Ok(Cli::Version));
         assert_eq!(p(&["--license"]), Ok(Cli::License));
         assert_eq!(p(&["--third-party"]), Ok(Cli::ThirdParty));
+        assert_eq!(p(&["--mcp"]), Ok(Cli::Mcp));
         assert_eq!(
             p(&["ssh://u@h:22"]),
             Ok(Cli::Run(Some(Open::Url("ssh://u@h:22".into()))))
@@ -266,6 +282,8 @@ mod tests {
         );
         assert_eq!(refused(&["ssh://a", "ssh://b"]), CliError::OnlyOne);
         assert_eq!(refused(&["--connect", "h", "ssh://a"]), CliError::OnlyOne);
+        assert_eq!(refused(&["--mcp", "ssh://a"]), CliError::OnlyOne);
+        assert_eq!(refused(&["--bookmark", "a", "--mcp"]), CliError::OnlyOne);
         // After `--` an option-looking word is not an option, and is not a link either.
         assert!(matches!(refused(&["--", "--help"]), CliError::Refused(_)));
         assert!(matches!(refused(&["-"]), CliError::Refused(_)));

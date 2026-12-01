@@ -47,6 +47,10 @@ remote-desktop = [
     "tokio/time",
     "tokio/macros",
 ]
+# Provider-agnostic AI assistant HTTP/JSON client (src/ai.rs): OpenAI-compatible and Anthropic Messages API.
+ai = ["dep:ureq", "dep:rustls", "dep:serde", "dep:serde_json", "dep:zeroize"]
+# Model Context Protocol (MCP) JSON-RPC 2.0 server and stdio client (src/mcp.rs).
+mcp = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }

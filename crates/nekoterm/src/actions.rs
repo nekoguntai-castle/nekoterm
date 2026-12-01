@@ -261,6 +261,12 @@ pub enum Action {
     GenerateSshKey,
     /// Discover and attach to local Docker containers and Kubernetes pods.
     Containers,
+    /// Show or hide the right-side AI assistant drawer.
+    ToggleAiAssistant,
+    /// Show or hide the right-side widgets drawer.
+    ToggleWidgets,
+    /// Open the MCP server manager dialog.
+    ManageMcpServers,
 }
 
 /// What an argument may hold.
@@ -947,6 +953,9 @@ pub const KINDS: &[KindInfo] = &[
     plain("manage_triggers", "Highlights & triggers...", &[]),
     plain("generate_ssh_key", "Generate SSH key...", &[]),
     plain("containers", "Containers (Docker / Kubernetes)...", &[]),
+    plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
+    plain("toggle_widgets", "Toggle widgets drawer", &[]),
+    plain("manage_mcp_servers", "Manage MCP servers", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1323,6 +1332,9 @@ impl Action {
             Action::ManageTriggers => ("manage_triggers", vec![]),
             Action::GenerateSshKey => ("generate_ssh_key", vec![]),
             Action::Containers => ("containers", vec![]),
+            Action::ToggleAiAssistant => ("toggle_ai_assistant", vec![]),
+            Action::ToggleWidgets => ("toggle_widgets", vec![]),
+            Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
         }
     }
 
@@ -1722,6 +1734,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "manage_triggers" => Action::ManageTriggers,
         "generate_ssh_key" => Action::GenerateSshKey,
         "containers" => Action::Containers,
+        "toggle_ai_assistant" => Action::ToggleAiAssistant,
+        "toggle_widgets" => Action::ToggleWidgets,
+        "manage_mcp_servers" => Action::ManageMcpServers,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -3731,9 +3746,12 @@ mod tests {
                 Action::ManageTriggers => 64,
                 Action::GenerateSshKey => 65,
                 Action::Containers => 66,
+                Action::ToggleAiAssistant => 67,
+                Action::ToggleWidgets => 68,
+                Action::ManageMcpServers => 69,
             }
         }
-        const VARIANTS: usize = 66;
+        const VARIANTS: usize = 69;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4083,7 +4101,10 @@ mod tests {
                 | Action::ExportAsciinema
                 | Action::ManageTriggers
                 | Action::GenerateSshKey
-                | Action::Containers => false,
+                | Action::Containers
+                | Action::ToggleAiAssistant
+                | Action::ToggleWidgets
+                | Action::ManageMcpServers => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

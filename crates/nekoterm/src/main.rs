@@ -16,6 +16,7 @@ mod version_res;
 #[macro_use]
 mod diag_log;
 mod actions;
+mod ai_panel;
 mod alloc_tuning;
 mod app;
 mod appearance;
@@ -47,6 +48,8 @@ mod keygen_ui;
 mod keys;
 mod left_panel;
 mod mark_cache;
+mod mcp_modal;
+mod mcp_server;
 mod mouse;
 mod notice_view;
 mod pacer;
@@ -95,6 +98,7 @@ mod ui;
 mod update;
 mod view;
 mod whats_new;
+mod widgets_panel;
 mod x11;
 mod x11_dialog;
 
@@ -181,6 +185,7 @@ fn main() -> std::process::ExitCode {
                 print!("{}", cli::third_party_text());
                 return std::process::ExitCode::SUCCESS;
             }
+            Ok(cli::Cli::Mcp) => return mcp_server::run_stdio(),
             Ok(cli::Cli::Run(open)) => opens.extend(open),
             Err(e) => {
                 eprintln!("nekoterm: {e}");

@@ -341,6 +341,8 @@ pub enum DialogKind {
     Keygen,
     /// Discover local Docker containers & Kubernetes pods and attach a shell.
     Containers,
+    /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
+    McpServers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

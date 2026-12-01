@@ -688,8 +688,14 @@ impl Store {
                 copied.push(k);
             }
         }
+        let ai_key_id = self.ai_api_key_id()?;
+        let mut ai_copied = false;
+        if let Some(v) = from.get(&ai_key_id)? {
+            to.set(&ai_key_id, &v)?;
+            ai_copied = true;
+        }
         let mut report = MigrationReport {
-            copied: copied.len(),
+            copied: copied.len() + usize::from(ai_copied),
             deleted_from_source: 0,
         };
         if delete_source {
@@ -697,6 +703,9 @@ impl Store {
                 if from.delete(k)? {
                     report.deleted_from_source += 1;
                 }
+            }
+            if ai_copied && from.kind() != to.kind() && from.delete(&ai_key_id)? {
+                report.deleted_from_source += 1;
             }
             // The source's key goes only when nothing bound is left there that it vouches for,
             // and only when the source is not the same kind of store as the target (the same
@@ -871,5 +880,74 @@ mod tests {
             unbound_secret_keys(&old, &l),
             secret_keys_for_bookmark(&old)
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct MockKeychainStore {
+        map: std::sync::Mutex<std::collections::HashMap<SecretKey, SecretString>>,
+    }
+
+    impl SecretStore for MockKeychainStore {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            self.map.lock().unwrap().insert(key.clone(), value.clone());
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            Ok(self.map.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    #[test]
+    fn migrate_secrets_moves_ai_api_key_between_backends() {
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        s.save_ai_api_key(&vault, &SecretString::new("sk-migrate-123"))
+            .expect("save ai key");
+
+        let target = MockKeychainStore::default();
+        let report = s.migrate_secrets(&vault, &target, true).expect("migrate");
+        assert_eq!((report.copied, report.deleted_from_source), (1, 1));
+        assert!(
+            s.lease_ai_api_key(&vault).expect("lease src").is_none(),
+            "AI key should be removed from source when delete_source = true"
+        );
+        let tgt_lease = s
+            .lease_ai_api_key(&target)
+            .expect("lease tgt")
+            .expect("AI key present in target");
+        assert_eq!(
+            tgt_lease.with(|v| v.as_str().to_string()).as_deref(),
+            Some("sk-migrate-123")
+        );
+
+        // Same-kind migration must not delete the source key.
+        let same_kind = MockKeychainStore::default();
+        let same_report = s
+            .migrate_secrets(&target, &same_kind, true)
+            .expect("same-kind migrate");
+        assert_eq!(
+            (same_report.copied, same_report.deleted_from_source),
+            (1, 0)
+        );
+        assert!(s
+            .lease_ai_api_key(&target)
+            .expect("still in target")
+            .is_some());
+        assert!(s
+            .lease_ai_api_key(&same_kind)
+            .expect("also in same_kind")
+            .is_some());
     }
 }

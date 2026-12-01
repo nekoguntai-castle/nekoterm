@@ -212,3 +212,36 @@ fn unfocused_pane_dim_row_appears_in_terminal_settings(cx: &mut TestAppContext) 
         assert_eq!(crate::ui::tiles::unfocused_dim_percent(&d.s), 0);
     });
 }
+
+#[gpui::test]
+fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::General);
+    dialog.read_with(cx, |d, _| {
+        assert!(crate::mcp_modal::load_servers(&d.s).is_empty());
+    });
+
+    let srv_json = serde_json::to_string(&vec![nekoterm_core::mcp::McpServerConfig {
+        id: "srv-1".into(),
+        name: "Local".into(),
+        command: "nekoterm".into(),
+        args: vec!["--mcp".into()],
+        enabled: true,
+        confirmed: true,
+    }])
+    .unwrap();
+    let mut updated = nekoterm_store::AppSettings::default();
+    updated.extra.insert(
+        crate::mcp_modal::MCP_SERVERS_KEY.into(),
+        serde_json::Value::String(srv_json),
+    );
+    cx.update(|_, app| {
+        app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(updated)));
+    });
+    redraw(cx);
+
+    dialog.read_with(cx, |d, _| {
+        let servers = crate::mcp_modal::load_servers(&d.s);
+        assert_eq!(servers.len(), 1);
+        assert!(servers[0].may_spawn());
+    });
+}

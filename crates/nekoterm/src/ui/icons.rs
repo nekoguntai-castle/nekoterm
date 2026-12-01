@@ -407,7 +407,6 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         _ => "terminal",
     }
 }
->>>>>>> a150329 (feat(toolbar): global customizable toolbar, drag-and-drop editor, widgets, and send_text action)
 
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
@@ -468,7 +467,6 @@ mod tests {
             ("lock", LOCK),
             ("sidebar", SIDEBAR),
             ("grip", GRIP),
->>>>>>> a150329 (feat(toolbar): global customizable toolbar, drag-and-drop editor, widgets, and send_text action)
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {

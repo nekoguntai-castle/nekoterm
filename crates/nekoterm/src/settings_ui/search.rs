@@ -245,6 +245,9 @@ impl SettingsDialog {
             self.import_path.read(cx).focus_handle(cx),
             self.export_path.read(cx).focus_handle(cx),
             self.sync_path.read(cx).focus_handle(cx),
+            self.ai_endpoint.read(cx).focus_handle(cx),
+            self.ai_model.read(cx).focus_handle(cx),
+            self.ai_key_input.read(cx).focus_handle(cx),
             l.directory.read(cx).focus_handle(cx),
             l.pattern.read(cx).focus_handle(cx),
             self.size.read(cx).focus_handle(cx),
@@ -604,6 +607,33 @@ impl SettingsDialog {
                     let loc = crate::i18n::from_settings(&self.s).as_setting_str();
                     self.locale_select
                         .update(cx, |sel, cx| sel.set_selected(Some(loc), cx));
+                }
+                crate::ai_panel::AI_ENDPOINT_KEY => {
+                    let t = self
+                        .s
+                        .extra
+                        .get(crate::ai_panel::AI_ENDPOINT_KEY)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.ai_endpoint.update(cx, |f, cx| f.set_text(&t, cx));
+                    self.ai_endpoint_err = if t.trim().is_empty() {
+                        None
+                    } else {
+                        nekoterm_core::ai::validate_endpoint_url(&t)
+                            .err()
+                            .map(|e| e.to_string())
+                    };
+                }
+                crate::ai_panel::AI_MODEL_KEY => {
+                    let t = self
+                        .s
+                        .extra
+                        .get(crate::ai_panel::AI_MODEL_KEY)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
                 }
                 _ => {}
             }

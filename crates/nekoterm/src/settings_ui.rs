@@ -647,6 +647,10 @@ pub struct SettingsDialog {
     sync_path: Entity<TextField>,
     sync_status: Option<nekoterm_store::sync::SyncStatus>,
     sync_msg: Option<String>,
+    ai_endpoint: Entity<TextField>,
+    ai_endpoint_err: Option<String>,
+    ai_model: Entity<TextField>,
+    ai_key_input: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -844,6 +848,38 @@ impl SettingsDialog {
             }
             f
         });
+        let ai_endpoint_val = s
+            .extra
+            .get(crate::ai_panel::AI_ENDPOINT_KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ai_endpoint = cx.new(|cx| {
+            TextField::new("settings-ai-endpoint", cx)
+                .placeholder("https://api.openai.com/v1 or http://localhost:11434/v1")
+                .with_text(ai_endpoint_val)
+        });
+        let ai_endpoint_err = if ai_endpoint_val.trim().is_empty() {
+            None
+        } else {
+            nekoterm_core::ai::validate_endpoint_url(ai_endpoint_val)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let ai_model_val = s
+            .extra
+            .get(crate::ai_panel::AI_MODEL_KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ai_model = cx.new(|cx| {
+            TextField::new("settings-ai-model", cx)
+                .placeholder("llama3.2 / gpt-4o-mini / claude-sonnet-4-5")
+                .with_text(ai_model_val)
+        });
+        let ai_key_input = cx.new(|cx| {
+            TextField::new("settings-ai-key", cx)
+                .masked()
+                .placeholder("Enter API key to save in Vault / Keychain")
+        });
 
         // The font family: a combo (installed fonts to pick from, free text accepted).
         subs.push(
@@ -1007,6 +1043,68 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
+        subs.push(
+            cx.subscribe(&ai_endpoint, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.ai_endpoint_err = if t.is_empty() {
+                        None
+                    } else {
+                        nekoterm_core::ai::validate_endpoint_url(&t)
+                            .err()
+                            .map(|e| e.to_string())
+                    };
+                    if this.ai_endpoint_err.is_none() {
+                        this.queue(
+                            crate::ai_panel::AI_ENDPOINT_KEY,
+                            move |s| {
+                                if t.is_empty() {
+                                    s.extra.remove(crate::ai_panel::AI_ENDPOINT_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_ENDPOINT_KEY.into(),
+                                        t.clone().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.queue(
+                        crate::ai_panel::AI_MODEL_KEY,
+                        move |s| {
+                            if t.is_empty() {
+                                s.extra.remove(crate::ai_panel::AI_MODEL_KEY);
+                            } else {
+                                s.extra
+                                    .insert(crate::ai_panel::AI_MODEL_KEY.into(), t.clone().into());
+                            }
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&ai_key_input, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Submit => this.save_ai_api_key(cx),
+                FieldEvent::Cancel => this.close(cx),
+                FieldEvent::Changed => {}
+            }),
+        );
 
         let search = cx.new(|cx| {
             TextField::new("settings-search", cx)
@@ -1020,11 +1118,12 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.escape(cx),
             }),
         );
-        // An import (or another window) changed the settings: the label rows and sync status follow.
+        // An import (or another window / modal like MCP Servers) changed the settings: resync live rows.
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
             |this: &mut SettingsDialog, cx| {
                 this.env_resync(cx);
                 this.sync_resync(cx);
+                this.sync_mcp_servers_from_global(cx);
             },
         ));
         // The root ended the preview by itself (another tab came to the front): the theme shown
@@ -1075,6 +1174,10 @@ impl SettingsDialog {
             sync_path,
             sync_status: None,
             sync_msg: None,
+            ai_endpoint,
+            ai_endpoint_err,
+            ai_model,
+            ai_key_input,
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -1962,6 +2065,9 @@ impl SettingsDialog {
             &self.import_path,
             &self.export_path,
             &self.sync_path,
+            &self.ai_endpoint,
+            &self.ai_model,
+            &self.ai_key_input,
             &self.bg.path,
             &self.search,
         ] {
@@ -2433,6 +2539,339 @@ impl SettingsDialog {
             )
             .child(self.render_sync_section(p, cx))
             .child(self.render_env_labels(p, cx))
+            .child(self.render_ai_mcp(p, cx))
+    }
+
+    fn sync_mcp_servers_from_global(&mut self, cx: &mut Context<Self>) {
+        if self.pending.contains_key(crate::mcp_modal::MCP_SERVERS_KEY) {
+            return;
+        }
+        let fresh = crate::app::settings(cx)
+            .extra
+            .get(crate::mcp_modal::MCP_SERVERS_KEY)
+            .cloned();
+        let changed = self.s.extra.get(crate::mcp_modal::MCP_SERVERS_KEY) != fresh.as_ref();
+        match fresh {
+            Some(v) => {
+                self.s
+                    .extra
+                    .insert(crate::mcp_modal::MCP_SERVERS_KEY.to_string(), v);
+            }
+            None => {
+                self.s.extra.remove(crate::mcp_modal::MCP_SERVERS_KEY);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn save_ai_api_key(&mut self, cx: &mut Context<Self>) {
+        enum SaveErr {
+            NeedsUnlock(String),
+            Message(String),
+        }
+        let raw = self.ai_key_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            self.toast(ToastLevel::Info, "Enter an API key first.", cx);
+            return;
+        }
+        let secret = nekoterm_store::SecretString::new(raw);
+        with_store(
+            cx,
+            move |svc| -> Result<(), SaveErr> {
+                let save_once = || {
+                    let secrets = svc.secret_store()?;
+                    svc.store().save_ai_api_key(&*secrets, &secret)
+                };
+                let res = match save_once() {
+                    Err(nekoterm_store::Error::BackendChanged) => {
+                        svc.forget_secret_store();
+                        save_once()
+                    }
+                    r => r,
+                };
+                res.map_err(|e| {
+                    if matches!(
+                        e,
+                        nekoterm_store::Error::VaultLocked
+                            | nekoterm_store::Error::VaultNotInitialised
+                            | nekoterm_store::Error::VaultChanged
+                    ) {
+                        SaveErr::NeedsUnlock(crate::app::describe_store_error(&e))
+                    } else {
+                        SaveErr::Message(crate::app::describe_store_error_for(svc, &e))
+                    }
+                })
+            },
+            |this, res, cx| match res {
+                Some(Ok(())) => {
+                    this.ai_key_input.update(cx, |f, cx| f.clear(cx));
+                    this.queue(
+                        crate::ai_panel::AI_KEY_SOURCE_KEY,
+                        |s| {
+                            s.extra
+                                .insert(crate::ai_panel::AI_KEY_SOURCE_KEY.into(), "vault".into());
+                        },
+                        cx,
+                    );
+                    this.toast(
+                        ToastLevel::Success,
+                        "AI API key saved to encrypted storage.",
+                        cx,
+                    );
+                }
+                Some(Err(SaveErr::NeedsUnlock(why))) => {
+                    this.toast(ToastLevel::Info, why, cx);
+                    cx.emit(AppRequest::Open(DialogKind::Unlock {
+                        reason: "Unlock to save your AI API key.".into(),
+                    }));
+                }
+                Some(Err(SaveErr::Message(why))) => {
+                    this.toast(ToastLevel::Error, why, cx);
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn clear_ai_api_key(&mut self, cx: &mut Context<Self>) {
+        enum ClearErr {
+            NeedsUnlock(String),
+            Message(String),
+        }
+        with_store(
+            cx,
+            |svc| -> Result<bool, ClearErr> {
+                let del_once = || {
+                    let secrets = svc.secret_store()?;
+                    svc.store().delete_ai_api_key(&*secrets)
+                };
+                let res = match del_once() {
+                    Err(nekoterm_store::Error::BackendChanged) => {
+                        svc.forget_secret_store();
+                        del_once()
+                    }
+                    r => r,
+                };
+                res.map_err(|e| {
+                    if matches!(
+                        e,
+                        nekoterm_store::Error::VaultLocked
+                            | nekoterm_store::Error::VaultNotInitialised
+                            | nekoterm_store::Error::VaultChanged
+                    ) {
+                        ClearErr::NeedsUnlock(crate::app::describe_store_error(&e))
+                    } else {
+                        ClearErr::Message(crate::app::describe_store_error_for(svc, &e))
+                    }
+                })
+            },
+            |this, res, cx| match res {
+                Some(Ok(true)) => {
+                    this.toast(ToastLevel::Success, "Saved AI API key removed.", cx);
+                }
+                Some(Ok(false)) => {
+                    this.toast(ToastLevel::Info, "No AI API key was saved.", cx);
+                }
+                Some(Err(ClearErr::NeedsUnlock(why))) => {
+                    this.toast(ToastLevel::Info, why, cx);
+                    cx.emit(AppRequest::Open(DialogKind::Unlock {
+                        reason: "Unlock to remove your saved AI API key.".into(),
+                    }));
+                }
+                Some(Err(ClearErr::Message(why))) => {
+                    this.toast(ToastLevel::Error, why, cx);
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn render_ai_mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use nekoterm_core::ai::{AiKeySource, AiProvider};
+        let (provider, _ep, _model, key_source) = crate::ai_panel::read_ai_settings(&self.s);
+        let prov_seg =
+            |id: &'static str, label: &'static str, v: AiProvider, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    provider == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::ai_panel::AI_PROVIDER_KEY,
+                            move |s| {
+                                if v == AiProvider::Disabled {
+                                    s.extra.remove(crate::ai_panel::AI_PROVIDER_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_PROVIDER_KEY.into(),
+                                        v.as_str().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                )
+            };
+        let prov_segs = vec![
+            prov_seg("ai-prov-off", "Disabled", AiProvider::Disabled, cx),
+            prov_seg(
+                "ai-prov-openai",
+                "OpenAI-compatible",
+                AiProvider::OpenAiCompat,
+                cx,
+            ),
+            prov_seg("ai-prov-ant", "Anthropic", AiProvider::Anthropic, cx),
+        ];
+
+        let ks_seg =
+            |id: &'static str, label: &'static str, v: AiKeySource, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    key_source == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::ai_panel::AI_KEY_SOURCE_KEY,
+                            move |s| {
+                                if v == AiKeySource::None {
+                                    s.extra.remove(crate::ai_panel::AI_KEY_SOURCE_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::ai_panel::AI_KEY_SOURCE_KEY.into(),
+                                        v.as_str().into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                )
+            };
+        let ks_segs = vec![
+            ks_seg("ai-ks-none", "None", AiKeySource::None, cx),
+            ks_seg("ai-ks-vault", "Vault / Keychain", AiKeySource::Vault, cx),
+            ks_seg("ai-ks-env", "Env variable", AiKeySource::Env, cx),
+        ];
+
+        let mut ep_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.ai_endpoint.clone());
+        if let Some(err) = &self.ai_endpoint_err {
+            ep_col = ep_col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.danger))
+                    .child(err.clone()),
+            );
+        }
+
+        let servers = crate::mcp_modal::load_servers(&self.s);
+        let enabled_count = servers.iter().filter(|s| s.may_spawn()).count();
+        let mcp_hint = format!(
+            "{} configured, {} confirmed & enabled (machine-local, never exported)",
+            servers.len(),
+            enabled_count
+        );
+
+        let key_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().flex_1().min_w_0().child(self.ai_key_input.clone()))
+            .child(button(
+                "ai-key-save",
+                "Save key",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| this.save_ai_api_key(cx)),
+            ))
+            .child(button(
+                "ai-key-clear",
+                "Clear key",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|this, _e, _w, cx| this.clear_ai_api_key(cx)),
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("AI Assistant & MCP", p))
+            .child(self.setting_row_stacked(
+                crate::ai_panel::AI_PROVIDER_KEY,
+                form_row_stacked(
+                    "AI assistant provider",
+                    Some("Disabled by default. Zero network calls are made until enabled and sent.".into()),
+                    segmented("ai-provider", p, prov_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::ai_panel::AI_ENDPOINT_KEY,
+                form_row(
+                    "AI endpoint URL",
+                    Some("https:// for remote hosts; http:// allowed only for localhost/127.0.0.1/[::1]".into()),
+                    ep_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::ai_panel::AI_MODEL_KEY,
+                form_row("AI model", None, self.ai_model.clone(), p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row_stacked(
+                crate::ai_panel::AI_KEY_SOURCE_KEY,
+                form_row_stacked(
+                    "AI API key source",
+                    Some("Vault / Keychain uses encrypted storage (meta:ai); Env uses NEKOTERM_AI_API_KEY.".into()),
+                    segmented("ai-key-source", p, ks_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(form_row_stacked(
+                "AI API key (Vault / Keychain)",
+                Some("Stored encrypted under meta:ai (never shown in Saved Passwords or logs).".into()),
+                key_controls,
+                p,
+            ))
+            .child(self.setting_row(
+                crate::mcp_modal::MCP_SERVERS_KEY,
+                form_row(
+                    "MCP servers",
+                    Some(mcp_hint.into()),
+                    button(
+                        "manage-mcp-open",
+                        "Manage MCP servers...",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::McpServers))
+                        }),
+                    ),
+                    p,
+                ),
+                p,
+                cx,
+            ))
     }
 
     fn browse_sync_path(&mut self, cx: &mut Context<Self>) {
