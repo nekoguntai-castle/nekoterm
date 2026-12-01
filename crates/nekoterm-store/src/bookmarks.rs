@@ -14,12 +14,13 @@ use crate::store::Store;
 use crate::theme::optional;
 use crate::util::{fold, new_id, now_ms};
 
-/// The label is read out of the document (`json_extract`) rather than kept in a column of its
-/// own, so labels need no schema change; a document that is not valid JSON has none.
-const SUMMARY_COLS: &str =
-    "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
-     CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END, \
-     CASE WHEN json_valid(data) THEN json_extract(data, '$.profile_id') END";
+/// Summary columns, including denormalised `env_label` and `profile_id` maintained on write.
+macro_rules! summary_cols {
+    () => {
+        "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, env_label, profile_id"
+    };
+}
+const SUMMARY_COLS: &str = summary_cols!();
 
 fn split_tags(s: &str) -> Vec<String> {
     s.split('\n')
@@ -65,7 +66,11 @@ fn row_group(r: &Row<'_>) -> rusqlite::Result<Group> {
         extra: serde_json::from_str(&extra).unwrap_or_default(),
     })
 }
-const GROUP_COLS: &str = "id, parent_id, name, color, sort_order, created_at, updated_at, extra";
+macro_rules! group_cols {
+    () => {
+        "id, parent_id, name, color, sort_order, created_at, updated_at, extra"
+    };
+}
 
 /// Reject text that would be typed into a shell or used as a directory when it holds control
 /// characters: a start directory of Ctrl-U, a command and CR would run that command.
@@ -143,25 +148,36 @@ pub(crate) fn validate(
 }
 
 pub(crate) fn group_exists(conn: &Connection, id: &str) -> Result<bool> {
-    Ok(optional(conn.query_row("SELECT 1 FROM groups WHERE id = ?1", [id], |_| Ok(())))?.is_some())
+    Ok(optional(
+        conn.prepare_cached("SELECT 1 FROM groups WHERE id = ?1")?
+            .query_row([id], |_| Ok(())),
+    )?
+    .is_some())
 }
 
 fn next_bookmark_order(conn: &Connection, group: Option<&str>) -> Result<i64> {
-    let max: Option<i64> = conn.query_row(
-        "SELECT MAX(sort_order) FROM bookmarks WHERE group_id IS ?1",
-        [group],
-        |r| r.get(0),
-    )?;
+    let max: Option<i64> = conn
+        .prepare_cached("SELECT MAX(sort_order) FROM bookmarks WHERE group_id IS ?1")?
+        .query_row([group], |r| r.get(0))?;
     Ok(max.map(|m| m + 1).unwrap_or(0))
 }
 
 fn next_group_order(conn: &Connection, parent: Option<&str>) -> Result<i64> {
-    let max: Option<i64> = conn.query_row(
-        "SELECT MAX(sort_order) FROM groups WHERE parent_id IS ?1",
-        [parent],
-        |r| r.get(0),
-    )?;
+    let max: Option<i64> = conn
+        .prepare_cached("SELECT MAX(sort_order) FROM groups WHERE parent_id IS ?1")?
+        .query_row([parent], |r| r.get(0))?;
     Ok(max.map(|m| m + 1).unwrap_or(0))
+}
+
+fn search_text_for(b: &Bookmark) -> String {
+    let title = b.title.replace('\n', " ");
+    fold(&format!(
+        "{}\n{}\n{}\n{}",
+        title,
+        b.session.host(),
+        b.session.username(),
+        b.tags.join("\n")
+    ))
 }
 
 /// Insert a bookmark exactly as given (ids, times and order are kept).
@@ -172,35 +188,34 @@ pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
             return Err(Error::not_found("group", g));
         }
     }
-    let search = fold(&format!(
-        "{}\n{}\n{}\n{}",
+    let search = search_text_for(b);
+    let env_label = b.env_label();
+    let profile_id = b.profile_id.as_deref().filter(|s| crate::util::valid_id(s));
+    conn.prepare_cached(
+        "INSERT INTO bookmarks(id, group_id, kind, title, host, username, tags, color, sort_order,
+                               created_at, updated_at, last_used_at, use_count, search_text, data,
+                               env_label, profile_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+    )?
+    .execute(params![
+        b.id,
+        b.group_id,
+        b.kind_str(),
         b.title,
         b.session.host(),
         b.session.username(),
-        b.tags.join("\n")
-    ));
-    conn.execute(
-        "INSERT INTO bookmarks(id, group_id, kind, title, host, username, tags, color, sort_order,
-                               created_at, updated_at, last_used_at, use_count, search_text, data)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-        params![
-            b.id,
-            b.group_id,
-            b.kind_str(),
-            b.title,
-            b.session.host(),
-            b.session.username(),
-            b.tags.join("\n"),
-            b.color,
-            b.sort_order,
-            b.created_at,
-            b.updated_at,
-            b.last_used_at,
-            b.use_count as i64,
-            search,
-            serde_json::to_string(b)?
-        ],
-    )
+        b.tags.join("\n"),
+        b.color,
+        b.sort_order,
+        b.created_at,
+        b.updated_at,
+        b.last_used_at,
+        b.use_count as i64,
+        search,
+        serde_json::to_string(b)?,
+        env_label,
+        profile_id
+    ])
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(f, _)
             if f.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -215,41 +230,47 @@ pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     Ok(())
 }
 
+/// SQL that clears a bookmark's last-used time in the column and in the stored data, with no
+/// validation: forgetting history must work for a bookmark the validator would refuse.
+macro_rules! clear_use {
+    () => {
+        "last_used_at = NULL, data = CASE WHEN json_valid(data) THEN json_remove(data, '$.last_used_at') ELSE data END"
+    };
+}
+
 /// Clear a bookmark's "last used" time (column and stored data together, so they never disagree).
 fn forget_use(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute(
-        &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE id = ?1"),
-        [id],
-    )?;
+    conn.prepare_cached(concat!(
+        "UPDATE bookmarks SET ",
+        clear_use!(),
+        " WHERE id = ?1"
+    ))?
+    .execute([id])?;
     Ok(())
 }
 
-/// SQL that clears a bookmark's last-used time in the column and in the stored data, with no
-/// validation: forgetting history must work for a bookmark the validator would refuse.
-const CLEAR_USE: &str = "last_used_at = NULL, data = CASE WHEN json_valid(data) THEN json_remove(data, '$.last_used_at') ELSE data END";
-
-pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
-    // Overrides a newer build wrote and this one does not allow are kept as stored: only what
-    // this write adds or changes is checked.
-    let stored = get_raw(conn, &b.id).ok().flatten().map(|s| s.overrides);
-    validate(b, stored.as_ref())?;
+pub(crate) fn update_raw_with_stored(
+    conn: &Connection,
+    b: &Bookmark,
+    stored_overrides: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<()> {
+    validate(b, stored_overrides)?;
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));
         }
     }
-    let search = fold(&format!(
-        "{}\n{}\n{}\n{}",
-        b.title,
-        b.session.host(),
-        b.session.username(),
-        b.tags.join("\n")
-    ));
-    let n = conn.execute(
-        "UPDATE bookmarks SET group_id=?2, kind=?3, title=?4, host=?5, username=?6, tags=?7, color=?8,
-             sort_order=?9, created_at=?10, updated_at=?11, last_used_at=?12, use_count=?13, search_text=?14, data=?15
-         WHERE id=?1",
-        params![
+    let search = search_text_for(b);
+    let env_label = b.env_label();
+    let profile_id = b.profile_id.as_deref().filter(|s| crate::util::valid_id(s));
+    let n = conn
+        .prepare_cached(
+            "UPDATE bookmarks SET group_id=?2, kind=?3, title=?4, host=?5, username=?6, tags=?7, color=?8,
+                 sort_order=?9, created_at=?10, updated_at=?11, last_used_at=?12, use_count=?13, search_text=?14, data=?15,
+                 env_label=?16, profile_id=?17
+             WHERE id=?1",
+        )?
+        .execute(params![
             b.id,
             b.group_id,
             b.kind_str(),
@@ -264,21 +285,29 @@ pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
             b.last_used_at,
             b.use_count as i64,
             search,
-            serde_json::to_string(b)?
-        ],
-    )?;
+            serde_json::to_string(b)?,
+            env_label,
+            profile_id
+        ])?;
     if n == 0 {
         return Err(Error::not_found("bookmark", &b.id));
     }
     Ok(())
 }
 
+#[allow(dead_code)]
+pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
+    // Overrides a newer build wrote and this one does not allow are kept as stored: only what
+    // this write adds or changes is checked.
+    let stored = get_raw(conn, &b.id).ok().flatten().map(|s| s.overrides);
+    update_raw_with_stored(conn, b, stored.as_ref())
+}
+
 pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Option<Bookmark>> {
-    let data: Option<String> = optional(conn.query_row(
-        "SELECT data FROM bookmarks WHERE id = ?1",
-        [id],
-        |r| r.get(0),
-    ))?;
+    let data: Option<String> = optional(
+        conn.prepare_cached("SELECT data FROM bookmarks WHERE id = ?1")?
+            .query_row([id], |r| r.get(0)),
+    )?;
     data.map(|d| serde_json::from_str(&d).map_err(Error::from))
         .transpose()
 }
@@ -294,8 +323,13 @@ pub(crate) fn delete_raw(conn: &Connection, ids: &[String]) -> Result<DeleteBook
         let Some(b) = get_raw(conn, id)? else {
             continue;
         };
-        if conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id])? > 0 {
-            conn.execute("DELETE FROM vault_secrets WHERE owner = ?1", [id])?;
+        if conn
+            .prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?
+            .execute([id])?
+            > 0
+        {
+            conn.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1")?
+                .execute([id])?;
             crate::binding::forget_owner(conn, id)?;
             report
                 .secret_keys
@@ -309,33 +343,46 @@ pub(crate) fn delete_raw(conn: &Connection, ids: &[String]) -> Result<DeleteBook
     Ok(report)
 }
 
+enum DanglingFilter<'a> {
+    Only(HashSet<&'a str>),
+    Missing(HashSet<String>),
+}
+
 /// Jump-chain references to missing bookmarks. With `only`, just references to
 /// those ids (used right after a deletion); without, every reference to an id
 /// that does not exist.
 pub(crate) fn dangling_on(conn: &Connection, only: Option<&[String]>) -> Result<Vec<DanglingRef>> {
-    let existing: HashSet<String> = {
-        let mut st = conn.prepare("SELECT id FROM bookmarks")?;
-        let v: HashSet<String> = st
+    if only.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let filter = match only {
+        Some(ids) => DanglingFilter::Only(ids.iter().map(String::as_str).collect()),
+        None => {
+            let mut st = conn.prepare_cached("SELECT id FROM bookmarks")?;
+            let v: HashSet<String> = st
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            DanglingFilter::Missing(v)
+        }
+    };
+    let rows: Vec<String> = {
+        let mut st = conn.prepare_cached(
+            "SELECT data FROM bookmarks WHERE kind = 'ssh' AND instr(data, '\"jump_chain\"') > 0",
+        )?;
+        let v: Vec<String> = st
             .query_map([], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
         v
     };
-    let rows: Vec<(String, String)> = {
-        let mut st = conn.prepare("SELECT id, data FROM bookmarks WHERE kind = 'ssh' AND instr(data, '\"jump_chain\"') > 0")?;
-        let v: Vec<(String, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        v
-    };
     let mut out = Vec::new();
-    for (_, data) in rows {
+    for data in rows {
         let b: Bookmark = serde_json::from_str(&data)?;
         if let Session::Ssh(s) = &b.session {
             for j in &s.jump_chain {
                 if let JumpHost::Bookmark { bookmark_id } = j {
-                    let missing = match only {
-                        Some(ids) => ids.contains(bookmark_id),
-                        None => !existing.contains(bookmark_id),
+                    let missing = match &filter {
+                        DanglingFilter::Only(set) => set.contains(bookmark_id.as_str()),
+                        DanglingFilter::Missing(set) => !set.contains(bookmark_id),
                     };
                     if missing {
                         out.push(DanglingRef {
@@ -406,13 +453,12 @@ impl Store {
             b.last_used_at = old.last_used_at;
             b.use_count = old.use_count;
             b.updated_at = now_ms();
-            update_raw(tx, &b)?;
+            update_raw_with_stored(tx, &b, Some(&old.overrides))?;
             let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+            let mut del =
+                tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?;
             for k in &dropped {
-                tx.execute(
-                    "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
-                    params![k.owner, k.slot],
-                )?;
+                del.execute(params![k.owner, k.slot])?;
                 crate::binding::forget_binding(tx, k)?;
             }
             Ok(dropped)
@@ -440,7 +486,7 @@ impl Store {
     /// document; prefer [`Store::list_summaries`] for UI lists.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
         self.with_conn(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(
                 "SELECT data FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE",
             )?;
             let it = st.query_map([], |r| r.get::<_, String>(0))?;
@@ -453,20 +499,16 @@ impl Store {
     }
 
     pub fn list_summaries(&self) -> Result<Vec<BookmarkSummary>> {
-        self.with_conn(|c| {
-            let mut st = c.prepare(&format!(
-                "SELECT {SUMMARY_COLS} FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE"
-            ))?;
-            let it = st.query_map([], row_summary)?;
-            Ok(it.collect::<std::result::Result<_, _>>()?)
-        })
+        self.with_conn(list_summaries_on)
     }
 
     /// Bookmarks directly inside `group` (`None` = top level), in display order.
     pub fn bookmarks_in_group(&self, group: Option<&str>) -> Result<Vec<BookmarkSummary>> {
         self.with_conn(|c| {
-            let mut st = c.prepare(&format!(
-                "SELECT {SUMMARY_COLS} FROM bookmarks WHERE group_id IS ?1 ORDER BY sort_order, title COLLATE NOCASE"
+            let mut st = c.prepare_cached(concat!(
+                "SELECT ",
+                summary_cols!(),
+                " FROM bookmarks WHERE group_id IS ?1 ORDER BY sort_order, title COLLATE NOCASE"
             ))?;
             let it = st.query_map([group], row_summary)?;
             Ok(it.collect::<std::result::Result<_, _>>()?)
@@ -475,7 +517,28 @@ impl Store {
 
     pub fn count_bookmarks(&self) -> Result<u64> {
         self.with_conn(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get::<_, i64>(0))? as u64)
+            Ok(c.prepare_cached("SELECT COUNT(*) FROM bookmarks")?
+                .query_row([], |r| r.get::<_, i64>(0))? as u64)
+        })
+    }
+
+    fn search_with<T>(
+        &self,
+        cols: &str,
+        query: &str,
+        limit: Option<usize>,
+        map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let terms: Vec<String> = query.split_whitespace().map(fold).collect();
+        let sql = build_search_query(cols, &terms, limit);
+        self.with_conn(|c| {
+            if terms.len() <= 4 {
+                let mut st = c.prepare_cached(&sql)?;
+                run_search_stmt(&mut st, &terms, limit, map_row)
+            } else {
+                let mut st = c.prepare(&sql)?;
+                run_search_stmt(&mut st, &terms, limit, map_row)
+            }
         })
     }
 
@@ -487,45 +550,22 @@ impl Store {
         query: &str,
         limit: Option<usize>,
     ) -> Result<Vec<BookmarkSummary>> {
-        let terms: Vec<String> = query.split_whitespace().map(fold).collect();
-        let mut sql = format!("SELECT {SUMMARY_COLS} FROM bookmarks");
-        if !terms.is_empty() {
-            sql += " WHERE ";
-            sql += &(1..=terms.len())
-                .map(|i| format!("instr(search_text, ?{i}) > 0"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-        }
-        sql += " ORDER BY last_used_at IS NULL, last_used_at DESC, title COLLATE NOCASE";
-        let mut rows: Vec<BookmarkSummary> = self.with_conn(|c| {
-            let mut st = c.prepare(&sql)?;
-            let it = st.query_map(params_from_iter(terms.iter()), row_summary)?;
-            Ok(it.collect::<std::result::Result<_, _>>()?)
-        })?;
-        if let Some(first) = terms.first() {
-            // Stable sort keeps the recency order inside each rank.
-            rows.sort_by_key(|b| {
-                let t = fold(&b.title);
-                if t.starts_with(first.as_str()) {
-                    0
-                } else if t.contains(first.as_str()) {
-                    1
-                } else {
-                    2
-                }
-            });
-        }
-        if let Some(l) = limit {
-            rows.truncate(l);
-        }
-        Ok(rows)
+        self.search_with(SUMMARY_COLS, query, limit, row_summary)
+    }
+
+    /// Matching bookmark IDs in the exact same order as [`Store::search_bookmarks`],
+    /// without reading summary columns.
+    pub fn search_bookmark_ids(&self, query: &str, limit: Option<usize>) -> Result<Vec<String>> {
+        self.search_with("id", query, limit, |r| r.get(0))
     }
 
     /// Most recently used bookmarks (never-used ones are not listed).
     pub fn recent_bookmarks(&self, limit: usize) -> Result<Vec<BookmarkSummary>> {
         self.with_conn(|c| {
-            let mut st = c.prepare(&format!(
-                "SELECT {SUMMARY_COLS} FROM bookmarks WHERE last_used_at IS NOT NULL ORDER BY last_used_at DESC LIMIT ?1"
+            let mut st = c.prepare_cached(concat!(
+                "SELECT ",
+                summary_cols!(),
+                " FROM bookmarks WHERE last_used_at IS NOT NULL ORDER BY last_used_at DESC LIMIT ?1"
             ))?;
             let it = st.query_map([limit as i64], row_summary)?;
             Ok(it.collect::<std::result::Result<_, _>>()?)
@@ -534,8 +574,13 @@ impl Store {
 
     /// Record a connection: sets `last_used_at` to now and increments `use_count`.
     pub fn touch_bookmark(&self, id: &str) -> Result<()> {
-        let history_on = self.settings()?.history_enabled;
         self.with_tx(|tx| {
+            let history_on = optional(
+                tx.prepare_cached("SELECT value FROM settings WHERE key = 'history_enabled'")?
+                    .query_row([], |r| r.get::<_, String>(0)),
+            )?
+            .and_then(|v| serde_json::from_str::<bool>(&v).ok())
+            .unwrap_or(true);
             let mut b = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
             // With history off nothing new becomes "recent"; the use count still counts.
             if history_on {
@@ -543,7 +588,7 @@ impl Store {
             }
             b.use_count += 1;
             // Keep `updated_at`: using a bookmark is not editing it.
-            update_raw(tx, &b)
+            update_raw_with_stored(tx, &b, Some(&b.overrides))
         })
     }
 
@@ -557,10 +602,12 @@ impl Store {
     /// Empty the bookmarks' share of the Recent list ("Clear"). No bookmark is changed otherwise.
     pub fn clear_bookmark_use(&self) -> Result<()> {
         self.with_conn(|c| {
-            c.execute(
-                &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE last_used_at IS NOT NULL"),
-                [],
-            )?;
+            c.prepare_cached(concat!(
+                "UPDATE bookmarks SET ",
+                clear_use!(),
+                " WHERE last_used_at IS NOT NULL"
+            ))?
+            .execute([])?;
             Ok(())
         })
     }
@@ -568,11 +615,14 @@ impl Store {
     /// Empty the whole Recent list.
     pub fn clear_recent_lists(&self) -> Result<()> {
         self.with_tx(|tx| {
-            tx.execute("DELETE FROM history_quick_connect", [])?;
-            tx.execute(
-                &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE last_used_at IS NOT NULL"),
-                [],
-            )?;
+            tx.prepare_cached("DELETE FROM history_quick_connect")?
+                .execute([])?;
+            tx.prepare_cached(concat!(
+                "UPDATE bookmarks SET ",
+                clear_use!(),
+                " WHERE last_used_at IS NOT NULL"
+            ))?
+            .execute([])?;
             Ok(())
         })
     }
@@ -630,7 +680,7 @@ impl Store {
                 b.group_id = group.map(str::to_string);
                 b.sort_order = first + i as i64;
                 b.updated_at = now_ms();
-                update_raw(tx, &b)?;
+                update_raw_with_stored(tx, &b, Some(&b.overrides))?;
             }
             Ok(())
         })
@@ -661,13 +711,11 @@ impl Store {
                 b.last_used_at = old.last_used_at;
                 b.use_count = old.use_count;
                 b.updated_at = now_ms();
-                update_raw(tx, &b)?;
+                update_raw_with_stored(tx, &b, Some(&old.overrides))?;
                 let dropped = crate::secrets::unbound_secret_keys(&old, &b);
                 for k in &dropped {
-                    tx.execute(
-                        "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
-                        params![k.owner, k.slot],
-                    )?;
+                    tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?
+                        .execute(params![k.owner, k.slot])?;
                     crate::binding::forget_binding(tx, k)?;
                 }
                 all_dropped.extend(dropped);
@@ -682,7 +730,7 @@ impl Store {
         self.with_tx(|tx| {
             let mut ids: Vec<String> = ordered.to_vec();
             let existing: Vec<String> = {
-                let mut st = tx.prepare("SELECT id FROM bookmarks WHERE group_id IS ?1 ORDER BY sort_order, title COLLATE NOCASE")?;
+                let mut st = tx.prepare_cached("SELECT id FROM bookmarks WHERE group_id IS ?1 ORDER BY sort_order, title COLLATE NOCASE")?;
                 let it = st.query_map([group], |r| r.get(0))?;
                 it.collect::<std::result::Result<_, _>>()?
             };
@@ -727,21 +775,20 @@ impl Store {
 
     pub fn get_group(&self, id: &str) -> Result<Group> {
         self.with_conn(|c| {
-            optional(c.query_row(
-                &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
-                [id],
-                row_group,
-            ))?
+            optional(
+                c.prepare_cached(concat!(
+                    "SELECT ",
+                    group_cols!(),
+                    " FROM groups WHERE id = ?1"
+                ))?
+                .query_row([id], row_group),
+            )?
             .ok_or_else(|| Error::not_found("group", id))
         })
     }
 
     pub fn list_groups(&self) -> Result<Vec<Group>> {
-        self.with_conn(|c| {
-            let mut st = c.prepare(&format!("SELECT {GROUP_COLS} FROM groups ORDER BY parent_id, sort_order, name COLLATE NOCASE"))?;
-            let it = st.query_map([], row_group)?;
-            Ok(it.collect::<std::result::Result<_, _>>()?)
-        })
+        self.with_conn(list_groups_on)
     }
 
     pub fn rename_group(&self, id: &str, name: &str) -> Result<()> {
@@ -749,10 +796,10 @@ impl Store {
             return Err(Error::Invalid("group name is empty".into()));
         }
         let n = self.with_conn(|c| {
-            Ok(c.execute(
-                "UPDATE groups SET name = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, name, now_ms()],
-            )?)
+            Ok(
+                c.prepare_cached("UPDATE groups SET name = ?2, updated_at = ?3 WHERE id = ?1")?
+                    .execute(params![id, name, now_ms()])?,
+            )
         })?;
         if n == 0 {
             return Err(Error::not_found("group", id));
@@ -762,10 +809,10 @@ impl Store {
 
     pub fn set_group_color(&self, id: &str, color: Option<&str>) -> Result<()> {
         let n = self.with_conn(|c| {
-            Ok(c.execute(
-                "UPDATE groups SET color = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, color, now_ms()],
-            )?)
+            Ok(
+                c.prepare_cached("UPDATE groups SET color = ?2, updated_at = ?3 WHERE id = ?1")?
+                    .execute(params![id, color, now_ms()])?,
+            )
         })?;
         if n == 0 {
             return Err(Error::not_found("group", id));
@@ -780,11 +827,14 @@ impl Store {
             return Err(Error::Invalid("the environment label is not valid".into()));
         }
         self.with_tx(|tx| {
-            let mut g = optional(tx.query_row(
-                &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
-                [id],
-                row_group,
-            ))?
+            let mut g = optional(
+                tx.prepare_cached(concat!(
+                    "SELECT ",
+                    group_cols!(),
+                    " FROM groups WHERE id = ?1"
+                ))?
+                .query_row([id], row_group),
+            )?
             .ok_or_else(|| Error::not_found("group", id))?;
             crate::env_label::set_extra(&mut g.extra, label);
             g.updated_at = now_ms();
@@ -812,47 +862,37 @@ impl Store {
                 // Walk up from the target; meeting `id` means a cycle.
                 let mut cur = Some(p.to_string());
                 let mut guard = 0;
+                let mut parent_st =
+                    tx.prepare_cached("SELECT parent_id FROM groups WHERE id = ?1")?;
                 while let Some(c) = cur {
                     if c == id {
                         return Err(Error::Cycle);
                     }
-                    cur = optional(tx.query_row(
-                        "SELECT parent_id FROM groups WHERE id = ?1",
-                        [&c],
-                        |r| r.get::<_, Option<String>>(0),
-                    ))?
-                    .flatten();
+                    cur = optional(parent_st.query_row([&c], |r| r.get::<_, Option<String>>(0)))?
+                        .flatten();
                     guard += 1;
                     if guard > 10_000 {
                         return Err(Error::Cycle);
                     }
                 }
             }
-            let old_parent: Option<String> =
-                tx.query_row("SELECT parent_id FROM groups WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })?;
+            let old_parent: Option<String> = tx
+                .prepare_cached("SELECT parent_id FROM groups WHERE id = ?1")?
+                .query_row([id], |r| r.get(0))?;
             let mut sibs = child_group_ids(tx, new_parent)?;
             sibs.retain(|s| s != id);
             let pos = position.unwrap_or(sibs.len()).min(sibs.len());
             sibs.insert(pos, id.to_string());
-            tx.execute(
-                "UPDATE groups SET parent_id = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, new_parent, now_ms()],
-            )?;
+            tx.prepare_cached("UPDATE groups SET parent_id = ?2, updated_at = ?3 WHERE id = ?1")?
+                .execute(params![id, new_parent, now_ms()])?;
+            let mut upd = tx.prepare_cached("UPDATE groups SET sort_order = ?2 WHERE id = ?1")?;
             for (i, s) in sibs.iter().enumerate() {
-                tx.execute(
-                    "UPDATE groups SET sort_order = ?2 WHERE id = ?1",
-                    params![s, i as i64],
-                )?;
+                upd.execute(params![s, i as i64])?;
             }
             if old_parent.as_deref() != new_parent {
                 let old = child_group_ids(tx, old_parent.as_deref())?;
                 for (i, s) in old.iter().enumerate() {
-                    tx.execute(
-                        "UPDATE groups SET sort_order = ?2 WHERE id = ?1",
-                        params![s, i as i64],
-                    )?;
+                    upd.execute(params![s, i as i64])?;
                 }
             }
             Ok(())
@@ -872,11 +912,9 @@ impl Store {
                 .collect();
             let listed: HashSet<String> = ids.iter().cloned().collect();
             ids.extend(existing.into_iter().filter(|i| !listed.contains(i)));
+            let mut upd = tx.prepare_cached("UPDATE groups SET sort_order = ?2 WHERE id = ?1")?;
             for (i, id) in ids.iter().enumerate() {
-                tx.execute(
-                    "UPDATE groups SET sort_order = ?2 WHERE id = ?1",
-                    params![id, i as i64],
-                )?;
+                upd.execute(params![id, i as i64])?;
             }
             Ok(())
         })
@@ -888,23 +926,27 @@ impl Store {
     /// `deleted_bookmarks`.
     pub fn delete_group(&self, id: &str, mode: DeleteMode) -> Result<DeleteReport> {
         self.with_tx(|tx| {
-            let g = optional(tx.query_row(&format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"), [id], row_group))?
-                .ok_or_else(|| Error::not_found("group", id))?;
+            let g = optional(
+                tx.prepare_cached(concat!("SELECT ", group_cols!(), " FROM groups WHERE id = ?1"))?
+                    .query_row([id], row_group),
+            )?
+            .ok_or_else(|| Error::not_found("group", id))?;
             let mut report = DeleteReport::default();
             match mode {
                 DeleteMode::Reparent => {
                     let parent = g.parent_id.as_deref();
                     let g_first = next_group_order(tx, parent)?;
+                    let mut upd_group = tx.prepare_cached(
+                        "UPDATE groups SET parent_id = ?2, sort_order = ?3, updated_at = ?4 WHERE id = ?1",
+                    )?;
                     for (i, child) in child_group_ids(tx, Some(id))?.into_iter().enumerate() {
-                        tx.execute(
-                            "UPDATE groups SET parent_id = ?2, sort_order = ?3, updated_at = ?4 WHERE id = ?1",
-                            params![child, parent, g_first + i as i64, now_ms()],
-                        )?;
+                        upd_group.execute(params![child, parent, g_first + i as i64, now_ms()])?;
                         report.moved_groups.push(child);
                     }
+                    drop(upd_group);
                     let b_first = next_bookmark_order(tx, parent)?;
                     let kids: Vec<String> = {
-                        let mut st = tx.prepare("SELECT id FROM bookmarks WHERE group_id = ?1 ORDER BY sort_order, title COLLATE NOCASE")?;
+                        let mut st = tx.prepare_cached("SELECT id FROM bookmarks WHERE group_id = ?1 ORDER BY sort_order, title COLLATE NOCASE")?;
                         let it = st.query_map([id], |r| r.get(0))?;
                         it.collect::<std::result::Result<_, _>>()?
                     };
@@ -912,46 +954,60 @@ impl Store {
                         let mut b = get_raw(tx, &bid)?.ok_or_else(|| Error::not_found("bookmark", &bid))?;
                         b.group_id = parent.map(str::to_string);
                         b.sort_order = b_first + i as i64;
-                        update_raw(tx, &b)?;
+                        update_raw_with_stored(tx, &b, Some(&b.overrides))?;
                         report.moved_bookmarks.push(bid);
                     }
-                    tx.execute("DELETE FROM groups WHERE id = ?1", [id])?;
+                    tx.prepare_cached("DELETE FROM groups WHERE id = ?1")?
+                        .execute([id])?;
                     report.deleted_groups.push(id.to_string());
                 }
                 DeleteMode::DeleteChildren => {
                     // UNION (not UNION ALL) de-duplicates, so a cycle in the data
                     // (corruption, sync, hand edit) terminates instead of growing forever.
-                    let mut st = tx.prepare(
-                        "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION SELECT g.id FROM groups g JOIN sub ON g.parent_id = sub.id)
-                         SELECT id FROM sub",
-                    )?;
-                    let all: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-                    drop(st);
-                    for gid in &all {
-                        let ids: Vec<String> = {
-                            let mut s2 = tx.prepare("SELECT id FROM bookmarks WHERE group_id = ?1")?;
-                            let it = s2.query_map([gid], |r| r.get(0))?;
-                            it.collect::<std::result::Result<_, _>>()?
-                        };
-                        let r = delete_raw(tx, &ids)?;
-                        report.deleted_bookmarks.extend(r.deleted);
-                        report.secret_keys.extend(r.secret_keys);
-                        report.dangling.extend(r.dangling);
+                    let all: Vec<String> = {
+                        let mut st = tx.prepare_cached(
+                            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION SELECT g.id FROM groups g JOIN sub ON g.parent_id = sub.id)
+                             SELECT id FROM sub",
+                        )?;
+                        let v: Vec<String> = st
+                            .query_map([id], |r| r.get(0))?
+                            .collect::<std::result::Result<_, _>>()?;
+                        v
+                    };
+                    let mut all_ids = Vec::new();
+                    {
+                        let mut s2 =
+                            tx.prepare_cached("SELECT id FROM bookmarks WHERE group_id = ?1")?;
+                        for gid in &all {
+                            let mut it = s2.query_map([gid], |r| r.get::<_, String>(0))?;
+                            while let Some(bid) = it.next().transpose()? {
+                                all_ids.push(bid);
+                            }
+                        }
                     }
+                    let r = delete_raw(tx, &all_ids)?;
+                    report.deleted_bookmarks = r.deleted;
+                    report.secret_keys = r.secret_keys;
+                    report.dangling = r.dangling;
                     // Detach first so parent/child order (or a cycle) cannot trip the foreign key.
+                    let mut detach_st =
+                        tx.prepare_cached("UPDATE groups SET parent_id = NULL WHERE id = ?1")?;
                     for gid in &all {
-                        tx.execute("UPDATE groups SET parent_id = NULL WHERE id = ?1", [gid])?;
+                        detach_st.execute([gid])?;
                     }
+                    drop(detach_st);
+                    let mut del_st = tx.prepare_cached("DELETE FROM groups WHERE id = ?1")?;
                     for gid in &all {
-                        tx.execute("DELETE FROM groups WHERE id = ?1", [gid])?;
+                        del_st.execute([gid])?;
                     }
                     report.deleted_groups = all;
                 }
             }
             // Close the gap left in the old sibling list.
             let sibs = child_group_ids(tx, g.parent_id.as_deref())?;
+            let mut upd = tx.prepare_cached("UPDATE groups SET sort_order = ?2 WHERE id = ?1")?;
             for (i, s) in sibs.iter().enumerate() {
-                tx.execute("UPDATE groups SET sort_order = ?2 WHERE id = ?1", params![s, i as i64])?;
+                upd.execute(params![s, i as i64])?;
             }
             Ok(report)
         })
@@ -960,43 +1016,69 @@ impl Store {
     /// How many bookmarks, folders and profiles name the environment label `id` (the question
     /// before a custom label is deleted).
     pub fn env_label_uses(&self, id: &str) -> Result<usize> {
-        let bookmarks = self
-            .list_summaries()?
-            .iter()
-            .filter(|b| b.env_label.as_deref() == Some(id))
-            .count();
-        let folders = self
-            .list_groups()?
-            .iter()
-            .filter(|g| g.env_label() == Some(id))
-            .count();
-        let profiles = self
-            .list_profiles()?
-            .iter()
-            .filter(|p| {
-                p.values
-                    .get(crate::env_label::PROFILE_KEY)
-                    .and_then(|v| v.as_str())
-                    == Some(id)
-            })
-            .count();
-        // A global value of the profile-level key resolves for every tab, so it counts as one use.
-        let global = usize::from(
-            self.settings_map()?
-                .get(crate::env_label::PROFILE_KEY)
-                .and_then(|v| v.as_str())
-                == Some(id),
-        );
-        // Not counted: a bookmark's own `overrides`. `ui.env_label` is a profile-level key, so
-        // the editor cannot set it on a bookmark and an import drops it from the connection layer.
-        Ok(bookmarks + folders + profiles + global)
+        self.with_read_tx(|tx| {
+            let bookmarks: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM bookmarks WHERE env_label = ?1")?
+                .query_row([id], |r| r.get(0))?;
+            let mut folders = 0usize;
+            {
+                let mut st = tx.prepare_cached(
+                    "SELECT extra FROM groups WHERE instr(extra, '\"env_label\"') > 0",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let extra: String = r.get(0)?;
+                    if let Ok(m) =
+                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&extra)
+                    {
+                        if crate::env_label::of_extra(&m) == Some(id) {
+                            folders += 1;
+                        }
+                    }
+                }
+            }
+            let mut profiles = 0usize;
+            {
+                let mut st = tx.prepare_cached(
+                    "SELECT data FROM profiles WHERE instr(data, '\"ui.env_label\"') > 0",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let data: String = r.get(0)?;
+                    if let Ok(serde_json::Value::Object(m)) =
+                        serde_json::from_str::<serde_json::Value>(&data)
+                    {
+                        if m.get(crate::env_label::PROFILE_KEY)
+                            .and_then(|v| v.as_str())
+                            == Some(id)
+                        {
+                            profiles += 1;
+                        }
+                    }
+                }
+            }
+            // A global value of the profile-level key resolves for every tab, so it counts as one use.
+            let global: usize = optional(
+                tx.prepare_cached("SELECT value FROM settings WHERE key = ?1")?
+                    .query_row([crate::env_label::PROFILE_KEY], |r| r.get::<_, String>(0)),
+            )?
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v.as_str() == Some(id))
+            .into();
+            // Not counted: a bookmark's own `overrides`. `ui.env_label` is a profile-level key, so
+            // the editor cannot set it on a bookmark and an import drops it from the connection layer.
+            Ok(bookmarks as usize + folders + profiles + global)
+        })
     }
 
     /// The whole hierarchy: nested groups, each with its bookmarks (summaries),
     /// plus top-level bookmarks. Two queries, no JSON parsing.
     pub fn tree(&self) -> Result<Tree> {
-        let groups = self.list_groups()?;
-        let summaries = self.list_summaries()?;
+        let (groups, summaries) = self.with_read_tx(|tx| {
+            let groups = list_groups_on(tx)?;
+            let summaries = list_summaries_on(tx)?;
+            Ok((groups, summaries))
+        })?;
         Ok(build_tree(groups, summaries))
     }
 
@@ -1007,23 +1089,28 @@ impl Store {
     pub fn repair_groups(&self) -> Result<RepairReport> {
         self.with_tx(|tx| {
             let groups = {
-                let mut st = tx.prepare(&format!("SELECT {GROUP_COLS} FROM groups"))?;
+                let mut st =
+                    tx.prepare_cached(concat!("SELECT ", group_cols!(), " FROM groups"))?;
                 let v: Vec<Group> = st.query_map([], row_group)?.collect::<std::result::Result<_, _>>()?;
                 v
             };
             let detach = groups_to_detach(&groups);
+            let mut upd = tx.prepare_cached(
+                "UPDATE groups SET parent_id = NULL, updated_at = ?2 WHERE id = ?1",
+            )?;
             for id in &detach {
-                tx.execute("UPDATE groups SET parent_id = NULL, updated_at = ?2 WHERE id = ?1", params![id, now_ms()])?;
+                upd.execute(params![id, now_ms()])?;
             }
+            drop(upd);
             let orphans: Vec<String> = {
-                let mut st = tx.prepare("SELECT id FROM bookmarks WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM groups)")?;
+                let mut st = tx.prepare_cached("SELECT id FROM bookmarks WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM groups)")?;
                 let v: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
                 v
             };
             for id in &orphans {
                 if let Some(mut b) = get_raw(tx, id)? {
                     b.group_id = None;
-                    update_raw(tx, &b)?;
+                    update_raw_with_stored(tx, &b, Some(&b.overrides))?;
                 }
             }
             Ok(RepairReport { groups_moved_to_top: detach, bookmarks_moved_to_top: orphans })
@@ -1031,17 +1118,81 @@ impl Store {
     }
 }
 
+fn list_summaries_on(c: &Connection) -> Result<Vec<BookmarkSummary>> {
+    let mut st = c.prepare_cached(concat!(
+        "SELECT ",
+        summary_cols!(),
+        " FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE"
+    ))?;
+    let it = st.query_map([], row_summary)?;
+    Ok(it.collect::<std::result::Result<_, _>>()?)
+}
+
+fn list_groups_on(c: &Connection) -> Result<Vec<Group>> {
+    let mut st = c.prepare_cached(concat!(
+        "SELECT ",
+        group_cols!(),
+        " FROM groups ORDER BY parent_id, sort_order, name COLLATE NOCASE"
+    ))?;
+    let it = st.query_map([], row_group)?;
+    Ok(it.collect::<std::result::Result<_, _>>()?)
+}
+
+fn build_search_query(cols: &str, terms: &[String], limit: Option<usize>) -> String {
+    use std::fmt::Write;
+    let mut sql = format!("SELECT {cols} FROM bookmarks");
+    if !terms.is_empty() {
+        sql += " WHERE ";
+        for i in 1..=terms.len() {
+            if i > 1 {
+                sql += " AND ";
+            }
+            let _ = write!(sql, "instr(search_text, ?{i}) > 0");
+        }
+        sql += " ORDER BY CASE \
+            WHEN substr(search_text, 1, length(?1)) = ?1 THEN 0 \
+            WHEN instr(CASE WHEN instr(search_text, char(10)) > 0 \
+                THEN substr(search_text, 1, instr(search_text, char(10)) - 1) \
+                ELSE search_text END, ?1) > 0 THEN 1 \
+            ELSE 2 END, last_used_at IS NULL, last_used_at DESC, title COLLATE NOCASE";
+    } else {
+        sql += " ORDER BY last_used_at IS NULL, last_used_at DESC, title COLLATE NOCASE";
+    }
+    if limit.is_some() {
+        let _ = write!(sql, " LIMIT ?{}", terms.len() + 1);
+    }
+    sql
+}
+
+fn run_search_stmt<T>(
+    st: &mut rusqlite::Statement<'_>,
+    terms: &[String],
+    limit: Option<usize>,
+    map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let limit_i64 = limit.map(|l| i64::try_from(l).unwrap_or(i64::MAX));
+    let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(terms.len() + 1);
+    for t in terms {
+        args.push(t);
+    }
+    if let Some(ref l) = limit_i64 {
+        args.push(l);
+    }
+    let it = st.query_map(params_from_iter(args), map_row)?;
+    Ok(it.collect::<std::result::Result<_, _>>()?)
+}
+
 fn set_bookmark_order(conn: &Connection, id: &str, order: i64) -> Result<()> {
     // Keep the JSON document and the column in step.
     if let Some(mut b) = get_raw(conn, id)? {
         b.sort_order = order;
-        update_raw(conn, &b)?;
+        update_raw_with_stored(conn, &b, Some(&b.overrides))?;
     }
     Ok(())
 }
 
 fn child_group_ids(conn: &Connection, parent: Option<&str>) -> Result<Vec<String>> {
-    let mut st = conn.prepare(
+    let mut st = conn.prepare_cached(
         "SELECT id FROM groups WHERE parent_id IS ?1 ORDER BY sort_order, name COLLATE NOCASE",
     )?;
     let it = st.query_map([parent], |r| r.get(0))?;
@@ -1049,10 +1200,10 @@ fn child_group_ids(conn: &Connection, parent: Option<&str>) -> Result<Vec<String
 }
 
 pub(crate) fn insert_group_raw(conn: &Connection, g: &Group) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO groups(id, parent_id, name, color, sort_order, created_at, updated_at, extra) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![g.id, g.parent_id, g.name, g.color, g.sort_order, g.created_at, g.updated_at, serde_json::to_string(&g.extra)?],
-    )
+    )?
+    .execute(params![g.id, g.parent_id, g.name, g.color, g.sort_order, g.created_at, g.updated_at, serde_json::to_string(&g.extra)?])
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
             Error::AlreadyExists { kind: "group", id: g.id.clone() }
@@ -1063,19 +1214,22 @@ pub(crate) fn insert_group_raw(conn: &Connection, g: &Group) -> Result<()> {
 }
 
 pub(crate) fn update_group_raw(conn: &Connection, g: &Group) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE groups SET parent_id=?2, name=?3, color=?4, sort_order=?5, updated_at=?6, extra=?7 WHERE id=?1",
-        params![g.id, g.parent_id, g.name, g.color, g.sort_order, g.updated_at, serde_json::to_string(&g.extra)?],
-    )?;
+    )?
+    .execute(params![g.id, g.parent_id, g.name, g.color, g.sort_order, g.updated_at, serde_json::to_string(&g.extra)?])?;
     Ok(())
 }
 
 pub(crate) fn get_group_raw(conn: &Connection, id: &str) -> Result<Option<Group>> {
-    optional(conn.query_row(
-        &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
-        [id],
-        row_group,
-    ))
+    optional(
+        conn.prepare_cached(concat!(
+            "SELECT ",
+            group_cols!(),
+            " FROM groups WHERE id = ?1"
+        ))?
+        .query_row([id], row_group),
+    )
 }
 
 /// Result of [`Store::repair_groups`].
@@ -1150,24 +1304,34 @@ pub(crate) fn groups_to_detach(groups: &[Group]) -> Vec<String> {
     detach
 }
 
+fn cmp_fold(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 /// Build the nested structure. Groups that no root can reach (missing parent,
 /// self parent, cycles) are promoted to the top level, so nothing disappears
 /// from the UI; [`Store::repair_groups`] makes that permanent.
 pub fn build_tree(groups: Vec<Group>, summaries: Vec<BookmarkSummary>) -> Tree {
     let detach: HashSet<String> = groups_to_detach(&groups).into_iter().collect();
-    let ids: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+    let ids: HashSet<String> = groups.iter().map(|g| g.id.clone()).collect();
     let mut kids: HashMap<Option<String>, Vec<Group>> = HashMap::new();
-    for g in &groups {
+    for g in groups {
         let parent = if detach.contains(&g.id) {
             None
         } else {
-            g.parent_id.clone().filter(|p| ids.contains(p.as_str()))
+            g.parent_id.as_ref().filter(|p| ids.contains(*p)).cloned()
         };
-        kids.entry(parent).or_default().push(g.clone());
+        kids.entry(parent).or_default().push(g);
     }
     let mut marks: HashMap<Option<String>, Vec<BookmarkSummary>> = HashMap::new();
     for s in summaries {
-        let key = s.group_id.clone().filter(|g| ids.contains(g.as_str()));
+        let key = s.group_id.as_ref().filter(|g| ids.contains(*g)).cloned();
         marks.entry(key).or_default().push(s);
     }
     fn build(
@@ -1179,7 +1343,7 @@ pub fn build_tree(groups: Vec<Group>, summaries: Vec<BookmarkSummary>) -> Tree {
         list.sort_by(|a, b| {
             a.sort_order
                 .cmp(&b.sort_order)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| cmp_fold(&a.name, &b.name))
         });
         list.into_iter()
             .map(|g| {
@@ -1188,7 +1352,7 @@ pub fn build_tree(groups: Vec<Group>, summaries: Vec<BookmarkSummary>) -> Tree {
                 bm.sort_by(|a, b| {
                     a.sort_order
                         .cmp(&b.sort_order)
-                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                        .then_with(|| cmp_fold(&a.title, &b.title))
                 });
                 // `kids.remove` consumes each list once, so this terminates even on odd data.
                 let groups = build(Some(id), kids, marks);
@@ -1205,7 +1369,7 @@ pub fn build_tree(groups: Vec<Group>, summaries: Vec<BookmarkSummary>) -> Tree {
     root.sort_by(|a, b| {
         a.sort_order
             .cmp(&b.sort_order)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| cmp_fold(&a.title, &b.title))
     });
     Tree {
         groups: top,
@@ -1738,5 +1902,231 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(s.count_bookmarks().unwrap(), 100);
+    }
+
+    #[test]
+    fn search_bookmark_ids_matches_search_bookmarks_across_variants() {
+        let s = st();
+        let mut b1 = ssh("Alpha One", "box1.example", "alice");
+        b1.tags = vec!["prod".into()];
+        let b1 = s.create_bookmark(b1).unwrap();
+
+        let mut b2 = ssh("My Alpha", "box2.example", "bob");
+        b2.tags = vec!["prod".into()];
+        let b2 = s.create_bookmark(b2).unwrap();
+
+        let mut b3 = ssh("Zeta", "alpha.internal", "alice");
+        b3.tags = vec!["staging".into()];
+        let b3 = s.create_bookmark(b3).unwrap();
+
+        let mut b4 = ssh("Straße Server", "berlin.example", "admin");
+        b4.tags = vec!["prod".into()];
+        let b4 = s.create_bookmark(b4).unwrap();
+
+        let b5 = s.create_bookmark(ssh("ÉCOLE", "ecole.fr", "prof")).unwrap();
+
+        // Raw row without `\n` in search_text to verify safe title-range fallback.
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data)
+                 VALUES ('raw-no-nl', 'ssh', 'Raw Alpha', 'h', 'u', '', 0, 1, 1, 0, 'raw alpha', '{\"id\":\"raw-no-nl\",\"title\":\"Raw Alpha\",\"session\":{\"type\":\"ssh\",\"host\":\"h\"}}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Give distinct recency timestamps for tie-breaking.
+        s.touch_bookmark(&b3.id).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        s.touch_bookmark(&b2.id).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        s.touch_bookmark(&b4.id).unwrap();
+        let _ = (b1, b5);
+
+        for query in [
+            "",
+            "   ",
+            "alpha",
+            "ALPHA",
+            "prod",
+            "alice",
+            "straße",
+            "STRASSE",
+            "école",
+            "straße berlin",
+            "raw",
+            "nonexistent",
+        ] {
+            for limit in [None, Some(0), Some(1), Some(2), Some(3), Some(10)] {
+                let full: Vec<String> = s
+                    .search_bookmarks(query, limit)
+                    .unwrap()
+                    .into_iter()
+                    .map(|b| b.id)
+                    .collect();
+                let ids = s.search_bookmark_ids(query, limit).unwrap();
+                assert_eq!(ids, full, "query={query:?} limit={limit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn summary_columns_and_overrides_stay_synced_on_updates() {
+        let s = st();
+        let g1 = s.create_group("G1", None).unwrap();
+        let p1 = s.create_profile("P1", Default::default()).unwrap();
+
+        let mut b = ssh("srv", "h", "u");
+        b.group_id = Some(g1.id.clone());
+        b.profile_id = Some(p1.id.clone());
+        b.set_env_label(Some("production"));
+        b.overrides
+            .insert("font_size".into(), serde_json::json!(18));
+        let b = s.create_bookmark(b).unwrap();
+
+        // Plant an out-of-scope override as a newer build might have written.
+        s.with_conn(|c| {
+            let data: String =
+                c.query_row("SELECT data FROM bookmarks WHERE id = ?1", [&b.id], |r| {
+                    r.get(0)
+                })?;
+            let mut v: serde_json::Value = serde_json::from_str(&data)?;
+            v["overrides"]["cursor_style"] = serde_json::json!("beam");
+            c.execute(
+                "UPDATE bookmarks SET data = ?2 WHERE id = ?1",
+                params![b.id, v.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // touch_bookmark, bulk_move, bulk_update, reorder_bookmarks, delete_group(Reparent)
+        // must all preserve the stored out-of-scope override and keep env_label/profile_id synced.
+        s.touch_bookmark(&b.id).unwrap();
+        s.bulk_move(std::slice::from_ref(&b.id), None).unwrap();
+        s.bulk_update(std::slice::from_ref(&b.id), |bm| {
+            bm.set_env_label(Some("staging"));
+        })
+        .unwrap();
+        s.reorder_bookmarks(None, std::slice::from_ref(&b.id))
+            .unwrap();
+
+        let sum = s
+            .list_summaries()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == b.id)
+            .unwrap();
+        assert_eq!(sum.env_label.as_deref(), Some("staging"));
+        assert_eq!(sum.profile_id.as_deref(), Some(p1.id.as_str()));
+        assert_eq!(s.env_label_uses("staging").unwrap(), 1);
+        assert_eq!(s.env_label_uses("production").unwrap(), 0);
+
+        let full = s.get_bookmark(&b.id).unwrap();
+        assert_eq!(
+            full.overrides.get("cursor_style"),
+            Some(&serde_json::json!("beam"))
+        );
+
+        // Deleting profile clears profile_id column and summary too.
+        s.delete_profile(&p1.id).unwrap();
+        let sum2 = s
+            .list_summaries()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == b.id)
+            .unwrap();
+        assert_eq!(sum2.profile_id, None);
+    }
+
+    #[test]
+    fn cmp_fold_matches_to_lowercase_for_ascii_and_unicode() {
+        for (a, b) in [
+            ("Alpha", "beta"),
+            ("beta", "Alpha"),
+            ("same", "SAME"),
+            ("Ärger", "ärger"),
+            ("École", "delta"),
+        ] {
+            assert_eq!(
+                cmp_fold(a, b),
+                a.to_lowercase().cmp(&b.to_lowercase()),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_titles_keep_exact_rank_and_id_parity() {
+        let s = st();
+        let prod_alpha = s.create_bookmark(ssh("Prod\nAlpha", "h1", "u1")).unwrap();
+        let leading_nl = s.create_bookmark(ssh("\nAlpha", "h2", "u2")).unwrap();
+        let host_only = s
+            .create_bookmark(ssh("Zeta", "alpha.example", "u3"))
+            .unwrap();
+
+        // "prod" is a title prefix on "Prod\nAlpha" -> rank 0.
+        assert_eq!(
+            s.search_bookmark_ids("prod", None).unwrap(),
+            vec![prod_alpha.id.clone()]
+        );
+        assert_eq!(
+            s.search_bookmarks("prod", None)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![prod_alpha.id.clone()]
+        );
+
+        // "alpha": both "Prod\nAlpha" and "\nAlpha" are title substrings (rank 1),
+        // NOT rank 0 for "\nAlpha" and NOT demoted to rank 2 for "Prod\nAlpha",
+        // beating host-only "Zeta" (rank 2).
+        let by_summary: Vec<String> = s
+            .search_bookmarks("alpha", None)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        let by_id = s.search_bookmark_ids("alpha", None).unwrap();
+        assert_eq!(by_id, by_summary);
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(by_id[2], host_only.id);
+
+        // Make "\nAlpha" more recent than "Prod\nAlpha" and verify it ties inside rank 1
+        // (and does not become rank 0).
+        let alpha_prefix = s.create_bookmark(ssh("Alpha Top", "h4", "u4")).unwrap();
+        s.touch_bookmark(&leading_nl.id).unwrap();
+        let by_summary2: Vec<String> = s
+            .search_bookmarks("alpha", None)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        let by_id2 = s.search_bookmark_ids("alpha", None).unwrap();
+        assert_eq!(by_id2, by_summary2);
+        assert_eq!(by_id2[0], alpha_prefix.id);
+        assert_eq!(by_id2[1], leading_nl.id);
+        assert_eq!(by_id2[2], prod_alpha.id);
+        assert_eq!(by_id2[3], host_only.id);
+
+        // >4 search terms exercises the non-cached prepare() path cleanly.
+        let mut many = ssh("Prod\nAlpha Five", "host.prod.internal", "deploy");
+        many.tags = vec!["tag1".into(), "tag2".into()];
+        let many = s.create_bookmark(many).unwrap();
+        assert_eq!(
+            s.search_bookmark_ids("prod alpha host deploy tag1 tag2", None)
+                .unwrap(),
+            vec![many.id.clone()]
+        );
+        assert_eq!(
+            s.search_bookmarks("prod alpha host deploy tag1 tag2", None)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![many.id]
+        );
     }
 }

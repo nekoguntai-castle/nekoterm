@@ -178,6 +178,11 @@ pub fn is_extra_key(key: &str) -> bool {
     key.starts_with(EXTRA_PREFIX)
 }
 
+/// Whether `row` is a typed field of [`AppSettings`] (as opposed to an `extra` key).
+pub(crate) fn is_typed_row(row: &str) -> bool {
+    !is_extra_key(row) && REGISTRY.iter().any(|s| s.row == row)
+}
+
 /// Validate a whole settings document (the map stored in the `settings` table, or a JSON view):
 /// every registered row present is checked with [`SettingInfo::check_value`], then the typed
 /// fields go through `AppSettings::validate`, so text limits and cross-field rules are the
@@ -253,6 +258,10 @@ impl SettingInfo {
         }
     }
 
+    pub(crate) fn stored_value_in(&self, map: &serde_json::Map<String, Value>) -> Value {
+        self.stored_in(map)
+    }
+
     /// The stored value, `null` when nothing is stored (an absent `ui.*` key, an unset option).
     pub fn stored_value(&self, s: &AppSettings) -> Value {
         self.stored_in(&settings_map(s))
@@ -266,7 +275,7 @@ impl SettingInfo {
         self.page.is_some() && self.kind != Kind::ChordMap && self.key != "secret_backend"
     }
 
-    fn differs_in(&self, map: &serde_json::Map<String, Value>) -> bool {
+    pub(crate) fn differs_in(&self, map: &serde_json::Map<String, Value>) -> bool {
         let mut v = self.stored_in(map);
         if v.is_null() {
             v = self.default.effective_json();

@@ -96,14 +96,25 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "secure_delete", true)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.set_prepared_statement_cache_capacity(64);
         Store::from_conn(conn, None)
     }
 
     fn from_conn(mut conn: Connection, path: Option<PathBuf>) -> Result<Store> {
-        // Table rebuilds in migrations need enforcement off; it is switched on
-        // afterwards, and each migration runs `foreign_key_check` itself.
-        conn.pragma_update(None, "foreign_keys", false)?;
-        migrations::migrate(&mut conn)?;
+        let v = migrations::current_version(&conn)?;
+        if v > migrations::latest_version() {
+            return Err(Error::SchemaTooNew {
+                found: v,
+                supported: migrations::latest_version(),
+            });
+        }
+        if v < migrations::latest_version() {
+            // Table rebuilds in migrations need enforcement off; it is switched on
+            // afterwards, and each migration runs `foreign_key_check` itself.
+            conn.pragma_update(None, "foreign_keys", false)?;
+            migrations::migrate(&mut conn)?;
+        }
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Store {
             inner: Arc::new(Inner {
@@ -248,6 +259,44 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Load initial profile existence, settings, themes, and profiles in a single read transaction.
+    pub fn load_startup_snapshot(&self) -> Result<StartupSnapshot> {
+        let (profile_existed, settings, user_themes, profiles) = self.with_read_tx(|tx| {
+            let map = crate::settings::settings_map_on(tx)?;
+            let profile_existed = if !map.is_empty() {
+                true
+            } else {
+                let exists: i64 = tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM settings) OR EXISTS(SELECT 1 FROM bookmarks)",
+                    )?
+                    .query_row([], |r| r.get(0))?;
+                exists != 0
+            };
+            let settings = crate::settings::AppSettings::from_map(map);
+            let user_themes = crate::theme::list_user_themes_on(tx)?;
+            let profiles = crate::profiles::list_raw(tx)?;
+            Ok((profile_existed, settings, user_themes, profiles))
+        })?;
+        let mut themes = crate::theme::builtin_themes();
+        themes.extend(user_themes);
+        Ok(StartupSnapshot {
+            profile_existed,
+            settings,
+            themes,
+            profiles,
+        })
+    }
+}
+
+/// Data loaded once when the app opens the store.
+#[derive(Debug, Clone)]
+pub struct StartupSnapshot {
+    pub profile_existed: bool,
+    pub settings: crate::settings::AppSettings,
+    pub themes: Vec<crate::theme::Theme>,
+    pub profiles: Vec<crate::profiles::Profile>,
 }
 
 /// The connection mutex's guard. While one is held by a thread, [`crate::secrets::store_lock_held`]
@@ -272,6 +321,24 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
+fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> Result<T> {
+    let started = std::time::Instant::now();
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && started.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn open_conn(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -281,28 +348,21 @@ fn open_conn(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     // First thing: wait for locks (two processes may open a fresh database at once).
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    // journal_mode returns a row, so query it rather than execute it. Switching a
-    // fresh database to WAL needs an exclusive lock and SQLite may report BUSY
-    // without consulting the busy handler when several processes open it at
-    // once, so retry for as long as the busy timeout.
-    let started = std::time::Instant::now();
-    loop {
-        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
-            Ok(_) => break,
-            Err(rusqlite::Error::SqliteFailure(f, _))
-                if matches!(
-                    f.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && started.elapsed() < std::time::Duration::from_secs(5) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(e.into()),
-        }
+    // Query journal_mode read-only first so steady-state opens avoid an exclusive lock.
+    let mode: String = retry_busy(|| conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        // journal_mode returns a row, so query it rather than execute it. Switching a
+        // fresh database to WAL needs an exclusive lock and SQLite may report BUSY
+        // without consulting the busy handler when several processes open it at
+        // once, so retry for as long as the busy timeout.
+        retry_busy(|| conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)))?;
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     // Overwrite deleted/superseded content with zeroes instead of leaving it in free pages.
     conn.pragma_update(None, "secure_delete", true)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -8000i64)?;
+    conn.set_prepared_statement_cache_capacity(64);
     restrict_file(path);
     Ok(conn)
 }
@@ -404,6 +464,77 @@ mod tests {
         let s2 = s.clone();
         let h = std::thread::spawn(move || s2.schema_version().unwrap());
         assert_eq!(h.join().unwrap(), migrations::latest_version());
+    }
+
+    #[test]
+    fn load_startup_snapshot_and_pragmas_work_on_fresh_and_reopened_store() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open_in_dir(dir.path()).unwrap();
+            let snap = s.load_startup_snapshot().unwrap();
+            assert!(!snap.profile_existed);
+            assert_eq!(snap.settings, crate::settings::AppSettings::default());
+            assert_eq!(snap.themes.len(), crate::theme::builtin_themes().len());
+            assert!(snap.profiles.is_empty());
+
+            // Verify pragmas on fresh file store.
+            s.with_conn(|c| {
+                let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                let ts: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+                let cs: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+                assert_eq!(fk, 1);
+                assert_eq!(ts, 2); // MEMORY
+                assert_eq!(cs, -8000);
+                Ok(())
+            })
+            .unwrap();
+
+            s.update_settings(|c| c.font_size = 19.0).unwrap();
+            s.create_profile("Work", Default::default()).unwrap();
+            let mut t = crate::theme::builtin_theme(crate::theme::DEFAULT_DARK_ID).unwrap();
+            t.id = "user-theme".into();
+            t.name = "My Dark".into();
+            s.create_theme(t).unwrap();
+            s.close_gracefully().unwrap();
+        }
+
+        // Steady-state reopen where version == latest_version() and journal_mode == wal.
+        let s = Store::open_in_dir(dir.path()).unwrap();
+        s.with_conn(|c| {
+            let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            assert_eq!(fk, 1);
+            assert_eq!(mode.to_lowercase(), "wal");
+            Ok(())
+        })
+        .unwrap();
+
+        let snap = s.load_startup_snapshot().unwrap();
+        assert!(snap.profile_existed);
+        assert_eq!(snap.settings.font_size, 19.0);
+        assert_eq!(snap.profiles.len(), 1);
+        assert_eq!(snap.profiles[0].name, "Work");
+        assert_eq!(snap.themes.len(), crate::theme::builtin_themes().len() + 1);
+        assert!(snap.themes.iter().any(|t| t.id == "user-theme"));
+    }
+
+    #[test]
+    fn load_startup_snapshot_matches_profile_exists_when_settings_row_is_corrupt() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(!s.profile_exists().unwrap());
+        assert!(!s.load_startup_snapshot().unwrap().profile_existed);
+
+        s.with_raw_for_tests(|c| {
+            c.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES ('corrupt_key', 'not-valid-json', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(s.profile_exists().unwrap());
+        assert!(s.load_startup_snapshot().unwrap().profile_existed);
     }
 
     #[cfg(windows)]

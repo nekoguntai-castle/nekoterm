@@ -44,6 +44,6 @@ pub use model::{Bookmark, BookmarkSummary, DeleteMode, Group, Session, SessionKi
 pub use quick_commands::{QuickCommand, QuickCommandError, QuickCommandInput};
 pub use secrets::{SecretKey, SecretStore, SecretString};
 pub use settings::AppSettings;
-pub use store::{default_data_dir, default_export_dir, Store};
+pub use store::{default_data_dir, default_export_dir, StartupSnapshot, Store};
 pub use theme::{Color, Theme};
 pub use vault::Vault;
