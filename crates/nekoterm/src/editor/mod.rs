@@ -39,9 +39,159 @@ use nekoterm_store::lease::LockToken;
 use nekoterm_store::model::SshSession;
 use nekoterm_store::secrets::slots;
 use nekoterm_store::{Bookmark, Group, SecretKey, SecretString, Session};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use zeroize::Zeroizing;
+
+/// Stable key for a touched field so dynamic list mutations (remove/reorder) do not misattribute
+/// touched validation state to a neighbouring row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TouchedKey {
+    Static(String),
+    Jump(u64, String),
+    Fwd(u64, String),
+    Env(u64, String),
+}
+
+/// Tracks which fields the user has edited, mapping dynamic list rows (`jump.i.*`, `fwd.i.*`,
+/// `env.i.*`) onto stable row IDs so removing or reordering rows keeps touched state attached to
+/// the row that was actually edited.
+#[derive(Clone, Debug, Default)]
+struct TouchedFields {
+    keys: HashSet<TouchedKey>,
+    next_id: u64,
+    jumps: Vec<u64>,
+    fwds: Vec<u64>,
+    env: Vec<u64>,
+}
+
+impl TouchedFields {
+    fn new(jumps: usize, fwds: usize, env: usize) -> Self {
+        let mut t = Self::default();
+        t.reset(jumps, fwds, env);
+        t
+    }
+
+    fn alloc(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn reset(&mut self, jumps: usize, fwds: usize, env: usize) {
+        self.keys.clear();
+        self.jumps = (0..jumps).map(|_| self.alloc()).collect();
+        self.fwds = (0..fwds).map(|_| self.alloc()).collect();
+        self.env = (0..env).map(|_| self.alloc()).collect();
+    }
+
+    fn parse_indexed(id: &str) -> Option<(&str, usize, &str)> {
+        let mut parts = id.splitn(3, '.');
+        let prefix = parts.next()?;
+        let idx = parts.next()?.parse::<usize>().ok()?;
+        let field = parts.next()?;
+        Some((prefix, idx, field))
+    }
+
+    fn key_for(&self, id: &str) -> TouchedKey {
+        match Self::parse_indexed(id) {
+            Some(("jump", i, f)) => self
+                .jumps
+                .get(i)
+                .map(|&row| TouchedKey::Jump(row, f.to_string())),
+            Some(("fwd", i, f)) => self
+                .fwds
+                .get(i)
+                .map(|&row| TouchedKey::Fwd(row, f.to_string())),
+            Some(("env", i, f)) => self
+                .env
+                .get(i)
+                .map(|&row| TouchedKey::Env(row, f.to_string())),
+            _ => None,
+        }
+        .unwrap_or_else(|| TouchedKey::Static(id.to_string()))
+    }
+
+    fn mark(&mut self, id: &str) {
+        let key = self.key_for(id);
+        self.keys.insert(key);
+    }
+
+    fn is_touched(&self, id: &str) -> bool {
+        self.keys.contains(&self.key_for(id))
+    }
+
+    fn positional_set(&self) -> HashSet<String> {
+        let mut out = HashSet::with_capacity(self.keys.len());
+        for key in &self.keys {
+            match key {
+                TouchedKey::Static(id) => {
+                    out.insert(id.clone());
+                }
+                TouchedKey::Jump(row, f) => {
+                    if let Some(i) = self.jumps.iter().position(|id| id == row) {
+                        out.insert(format!("jump.{i}.{f}"));
+                    }
+                }
+                TouchedKey::Fwd(row, f) => {
+                    if let Some(i) = self.fwds.iter().position(|id| id == row) {
+                        out.insert(format!("fwd.{i}.{f}"));
+                    }
+                }
+                TouchedKey::Env(row, f) => {
+                    if let Some(i) = self.env.iter().position(|id| id == row) {
+                        out.insert(format!("env.{i}.{f}"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn push_jump(&mut self) {
+        let id = self.alloc();
+        self.jumps.push(id);
+    }
+
+    fn remove_jump(&mut self, i: usize) {
+        if i < self.jumps.len() {
+            let row = self.jumps.remove(i);
+            self.keys
+                .retain(|k| !matches!(k, TouchedKey::Jump(r, _) if *r == row));
+        }
+    }
+
+    fn swap_jumps(&mut self, i: usize, j: usize) {
+        if i < self.jumps.len() && j < self.jumps.len() {
+            self.jumps.swap(i, j);
+        }
+    }
+
+    fn push_fwd(&mut self) {
+        let id = self.alloc();
+        self.fwds.push(id);
+    }
+
+    fn remove_fwd(&mut self, i: usize) {
+        if i < self.fwds.len() {
+            let row = self.fwds.remove(i);
+            self.keys
+                .retain(|k| !matches!(k, TouchedKey::Fwd(r, _) if *r == row));
+        }
+    }
+
+    fn push_env(&mut self) {
+        let id = self.alloc();
+        self.env.push(id);
+    }
+
+    fn remove_env(&mut self, i: usize) {
+        if i < self.env.len() {
+            let row = self.env.remove(i);
+            self.keys
+                .retain(|k| !matches!(k, TouchedKey::Env(r, _) if *r == row));
+        }
+    }
+}
 
 const SWATCHES: [&str; 10] = [
     "#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#3b82f6", "#6366f1", "#a855f7",
@@ -371,6 +521,48 @@ fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
     matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
 }
 
+fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus {
+    let st = svc.store();
+    let mut status = SecretStatus {
+        password: Saved::Unknown,
+        passphrase: Saved::Unknown,
+        proxy: Saved::Unknown,
+        problem: None,
+        unlock: false,
+    };
+    match svc.secret_store() {
+        Ok(ss) => {
+            let probe = |k: SecretKey| -> Result<Saved, nekoterm_store::Error> {
+                // Through the same check a connection uses, so the editor never promises a
+                // saved secret that will not be used.
+                Ok(match st.read_secret(&*ss, &k, Some(b))? {
+                    nekoterm_store::SecretRead::Value(v) if !v.is_empty() => Saved::Yes,
+                    nekoterm_store::SecretRead::Value(_) | nekoterm_store::SecretRead::Absent => {
+                        Saved::No
+                    }
+                    nekoterm_store::SecretRead::Unbound => Saved::Elsewhere,
+                    nekoterm_store::SecretRead::Unrecorded => Saved::Unverified,
+                })
+            };
+            let r = (|| -> Result<(), nekoterm_store::Error> {
+                status.password = probe(SecretKey::password(&b.id))?;
+                status.passphrase = probe(SecretKey::passphrase(&b.id))?;
+                status.proxy = probe(SecretKey::proxy_password(&b.id))?;
+                Ok(())
+            })();
+            if let Err(e) = r {
+                status.unlock = is_unlock_error(&e);
+                status.problem = Some(describe_store_error(&e));
+            }
+        }
+        Err(e) => {
+            status.unlock = is_unlock_error(&e);
+            status.problem = Some(describe_store_error(&e));
+        }
+    }
+    status
+}
+
 pub struct BookmarkEditor {
     focus: FocusHandle,
     target: EditTarget,
@@ -383,6 +575,7 @@ pub struct BookmarkEditor {
     passphrase: Entity<TextField>,
     proxy_password: Entity<TextField>,
     hop_pw: HashMap<String, Entity<TextField>>,
+    hop_pw_subs: HashMap<String, Subscription>,
     reveal: bool,
     group_select: Entity<Select>,
     theme_select: Entity<Select>,
@@ -392,12 +585,14 @@ pub struct BookmarkEditor {
     ssh_choices: Vec<(String, String)>,
     errors: Vec<FieldError>,
     /// Fields the user has edited: only these are judged before Save or Test is pressed.
-    touched: std::collections::HashSet<String>,
+    touched: TouchedFields,
     /// Save or Test was pressed: every field is judged from now on.
     attempted: bool,
     loading: bool,
     load_error: Option<String>,
     status: SecretStatus,
+    /// Invalidates stale secret-status probes across vault unlock / load transitions.
+    status_checks: crate::bg_image::Latest,
     remove_password: bool,
     remove_passphrase: bool,
     remove_proxy_password: bool,
@@ -408,6 +603,8 @@ pub struct BookmarkEditor {
     /// The running connection test: dropping it (the editor closes, a new test starts) aborts it.
     test_guard: Option<crate::connect::test_conn::TestGuard>,
     _test_wait: Option<gpui::Task<()>>,
+    /// Invalidates stale SSH test prep / result callbacks when a test is aborted or superseded.
+    test_checks: crate::bg_image::Latest,
     /// The last test ran without saved passwords because the vault is locked.
     test_needs_unlock: bool,
     /// Bumped on every edit of the form; a test result is only current for the generation it ran with.
@@ -415,6 +612,8 @@ pub struct BookmarkEditor {
     /// What ssh_config contributes to the host typed in the form (see `refresh_config_hint`).
     config_hint: Option<crate::connect::ConfigHint>,
     hint_key: Option<String>,
+    /// Invalidates out-of-order ssh_config hint lookups when the host or kind changes.
+    hint_checks: crate::bg_image::Latest,
     test_ran_gen: u64,
     /// The folding sections that are open.
     folds: std::collections::HashSet<Fold>,
@@ -453,8 +652,13 @@ impl BookmarkEditor {
         {
             m.group_id = group_id.clone().or(m.group_id.take());
         }
-        let secret =
-            |id: &'static str, cx: &mut Context<Self>| cx.new(|cx| TextField::new(id, cx).masked());
+        let secret = |id: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut f = TextField::new(id, cx).masked();
+                f.set_palette(p);
+                f
+            })
+        };
         let password = secret("secret-password", cx);
         let passphrase = secret("secret-passphrase", cx);
         let proxy_password = secret("secret-proxy-password", cx);
@@ -520,6 +724,7 @@ impl BookmarkEditor {
             this.fill_profile_select(&profiles, cx);
             cx.notify();
         }));
+        let touched = TouchedFields::new(m.jumps.len(), m.forwards.len(), m.env.len());
         let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
             st_ui,
@@ -534,6 +739,7 @@ impl BookmarkEditor {
             passphrase,
             proxy_password,
             hop_pw: HashMap::new(),
+            hop_pw_subs: HashMap::new(),
             reveal: false,
             group_select,
             theme_select,
@@ -542,7 +748,7 @@ impl BookmarkEditor {
             select_subs: Vec::new(),
             ssh_choices: Vec::new(),
             errors: Vec::new(),
-            touched: std::collections::HashSet::new(),
+            touched,
             attempted: false,
             loading: true,
             load_error: None,
@@ -553,6 +759,7 @@ impl BookmarkEditor {
                 problem: None,
                 unlock: false,
             },
+            status_checks: crate::bg_image::Latest::default(),
             remove_password: false,
             remove_passphrase: false,
             remove_proxy_password: false,
@@ -562,10 +769,12 @@ impl BookmarkEditor {
             test: TestState::Idle,
             test_guard: None,
             _test_wait: None,
+            test_checks: crate::bg_image::Latest::default(),
             test_needs_unlock: false,
             test_gen: 0,
             config_hint: None,
             hint_key: None,
+            hint_checks: crate::bg_image::Latest::default(),
             test_ran_gen: 0,
             folds: Default::default(),
             row_focus: RowFocusPool::default(),
@@ -589,6 +798,7 @@ impl BookmarkEditor {
             EditTarget::Existing(id) => Some(id.clone()),
             _ => None,
         };
+        let status_tok = self.status_checks.next();
         let svc = app::services(cx);
         bg_in(
             window,
@@ -608,46 +818,16 @@ impl BookmarkEditor {
                     .filter(|s| s.kind == "ssh")
                     .map(|s| (s.id, format!("{} ({}@{})", s.title, s.username, s.host)))
                     .collect();
-                let mut status = SecretStatus {
-                    password: Saved::Unknown,
-                    passphrase: Saved::Unknown,
-                    proxy: Saved::Unknown,
-                    problem: None,
-                    unlock: false,
+                let status = match &b {
+                    Some(b) => probe_secret_status(&svc, b),
+                    None => SecretStatus {
+                        password: Saved::Unknown,
+                        passphrase: Saved::Unknown,
+                        proxy: Saved::Unknown,
+                        problem: None,
+                        unlock: false,
+                    },
                 };
-                if let Some(b) = &b {
-                    match svc.secret_store() {
-                        Ok(ss) => {
-                            let probe = |k: SecretKey| -> Result<Saved, nekoterm_store::Error> {
-                                // Through the same check a connection uses, so the editor never promises a
-                                // saved secret that will not be used.
-                                Ok(match st.read_secret(&*ss, &k, Some(b))? {
-                                    nekoterm_store::SecretRead::Value(v) if !v.is_empty() => {
-                                        Saved::Yes
-                                    }
-                                    nekoterm_store::SecretRead::Value(_)
-                                    | nekoterm_store::SecretRead::Absent => Saved::No,
-                                    nekoterm_store::SecretRead::Unbound => Saved::Elsewhere,
-                                    nekoterm_store::SecretRead::Unrecorded => Saved::Unverified,
-                                })
-                            };
-                            let r = (|| -> Result<(), nekoterm_store::Error> {
-                                status.password = probe(SecretKey::password(&b.id))?;
-                                status.passphrase = probe(SecretKey::passphrase(&b.id))?;
-                                status.proxy = probe(SecretKey::proxy_password(&b.id))?;
-                                Ok(())
-                            })();
-                            if let Err(e) = r {
-                                status.unlock = is_unlock_error(&e);
-                                status.problem = Some(describe_store_error(&e));
-                            }
-                        }
-                        Err(e) => {
-                            status.unlock = is_unlock_error(&e);
-                            status.problem = Some(describe_store_error(&e));
-                        }
-                    }
-                }
                 Ok::<_, String>((b, groups, ssh, status))
             },
             move |this, r, window, cx| {
@@ -658,6 +838,11 @@ impl BookmarkEditor {
                         if let Some(b) = b {
                             this.m = FormModel::from_bookmark(&b);
                             this.initial = this.m.clone();
+                            this.touched.reset(
+                                this.m.jumps.len(),
+                                this.m.forwards.len(),
+                                this.m.env.len(),
+                            );
                             this.folds = form::initial_folds(&this.m, false);
                             this.base = Some(b);
                         } else if let EditTarget::New {
@@ -667,7 +852,12 @@ impl BookmarkEditor {
                         {
                             let _ = (p, group_id);
                         }
-                        this.status = status;
+                        if this.status_checks.is_current(status_tok) {
+                            this.status = status;
+                        } else if this.base.is_some() {
+                            // The vault unlocked while load() was in flight: re-probe now that we have the bookmark.
+                            this.refresh_secret_status(window, cx);
+                        }
                         this.ssh_choices = ssh;
                         let opts: Vec<SelectOption> = group_options(&groups)
                             .into_iter()
@@ -773,6 +963,33 @@ impl BookmarkEditor {
             || id.ends_with("dest_port")
     }
 
+    /// Re-probe saved-secret statuses for the loaded bookmark after the vault unlocks.
+    fn refresh_secret_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bookmark) = self.base.clone() else {
+            return;
+        };
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        let tok = self.status_checks.next();
+        bg_in(
+            window,
+            cx,
+            move || probe_secret_status(&svc, &bookmark),
+            move |this, status, _window, cx| {
+                if !this.status_checks.is_current(tok) {
+                    return;
+                }
+                this.status = status;
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn mark_touched(&mut self, id: &str) {
+        self.touched.mark(id);
+    }
+
     fn make_field(
         &mut self,
         id: &str,
@@ -784,8 +1001,10 @@ impl BookmarkEditor {
         let idc = id.to_string();
         let multiline = id == "description";
         let numeric = Self::is_numeric_id(id);
+        let p = self.palette;
         let ent = cx.new(|cx| {
             let mut f = TextField::new(format!("editor-{idc}"), cx).placeholder(ph);
+            f.set_palette(p);
             if multiline {
                 f = f.multiline(3);
             }
@@ -800,7 +1019,7 @@ impl BookmarkEditor {
             window,
             move |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => {
-                    this.touched.insert(touched_id.clone());
+                    this.mark_touched(&touched_id);
                     this.on_changed(cx)
                 }
                 FieldEvent::Submit => this.try_save(window, cx),
@@ -818,6 +1037,10 @@ impl BookmarkEditor {
             let e = self.make_field(&id, window, cx);
             self.fields.insert(id, e);
         }
+        let live_hops: HashSet<&str> = self.m.jumps.iter().map(|h| h.id.as_str()).collect();
+        self.hop_pw.retain(|id, _| live_hops.contains(id.as_str()));
+        self.hop_pw_subs
+            .retain(|id, _| live_hops.contains(id.as_str()));
         self.rebuild_selects(window, cx);
         // New fields start without the "from ssh_config" placeholders; put them back and look the host up again.
         self.apply_hint_placeholders(cx);
@@ -873,7 +1096,8 @@ impl BookmarkEditor {
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         self.sync(cx);
         self.errors = validate_form_with(&self.m, self.config_hint.is_some());
-        let bad: Vec<String> = visible_errors(&self.errors, &self.touched, self.attempted)
+        let touched = self.touched.positional_set();
+        let bad: Vec<String> = visible_errors(&self.errors, &touched, self.attempted)
             .into_iter()
             .filter(|e| e.severity == Severity::Error)
             .map(|e| e.id.clone())
@@ -898,6 +1122,12 @@ impl BookmarkEditor {
     /// fields. Only when the host changed since the last look.
     fn refresh_config_hint(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.m.kind, Kind::Ssh) {
+            self.hint_checks.next();
+            self.hint_key = None;
+            if self.config_hint.take().is_some() {
+                self.apply_hint_placeholders(cx);
+                self.revalidate(cx);
+            }
             return;
         }
         let host = self.m.host.trim().to_string();
@@ -905,12 +1135,24 @@ impl BookmarkEditor {
             return;
         }
         self.hint_key = Some(host.clone());
-        let expected = host.clone();
+        // Clear any hint belonging to the previous host immediately so validation does not treat
+        // the new host as an ssh_config alias while the background lookup is in flight.
+        if self.config_hint.take().is_some() {
+            self.apply_hint_placeholders(cx);
+            self.revalidate(cx);
+        }
+        let tok = self.hint_checks.next();
         bg(
             cx,
-            move || crate::connect::config_hint(&host),
-            move |this, hint, cx| {
-                if !matches!(this.m.kind, Kind::Ssh) || this.hint_key.as_ref() != Some(&expected) {
+            move || {
+                let hint = crate::connect::config_hint(&host);
+                (host, hint)
+            },
+            move |this, (host, hint), cx| {
+                if !this.hint_checks.is_current(tok)
+                    || !matches!(this.m.kind, Kind::Ssh)
+                    || this.m.host.trim() != host
+                {
                     return;
                 }
                 if this.config_hint == hint {
@@ -949,13 +1191,24 @@ impl BookmarkEditor {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut FormModel),
+        f: impl FnOnce(&mut FormModel, &mut TouchedFields),
     ) {
         self.sync(cx);
-        f(&mut self.m);
+        f(&mut self.m, &mut self.touched);
         self.rebuild(window, cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
+        self.save_needs_unlock = false;
+    }
+
+    /// Abort any in-flight SSH connection test and clear its state.
+    fn abort_test(&mut self) {
+        self.test_checks.next();
+        self.test = TestState::Idle;
+        self.test_guard = None;
+        self._test_wait = None;
+        self.test_needs_unlock = false;
+        self.test_gen = self.test_gen.wrapping_add(1);
     }
 
     fn typed_secrets(&self, cx: &gpui::App) -> TypedSecrets {
@@ -985,6 +1238,7 @@ impl BookmarkEditor {
     /// or passphrase, a proxy or jump host password) are cleared, with one line saying so.
     fn switch_kind(&mut self, k: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.sync(cx);
+        let changed = self.m.kind != k;
         let (pw, pp, proxy, hops) = secrets_belong(&k, self.m.st.login);
         // SSH and telnet share the password field, but a password typed for one is not the other's.
         let pw = pw && password_survives_switch(&self.m.kind, &k);
@@ -1006,6 +1260,14 @@ impl BookmarkEditor {
                     cleared = true;
                 }
             }
+        }
+        if changed {
+            self.abort_test();
+            self.save_error = None;
+            self.save_needs_unlock = false;
+            self.config_hint = None;
+            self.hint_key = None;
+            self.hint_checks.next();
         }
         self.m.set_kind(k);
         self.folds = form::initial_folds(&self.m, matches!(self.target, EditTarget::New { .. }));
@@ -1095,14 +1357,22 @@ impl BookmarkEditor {
         b
     }
 
-    /// The vault was unlocked or created: retry the save that was waiting for it.
+    /// The vault was unlocked or created: retry the save that was waiting for it, or re-probe
+    /// saved-secret statuses for an existing bookmark.
     pub fn vault_unlocked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status.problem = None;
         self.status.unlock = false;
+        self.test_needs_unlock = false;
+        self.status_checks.next();
         if self.save_needs_unlock {
             self.save_error = None;
             self.save_needs_unlock = false;
             self.try_save(window, cx);
+            if !self.saving && self.base.is_some() {
+                self.refresh_secret_status(window, cx);
+            }
+        } else if self.base.is_some() {
+            self.refresh_secret_status(window, cx);
         }
         cx.notify();
     }
@@ -1152,7 +1422,7 @@ impl BookmarkEditor {
                     &|svc| svc.secret_store(),
                 )
             },
-            move |this, r, _window, cx| {
+            move |this, r, window, cx| {
                 this.saving = false;
                 match r {
                     Ok((saved, lost, left_behind)) => {
@@ -1163,7 +1433,10 @@ impl BookmarkEditor {
                                 format!("Saved \"{title}\". The profile it named no longer exists, so it uses the default profile."),
                             ));
                         }
-                        for f in [&this.password, &this.passphrase, &this.proxy_password] {
+                        for f in [&this.password, &this.passphrase, &this.proxy_password]
+                            .into_iter()
+                            .chain(this.hop_pw.values())
+                        {
                             f.update(cx, |f, cx| f.clear(cx));
                         }
                         cx.emit(AppRequest::BookmarksChanged);
@@ -1187,13 +1460,21 @@ impl BookmarkEditor {
                     }
                     Err(e) => {
                         if let Some(saved) = e.saved {
-                            // The bookmark exists now: a retry updates it instead of creating a second one.
+                            // The bookmark exists now: a retry updates it instead of creating a second one,
+                            // and `initial` reflects what is actually persisted.
+                            this.initial = FormModel::from_bookmark(&saved);
                             this.target = EditTarget::Existing(saved.id.clone());
                             this.base = Some(saved);
                             cx.emit(AppRequest::BookmarksChanged);
                         }
                         this.save_error = Some(e.message);
                         this.save_needs_unlock = e.unlock;
+                        if !e.unlock
+                            && this.base.is_some()
+                            && this.status.password == Saved::Unknown
+                        {
+                            this.refresh_secret_status(window, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1225,6 +1506,7 @@ impl BookmarkEditor {
         self.test_needs_unlock = false;
         self.test_guard = None;
         self._test_wait = None;
+        let test_tok = self.test_checks.next();
         self.test_ran_gen = self.test_gen;
         cx.notify();
         bg_in(
@@ -1304,34 +1586,50 @@ impl BookmarkEditor {
                 let options = plan.options.clone();
                 Ok((options, saved, warnings, locked, lock))
             },
-            move |this, r, window, cx| match r {
-                Err(e) => {
-                    this.test = TestState::Failed(e);
-                    cx.notify();
+            move |this, r, window, cx| {
+                if !this.test_checks.is_current(test_tok) || !matches!(this.m.kind, Kind::Ssh) {
+                    return;
                 }
-                Ok((options, saved, warnings, locked, lock)) => {
-                    this.test_needs_unlock = locked;
-                    let run =
-                        start_test(options, saved, lock.as_ref().map(|(s, t)| (s, t.clone())));
-                    let stopped_by_lock = run.stopped_by_lock.clone();
-                    let (rx, guard) = run.into_parts();
-                    this.test_guard = Some(guard);
-                    this._test_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                        let rep = rx.await;
-                        let _ = this.update(cx, |v, cx| {
-                            v.test = match rep {
-                                Ok(r) => TestState::Done(r, warnings),
-                                Err(_) if stopped_by_lock.load(std::sync::atomic::Ordering::SeqCst) => {
-                                    TestState::Failed("The test was stopped because the password vault was locked.".into())
+                match r {
+                    Err(e) => {
+                        this.test = TestState::Failed(e);
+                        cx.notify();
+                    }
+                    Ok((options, saved, warnings, locked, lock)) => {
+                        this.test_needs_unlock = locked;
+                        let run =
+                            start_test(options, saved, lock.as_ref().map(|(s, t)| (s, t.clone())));
+                        let stopped_by_lock = run.stopped_by_lock.clone();
+                        let (rx, guard) = run.into_parts();
+                        this.test_guard = Some(guard);
+                        this._test_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                            let rep = rx.await;
+                            let _ = this.update(cx, |v, cx| {
+                                if !v.test_checks.is_current(test_tok) {
+                                    return;
                                 }
-                                Err(_) => TestState::Failed("The test was interrupted.".into()),
-                            };
-                            v.test_guard = None;
-                            // The result is the last thing in the scrolling body: show it.
-                            v.scroll.scroll_to_bottom();
-                            cx.notify();
-                        });
-                    }));
+                                v.test = match rep {
+                                    Ok(r) => TestState::Done(r, warnings),
+                                    Err(_)
+                                        if stopped_by_lock
+                                            .load(std::sync::atomic::Ordering::SeqCst) =>
+                                    {
+                                        TestState::Failed(
+                                            "The test was stopped because the password vault was locked."
+                                                .into(),
+                                        )
+                                    }
+                                    Err(_) => {
+                                        TestState::Failed("The test was interrupted.".into())
+                                    }
+                                };
+                                v.test_guard = None;
+                                // The result is the last thing in the scrolling body: show it.
+                                v.scroll.scroll_to_bottom();
+                                cx.notify();
+                            });
+                        }));
+                    }
                 }
             },
         );
@@ -1353,6 +1651,7 @@ impl BookmarkEditor {
                     if let Some(f) = v.fields.get(&id) {
                         f.update(cx, |f, cx| f.set_text(&s, cx));
                     }
+                    v.mark_touched(&id);
                     v.on_changed(cx);
                 });
             }
@@ -1360,17 +1659,37 @@ impl BookmarkEditor {
         .detach();
     }
 
-    fn hop_pw_field(&mut self, hop_id: &str, cx: &mut Context<Self>) -> Entity<TextField> {
+    fn hop_pw_field(
+        &mut self,
+        hop_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
         if let Some(e) = self.hop_pw.get(hop_id) {
             return e.clone();
         }
         let id = hop_id.to_string();
+        let p = self.palette;
+        let reveal = self.reveal;
         let e = cx.new(|cx| {
-            TextField::new(format!("hop-pw-{id}"), cx)
+            let mut f = TextField::new(format!("hop-pw-{id}"), cx)
                 .masked()
-                .placeholder("password (optional)")
+                .placeholder("password (optional)");
+            f.set_palette(p);
+            f.set_reveal(reveal, cx);
+            f
         });
+        let sub = cx.subscribe_in(
+            &e,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => this.on_changed(cx),
+                FieldEvent::Submit => this.try_save(window, cx),
+                FieldEvent::Cancel => this.request_close(window, cx),
+            },
+        );
         self.hop_pw.insert(hop_id.to_string(), e.clone());
+        self.hop_pw_subs.insert(hop_id.to_string(), sub);
         e
     }
 
@@ -1389,9 +1708,14 @@ impl BookmarkEditor {
         {
             f.update(cx, |f, _| f.set_palette(p));
         }
-        for s in [&self.group_select, &self.theme_select, &self.profile_select]
-            .into_iter()
-            .chain(self.hop_selects.iter().flatten())
+        for s in [
+            &self.group_select,
+            &self.theme_select,
+            &self.profile_select,
+            &self.st_ui.port_select,
+        ]
+        .into_iter()
+        .chain(self.hop_selects.iter().flatten())
         {
             s.update(cx, |s, _| s.set_palette(p));
         }
@@ -1399,8 +1723,11 @@ impl BookmarkEditor {
 
     fn msgs(&self, id: &str) -> Vec<gpui::Div> {
         let p = &self.palette;
-        visible_errors(&self.errors, &self.touched, self.attempted)
-            .into_iter()
+        if !self.attempted && !self.touched.is_touched(id) {
+            return Vec::new();
+        }
+        self.errors
+            .iter()
             .filter(|e| e.id == id)
             .map(|e| {
                 message(
@@ -1587,7 +1914,7 @@ impl BookmarkEditor {
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                     toggle_remove(this);
-                    cx.notify();
+                    this.on_changed(cx);
                 }),
             ));
         }
@@ -1884,7 +2211,7 @@ impl BookmarkEditor {
     }
 
     /// The rest of the SSH form, under the shared details.
-    fn ssh_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn ssh_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let m = self.m.clone();
         let mut c = div().flex().flex_col();
@@ -1986,7 +2313,7 @@ impl BookmarkEditor {
         c = c.child(self.fold_section(Fold::Passwords, inner, cx));
         // Jump hosts
         let outer = std::mem::replace(&mut c, div().flex().flex_col());
-        c = c.child(self.jumps_ui(cx));
+        c = c.child(self.jumps_ui(window, cx));
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Jumps, inner, cx));
         // Proxy
@@ -2151,7 +2478,7 @@ impl BookmarkEditor {
         c.into_any_element()
     }
 
-    fn jumps_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn jumps_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let jumps = self.m.jumps.clone();
         let n = jumps.len();
@@ -2187,7 +2514,10 @@ impl BookmarkEditor {
                     i > 0,
                     &p,
                     cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m| m.jumps.swap(i, i - 1))
+                        this.mutate(w, cx, |m, t| {
+                            m.jumps.swap(i, i - 1);
+                            t.swap_jumps(i, i - 1);
+                        })
                     }),
                 ))
                 .child(button(
@@ -2197,7 +2527,10 @@ impl BookmarkEditor {
                     i + 1 < n,
                     &p,
                     cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m| m.jumps.swap(i, i + 1))
+                        this.mutate(w, cx, |m, t| {
+                            m.jumps.swap(i, i + 1);
+                            t.swap_jumps(i, i + 1);
+                        })
                     }),
                 ))
                 .child(button(
@@ -2207,8 +2540,9 @@ impl BookmarkEditor {
                     true,
                     &p,
                     cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m| {
+                        this.mutate(w, cx, |m, t| {
                             m.jumps.remove(i);
+                            t.remove_jump(i);
                         })
                     }),
                 ));
@@ -2260,7 +2594,7 @@ impl BookmarkEditor {
                     ),
                     &p,
                 ));
-                let pw = self.hop_pw_field(&h.id, cx);
+                let pw = self.hop_pw_field(&h.id, window, cx);
                 card = card.child(form_row(
                     "Password",
                     Some("Saved for this hop; leave empty to keep.".into()),
@@ -2281,7 +2615,10 @@ impl BookmarkEditor {
                     !self.ssh_choices.is_empty(),
                     &p,
                     cx.listener(|this, _e, w, cx| {
-                        this.mutate(w, cx, |m| m.jumps.push(HopForm::new_ref()))
+                        this.mutate(w, cx, |m, t| {
+                            m.jumps.push(HopForm::new_ref());
+                            t.push_jump();
+                        })
                     }),
                 ))
                 .child(button(
@@ -2291,7 +2628,10 @@ impl BookmarkEditor {
                     true,
                     &p,
                     cx.listener(|this, _e, w, cx| {
-                        this.mutate(w, cx, |m| m.jumps.push(HopForm::new_inline()))
+                        this.mutate(w, cx, |m, t| {
+                            m.jumps.push(HopForm::new_inline());
+                            t.push_jump();
+                        })
                     }),
                 )),
         );
@@ -2316,8 +2656,9 @@ impl BookmarkEditor {
                         true,
                         &p,
                         cx.listener(move |this, _e, w, cx| {
-                            this.mutate(w, cx, |m| {
+                            this.mutate(w, cx, |m, t| {
                                 m.env.remove(i);
+                                t.remove_env(i);
                             })
                         }),
                     )),
@@ -2330,7 +2671,10 @@ impl BookmarkEditor {
             true,
             &p,
             cx.listener(|this, _e, w, cx| {
-                this.mutate(w, cx, |m| m.env.push((String::new(), String::new())))
+                this.mutate(w, cx, |m, t| {
+                    m.env.push((String::new(), String::new()));
+                    t.push_env();
+                })
             }),
         )));
         form_row(
@@ -2392,8 +2736,9 @@ impl BookmarkEditor {
                         true,
                         &p,
                         cx.listener(move |this, _e, w, cx| {
-                            this.mutate(w, cx, |m| {
+                            this.mutate(w, cx, |m, t| {
                                 m.forwards.remove(i);
+                                t.remove_fwd(i);
                             })
                         }),
                     )),
@@ -2433,7 +2778,12 @@ impl BookmarkEditor {
             ButtonKind::Secondary,
             true,
             &p,
-            cx.listener(|this, _e, w, cx| this.mutate(w, cx, |m| m.forwards.push(FwdForm::new()))),
+            cx.listener(|this, _e, w, cx| {
+                this.mutate(w, cx, |m, t| {
+                    m.forwards.push(FwdForm::new());
+                    t.push_fwd();
+                })
+            }),
         )));
         col.into_any_element()
     }
@@ -2644,7 +2994,7 @@ impl Render for BookmarkEditor {
                 // the folding sections follow.
                 content = content.child(self.ssh_connection());
                 content = content.child(self.details(cx));
-                content = content.child(self.ssh_section(cx));
+                content = content.child(self.ssh_section(window, cx));
             } else {
                 content = content.child(match self.m.kind {
                     Kind::Telnet => self.telnet_section(cx),
@@ -2682,12 +3032,14 @@ impl Render for BookmarkEditor {
             status = status.child(r);
         } else if blocking
             && !other
-            && let Some(e) = first_blocking(
-                &visible_errors(&self.errors, &self.touched, self.attempted)
+            && let Some(e) = {
+                let touched = self.touched.positional_set();
+                let vis: Vec<_> = visible_errors(&self.errors, &touched, self.attempted)
                     .into_iter()
                     .cloned()
-                    .collect::<Vec<_>>(),
-            )
+                    .collect();
+                first_blocking(&vis).cloned()
+            }
         {
             status = status.child(message(
                 format!("Fix this to save: {}", e.message),
@@ -3038,5 +3390,41 @@ mod tests {
         assert!(is_unlock_error(&nekoterm_store::Error::VaultLocked));
         assert!(is_unlock_error(&nekoterm_store::Error::VaultChanged));
         assert!(!is_unlock_error(&nekoterm_store::Error::WrongPassword));
+    }
+
+    #[test]
+    fn touched_fields_follow_rows_across_remove_and_reorder() {
+        let mut t = TouchedFields::new(2, 2, 2);
+        t.mark("host");
+        t.mark("jump.0.host");
+        t.mark("fwd.1.bind_port");
+        t.mark("env.0.k");
+
+        // Removing jump 0 drops its touched state instead of attributing it to the former jump 1.
+        t.remove_jump(0);
+        let pos = t.positional_set();
+        assert!(pos.contains("host") && t.is_touched("host"));
+        assert!(!pos.contains("jump.0.host") && !t.is_touched("jump.0.host"));
+        assert!(pos.contains("fwd.1.bind_port") && t.is_touched("fwd.1.bind_port"));
+        assert!(pos.contains("env.0.k") && t.is_touched("env.0.k"));
+
+        // Adding a jump and swapping moves touched state with the swapped row.
+        t.push_jump();
+        t.mark("jump.0.user");
+        t.swap_jumps(0, 1);
+        let pos = t.positional_set();
+        assert!(!pos.contains("jump.0.user") && !t.is_touched("jump.0.user"));
+        assert!(pos.contains("jump.1.user") && t.is_touched("jump.1.user"));
+
+        // Removing fwd 0 shifts fwd 1's touched key down to fwd 0.
+        t.remove_fwd(0);
+        let pos = t.positional_set();
+        assert!(pos.contains("fwd.0.bind_port") && t.is_touched("fwd.0.bind_port"));
+        assert!(!pos.contains("fwd.1.bind_port") && !t.is_touched("fwd.1.bind_port"));
+
+        // Removing env 0 drops env.0.k rather than leaking onto the shifted row.
+        t.remove_env(0);
+        let pos = t.positional_set();
+        assert!(!pos.contains("env.0.k") && !t.is_touched("env.0.k"));
     }
 }

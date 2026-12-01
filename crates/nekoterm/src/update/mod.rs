@@ -329,6 +329,11 @@ impl UpdateController {
 
     /// The schedule looks at the clock.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        let before = self.m.phase();
+        self.m.settle(self.mono());
+        if self.m.phase() != before {
+            cx.notify();
+        }
         self.recheck_if_owed(cx);
         if state::auto_check_now(
             self.auto_eligible(cx),
@@ -379,13 +384,12 @@ impl UpdateController {
                     if manual { "manual" } else { "automatic" }
                 );
                 let (cfg, target, channel) = (self.cfg.clone(), self.target, self.m.channel());
-                // An automatic check passes over the version the person skipped (so it cannot hide
-                // a newer one); a manual check shows everything.
                 let skipped = if manual {
                     None
                 } else {
                     self.m.record().skipped()
                 };
+                let filtered_skipped = skipped.is_some();
                 let Some(running) = self.m.running() else {
                     return;
                 };
@@ -395,7 +399,7 @@ impl UpdateController {
                             update::check_on(&cfg, &running, target, channel, skipped)
                         })
                         .await;
-                    let _ = this.update(cx, |c, cx| c.finish_check(id, r, cx));
+                    let _ = this.update(cx, |c, cx| c.finish_check(id, filtered_skipped, r, cx));
                 })
                 .detach();
             }
@@ -405,9 +409,12 @@ impl UpdateController {
     fn finish_check(
         &mut self,
         id: u64,
+        filtered_skipped: bool,
         r: Result<update::CheckOutcome, UpdateError>,
         cx: &mut Context<Self>,
     ) {
+        let recheck_manual =
+            state::should_recheck_without_skip(self.m.phase(), filtered_skipped, &r);
         let failed = r.as_ref().err().map(|e| e.to_string());
         let succeeded = r.is_ok();
         let only_skipped = matches!(
@@ -419,6 +426,13 @@ impl UpdateController {
             cx.notify();
             return;
         };
+        if recheck_manual {
+            // A manual check joined an in-flight automatic check that skipped the only newer
+            // release: re-run immediately without the skip filter so the user sees it at once.
+            self.start_check(true, cx);
+            cx.notify();
+            return;
+        }
         if let Some(why) = failed {
             // An automatic failure is silent; it is logged, and tried again in an hour.
             eprintln!("nekoterm: update check failed: {why}");
