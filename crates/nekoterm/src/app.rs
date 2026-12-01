@@ -146,6 +146,23 @@ impl Global for ThemesGlobal {}
 pub struct KeymapGlobal(pub Keymap);
 impl Global for KeymapGlobal {}
 
+/// Weak handle to the root's `ToastHost` so detached async operations (e.g. `copy_public_key`
+/// finishing after `KeygenDialog` is closed) can still surface completion or error toasts.
+pub struct ToastHostGlobal(pub gpui::WeakEntity<crate::ui::toast::ToastHost>);
+impl Global for ToastHostGlobal {}
+
+pub fn push_toast(cx: &mut gpui::App, level: ToastLevel, text: impl Into<String>) {
+    let text = crate::ui::display::message_text(&text.into());
+    if let Some(host) = cx
+        .try_global::<ToastHostGlobal>()
+        .and_then(|g| g.0.upgrade())
+    {
+        host.update(cx, |t, cx| {
+            t.push(level, text, cx);
+        });
+    }
+}
+
 pub fn settings(cx: &gpui::App) -> Arc<AppSettings> {
     cx.try_global::<SettingsGlobal>()
         .map(|g| g.0.clone())
@@ -193,6 +210,8 @@ pub mod ui_keys {
     pub const EXPANDED_GROUPS: &str = "ui.expanded_groups";
     #[cfg_attr(not(test), allow(dead_code))]
     pub const TOOLBAR: &str = "ui.toolbar";
+    pub const TRIGGERS: &str = "ui.triggers";
+    pub const SSH_RESOURCE_BAR: &str = "ui.ssh_resource_bar";
 }
 
 pub fn extra_f64(s: &AppSettings, key: &str) -> Option<f64> {
@@ -316,6 +335,12 @@ pub enum DialogKind {
     Shortcuts,
     /// Version, build, update channel and the last check.
     About,
+    /// Manage keyword highlight & trigger rules (`ui.triggers`).
+    Triggers,
+    /// Built-in SSH keypair generator and `ssh-copy-id` installer.
+    Keygen,
+    /// Discover local Docker containers & Kubernetes pods and attach a shell.
+    Containers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,
@@ -362,6 +387,8 @@ pub enum AppRequest {
     SaveQuickAsBookmark(String),
     /// Connect to quick-connect text now (a Recent entry): not private, recorded as usual.
     ConnectQuick(String),
+    /// Open a local PTY shell attached to a Docker container or Kubernetes pod.
+    AttachContainer(nekoterm_core::containers::AttachTarget),
 }
 
 // -------------------------------------------------------------- background

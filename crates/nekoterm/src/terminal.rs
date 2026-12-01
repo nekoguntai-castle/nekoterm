@@ -146,6 +146,12 @@ pub struct Shared {
     pub scrolled_back: AtomicBool,
     /// Mirror of `term.selection.is_some()` for zero-lock keystroke fast path.
     pub has_selection: AtomicBool,
+    /// Active keyword highlight & alert trigger matcher.
+    pub triggers: Mutex<Arc<nekoterm_store::triggers::TriggerMatcher>>,
+    /// Cheap atomic gate for `parse_loop` when no notify/bell trigger rules are active.
+    pub has_alert_triggers: AtomicBool,
+    /// Newly matched `notify` alerts waiting for `TerminalView::on_wake` to drain.
+    pub trigger_alerts: Mutex<Vec<nekoterm_store::triggers::AlertMatch>>,
 }
 
 struct ActiveLog {
@@ -198,6 +204,9 @@ impl Shared {
             mode_bits: AtomicU32::new(0),
             scrolled_back: AtomicBool::new(false),
             has_selection: AtomicBool::new(false),
+            triggers: Mutex::new(Arc::new(nekoterm_store::triggers::TriggerMatcher::default())),
+            has_alert_triggers: AtomicBool::new(false),
+            trigger_alerts: Mutex::new(Vec::new()),
         }
     }
 
@@ -822,6 +831,15 @@ impl Terminal {
         *lock(&self.theme) = theme;
     }
 
+    /// Update active trigger rules for background notify/bell matching.
+    pub fn set_triggers(&self, matcher: Arc<nekoterm_store::triggers::TriggerMatcher>) {
+        let has_alerts = matcher.has_alerts();
+        *lock(&self.shared.triggers) = matcher;
+        self.shared
+            .has_alert_triggers
+            .store(has_alerts, Ordering::Release);
+    }
+
     /// Apply scrollback length and default cursor shape to the running emulator.
     pub fn set_options(&self, opts: EmuOptions) {
         {
@@ -910,11 +928,20 @@ fn parse_loop(
     let mut end: Option<SessionEnd> = None;
     // Whether the output changes the screen (`tab_activity`), kept across reads.
     let mut scan = crate::tab_activity::ContentScan::default();
+    let mut alert_scan = LineAlertScanner::default();
     let mut content = false;
     // This session's start (a new tab or a reconnect: each has its own parser thread).
     let mut start = crate::tab_activity::StartQuiet::new(crate::tab_activity::mono_ns());
     while end.is_none() {
         let first = events.recv();
+        let matcher = shared
+            .has_alert_triggers
+            .load(Ordering::Acquire)
+            .then(|| lock(&shared.triggers).clone());
+        if matcher.is_none() {
+            alert_scan.reset();
+        }
+        let mut batch_alerts = 0usize;
         match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
@@ -926,6 +953,9 @@ fn parse_loop(
                     &*listener.session,
                     &mut scan,
                     &mut content,
+                    matcher.as_deref(),
+                    &mut alert_scan,
+                    &mut batch_alerts,
                 );
             }
         }
@@ -942,6 +972,9 @@ fn parse_loop(
                         &*listener.session,
                         &mut scan,
                         &mut content,
+                        matcher.as_deref(),
+                        &mut alert_scan,
+                        &mut batch_alerts,
                     )
                 }
                 None => break,
@@ -990,8 +1023,104 @@ fn note_activity(shared: &Shared, start: &mut crate::tab_activity::StartQuiet, c
     }
 }
 
+const MAX_ALERT_LINE_BYTES: usize = 4096;
+const MAX_ALERTS_PER_BATCH: usize = 64;
+const MAX_QUEUED_TRIGGER_ALERTS: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+enum AnsiStripState {
+    #[default]
+    Normal,
+    Esc,
+    EscCharset,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Strips ANSI/OSC control sequences from terminal output and matches complete lines against
+/// active alert triggers without allocating when disabled.
+#[derive(Default)]
+struct LineAlertScanner {
+    state: AnsiStripState,
+    line: Vec<u8>,
+}
+
+impl LineAlertScanner {
+    fn reset(&mut self) {
+        self.state = AnsiStripState::Normal;
+        self.line.clear();
+    }
+
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        matcher: &nekoterm_store::triggers::TriggerMatcher,
+        budget: &mut usize,
+        on_match: &mut impl FnMut(nekoterm_store::triggers::AlertMatch),
+    ) {
+        for &b in bytes {
+            match self.state {
+                AnsiStripState::Normal => match b {
+                    0x1b => self.state = AnsiStripState::Esc,
+                    b'\n' => {
+                        if *budget < MAX_ALERTS_PER_BATCH && !self.line.is_empty() {
+                            let text = String::from_utf8_lossy(&self.line);
+                            for m in matcher.alert_matches(&text) {
+                                if *budget >= MAX_ALERTS_PER_BATCH {
+                                    break;
+                                }
+                                *budget += 1;
+                                on_match(m);
+                            }
+                        }
+                        self.line.clear();
+                    }
+                    b'\r' | 0x00..=0x08 | 0x0b..=0x1a | 0x1c..=0x1f | 0x7f => {}
+                    _ => {
+                        if self.line.len() < MAX_ALERT_LINE_BYTES {
+                            self.line.push(b);
+                        }
+                    }
+                },
+                AnsiStripState::Esc => {
+                    self.state = match b {
+                        b'[' => AnsiStripState::Csi,
+                        b']' | b'P' | b'_' | b'^' | b'X' => AnsiStripState::Osc,
+                        b'(' | b')' | b'*' | b'+' => AnsiStripState::EscCharset,
+                        _ => AnsiStripState::Normal,
+                    };
+                }
+                AnsiStripState::EscCharset => {
+                    self.state = AnsiStripState::Normal;
+                }
+                AnsiStripState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = AnsiStripState::Normal;
+                    }
+                }
+                AnsiStripState::Osc => match b {
+                    0x07 => self.state = AnsiStripState::Normal,
+                    0x1b => self.state = AnsiStripState::OscEsc,
+                    _ => {}
+                },
+                AnsiStripState::OscEsc => {
+                    self.state = if b == b'\\' {
+                        AnsiStripState::Normal
+                    } else if b == 0x1b {
+                        AnsiStripState::OscEsc
+                    } else {
+                        AnsiStripState::Osc
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
 /// notices are parsed but never logged as output; a state change updates the tab's status.
+#[allow(clippy::too_many_arguments)]
 fn take_event(
     ev: SessionEvent,
     batch: &mut Vec<Bytes>,
@@ -999,11 +1128,28 @@ fn take_event(
     session: &dyn Session,
     scan: &mut crate::tab_activity::ContentScan,
     content: &mut bool,
+    matcher: Option<&nekoterm_store::triggers::TriggerMatcher>,
+    alert_scan: &mut LineAlertScanner,
+    batch_alerts: &mut usize,
 ) -> usize {
     match ev {
         SessionEvent::Output(b) => {
             // Echo of our own typing (below) is never activity; output that changes the screen is.
             *content |= scan.feed(&b);
+            if let Some(m) = matcher {
+                alert_scan.feed(&b, m, batch_alerts, &mut |hit| {
+                    if hit.bell {
+                        shared.bell.store(true, Ordering::SeqCst);
+                    }
+                    if hit.notify {
+                        let mut q = lock(&shared.trigger_alerts);
+                        if q.len() < MAX_QUEUED_TRIGGER_ALERTS {
+                            q.push(hit);
+                        }
+                    }
+                    shared.notify.mark();
+                });
+            }
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
             shared.gate.output(&b);
@@ -2430,5 +2576,94 @@ mod tests {
         r.term.shared.set_terminal_graphics(false);
         assert_eq!(lock(&r.term.shared.graphics).image_count(), 0);
         assert!(lock(&r.term.shared.graphics).placements().is_empty());
+    }
+
+    #[test]
+    fn line_alert_scanner_strips_ansi_and_respects_bounds() {
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+        let rules = vec![TriggerRule {
+            id: "r1".into(),
+            name: "Fatal".into(),
+            enabled: true,
+            pattern: "FATAL".into(),
+            is_regex: false,
+            case_sensitive: true,
+            highlight_fg: None,
+            highlight_bg: None,
+            notify: true,
+            bell: true,
+        }];
+        let matcher = TriggerMatcher::compile(&rules);
+        let mut scanner = LineAlertScanner::default();
+        let mut budget = 0usize;
+        let mut hits = Vec::new();
+
+        // Split across chunks with ANSI SGR + OSC title sequences in between.
+        scanner.feed(
+            b"\x1b]0;build\x07\x1b[31mFAT",
+            &matcher,
+            &mut budget,
+            &mut |h| hits.push(h),
+        );
+        assert!(hits.is_empty(), "must wait for newline before alerting");
+        scanner.feed(
+            b"AL\x1b[0m: disk full\r\n",
+            &matcher,
+            &mut budget,
+            &mut |h| hits.push(h),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_name, "Fatal");
+        assert!(hits[0].notify && hits[0].bell);
+
+        // Exceeding MAX_ALERT_LINE_BYTES truncates safely and resets on newline.
+        let long = vec![b'a'; MAX_ALERT_LINE_BYTES + 200];
+        scanner.feed(&long, &matcher, &mut budget, &mut |h| hits.push(h));
+        scanner.feed(b"FATAL\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        assert_eq!(hits.len(), 1, "truncated tail after 4 KiB does not trigger");
+
+        // Subsequent normal line after newline matches again.
+        scanner.feed(b"FATAL ok\n", &matcher, &mut budget, &mut |h| hits.push(h));
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn line_alert_scanner_strips_charset_designate_sequences() {
+        use nekoterm_store::triggers::{TriggerMatcher, TriggerRule};
+        let rules = vec![
+            TriggerRule {
+                id: "r-b".into(),
+                name: "LetterB".into(),
+                enabled: true,
+                pattern: "^B".into(),
+                is_regex: true,
+                case_sensitive: true,
+                highlight_fg: None,
+                highlight_bg: None,
+                notify: true,
+                bell: false,
+            },
+            TriggerRule {
+                id: "r-exact".into(),
+                name: "ExactOK".into(),
+                enabled: true,
+                pattern: "^OK$".into(),
+                is_regex: true,
+                case_sensitive: true,
+                highlight_fg: None,
+                highlight_bg: None,
+                notify: true,
+                bell: false,
+            },
+        ];
+        let matcher = TriggerMatcher::compile(&rules);
+        let mut scanner = LineAlertScanner::default();
+        let mut budget = 0usize;
+        let mut hits = Vec::new();
+        scanner.feed(b"\x1b(B\x1b)0OK\n", &matcher, &mut budget, &mut |h| {
+            hits.push(h)
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "r-exact");
     }
 }

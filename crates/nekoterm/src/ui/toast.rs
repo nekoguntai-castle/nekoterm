@@ -187,6 +187,11 @@ impl ToastHost {
         }
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
     /// One timer task, alive only while toasts exist: sleeps until the earliest expiry.
     fn ensure_timer(&mut self, cx: &mut Context<Self>) {
         if self.timer.is_some() {

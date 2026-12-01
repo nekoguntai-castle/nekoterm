@@ -255,6 +255,12 @@ pub enum Action {
     ToggleAsciinemaRecord,
     /// Export the active terminal buffer snapshot as an asciinema `.cast` v2 file.
     ExportAsciinema,
+    /// Manage keyword highlight & trigger rules.
+    ManageTriggers,
+    /// Generate an SSH keypair and optionally install it on the active SSH host.
+    GenerateSshKey,
+    /// Discover and attach to local Docker containers and Kubernetes pods.
+    Containers,
 }
 
 /// What an argument may hold.
@@ -938,6 +944,9 @@ pub const KINDS: &[KindInfo] = &[
     plain("show_about", "About NekoTerm", &[]),
     plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
     plain("export_asciinema", "Export recording (.cast)...", &[]),
+    plain("manage_triggers", "Highlights & triggers...", &[]),
+    plain("generate_ssh_key", "Generate SSH key...", &[]),
+    plain("containers", "Containers (Docker / Kubernetes)...", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1311,6 +1320,9 @@ impl Action {
             Action::ShowAbout => ("show_about", vec![]),
             Action::ToggleAsciinemaRecord => ("toggle_asciinema_record", vec![]),
             Action::ExportAsciinema => ("export_asciinema", vec![]),
+            Action::ManageTriggers => ("manage_triggers", vec![]),
+            Action::GenerateSshKey => ("generate_ssh_key", vec![]),
+            Action::Containers => ("containers", vec![]),
         }
     }
 
@@ -1707,6 +1719,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "show_about" => Action::ShowAbout,
         "toggle_asciinema_record" => Action::ToggleAsciinemaRecord,
         "export_asciinema" => Action::ExportAsciinema,
+        "manage_triggers" => Action::ManageTriggers,
+        "generate_ssh_key" => Action::GenerateSshKey,
+        "containers" => Action::Containers,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -3713,9 +3728,12 @@ mod tests {
                 Action::ToggleToolbar => 58,
                 Action::ToggleAsciinemaRecord => 62,
                 Action::ExportAsciinema => 63,
+                Action::ManageTriggers => 64,
+                Action::GenerateSshKey => 65,
+                Action::Containers => 66,
             }
         }
-        const VARIANTS: usize = 63;
+        const VARIANTS: usize = 66;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4062,7 +4080,10 @@ mod tests {
                 | Action::CustomizeToolbar
                 | Action::ToggleToolbar
                 | Action::ToggleAsciinemaRecord
-                | Action::ExportAsciinema => false,
+                | Action::ExportAsciinema
+                | Action::ManageTriggers
+                | Action::GenerateSshKey
+                | Action::Containers => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

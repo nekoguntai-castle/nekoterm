@@ -38,6 +38,7 @@ pub mod sync;
 mod sync_fs;
 pub mod theme;
 pub mod toolbar;
+pub mod triggers;
 pub mod util;
 pub mod vault;
 

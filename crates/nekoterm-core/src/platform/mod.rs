@@ -95,6 +95,11 @@ pub fn ssh_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh"))
 }
 
+/// The user's system locale tag (e.g. `ja_JP.UTF-8` or `en-US`), if reported by the OS.
+pub fn system_locale() -> Option<String> {
+    os::system_locale()
+}
+
 /// The local account name (used for `%u`, `Match localuser`, and as the default SSH user).
 pub fn user_name() -> String {
     os::user_name()

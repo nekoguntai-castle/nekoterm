@@ -74,7 +74,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ToggleAsciinemaRecord
         | Action::ExportAsciinema
         | Action::RunQuickCommand { .. }
-        | Action::SendText { .. } => Group::Terminal,
+        | Action::SendText { .. }
+        | Action::ManageTriggers => Group::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
@@ -87,7 +88,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SerialBaudDown
         | Action::TelnetDetails
         | Action::DismissNotices
-        | Action::NoticeHistory => Group::Connections,
+        | Action::NoticeHistory
+        | Action::Containers => Group::Connections,
         Action::ToggleSidebar
         | Action::FocusSidebar
         | Action::FocusSearch
@@ -97,7 +99,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport
-        | Action::SyncNow => Group::Vault,
+        | Action::SyncNow
+        | Action::GenerateSshKey => Group::Vault,
         Action::Settings
         | Action::CommandPalette
         | Action::Themes

@@ -1193,6 +1193,7 @@ impl Root {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
+        cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         let update = cx.new(|_| crate::update::UpdateController::new());
         let mut root = Root {
             ws: Workspace::default(),
@@ -2332,6 +2333,21 @@ impl Root {
         self.ws.active_pane()?.1.view.terminal(cx)
     }
 
+    /// Active live SSH connection (if the focused pane is an open SSH shell).
+    pub fn active_ssh_target(&self, cx: &gpui::App) -> Option<crate::keygen_ui::ActiveSshTarget> {
+        let (_, p) = self.ws.active_pane()?;
+        let Pane::Ssh(v) = &p.view else {
+            return None;
+        };
+        let (label, conn) = v.read(cx).active_connection()?;
+        Some(crate::keygen_ui::ActiveSshTarget { label, conn })
+    }
+
+    /// Surface a rate-limited trigger alert toast from any terminal pane.
+    fn trigger_alert(&mut self, rule_name: String, cx: &mut Context<Self>) {
+        self.toast(ToastLevel::Info, format!("Trigger: {rule_name}"), cx);
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
         let side = if self.sidebar_visible {
@@ -2533,6 +2549,7 @@ impl Root {
     }
 
     /// A local shell pane at `at`. The new pane's id, or None when it could not be placed.
+    #[allow(clippy::too_many_arguments)]
     fn new_local_at(
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
@@ -2551,24 +2568,10 @@ impl Root {
                 || (local.is_none() && bookmark_id.is_none() && ov == Layers::default()),
             "a prefetched shell can only serve a plain default local tab"
         );
-        let id = PaneId::alloc();
-        let size = self.plan_placement(id, at, window, cx)?;
         let title = local
             .as_ref()
             .map(|(_, t)| t.clone())
             .unwrap_or_else(|| shell_name(&self.settings));
-        let meta = LogMeta {
-            overrides: log_overrides,
-            host: "local".into(),
-            kind: "local",
-            title: title.clone(),
-            stopped: false,
-        };
-        let mut settings = self.term_settings(&ov, cx);
-        settings.log = meta.spec(&self.settings.session_log);
-        let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast);
-        let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
         let has_own_dir = ls
@@ -2588,6 +2591,89 @@ impl Root {
             }),
             post_input: post,
         };
+        self.open_local_launch_at(
+            title,
+            "local",
+            bookmark_id,
+            ov,
+            log_overrides,
+            prefetched,
+            launch,
+            at,
+            window,
+            cx,
+        )
+    }
+
+    /// Attach a new local PTY tab directly executing `docker exec` or `kubectl exec`.
+    fn attach_container(
+        &mut self,
+        target: nekoterm_core::containers::AttachTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (base_spec, title) = match nekoterm_core::containers::attach_spawn_spec(&target, 80, 24)
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.toast(ToastLevel::Error, e.to_string(), cx);
+                return;
+            }
+        };
+        let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
+        let launch = LocalLaunch {
+            spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
+                exec: exec.clone(),
+                args: args.clone(),
+                cwd: cwd.clone(),
+                env: env.clone(),
+                cols: c,
+                rows: r,
+            }),
+            post_input: None,
+        };
+        self.open_local_launch_at(
+            title,
+            "container",
+            None,
+            Layers::default(),
+            None,
+            None,
+            launch,
+            Placement::NewTab,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_local_launch_at(
+        &mut self,
+        title: String,
+        kind: &'static str,
+        bookmark_id: Option<String>,
+        ov: Layers,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
+        launch: LocalLaunch,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let id = PaneId::alloc();
+        let size = self.plan_placement(id, at, window, cx)?;
+        let meta = LogMeta {
+            overrides: log_overrides,
+            host: "local".into(),
+            kind,
+            title: title.clone(),
+            stopped: false,
+        };
+        let mut settings = self.term_settings(&ov, cx);
+        settings.log = meta.spec(&self.settings.session_log);
+        let tid = self.theme_id_of(&ov, None, true).to_string();
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
+        let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let t = title.clone();
         let view = cx.new(|cx| {
             TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
@@ -2607,6 +2693,7 @@ impl Root {
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
             ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
         });
         self.push_tab(
             id,
@@ -2767,6 +2854,7 @@ impl Root {
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            SshEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
         });
         let placed = self
             .push_tab(
@@ -2888,6 +2976,7 @@ impl Root {
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
             StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
             StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            StreamEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
             StreamEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -4788,6 +4877,7 @@ impl Root {
             AppRequest::VaultLocked => self.on_vault_locked(cx),
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
             AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
+            AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -5541,6 +5631,9 @@ impl Root {
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
             Action::ShowAbout => self.open_dialog(DialogKind::About, window, cx),
+            Action::ManageTriggers => self.open_dialog(DialogKind::Triggers, window, cx),
+            Action::GenerateSshKey => self.open_dialog(DialogKind::Keygen, window, cx),
+            Action::Containers => self.open_dialog(DialogKind::Containers, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {

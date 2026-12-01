@@ -79,6 +79,8 @@ pub enum StreamEvent {
     Activity {
         bell: bool,
     },
+    /// A rate-limited trigger alert matched terminal output.
+    TriggerAlert(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -595,6 +597,7 @@ impl StreamView {
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
+                ViewEvent::TriggerAlert(name) => cx.emit(StreamEvent::TriggerAlert(name.clone())),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

@@ -15,6 +15,25 @@ mod win_foreground;
 #[path = "win_x11peer.rs"]
 mod win_x11peer;
 
+pub(super) fn system_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    // LOCALE_NAME_MAX_LENGTH is 85 UTF-16 code units including the trailing NUL.
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 code units.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let slice = &buf[..(len as usize - 1).min(buf.len())];
+    String::from_utf16(slice)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }

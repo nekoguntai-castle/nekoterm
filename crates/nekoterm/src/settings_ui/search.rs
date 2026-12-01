@@ -239,6 +239,7 @@ impl SettingsDialog {
         let l = &self.log_ui;
         let handles = [
             self.search.read(cx).focus_handle(cx),
+            self.locale_select.read(cx).focus_handle(cx),
             self.shell.read(cx).focus_handle(cx),
             self.shell_args.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
@@ -598,6 +599,11 @@ impl SettingsDialog {
                 }
                 nekoterm_store::env_label::SETTING_KEY => {
                     self.env_sync_from_settings(cx);
+                }
+                crate::i18n::SETTING_KEY => {
+                    let loc = crate::i18n::from_settings(&self.s).as_setting_str();
+                    self.locale_select
+                        .update(cx, |sel, cx| sel.set_selected(Some(loc), cx));
                 }
                 _ => {}
             }

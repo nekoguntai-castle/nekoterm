@@ -17,6 +17,7 @@ zeroize = { version = "1", features = ["derive"] }
 keyring = "4"
 dirs = "7"
 plist = "1"
+regex = "1"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 hmac = "0.13"

@@ -281,11 +281,15 @@ enum UiMsg {
     /// The engine's latest status (sent at most once per throttle window).
     X11Status(Box<nekoterm_core::ssh::X11Status>),
     Connected(
-        Result<crate::session::Connected, SshError>,
+        Result<(crate::session::Connected, std::sync::Weak<SshConnection>), SshError>,
         u16,
         u16,
         Vec<String>,
     ),
+    /// Remote `/proc` server resource metrics sample arrived.
+    Metrics(nekoterm_core::ssh::metrics::ServerMetrics),
+    /// Remote host is not Linux / does not support `/proc` metrics; disable poller.
+    MetricsUnsupported,
     /// A Files pane's connection and SFTP session are ready (or why not).
     FilesConnected(
         Result<(Arc<SshConnection>, SftpClient), SshError>,
@@ -458,6 +462,21 @@ impl Prompt {
     }
 }
 
+const MAX_CONSECUTIVE_METRIC_FAILURES: u32 = 3;
+
+/// Advance consecutive metrics failure count, returning `None` when polling should stop
+/// (`Unsupported` immediately or `MAX_CONSECUTIVE_METRIC_FAILURES` reached).
+fn next_metric_failure_count(
+    prev: u32,
+    err: &nekoterm_core::ssh::metrics::ProbeError,
+) -> Option<u32> {
+    if matches!(err, nekoterm_core::ssh::metrics::ProbeError::Unsupported) {
+        return None;
+    }
+    let next = prev.saturating_add(1);
+    (next < MAX_CONSECUTIVE_METRIC_FAILURES).then_some(next)
+}
+
 /// Lifecycle of the tab (one value, not a pile of flags).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -530,6 +549,8 @@ pub enum SshEvent {
     Activity {
         bell: bool,
     },
+    /// A rate-limited trigger alert matched terminal output.
+    TriggerAlert(String),
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -625,6 +646,14 @@ pub struct SshView {
     /// The user set the banner aside with Esc in the window's dialog: the pane shows its mark until
     /// it is clicked. Dropped by a new attempt.
     banner_aside: bool,
+    /// Live SSH connection handle (Weak: view never extends connection lifetime).
+    conn: Option<std::sync::Weak<SshConnection>>,
+    /// Latest `/proc` server metrics when `ui.ssh_resource_bar` is enabled.
+    metrics: Option<nekoterm_core::ssh::metrics::ServerMetrics>,
+    /// True once the remote host failed the Linux `/proc` check.
+    metrics_unsupported: bool,
+    /// Background 5s metrics poller task (aborted on disconnect/disable/drop).
+    _metrics: Option<AbortOnDrop>,
     /// The last question of this pane the user answered or cancelled (in the pane or the dialog):
     /// a dialog that closes because of it says nothing (`pane_question::closed`).
     answered: Option<QuestionId>,
@@ -910,6 +939,10 @@ impl SshView {
             _dialog_focus_in: None,
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
+            conn: None,
+            metrics: None,
+            metrics_unsupported: false,
+            _metrics: None,
             answered: None,
         };
         // A question raised while the tab was in the background (or under a dialog) has not been
@@ -1220,7 +1253,84 @@ impl SshView {
             let s = settings.clone();
             t.update(cx, |t, cx| t.apply(&s, theme, window, cx));
         }
+        self.sync_metrics_poller(cx);
         cx.notify();
+    }
+
+    /// Live SSH connection handle for `KeygenDialog`'s `"Install on active SSH host..."` button.
+    pub fn active_connection(&self) -> Option<(String, std::sync::Weak<SshConnection>)> {
+        if !matches!(self.state, State::Running) || self.files_mode {
+            return None;
+        }
+        let weak = self.conn.clone()?;
+        let live = weak.upgrade()?;
+        if live.is_closed() {
+            return None;
+        }
+        Some((self.start.label.clone(), weak))
+    }
+
+    fn sync_metrics_poller(&mut self, cx: &mut Context<Self>) {
+        let want = self.settings.ssh_resource_bar
+            && matches!(self.state, State::Running)
+            && !self.files_mode
+            && !self.start.private
+            && !self.metrics_unsupported
+            && self
+                .conn
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some_and(|c| !c.is_closed());
+        if !want {
+            self._metrics = None;
+            if !self.settings.ssh_resource_bar {
+                self.metrics = None;
+            }
+            return;
+        }
+        if self._metrics.is_some() {
+            return;
+        }
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let Some(tx) = self.msg_tx.clone() else {
+            return;
+        };
+        let spawned = runtime::spawn(async move {
+            use nekoterm_core::ssh::metrics::{self, CpuSample};
+            let mut prev_cpu: Option<CpuSample> = None;
+            let mut consecutive_failures = 0u32;
+            loop {
+                let Some(live) = conn.upgrade() else {
+                    break;
+                };
+                if live.is_closed() {
+                    break;
+                }
+                match metrics::probe_connection(&live, prev_cpu).await {
+                    Ok(reading) => {
+                        consecutive_failures = 0;
+                        prev_cpu = Some(reading.cpu_sample);
+                        if tx.unbounded_send(UiMsg::Metrics(reading.metrics)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(ref e) => match next_metric_failure_count(consecutive_failures, e) {
+                        Some(next) => consecutive_failures = next,
+                        None => {
+                            let _ = tx.unbounded_send(UiMsg::MetricsUnsupported);
+                            break;
+                        }
+                    },
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+        if let Ok(h) = spawned {
+            self._metrics = Some(AbortOnDrop(h));
+        }
+        let _ = cx;
     }
 
     /// The logging settings for the next session of this tab (a reconnect). The running log stays.
@@ -1353,6 +1463,10 @@ impl SshView {
         self.term = None;
         self._term_sub = None;
         self._watch = None;
+        self.conn = None;
+        self.metrics = None;
+        self.metrics_unsupported = false;
+        self._metrics = None;
         let target = self.current_target();
         if let Some((files_dest, f)) = &self.files {
             if *files_dest != target {
@@ -1516,11 +1630,11 @@ impl SshView {
                 if let Some(p) = &post_login {
                     c.session.write(p.as_bytes());
                 }
-                Ok::<_, SshError>((c, failures))
+                Ok::<_, SshError>(((c, Arc::downgrade(&conn)), failures))
             }
             .await;
             let msg = match r {
-                Ok((c, f)) => UiMsg::Connected(Ok(c), cols, rows, f),
+                Ok((pair, f)) => UiMsg::Connected(Ok(pair), cols, rows, f),
                 Err(e) => UiMsg::Connected(Err(e), cols, rows, Vec::new()),
             };
             let _ = tx.unbounded_send(msg);
@@ -1762,10 +1876,11 @@ impl SshView {
                 self.x11.status = Some(*st);
                 cx.notify();
             }
-            UiMsg::Connected(Ok(connected), cols, rows, failures) => {
+            UiMsg::Connected(Ok((connected, conn)), cols, rows, failures) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                self.conn = Some(conn);
                 let (settings, theme, title) = (
                     self.settings.clone(),
                     self.theme.clone(),
@@ -1796,10 +1911,14 @@ impl SshView {
                         }
                         ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
+                        ViewEvent::TriggerAlert(name) => {
+                            cx.emit(SshEvent::TriggerAlert(name.clone()))
+                        }
                     },
                 ));
                 self.term = Some(view);
                 self.state = State::Running;
+                self.sync_metrics_poller(cx);
                 for f in failures {
                     if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
                         cx.emit(SshEvent::Notice(f));
@@ -1901,6 +2020,9 @@ impl SshView {
                 }
             }
             UiMsg::Connected(Err(e), _, _, _) => {
+                self.conn = None;
+                self._metrics = None;
+                self.metrics = None;
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
@@ -1920,6 +2042,16 @@ impl SshView {
                 cx.emit(SshEvent::TitleChanged);
                 cx.notify();
             }
+            UiMsg::Metrics(m) => {
+                self.metrics = Some(m);
+                cx.notify();
+            }
+            UiMsg::MetricsUnsupported => {
+                self.metrics_unsupported = true;
+                self.metrics = None;
+                self._metrics = None;
+                cx.notify();
+            }
         }
     }
 
@@ -1928,6 +2060,8 @@ impl SshView {
             return;
         }
         self.halt_x11_on_end();
+        self.conn = None;
+        self._metrics = None;
         if end.is_clean() {
             self.state = State::Closed;
             cx.emit(SshEvent::Close);
@@ -3175,7 +3309,40 @@ impl Render for SshView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
         match (&self.term, &self.files) {
-            (Some(term), _) => root = root.child(div().size_full().child(term.clone())),
+            (Some(term), _) => {
+                if self.settings.ssh_resource_bar
+                    && matches!(self.state, State::Running)
+                    && !self.files_mode
+                    && !self.start.private
+                    && let Some(m) = &self.metrics
+                {
+                    let strip = div()
+                        .id("ssh-resource-bar")
+                        .flex_none()
+                        .h(px(20.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .bg(hsla(pal.panel))
+                        .border_b_1()
+                        .border_color(hsla(pal.border))
+                        .text_size(px(11.0))
+                        .text_color(hsla(pal.text_dim))
+                        .child(nekoterm_core::ssh::metrics::format_strip(m));
+                    root = root.child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(strip)
+                            .child(div().flex_1().min_h_0().w_full().child(term.clone())),
+                    );
+                } else {
+                    root = root.child(div().size_full().child(term.clone()));
+                }
+            }
             (None, Some((_, files))) => root = root.child(div().size_full().child(files.clone())),
             (None, None) => {
                 let to_c = |c: alacritty_terminal::vte::ansi::Rgb| {
@@ -3936,5 +4103,21 @@ mod question_shape_tests {
             assert!(!fits(&s, FS, 200.0, 770.0), "{name}: a narrow strip");
             assert!(!fits(&s, FS, 1015.0, 48.0), "{name}: a short strip");
         }
+    }
+
+    #[test]
+    fn metrics_poller_stops_on_unsupported_or_three_consecutive_failures() {
+        use nekoterm_core::ssh::metrics::ProbeError;
+        assert_eq!(next_metric_failure_count(0, &ProbeError::Unsupported), None);
+        let transient = ProbeError::Ssh("exec disabled".into());
+        let c1 = next_metric_failure_count(0, &transient).expect("1st transient failure retries");
+        assert_eq!(c1, 1);
+        let c2 = next_metric_failure_count(c1, &transient).expect("2nd transient failure retries");
+        assert_eq!(c2, 2);
+        assert_eq!(
+            next_metric_failure_count(c2, &transient),
+            None,
+            "3rd consecutive failure stops polling"
+        );
     }
 }
