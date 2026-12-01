@@ -258,9 +258,9 @@ pub fn remove(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(FILE));
 }
 
-/// Read the file once: whatever it holds (usable or not) it is deleted, so it can never apply
-/// twice or linger.
-pub fn take(dir: &Path, now: u64, running: &str) -> Taken {
+/// Read the file without deleting it (`take` deletes immediately; `Root` peeks on the background
+/// store-open thread and calls `remove` off-thread once the window actually consumes it).
+pub fn peek(dir: &Path, now: u64, running: &str) -> Taken {
     let path = dir.join(FILE);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -277,11 +277,21 @@ pub fn take(dir: &Path, now: u64, running: &str) -> Taken {
     } else {
         Err(Reject::Malformed)
     };
-    remove(dir);
     match result {
         Ok(s) => Taken::Found(Box::new(s)),
         Err(r) => Taken::Rejected(r),
     }
+}
+
+/// Read the file once: whatever it holds (usable or not) it is deleted, so it can never apply
+/// twice or linger.
+#[cfg(test)]
+pub fn take(dir: &Path, now: u64, running: &str) -> Taken {
+    let taken = peek(dir, now, running);
+    if taken != Taken::NoFile {
+        remove(dir);
+    }
+    taken
 }
 
 #[cfg(test)]
@@ -622,5 +632,24 @@ mod tests {
         );
         let got = parse(old.as_bytes(), NOW, "0.1.0").unwrap();
         assert_eq!(got.tabs[0].name, None);
+    }
+
+    #[test]
+    fn peek_leaves_file_on_disk_until_remove_is_called() {
+        let d = tempfile::tempdir().unwrap();
+        let s = sample("0.1.0", tabs3());
+        write(d.path(), &s).unwrap();
+        assert_eq!(
+            peek(d.path(), NOW, "0.1.0"),
+            Taken::Found(Box::new(s.clone()))
+        );
+        assert!(
+            d.path().join(FILE).is_file(),
+            "peek must not delete the file"
+        );
+        assert_eq!(peek(d.path(), NOW, "0.1.0"), Taken::Found(Box::new(s)));
+        remove(d.path());
+        assert!(!d.path().join(FILE).exists());
+        assert_eq!(peek(d.path(), NOW, "0.1.0"), Taken::NoFile);
     }
 }
