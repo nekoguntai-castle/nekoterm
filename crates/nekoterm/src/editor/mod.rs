@@ -2744,7 +2744,7 @@ impl Render for BookmarkEditor {
             .id("bookmark-editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(&p, title, 680.0, body, Some(footer)))
+            .child(modal_frame(&p, window, title, 680.0, body, Some(footer)))
     }
 }
 

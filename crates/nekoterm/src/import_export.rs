@@ -1731,6 +1731,7 @@ impl Render for ImportExportDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 "Import / export",
                 740.0,
                 body,

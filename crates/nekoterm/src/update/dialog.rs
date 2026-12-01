@@ -96,7 +96,7 @@ fn megabytes(n: u64) -> String {
 }
 
 impl Render for UpdateDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let ctl = self.ctl.clone();
         let c = ctl.read(cx);
@@ -301,6 +301,7 @@ impl Render for UpdateDialog {
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
+                window,
                 heading,
                 560.0,
                 body.into_any_element(),
