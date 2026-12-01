@@ -770,6 +770,7 @@ impl FilesView {
             Msg::Cleaned(id) => {
                 if self.board.cleaned(id) {
                     crate::stats::trace(&format!("files-row-cleaned id={}", id.0));
+                    self.prune_finished_history();
                     cx.notify();
                 }
             }
@@ -841,7 +842,7 @@ impl FilesView {
         if crate::stats::enabled() {
             for r in (0..self.listing.len()).take(2_000) {
                 if let Some(e) = self.listing.at(r).filter(|e| e.altered) {
-                    crate::stats::trace(&format!("files-name-drawn {}", e.shown));
+                    crate::stats::trace(&format!("files-name-drawn {}", e.shown()));
                 }
             }
         }
@@ -1036,7 +1037,7 @@ impl FilesView {
             FileType::Symlink => {
                 let Some(c) = self.slot.get() else { return };
                 let tx = self.tx.clone();
-                let name = e.raw.clone();
+                let name = e.raw.to_vec();
                 let folder = self.here();
                 let _ = runtime::spawn(async move {
                     let result = c.stat(&path).await.map(|a| a.is_dir());
@@ -1167,9 +1168,7 @@ impl FilesView {
                         self.find.push(c, Instant::now());
                         let from = cur;
                         let l = &self.listing;
-                        let hit = self
-                            .find
-                            .find(from, len, |r| l.at(r).map(|e| e.fold.as_str()));
+                        let hit = self.find.find(from, len, |r| l.at(r).map(FileEntry::fold));
                         if let Some(r) = hit {
                             self.move_cursor(r, false, cx);
                         }
@@ -1192,10 +1191,6 @@ impl FilesView {
 
     fn prompt(&mut self, spec: PromptSpec, cx: &mut Context<Self>) {
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Prompt(spec))));
-    }
-
-    fn selected(&self) -> Vec<Vec<u8>> {
-        self.sel.names_in_order(&self.listing)
     }
 
     fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
@@ -1236,12 +1231,9 @@ impl FilesView {
     }
 
     fn rename_prompt(&mut self, cx: &mut Context<Self>) {
-        let names = self.selected();
-        let [raw] = names.as_slice() else {
+        let entries = self.sel.entries_in_order(&self.listing);
+        let [e] = entries.as_slice() else {
             self.toast(ToastLevel::Info, "Select one item to rename.".into(), cx);
-            return;
-        };
-        let Some(e) = self.listing.find(raw).cloned() else {
             return;
         };
         // A name that is not drawn as it is cannot be edited as text without changing it.
@@ -1250,14 +1242,14 @@ impl FilesView {
                 String::new(),
                 format!(
                     "\"{}\" has unusual characters, so it cannot be edited. New name:",
-                    e.shown
+                    e.shown()
                 ),
             )
         } else {
-            (e.shown.clone(), "New name:".to_string())
+            (e.shown().to_string(), "New name:".to_string())
         };
         let this = cx.weak_entity();
-        let from = e.raw.clone();
+        let from = e.raw.to_vec();
         let folder = self.here();
         self.prompt(
             PromptSpec {
@@ -1321,15 +1313,10 @@ impl FilesView {
     fn delete_prompt(&mut self, cx: &mut Context<Self>) {
         // What the user is shown is what is deleted: the names with the kind they have now.
         let items: Vec<(Vec<u8>, FileType)> = self
-            .selected()
+            .sel
+            .entries_in_order(&self.listing)
             .into_iter()
-            .map(|raw| {
-                let kind = self
-                    .listing
-                    .find(&raw)
-                    .map_or(FileType::Unknown, |e| e.kind);
-                (raw, kind)
-            })
+            .map(|e| (e.raw.to_vec(), e.kind))
             .collect();
         if items.is_empty() {
             self.toast(ToastLevel::Info, "Select what to delete first.".into(), cx);
@@ -1474,13 +1461,13 @@ impl FilesView {
     }
 
     fn copy_path(&mut self, cx: &mut Context<Self>) {
-        let names = self.selected();
-        let text: Vec<(String, bool)> = if names.is_empty() {
+        let entries = self.sel.entries_in_order(&self.listing);
+        let text: Vec<(String, bool)> = if entries.is_empty() {
             vec![copyable_path(self.cwd.as_bytes())]
         } else {
-            names
-                .iter()
-                .map(|n| copyable_path(self.cwd.join(n).as_bytes()))
+            entries
+                .into_iter()
+                .map(|e| copyable_path(self.cwd.join(&e.raw).as_bytes()))
                 .collect()
         };
         let exact = text.iter().all(|(_, e)| *e);
@@ -1629,15 +1616,10 @@ impl FilesView {
 
     fn download_selected(&mut self, cx: &mut Context<Self>) {
         let items: Vec<(Vec<u8>, FileType)> = self
-            .selected()
+            .sel
+            .entries_in_order(&self.listing)
             .into_iter()
-            .map(|raw| {
-                let kind = self
-                    .listing
-                    .find(&raw)
-                    .map_or(FileType::Unknown, |e| e.kind);
-                (raw, kind)
-            })
+            .map(|e| (e.raw.to_vec(), e.kind))
             .collect();
         if items.is_empty() {
             self.toast(
@@ -2083,6 +2065,14 @@ impl FilesView {
         });
     }
 
+    fn prune_finished_history(&mut self) {
+        for id in self.board.trim_finished() {
+            self.queue.forget(id);
+            self.batch_of.remove(&id);
+            self.dests.remove(&id);
+        }
+    }
+
     // ------------------------------------------------------------ queue events
 
     fn on_queue_event(&mut self, ev: QueueEvent, cx: &mut Context<Self>) {
@@ -2195,7 +2185,14 @@ impl FilesView {
             self.panel_open = true;
             cx.emit(FilesEvent::Attention);
         }
+        let may_finish_history = matches!(
+            &ev,
+            QueueEvent::State { state, .. } if state.is_terminal()
+        ) || matches!(&ev, QueueEvent::CleanedUp { .. });
         if applied.changed {
+            if may_finish_history {
+                self.prune_finished_history();
+            }
             self.schedule_repaint(cx);
         }
     }
@@ -2397,6 +2394,33 @@ impl FilesView {
         b
     }
 
+    pub(super) fn resolve_drag(
+        &self,
+        anchor_raw: &[u8],
+        anchor_kind: FileType,
+        me: gpui::WeakEntity<Self>,
+        epoch: u64,
+    ) -> rows::ResolvedDrag {
+        if epoch != self.nav_epoch || self.listing.row_of(anchor_raw).is_none() {
+            return rows::ResolvedDrag {
+                from: drag::Place::Remote(self.cwd.clone()),
+                label: String::new(),
+                items: Vec::new(),
+                origin: Some(me),
+            };
+        }
+        let items = drag::items_for_drag(&self.sel, &self.listing, anchor_raw, anchor_kind);
+        let first = items
+            .first()
+            .map_or_else(String::new, |i| safe_text(&i.raw));
+        rows::ResolvedDrag {
+            from: drag::Place::Remote(self.cwd.clone()),
+            label: drag::label(&first, items.len()),
+            items,
+            origin: Some(me),
+        }
+    }
+
     fn row_elements(
         &self,
         range: std::ops::Range<usize>,
@@ -2407,12 +2431,6 @@ impl FilesView {
     ) -> Vec<AnyElement> {
         let (m1, m3) = (me.clone(), me.clone());
         let weak = me.downgrade();
-        let from = self.cwd.clone();
-        let selected = self.sel.names_in_order(&self.listing);
-        let kinds: HashMap<Vec<u8>, FileType> = selected
-            .iter()
-            .filter_map(|n| self.listing.find(n).map(|e| (n.clone(), e.kind)))
-            .collect();
         let hooks = rows::Hooks {
             key: "frow",
             menu: Some(Rc::new({
@@ -2427,35 +2445,16 @@ impl FilesView {
                 let name = name.to_vec();
                 m1.update(cx, |v, cx| v.row_clicked(&name, mods, count, cx));
             }),
-            drag: Some(Rc::new(move |e: &FileEntry| {
-                let names = drag::dragged_names(&selected, &e.raw);
-                let items: Vec<drag::Item> = names
-                    .into_iter()
-                    .map(|n| {
-                        let kind = if n == e.raw {
-                            e.kind
-                        } else {
-                            kinds.get(&n).copied().unwrap_or(FileType::Unknown)
-                        };
-                        drag::Item { raw: n, kind }
-                    })
-                    .collect();
-                let first = items
-                    .first()
-                    .map_or_else(String::new, |i| safe_text(&i.raw));
-                rows::DragData {
-                    from: drag::Place::Remote(from.clone()),
-                    label: drag::label(&first, items.len()),
-                    items,
-                    origin: Some(weak.clone()),
-                }
-            })),
-            drop_on_folder: Some(Rc::new(move |e, d, _w, cx| {
-                let (e, d) = (e.clone(), d.clone());
+            drag: Some(rows::DragSource::Remote {
+                view: weak,
+                epoch: self.nav_epoch,
+            }),
+            drop_on_folder: Some(Rc::new(move |raw, kind, d, _w, cx| {
+                let resolved = d.resolve(cx).clone();
+                let raw = raw.to_vec();
                 m3.update(cx, |v, cx| {
-                    let onto =
-                        drag::drop_folder(&drag::Place::Remote(v.cwd.clone()), &e.raw, e.kind);
-                    v.dropped(&d, onto, cx);
+                    let onto = drag::drop_folder(&drag::Place::Remote(v.cwd.clone()), &raw, kind);
+                    v.dropped(&resolved, onto, cx);
                 });
             })),
         };
@@ -2474,7 +2473,7 @@ impl FilesView {
     /// Something dragged out of the other browser was dropped on the folder `onto` of this one.
     /// The plan runs on this pane's transfer queue, so conflicts, merging into a folder and the
     /// names are asked about exactly as for the buttons.
-    fn dropped(&mut self, d: &rows::DragData, onto: drag::Place, cx: &mut Context<Self>) {
+    fn dropped(&mut self, d: &rows::ResolvedDrag, onto: drag::Place, cx: &mut Context<Self>) {
         match drag::plan(&d.from, &d.items, &onto) {
             drag::Plan::Upload { into, paths } => self.upload_checked(into, paths, cx),
             drag::Plan::Nothing(t) if !t.is_empty() => {
@@ -2596,7 +2595,7 @@ impl FilesView {
         )
     }
 
-    fn status_line(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn status_line(&self, picked: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut line = div()
             .flex()
             .flex_row()
@@ -2624,7 +2623,6 @@ impl FilesView {
                 if l.hidden_count() > 0 {
                     s.push_str(&format!(" ({} hidden)", l.hidden_count()));
                 }
-                let picked = self.sel.visible_count(l);
                 if picked > 0 {
                     s.push_str(&format!(", {picked} selected"));
                 }
@@ -3338,6 +3336,7 @@ impl Render for FilesView {
         )
         .absolute()
         .size_full();
+        let drop_me = me.clone();
         let view = div()
             .id("files-view")
             .relative()
@@ -3351,10 +3350,13 @@ impl Render for FilesView {
             // A drag over the list shows where it lands (the whole browser is the target).
             .drag_over::<rows::DragData>(move |s, _, _, _| s.bg(hsla(p.hover)))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(hsla(p.hover)))
-            .on_drop::<rows::DragData>(cx.listener(|this, d: &rows::DragData, _w, cx| {
-                let onto = drag::Place::Remote(this.cwd.clone());
-                this.dropped(d, onto, cx)
-            }))
+            .on_drop::<rows::DragData>(move |d: &rows::DragData, _w, cx| {
+                let resolved = d.resolve(cx).clone();
+                drop_me.update(cx, |this, cx| {
+                    let onto = drag::Place::Remote(this.cwd.clone());
+                    this.dropped(&resolved, onto, cx)
+                })
+            })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 let into = this.cwd.clone();
                 this.upload_paths(into, paths.paths().to_vec(), cx)
@@ -3373,7 +3375,7 @@ impl Render for FilesView {
         };
         view.child(header)
             .child(body)
-            .child(self.status_line(&p, cx))
+            .child(self.status_line(picked, &p, cx))
             .child(self.transfers_panel(&p, cx))
     }
 }
@@ -3463,6 +3465,59 @@ mod focus_tests {
             assert!(listed.contains(&v.focus));
             assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
             assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
+        });
+    }
+
+    #[gpui::test]
+    fn stale_drag_epoch_or_missing_anchor_resolves_empty(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        view.update(cx, |v, _| {
+            v.cwd = RemotePath::from("/dir-a");
+            v.nav_epoch = 1;
+            let gn = v.listing.begin(false);
+            v.listing.batch(
+                gn,
+                vec![FileEntry::new(
+                    b"old.txt".to_vec(),
+                    FileType::File,
+                    Some(1),
+                    None,
+                    None,
+                )],
+            );
+            v.listing.finish(gn, 0);
+        });
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let ok = v.resolve_drag(b"old.txt", FileType::File, view.downgrade(), 1);
+            assert_eq!(ok.items.len(), 1);
+            assert_eq!(ok.label, "old.txt");
+            let missing = v.resolve_drag(b"gone.txt", FileType::File, view.downgrade(), 1);
+            assert!(missing.items.is_empty());
+            assert!(missing.label.is_empty());
+        });
+        view.update(cx, |v, _| {
+            v.cwd = RemotePath::from("/dir-b");
+            v.nav_epoch = 2;
+            let gn = v.listing.begin(false);
+            v.listing.batch(
+                gn,
+                vec![FileEntry::new(
+                    b"old.txt".to_vec(),
+                    FileType::File,
+                    Some(1),
+                    None,
+                    None,
+                )],
+            );
+            v.listing.finish(gn, 0);
+        });
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let stale = v.resolve_drag(b"old.txt", FileType::File, view.downgrade(), 1);
+            assert!(stale.items.is_empty());
+            assert!(stale.label.is_empty());
         });
     }
 }
