@@ -1925,6 +1925,7 @@ impl SettingsDialog {
         let check_updates = s.check_updates;
         let reopen_tabs = s.reopen_tabs_after_update;
         let hist = s.history_enabled;
+        let ssh_sharing = s.ssh_connection_sharing;
         let uc = self.s.update_channel;
         let uc_seg =
             |id: &'static str, label: &'static str, v: UpdateChannel, cx: &mut Context<Self>| {
@@ -2190,6 +2191,26 @@ impl SettingsDialog {
                     )),
             )
             .child(self.render_env_labels(p, cx))
+            .child(section_title("SSH", p))
+            .child(self.check_row(
+                "ssh.connection_sharing",
+                checkbox(
+                    "ssh-connection-sharing",
+                    "Share SSH connections across panes and Files",
+                    ssh_sharing,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "ssh.connection_sharing",
+                            move |s| s.ssh_connection_sharing = !ssh_sharing,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
     }
 
     fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {

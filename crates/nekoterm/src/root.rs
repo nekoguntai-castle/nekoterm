@@ -467,14 +467,20 @@ fn should_drop_preview<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Dest {
     NewTab,
+    /// Open in a new tab with its own independent SSH connection (bypasses the shared pool).
+    NewTabFresh,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
     ActiveIfDead,
     /// A new tab that takes the place of a Reconnect tab: the placeholder is closed only after the
     /// new tab was really opened (the connect may wait for an unlock or a question, fail, or be
     /// cancelled, and the placeholder must stay until then).
     Replace(PaneId),
-    /// Reconnect this pane (by id; it may have been closed meanwhile).
-    Pane(PaneId),
+    /// Reconnect this pane (by id; it may have been closed meanwhile). `fresh` forces a brand-new
+    /// independent SSH connection instead of reusing the pool, applied only once confirmed.
+    Pane {
+        id: PaneId,
+        fresh: bool,
+    },
     /// Not a connection: the "Save password" offer of this pane waits for the unlock (its own purpose
     /// in the same queue; the bookmark id is the offer's bookmark).
     SaveOffer(PaneId),
@@ -584,6 +590,12 @@ fn stale_replace(dest: &Dest, placeholder_exists: bool) -> bool {
     matches!(dest, Dest::Replace(_)) && !placeholder_exists
 }
 
+/// Whether a `Dest` targets a Files (SFTP) pane (either opening a new Files pane or
+/// reconnecting an existing Files pane).
+fn dest_is_files(dest: &Dest, existing_is_files: bool) -> bool {
+    matches!(dest, Dest::Files(_)) || existing_is_files
+}
+
 impl Dest {
     fn placement(&self) -> Placement {
         match self {
@@ -622,8 +634,9 @@ impl PendingQueue {
             return false;
         }
         // A newer request for the same pane replaces the older one.
-        if let Dest::Pane(id) = p.dest {
-            self.items.retain(|q| q.dest != Dest::Pane(id));
+        if let Dest::Pane { id, .. } = p.dest {
+            self.items
+                .retain(|q| !matches!(q.dest, Dest::Pane { id: qid, .. } if qid == id));
         }
         self.items.push(p);
         true
@@ -637,7 +650,7 @@ impl PendingQueue {
     }
     fn drop_pane(&mut self, id: PaneId) {
         self.items.retain(|q| {
-            q.dest != Dest::Pane(id)
+            !matches!(q.dest, Dest::Pane { id: qid, .. } if qid == id)
                 && q.dest != Dest::Replace(id)
                 && q.dest != Dest::SaveOffer(id)
                 && !matches!(q.dest, Dest::Split { target, .. } if target == id)
@@ -2103,6 +2116,26 @@ impl Root {
             self.apply_sidebar_shown(window, cx);
         }
         self.refresh_palette(cx);
+        if old.ssh_connection_sharing
+            && !settings.ssh_connection_sharing
+            && let Some(svc) = app::services(cx)
+        {
+            svc.ssh_pool().detach_all();
+        }
+        for (_, p) in self.ws.panes() {
+            if let Pane::Ssh(v) = &p.view {
+                v.update(cx, |v, _| {
+                    v.set_sharing_enabled(settings.ssh_connection_sharing)
+                });
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view {
+                v.update(cx, |v, _| {
+                    v.set_sharing_enabled(settings.ssh_connection_sharing)
+                });
+            }
+        }
         self.apply_to_panes(window, cx);
         self.schedule_auto_lock(cx);
         cx.notify();
@@ -3173,8 +3206,29 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_pane_with_mode(pane, false, auto, window, cx)
+    }
+
+    /// Connect a pane's session again on a brand-new independent SSH transport.
+    fn connect_pane_again_fresh(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_pane_with_mode(pane, true, false, window, cx)
+    }
+
+    fn connect_pane_with_mode(
+        &mut self,
+        pane: PaneId,
+        fresh: bool,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dock_by_id(pane).is_some() {
-            self.reconnect_dock(pane, auto, window, cx);
+            self.reconnect_dock_with_mode(pane, fresh, auto, window, cx);
             return;
         }
         self.broadcast_reconcile(true, cx);
@@ -3190,7 +3244,17 @@ impl Root {
                 v.mark_reconnect();
             });
             match ps.bookmark_id.clone() {
-                Some(b) => self.connect_bookmark_with(b, Dest::Pane(pane), None, auto, window, cx),
+                Some(b) => self.connect_bookmark_with(
+                    b,
+                    Dest::Pane {
+                        id: pane,
+                        fresh: false,
+                    },
+                    None,
+                    auto,
+                    window,
+                    cx,
+                ),
                 None => {
                     let v = v.clone();
                     v.update(cx, |v, cx| v.restart_same(window, cx));
@@ -3200,6 +3264,8 @@ impl Root {
         }
         let Pane::Ssh(v) = &ps.view else { return };
         // Only a request made now may restart this pane if it is still alive when the answer comes.
+        // Do NOT mutate share state or detach from pool yet: if Unlock or "bookmark changed" is
+        // cancelled, the live pane stays completely intact.
         v.update(cx, |v, cx| {
             if !auto {
                 v.on_manual_reconnect(cx);
@@ -3208,11 +3274,18 @@ impl Root {
         });
         let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         match bookmark {
-            Some(b) => self.connect_bookmark_with(b, Dest::Pane(pane), None, auto, window, cx),
+            Some(b) => self.connect_bookmark_with(
+                b,
+                Dest::Pane { id: pane, fresh },
+                None,
+                auto,
+                window,
+                cx,
+            ),
             None => {
                 let v = v.clone();
                 v.update(cx, |v, cx| {
-                    v.restart_same(SavedSecrets::default(), window, cx)
+                    v.restart_same_with_mode(SavedSecrets::default(), fresh, window, cx)
                 });
             }
         }
@@ -3346,7 +3419,7 @@ impl Root {
     /// there it is of another kind (the bookmark was changed while the request waited): say so.
     /// A pane that was closed meanwhile needs no message.
     fn reconnect_dropped(&mut self, dest: &Dest, cx: &mut Context<Self>) {
-        if let Dest::Pane(id) = dest
+        if let Dest::Pane { id, .. } = dest
             && self.pane_any(*id).is_some()
         {
             self.toast(
@@ -3938,6 +4011,9 @@ impl Root {
                 return;
             }
         }
+        if let Some(svc) = app::services(cx) {
+            svc.ssh_pool().close_all_in_background();
+        }
         cx.quit();
     }
 
@@ -4295,6 +4371,9 @@ impl Root {
     /// Everything that held decrypted secrets lets go (the vault was locked): offers in tabs and
     /// the secrets held by open dialogs. Queued connects stay: they wait for the unlock.
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        if let Some(svc) = app::services(cx) {
+            svc.ssh_pool().detach_all();
+        }
         for (_, p) in self.ws.panes() {
             match &p.view {
                 Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
@@ -4444,6 +4523,9 @@ impl Root {
                 window,
                 cx,
             ),
+            AppRequest::ConnectFresh { bookmark_id } => {
+                self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx)
+            }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
@@ -5049,7 +5131,7 @@ impl Root {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(p.bookmark_id));
                 }
-                Dest::Pane(pane) => {
+                Dest::Pane { id: pane, .. } => {
                     self.abort_auto_reconnect(pane, cx);
                 }
                 _ => {}
@@ -5419,6 +5501,36 @@ impl Root {
                         self.open_dialog(DialogKind::Confirm(spec), window, cx);
                     } else {
                         self.connect_pane_again(id, false, window, cx);
+                    }
+                }
+            }
+            Action::ReconnectFresh => {
+                let target = self
+                    .ws
+                    .active_pane()
+                    .filter(|(_, p)| matches!(p.view, Pane::Ssh(_)))
+                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
+                if let Some((id, title, live)) = target {
+                    if reconnect_asks(live) {
+                        let this = cx.entity();
+                        let spec = app::ConfirmSpec {
+                            title: "Reconnect with a new connection?".into(),
+                            message: format!(
+                                "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh independent SSH connection (sibling shared panes stay running)."
+                            ),
+                            confirm_label: "Reconnect".into(),
+                            danger: true,
+                            unattended: false,
+                            quiet_period: false,
+                            alt: None,
+                            details: Vec::new(),
+                            then: std::rc::Rc::new(move |window, cx| {
+                                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+                            }),
+                        };
+                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                    } else {
+                        self.connect_pane_again_fresh(id, window, cx);
                     }
                 }
             }
@@ -6946,7 +7058,7 @@ impl Root {
                 self.dock_opening
                     .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
             }
-            if let Dest::Pane(id) = dest {
+            if let Dest::Pane { id, .. } = dest {
                 self.abort_auto_reconnect(id, cx);
             }
             self.toast(
@@ -6992,7 +7104,7 @@ impl Root {
         if auto {
             let active = matches!(
                 dest,
-                Dest::Pane(id) if self.auto_reconnect_still_attempting(id, cx)
+                Dest::Pane { id, .. } if self.auto_reconnect_still_attempting(id, cx)
             );
             if !active {
                 if let Prepared::Stream(plan) = r {
@@ -7051,7 +7163,7 @@ impl Root {
         // opened with asks first, with the same content as the first-use dialog.
         // (A split of a pane opens that pane's bookmark again: the same question.)
         let reference = match &dest {
-            Dest::Pane(id) => Some(*id),
+            Dest::Pane { id, .. } => Some(*id),
             Dest::Split { target, .. } => Some(*target),
             Dest::Files(Placement::Split { target, .. }) => Some(*target),
             _ => None,
@@ -7098,7 +7210,7 @@ impl Root {
                 };
                 // The dialog is modal: the banner's wait for the root ends now, so Cancel gives the
                 // banner back at once.
-                if let Dest::Pane(id) = &dest
+                if let Dest::Pane { id, .. } = &dest
                     && let Some(ps) = self.pane_any(*id)
                 {
                     match &ps.view {
@@ -7136,13 +7248,33 @@ impl Root {
                 plan,
                 saved,
                 notes,
+                degraded_secrets,
                 ..
             } => {
                 let mut notices = notes;
                 notices.extend(plan.warnings.iter().cloned());
                 // From the plan, not a new ssh_config lookup: this is where the login goes.
                 let destination = plan.target_destination().cloned();
-                let start = SshStart {
+                let existing_is_files = match &dest {
+                    Dest::Pane { id, .. } => self
+                        .pane_any(*id)
+                        .is_some_and(|p| matches!(&p.view, Pane::Ssh(v) if v.read(cx).is_files())),
+                    _ => false,
+                };
+                let target_pane = split_target(&dest)
+                    .and_then(|id| self.ws.pane(id))
+                    .and_then(|ps| match &ps.view {
+                        Pane::Ssh(v) => Some(v.clone()),
+                        _ => None,
+                    });
+                let target_independent = target_pane
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).is_independent());
+                let is_files = dest_is_files(&dest, existing_is_files);
+                let force_new_connection =
+                    matches!(dest, Dest::NewTabFresh | Dest::Pane { fresh: true, .. })
+                        || (is_files && target_independent);
+                let mut start = SshStart {
                     opts: plan.options,
                     label: if bookmark.title.is_empty() {
                         plan.title
@@ -7155,14 +7287,46 @@ impl Root {
                     notices,
                     x11: plan.x11,
                     agent_forwarding: plan.agent_forwarding,
-                    files: matches!(dest, Dest::Files(_)),
+                    files: is_files,
                     private: false,
                     pending_history: None,
                     typed_user: false,
+                    degraded_secrets,
+                    force_new_connection,
+                    reuse_lease: None,
                 };
+                if start.files
+                    && !start.force_new_connection
+                    && !start.degraded_secrets
+                    && self.settings.ssh_connection_sharing
+                    && !app::is_temporary(cx)
+                {
+                    let auth_mat = saved.auth_material_for_bookmark(Some(&bookmark.id));
+                    let candidate = target_pane
+                        .into_iter()
+                        .chain(self.ws.active_pane().into_iter().filter_map(
+                            |(_, ps)| match &ps.view {
+                                Pane::Ssh(v) => Some(v.clone()),
+                                _ => None,
+                            },
+                        ))
+                        .chain(self.ws.panes().filter_map(|(_, ps)| match &ps.view {
+                            Pane::Ssh(v)
+                                if v.read(cx).bookmark_id() == Some(bookmark.id.as_str()) =>
+                            {
+                                Some(v.clone())
+                            }
+                            _ => None,
+                        }))
+                        .find_map(|v| {
+                            v.read(cx)
+                                .active_lease_for_files(&start.opts, &auth_mat, true)
+                        });
+                    start.reuse_lease = candidate;
+                }
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
-                    Dest::Pane(id) => self
+                    Dest::Pane { id, .. } => self
                         .ws
                         .pane(id)
                         .and_then(|p| match &p.view {
@@ -7184,6 +7348,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
@@ -7216,7 +7381,7 @@ impl Root {
                         })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => self.reconnect_dropped(&dest, cx),
+                    None if matches!(dest, Dest::Pane { .. }) => self.reconnect_dropped(&dest, cx),
                     None => {
                         if let Some(id) = self.open_ssh_at(
                             start,
@@ -7238,7 +7403,7 @@ impl Root {
             }
             Prepared::Stream(plan) => {
                 let existing = match dest {
-                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
+                    Dest::Pane { id, .. } => self.ws.pane(id).and_then(|p| match &p.view {
                         Pane::Stream(v) => Some((id, v.clone())),
                         _ => None,
                     }),
@@ -7258,6 +7423,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
@@ -7286,7 +7452,7 @@ impl Root {
                         })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => {
+                    None if matches!(dest, Dest::Pane { .. }) => {
                         plan.release_password();
                         self.reconnect_dropped(&dest, cx);
                     }
@@ -7335,7 +7501,7 @@ impl Root {
             }
             Prepared::NeedsUnlock { bookmark_title } => {
                 if auto {
-                    if let Dest::Pane(id) = dest {
+                    if let Dest::Pane { id, .. } = dest {
                         self.abort_auto_reconnect(id, cx);
                     }
                 } else {
@@ -7347,7 +7513,7 @@ impl Root {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
                 }
-                if let Dest::Pane(id) = dest {
+                if let Dest::Pane { id, .. } = dest {
                     self.abort_auto_reconnect(id, cx);
                 }
                 self.toast(ToastLevel::Error, msg, cx);
@@ -8015,10 +8181,23 @@ impl Render for Root {
                 TabSpec {
                     id: t.id,
                     title: t.title.clone(),
-                    tooltip: crate::tab_label::tooltip(
-                        &t.title,
-                        self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
-                    ),
+                    tooltip: {
+                        let base = crate::tab_label::tooltip(
+                            &t.title,
+                            self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
+                        );
+                        let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
+                            Pane::Ssh(v) => {
+                                let n = v.read(cx).shared_channels();
+                                (n > 1).then_some(n)
+                            }
+                            _ => None,
+                        });
+                        match shared {
+                            Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                            None => base,
+                        }
+                    },
                     // Only a tab that is a local shell (its origin pane is one): the program running in the
                     // active local pane, else in the origin.
                     secondary: self
@@ -8632,7 +8811,13 @@ mod tests {
         let mut q = PendingQueue::default();
         assert!(q.push(pend("a", Dest::NewTab)));
         assert!(
-            q.push(pend("b", Dest::Pane(pid(7)))),
+            q.push(pend(
+                "b",
+                Dest::Pane {
+                    id: pid(7),
+                    fresh: false
+                }
+            )),
             "a second request no longer overwrites the first"
         );
         assert_eq!(q.len(), 2);
@@ -8707,7 +8892,13 @@ mod tests {
         let mut q = PendingQueue::default();
         assert!(q.push(pend("a", split(1, Axis::Horizontal))));
         assert!(q.push(pend("b", split(2, Axis::Vertical))));
-        assert!(q.push(pend("c", Dest::Pane(pid(1)))));
+        assert!(q.push(pend(
+            "c",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false
+            }
+        )));
         // The target closes while the unlock dialog is up: its split and its reconnect are
         // dropped, the other pane's split stays.
         q.drop_pane(pid(1));
@@ -8719,7 +8910,18 @@ mod tests {
         let t = pid(3);
         assert_eq!(Dest::NewTab.placement(), Placement::NewTab);
         assert_eq!(Dest::ActiveIfDead.placement(), Placement::NewTab);
-        assert_eq!(Dest::Pane(t).placement(), Placement::NewTab);
+        assert_eq!(
+            Dest::Pane {
+                id: t,
+                fresh: false
+            }
+            .placement(),
+            Placement::NewTab
+        );
+        assert_eq!(
+            Dest::Pane { id: t, fresh: true }.placement(),
+            Placement::NewTab
+        );
         assert_eq!(
             Dest::Split {
                 target: t,
@@ -8736,10 +8938,31 @@ mod tests {
     #[test]
     fn a_newer_reconnect_of_the_same_tab_replaces_the_older() {
         let mut q = PendingQueue::default();
-        q.push(pend("a", Dest::Pane(pid(1))));
-        q.push(pend("b", Dest::Pane(pid(1))));
+        q.push(pend(
+            "a",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false,
+            },
+        ));
+        q.push(pend(
+            "b",
+            Dest::Pane {
+                id: pid(1),
+                fresh: true,
+            },
+        ));
         let all = q.take_all();
-        assert_eq!(all, vec![pend("b", Dest::Pane(pid(1)))]);
+        assert_eq!(
+            all,
+            vec![pend(
+                "b",
+                Dest::Pane {
+                    id: pid(1),
+                    fresh: true
+                }
+            )]
+        );
         assert_eq!(
             q.len(),
             0,
@@ -8750,8 +8973,20 @@ mod tests {
     #[test]
     fn cancelling_or_closing_a_tab_clears_what_waited_for_it() {
         let mut q = PendingQueue::default();
-        q.push(pend("a", Dest::Pane(pid(1))));
-        q.push(pend("b", Dest::Pane(pid(2))));
+        q.push(pend(
+            "a",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false,
+            },
+        ));
+        q.push(pend(
+            "b",
+            Dest::Pane {
+                id: pid(2),
+                fresh: false,
+            },
+        ));
         q.push(pend("c", Dest::NewTab));
         q.drop_pane(pid(1));
         assert_eq!(q.len(), 2);
@@ -8768,7 +9003,13 @@ mod tests {
             !q.push(pend("bm", Dest::SaveOffer(pid(4)))),
             "one wait per offer"
         );
-        q.push(pend("bm", Dest::Pane(pid(4))));
+        q.push(pend(
+            "bm",
+            Dest::Pane {
+                id: pid(4),
+                fresh: false,
+            },
+        ));
         assert_eq!(
             q.len(),
             2,
@@ -8855,7 +9096,13 @@ mod tests {
     fn a_withdrawn_offer_takes_its_wait_with_it_and_the_dialog_has_nothing_left_to_do() {
         let mut q = PendingQueue::default();
         q.push(pend("bm", Dest::SaveOffer(pid(4))));
-        q.push(pend("other", Dest::Pane(pid(2))));
+        q.push(pend(
+            "other",
+            Dest::Pane {
+                id: pid(2),
+                fresh: false,
+            },
+        ));
         q.drop_offer(pid(4));
         assert_eq!(q.len(), 1, "the reconnect stays: it still needs the unlock");
         assert!(!q.is_empty());
@@ -8913,7 +9160,10 @@ mod tests {
         for d in [
             Dest::NewTab,
             Dest::ActiveIfDead,
-            Dest::Pane(old),
+            Dest::Pane {
+                id: old,
+                fresh: false,
+            },
             Dest::SaveOffer(old),
         ] {
             assert_eq!(placeholder_to_close(&d, Some(new)), None, "{d:?}");
@@ -8962,7 +9212,13 @@ mod tests {
         assert!(!stale_replace(&Dest::Replace(old), true));
         // Only a replace can be stale this way.
         assert!(!stale_replace(&Dest::NewTab, false));
-        assert!(!stale_replace(&Dest::Pane(old), false));
+        assert!(!stale_replace(
+            &Dest::Pane {
+                id: old,
+                fresh: false
+            },
+            false
+        ));
     }
 
     #[test]
@@ -9098,7 +9354,10 @@ mod tests {
             root.update(app, |r, cx| {
                 r.on_prepared(
                     "bm-1".into(),
-                    Dest::Pane(ssh_id),
+                    Dest::Pane {
+                        id: ssh_id,
+                        fresh: false,
+                    },
                     None,
                     true,
                     crate::connect::flow::Prepared::NeedsUnlock {
@@ -9150,7 +9409,10 @@ mod tests {
                 });
                 r.on_prepared(
                     "bm-1".into(),
-                    Dest::Pane(ssh_id),
+                    Dest::Pane {
+                        id: ssh_id,
+                        fresh: false,
+                    },
                     None,
                     true,
                     crate::connect::flow::Prepared::Ssh {
@@ -9196,7 +9458,7 @@ mod tests {
                 }
                 r.on_prepared(
                     "bm-stream".into(),
-                    Dest::Pane(id),
+                    Dest::Pane { id, fresh: false },
                     None,
                     true,
                     crate::connect::flow::Prepared::NeedsUnlock {
@@ -9342,5 +9604,33 @@ mod tests {
             assert!(!st.read(app).is_auto_reconnect_counting_down());
             assert!(!dock_view.read(app).is_auto_reconnect_counting_down());
         });
+    }
+
+    #[test]
+    fn new_tab_fresh_places_as_new_tab_and_does_not_replace() {
+        assert_eq!(Dest::NewTabFresh.placement(), Placement::NewTab);
+        assert_eq!(placeholder_to_close(&Dest::NewTabFresh, Some(pid(5))), None);
+        assert!(!stale_replace(&Dest::NewTabFresh, false));
+    }
+
+    #[test]
+    fn dest_is_files_preserves_existing_files_pane_on_reconnect() {
+        let p = pid(9);
+        assert!(dest_is_files(&Dest::Files(Placement::NewTab), false));
+        assert!(dest_is_files(
+            &Dest::Pane {
+                id: p,
+                fresh: false
+            },
+            true
+        ));
+        assert!(!dest_is_files(
+            &Dest::Pane {
+                id: p,
+                fresh: false
+            },
+            false
+        ));
+        assert!(!dest_is_files(&Dest::NewTab, false));
     }
 }

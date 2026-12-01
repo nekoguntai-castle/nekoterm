@@ -95,6 +95,43 @@ impl SavedSecrets {
         self.typed = SecretSet::default();
     }
 
+    /// Non-secret cryptographic digest of all currently available saved/typed credentials for
+    /// connection-sharing identity checks. Plaintext secrets are hashed immediately and never stored.
+    pub fn auth_material(&self) -> nekoterm_core::ssh::AuthMaterial {
+        let mut mat = nekoterm_core::ssh::AuthMaterial::new();
+        let collect = |set: &SecretSet, mat: &mut nekoterm_core::ssh::AuthMaterial| {
+            for (hop, pw) in &set.passwords {
+                mat.set_hop_password(*hop, pw.expose().as_bytes());
+            }
+            for (hop, pp) in &set.passphrases {
+                mat.set_hop_passphrase(*hop, pp.expose().as_bytes());
+            }
+            if let Some(proxy) = &set.proxy_password {
+                mat.set_proxy_password(proxy.expose().as_bytes());
+            }
+        };
+        if let Some(lease) = &self.stored {
+            lease.with(|s| collect(s, &mut mat));
+        }
+        // Typed values take precedence over stored values for any matching hop/slot.
+        collect(&self.typed, &mut mat);
+        mat
+    }
+
+    /// Non-secret cryptographic digest of all currently available saved/typed credentials, scoped
+    /// to `bookmark_id` (or `"quick-connect"` when `None`), so distinct bookmarks with empty
+    /// saved secrets never cross-pool while splits/Files of the same bookmark share.
+    pub fn auth_material_for_bookmark(
+        &self,
+        bookmark_id: Option<&str>,
+    ) -> nekoterm_core::ssh::AuthMaterial {
+        let mat = self.auth_material();
+        match bookmark_id {
+            Some(id) => mat.with_identity_tag(format!("bookmark:{id}")),
+            None => mat.with_identity_tag("quick-connect"),
+        }
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.typed.is_empty()
@@ -1402,5 +1439,70 @@ mod tests {
                 "{part} missing from {UNVERIFIED_WHY}"
             );
         }
+    }
+
+    #[test]
+    fn auth_material_distinguishes_credentials_without_exposing_secrets() {
+        let mut a = SavedSecrets::default();
+        a.typed_mut().passwords.insert(0, Secret::new("alpha-pw"));
+        a.typed_mut()
+            .passphrases
+            .insert(0, Secret::new("alpha-phrase"));
+        a.typed_mut().proxy_password = Some(Secret::new("alpha-proxy"));
+
+        let mut b = SavedSecrets::default();
+        b.typed_mut().passwords.insert(0, Secret::new("beta-pw"));
+        b.typed_mut()
+            .passphrases
+            .insert(0, Secret::new("alpha-phrase"));
+        b.typed_mut().proxy_password = Some(Secret::new("alpha-proxy"));
+
+        let ma = a.auth_material();
+        let mb = b.auth_material();
+        assert_ne!(ma.fingerprint(), mb.fingerprint());
+
+        let mut a2 = SavedSecrets::default();
+        a2.typed_mut().passwords.insert(0, Secret::new("alpha-pw"));
+        a2.typed_mut()
+            .passphrases
+            .insert(0, Secret::new("alpha-phrase"));
+        a2.typed_mut().proxy_password = Some(Secret::new("alpha-proxy"));
+        assert_eq!(ma.fingerprint(), a2.auth_material().fingerprint());
+
+        let dbg = format!("{ma:?}");
+        assert!(!dbg.contains("alpha-pw"));
+        assert!(!dbg.contains("alpha-phrase"));
+        assert!(!dbg.contains("alpha-proxy"));
+    }
+
+    #[test]
+    fn distinct_bookmarks_with_empty_secrets_produce_distinct_share_keys() {
+        use nekoterm_core::ssh::{ConnectOptions, SshShareKey};
+
+        let mut opts = ConnectOptions::new("example.com", 22, "alice");
+        opts.known_hosts = Some(PathBuf::from("/tmp/kh_test"));
+
+        let empty = SavedSecrets::default();
+        let key_bm_a1 =
+            SshShareKey::from_options(&opts, &empty.auth_material_for_bookmark(Some("bm-a")))
+                .unwrap();
+        let key_bm_a2 =
+            SshShareKey::from_options(&opts, &empty.auth_material_for_bookmark(Some("bm-a")))
+                .unwrap();
+        let key_bm_b =
+            SshShareKey::from_options(&opts, &empty.auth_material_for_bookmark(Some("bm-b")))
+                .unwrap();
+        let key_quick =
+            SshShareKey::from_options(&opts, &empty.auth_material_for_bookmark(None)).unwrap();
+
+        assert_eq!(key_bm_a1, key_bm_a2, "same bookmark must share");
+        assert_ne!(
+            key_bm_a1, key_bm_b,
+            "distinct bookmarks must not cross-pool"
+        );
+        assert_ne!(
+            key_bm_a1, key_quick,
+            "bookmark and quick-connect must not cross-pool"
+        );
     }
 }

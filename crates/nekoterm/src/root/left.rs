@@ -518,6 +518,17 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reconnect_dock_with_mode(id, false, auto, window, cx);
+    }
+
+    pub(super) fn reconnect_dock_with_mode(
+        &mut self,
+        id: PaneId,
+        fresh: bool,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(i) = self.dock_by_id(id) else {
             return;
         };
@@ -534,9 +545,9 @@ impl Root {
             v.mark_reconnect();
         });
         match bookmark {
-            Some(b) => self.connect_bookmark_with(b, Dest::Pane(id), None, auto, window, cx),
+            Some(b) => self.connect_bookmark_with(b, Dest::Pane { id, fresh }, None, auto, window, cx),
             None => v.update(cx, |v, cx| {
-                v.restart_same(SavedSecrets::default(), window, cx)
+                v.restart_same_with_mode(SavedSecrets::default(), fresh, window, cx)
             }),
         }
     }
@@ -809,15 +820,31 @@ impl Root {
         let p = self.palette;
         let side = self.acting_side();
         let s = self.bar_state_with(shown_remote, cx);
-        let (colour, label) = match side {
-            Which::Local => (p.side_local, "Local".to_string()),
+        let (colour, label, label_tooltip) = match side {
+            Which::Local => (p.side_local, "Local".to_string(), "Local".to_string()),
             Which::Remote => {
-                let (name, private) = self.active_host(cx).map_or_else(
+                let host = self.active_host(cx);
+                let (name, private) = host.as_ref().map_or_else(
                     || ("no server".to_string(), false),
-                    |a| (a.1, host_is_private(&a.0)),
+                    |a| (a.1.clone(), host_is_private(&a.0)),
                 );
                 let mark = if private { " (private)" } else { "" };
-                (p.side_remote, format!("Remote: {name}{mark}"))
+                let label = format!("Remote: {name}{mark}");
+                let shared = host
+                    .as_ref()
+                    .and_then(|(k, _)| self.dock_at(k))
+                    .and_then(|i| match &self.docks[i].state.view {
+                        Pane::Ssh(v) => {
+                            let n = v.read(cx).shared_channels();
+                            (n > 1).then_some(n)
+                        }
+                        _ => None,
+                    });
+                let tip = match shared {
+                    Some(n) => format!("{label}\nShared SSH connection ({n} channels)"),
+                    None => label.clone(),
+                };
+                (p.side_remote, label, tip)
             }
         };
         let remote = side == Which::Remote;
@@ -877,7 +904,7 @@ impl Root {
             // Cut with "…" at paint time, the full name in the tooltip (rc.4 second on-screen
             // check, item 4: "Remote: nek" was cut with no mark).
             .child(
-                crate::ui::ellipsis::fitted("files-bar-label", label.clone(), label, p)
+                crate::ui::ellipsis::fitted("files-bar-label", label, label_tooltip, p)
                     .ml(px(6.0))
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::BOLD)

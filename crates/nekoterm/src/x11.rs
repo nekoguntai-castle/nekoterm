@@ -334,11 +334,18 @@ pub struct AskRequest {
 /// Something that can stop X11 forwarding on its connection (the real one is `SshConnection`).
 pub trait HaltForwarding {
     fn halt_forwarding(&self);
+    fn forwarding_status(&self) -> Option<X11Status> {
+        None
+    }
 }
 
 impl HaltForwarding for nekoterm_core::ssh::SshConnection {
     fn halt_forwarding(&self) {
         self.x11_halt();
+    }
+
+    fn forwarding_status(&self) -> Option<X11Status> {
+        self.x11_status()
     }
 }
 
@@ -346,7 +353,7 @@ impl HaltForwarding for nekoterm_core::ssh::SshConnection {
 /// channels and refuses later ones. The core's "ended, windows open" state is deliberately not
 /// used by the app: with no chip and no Stop button in an ended tab, nothing the user cannot see
 /// or stop may keep a window of theirs open on a host. Returns whether a connection was halted.
-pub fn halt_on_end<T: HaltForwarding>(conn: Option<&std::sync::Weak<T>>) -> bool {
+pub fn halt_on_end<T: HaltForwarding + ?Sized>(conn: Option<&std::sync::Weak<T>>) -> bool {
     match conn.and_then(std::sync::Weak::upgrade) {
         Some(c) => {
             c.halt_forwarding();
