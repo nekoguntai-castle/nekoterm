@@ -18,6 +18,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool) -> bool {
             | DialogKind::Settings(_)
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
+            | DialogKind::SshConfigImport { .. }
             | DialogKind::Unlock { .. }
     );
     !needs_store || services_ready
@@ -71,6 +72,11 @@ pub fn open(
             root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
                 d.update(cx, |d, cx| d.vault_unlocked(cx))
             }));
+        }
+        DialogKind::SshConfigImport { preselect } => {
+            let d =
+                cx.new(|cx| crate::ssh_import::SshConfigImportDialog::new(preselect, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Unlock { reason } => {
             let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));

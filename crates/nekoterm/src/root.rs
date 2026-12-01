@@ -677,6 +677,7 @@ impl PendingQueue {
 enum ActiveMenu {
     Term(Box<ctx_menu::TermMenu>),
     Tab(tab_menu::TabMenu),
+    Shell(tab_menu::ShellMenu),
     Files {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
@@ -688,6 +689,7 @@ impl ActiveMenu {
         match self {
             ActiveMenu::Term(m) => m.element().into_any_element(),
             ActiveMenu::Tab(m) => m.element().into_any_element(),
+            ActiveMenu::Shell(m) => m.element().into_any_element(),
             ActiveMenu::Files { menu, .. } => menu.clone().into_any_element(),
         }
     }
@@ -816,8 +818,16 @@ pub struct Root {
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
-    /// The one root-owned context menu open at a time (terminal, tab strip, or files).
+    /// The one root-owned context menu open at a time (terminal, tab strip, shell picker, or files).
     active_menu: Option<ActiveMenu>,
+    /// Timestamp + cursor position when `ShellMenu` was dismissed by an outside click, so
+    /// clicking the `▾` toggle while open closes it instead of immediately reopening on mouse-up.
+    shell_menu_dismissed: Option<(Instant, gpui::Point<gpui::Pixels>)>,
+    /// Discovered local shells (loaded off the UI thread; never blocks render).
+    discovered_shells: Vec<nekoterm_core::shell::ShellProfile>,
+    shells_refreshed_at: Option<Instant>,
+    shells_discovering: bool,
+    shells_gen: u64,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
     /// The tab strip last drawn for: (active tab id, active tab index, tab count). A change means:
@@ -1090,6 +1100,7 @@ impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
         let mut root = Self::new_base(window, cx, initial);
         root.watch_keychain(cx);
+        root.refresh_shells(cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1187,6 +1198,11 @@ impl Root {
             palette_prev: None,
             palette_view: None,
             active_menu: None,
+            shell_menu_dismissed: None,
+            discovered_shells: Vec::new(),
+            shells_refreshed_at: None,
+            shells_discovering: false,
+            shells_gen: 0,
             tab_scroll: gpui::ScrollHandle::new(),
             tab_seen: (0, 0, 0),
             tab_reveal: 0,
@@ -1298,6 +1314,18 @@ impl Root {
         // are built from the loaded settings (default shell, font, theme, ...). Until then the
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
+        root
+    }
+
+    /// Construct a `Root` backed by an in-memory store without touching disk, the OS keychain,
+    /// or spawning a startup shell / background shell discovery.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Root {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let services = Services::new(store);
+        cx.set_global(services);
+        let mut root = Self::new_base(window, cx, Vec::new());
+        root.phase = Phase::Ready;
         root
     }
 
@@ -2364,6 +2392,26 @@ impl Root {
         let start_dir = self.start_dir_for_new_shell(cx);
         self.new_local_with(
             None,
+            None,
+            Layers::default(),
+            None,
+            None,
+            start_dir,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn new_local_tab_with_profile(
+        &mut self,
+        profile: &nekoterm_core::shell::ShellProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self.start_dir_for_new_shell(cx);
+        let local = crate::shell_picker::local_session_for(profile);
+        self.new_local_with(
+            Some(local),
             None,
             Layers::default(),
             None,
@@ -4398,6 +4446,9 @@ impl Root {
             AppRequest::VaultLocked => self.on_vault_locked(cx),
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
             AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
+            AppRequest::OpenShellProfile(profile) => {
+                self.new_local_tab_with_profile(&profile, window, cx)
+            }
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -5095,6 +5146,13 @@ impl Root {
         }
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
+            Action::NewTabWithShell => {
+                let anchor = gpui::point(
+                    (window.viewport_size().width - px(220.0)).max(px(16.0)),
+                    px(TAB_BAR_HEIGHT),
+                );
+                self.open_shell_menu(anchor, window, cx);
+            }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
             Action::MoveTab { direction } => {
                 self.move_active_tab(direction == TabMove::Right, window, cx)
@@ -5197,6 +5255,9 @@ impl Root {
                 }
             }
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
+            Action::ImportSshConfig => {
+                self.open_dialog(DialogKind::SshConfigImport { preselect: None }, window, cx)
+            }
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
@@ -6250,7 +6311,10 @@ impl Root {
             .is_some_and(|v| !v.read(cx).session_live());
         let p = cx.new(|cx| CommandPalette::new(window, log_ended, cx));
         let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
-            if matches!(req, AppRequest::CloseDialog | AppRequest::Run(_)) {
+            if matches!(
+                req,
+                AppRequest::CloseDialog | AppRequest::Run(_) | AppRequest::OpenShellProfile(_)
+            ) {
                 this.close_palette(window, cx);
             }
             if !matches!(req, AppRequest::CloseDialog) {
@@ -6258,6 +6322,11 @@ impl Root {
             }
         });
         let weak = p.downgrade();
+        if !self.discovered_shells.is_empty() {
+            let shells = self.discovered_shells.clone();
+            p.update(cx, |p, cx| p.set_shells(shells, cx));
+        }
+        self.ensure_shells_fresh(cx);
         self.palette_view = Some((p, sub));
         // The quick commands are read off the UI thread and added to the open palette when they
         // arrive; the palette is usable meanwhile. Guarded by the palette's weak handle so a
@@ -7685,6 +7754,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
+        self.check_shell_menu(window, cx);
         self.check_files_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         self.track_window_question(window, cx);

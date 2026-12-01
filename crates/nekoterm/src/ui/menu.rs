@@ -173,6 +173,7 @@ pub struct ContextMenu {
     prev_focus: Option<FocusHandle>,
     focused_once: bool,
     done: bool,
+    dismissed_outside_at: Option<Point<Pixels>>,
     /// Keeps tooltips away while the menu is open (`tooltip::MenuOpenGuard`); dropped when it
     /// finishes, even if the owner keeps the entity a little longer.
     tooltips_off: Option<crate::ui::tooltip::MenuOpenGuard>,
@@ -203,12 +204,39 @@ impl ContextMenu {
             prev_focus: None,
             focused_once: false,
             done: false,
+            dismissed_outside_at: None,
             tooltips_off: Some(crate::ui::tooltip::MenuOpenGuard::new()),
         }
     }
 
     pub fn set_palette(&mut self, p: Palette) {
         self.palette = p;
+    }
+
+    /// Update the menu's items in place (used when async shell discovery completes while open),
+    /// preserving the highlighted item by id when still present and enabled.
+    pub fn set_items(&mut self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        if self.done {
+            return;
+        }
+        let prev_id = self
+            .nav
+            .selected()
+            .and_then(|i| self.items.get(i))
+            .map(|it| it.id.clone());
+        self.items = items;
+        self.nav = MenuNav::new(&self.items);
+        if let Some(id) = prev_id
+            && let Some(idx) = self.items.iter().position(|it| it.id == id && it.enabled)
+        {
+            self.nav.select(idx);
+        }
+        cx.notify();
+    }
+
+    /// Position of the outside mouse-down that dismissed this menu, if dismissed by clicking outside.
+    pub fn dismissed_outside_at(&self) -> Option<Point<Pixels>> {
+        self.dismissed_outside_at
     }
 
     fn finish(&mut self, ev: MenuEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,9 +301,10 @@ impl Render for ContextMenu {
             .track_focus(&self.focus)
             .key_context("ContextMenu")
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.finish(MenuEvent::Dismissed, window, cx)),
-            )
+            .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                this.dismissed_outside_at = Some(ev.position);
+                this.finish(MenuEvent::Dismissed, window, cx);
+            }))
             .occlude()
             .min_w(px(160.0))
             .py_1()

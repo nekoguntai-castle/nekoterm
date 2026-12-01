@@ -398,6 +398,8 @@ pub fn tab_strip(
         row.child(tab_drag::trailing_space(tabs.len(), hooks)),
         hooks,
     );
+    let new_menu_right = hooks.on_new_menu.clone();
+    let new_menu_drop = hooks.on_new_menu.clone();
     div()
         .flex()
         .flex_row()
@@ -410,6 +412,7 @@ pub fn tab_strip(
         .child(
             div()
                 .id("tab-new")
+                .debug_selector(|| "tab-new".to_string())
                 .flex_none()
                 .flex()
                 .items_center()
@@ -422,7 +425,36 @@ pub fn tab_strip(
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("+")
                 .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
-                .on_click(move |_, w, cx| on_new(w, cx)),
+                .on_click(move |_, w, cx| on_new(w, cx))
+                .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                    new_menu_right(ev.position, w, cx);
+                    cx.stop_propagation();
+                }),
+        )
+        .child(
+            div()
+                .id("tab-new-menu")
+                .debug_selector(|| "tab-new-menu".to_string())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(TAB_BAR_HEIGHT - 2.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child("\u{25be}")
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    "New tab with shell".to_string(),
+                    p,
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev: &ClickEvent, w, cx| {
+                    new_menu_drop(gpui::point(ev.position().x, px(TAB_BAR_HEIGHT)), w, cx);
+                    cx.stop_propagation();
+                }),
         )
 }
 

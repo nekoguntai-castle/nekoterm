@@ -111,6 +111,7 @@ pub enum FontChange {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
+    NewTabWithShell,
     CloseTab,
     CycleTab {
         direction: TabDirection,
@@ -132,6 +133,7 @@ pub enum Action {
         change: FontChange,
     },
     ImportExport,
+    ImportSshConfig,
     Secrets,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
@@ -307,6 +309,7 @@ const SWITCH_DEFAULTS: [&[&str]; 9] = [
 /// Registry order is the order of the palette and the keybindings list.
 pub const KINDS: &[KindInfo] = &[
     plain("new_tab", "New local tab", &["ctrl-shift-t"]),
+    plain("new_tab_with_shell", "New tab with shell...", &[]),
     plain("close_tab", "Close tab", &["ctrl-shift-w"]),
     KindInfo {
         id: "cycle_tab",
@@ -409,6 +412,7 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("import_export", "Import / export", &[]),
+    plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
     plain("secrets", "Saved passwords", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
@@ -945,6 +949,7 @@ impl Action {
     fn parts(&self) -> (&'static str, Vec<(&'static str, String)>) {
         match self {
             Action::NewTab => ("new_tab", vec![]),
+            Action::NewTabWithShell => ("new_tab_with_shell", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
@@ -967,6 +972,7 @@ impl Action {
                 vec![("change", word_of(FONT_CHANGES, *change))],
             ),
             Action::ImportExport => ("import_export", vec![]),
+            Action::ImportSshConfig => ("import_ssh_config", vec![]),
             Action::Secrets => ("secrets", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
@@ -1316,6 +1322,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
     };
     let action = match kind.id {
         "new_tab" => Action::NewTab,
+        "new_tab_with_shell" => Action::NewTabWithShell,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
@@ -1335,6 +1342,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             change: value_of(FONT_CHANGES, "change", get("change")?)?,
         },
         "import_export" => Action::ImportExport,
+        "import_ssh_config" => Action::ImportSshConfig,
         "secrets" => Action::Secrets,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
@@ -3320,6 +3328,7 @@ mod tests {
         fn ordinal(a: &Action) -> usize {
             match a {
                 Action::NewTab => 0,
+                Action::NewTabWithShell => 55,
                 Action::CloseTab => 1,
                 Action::CycleTab { .. } => 2,
                 Action::MoveTab { .. } => 47,
@@ -3333,6 +3342,7 @@ mod tests {
                 Action::CommandPalette => 10,
                 Action::ChangeFontSize { .. } => 11,
                 Action::ImportExport => 12,
+                Action::ImportSshConfig => 56,
                 Action::Secrets => 13,
                 Action::LockVault => 14,
                 Action::Themes => 15,
@@ -3375,7 +3385,7 @@ mod tests {
                 Action::FilesArrangement => 54,
             }
         }
-        const VARIANTS: usize = 54;
+        const VARIANTS: usize = 56;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3655,6 +3665,7 @@ mod tests {
         fn decided_external(a: &Action) -> bool {
             match a {
                 Action::NewTab
+                | Action::NewTabWithShell
                 | Action::CloseTab
                 | Action::CycleTab { .. }
                 | Action::MoveTab { .. }
@@ -3668,6 +3679,7 @@ mod tests {
                 | Action::CommandPalette
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
+                | Action::ImportSshConfig
                 | Action::Secrets
                 | Action::LockVault
                 | Action::CancelKeychainWait

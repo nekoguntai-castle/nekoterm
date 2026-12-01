@@ -9,6 +9,23 @@ use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
 use gpui::Point;
 
+/// The open shell-picker menu (`tab-new-menu` or right-click on `+`): holds the profile
+/// snapshot it was built from so an async refresh cannot shift indices underneath a click.
+pub(super) struct ShellMenu {
+    plan: crate::shell_picker::ShellMenuPlan,
+    menu: Entity<ContextMenu>,
+    _sub: Subscription,
+}
+
+impl ShellMenu {
+    pub(super) fn element(&self) -> Entity<ContextMenu> {
+        self.menu.clone()
+    }
+}
+
+/// How long discovered shells stay fresh before re-probing in the background on menu open.
+const SHELL_REFRESH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The open menu: which tab it is for (by id: the strip may change while it is open).
 pub(super) struct TabMenu {
     tab_id: u64,
@@ -103,7 +120,8 @@ impl Root {
             _ => None,
         };
         let content = self.measured.get();
-        let (a, b_strip, b_dock, c, d) = (
+        let (a, b_strip, b_dock, c, d, e) = (
+            cx.entity(),
             cx.entity(),
             cx.entity(),
             cx.entity(),
@@ -153,6 +171,9 @@ impl Root {
             }),
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
+            }),
+            on_new_menu: Rc::new(move |at, window, cx| {
+                e.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
             }),
             new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
@@ -434,6 +455,167 @@ impl Root {
             _ => {}
         }
     }
+
+    /// Re-probe shells in the background when empty or past [`SHELL_REFRESH_TTL`].
+    pub(super) fn ensure_shells_fresh(&mut self, cx: &mut Context<Self>) {
+        let stale = self.discovered_shells.is_empty()
+            || self
+                .shells_refreshed_at
+                .is_none_or(|t| t.elapsed() >= SHELL_REFRESH_TTL);
+        if stale {
+            self.refresh_shells(cx);
+        }
+    }
+
+    /// Discover available shells off the UI thread (once at startup, and on menu/palette open when stale).
+    pub(super) fn refresh_shells(&mut self, cx: &mut Context<Self>) {
+        if self.shells_discovering {
+            return;
+        }
+        self.shells_discovering = true;
+        self.shells_gen = self.shells_gen.wrapping_add(1);
+        let generation = self.shells_gen;
+        app::bg(
+            cx,
+            nekoterm_core::shell::discover,
+            move |this, profiles, cx| {
+                if generation != this.shells_gen {
+                    return;
+                }
+                this.apply_discovered_shells(profiles, cx);
+            },
+        );
+    }
+
+    pub(super) fn apply_discovered_shells(
+        &mut self,
+        profiles: Vec<nekoterm_core::shell::ShellProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shells_discovering = false;
+        self.shells_refreshed_at = Some(std::time::Instant::now());
+        self.discovered_shells = profiles.clone();
+        if let Some((p, _)) = &self.palette_view {
+            p.update(cx, |p, cx| p.set_shells(profiles.clone(), cx));
+        }
+        if let Some(ActiveMenu::Shell(sm)) = &mut self.active_menu {
+            let qc_tip = self.keymap.label(&Action::QuickConnect);
+            let new_plan = crate::shell_picker::build_menu(&profiles, qc_tip.as_deref());
+            if sm.plan != new_plan {
+                let items = new_plan.items.clone();
+                sm.plan = new_plan;
+                sm.menu.update(cx, |m, cx| m.set_items(items, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the new-tab shell picker menu at `at`, never blocking the UI thread.
+    /// If the menu is already open (or was just dismissed by clicking the `▾` toggle), closes it
+    /// instead of re-opening.
+    pub(super) fn open_shell_menu(
+        &mut self,
+        at: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
+            self.active_menu = None;
+            self.intent = Some(Intent::ActivePane);
+            self.sync_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some((when, pos)) = self.shell_menu_dismissed.take()
+            && when.elapsed() < std::time::Duration::from_millis(500)
+            && (pos.x - at.x).abs() <= px(24.0)
+            && (pos.y - at.y).abs() <= px(32.0)
+        {
+            return;
+        }
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        self.ensure_shells_fresh(cx);
+        let fallback;
+        let profiles = if self.discovered_shells.is_empty() {
+            fallback = vec![nekoterm_core::shell::default_profile()];
+            &fallback[..]
+        } else {
+            &self.discovered_shells[..]
+        };
+        let qc_tip = self.keymap.label(&Action::QuickConnect);
+        let plan = crate::shell_picker::build_menu(profiles, qc_tip.as_deref());
+        let menu = cx.new(|cx| ContextMenu::new(plan.items.clone(), at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let open = match this.active_menu.take() {
+                Some(ActiveMenu::Shell(open)) => Some(open),
+                other => {
+                    this.active_menu = other;
+                    None
+                }
+            };
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    if let Some(pos) = m.read(cx).dismissed_outside_at() {
+                        this.shell_menu_dismissed = Some((std::time::Instant::now(), pos));
+                    }
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
+                this.intent = Some(Intent::ActivePane);
+            }
+            this.sync_focus(window, cx);
+            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
+                this.shell_menu_chosen(id, &open.plan, window, cx);
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::Shell(ShellMenu {
+            plan,
+            menu,
+            _sub: sub,
+        }));
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn check_shell_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_menu, Some(ActiveMenu::Shell(_))) {
+            return;
+        }
+        let stale =
+            !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty();
+        if stale {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
+    }
+
+    fn shell_menu_chosen(
+        &mut self,
+        id: &str,
+        plan: &crate::shell_picker::ShellMenuPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == crate::shell_picker::QUICK_CONNECT_ID {
+            self.open_quick_connect(None, window, cx);
+            return;
+        }
+        if let Some(profile) = crate::shell_picker::chosen_profile(plan, id) {
+            self.new_local_tab_with_profile(profile, window, cx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -495,5 +677,162 @@ mod tests {
         let items = menu_items(1, 3, &unbound);
         assert_eq!(items[0].shortcut, None);
         assert_eq!(items[1].shortcut, None);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use nekoterm_core::shell::{ShellKind, ShellProfile};
+
+    #[gpui::test]
+    fn shell_menu_gates_terminal_clicks_on_open_and_restores_on_escape(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+
+        // Initially terminal accepts clicks.
+        assert!(vcx.read(crate::ui::focus::terminal_accepts_click));
+
+        // Open shell_menu via Action::NewTabWithShell.
+        root.update_in(vcx, |r, window, cx| {
+            r.run_action(Action::NewTabWithShell, window, cx);
+        });
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
+        assert!(
+            !vcx.read(crate::ui::focus::terminal_accepts_click),
+            "terminal_accepts_click must be false while shell_menu is open"
+        );
+
+        // Render so ContextMenu takes focus, then dismiss with Escape.
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
+        assert!(
+            vcx.read(crate::ui::focus::terminal_accepts_click),
+            "terminal_accepts_click must be true after Escape dismisses shell_menu"
+        );
+    }
+
+    #[gpui::test]
+    fn open_shell_menu_updates_when_discovery_results_arrive(cx: &mut TestAppContext) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+
+        // Open shell menu while discovered_shells is empty (uses fallback profile).
+        root.update_in(vcx, |r, window, cx| {
+            r.shells_discovering = true;
+            r.open_shell_menu(gpui::point(gpui::px(200.0), gpui::px(30.0)), window, cx);
+        });
+        let initial_len = root.read_with(vcx, |r, _| match &r.active_menu {
+            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.len(),
+            _ => panic!("expected shell menu open"),
+        });
+        assert_eq!(initial_len, 1);
+
+        // Simulate background shell discovery arriving while the menu is still open.
+        let discovered = vec![
+            ShellProfile {
+                id: "shell".into(),
+                name: "zsh".into(),
+                exec: "/bin/zsh".into(),
+                args: vec![],
+                kind: ShellKind::Posix,
+            },
+            ShellProfile {
+                id: "unix:/opt/fish".into(),
+                name: "fish".into(),
+                exec: "/opt/fish".into(),
+                args: vec![],
+                kind: ShellKind::Posix,
+            },
+        ];
+        root.update(vcx, |r, cx| {
+            r.apply_discovered_shells(discovered, cx);
+        });
+        vcx.run_until_parked();
+
+        let ids: Vec<String> = root.read_with(vcx, |r, _| match &r.active_menu {
+            Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.iter().map(|p| p.id.clone()).collect(),
+            _ => panic!("expected shell menu still open"),
+        });
+        assert_eq!(ids, vec!["shell", "unix:/opt/fish"]);
+    }
+
+    #[gpui::test]
+    fn clicking_chevron_while_shell_menu_is_open_closes_instead_of_reopening(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
+        vcx.update(|w, _| w.activate_window());
+        vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let chev = vcx
+            .debug_bounds("tab-new-menu")
+            .expect("tab-new-menu rendered");
+
+        // First click opens shell_menu.
+        vcx.simulate_mouse_move(chev.center(), None, gpui::Modifiers::default());
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
+
+        // Second click on chevron toggles it closed rather than reopening.
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
+
+        // Third click on chevron re-opens it.
+        vcx.simulate_mouse_down(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            chev.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert!(root.read_with(vcx, |r, _| matches!(
+            r.active_menu,
+            Some(ActiveMenu::Shell(_))
+        )));
     }
 }

@@ -148,6 +148,84 @@ pub fn parse_wsl_list(text: &str) -> Vec<String> {
     out
 }
 
+/// Unix shells, from `$SHELL`, the text of `/etc/shells`, an executable-file predicate, and
+/// a canonicalization hook. `$SHELL` (or `/bin/bash` / `/bin/sh` when unset) comes first; valid
+/// shells from `/etc/shells` follow without duplicates (including symlink duplicates like
+/// `/bin/bash` vs `/usr/bin/bash`, keeping the first path encountered).
+pub fn discover_unix_with(
+    shell_env: Option<&str>,
+    etc_shells: Option<&str>,
+    is_exec: &dyn Fn(&str) -> bool,
+    canonical: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+) -> Vec<ShellProfile> {
+    let mut out: Vec<ShellProfile> = Vec::new();
+    let make = |id: String, exec: String| -> ShellProfile {
+        let name = exec
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell")
+            .to_string();
+        ShellProfile {
+            id,
+            name,
+            exec,
+            args: Vec::new(),
+            kind: ShellKind::Posix,
+        }
+    };
+    let primary = shell_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if is_exec("/bin/bash") {
+                "/bin/bash".to_string()
+            } else if is_exec("/bin/sh") {
+                "/bin/sh".to_string()
+            } else {
+                "/bin/bash".to_string()
+            }
+        });
+    let mut seen_canon: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    if let Some(c) = canonical(&primary) {
+        seen_canon.insert(c);
+    }
+    out.push(make("shell".into(), primary));
+    if let Some(text) = etc_shells {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || !line.starts_with('/')
+                || line.chars().any(char::is_control)
+            {
+                continue;
+            }
+            let base = line.rsplit('/').next().unwrap_or("");
+            if base.is_empty()
+                || matches!(
+                    base,
+                    "nologin" | "false" | "true" | "sync" | "halt" | "shutdown"
+                )
+            {
+                continue;
+            }
+            if !is_exec(line) || out.iter().any(|p| p.exec == line) {
+                continue;
+            }
+            if let Some(c) = canonical(line)
+                && !seen_canon.insert(c)
+            {
+                continue;
+            }
+            out.push(make(format!("unix:{line}"), line.to_string()));
+        }
+    }
+    out
+}
+
 /// Windows shells, from an injected environment and file-existence test and the raw
 /// output of `wsl.exe -l -q` (None when WSL is absent or failed). Order = default
 /// preference: PowerShell 7, Windows PowerShell, cmd, WSL distributions, Git Bash.
@@ -446,5 +524,90 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id, "cmd");
         assert_eq!(got[0].exec, r"C:\Windows\System32\cmd.exe");
+    }
+
+    #[test]
+    fn unix_discovery_reads_shell_and_etc_shells_and_deduplicates() {
+        let etc = "\
+# List of acceptable shells
+/bin/sh
+/bin/bash
+/bin/zsh
+/usr/sbin/nologin
+/bin/false
+relative/sh
+/bad\x07path
+/opt/missing/fish
+/bin/zsh
+";
+        let execs = ["/bin/sh", "/bin/bash", "/bin/zsh", "/usr/sbin/nologin"];
+        let got = discover_unix_with(
+            Some("/bin/zsh"),
+            Some(etc),
+            &|p| execs.contains(&p),
+            &|_| None,
+        );
+        let execs_out: Vec<&str> = got.iter().map(|p| p.exec.as_str()).collect();
+        assert_eq!(execs_out, ["/bin/zsh", "/bin/sh", "/bin/bash"]);
+        assert_eq!(got[0].id, "shell");
+        assert_eq!(got[0].name, "zsh");
+        assert_eq!(got[1].id, "unix:/bin/sh");
+        assert_eq!(got[2].id, "unix:/bin/bash");
+        assert!(got.iter().all(|p| p.kind == ShellKind::Posix));
+
+        // Missing $SHELL and /etc/shells falls back to /bin/bash or /bin/sh.
+        let fallback = discover_unix_with(None, None, &|p| p == "/bin/sh", &|_| None);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].exec, "/bin/sh");
+    }
+
+    #[test]
+    fn unix_discovery_deduplicates_symlinked_paths_like_bin_and_usr_bin() {
+        let etc = "\
+/usr/bin/bash
+/bin/bash
+/bin/zsh
+/usr/bin/zsh
+/usr/bin/fish
+";
+        let canonical = |p: &str| -> Option<std::path::PathBuf> {
+            match p {
+                "/bin/bash" | "/usr/bin/bash" => Some(std::path::PathBuf::from("/usr/bin/bash")),
+                "/bin/zsh" | "/usr/bin/zsh" => Some(std::path::PathBuf::from("/usr/bin/zsh")),
+                other => Some(std::path::PathBuf::from(other)),
+            }
+        };
+        let got = discover_unix_with(Some("/bin/bash"), Some(etc), &|_| true, &canonical);
+        let execs_out: Vec<&str> = got.iter().map(|p| p.exec.as_str()).collect();
+        assert_eq!(execs_out, ["/bin/bash", "/bin/zsh", "/usr/bin/fish"]);
+        assert_eq!(got[0].id, "shell");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_discovery_tolerates_non_utf8_comments_in_etc_shells() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shells");
+        let mut bytes = b"# non-utf8 comment: \xff\xfe\xfd\n/bin/sh\n/bin/zsh\n".to_vec();
+        std::fs::write(&path, &bytes).expect("write shells");
+
+        let text = unix::read_etc_shells(&path).expect("read_etc_shells");
+        let got = discover_unix_with(
+            Some("/bin/sh"),
+            Some(&text),
+            &|p| matches!(p, "/bin/sh" | "/bin/zsh"),
+            &|_| None,
+        );
+        let execs_out: Vec<&str> = got.iter().map(|p| p.exec.as_str()).collect();
+        assert_eq!(execs_out, ["/bin/sh", "/bin/zsh"]);
+
+        // Bounded at 64 KiB: a line placed past 64 KiB is ignored.
+        bytes.resize(64 * 1024, b' ');
+        bytes.extend_from_slice(b"\n/usr/bin/fish\n");
+        std::fs::write(&path, &bytes).expect("write oversized shells");
+        let bounded = unix::read_etc_shells(&path).expect("read bounded");
+        assert!(bounded.len() <= 64 * 1024 + 16);
+        let got_bounded = discover_unix_with(Some("/bin/sh"), Some(&bounded), &|_| true, &|_| None);
+        assert!(got_bounded.iter().all(|p| p.exec != "/usr/bin/fish"));
     }
 }
