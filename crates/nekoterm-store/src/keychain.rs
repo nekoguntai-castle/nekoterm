@@ -67,6 +67,50 @@ static WAITS: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
 static WAIT_ID: AtomicU64 = AtomicU64::new(1);
 static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
+type ActivityHook = Arc<dyn Fn() + Send + Sync>;
+static ACTIVITY_HOOKS: Mutex<Vec<(u64, ActivityHook)>> = Mutex::new(Vec::new());
+static HOOK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Keeps an activity hook registered until dropped.
+pub struct ActivityHookGuard(u64);
+
+impl Drop for ActivityHookGuard {
+    fn drop(&mut self) {
+        ACTIVITY_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Register a callback invoked whenever keychain wait state changes (a wait starts or finishes,
+/// waits are cancelled, or a late write notice arrives). Unregistered when the guard is dropped.
+pub fn add_activity_hook(hook: Arc<dyn Fn() + Send + Sync>) -> ActivityHookGuard {
+    let id = HOOK_ID.fetch_add(1, Ordering::SeqCst);
+    ACTIVITY_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, hook));
+    ActivityHookGuard(id)
+}
+
+fn notify_activity() {
+    let hooks: Vec<ActivityHook> = ACTIVITY_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, h)| h.clone())
+        .collect();
+    for h in hooks {
+        h();
+    }
+}
+
+/// True while at least one keychain operation is actively waiting.
+pub fn has_active_waits() -> bool {
+    !WAITS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 struct WaitReg(u64);
 
 impl WaitReg {
@@ -76,6 +120,7 @@ impl WaitReg {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((id, Instant::now()));
+        notify_activity();
         WaitReg(id)
     }
 }
@@ -86,6 +131,7 @@ impl Drop for WaitReg {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(i, _)| *i != self.0);
+        notify_activity();
     }
 }
 
@@ -105,6 +151,7 @@ pub fn waiting_for() -> Option<Duration> {
 /// its helper thread by itself.
 pub fn cancel_waiting() {
     CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+    notify_activity();
 }
 
 /// A write that landed after its caller had been told it failed was taken back; see
@@ -118,6 +165,11 @@ pub struct LateNotice {
 }
 
 static LATE: Mutex<Vec<LateNotice>> = Mutex::new(Vec::new());
+
+fn push_late_notice(notice: LateNotice) {
+    LATE.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
+    notify_activity();
+}
 
 /// Notices about writes that completed after their deadline (or after the user cancelled the
 /// wait), for the application to show. Drains the list.
@@ -863,12 +915,10 @@ impl SecretStore for Keychain {
             Box::new(move |r| {
                 if r.is_ok() {
                     if let Some(deleted) = op.act_if_latest(|| raw_delete(&service, &key)) {
-                        LATE.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(LateNotice {
-                                key,
-                                unverified: deleted.is_err(),
-                            });
+                        push_late_notice(LateNotice {
+                            key,
+                            unverified: deleted.is_err(),
+                        });
                     }
                 }
             })
@@ -1402,6 +1452,46 @@ mod tests {
             winners,
             vec![max_n],
             "only the highest-numbered KeyOp must remain latest"
+        );
+    }
+
+    #[test]
+    fn activity_hook_fires_on_wait_lifecycle_cancel_and_late_notice() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_late_notices();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let guard = add_activity_hook(Arc::new(move || {
+            hits2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(!has_active_waits());
+        let reg = WaitReg::new();
+        assert!(has_active_waits());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        drop(reg);
+        assert!(!has_active_waits());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        cancel_waiting();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        push_late_notice(LateNotice {
+            key: SecretKey::new("owner", "slot"),
+            unverified: false,
+        });
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(take_late_notices().len(), 1);
+
+        drop(guard);
+        let reg2 = WaitReg::new();
+        drop(reg2);
+        cancel_waiting();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "dropping hook guard unregisters the hook"
         );
     }
 }

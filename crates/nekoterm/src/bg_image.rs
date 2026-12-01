@@ -376,16 +376,32 @@ pub struct Stamp {
     pub path: PathBuf,
     pub len: u64,
     pub modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub ctime: Option<(i64, i64)>,
+    #[cfg(unix)]
+    pub mode: u32,
 }
 
 /// Reads the file's metadata. This touches the disk: only ever call it off the UI thread (the
 /// loading task and the re-check task do; `Cache::lookup` and `Cache::ready` never do).
 pub fn stamp_of(path: &Path) -> Stamp {
     let m = std::fs::metadata(path).ok();
+    #[cfg(unix)]
+    let (ctime, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        match &m {
+            Some(m) => (Some((m.ctime(), m.ctime_nsec())), m.mode()),
+            None => (None, 0),
+        }
+    };
     Stamp {
         path: path.to_path_buf(),
         len: m.as_ref().map_or(0, |m| m.len()),
         modified: m.and_then(|m| m.modified().ok()),
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        mode,
     }
 }
 
@@ -1033,6 +1049,10 @@ mod tests {
             path: p.to_path_buf(),
             len,
             modified: None,
+            #[cfg(unix)]
+            ctime: None,
+            #[cfg(unix)]
+            mode: 0,
         }
     }
 
@@ -1246,5 +1266,19 @@ mod tests {
         // The background tasks get the function and use it.
         (c.stat_fn())(&p);
         assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_changes_the_stamp_so_permission_recovery_reloads_a_failed_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        std::fs::write(&p, b"not-an-image").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = stamp_of(&p);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let readable = stamp_of(&p);
+        assert_ne!(unreadable, readable);
     }
 }

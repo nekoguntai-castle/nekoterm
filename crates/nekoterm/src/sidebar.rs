@@ -572,6 +572,8 @@ pub struct Sidebar {
     hint: Option<DropHint>,
     /// The Recent connections section is expanded.
     recent_open: bool,
+    /// Boundary-scheduled redraw timer for relative timestamps in Recent.
+    recent_timer: Option<gpui::Task<()>>,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
 }
@@ -621,32 +623,12 @@ impl Sidebar {
             menu: None,
             hint: None,
             recent_open: true,
+            recent_timer: None,
             compact: false,
         };
         if services(cx).is_some() {
             s.reload(cx);
         }
-        // The ages ("5 min ago") are drawn from the clock: redraw once a minute while there is a list.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-                let alive = this.update(cx, |s, cx| {
-                    if s.recent_open
-                        && s.loaded
-                            .as_ref()
-                            .is_some_and(|l| !l.recents.is_empty() || !l.used.is_empty())
-                    {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         s
     }
 
@@ -745,6 +727,7 @@ impl Sidebar {
                             history_on,
                         });
                         this.rebuild(cx);
+                        this.schedule_recent_tick(cx);
                         if !this.query.is_empty() {
                             this.run_search(cx);
                         }
@@ -1931,14 +1914,66 @@ impl Sidebar {
         head + body + recent
     }
 
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    }
+
+    fn displayed_recents(&self, now_ms: i64) -> Vec<recent::Item> {
+        let Some(l) = self.loaded.as_ref() else {
+            return Vec::new();
+        };
+        if !l.history_on || !self.recent_open {
+            return Vec::new();
+        }
+        recent::merge(&l.used, &l.recents, now_ms, recent::LIMIT, |id| {
+            l.index.contains_key(id)
+        })
+    }
+
+    /// Arm a timer for the exact millisecond boundary when any displayed recent item's relative
+    /// time string changes. Stops completely when there are no items or Recent is collapsed.
+    fn schedule_recent_tick(&mut self, cx: &mut Context<Self>) {
+        self.recent_timer = None;
+        let now = Self::now_ms();
+        let items = self.displayed_recents(now);
+        let Some(mut delay) = next_age_tick(now, items.iter().map(|i| i.when_ms)) else {
+            return;
+        };
+        let mut last_labels: Vec<String> = items.into_iter().map(|i| i.when).collect();
+        self.recent_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(delay + Duration::from_millis(50))
+                    .await;
+                let next = this.update(cx, |s, cx| -> Option<Duration> {
+                    if !s.recent_open {
+                        return None;
+                    }
+                    let now = Self::now_ms();
+                    let items = s.displayed_recents(now);
+                    let labels: Vec<String> = items.iter().map(|i| i.when.clone()).collect();
+                    if labels != last_labels {
+                        last_labels = labels;
+                        cx.notify();
+                    }
+                    next_age_tick(now, items.iter().map(|i| i.when_ms))
+                });
+                match next {
+                    Ok(Some(d)) => delay = d,
+                    _ => return,
+                }
+            }
+        }));
+    }
+
     fn render_recents(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if !l.history_on {
             return None;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now = Self::now_ms();
         let rows = recent::merge(&l.used, &l.recents, now, recent::LIMIT, |id| {
             l.index.contains_key(id)
         });
@@ -1956,6 +1991,7 @@ impl Sidebar {
             .text_color(hsla(p.text_dim))
             .on_click(cx.listener(|s, _e, _w, cx| {
                 s.recent_open = !s.recent_open;
+                s.schedule_recent_tick(cx);
                 cx.notify();
             }))
             .child(if open { "\u{25be}" } else { "\u{25b8}" })
@@ -3247,13 +3283,107 @@ fn files_tip(key: Option<&str>) -> String {
     }
 }
 
+/// Duration until the earliest displayed recent item's `relative_time` label changes,
+/// or `None` when there are no items.
+pub(crate) fn next_age_tick(
+    now_ms: i64,
+    timestamps: impl IntoIterator<Item = i64>,
+) -> Option<Duration> {
+    timestamps
+        .into_iter()
+        .map(|then_ms| {
+            let diff_ms = now_ms.saturating_sub(then_ms);
+            let wait_ms: i64 = if diff_ms < 45_000 {
+                // "just now" changes to "1 min ago" at 45 s.
+                45_000_i64.saturating_sub(diff_ms)
+            } else if diff_ms < 120_000 {
+                // "1 min ago" runs from 45 s until 120 s ("2 min ago").
+                120_000 - diff_ms
+            } else if diff_ms < 3_600_000 {
+                let step = 60_000;
+                step - (diff_ms % step)
+            } else if diff_ms < 86_400_000 {
+                let step = 3_600_000;
+                step - (diff_ms % step)
+            } else {
+                let step = 86_400_000;
+                step - (diff_ms % step)
+            };
+            Duration::from_millis(wait_ms.max(1) as u64)
+        })
+        .min()
+}
+
 #[cfg(test)]
 mod files_tip_tests {
-    use super::files_tip;
+    use super::{files_tip, next_age_tick};
+    use std::time::Duration;
 
     #[test]
     fn the_tip_names_the_key_that_is_bound() {
         assert!(files_tip(Some("Ctrl+Alt+Y")).contains("(Ctrl+Alt+Y)"));
         assert!(!files_tip(None).contains('('));
+    }
+
+    #[test]
+    fn next_age_tick_matches_relative_time_boundaries() {
+        const NOW: i64 = 10_000_000_000;
+        const SEC: i64 = 1_000;
+        const MIN: i64 = 60_000;
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 86_400_000;
+
+        assert_eq!(next_age_tick(NOW, []), None);
+
+        // < 1 h: 45s boundary for "just now", 75s from 45s to 2m, then 60s minute boundaries.
+        assert_eq!(next_age_tick(NOW, [NOW]), Some(Duration::from_secs(45)));
+        assert_eq!(
+            next_age_tick(NOW, [NOW - 45 * SEC]),
+            Some(Duration::from_secs(75))
+        );
+        assert_eq!(
+            next_age_tick(NOW, [NOW - (5 * MIN + 20 * SEC)]),
+            Some(Duration::from_secs(40))
+        );
+
+        // < 24 h: up to 1 h boundary.
+        assert_eq!(
+            next_age_tick(NOW, [NOW - HOUR]),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            next_age_tick(NOW, [NOW - (2 * HOUR + 15 * MIN)]),
+            Some(Duration::from_secs(45 * 60))
+        );
+
+        // >= 24 h: up to 24 h boundary.
+        assert_eq!(
+            next_age_tick(NOW, [NOW - DAY]),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            next_age_tick(NOW, [NOW - (36 * HOUR)]),
+            Some(Duration::from_secs(12 * 3600))
+        );
+        assert_eq!(
+            next_age_tick(NOW, [NOW - (2 * DAY + 3 * HOUR)]),
+            Some(Duration::from_secs(21 * 3600))
+        );
+
+        // Earliest boundary wins across mixed ages.
+        assert_eq!(
+            next_age_tick(
+                NOW,
+                [NOW - 2 * DAY, NOW - 2 * HOUR, NOW - (5 * MIN + 20 * SEC)]
+            ),
+            Some(Duration::from_secs(40))
+        );
+
+        // Extreme future/past timestamps must never overflow.
+        assert_eq!(
+            next_age_tick(i64::MIN, [i64::MAX]),
+            Some(Duration::from_millis(i64::MAX as u64))
+        );
+        assert!(next_age_tick(i64::MAX, [i64::MIN]).is_some());
     }
 }

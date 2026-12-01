@@ -406,6 +406,8 @@ struct Opened {
     trust_key: Arc<binding_trust::TrustKey>,
     /// The profile had settings or bookmarks before this start (not a fresh install).
     profile_existed: bool,
+    /// Tabs saved before an in-app update restart, peeked on the background store thread.
+    restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
 }
 
 /// What role a modal plays on the root's stack, replacing parallel sidecar `Option<u64>` fields.
@@ -705,12 +707,15 @@ pub struct Root {
     phase: Phase,
     /// Tabs requested at start-up (command line); taken by `open_initial` once the store has opened or failed.
     initial: Option<Vec<Initial>>,
-    fonts: Vec<String>,
     settings: Arc<AppSettings>,
     /// The window look in force (the window starts opaque): see `root/look.rs`.
     window: look::WindowLook,
     /// The decoded background pictures.
     bg_cache: crate::bg_image::Cache,
+    /// True while at least one open pane currently asks for a background picture.
+    has_active_bg_images: bool,
+    /// On-demand 30 s background image watcher; active only while `has_active_bg_images` is true.
+    image_watch_task: Option<Task<()>>,
     /// Why the chosen backdrop is not in force, when it is not.
     backdrop_failure: Option<String>,
     /// The mode that was tried and failed (so it is not tried again on every call).
@@ -830,6 +835,8 @@ pub struct Root {
     /// The profile was used before this start (settings or bookmarks existed): with an older
     /// stored version, or none, this decides whether the What's new tab opens (`whats_new`).
     profile_existed: bool,
+    /// Tabs saved before an in-app update restart, taken from `Opened`.
+    pending_restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
     /// Update check, notice and downloads (`update/`).
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
@@ -889,6 +896,10 @@ fn open_store() -> Result<Opened, OpenFailure> {
             eprintln!("nekoterm: the shortcut confirmation key could not be stored: {e}");
             binding_trust::TrustKey::ephemeral()
         }),
+    );
+    o.restore = (
+        Some(dir.clone()),
+        crate::update::restore::peek(&dir, crate::update::now_secs(), env!("CARGO_PKG_VERSION")),
     );
     Ok(o)
 }
@@ -1067,12 +1078,12 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         profiles: snap.profiles,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
         profile_existed,
+        restore: (None, crate::update::restore::Taken::NoFile),
     })
 }
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
-        let fonts = cx.text_system().all_font_names();
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
         let palette = Palette::from_theme(&themes[0]);
@@ -1107,10 +1118,11 @@ impl Root {
             next_id: 1,
             phase: Phase::Opening,
             initial: None,
-            fonts,
             settings,
             window: look::WindowLook::SOLID,
             bg_cache: Default::default(),
+            has_active_bg_images: false,
+            image_watch_task: None,
             backdrop_failure: None,
             backdrop_failed_for: None,
             themes,
@@ -1173,6 +1185,7 @@ impl Root {
             pending: PendingQueue::default(),
             temporary: false,
             profile_existed: false,
+            pending_restore: (None, crate::update::restore::Taken::NoFile),
             update: update.clone(),
             update_dialog: None,
             quitting: false,
@@ -1274,7 +1287,6 @@ impl Root {
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
         root.watch_keychain(cx);
-        root.watch_images(window, cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1487,6 +1499,7 @@ impl Root {
                     }
                 }));
                 self.profile_existed = o.profile_existed;
+                self.pending_restore = o.restore;
                 self.phase = Phase::Ready;
                 self.apply_settings(
                     Arc::new(o.settings),
@@ -1541,21 +1554,26 @@ impl Root {
     /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
     /// previous run quit to install an update from inside the app, it left a file
     /// (`update::restore`). If it is fresh and for exactly this version, and the setting is on, the
-    /// tabs that were open come back. The file is deleted whatever it held, so it applies once.
-    /// Nothing connects: a saved or quick connection becomes a Reconnect tab; a plain local shell
-    /// starts fresh (it is no connection, holds no secret and asks nothing). The one small file is
-    /// read here on the UI thread, once, bounded to 256 KB (not the store).
+    /// tabs that were open come back. The file is peeked off-thread during `open_store` and
+    /// deleted off-thread here once consumed, so it applies once and never vanishes if window
+    /// creation fails. Nothing connects: a saved or quick connection becomes a Reconnect tab; a
+    /// plain local shell starts fresh (it is no connection, holds no secret and asks nothing).
     fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::{self, TabKind, Taken};
+        let (dir, taken) = std::mem::replace(&mut self.pending_restore, (None, Taken::NoFile));
         // A temporary profile writes nothing and reads nothing; a store that did not open leaves
         // the file for the next start.
         if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
             return;
         }
-        let Ok(dir) = nekoterm_store::default_data_dir() else {
-            return;
-        };
-        let read = match restore::take(&dir, crate::update::now_secs(), env!("CARGO_PKG_VERSION")) {
+        if !matches!(taken, Taken::NoFile)
+            && let Some(dir) = dir
+        {
+            cx.background_executor()
+                .spawn(async move { restore::remove(&dir) })
+                .detach();
+        }
+        let read = match taken {
             Taken::NoFile => return,
             Taken::Rejected(why) => {
                 eprintln!(
@@ -2034,6 +2052,7 @@ impl Root {
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
         cx.set_global(ThemesGlobal(themes));
+        self.retry_failed_images(window, cx);
         self.recheck_images(window, cx);
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
@@ -2051,9 +2070,10 @@ impl Root {
 
     /// Terminal settings for a tab; the fill opacity follows the window in force and the picture
     /// and minimum contrast follow the tab's resolved settings.
-    fn term_settings(&self, ov: &Layers) -> TermSettings {
+    fn term_settings(&self, ov: &Layers, cx: &mut gpui::App) -> TermSettings {
         let profile = self.profile_for(ov);
-        let mut s = appearance::term_settings(&self.settings, profile, &ov.overrides, &self.fonts);
+        let fonts = app::all_fonts(cx);
+        let mut s = appearance::term_settings(&self.settings, profile, &ov.overrides, &fonts);
         self.pane_background(ov, &mut s);
         s
     }
@@ -2107,12 +2127,16 @@ impl Root {
 
     /// Settings and theme for one pane (None: the pane is gone). A theme preview shows on every
     /// pane of the active tab.
-    fn pane_look(&mut self, pane: PaneId) -> Option<(TermSettings, Arc<Theme>)> {
+    fn pane_look(
+        &mut self,
+        pane: PaneId,
+        cx: &mut gpui::App,
+    ) -> Option<(TermSettings, Arc<Theme>)> {
         let in_active_tab = self.ws.tab_index_of(pane) == Some(self.ws.active);
         let ps = self.pane_any(pane)?;
         let ov = ps.layers.clone();
         let log = ps.log.spec(&self.settings.session_log);
-        let mut s = self.term_settings(&ov);
+        let mut s = self.term_settings(&ov, cx);
         s.log = log;
         let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
         let theme = self.renderer_theme(&id, s.min_contrast);
@@ -2155,7 +2179,7 @@ impl Root {
         let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         all.extend(self.docks.iter().map(|d| d.id));
         for id in look::panes_to_refresh(changed, ids, &all) {
-            let Some((s, t)) = self.pane_look(id) else {
+            let Some((s, t)) = self.pane_look(id, cx) else {
                 continue;
             };
             if let Some(ps) = self.pane_any(id) {
@@ -2410,7 +2434,7 @@ impl Root {
             title: title.clone(),
             stopped: false,
         };
-        let mut settings = self.term_settings(&ov);
+        let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid, settings.min_contrast);
@@ -2533,7 +2557,7 @@ impl Root {
             // A private tab writes no session log unless the user starts one from the tab.
             stopped: start.private,
         };
-        let mut settings = self.term_settings(&ov);
+        let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid, settings.min_contrast);
@@ -2669,7 +2693,7 @@ impl Root {
             title: plan.label.clone(),
             stopped: plan.private,
         };
-        let mut settings = self.term_settings(&ov);
+        let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid, settings.min_contrast);
@@ -3141,24 +3165,46 @@ impl Root {
     /// waited for the service longer than a second, and tell the user about writes that landed
     /// after they were told they had failed (and were taken back).
     fn watch_keychain(&mut self, cx: &mut Context<Self>) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let weak = Arc::downgrade(&notify);
+        let hook = nekoterm_store::keychain::add_activity_hook(Arc::new(move || {
+            if let Some(n) = weak.upgrade() {
+                n.notify_one();
+            }
+        }));
         self._tasks.push(cx.spawn(async move |this, cx| {
+            let _hook = hook;
+            let mut last_waiting = false;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+                let mut notified = std::pin::pin!(notify.notified());
+                notified.as_mut().enable();
                 let waiting = nekoterm_store::keychain::waiting_for().is_some();
                 let late = nekoterm_store::keychain::take_late_notices();
-                let alive = this.update(cx, |root, cx| {
-                    if root.keychain_waiting != waiting {
-                        root.keychain_waiting = waiting;
-                        cx.notify();
+                if waiting != last_waiting || !late.is_empty() {
+                    last_waiting = waiting;
+                    let alive = this.update(cx, |root, cx| {
+                        if root.keychain_waiting != waiting {
+                            root.keychain_waiting = waiting;
+                            cx.notify();
+                        }
+                        if !late.is_empty() {
+                            root.on_late_keychain(late, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        return;
                     }
-                    if !late.is_empty() {
-                        root.on_late_keychain(late, cx);
-                    }
-                });
-                if alive.is_err() {
+                } else if this.upgrade().is_none() {
                     return;
+                }
+                if nekoterm_store::keychain::has_active_waits() {
+                    futures::future::select(
+                        notified,
+                        std::pin::pin!(cx.background_executor().timer(Duration::from_millis(250))),
+                    )
+                    .await;
+                } else {
+                    notified.await;
                 }
             }
         }));
@@ -4090,9 +4136,12 @@ impl Root {
     }
 
     /// The user did something (key, click, scroll, mouse move, window activation).
-    fn touch(&mut self, _cx: &mut Context<Self>) {
+    fn touch(&mut self, cx: &mut Context<Self>) {
         self.last_activity = Instant::now();
-        self.idle_locked = false;
+        if self.idle_locked {
+            self.idle_locked = false;
+            self.schedule_auto_lock(cx);
+        }
     }
 
     // -------------------------------------------------------- vault lock
@@ -4169,7 +4218,7 @@ impl Root {
     fn schedule_auto_lock(&mut self, cx: &mut Context<Self>) {
         let minutes = auto_lock_minutes(&self.settings);
         self.lock_task = None;
-        if minutes == 0 || !matches!(self.phase, Phase::Ready) {
+        if minutes == 0 || !matches!(self.phase, Phase::Ready) || self.idle_locked {
             return;
         }
         let limit = Duration::from_secs(u64::from(minutes) * 60);
@@ -4181,20 +4230,18 @@ impl Root {
                     return;
                 };
                 if locked {
-                    // Already locked for this idle period: wait for the user to do something.
-                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    // Already locked for this idle period: stop the loop until activity or unlock.
+                    return;
                 } else if crate::secrets_ui::auto_lock_due(
                     Instant::now() - idle,
                     Instant::now(),
                     minutes,
                 ) {
-                    let done = this.update(cx, |r, cx| {
+                    let _ = this.update(cx, |r, cx| {
                         r.lock_vault(true, cx);
                         r.idle_locked = true;
                     });
-                    if done.is_err() {
-                        return;
-                    }
+                    return;
                 } else {
                     cx.background_executor()
                         .timer(limit - idle + Duration::from_millis(50))
@@ -4259,6 +4306,9 @@ impl Root {
             AppRequest::Run(a) => self.run_action(a, window, cx),
             AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
             AppRequest::VaultUnlocked => {
+                self.idle_locked = false;
+                self.last_activity = Instant::now();
+                self.schedule_auto_lock(cx);
                 let fs: Vec<_> = self
                     .modals
                     .iter()
