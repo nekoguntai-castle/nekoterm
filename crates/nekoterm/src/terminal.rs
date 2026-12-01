@@ -3,7 +3,7 @@
 //! term lock briefly (to snapshot the visible grid, resize, scroll or change
 //! the selection); all byte parsing happens on the parser thread.
 
-use crate::session::{Connected, Session, SessionEnd, SessionEvent};
+use crate::session::{Connected, InbandMsg, Session, SessionEnd, SessionEvent};
 use crate::theme::Theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -62,6 +62,12 @@ impl Notifier {
     }
 }
 
+/// An in-band transfer event or collision question queued for the UI thread, in causal order.
+pub enum SharedInband {
+    Msg(InbandMsg),
+    Ask(nekoterm_core::inband::AskRequest),
+}
+
 /// State the parser thread shares with the UI.
 pub struct Shared {
     /// Change signal to the UI (see [`Notifier`]).
@@ -91,6 +97,10 @@ pub struct Shared {
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
+    /// In-band transfer events and collision questions waiting for the UI thread, in causal order.
+    pub inband_queue: Mutex<std::collections::VecDeque<SharedInband>>,
+    /// True once `Terminal` has dropped so late `on_ask` callbacks answer `Skip`.
+    inband_closed: AtomicBool,
     /// The active session log and which trouble notices have already been shown for it. Kept
     /// together under one mutex so `attach_log`/`detach_log` and `tell_log_trouble` are atomic.
     log: Mutex<Option<ActiveLog>>,
@@ -159,6 +169,8 @@ impl Shared {
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
+            inband_queue: Mutex::new(std::collections::VecDeque::new()),
+            inband_closed: AtomicBool::new(false),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
@@ -214,6 +226,11 @@ impl Shared {
         self.has_selection
             .store(term.selection.is_some(), Ordering::Relaxed);
         self.selection_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(wake: UnboundedSender<()>) -> Shared {
+        Shared::new(80, 24, wake)
     }
 
     /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
@@ -343,6 +360,39 @@ impl Shared {
         }
         self.stream_dirty.store(true, Ordering::SeqCst);
         self.notify.mark();
+    }
+
+    /// Queue a file-collision question from `DirSink::on_ask` and wake the UI.
+    pub fn push_inband_ask(&self, req: nekoterm_core::inband::AskRequest) {
+        if self.inband_closed.load(Ordering::SeqCst) {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+            return;
+        }
+        lock(&self.inband_queue).push_back(SharedInband::Ask(req));
+        if self.inband_closed.load(Ordering::SeqCst) {
+            self.skip_pending_inband_asks();
+            return;
+        }
+        self.notify.mark();
+    }
+
+    /// Answer any queued collision questions with `Skip` while preserving queued transfer events.
+    pub fn skip_pending_inband_asks(&self) {
+        let mut asks = Vec::new();
+        {
+            let mut q = lock(&self.inband_queue);
+            let mut kept = std::collections::VecDeque::with_capacity(q.len());
+            for item in q.drain(..) {
+                match item {
+                    SharedInband::Ask(req) => asks.push(req),
+                    msg @ SharedInband::Msg(_) => kept.push_back(msg),
+                }
+            }
+            *q = kept;
+        }
+        for req in asks {
+            req.answer(nekoterm_core::inband::AskAnswer::Skip);
+        }
     }
 }
 
@@ -692,6 +742,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.shared.inband_closed.store(true, Ordering::SeqCst);
+        self.shared.skip_pending_inband_asks();
         self.session.close();
     }
 }
@@ -817,6 +869,11 @@ fn take_event(
         SessionEvent::State(sc) => {
             lock(&shared.stream).apply(&sc);
             shared.stream_dirty.store(true, Ordering::SeqCst);
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::Inband(msg) => {
+            lock(&shared.inband_queue).push_back(SharedInband::Msg(msg));
             shared.notify.mark();
             0
         }

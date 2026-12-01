@@ -229,6 +229,8 @@ pub struct TermSettings {
     pub right_click: crate::term_menu::RightClick,
     /// What the terminal bell does (`ui.bell`).
     pub bell: BellMode,
+    /// Detect in-band file transfer signatures (`ui.inband_transfers`).
+    pub inband_transfers: bool,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -250,6 +252,7 @@ impl Default for TermSettings {
             copy_on_select: false,
             right_click: crate::term_menu::RightClick::Menu,
             bell: BellMode::Visual,
+            inband_transfers: true,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
@@ -737,7 +740,9 @@ pub struct TerminalView {
     lifecycle: ViewLifecycle,
     /// The find bar, while it is open (`find_ui`).
     find: Option<find_ui::FindBar>,
-    focus: FocusHandle,
+    /// In-band file transfer UI state (`inband_ui`).
+    pub(crate) inband: crate::inband_ui::InbandUi,
+    pub(crate) focus: FocusHandle,
     theme: Arc<Theme>,
     font: Font,
     font_size: f32,
@@ -745,7 +750,7 @@ pub struct TerminalView {
     zoom_delta: f32,
     zoom_pill: Option<String>,
     zoom_pill_task: Option<gpui::Task<()>>,
-    settings: TermSettings,
+    pub(crate) settings: TermSettings,
     metrics: Option<Metrics>,
     /// The area the grid is drawn in (window coordinates). Set by paint, and by
     /// the window for tabs that are not shown.
@@ -804,6 +809,7 @@ impl TerminalView {
             settings,
             lifecycle: ViewLifecycle::Empty,
             find: None,
+            inband: crate::inband_ui::InbandUi::default(),
             focus: cx.focus_handle(),
             theme,
             metrics: None,
@@ -1111,15 +1117,16 @@ impl TerminalView {
     }
 
     fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
+        let detect = self.settings.inband_transfers;
         match &self.local_launch {
             Some(l) => {
-                let c = LocalSession::spawn_spec((l.spec)(cols, rows))?;
+                let c = LocalSession::spawn_spec_with((l.spec)(cols, rows), detect)?;
                 if let Some(p) = &l.post_input {
                     c.session.write(p.as_bytes());
                 }
                 Ok(c)
             }
-            None => LocalSession::spawn(cols, rows),
+            None => LocalSession::spawn_with(cols, rows, detect),
         }
     }
 
@@ -1224,11 +1231,28 @@ impl TerminalView {
             settings.font != self.font || (new_effective - self.font_size).abs() > 0.001;
         let theme_changed = *theme != *self.theme;
         let emu_changed = settings.emu() != self.settings.emu();
+        let inband_changed = settings.inband_transfers != self.settings.inband_transfers;
         self.font = settings.font.clone();
         self.font_size = new_effective;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
         // how the *next* session of this view starts; the log of the running one is left alone.
         self.settings = settings.clone();
+        if inband_changed {
+            self.sync_inband_detection(settings.inband_transfers);
+            if !settings.inband_transfers
+                && let Some(id) = self.inband.state.decline_offer()
+            {
+                let had_field_focus = self.inband_field_has_focus(window, cx);
+                self.inband.path_entry = None;
+                self.inband.cancel_picker();
+                if had_field_focus {
+                    window.focus(&self.focus);
+                }
+                if let Some(ctl) = self.inband_control() {
+                    ctl.decline(id, false);
+                }
+            }
+        }
         if theme_changed {
             self.theme = theme.clone();
             if let Some(t) = self.lifecycle.terminal() {
@@ -1388,6 +1412,7 @@ impl TerminalView {
                     blink_restart: false,
                     blink_expired: false,
                 }));
+                self.sync_inband_detection(self.settings.inband_transfers);
                 if is_local {
                     self.check_shell_dir(cx);
                 }
@@ -1473,7 +1498,17 @@ impl TerminalView {
     fn on_wake(&mut self, cx: &mut Context<Self>) {
         self.hovered_link = None;
         use std::sync::atomic::Ordering::SeqCst;
-        let (title_changed, output, bell, bell_seq, shell_check, fresh_notices, exited, stream_dirty) = {
+        let (
+            title_changed,
+            output,
+            bell,
+            bell_seq,
+            shell_check,
+            fresh_notices,
+            inband_items,
+            exited,
+            stream_dirty,
+        ) = {
             let Some(s) = self.lifecycle.running_mut() else {
                 return;
             };
@@ -1506,6 +1541,13 @@ impl TerminalView {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            let inband_items: Vec<_> = t
+                .shared
+                .inband_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
             (
                 title_changed,
                 output,
@@ -1513,6 +1555,7 @@ impl TerminalView {
                 bell_seq,
                 shell_check,
                 fresh_notices,
+                inband_items,
                 exited,
                 stream_dirty,
             )
@@ -1563,12 +1606,19 @@ impl TerminalView {
         for n in fresh_notices {
             cx.emit(ViewEvent::Notice(n));
         }
+        for item in inband_items {
+            match item {
+                crate::terminal::SharedInband::Msg(msg) => self.handle_inband_msg(msg, cx),
+                crate::terminal::SharedInband::Ask(req) => self.handle_inband_ask(req, cx),
+            }
+        }
         if exited {
             // Transition Running -> Ended once: drops live timers, wake task, IME preedit, and
             // mouse-reporting state automatically while preserving the terminal buffer for copy.
             if let ViewLifecycle::Running(s) =
                 std::mem::replace(&mut self.lifecycle, ViewLifecycle::Empty)
             {
+                s.terminal.shared.skip_pending_inband_asks();
                 let end = s
                     .terminal
                     .shared
@@ -1584,6 +1634,7 @@ impl TerminalView {
                     scroll_acc: 0.0,
                     selecting: SelectGesture::default(),
                 }));
+                self.on_inband_session_ended(cx);
                 cx.emit(ViewEvent::Ended(end));
             }
         }
@@ -1639,10 +1690,19 @@ impl TerminalView {
     }
 
     /// Start the shell again in this tab (local tabs whose shell ended).
-    fn restart(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
         if !self.restartable {
             return;
         }
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.skip_pending_inband_asks();
+        }
+        if let Some(id) = self.inband.state.begin_cancel()
+            && let Some(ctl) = self.inband_control()
+        {
+            ctl.cancel(id);
+        }
+        self.inband.reset_for_restart();
         let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
         // tasks, selection/mouse/scroll/IME state) by construction.
@@ -1697,7 +1757,10 @@ impl TerminalView {
 
     /// Text the user committed (IME, dead keys): to the shell, like typing it.
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() || !self.session_live() || !crate::ui::focus::terminal_accepts_input(cx)
+        if text.is_empty()
+            || !self.session_live()
+            || self.inband_blocks_input()
+            || !crate::ui::focus::terminal_accepts_input(cx)
         {
             return;
         }
@@ -1800,7 +1863,7 @@ impl TerminalView {
     /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
     /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
     pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         match typed {
@@ -1819,7 +1882,7 @@ impl TerminalView {
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_input() {
             return false;
         }
         let Some(s) = self.lifecycle.running() else {
@@ -1833,7 +1896,7 @@ impl TerminalView {
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
     /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
     pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         self.paste_text(&quick_text_bytes(text), cx);
@@ -1848,8 +1911,39 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_input(cx) {
             return;
         }
-        // A key that bubbles up from the find field is the field's (or the bar's), never the shell's.
-        if self.find_has_focus(w, cx) {
+        // A key that bubbles up from the find field or an in-band path field belongs to that field.
+        if self.find_has_focus(w, cx) || self.inband_field_has_focus(w, cx) {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = Self::mods(ks);
+        let plain_esc =
+            ks.key == "escape" && !m.ctrl && !m.alt && !m.shift && !ks.modifiers.platform;
+        // While an in-band transfer or manual picker is active, terminal keyboard input is gated:
+        // Esc closes the picker or cancels the transfer so no keystroke can leak into the session.
+        if self.inband_blocks_input() {
+            if plain_esc {
+                match self.inband_phase() {
+                    crate::inband_ui::InbandPhase::ManualPicker(_) => {
+                        self.close_inband_picker(w, cx);
+                    }
+                    crate::inband_ui::InbandPhase::Transferring(_) => {
+                        self.cancel_inband(cx);
+                    }
+                    _ => {}
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if plain_esc
+            && matches!(
+                self.inband_phase(),
+                crate::inband_ui::InbandPhase::Offered(_)
+            )
+        {
+            self.decline_inband(cx);
+            cx.stop_propagation();
             return;
         }
         if let Some(s) = self.lifecycle.running_mut() {
@@ -1860,8 +1954,6 @@ impl TerminalView {
             }
             s.pacer.borrow_mut().on_input();
         }
-        let ks = &ev.keystroke;
-        let m = Self::mods(ks);
         if ks.modifiers.platform {
             return;
         }
@@ -2153,7 +2245,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if !self.session_live() {
+        if !self.session_live() || self.inband_blocks_input() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -2166,6 +2258,9 @@ impl TerminalView {
 
     /// Send one mouse report to the application. Returns whether anything was sent.
     fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
+        if self.inband_blocks_input() {
+            return false;
+        }
         let Some(l) = self.layout() else {
             return false;
         };
@@ -2221,7 +2316,9 @@ impl TerminalView {
                 }
             }
             Wheel::Arrows { app_cursor } => {
-                if let Some(s) = self.lifecycle.running() {
+                if !self.inband_blocks_input()
+                    && let Some(s) = self.lifecycle.running()
+                {
                     let seq = mouse::wheel_arrow(up, app_cursor);
                     for _ in 0..count {
                         s.terminal.session.write(seq);
@@ -2701,8 +2798,10 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = (!new_text.is_empty() && crate::ui::focus::terminal_accepts_input(cx))
-            .then(|| new_text.to_string());
+        let marked = (!new_text.is_empty()
+            && !self.inband_blocks_input()
+            && crate::ui::focus::terminal_accepts_input(cx))
+        .then(|| new_text.to_string());
         if let Some(s) = self.lifecycle.running_mut() {
             s.marked = marked;
         }
@@ -2865,7 +2964,23 @@ impl Render for TerminalView {
         if let Some(bar) = self.render_find_bar(window, cx) {
             root = root.child(bar);
         }
+        if let Some(ib) = self.render_inband_banner(&crate::ui::palette::current(cx), cx) {
+            root = root.child(ib);
+        }
         root.into_any_element()
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.skip_pending_inband_asks();
+        }
+        if let Some(id) = self.inband.state.begin_cancel()
+            && let Some(ctl) = self.inband_control()
+        {
+            ctl.cancel(id);
+        }
     }
 }
 

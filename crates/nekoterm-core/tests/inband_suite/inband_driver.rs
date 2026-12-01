@@ -494,3 +494,28 @@ async fn mismatched_accept_fails_once_and_tells_the_remote_to_stop() {
             .any(|w| w == [24u8; 8])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detect_on_false_passes_zrqinit_through_with_zero_offers() {
+    let (session, tx, rx, _wrx) = fake_session();
+    let mut ib = attach(
+        session,
+        rx,
+        InbandOptions {
+            detect_on: false,
+            ..InbandOptions::default()
+        },
+    );
+    let sig = Bytes::from_static(b"**\x18B00000000000000\r\x8a\x11");
+    tx.send(SessionEvent::Data(sig.clone())).await.unwrap();
+    drop(tx);
+    let s = collect(&mut ib, 5, |s| s.end.is_some()).await;
+    assert!(
+        !s.tx_events
+            .iter()
+            .any(|e| matches!(e, TransferEvent::Offered(_))),
+        "expected zero Offered events, got {:?}",
+        s.tx_events
+    );
+    assert_eq!(s.text, sig.as_ref());
+}

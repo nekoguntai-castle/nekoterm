@@ -44,6 +44,7 @@ mod forwards_ui;
 mod history;
 mod host_question;
 mod import_export;
+mod inband_ui;
 mod keys;
 mod left_panel;
 mod mark_cache;

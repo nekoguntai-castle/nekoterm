@@ -1629,6 +1629,7 @@ impl SshView {
         let title = self.start.label.clone();
         let post_login = self.start.post_login.clone();
         let files_mode = self.files_mode;
+        let detect_inband = self.settings.inband_transfers;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         self.msg_tx = Some(tx.clone());
         let inner: Arc<dyn Prompter> = Arc::new(GuiPrompter { tx: tx.clone() });
@@ -1714,7 +1715,7 @@ impl SshView {
                         spawn_x11_pump(Arc::downgrade(&conn), events, tx.clone());
                     }
                 }
-                let c = ssh_session::open(&conn, cols, rows).await?;
+                let c = ssh_session::open_with(&conn, cols, rows, detect_inband).await?;
                 if let Some(p) = &post_login {
                     c.session.write(p.as_bytes());
                 }

@@ -165,18 +165,30 @@ impl Pane {
         }
     }
     /// The pane's session is live and the keyboard reaches its program: not ended, not
-    /// connecting, and no prompt of the app (password, passphrase, host key, keyboard-interactive,
-    /// telnet login automation) is showing. Only such a pane can receive broadcast typing.
+    /// connecting, not showing an in-band transfer/offer/picker banner, and no prompt of the app
+    /// (password, passphrase, host key, keyboard-interactive, telnet login automation) is showing.
+    /// Only such a pane can receive broadcast typing or quick commands.
     fn at_terminal(&self, cx: &gpui::App) -> bool {
         match self {
-            Pane::Local(v) => v.read(cx).session_live(),
+            Pane::Local(v) => {
+                let tv = v.read(cx);
+                tv.session_live() && !tv.inband_blocks_batch()
+            }
             Pane::Ssh(v) => {
                 let s = v.read(cx);
-                !s.has_prompt() && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
+                !s.has_prompt()
+                    && s.terminal_view().is_some_and(|t| {
+                        let tv = t.read(cx);
+                        tv.session_live() && !tv.inband_blocks_batch()
+                    })
             }
             Pane::Stream(v) => {
                 let s = v.read(cx);
-                s.at_terminal(cx) && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
+                s.at_terminal(cx)
+                    && s.terminal_view().is_some_and(|t| {
+                        let tv = t.read(cx);
+                        tv.session_live() && !tv.inband_blocks_batch()
+                    })
             }
             Pane::Notice(_) => false,
         }
@@ -1041,6 +1053,7 @@ fn prefetch_usable(s: &AppSettings) -> bool {
         .as_deref()
         .is_none_or(|x| x.trim().is_empty())
         && s.default_shell_args.is_empty()
+        && crate::inband_ui::enabled(s)
 }
 
 /// The prefetched value if it is usable; otherwise it is dropped here and there is none.
@@ -3789,19 +3802,53 @@ impl Root {
         }
     }
 
-    /// What closing `panes` does to unfinished transfers of their file browsers, and to the partly
-    /// copied files of failed ones, as sentences (None when there is nothing to say).
+    /// What closing `panes` does to unfinished transfers of their file browsers or in-band
+    /// sessions, and to the partly copied files of failed ones, as sentences (None when there is
+    /// nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
         let all = panes.iter().filter_map(|id| {
             self.files_of_id(*id, cx)
                 .map(|f| f.read(cx).close_decision())
         });
-        match board::CloseDecision::merge(all) {
+        let sftp_note = match board::CloseDecision::merge(all) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
+        };
+        let inband_count = count_active_inband_transfers(&self.ws, panes, cx);
+        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(inband_count);
+        match (sftp_note, inband_note) {
+            (Some(s), Some(i)) => Some(format!("{s} {i}")),
+            (Some(s), None) => Some(s),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
         }
     }
+}
 
+fn count_active_inband_transfers(
+    ws: &Workspace<PaneState>,
+    panes: &[PaneId],
+    cx: &gpui::App,
+) -> usize {
+    panes
+        .iter()
+        .filter(|id| {
+            ws.pane(**id)
+                .and_then(|p| p.view.terminal(cx))
+                .is_some_and(|t| t.read(cx).has_active_inband_transfer())
+        })
+        .count()
+}
+
+fn cancel_panes_inband(ws: &Workspace<PaneState>, ids: &[PaneId], cx: &mut gpui::App) {
+    for id in ids {
+        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+            tv.update(cx, |tv, cx| tv.cancel_inband(cx));
+        }
+    }
+}
+
+impl Root {
     /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
@@ -3860,6 +3907,7 @@ impl Root {
         self.quitting = true;
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
+        cancel_panes_inband(&self.ws, &ids, cx);
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
@@ -5225,6 +5273,12 @@ impl Root {
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
             Action::ShowAbout => self.open_dialog(DialogKind::About, window, cx),
+            Action::InbandSendFile => {
+                self.open_inband_picker(nekoterm_core::inband::Direction::Upload, cx)
+            }
+            Action::InbandReceiveFile => {
+                self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -5313,6 +5367,25 @@ impl Root {
                     }
                 }
             }
+        }
+    }
+
+    fn open_inband_picker(
+        &mut self,
+        direction: nekoterm_core::inband::Direction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.active_view(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no live terminal session in this pane.".into(),
+                cx,
+            );
+            return;
+        };
+        let res = v.update(cx, |tv, cx| tv.open_inband_picker(direction, cx));
+        if let Err(msg) = res {
+            self.toast(ToastLevel::Info, msg.into(), cx);
         }
     }
 
@@ -8472,6 +8545,9 @@ mod tests {
         s.default_shell = None;
         s.default_shell_args = vec!["-l".into()];
         assert!(!prefetch_usable(&s));
+        let mut s = AppSettings::default();
+        crate::inband_ui::set_enabled(&mut s, false);
+        assert!(!prefetch_usable(&s));
     }
 
     #[test]
@@ -9272,5 +9348,262 @@ mod port_forwards_modal_tests {
             );
             assert!(!r.has_port_forwards_modal());
         });
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod inband_root_tests {
+    use super::*;
+    use crate::inband_ui::InbandPaneState;
+    use crate::session::InbandMsg;
+    use crate::view::TermSettings;
+    use bytes::Bytes;
+    use gpui::TestAppContext;
+    use nekoterm_core::inband::{
+        DEFAULT_ASK_TIMEOUT, DirSink, Direction, FileMeta, FileSink, Offer, OfferSource, Protocol,
+        Role, SinkOpen, TransferEvent,
+    };
+    use nekoterm_core::stream::{
+        BoxFuture, ByteSession, SessionEvent as CoreEvent, SessionKind, SessionState,
+    };
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    struct MockByte {
+        written: Mutex<Vec<u8>>,
+        state: Mutex<SessionState>,
+    }
+
+    impl MockByte {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                written: Mutex::new(Vec::new()),
+                state: Mutex::new(SessionState::Running),
+            })
+        }
+        fn written_snapshot(&self) -> Vec<u8> {
+            self.written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    struct WrapByte(Arc<MockByte>);
+
+    impl ByteSession for WrapByte {
+        fn kind(&self) -> SessionKind {
+            SessionKind::Pty
+        }
+        fn state(&self) -> SessionState {
+            self.0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+        fn try_write(&self, data: Bytes) -> bool {
+            self.0
+                .written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(&data);
+            true
+        }
+        fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+            self.try_write(data);
+            Box::pin(async { true })
+        }
+        fn write_blocking(&self, data: Bytes) -> bool {
+            self.try_write(data)
+        }
+        fn resize(&self, _c: u16, _r: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) {
+            *self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                SessionState::Ended(nekoterm_core::stream::SessionEnd::ClosedLocally);
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn make_pane(
+        app: &mut gpui::App,
+    ) -> (
+        Entity<TerminalView>,
+        Arc<MockByte>,
+        tokio::sync::mpsc::Sender<CoreEvent>,
+    ) {
+        let byte = MockByte::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let connected = crate::streams::adapter::connected(
+            Box::new(WrapByte(byte.clone())),
+            rx,
+            crate::streams::adapter::Flavour::Local,
+        )
+        .expect("connected");
+        let tv = app.new(|cx| {
+            TerminalView::from_connected_with(
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                "root-inband".into(),
+                connected,
+                None,
+                80,
+                24,
+                cx,
+            )
+        });
+        (tv, byte, tx)
+    }
+
+    #[gpui::test]
+    fn transfers_note_singular_plural_at_terminal_and_quit_cancels_inband(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("dup.txt"), b"old").expect("write");
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        let mut sink = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh = std::thread::spawn(move || {
+            let meta = FileMeta::file("dup.txt", Some(4));
+            sink.open(&meta).expect("open")
+        });
+        let req = ask_rx.recv().expect("ask request");
+
+        let (p1, p2) = (PaneId::alloc(), PaneId::alloc());
+        let (tv1, b1, _tx1, tv2, b2, _tx2) = cx.update(|app| {
+            let (tv1, b1, tx1) = make_pane(app);
+            let (tv2, b2, tx2) = make_pane(app);
+            (tv1, b1, tx1, tv2, b2, tx2)
+        });
+
+        // Use add_window_view to obtain real Subscription values for PaneState.
+        let (sub1, sub2) = {
+            let t1 = tv1.clone();
+            let t2 = tv2.clone();
+            let (_, vcx) = cx.add_window_view(|_w, _cx| gpui::Empty);
+            vcx.update(|_w, app| (app.observe(&t1, |_, _| {}), app.observe(&t2, |_, _| {})))
+        };
+
+        cx.update(|app| {
+            let pane_state = |tv: Entity<TerminalView>, sub: gpui::Subscription| PaneState {
+                view: Pane::Local(tv),
+                title: "t".into(),
+                osc: String::new(),
+                bookmark_id: None,
+                fingerprint: None,
+                layers: Layers::default(),
+                log: LogMeta::default(),
+                private: false,
+                quick_text: None,
+                open_label: "t".into(),
+                activity: Default::default(),
+                _sub: sub,
+            };
+            let mut ws: Workspace<PaneState> = Workspace::default();
+            ws.push_tab(1, "t1".into(), p1, pane_state(tv1.clone(), sub1));
+            ws.push_tab(2, "t2".into(), p2, pane_state(tv2.clone(), sub2));
+            let ids = [p1, p2];
+
+            // Idle: at_terminal is true, count is 0.
+            assert!(ws.pane(p1).expect("p1").view.at_terminal(app));
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 0);
+            assert_eq!(InbandPaneState::close_warning_for_count(0), None);
+
+            // Offered excludes pane from broadcast/quick commands.
+            tv1.update(app, |tv, cx| {
+                tv.handle_inband_msg(
+                    InbandMsg::Transfer {
+                        id: 1,
+                        event: TransferEvent::Offered(Offer {
+                            direction: Direction::Download,
+                            protocol: Protocol::Zmodem,
+                            files: vec![],
+                            source: OfferSource::Detected,
+                        }),
+                    },
+                    cx,
+                );
+            });
+            assert!(!ws.pane(p1).expect("p1").view.at_terminal(app));
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 0);
+
+            // ManualPicker also excludes pane from broadcast/quick commands.
+            tv1.update(app, |tv, cx| tv.decline_inband(cx));
+            tv1.update(app, |tv, cx| {
+                tv.open_inband_picker(Direction::Download, cx)
+                    .expect("picker");
+            });
+            assert!(!ws.pane(p1).expect("p1").view.at_terminal(app));
+
+            // Start active transfers on both panes -> singular then plural wording.
+            tv1.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl1");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start1");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    Some(dir.path().to_path_buf()),
+                );
+                tv.terminal().expect("term1").shared.push_inband_ask(req);
+                cx.notify();
+            });
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 1);
+            assert_eq!(
+                InbandPaneState::close_warning_for_count(1).as_deref(),
+                Some("An in-band file transfer is still running. Closing cancels it.")
+            );
+
+            tv2.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl2");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start2");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    Some(dir.path().to_path_buf()),
+                );
+                cx.notify();
+            });
+            assert_eq!(count_active_inband_transfers(&ws, &ids, app), 2);
+            assert_eq!(
+                InbandPaneState::close_warning_for_count(2).as_deref(),
+                Some("2 in-band file transfers are still running. Closing cancels them.")
+            );
+
+            // Quit cancellation cancels both transfers and drains queued Ask with Skip.
+            cancel_panes_inband(&ws, &ids, app);
+        });
+
+        assert_eq!(jh.join().expect("sink thread"), SinkOpen::Skip);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !(b1.written_snapshot().contains(&0x18) && b2.written_snapshot().contains(&0x18)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected CAN abort bytes on both panes"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

@@ -108,12 +108,13 @@ pub struct FindBar {
 }
 
 impl TerminalView {
-    /// Every focus handle of this view: the terminal, and the find field while the bar is open.
+    /// Every focus handle of this view: the terminal, the find field, and any in-band path field.
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.focus.clone()];
         if let Some(f) = &self.find {
             v.push(f.field.focus_handle(cx));
         }
+        v.extend(self.inband_handles(cx));
         v
     }
 

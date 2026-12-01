@@ -9,8 +9,11 @@
 //! so that typing and the login automation share one order.
 
 use super::echo::LocalEcho;
-use crate::session::{Connected, EventSource, Session, SessionEnd, SessionEvent, signal_name};
+use crate::session::{
+    Connected, EventSource, InbandMsg, Session, SessionEnd, SessionEvent, signal_name,
+};
 use bytes::Bytes;
+use nekoterm_core::inband::{InbandControl, InbandEvent, InbandOptions};
 use nekoterm_core::stream::{self, ByteSession, SessionState, Signal, StateChange, TryWriteError};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +48,7 @@ pub enum Flavour {
 struct Adapter {
     byte: Arc<dyn ByteSession>,
     path: Path,
+    inband: Option<InbandControl>,
 }
 
 /// Reduced stack size (256 KiB) for the lazy `session-input` forwarding worker thread.
@@ -244,6 +248,10 @@ impl Session for Adapter {
         let p = self.byte.downcast_ref::<stream::PtySession>()?.inner();
         (!p.state().is_final()).then(|| p.pid())
     }
+
+    fn inband(&self) -> Option<InbandControl> {
+        self.inband.clone()
+    }
 }
 
 impl Drop for Adapter {
@@ -256,10 +264,19 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+enum EventsRx {
+    #[cfg(test)]
+    Raw(Receiver<stream::SessionEvent>),
+    Inband {
+        rx: Receiver<InbandEvent>,
+        _task: tokio::task::JoinHandle<()>,
+    },
+}
+
 /// The session's events, plus what the app itself adds to the stream (local echo, notices about
 /// refused input), in the order they happen.
 struct Events {
-    rx: Receiver<stream::SessionEvent>,
+    rx: EventsRx,
     flavour: Flavour,
     local_rx: UnboundedReceiver<SessionEvent>,
     local_open: bool,
@@ -304,6 +321,19 @@ impl Events {
         }
         map_event(self.flavour, e)
     }
+
+    fn take_inband(&mut self, ev: InbandEvent) -> SessionEvent {
+        match ev {
+            InbandEvent::Session(e) => self.take(e),
+            InbandEvent::Transfer { id, event } => {
+                SessionEvent::Inband(InbandMsg::Transfer { id, event })
+            }
+            InbandEvent::ControlIgnored(ignored) => {
+                SessionEvent::Inband(InbandMsg::ControlIgnored(ignored))
+            }
+            _ => SessionEvent::Notice(String::new()),
+        }
+    }
 }
 
 impl EventSource for Events {
@@ -325,10 +355,18 @@ impl EventSource for Events {
         };
         let mut cx = Context::from_waker(waker);
         loop {
-            match self.rx.poll_recv(&mut cx) {
-                Poll::Ready(Some(e)) => return Some(self.take(e)),
-                Poll::Ready(None) => return None,
-                Poll::Pending => {}
+            match &mut self.rx {
+                #[cfg(test)]
+                EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
+                    Poll::Ready(Some(e)) => return Some(self.take(e)),
+                    Poll::Ready(None) => return None,
+                    Poll::Pending => {}
+                },
+                EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
+                    Poll::Ready(Some(e)) => return Some(self.take_inband(e)),
+                    Poll::Ready(None) => return None,
+                    Poll::Pending => {}
+                },
             }
             if self.local_open {
                 match self.local_rx.poll_recv(&mut cx) {
@@ -345,8 +383,18 @@ impl EventSource for Events {
         if let Some(e) = self.pending.pop_front() {
             return Some(e);
         }
-        if let Ok(e) = self.rx.try_recv() {
-            return Some(self.take(e));
+        match &mut self.rx {
+            #[cfg(test)]
+            EventsRx::Raw(rx) => {
+                if let Ok(e) = rx.try_recv() {
+                    return Some(self.take(e));
+                }
+            }
+            EventsRx::Inband { rx, .. } => {
+                if let Ok(e) = rx.try_recv() {
+                    return Some(self.take_inband(e));
+                }
+            }
         }
         self.local_rx.try_recv().ok()
     }
@@ -386,8 +434,72 @@ pub fn map_end(f: Flavour, e: stream::SessionEnd) -> SessionEnd {
     }
 }
 
-/// Wrap a unified session for the terminal view.
+fn build_path(
+    flavour: Flavour,
+    local: UnboundedSender<SessionEvent>,
+    told: Arc<Told>,
+    echo: Option<Arc<Mutex<LocalEcho>>>,
+) -> Path {
+    match flavour {
+        Flavour::Telnet | Flavour::Serial => Path::Direct(Direct { echo, local, told }),
+        Flavour::Local | Flavour::Ssh => Path::Queued(LazyInput::new()),
+    }
+}
+
+/// Wrap a unified session for the terminal view, with the in-band file transfer driver attached.
+#[cfg(test)]
 pub fn connected(
+    byte: Box<dyn ByteSession>,
+    rx: Receiver<stream::SessionEvent>,
+    flavour: Flavour,
+) -> Result<Connected, String> {
+    connected_with_detect(byte, rx, flavour, true)
+}
+
+/// Like [`connected`], choosing whether automatic in-band signature detection starts enabled.
+pub fn connected_with_detect(
+    byte: Box<dyn ByteSession>,
+    rx: Receiver<stream::SessionEvent>,
+    flavour: Flavour,
+    detect_on: bool,
+) -> Result<Connected, String> {
+    let byte: Arc<dyn ByteSession> = Arc::from(byte);
+    let rt = nekoterm_core::ssh::runtime::handle()
+        .map_err(|e| format!("could not start in-band transfer runtime: {e}"))?;
+    let (local, local_rx) = unbounded_channel::<SessionEvent>();
+    let told = Arc::new(Told::default());
+    let echo = (flavour == Flavour::Telnet).then(|| Arc::new(Mutex::new(LocalEcho::default())));
+    let path = build_path(flavour, local, told.clone(), echo.clone());
+    let opts = InbandOptions {
+        detect_on,
+        ..InbandOptions::default()
+    };
+    let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), rx, opts);
+    Ok(Connected {
+        session: Arc::new(Adapter {
+            byte,
+            path,
+            inband: Some(ib.control),
+        }),
+        events: Box::new(Events {
+            rx: EventsRx::Inband {
+                rx: ib.events,
+                _task: ib.task,
+            },
+            flavour,
+            local_rx,
+            local_open: true,
+            pending: VecDeque::new(),
+            echo,
+            told,
+            waker: None,
+        }),
+    })
+}
+
+/// Direct adapter without the async in-band driver task, for synchronous input-path unit tests.
+#[cfg(test)]
+fn connected_raw(
     byte: Box<dyn ByteSession>,
     rx: Receiver<stream::SessionEvent>,
     flavour: Flavour,
@@ -396,18 +508,15 @@ pub fn connected(
     let (local, local_rx) = unbounded_channel::<SessionEvent>();
     let told = Arc::new(Told::default());
     let echo = (flavour == Flavour::Telnet).then(|| Arc::new(Mutex::new(LocalEcho::default())));
-    let path = match flavour {
-        Flavour::Telnet | Flavour::Serial => Path::Direct(Direct {
-            echo: echo.clone(),
-            local,
-            told: told.clone(),
-        }),
-        Flavour::Local | Flavour::Ssh => Path::Queued(LazyInput::new()),
-    };
+    let path = build_path(flavour, local, told.clone(), echo.clone());
     Ok(Connected {
-        session: Arc::new(Adapter { byte, path }),
+        session: Arc::new(Adapter {
+            byte,
+            path,
+            inband: None,
+        }),
         events: Box::new(Events {
-            rx,
+            rx: EventsRx::Raw(rx),
             flavour,
             local_rx,
             local_open: true,
@@ -565,7 +674,7 @@ mod input_path_tests {
             accept: AtomicBool::new(true),
         });
         let (core, rx) = tokio::sync::mpsc::channel(16);
-        let c = connected(Box::new(Fake(inner.clone())), rx, flavour).expect("adapter");
+        let c = connected_raw(Box::new(Fake(inner.clone())), rx, flavour).expect("adapter");
         Rig { inner, c, core }
     }
 
@@ -774,7 +883,7 @@ mod input_path_tests {
         let (core, rx) = tokio::sync::mpsc::channel(8);
         let (_local, local_rx) = unbounded_channel::<SessionEvent>();
         let mut events = Events {
-            rx,
+            rx: EventsRx::Raw(rx),
             flavour: Flavour::Local,
             local_rx,
             local_open: true,
@@ -1028,5 +1137,139 @@ mod input_path_tests {
         assert!(!r2.c.session.typed(b"refused"));
         assert!(!r2.c.session.typed(b"still-closed"));
         assert!(r2.got().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inband_tests {
+    use super::*;
+    use nekoterm_core::inband::{Direction, Protocol, TransferEvent};
+    use nekoterm_core::stream::{BoxFuture, SessionKind};
+    use std::any::Any;
+
+    struct MockByte {
+        written: Mutex<Vec<u8>>,
+        state: Mutex<SessionState>,
+    }
+
+    impl ByteSession for MockByte {
+        fn kind(&self) -> SessionKind {
+            SessionKind::Pty
+        }
+        fn state(&self) -> SessionState {
+            lock(&self.state).clone()
+        }
+        fn try_write(&self, data: Bytes) -> bool {
+            lock(&self.written).extend_from_slice(&data);
+            true
+        }
+        fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+            self.try_write(data);
+            Box::pin(async { true })
+        }
+        fn write_blocking(&self, data: Bytes) -> bool {
+            self.try_write(data)
+        }
+        fn resize(&self, _c: u16, _r: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) {
+            *lock(&self.state) = SessionState::Ended(stream::SessionEnd::ClosedLocally);
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn connected_attaches_inband_driver_offers_signature_and_restores_on_decline() {
+        let byte = Arc::new(MockByte {
+            written: Mutex::new(Vec::new()),
+            state: Mutex::new(SessionState::Running),
+        });
+        struct Wrap(Arc<MockByte>);
+        impl ByteSession for Wrap {
+            fn kind(&self) -> SessionKind {
+                self.0.kind()
+            }
+            fn state(&self) -> SessionState {
+                self.0.state()
+            }
+            fn try_write(&self, data: Bytes) -> bool {
+                self.0.try_write(data)
+            }
+            fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+                self.0.write(data)
+            }
+            fn write_blocking(&self, data: Bytes) -> bool {
+                self.0.write_blocking(data)
+            }
+            fn resize(&self, c: u16, r: u16) -> std::io::Result<()> {
+                self.0.resize(c, r)
+            }
+            fn close(&self) {
+                self.0.close()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let mut c = connected(Box::new(Wrap(byte.clone())), rx, Flavour::Local).expect("connected");
+        assert!(c.session.inband().is_some(), "inband control attached");
+
+        // Normal text passes through untouched.
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(b"hello\n")))
+            .expect("send");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"hello\n")))
+        );
+
+        // ZMODEM ZRQINIT signature raises an Offer without writing anything to the pipe.
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"rz\r**\x18B00000000000000\r\n",
+        )))
+        .expect("send sig");
+        let mut offer_id = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match c.events.recv() {
+                Some(SessionEvent::Inband(InbandMsg::Transfer {
+                    id,
+                    event: TransferEvent::Offered(o),
+                })) => {
+                    assert_eq!(o.direction, Direction::Download);
+                    assert_eq!(o.protocol, Protocol::Zmodem);
+                    offer_id = Some(id);
+                    break;
+                }
+                Some(SessionEvent::Output(_)) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        let id = offer_id.expect("offer received");
+        assert!(
+            lock(&byte.written).is_empty(),
+            "nothing written before accept/decline"
+        );
+
+        // Declining without aborting releases held bytes cleanly; declining with abort sends CAN.
+        c.session.inband().expect("ctl").decline(id, false);
+        let mut saw_cancelled = false;
+        let mut restored = Vec::new();
+        while Instant::now() < deadline && (!saw_cancelled || restored.is_empty()) {
+            match c.events.recv() {
+                Some(SessionEvent::Inband(InbandMsg::Transfer {
+                    id: eid,
+                    event: TransferEvent::Cancelled { by_user: true },
+                })) if eid == id => saw_cancelled = true,
+                Some(SessionEvent::Output(b)) => restored.extend_from_slice(&b),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_cancelled);
+        assert!(!restored.is_empty(), "held bytes released after decline");
+        drop(tx);
     }
 }

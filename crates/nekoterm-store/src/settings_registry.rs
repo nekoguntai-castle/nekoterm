@@ -1050,6 +1050,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["paste", "confirm", "multi-line", "lines", "clipboard", "ask", "warning"]),
     row(
+        "ui.inband_transfers",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
+        "Detect ZMODEM and trzsz transfer offers in terminal output and prompt before receiving or sending files. Absent means on",
+    )
+    .keywords(&["zmodem", "xmodem", "ymodem", "trzsz", "rz", "sz", "transfer", "file"]),
+    row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
