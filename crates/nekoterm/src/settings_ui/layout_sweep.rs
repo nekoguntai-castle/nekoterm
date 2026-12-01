@@ -334,6 +334,28 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
         }
         found.extend(r.found);
     }
+    // Quick commands editor (Name, Text, Enter, Description, Folder, Scope) must also fit cleanly
+    // at both normal and smallest window sizes.
+    {
+        let at = format!("QuickCommands (Editor) at {}x{}", win.0, win.1);
+        let r = sweep_page(
+            cx,
+            SettingsSection::QuickCommands,
+            win,
+            line,
+            Some(show_quick_editor),
+        );
+        problems.extend(r.problems);
+        if r.rows < 6 {
+            problems.push(format!(
+                "{at}: measured {} form rows, at least 6 expected",
+                r.rows
+            ));
+        }
+        for id in &r.wrapped {
+            problems.push(format!("{at}: segmented control {id:?} wraps"));
+        }
+    }
     // Every setting of the registry that has a page is drawn as a row on it.
     for info in registry::all() {
         // The key bindings map is edited as one row per action on its own page, not as a row.
@@ -355,6 +377,14 @@ fn show_every_look_control(d: &mut SettingsDialog) {
     );
     d.s.extra
         .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
+}
+
+fn show_quick_editor(d: &mut SettingsDialog) {
+    d.quick.editing = Some(quick_commands::Editing {
+        id: None,
+        enter: false,
+        err: None,
+    });
 }
 
 #[gpui::test]

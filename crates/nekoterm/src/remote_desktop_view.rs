@@ -1184,6 +1184,7 @@ impl RemoteDesktopView {
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Click::Act(a) => self.run_banner_action(a, None, window, cx),
+            Click::CancelAutoReconnect => {}
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
         }
@@ -1200,6 +1201,7 @@ impl RemoteDesktopView {
             reconnect_to,
             pending: self.reconnecting(),
             wait,
+            auto_reconnect: None,
             form: self.edit.as_ref(),
             hint,
         })

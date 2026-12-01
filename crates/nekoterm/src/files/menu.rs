@@ -24,7 +24,9 @@ pub struct MenuRequest {
 pub enum Choice {
     /// A folder: go into it.
     Open,
+    Edit,
     Download,
+    Permissions,
     Rename,
     Delete,
     CopyPath,
@@ -35,7 +37,9 @@ impl Choice {
     pub fn id(self) -> &'static str {
         match self {
             Choice::Open => "open",
+            Choice::Edit => "edit",
             Choice::Download => "download",
+            Choice::Permissions => "permissions",
             Choice::Rename => "rename",
             Choice::Delete => "delete",
             Choice::CopyPath => "copy",
@@ -46,7 +50,9 @@ impl Choice {
     pub fn parse(id: &str) -> Option<Choice> {
         [
             Choice::Open,
+            Choice::Edit,
             Choice::Download,
+            Choice::Permissions,
             Choice::Rename,
             Choice::Delete,
             Choice::CopyPath,
@@ -59,14 +65,30 @@ impl Choice {
 
 /// The entries of the remote browser's row menu. `picked` is how many rows are selected (the
 /// row clicked included), `kind` what the clicked row is, `connected` whether the server is
-/// reachable (only Copy path works offline).
-pub fn remote_items(kind: FileType, picked: usize, connected: bool) -> Vec<MenuItem> {
+/// reachable (only Copy path and Properties work offline), `allow_edit` whether local editing is
+/// permitted (disabled in Private tabs).
+pub fn remote_items(
+    kind: FileType,
+    picked: usize,
+    connected: bool,
+    allow_edit: bool,
+) -> Vec<MenuItem> {
     let one = picked == 1;
     let mut v = Vec::new();
     if one && kind == FileType::Dir {
         v.push(MenuItem::new(Choice::Open.id(), "Open").enabled(connected));
     }
+    if one && kind == FileType::File {
+        v.push(
+            MenuItem::new(Choice::Edit.id(), "Edit in local editor")
+                .enabled(connected && allow_edit),
+        );
+    }
     v.push(MenuItem::new(Choice::Download.id(), "Download...").enabled(connected));
+    v.push(
+        MenuItem::new(Choice::Permissions.id(), "Permissions...")
+            .enabled(connected && one && matches!(kind, FileType::File | FileType::Dir)),
+    );
     v.push(
         MenuItem::new(Choice::Rename.id(), "Rename")
             .shortcut("F2")
@@ -84,31 +106,61 @@ pub fn remote_items(kind: FileType, picked: usize, connected: bool) -> Vec<MenuI
     v
 }
 
-/// The entries of the local browser's row menu (nothing there renames or deletes: the local side
-/// only looks and drags).
-pub fn local_items(kind: FileType, picked: usize) -> Vec<MenuItem> {
+/// The entries of the local browser's row menu. `writable` is false at the Windows drives list.
+pub fn local_items(kind: FileType, picked: usize, writable: bool) -> Vec<MenuItem> {
     let one = picked == 1;
     let mut v = Vec::new();
     if one && kind == FileType::Dir {
         v.push(MenuItem::new(Choice::Open.id(), "Open"));
     }
-    v.push(MenuItem::new(Choice::CopyPath.id(), "Copy path"));
     v.push(
-        MenuItem::new(Choice::Properties.id(), "Properties")
-            .enabled(one)
-            .separator(),
+        MenuItem::new(Choice::Rename.id(), "Rename")
+            .shortcut("F2")
+            .enabled(writable && one),
     );
+    v.push(
+        MenuItem::new(Choice::Delete.id(), "Delete...")
+            .shortcut("Delete")
+            .enabled(writable)
+            .danger(),
+    );
+    v.push(MenuItem::new(Choice::CopyPath.id(), "Copy path").separator());
+    v.push(MenuItem::new(Choice::Properties.id(), "Properties").enabled(one));
     v
 }
 
 /// The lines of the Properties dialog for one entry whose full path is `path_text` (already
 /// drawn through the escaping): label and text.
 pub fn properties(e: &FileEntry, path_text: &str) -> Vec<(String, String)> {
+    properties_with_target(e, path_text, None)
+}
+
+/// Like [`properties`], with an optional symlink target (`Ok(raw_bytes)` or `Err(())` when
+/// `readlink` failed) to display on symlinks.
+pub fn properties_with_target(
+    e: &FileEntry,
+    path_text: &str,
+    symlink_target: Option<Result<&[u8], ()>>,
+) -> Vec<(String, String)> {
     let mut v = vec![
         ("Name".to_string(), safe_text(&e.raw)),
         ("Path".to_string(), path_text.to_string()),
         ("Type".to_string(), kind_label(e.kind).to_string()),
     ];
+    let mut target_altered = false;
+    if e.kind == FileType::Symlink
+        && let Some(res) = symlink_target
+    {
+        let text = match res {
+            Ok(raw) => {
+                let s = super::model::safe_name(raw);
+                target_altered = s.altered;
+                s.text
+            }
+            Err(()) => "Could not read target".to_string(),
+        };
+        v.push(("Target".to_string(), text));
+    }
     if e.kind != FileType::Dir {
         v.push((
             "Size".to_string(),
@@ -119,7 +171,7 @@ pub fn properties(e: &FileEntry, path_text: &str) -> Vec<(String, String)> {
     if e.mode.is_some() {
         v.push(("Mode".to_string(), format_mode(e.kind, e.mode)));
     }
-    if e.altered {
+    if e.altered || target_altered {
         v.push((
             "Note".to_string(),
             "The name has unusual characters; they are drawn as visible marks.".to_string(),
@@ -151,23 +203,49 @@ mod tests {
     }
 
     #[test]
-    fn one_file_gets_download_rename_delete_copy_and_properties() {
-        let v = remote_items(FileType::File, 1, true);
-        assert_eq!(ids(&v), ["download", "rename", "delete", "copy", "props"]);
+    fn one_file_gets_edit_download_permissions_rename_delete_copy_and_properties() {
+        let v = remote_items(FileType::File, 1, true, true);
+        assert_eq!(
+            ids(&v),
+            [
+                "edit",
+                "download",
+                "permissions",
+                "rename",
+                "delete",
+                "copy",
+                "props"
+            ]
+        );
         assert!(v.iter().all(|i| i.enabled));
+
+        let priv_v = remote_items(FileType::File, 1, true, false);
+        assert!(!enabled(&priv_v, "edit"));
     }
 
     #[test]
-    fn a_folder_also_gets_open() {
-        let v = remote_items(FileType::Dir, 1, true);
+    fn a_folder_gets_open_and_permissions_without_edit() {
+        let v = remote_items(FileType::Dir, 1, true, true);
         assert_eq!(ids(&v)[0], "open");
-        assert_eq!(v.len(), 6);
+        assert!(!ids(&v).contains(&"edit"));
+        assert!(enabled(&v, "permissions"));
+        assert_eq!(v.len(), 7);
     }
 
     #[test]
-    fn several_rows_cannot_be_renamed_or_inspected_and_do_not_offer_open() {
-        let v = remote_items(FileType::Dir, 3, true);
+    fn a_symlink_does_not_offer_edit_and_disables_permissions() {
+        let v = remote_items(FileType::Symlink, 1, true, true);
+        assert!(!ids(&v).contains(&"edit"));
+        assert!(!enabled(&v, "permissions"));
+        assert!(enabled(&v, "download") && enabled(&v, "rename") && enabled(&v, "delete"));
+    }
+
+    #[test]
+    fn several_rows_cannot_be_renamed_edited_chmodded_or_inspected_and_do_not_offer_open() {
+        let v = remote_items(FileType::Dir, 3, true, true);
         assert!(!ids(&v).contains(&"open"));
+        assert!(!ids(&v).contains(&"edit"));
+        assert!(!enabled(&v, "permissions"));
         assert!(!enabled(&v, "rename"));
         assert!(!enabled(&v, "props"));
         assert!(enabled(&v, "download") && enabled(&v, "delete") && enabled(&v, "copy"));
@@ -175,8 +253,10 @@ mod tests {
 
     #[test]
     fn offline_only_copy_path_and_properties_of_what_is_listed_remain() {
-        let v = remote_items(FileType::File, 1, false);
+        let v = remote_items(FileType::File, 1, false, true);
+        assert!(!enabled(&v, "edit"));
         assert!(!enabled(&v, "download"));
+        assert!(!enabled(&v, "permissions"));
         assert!(!enabled(&v, "rename"));
         assert!(!enabled(&v, "delete"));
         assert!(enabled(&v, "copy"));
@@ -185,26 +265,37 @@ mod tests {
 
     #[test]
     fn delete_is_marked_dangerous_and_has_its_key_shown() {
-        let v = remote_items(FileType::File, 1, true);
+        let v = remote_items(FileType::File, 1, true, true);
         let d = v.iter().find(|i| i.id == "delete").expect("delete");
         assert!(d.danger);
         assert_eq!(d.shortcut.as_deref(), Some("Delete"));
     }
 
     #[test]
-    fn the_local_menu_never_offers_to_change_files() {
-        let v = local_items(FileType::File, 1);
-        assert_eq!(ids(&v), ["copy", "props"]);
-        let v = local_items(FileType::Dir, 1);
-        assert_eq!(ids(&v), ["open", "copy", "props"]);
-        assert!(!enabled(&local_items(FileType::File, 2), "props"));
+    fn the_local_menu_offers_rename_delete_copy_and_properties() {
+        let v = local_items(FileType::File, 1, true);
+        assert_eq!(ids(&v), ["rename", "delete", "copy", "props"]);
+        assert!(v.iter().all(|i| i.enabled));
+
+        let v = local_items(FileType::Dir, 1, true);
+        assert_eq!(ids(&v), ["open", "rename", "delete", "copy", "props"]);
+        assert!(!enabled(&local_items(FileType::File, 2, true), "props"));
+        assert!(!enabled(&local_items(FileType::File, 2, true), "rename"));
+        assert!(enabled(&local_items(FileType::File, 2, true), "delete"));
+
+        // Drives list is not writable.
+        let ro = local_items(FileType::Dir, 1, false);
+        assert!(!enabled(&ro, "rename"));
+        assert!(!enabled(&ro, "delete"));
+        assert!(enabled(&ro, "open") && enabled(&ro, "copy") && enabled(&ro, "props"));
     }
 
     #[test]
     fn every_entry_id_parses_back() {
-        for i in remote_items(FileType::Dir, 1, true)
+        for i in remote_items(FileType::Dir, 1, true, true)
             .iter()
-            .chain(local_items(FileType::Dir, 1).iter())
+            .chain(remote_items(FileType::File, 1, true, true).iter())
+            .chain(local_items(FileType::Dir, 1, true).iter())
         {
             assert!(Choice::parse(&i.id).is_some(), "{}", i.id);
         }
@@ -237,6 +328,43 @@ mod tests {
             lines
                 .last()
                 .is_some_and(|(_, t)| t.contains("unusual characters"))
+        );
+    }
+
+    #[test]
+    fn properties_display_sanitized_symlink_target_or_error_fallback() {
+        let e = FileEntry::new(
+            b"mylink".to_vec(),
+            FileType::Symlink,
+            Some(12),
+            Some(0),
+            Some(0o120777),
+        );
+        let lines = properties_with_target(
+            &e,
+            "/srv/mylink",
+            Some(Ok(b"../evil\x1b[31m\xe2\x80\xaetarget")),
+        );
+        let target_line = lines
+            .iter()
+            .find(|(l, _)| l == "Target")
+            .expect("Target line");
+        assert!(!target_line.1.contains('\u{1b}'));
+        assert!(!target_line.1.contains('\u{202e}'));
+        assert!(target_line.1.contains("ESC"));
+        assert!(
+            lines
+                .last()
+                .is_some_and(|(_, t)| t.contains("unusual characters"))
+        );
+
+        let err_lines = properties_with_target(&e, "/srv/mylink", Some(Err(())));
+        assert_eq!(
+            err_lines
+                .iter()
+                .find(|(l, _)| l == "Target")
+                .map(|(_, v)| v.as_str()),
+            Some("Could not read target")
         );
     }
 

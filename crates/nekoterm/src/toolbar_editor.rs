@@ -122,11 +122,13 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ManageTriggers
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
+        | Action::ToggleQuickCommands
         | Action::RunQuickCommand { .. }
         | Action::SendText { .. } => CatalogGroup::Terminal,
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
+        | Action::ReconnectFresh
         | Action::OpenFiles
         | Action::FilesArrangement
         | Action::Containers
@@ -153,6 +155,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ImportExport
         | Action::SyncNow
         | Action::Secrets
+        | Action::ManageKnownHosts
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::GenerateSshKey

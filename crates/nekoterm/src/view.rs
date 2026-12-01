@@ -1,7 +1,7 @@
 //! The terminal view: draws the emulator's visible grid and turns keyboard,
 //! mouse, IME and clipboard input into session bytes.
 
-use crate::keys::{Mods, key_to_bytes};
+use crate::keys::{Mods, key_to_bytes_with_mode};
 use crate::mouse::{self, Button, Kind, Report, Wheel};
 use crate::pacer::Pacer;
 use crate::runs::{CellView, Underline, bg_spans, text_segments};
@@ -36,6 +36,8 @@ use unicode_width::UnicodeWidthChar;
 #[cfg(all(test, not(windows)))]
 mod copy_select_tests;
 mod find_ui;
+#[cfg(all(test, not(windows)))]
+mod osc_tests;
 
 pub(crate) const PADDING: f32 = 4.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
@@ -59,6 +61,8 @@ pub fn blink_timed_out(since_activity: std::time::Duration) -> bool {
 pub struct TermSettings {
     pub font: Font,
     pub font_size: f32,
+    /// Render programming font ligatures (`ui.font_ligatures`).
+    pub font_ligatures: bool,
     pub scrollback_lines: u32,
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
@@ -69,6 +73,10 @@ pub struct TermSettings {
     pub terminal_graphics: bool,
     /// Show sticky prompt header when scrolled inside a command block (`ui.sticky_prompt`).
     pub sticky_prompt: bool,
+    /// OSC 52 clipboard write policy (`ui.osc52`).
+    pub osc52: crate::osc52::Osc52Mode,
+    /// Terminal notification policy (`ui.notifications`).
+    pub notifications: crate::notifications::NotifyMode,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -85,9 +93,12 @@ pub struct TermSettings {
 
 impl Default for TermSettings {
     fn default() -> Self {
+        let mut font = gpui::font("monospace");
+        font.features = crate::ligatures::font_features(false);
         TermSettings {
-            font: gpui::font("monospace"),
+            font,
             font_size: FONT_SIZE,
+            font_ligatures: false,
             scrollback_lines: crate::terminal::SCROLLBACK_LINES as u32,
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
@@ -95,6 +106,8 @@ impl Default for TermSettings {
             right_click: crate::term_menu::RightClick::Menu,
             terminal_graphics: true,
             sticky_prompt: true,
+            osc52: crate::osc52::Osc52Mode::Write,
+            notifications: crate::notifications::NotifyMode::Background,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
@@ -116,6 +129,7 @@ impl TermSettings {
                 S::Beam => CursorShape::Beam,
                 S::Underline => CursorShape::Underline,
             },
+            osc52: self.osc52,
         }
     }
 }
@@ -283,6 +297,11 @@ pub enum ViewEvent {
     },
     /// An alert trigger rule with `notify = true` matched newly arriving output (rate-limited).
     TriggerAlert(String),
+    /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) allowed by `ui.notifications`.
+    Notification {
+        title: String,
+        body: String,
+    },
 }
 
 /// Size of one cell in the terminal font.
@@ -1222,11 +1241,18 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let font_changed = settings.font != self.font || settings.font_size != self.font_size;
+        let font_changed = settings.font != self.font
+            || settings.font_size != self.font_size
+            || settings.font_ligatures != self.settings.font_ligatures;
         let theme_changed = *theme != *self.theme;
         let emu_changed = settings.emu() != self.settings.emu();
         let prev_graphics = self.settings.terminal_graphics;
         let triggers_changed = !Arc::ptr_eq(&self.settings.triggers, &settings.triggers);
+        let osc52_re_enabled = self.settings.osc52 == crate::osc52::Osc52Mode::Off
+            && settings.osc52 != crate::osc52::Osc52Mode::Off;
+        let notifs_re_enabled = self.settings.notifications
+            == crate::notifications::NotifyMode::Off
+            && settings.notifications != crate::notifications::NotifyMode::Off;
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
@@ -1253,6 +1279,14 @@ impl TerminalView {
         }
         if emu_changed && let Some(t) = self.lifecycle.terminal() {
             t.set_options(settings.emu());
+        }
+        if let Some(t) = self.lifecycle.terminal() {
+            if osc52_re_enabled {
+                let _ = t.shared.take_clipboard();
+            }
+            if notifs_re_enabled {
+                let _ = t.shared.take_notifications();
+            }
         }
         if font_changed {
             self.metrics = None;
@@ -1493,6 +1527,8 @@ impl TerminalView {
             shell_check,
             fresh_notices,
             fresh_alerts,
+            fresh_clipboard,
+            fresh_notifs,
             exited,
             stream_dirty,
         ) = {
@@ -1534,6 +1570,8 @@ impl TerminalView {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            let fresh_clipboard = t.shared.take_clipboard();
+            let fresh_notifs = t.shared.take_notifications();
             (
                 title_changed,
                 output,
@@ -1541,6 +1579,8 @@ impl TerminalView {
                 shell_check,
                 fresh_notices,
                 fresh_alerts,
+                fresh_clipboard,
+                fresh_notifs,
                 exited,
                 stream_dirty,
             )
@@ -1598,6 +1638,22 @@ impl TerminalView {
         }
         for n in fresh_notices {
             cx.emit(ViewEvent::Notice(n));
+        }
+        // Drain pending OSC 52 clipboard write (always drain so an Off->Write toggle never fires
+        // stale clipboard text later).
+        if let Some(text) = fresh_clipboard
+            && self.settings.osc52 == crate::osc52::Osc52Mode::Write
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        // Drain pending rate-limited terminal notifications and emit when enabled.
+        if self.settings.notifications != crate::notifications::NotifyMode::Off {
+            for n in fresh_notifs {
+                cx.emit(ViewEvent::Notification {
+                    title: n.title,
+                    body: n.body,
+                });
+            }
         }
         if exited {
             // Transition Running -> Ended once: drops live timers, wake task, IME preedit, and
@@ -1667,6 +1723,7 @@ impl TerminalView {
             ctrl: ks.modifiers.control,
             alt: ks.modifiers.alt,
             shift: ks.modifiers.shift,
+            super_key: false,
         }
     }
 
@@ -1776,13 +1833,7 @@ impl TerminalView {
             return false;
         };
         let t = &s.terminal;
-        let Some(bytes) = key_to_bytes(
-            key,
-            key_char,
-            m,
-            mode.contains(TermMode::APP_CURSOR),
-            mode.contains(TermMode::APP_KEYPAD),
-        ) else {
+        let Some(bytes) = key_to_bytes_with_mode(key, key_char, m, mode) else {
             return false;
         };
         t.type_input(&bytes);
@@ -2736,6 +2787,60 @@ fn apply_row_highlights(
     Some(cells)
 }
 
+/// Whether `text` contains at least one run of 2+ consecutive ASCII punctuation/symbol bytes
+/// that programming font ligatures (`!=`, `->`, `=>`, `::`, `//`, `/*`, ...) can combine.
+fn has_ascii_ligature_candidate(text: &str) -> bool {
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii_punctuation() {
+            run += 1;
+            if run >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Whether `force_width` should lock every glyph position in `seg` to `cw * glyph_cols`.
+/// When programming ligatures are enabled on a single-column pure-ASCII segment containing at
+/// least one 2+ char punctuation/symbol run, letting the shaper place glyphs naturally preserves
+/// multi-cell ligature advances while keeping plain prose and identifiers strictly grid-locked.
+pub(crate) fn segment_force_width(
+    natural: bool,
+    glyph_cols: u8,
+    text: &str,
+    cw: Pixels,
+    ligatures: bool,
+) -> Option<Pixels> {
+    if natural
+        || (ligatures && glyph_cols == 1 && text.is_ascii() && has_ascii_ligature_candidate(text))
+    {
+        None
+    } else {
+        Some(cw * f32::from(glyph_cols))
+    }
+}
+
+/// Resolve per-segment `force_width` and OpenType font features so any segment with
+/// `force_width.is_some()` never shapes with ligatures enabled.
+pub(crate) fn segment_shaping(
+    seg: &crate::runs::Segment,
+    cw: Pixels,
+    ligatures: bool,
+    base_features: &gpui::FontFeatures,
+) -> (Option<Pixels>, gpui::FontFeatures) {
+    let force = segment_force_width(seg.natural, seg.glyph_cols, &seg.text, cw, ligatures);
+    let features = if force.is_some() && ligatures {
+        crate::ligatures::font_features(false)
+    } else {
+        base_features.clone()
+    };
+    (force, features)
+}
+
 /// Shape the text of one row (and its background spans) for painting.
 #[allow(clippy::too_many_arguments)]
 fn shape_row(
@@ -2744,6 +2849,7 @@ fn shape_row(
     font_size: f32,
     theme: &Theme,
     cw: Pixels,
+    ligatures: bool,
     row: &crate::snapshot::RowView,
     triggers: &nekoterm_store::triggers::TriggerMatcher,
     triggers_gen: u64,
@@ -2786,6 +2892,8 @@ fn shape_row(
             thickness: px(1.0),
             color: Some(color),
         });
+        let (force, features) = segment_shaping(&seg, cw, ligatures, &font.features);
+        f.features = features;
         let run = TextRun {
             len: seg.text.len(),
             font: f,
@@ -2794,7 +2902,7 @@ fn shape_row(
             underline,
             strikethrough,
         };
-        if can_coalesce_narrow(&seg) {
+        if force == Some(cw) && can_coalesce_narrow(&seg) {
             let cols = seg.text.len();
             if !pending_text.is_empty() && seg.col == pending_next_col {
                 pending_text.push_str(&seg.text);
@@ -2809,7 +2917,6 @@ fn shape_row(
             }
         } else {
             flush_pending(&mut segs, pending_col, &mut pending_text, &mut pending_runs);
-            let force = (!seg.natural).then(|| cw * f32::from(seg.glyph_cols));
             segs.push((
                 seg.col,
                 ts.shape_line(seg.text.into(), font_size, &[run], force),
@@ -2849,7 +2956,7 @@ fn paint_grid(
 ) {
     use std::sync::atomic::Ordering;
     stats::note_paint();
-    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen) = {
+    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen, font_ligatures) = {
         let v = view.read(cx);
         (
             v.settings.bg_alpha,
@@ -2857,6 +2964,7 @@ fn paint_grid(
             v.settings.terminal_graphics,
             v.settings.triggers.clone(),
             v.triggers_gen,
+            v.settings.font_ligatures,
         )
     };
     let (
@@ -3015,6 +3123,7 @@ fn paint_grid(
                 font_size,
                 &theme,
                 cw,
+                font_ligatures,
                 row,
                 &triggers,
                 triggers_gen,
@@ -3583,12 +3692,18 @@ mod tests {
         assert_eq!(s.emu().cursor_shape, CursorShape::Block);
         s.cursor_style = S::Beam;
         s.scrollback_lines = 123;
+        s.osc52 = crate::osc52::Osc52Mode::Off;
         assert_eq!(
             s.emu(),
             EmuOptions {
                 scrollback_lines: 123,
-                cursor_shape: CursorShape::Beam
+                cursor_shape: CursorShape::Beam,
+                osc52: crate::osc52::Osc52Mode::Off,
             }
+        );
+        assert_eq!(
+            s.emu().config().osc52,
+            alacritty_terminal::term::Osc52::Disabled
         );
         s.cursor_style = S::Underline;
         assert_eq!(s.emu().cursor_shape, CursorShape::Underline);
@@ -3596,7 +3711,8 @@ mod tests {
         assert_eq!(
             EmuOptions {
                 scrollback_lines: usize::MAX,
-                cursor_shape: CursorShape::Block
+                cursor_shape: CursorShape::Block,
+                osc52: crate::osc52::Osc52Mode::Write,
             }
             .config()
             .scrolling_history,
@@ -3867,5 +3983,96 @@ mod tests {
             "id-1",
             t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
         ));
+    }
+
+    #[test]
+    fn ligatures_allow_natural_shaping_only_for_ascii_single_width_ligature_runs() {
+        let cw = px(8.0);
+        // Ligatures off: force exact cell width on non-natural segments.
+        assert_eq!(
+            segment_force_width(false, 1, "a != b -> c", cw, false),
+            Some(cw)
+        );
+        // Ligatures on + pure ASCII 1-col segment with a 2+ punctuation run: natural shaping.
+        assert_eq!(segment_force_width(false, 1, "a != b -> c", cw, true), None);
+        assert_eq!(segment_force_width(false, 1, "std::vec", cw, true), None);
+        // Plain prose / identifiers stay strictly grid-locked even when ligatures are on.
+        assert_eq!(
+            segment_force_width(false, 1, "hello world", cw, true),
+            Some(cw)
+        );
+        assert_eq!(
+            segment_force_width(false, 1, "foo_bar.baz", cw, true),
+            Some(cw)
+        );
+        // Non-ASCII / box drawing / wide / natural segments keep their grid constraints.
+        assert_eq!(segment_force_width(false, 1, "─┼─", cw, true), Some(cw));
+        assert_eq!(
+            segment_force_width(false, 2, "日本", cw, true),
+            Some(cw * 2.0)
+        );
+        assert_eq!(segment_force_width(true, 1, "e\u{301}", cw, true), None);
+    }
+
+    #[test]
+    fn mixed_box_drawing_and_ligatures_never_enable_ligatures_with_force_width() {
+        let cw = px(8.0);
+        let style = crate::runs::TextStyle {
+            fg: alacritty_terminal::vte::ansi::Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            bold: false,
+            italic: false,
+            underline: crate::runs::Underline::None,
+            underline_color: None,
+            strike: false,
+        };
+        let bg = alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 0 };
+        let row: Vec<CellView> = "│ a != b │"
+            .chars()
+            .map(|ch| CellView::new(ch, 1, style, bg))
+            .collect();
+        let segs = text_segments(&row, &[]);
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].col, segs[0].text.as_str()), (0, "│"));
+        assert_eq!((segs[1].col, segs[1].text.as_str()), (2, "a != b"));
+        assert_eq!((segs[2].col, segs[2].text.as_str()), (9, "│"));
+
+        let lig_on = crate::ligatures::font_features(true);
+        let lig_off = crate::ligatures::font_features(false);
+
+        let (f0, feat0) = segment_shaping(&segs[0], cw, true, &lig_on);
+        assert_eq!(f0, Some(cw));
+        assert_eq!(feat0, lig_off);
+
+        let (f1, feat1) = segment_shaping(&segs[1], cw, true, &lig_on);
+        assert_eq!(f1, None);
+        assert_eq!(feat1, lig_on);
+
+        let (f2, feat2) = segment_shaping(&segs[2], cw, true, &lig_on);
+        assert_eq!(f2, Some(cw));
+        assert_eq!(feat2, lig_off);
+
+        // Plain prose with ligatures enabled is also grid-locked with ligatures disabled.
+        let prose_row: Vec<CellView> = "│ hello_world │"
+            .chars()
+            .map(|ch| CellView::new(ch, 1, style, bg))
+            .collect();
+        for seg in text_segments(&prose_row, &[]) {
+            let (force, feat) = segment_shaping(&seg, cw, true, &lig_on);
+            assert_eq!(
+                force,
+                Some(cw),
+                "segment {:?} should be grid-locked",
+                seg.text
+            );
+            assert_eq!(
+                feat, lig_off,
+                "forced segment {:?} must disable ligatures",
+                seg.text
+            );
+        }
     }
 }

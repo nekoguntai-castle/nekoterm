@@ -8,7 +8,7 @@ use crate::theme::Theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use bytes::Bytes;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -152,6 +152,10 @@ pub struct Shared {
     pub has_alert_triggers: AtomicBool,
     /// Newly matched `notify` alerts waiting for `TerminalView::on_wake` to drain.
     pub trigger_alerts: Mutex<Vec<nekoterm_store::triggers::AlertMatch>>,
+    /// Pending OSC 52 clipboard write (at most one bounded value; latest wins).
+    clipboard: Mutex<crate::osc52::ClipboardQueue>,
+    /// Bounded, rate-limited terminal notifications (OSC 9, 777, 99) waiting for the UI.
+    notifications: Mutex<crate::notifications::NotificationQueue>,
 }
 
 struct ActiveLog {
@@ -207,7 +211,29 @@ impl Shared {
             triggers: Mutex::new(Arc::new(nekoterm_store::triggers::TriggerMatcher::default())),
             has_alert_triggers: AtomicBool::new(false),
             trigger_alerts: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(Default::default()),
+            notifications: Mutex::new(Default::default()),
         }
+    }
+
+    pub fn push_clipboard(&self, text: String) {
+        if lock(&self.clipboard).push_at(Instant::now(), text) {
+            self.notify.mark();
+        }
+    }
+
+    pub fn take_clipboard(&self) -> Option<String> {
+        lock(&self.clipboard).take()
+    }
+
+    pub fn push_notification(&self, title: String, body: String) {
+        if lock(&self.notifications).push_at(Instant::now(), title, body) {
+            self.notify.mark();
+        }
+    }
+
+    pub fn take_notifications(&self) -> Vec<nekoterm_core::shell_integration::TermNotification> {
+        lock(&self.notifications).take_all()
     }
 
     /// Mirror `Term` mode/scroll/selection state and bump generation counters while holding `term`.
@@ -511,6 +537,9 @@ impl Shared {
                 }
                 lock(&self.shell).mark(term, kind, exit)
             }
+            ShellEvent::Notification { title, body } => {
+                self.push_notification(title, body);
+            }
         }
     }
 
@@ -578,8 +607,12 @@ impl EventListener for Listener {
                 self.shared.bell.store(true, Ordering::SeqCst);
                 self.mark_dirty();
             }
-            // Clipboard access from the shell (OSC 52), cursor blink and
-            // mouse-cursor hints are not acted on yet.
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                self.shared.push_clipboard(text);
+            }
+            // ClipboardLoad is ALWAYS refused: never leak local clipboard contents to remote servers.
+            TermEvent::ClipboardLoad(_, _) => {}
+            // Primary selection writes, cursor blink, and mouse-cursor hints are not acted on.
             _ => {}
         }
     }
@@ -630,6 +663,7 @@ pub struct Terminal {
 pub struct EmuOptions {
     pub scrollback_lines: usize,
     pub cursor_shape: CursorShape,
+    pub osc52: crate::osc52::Osc52Mode,
 }
 
 impl Default for EmuOptions {
@@ -637,6 +671,7 @@ impl Default for EmuOptions {
         EmuOptions {
             scrollback_lines: SCROLLBACK_LINES,
             cursor_shape: CursorShape::Block,
+            osc52: crate::osc52::Osc52Mode::Write,
         }
     }
 }
@@ -649,6 +684,11 @@ impl EmuOptions {
             default_cursor_style: CursorStyle {
                 shape: self.cursor_shape,
                 blinking: false,
+            },
+            kitty_keyboard: true,
+            osc52: match self.osc52 {
+                crate::osc52::Osc52Mode::Off => Osc52::Disabled,
+                crate::osc52::Osc52Mode::Write => Osc52::OnlyCopy,
             },
             ..Config::default()
         }
@@ -2665,5 +2705,138 @@ mod tests {
         });
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule_id, "r-exact");
+    }
+
+    #[test]
+    fn osc52_queues_clipboard_write_drops_oversized_and_refuses_clipboard_load() {
+        let mut r = rig();
+        // "hello" base64 = "aGVsbG8="
+        r.term.shared.notify.clear();
+        r.send("\x1b]52;c;aGVsbG8=\x07");
+        r.next_wake();
+        assert_eq!(r.term.shared.take_clipboard().as_deref(), Some("hello"));
+
+        // ClipboardLoad query (OSC 52;c;?) MUST ALWAYS be refused: no PTY reply is written.
+        r.term.shared.notify.clear();
+        r.send("\x1b]52;c;?\x07\x1b[5n"); // DSR fence so we know parser processed both
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(written.contains("\x1b[0n"));
+        assert!(
+            !written.contains("\x1b]52;"),
+            "ClipboardLoad must never write an OSC 52 reply: {written:?}"
+        );
+
+        // Oversized OSC 52 (> 1 MiB decoded) is dropped safely.
+        let big = "A".repeat(4 * (crate::osc52::MAX_OSC52_BYTES / 3 + 10));
+        r.term.shared.notify.clear();
+        r.send(&format!("\x1b]52;c;{big}\x07\x1b[5n"));
+        r.next_wake();
+        assert!(r.term.shared.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn kitty_keyboard_mode_sequences_update_term_mode() {
+        let mut r = rig();
+        assert!(
+            !r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+        r.term.shared.notify.clear();
+        r.send("\x1b[>1u\x1b[5n");
+        r.next_wake();
+        assert!(
+            r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+        r.term.shared.notify.clear();
+        r.send("\x1b[<u\x1b[5n");
+        r.next_wake();
+        assert!(
+            !r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_stack_overflow_does_not_panic_and_reports_csi_eq_mode() {
+        let mut r = rig();
+        let mut payload = "\x1b[>1u".repeat(4100);
+        payload.push_str("\x1b[5n");
+        r.term.shared.notify.clear();
+        r.send(&payload);
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(
+            written.contains("\x1b[0n"),
+            "expected DSR reply: {written:?}"
+        );
+        assert!(
+            r.term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+
+        // CSI = 1;1 u followed by CSI ? u must report the active mode bit (1), not 0.
+        r.session.written.lock().unwrap().clear();
+        r.term.shared.notify.clear();
+        r.send("\x1b[<4096u\x1b[=1;1u\x1b[?u\x1b[5n");
+        r.next_wake();
+        let written = String::from_utf8_lossy(&r.session.written.lock().unwrap()).to_string();
+        assert!(
+            written.contains("\x1b[?1u"),
+            "expected Kitty mode report \\x1b[?1u: {written:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_osc52_is_rejected_before_emitting_clipboard_store() {
+        #[derive(Clone)]
+        struct RecordingListener(Arc<Mutex<Vec<TermEvent>>>);
+        impl EventListener for RecordingListener {
+            fn send_event(&self, event: TermEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dims = Dims {
+            cols: 80,
+            lines: 24,
+        };
+        let mut term = Term::new(
+            EmuOptions::default().config(),
+            &dims,
+            RecordingListener(events.clone()),
+        );
+        let mut processor: Processor = Processor::new();
+        let big_b64 = "A".repeat(4 * (crate::osc52::MAX_OSC52_BYTES / 3 + 10));
+        let seq = format!("\x1b]52;c;{big_b64}\x07\x1b[5n");
+        processor.advance(&mut term, seq.as_bytes());
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|e| matches!(e, TermEvent::ClipboardStore(..))),
+            "oversized OSC 52 must not emit ClipboardStore"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, TermEvent::PtyWrite(s) if s == "\x1b[0n")),
+            "DSR fence should still be processed"
+        );
     }
 }

@@ -159,6 +159,10 @@ pub struct ResolvedHost {
     /// A `PreferredAuthentications` line applied to this host, so `options.target.auth` is an order
     /// the user chose (minus what other lines switched off), not the default one.
     pub preferred_auth_explicit: bool,
+    /// A `ServerAliveInterval` line applied to this host.
+    pub keepalive_explicit: bool,
+    /// A `ConnectTimeout` line applied to this host.
+    pub connect_timeout_explicit: bool,
     pub warnings: Vec<String>,
 }
 
@@ -770,14 +774,18 @@ impl SshConfig {
             target: ep,
             ..ConnectOptions::default()
         };
+        let mut keepalive_explicit = false;
         if let Some(v) = first("serveraliveinterval").and_then(|v| v.parse::<u64>().ok()) {
             opts.keepalive_interval_secs = (v > 0).then_some(v);
+            keepalive_explicit = true;
         }
         if let Some(v) = first("serveralivecountmax").and_then(|v| v.parse::<u32>().ok()) {
             opts.keepalive_max = v.max(1);
         }
+        let mut connect_timeout_explicit = false;
         if let Some(v) = first("connecttimeout").and_then(|v| v.parse::<u64>().ok()) {
             opts.connect_timeout_secs = v.max(1);
+            connect_timeout_explicit = true;
         }
         if let Some(v) = first("stricthostkeychecking") {
             opts.strict_host_key_checking = match v.to_lowercase().as_str() {
@@ -793,6 +801,7 @@ impl SshConfig {
             opts.known_hosts = Some(expand_tilde(&expand(&v)));
         }
         opts.hash_known_hosts = first("hashknownhosts").is_some_and(|v| yes(&v));
+        opts.forward_agent = first("forwardagent").is_some_and(|v| yes(&v));
         opts.forward_x11 = first("forwardx11").is_some_and(|v| yes(&v));
         opts.forward_x11_trusted = first("forwardx11trusted").is_some_and(|v| yes(&v));
         if let Some(v) = first("forwardx11timeout") {
@@ -971,6 +980,8 @@ impl SshConfig {
             options: opts,
             user_known,
             preferred_auth_explicit,
+            keepalive_explicit,
+            connect_timeout_explicit,
             warnings,
         })
     }
@@ -1416,6 +1427,39 @@ mod tests {
         assert_eq!(y.options.forward_x11_timeout_secs, None);
         assert!(y.warnings.iter().any(|w| w.contains("ForwardX11Timeout")));
         assert!(!c.resolve("z", None, None).expect("ok").options.forward_x11);
+    }
+
+    #[test]
+    fn forward_agent_option_is_read() {
+        let c = cfg(
+            "Host a\n  ForwardAgent yes\nHost b\n  ForwardAgent no\nHost c\n  User alice\nHost *\n  ForwardAgent yes\n",
+        );
+        assert!(
+            c.resolve("a", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            !c.resolve("b", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        assert!(
+            c.resolve("c", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
+        let plain = cfg("Host d\n  User bob\n");
+        assert!(
+            !plain
+                .resolve("d", None, None)
+                .expect("ok")
+                .options
+                .forward_agent
+        );
     }
 
     #[test]

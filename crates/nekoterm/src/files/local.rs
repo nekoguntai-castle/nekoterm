@@ -2,16 +2,19 @@
 //! same rows, selection, type-to-find and keys). On Windows the top level is the list of drives;
 //! on Unix it starts in the home folder.
 //!
-//! It only looks and drags. Copying to and from a server goes through the remote browser's
-//! transfer queue (`FilesView::upload_checked` / `download_to`), so a drop asks the same
-//! questions as the buttons there. File names are shown through the same escaping as a
-//! server's, because a name on disk can hold control or bidi characters too.
+//! It supports navigating, creating folders, renaming, deleting (with confirmation), copying
+//! paths, inspecting properties (including async symlink target lookup), and dragging files to
+//! and from the remote browser (`FilesView::upload_checked` / `download_to`). File names are
+//! shown through the same escaping as a server's, because a name on disk can hold control or
+//! bidi characters too.
 
 use super::drag::{self, Place, Plan};
-use super::model::{FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, safe_text};
+use super::model::{
+    FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, kind_label, safe_text,
+};
 use super::plural;
 use super::rows::{self, DragData, DragSource, Hooks, ResolvedDrag};
-use crate::app::AppRequest;
+use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::left_panel::Nav;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
@@ -244,6 +247,34 @@ fn without_disk_box<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+fn file_type_of(ft: std::fs::FileType) -> FileType {
+    if ft.is_symlink() {
+        FileType::Symlink
+    } else if ft.is_dir() {
+        FileType::Dir
+    } else if ft.is_file() {
+        FileType::File
+    } else {
+        FileType::Other
+    }
+}
+
+/// Classify a local item from its `symlink_metadata`, treating Windows reparse points (including
+/// directory junctions) as [`FileType::Symlink`] so they are never walked or recursively deleted.
+pub(crate) fn local_file_type(meta: &std::fs::Metadata) -> FileType {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return FileType::Symlink;
+        }
+    }
+    file_type_of(meta.file_type())
+}
+
 fn read_folder_now(dir: &Path) -> Result<(Vec<FileEntry>, usize, bool), String> {
     let rd = std::fs::read_dir(dir).map_err(|e| plain_io(&e))?;
     let mut out = Vec::new();
@@ -260,17 +291,20 @@ fn read_folder_now(dir: &Path) -> Result<(Vec<FileEntry>, usize, bool), String> 
             rejected += 1;
             continue;
         };
-        let kind = if ft.is_symlink() {
-            FileType::Symlink
-        } else if ft.is_dir() {
-            FileType::Dir
-        } else if ft.is_file() {
-            FileType::File
-        } else {
-            FileType::Other
-        };
         // Size and time of the entry itself; a failure leaves them blank, not the row out.
         let meta = ent.metadata().ok();
+        let kind = {
+            #[cfg(windows)]
+            {
+                meta.as_ref()
+                    .map(local_file_type)
+                    .unwrap_or_else(|| file_type_of(ft))
+            }
+            #[cfg(not(windows))]
+            {
+                file_type_of(ft)
+            }
+        };
         let mut e = FileEntry::new(
             raw_of(&ent.file_name()),
             kind,
@@ -311,6 +345,194 @@ pub fn plain_io(e: &std::io::Error) -> String {
     }
 }
 
+fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => "That item no longer exists.".into(),
+        PermissionDenied => format!("Permission denied while trying to {verb}."),
+        AlreadyExists => "An item with that name already exists.".into(),
+        _ => format!("Could not {verb}."),
+    }
+}
+
+fn is_win_reserved_device_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let s = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    if matches!(
+        s.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let rest = s.strip_prefix("COM").or_else(|| s.strip_prefix("LPT"));
+    matches!(
+        rest,
+        Some(
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        )
+    )
+}
+
+/// Pure single-segment local file/folder name validation parameterized by `windows` rules.
+pub fn check_local_name_for(name: &str, windows: bool) -> Result<(), &'static str> {
+    super::model::check_new_name(name)?;
+    if name.trim().is_empty() {
+        return Err("A name cannot be only spaces.");
+    }
+    if name.contains('\\') {
+        return Err("A name cannot contain a backslash.");
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("That is not a valid single file or folder name."),
+    }
+    if windows {
+        if name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err("A Windows name cannot contain < > : \" | ? *.");
+        }
+        if name.ends_with(['.', ' ']) {
+            return Err("A Windows name cannot end with a dot or a space.");
+        }
+        if is_win_reserved_device_stem(name) {
+            return Err("That is a reserved Windows device name.");
+        }
+    }
+    Ok(())
+}
+
+/// Validate a single-segment local file or folder name for this OS.
+pub fn check_local_name(name: &str) -> Result<(), &'static str> {
+    check_local_name_for(name, cfg!(windows))
+}
+
+/// Create a new subdirectory `name` inside `dir` without overwriting an existing entry.
+pub fn local_mkdir(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let name = name.trim();
+    check_local_name(name).map_err(str::to_string)?;
+    let target = dir.join(name);
+    without_disk_box(|| std::fs::create_dir(&target))
+        .map_err(|e| plain_io_op(&e, "create the folder"))?;
+    Ok(name.as_bytes().to_vec())
+}
+
+/// Rename `from_raw` inside `dir` to `to_name` atomically without overwriting an existing file or
+/// folder (nor treating distinct hard links as a case-only rename).
+pub fn local_rename(dir: &Path, from_raw: &[u8], to_name: &str) -> Result<Vec<u8>, String> {
+    let to_name = to_name.trim();
+    check_local_name(to_name).map_err(str::to_string)?;
+    let from = path_from_raw(dir, from_raw);
+    let to = dir.join(to_name);
+    without_disk_box(|| {
+        if let Err(e) = std::fs::symlink_metadata(&from) {
+            return Err(plain_io_op(&e, "rename"));
+        }
+        nekoterm_core::platform::rename_no_replace(&from, &to)
+            .map_err(|e| plain_io_op(&e, "rename"))
+    })?;
+    Ok(to_name.as_bytes().to_vec())
+}
+
+/// Remove one local item (`path`) after verifying via `symlink_metadata` that its kind still
+/// agrees with `confirmed_kind`. Symlinks and Windows directory junctions are ALWAYS unlinked
+/// directly (`remove_file`, or `remove_dir` on Windows when `FILE_ATTRIBUTE_DIRECTORY` is set —
+/// never `remove_dir_all`), so targets are never traversed.
+pub fn local_delete_item(path: &Path, confirmed_kind: FileType) -> Result<(), String> {
+    without_disk_box(|| {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(plain_io_op(&e, "remove")),
+        };
+        let actual = local_file_type(&meta);
+        if !super::ops::kinds_agree(confirmed_kind, actual) {
+            return Err(format!(
+                "It was a different kind of item when you chose it ({}); now it is: {}. Nothing was removed.",
+                kind_label(confirmed_kind),
+                kind_label(actual)
+            ));
+        }
+        let res = match actual {
+            FileType::Dir => std::fs::remove_dir_all(path),
+            FileType::Symlink => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+                    // Directory symlinks and directory junctions on Windows must be unlinked with
+                    // `remove_dir` (which unlinks only the reparse point without walking the target).
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        std::fs::remove_dir(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    std::fs::remove_file(path)
+                }
+            }
+            _ => std::fs::remove_file(path),
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(plain_io_op(&e, "remove")),
+        }
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalDeleteSummary {
+    pub removed: u64,
+    pub failed: u64,
+    pub first_problem: Option<String>,
+}
+
+impl LocalDeleteSummary {
+    pub fn summary_text(&self) -> String {
+        let items = |n: u64| format!("{n} item{}", if n == 1 { "" } else { "s" });
+        let mut s = match self.failed {
+            0 => return format!("Deleted {}.", items(self.removed)),
+            f => format!("{} removed, {f} could not be removed.", self.removed),
+        };
+        if let Some(first) = &self.first_problem {
+            s.push_str(&format!(" First problem: {first}"));
+        }
+        s
+    }
+}
+
+pub fn local_delete_many(dir: &Path, items: &[(Vec<u8>, FileType)]) -> LocalDeleteSummary {
+    let mut sum = LocalDeleteSummary::default();
+    for (raw, kind) in items {
+        let path = path_from_raw(dir, raw);
+        match local_delete_item(&path, *kind) {
+            Ok(()) => sum.removed += 1,
+            Err(why) => {
+                sum.failed += 1;
+                if sum.first_problem.is_none() {
+                    sum.first_problem = Some(format!("{}: {why}", safe_text(raw)));
+                }
+            }
+        }
+    }
+    sum
+}
+
 // ------------------------------------------------------------------ the view
 
 pub enum LocalEvent {
@@ -324,6 +546,22 @@ pub enum LocalEvent {
 
 enum Msg {
     Listed(u64, Loc, Result<(Vec<FileEntry>, usize, bool), String>),
+    OpDone {
+        dir: PathBuf,
+        what: &'static str,
+        result: Result<Option<Vec<u8>>, String>,
+    },
+    Deleted {
+        dir: PathBuf,
+        summary: LocalDeleteSummary,
+    },
+    PropertiesTarget {
+        seq: u64,
+        dir: PathBuf,
+        entry: FileEntry,
+        path_text: String,
+        target: Result<Vec<u8>, ()>,
+    },
 }
 
 pub struct LocalView {
@@ -348,6 +586,7 @@ pub struct LocalView {
     editing_path: bool,
     /// The shared toolbar acts on this browser (its path line is marked).
     marked: bool,
+    properties_seq: u64,
 }
 
 impl EventEmitter<LocalEvent> for LocalView {}
@@ -413,6 +652,7 @@ impl LocalView {
             want_select: None,
             editing_path: false,
             marked: false,
+            properties_seq: 0,
         };
         v.list(cx);
         v.reset_path_text(cx);
@@ -437,14 +677,19 @@ impl LocalView {
         self.marked = on;
     }
 
-    /// What the shared toolbar can do here. Upload, download, new folder, rename and delete are
-    /// the server side's: they are off while the local side is the one acted on.
+    /// What the shared toolbar can do here. Upload and download belong to the server side;
+    /// New folder, Rename and Delete act on local folders when not at the Windows drives list.
     pub fn bar_state(&self) -> super::BarState {
+        let writable = self.cwd().dir().is_some();
+        let picked = self.sel.visible_count(&self.listing);
         super::BarState {
             up: self.cwd().parent().is_some(),
             refresh: true,
             home: self.home.is_some(),
-            copy_path: self.cwd().dir().is_some(),
+            new_folder: writable,
+            rename: writable && picked == 1,
+            delete: writable && picked > 0,
+            copy_path: writable,
             hidden_on: self.listing.show_hidden(),
             drives: cfg!(windows) && *self.cwd() != Loc::Drives,
             ..Default::default()
@@ -454,11 +699,15 @@ impl LocalView {
     /// A command of the shared toolbar.
     pub fn bar(&mut self, a: super::BarAction, window: &mut Window, cx: &mut Context<Self>) {
         use super::BarAction as A;
+        let s = self.bar_state();
         match a {
             A::Up => self.go_up(cx),
             A::Refresh => self.refresh(cx),
             A::Home => self.go_home(cx),
             A::Drives => self.go(Loc::Drives, cx),
+            A::NewFolder if s.new_folder => self.new_folder_prompt(cx),
+            A::Rename if s.rename => self.rename_prompt(cx),
+            A::Delete if s.delete => self.delete_prompt(cx),
             A::ToggleHidden => {
                 let s = !self.listing.show_hidden();
                 self.listing.set_show_hidden(s);
@@ -499,7 +748,7 @@ impl LocalView {
                 });
                 cx.notify();
             }
-            // The server side's commands.
+            // The server side's commands (and local write commands when disabled at Drives).
             A::Upload | A::UploadFolder | A::Download | A::NewFolder | A::Rename | A::Delete => {}
         }
     }
@@ -550,48 +799,108 @@ impl LocalView {
     }
 
     fn on_msg(&mut self, m: Msg, cx: &mut Context<Self>) {
-        let Msg::Listed(gn, loc, result) = m;
-        // A listing of a folder the user already left is dropped (the generation moved on).
-        if gn != self.listing.generation() || loc != *self.nav.target() {
-            return;
-        }
-        match result {
-            Ok((entries, rejected, capped)) => {
-                if self.listing.batch(gn, entries) {
-                    if capped {
-                        self.listing.capped = true;
+        match m {
+            Msg::Listed(gn, loc, result) => {
+                // A listing of a folder the user already left is dropped (the generation moved on).
+                if gn != self.listing.generation() || loc != *self.nav.target() {
+                    return;
+                }
+                match result {
+                    Ok((entries, rejected, capped)) => {
+                        if self.listing.batch(gn, entries) {
+                            if capped {
+                                self.listing.capped = true;
+                            }
+                            self.listing.finish(gn, rejected);
+                            // The browser moves only now that the folder was read.
+                            if self.nav.arrived(&loc) {
+                                self.sel.clear();
+                                self.find.reset();
+                                self.status = None;
+                                self.clear_filter(cx);
+                                self.reset_path_text(cx);
+                            }
+                            self.sel.prune(&self.listing);
+                            if let Some(n) = self.want_select.take()
+                                && let Some(row) = self.listing.row_of(&n)
+                            {
+                                self.sel.move_to(row, false, &self.listing);
+                                scroll_to(&self.scroll, row);
+                            }
+                        }
                     }
-                    self.listing.finish(gn, rejected);
-                    // The browser moves only now that the folder was read.
-                    if self.nav.arrived(&loc) {
-                        self.sel.clear();
-                        self.find.reset();
-                        self.status = None;
-                        self.clear_filter(cx);
+                    Err(why) => {
+                        // The folder cannot be read: the browser stays where it was, with its rows.
+                        self.listing.fail(gn, why.clone());
+                        self.nav.failed(&loc);
+                        self.want_select = None;
+                        self.status = Some((why, true));
                         self.reset_path_text(cx);
-                    }
-                    self.sel.prune(&self.listing);
-                    if let Some(n) = self.want_select.take()
-                        && let Some(row) = self.listing.row_of(&n)
-                    {
-                        self.sel.move_to(row, false, &self.listing);
-                        scroll_to(&self.scroll, row);
                     }
                 }
             }
-            Err(why) => {
-                // The folder cannot be read: the browser stays where it was, with its rows.
-                self.listing.fail(gn, why.clone());
-                self.nav.failed(&loc);
-                self.want_select = None;
-                self.status = Some((why, true));
-                self.reset_path_text(cx);
+            Msg::OpDone { dir, what, result } => {
+                let here = self.cwd().dir() == Some(dir.as_path());
+                let place = safe_text(dir.display().to_string().as_bytes());
+                match result {
+                    Ok(select) if here => {
+                        self.status = Some((format!("{what}: done."), false));
+                        self.want_select = select;
+                        self.refresh(cx);
+                    }
+                    Ok(_) => self.toast(ToastLevel::Info, format!("{what}: done in {place}."), cx),
+                    Err(why) if here => self.status = Some((format!("{what} failed: {why}"), true)),
+                    Err(why) => self.toast(
+                        ToastLevel::Warning,
+                        format!("{what} in {place} failed: {why}"),
+                        cx,
+                    ),
+                }
+            }
+            Msg::Deleted { dir, summary } => {
+                let here = self.cwd().dir() == Some(dir.as_path());
+                let text = summary.summary_text();
+                let bad = summary.failed > 0;
+                if here {
+                    self.status = Some((text, bad));
+                    self.sel.clear();
+                    self.refresh(cx);
+                } else {
+                    let place = safe_text(dir.display().to_string().as_bytes());
+                    self.toast(
+                        if bad {
+                            ToastLevel::Warning
+                        } else {
+                            ToastLevel::Info
+                        },
+                        format!("In {place}: {text}"),
+                        cx,
+                    );
+                }
+            }
+            Msg::PropertiesTarget {
+                seq,
+                dir,
+                entry,
+                path_text,
+                target,
+            } => {
+                if seq != self.properties_seq || self.cwd().dir() != Some(dir.as_path()) {
+                    return;
+                }
+                let details = super::menu::properties_with_target(
+                    &entry,
+                    &path_text,
+                    Some(target.as_deref().map_err(|_| ())),
+                );
+                self.open_properties_dialog(details, cx);
             }
         }
         cx.notify();
     }
 
     pub fn go(&mut self, to: Loc, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
         let from_name = self
             .cwd()
             .dir()
@@ -604,6 +913,7 @@ impl LocalView {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
         let at = self.cwd().clone();
         self.nav.go(at);
         self.list(cx);
@@ -724,6 +1034,18 @@ impl LocalView {
                 self.refresh(cx);
                 true
             }
+            "f2" if !m.control && !m.alt && !m.shift => {
+                self.rename_prompt(cx);
+                true
+            }
+            "f7" if !m.control && !m.alt && !m.shift => {
+                self.new_folder_prompt(cx);
+                true
+            }
+            "delete" if !m.control && !m.alt && !m.shift => {
+                self.delete_prompt(cx);
+                true
+            }
             "a" if m.control && !m.alt && !m.shift => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
@@ -781,7 +1103,8 @@ impl LocalView {
             self.sel.click(row, Mods::None, &self.listing);
         }
         let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
-        let items = super::menu::local_items(kind, self.sel.visible_count(&self.listing));
+        let writable = self.cwd().dir().is_some();
+        let items = super::menu::local_items(kind, self.sel.visible_count(&self.listing), writable);
         let me = cx.weak_entity();
         cx.emit(LocalEvent::Menu(super::menu::MenuRequest {
             items,
@@ -801,6 +1124,204 @@ impl LocalView {
         }
     }
 
+    fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        let Some(dir) = self.cwd().dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let this = cx.weak_entity();
+        cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Prompt(
+            PromptSpec {
+                title: "New folder".into(),
+                label: "Name of the new folder:".into(),
+                initial: String::new(),
+                allow_empty: false,
+                confirm_label: "Create".into(),
+                then: Rc::new(move |name, _w, cx| {
+                    let dir = dir.clone();
+                    let _ = this.update(cx, |v, cx| v.make_folder(dir, name, cx));
+                }),
+            },
+        ))));
+    }
+
+    fn make_folder(&mut self, dir: PathBuf, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if let Err(why) = check_local_name(&name) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let op_dir = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { local_mkdir(&op_dir, &name).map(Some) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.on_msg(
+                    Msg::OpDone {
+                        dir,
+                        what: "Create folder",
+                        result: res,
+                    },
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    fn rename_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        let Some(dir) = self.cwd().dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let entries = self.sel.entries_in_order(&self.listing);
+        let [e] = entries.as_slice() else {
+            self.toast(ToastLevel::Info, "Select one item to rename.".into(), cx);
+            return;
+        };
+        let (initial, label) = if e.altered {
+            (
+                String::new(),
+                format!(
+                    "\"{}\" has unusual characters, so it cannot be edited. New name:",
+                    e.shown()
+                ),
+            )
+        } else {
+            (e.shown().to_string(), "New name:".to_string())
+        };
+        let this = cx.weak_entity();
+        let from = e.raw.to_vec();
+        cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Prompt(
+            PromptSpec {
+                title: "Rename".into(),
+                label,
+                initial,
+                allow_empty: false,
+                confirm_label: "Rename".into(),
+                then: Rc::new(move |name, _w, cx| {
+                    let (dir, from) = (dir.clone(), from.clone());
+                    let _ = this.update(cx, |v, cx| v.rename_to(dir, from, name, cx));
+                }),
+            },
+        ))));
+    }
+
+    fn rename_to(&mut self, dir: PathBuf, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
+        let to = to.trim().to_string();
+        if let Err(why) = check_local_name(&to) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let op_dir = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { local_rename(&op_dir, &from, &to).map(Some) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.on_msg(
+                    Msg::OpDone {
+                        dir,
+                        what: "Rename",
+                        result: res,
+                    },
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    fn delete_prompt(&mut self, cx: &mut Context<Self>) {
+        self.properties_seq = self.properties_seq.wrapping_add(1);
+        let Some(dir) = self.cwd().dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .sel
+            .entries_in_order(&self.listing)
+            .into_iter()
+            .map(|e| (e.raw.to_vec(), e.kind))
+            .collect();
+        if items.is_empty() {
+            self.toast(ToastLevel::Info, "Select what to delete first.".into(), cx);
+            return;
+        }
+        let n = items.len();
+        let mut details: Vec<crate::binding_trust::DetailLine> = items
+            .iter()
+            .take(8)
+            .map(|(raw, kind)| crate::binding_trust::DetailLine {
+                label: kind_label(*kind).into(),
+                text: safe_text(raw),
+                danger: *kind == FileType::Dir,
+            })
+            .collect();
+        if n > 8 {
+            details.push(crate::binding_trust::DetailLine {
+                label: String::new(),
+                text: format!("and {} more", n - 8),
+                danger: false,
+            });
+        }
+        let this = cx.weak_entity();
+        let spec = ConfirmSpec {
+            title: format!("Delete {n} item{}?", plural(n as u64)),
+            message: format!(
+                "Delete {n} item{} from {}? This cannot be undone. Folders are deleted with everything inside them.",
+                plural(n as u64),
+                safe_text(dir.display().to_string().as_bytes())
+            ),
+            confirm_label: format!("Delete {n}"),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details,
+            then: Rc::new(move |_w, cx| {
+                let (dir, items) = (dir.clone(), items.clone());
+                let _ = this.update(cx, |v, cx| v.start_delete(dir, items, cx));
+            }),
+        };
+        cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn start_delete(
+        &mut self,
+        dir: PathBuf,
+        items: Vec<(Vec<u8>, FileType)>,
+        cx: &mut Context<Self>,
+    ) {
+        let op_dir = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move { local_delete_many(&op_dir, &items) })
+                .await;
+            let _ = this.update(cx, |v, cx| v.on_msg(Msg::Deleted { dir, summary }, cx));
+        })
+        .detach();
+    }
+
+    fn open_properties_dialog(&mut self, details: Vec<(String, String)>, cx: &mut Context<Self>) {
+        cx.emit(LocalEvent::App(AppRequest::Open(DialogKind::Confirm(
+            ConfirmSpec {
+                title: "Properties".into(),
+                message: String::new(),
+                confirm_label: "OK".into(),
+                danger: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: super::menu::detail_lines(details),
+                then: Rc::new(|_w, _cx| {}),
+            },
+        ))));
+    }
+
     fn menu_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
         use super::menu::Choice;
         let cursor = self.sel.cursor_row(&self.listing);
@@ -810,6 +1331,8 @@ impl LocalView {
                     self.open_row(r, cx);
                 }
             }
+            Some(Choice::Rename) => self.rename_prompt(cx),
+            Some(Choice::Delete) => self.delete_prompt(cx),
             Some(Choice::CopyPath) => {
                 let entries = self.sel.entries_in_order(&self.listing);
                 // Control and bidi characters in a name are copied as visible marks, never raw.
@@ -835,22 +1358,41 @@ impl LocalView {
                 }
             }
             Some(Choice::Properties) => {
+                self.properties_seq = self.properties_seq.wrapping_add(1);
+                let seq = self.properties_seq;
                 if let Some(e) = cursor.and_then(|r| self.listing.at(r)).cloned() {
-                    let path = safe_text(self.path_of(&e).display().to_string().as_bytes());
-                    let details = super::menu::properties(&e, &path);
-                    cx.emit(LocalEvent::App(AppRequest::Open(
-                        crate::app::DialogKind::Confirm(crate::app::ConfirmSpec {
-                            title: "Properties".into(),
-                            message: String::new(),
-                            confirm_label: "OK".into(),
-                            danger: false,
-                            unattended: false,
-                            quiet_period: false,
-                            alt: None,
-                            details: super::menu::detail_lines(details),
-                            then: Rc::new(|_w, _cx| {}),
-                        }),
-                    )));
+                    let full_path = self.path_of(&e);
+                    let path_text = safe_text(full_path.display().to_string().as_bytes());
+                    if e.kind == FileType::Symlink
+                        && let Some(dir) = self.cwd().dir().map(Path::to_path_buf)
+                    {
+                        cx.spawn(async move |this, cx| {
+                            let target = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    without_disk_box(|| std::fs::read_link(&full_path))
+                                        .map(|p| raw_of(p.as_os_str()))
+                                        .map_err(|_| ())
+                                })
+                                .await;
+                            let _ = this.update(cx, |v, cx| {
+                                v.on_msg(
+                                    Msg::PropertiesTarget {
+                                        seq,
+                                        dir,
+                                        entry: e,
+                                        path_text,
+                                        target,
+                                    },
+                                    cx,
+                                )
+                            });
+                        })
+                        .detach();
+                    } else {
+                        let details = super::menu::properties(&e, &path_text);
+                        self.open_properties_dialog(details, cx);
+                    }
                 }
             }
             _ => {}
@@ -1320,6 +1862,188 @@ mod tests {
         let ln = es.iter().find(|e| e.shown() == "ln").expect("ln");
         assert_eq!(ln.kind, FileType::Symlink);
     }
+
+    #[test]
+    fn local_name_validation_rejects_traversal_and_separators() {
+        for windows in [false, true] {
+            assert!(check_local_name_for("valid-name_1.txt", windows).is_ok());
+            for bad in [
+                "",
+                "   ",
+                "\t ",
+                ".",
+                "..",
+                "a/b",
+                "a\\b",
+                "../escape",
+                "..\\escape",
+                "a\0b",
+                "a\nb",
+            ] {
+                assert!(
+                    check_local_name_for(bad, windows).is_err(),
+                    "windows={windows} {bad:?}"
+                );
+            }
+            assert!(check_local_name_for(&"x".repeat(256), windows).is_err());
+        }
+        // Windows-specific rules: drive-relative prefix, ADS, reserved chars, trailing dots/spaces,
+        // and reserved device stems (with or without extensions/trailing spaces).
+        for bad_win in [
+            "C:foo",
+            "C:foo.txt",
+            "file.txt:stream",
+            "foo:$DATA",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "COM9.log",
+            "COM\u{00B9}",
+            "COM\u{00B2}.txt",
+            "COM\u{00B3}",
+            "LPT1",
+            "LPT9",
+            "LPT\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}.dat",
+            "CONIN$",
+            "CONOUT$.txt",
+            "CON .txt",
+        ] {
+            assert!(
+                check_local_name_for(bad_win, true).is_err(),
+                "windows should reject {bad_win:?}"
+            );
+        }
+        // Unix allows colons/trailing dots (unless slash/NUL/control/dot-dot).
+        assert!(check_local_name_for("a:b", false).is_ok());
+        assert!(check_local_name_for("CON.txt", false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_rename_refuses_distinct_hard_links_and_allows_case_only_rename() {
+        let t = tempfile::tempdir().expect("temp dir");
+        let foo = t.path().join("foo.txt");
+        std::fs::write(&foo, b"data").expect("write");
+
+        // Two hard links to the same inode must NEVER succeed as a no-op rename.
+        let bar = t.path().join("bar.txt");
+        std::fs::hard_link(&foo, &bar).expect("hard_link");
+        let err = local_rename(t.path(), b"foo.txt", "bar.txt").unwrap_err();
+        assert_eq!(err, "An item with that name already exists.");
+        assert!(foo.exists() && bar.exists());
+
+        // On case-sensitive filesystems where `foo.txt` and `Foo.txt` can be distinct hard links
+        // to the same inode, `local_rename` must also return AlreadyExists instead of a no-op!
+        let foo_cap = t.path().join("Foo.txt");
+        if std::fs::hard_link(&foo, &foo_cap).is_ok() {
+            let err2 = local_rename(t.path(), b"foo.txt", "Foo.txt").unwrap_err();
+            assert_eq!(err2, "An item with that name already exists.");
+            std::fs::remove_file(&foo_cap).unwrap();
+        }
+        std::fs::remove_file(&bar).unwrap();
+
+        // Now `foo.txt` has nlink == 1: case-only rename on case-insensitive FS (e.g. macOS APFS)
+        // succeeds and updates the filename casing.
+        assert_eq!(
+            local_rename(t.path(), b"foo.txt", "Foo.txt").unwrap(),
+            b"Foo.txt"
+        );
+        let names: Vec<String> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Foo.txt"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_rename_allows_unicode_nfd_case_only_rename_on_macos() {
+        let t = tempfile::tempdir().expect("temp dir");
+        let nfd = "cafe\u{0301}.txt";
+        let nfc_upper = "CAF\u{00C9}.txt";
+        std::fs::write(t.path().join(nfd), b"coffee").expect("write");
+        assert_eq!(
+            local_rename(t.path(), nfd.as_bytes(), nfc_upper).unwrap(),
+            nfc_upper.as_bytes()
+        );
+        assert_eq!(std::fs::read(t.path().join(nfc_upper)).unwrap(), b"coffee");
+    }
+
+    #[test]
+    fn local_mkdir_creates_folder_and_refuses_overwrite_or_traversal() {
+        let t = tempfile::tempdir().expect("temp dir");
+        assert!(local_mkdir(t.path(), "sub").is_ok());
+        assert!(t.path().join("sub").is_dir());
+        assert!(local_mkdir(t.path(), "sub").is_err(), "must not overwrite");
+        assert!(local_mkdir(t.path(), "../escape").is_err());
+        assert!(local_mkdir(t.path(), "a\\b").is_err());
+    }
+
+    #[test]
+    fn local_rename_renames_and_refuses_clobbering_or_traversal() {
+        let t = tempfile::tempdir().expect("temp dir");
+        std::fs::write(t.path().join("a.txt"), b"alpha").expect("write a");
+        std::fs::write(t.path().join("b.txt"), b"beta").expect("write b");
+
+        assert!(
+            local_rename(t.path(), b"a.txt", "b.txt").is_err(),
+            "must not overwrite"
+        );
+        assert_eq!(std::fs::read(t.path().join("b.txt")).unwrap(), b"beta");
+        assert!(local_rename(t.path(), b"a.txt", "../c.txt").is_err());
+        assert!(local_rename(t.path(), b"a.txt", "sub\\c.txt").is_err());
+
+        assert_eq!(
+            local_rename(t.path(), b"a.txt", "renamed.txt").unwrap(),
+            b"renamed.txt"
+        );
+        assert!(!t.path().join("a.txt").exists());
+        assert_eq!(
+            std::fs::read(t.path().join("renamed.txt")).unwrap(),
+            b"alpha"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_delete_never_follows_symlinks_and_verifies_kind() {
+        let t = tempfile::tempdir().expect("temp dir");
+        let target_dir = t.path().join("precious");
+        std::fs::create_dir(&target_dir).expect("mkdir");
+        std::fs::write(target_dir.join("keep.txt"), b"important").expect("write");
+
+        let link = t.path().join("dir-link");
+        std::os::unix::fs::symlink(&target_dir, &link).expect("symlink");
+
+        // Deleting a symlink removes only the link, never traversing into `precious`.
+        local_delete_item(&link, FileType::Symlink).expect("delete symlink");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target_dir.join("keep.txt").exists());
+
+        // Kind mismatch check: if a file became a folder, delete refuses.
+        let swapped = t.path().join("swapped");
+        std::fs::create_dir(&swapped).expect("mkdir swapped");
+        std::fs::write(swapped.join("data"), b"1").expect("write");
+        assert!(local_delete_item(&swapped, FileType::File).is_err());
+        assert!(swapped.join("data").exists());
+
+        // Confirmed real directory removes recursively.
+        local_delete_item(&swapped, FileType::Dir).expect("delete real dir");
+        assert!(!swapped.exists());
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -1400,6 +2124,115 @@ mod focus_tests {
             assert!(stale.items.is_empty());
             assert!(stale.label.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn local_delete_prompt_requires_danger_confirmation_before_deleting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("bye.txt");
+        std::fs::write(&file, b"hello").expect("write");
+
+        let (view, cx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        let path = dir.path().to_path_buf();
+        let specs: Rc<std::cell::RefCell<Vec<ConfirmSpec>>> = Rc::new(Default::default());
+        let specs_sub = specs.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let LocalEvent::App(AppRequest::Open(DialogKind::Confirm(spec))) = ev {
+                    specs_sub.borrow_mut().push(spec.clone());
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| v.go(Loc::Dir(path.clone()), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let row = v.listing.row_of(b"bye.txt").expect("bye.txt listed");
+                v.sel.click(row, Mods::None, &v.listing);
+                v.delete_prompt(cx);
+            });
+        });
+
+        let spec = {
+            let guard = specs.borrow();
+            assert_eq!(guard.len(), 1);
+            assert!(guard[0].danger);
+            guard[0].clone()
+        };
+        assert!(file.exists(), "file must not be deleted before confirm");
+
+        cx.update(|window, cx| {
+            (spec.then)(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!file.exists(), "file is removed after danger confirm");
+    }
+
+    #[gpui::test]
+    fn stale_local_properties_symlink_target_is_dropped(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (view, cx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        let path = dir.path().to_path_buf();
+        let opened: Rc<std::cell::RefCell<Vec<String>>> = Rc::new(Default::default());
+        let opened_sub = opened.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let LocalEvent::App(AppRequest::Open(DialogKind::Confirm(spec))) = ev {
+                    opened_sub.borrow_mut().push(spec.title.clone());
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| v.go(Loc::Dir(path.clone()), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let entry = FileEntry::new(
+                    b"ln".to_vec(),
+                    FileType::Symlink,
+                    Some(0),
+                    Some(0),
+                    Some(0o120_777),
+                );
+                v.properties_seq = 1;
+                let stale_seq = 1;
+                v.properties_seq = 2;
+                let current_seq = 2;
+
+                // Stale seq=1 response must be dropped.
+                v.on_msg(
+                    Msg::PropertiesTarget {
+                        seq: stale_seq,
+                        dir: path.clone(),
+                        entry: entry.clone(),
+                        path_text: path.join("ln").display().to_string(),
+                        target: Ok(b"old".to_vec()),
+                    },
+                    cx,
+                );
+                assert!(opened.borrow().is_empty());
+
+                // Current seq=2 response opens the dialog.
+                let path_str = path.join("ln").display().to_string();
+                v.on_msg(
+                    Msg::PropertiesTarget {
+                        seq: current_seq,
+                        dir: path,
+                        entry,
+                        path_text: path_str,
+                        target: Ok(b"new".to_vec()),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().len(), 1);
     }
 }
 

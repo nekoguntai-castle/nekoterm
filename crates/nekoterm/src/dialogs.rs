@@ -19,6 +19,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
         kind,
         DialogKind::Editor(_)
             | DialogKind::Settings(_)
+            | DialogKind::SettingsQuickNew
             | DialogKind::SecretsManager
             | DialogKind::ImportExport
             | DialogKind::Sync
@@ -53,6 +54,17 @@ pub fn open(
             let d = cx.new(|cx| {
                 let mut d = SettingsDialog::new(s, window, cx);
                 d.attach_update(ctl, cx);
+                d
+            });
+            root.push_modal(d, ModalRole::Settings, prev, window, cx);
+        }
+        DialogKind::SettingsQuickNew => {
+            let ctl = root.update_controller();
+            let d = cx.new(|cx| {
+                let mut d =
+                    SettingsDialog::new(crate::app::SettingsSection::QuickCommands, window, cx);
+                d.attach_update(ctl, cx);
+                d.open_quick_new(window, cx);
                 d
             });
             root.push_modal(d, ModalRole::Settings, prev, window, cx);
@@ -98,8 +110,18 @@ pub fn open(
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::X11Trust, prev, window, cx);
         }
+        DialogKind::AgentFwdTrust(spec) => {
+            let d =
+                cx.new(|cx| crate::agent_fwd_dialog::AgentFwdTrustDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx);
+        }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
+        DialogKind::QuickPrompt(spec) => {
+            let d =
+                cx.new(|cx| crate::quick_prompt::QuickCommandPromptDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Prompt(spec) => {
@@ -141,6 +163,10 @@ pub fn open(
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::KnownHosts => {
+            let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
     }
 }
@@ -173,5 +199,6 @@ mod tests {
         assert!(can_open(&DialogKind::Containers, false, false));
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
+        assert!(can_open(&DialogKind::KnownHosts, false, false));
     }
 }

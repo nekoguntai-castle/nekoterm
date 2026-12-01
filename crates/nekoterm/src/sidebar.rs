@@ -1160,20 +1160,23 @@ impl Sidebar {
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
                 let ok = kind_available(&b.kind);
-                (
-                    vec![
-                        MenuItem::new("connect", "Connect").enabled(ok),
-                        MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
-                        MenuItem::new("open_files", "Open files").enabled(b.kind == "ssh"),
-                        MenuItem::new("edit", "Edit...").separator(),
-                        MenuItem::new("duplicate", "Duplicate"),
-                        MenuItem::new("move_to", "Move to group..."),
-                        MenuItem::new("up", "Move up"),
-                        MenuItem::new("down", "Move down"),
-                        MenuItem::new("delete", "Delete...").danger().separator(),
-                    ],
-                    MenuTarget::Bookmark(b.id),
-                )
+                let mut items = vec![
+                    MenuItem::new("connect", "Connect").enabled(ok),
+                    MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
+                    MenuItem::new("open_files", "Open files").enabled(b.kind == "ssh"),
+                    MenuItem::new("edit", "Edit...").separator(),
+                    MenuItem::new("duplicate", "Duplicate"),
+                    MenuItem::new("move_to", "Move to group..."),
+                    MenuItem::new("up", "Move up"),
+                    MenuItem::new("down", "Move down"),
+                    MenuItem::new("delete", "Delete...").danger().separator(),
+                ];
+                if b.kind == "ssh" {
+                    items.push(
+                        MenuItem::new("connect_fresh", "New independent connection").separator(),
+                    );
+                }
+                (items, MenuTarget::Bookmark(b.id))
             }
             Some(NodeInfo::Group { .. }) => (
                 vec![
@@ -1229,6 +1232,9 @@ impl Sidebar {
                 bookmark_id: b,
                 new_tab: true,
             }),
+            ("connect_fresh", MenuTarget::Bookmark(b)) => {
+                cx.emit(AppRequest::ConnectFresh { bookmark_id: b })
+            }
             ("open_files", MenuTarget::Bookmark(b)) => {
                 cx.emit(AppRequest::OpenFiles { bookmark_id: b })
             }

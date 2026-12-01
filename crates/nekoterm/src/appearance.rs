@@ -149,9 +149,13 @@ pub fn term_settings(
     let triggers = compiled_triggers(s);
     let ssh_resource_bar =
         crate::app::extra_bool(s, crate::app::ui_keys::SSH_RESOURCE_BAR).unwrap_or(false);
+    let font_ligatures = crate::ligatures::enabled(&r);
+    let mut font = font_for_setting(&r.font_family, available);
+    font.features = crate::ligatures::font_features(font_ligatures);
     TermSettings {
-        font: font_for_setting(&r.font_family, available),
+        font,
         font_size: clamp_font_size(r.font_size),
+        font_ligatures,
         scrollback_lines: r.scrollback_lines,
         cursor_style: r.cursor_style,
         cursor_blink: r.cursor_blink,
@@ -159,6 +163,8 @@ pub fn term_settings(
         right_click: crate::term_menu::chosen(s),
         terminal_graphics: terminal_graphics(s),
         sticky_prompt: sticky_prompt(s),
+        osc52: crate::osc52::chosen(s),
+        notifications: crate::notifications::chosen(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,
@@ -479,5 +485,28 @@ mod tests {
         let t3 = term_settings(&s2, None, &Values::default(), &fonts());
         assert!(!Arc::ptr_eq(&t1.triggers, &t3.triggers));
         assert!(t3.triggers.is_empty());
+    }
+
+    #[test]
+    fn font_ligatures_resolve_through_profile_and_disable_features_by_default() {
+        let mut g = AppSettings::default();
+        let t = term_settings(&g, None, &Values::default(), &fonts());
+        assert!(!t.font_ligatures);
+        assert_eq!(t.font.features, crate::ligatures::font_features(false));
+
+        let p = profile("lig", serde_json::json!({"ui.font_ligatures": true}));
+        let tp = term_settings(&g, Some(&p), &Values::default(), &fonts());
+        assert!(tp.font_ligatures);
+        assert_eq!(tp.font.features, crate::ligatures::font_features(true));
+
+        g.extra
+            .insert(crate::osc52::KEY.into(), serde_json::json!("off"));
+        g.extra.insert(
+            crate::notifications::KEY.into(),
+            serde_json::json!("always"),
+        );
+        let tg = term_settings(&g, None, &Values::default(), &fonts());
+        assert_eq!(tg.osc52, crate::osc52::Osc52Mode::Off);
+        assert_eq!(tg.notifications, crate::notifications::NotifyMode::Always);
     }
 }

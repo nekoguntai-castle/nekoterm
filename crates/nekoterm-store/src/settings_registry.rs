@@ -718,6 +718,32 @@ const AI_KEY_SOURCES: &[Choice] = &[
     },
 ];
 
+const OSC52_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "write",
+        label: "Write only",
+    },
+];
+
+const NOTIFICATION_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "background",
+        label: "Background tabs",
+    },
+    Choice {
+        value: "always",
+        label: "Always",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -1019,6 +1045,52 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "model context protocol", "tools", "servers", "ai"]),
+    row(
+        "ui.auto_reconnect",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Automatically reconnect dropped SSH and telnet sessions",
+        "When on, an established SSH or telnet session that drops unexpectedly retries with backoff (2s to 30s, up to 5 attempts). Private tabs, authentication failures, host-key rejections, and normal exits never auto-reconnect",
+    )
+    .keywords(&[
+        "reconnect",
+        "auto",
+        "retry",
+        "drop",
+        "disconnect",
+        "network",
+        "ssh",
+        "telnet",
+    ]),
+    row(
+        "ui.ssh_connect_timeout_secs",
+        Kind::Int { min: 5, max: 120 },
+        DefaultValue::Absent(&DefaultValue::Int(15)),
+        Some(Page::General),
+        "SSH connect timeout (seconds)",
+        "Default timeout for TCP connect and SSH handshake (5 to 120 seconds); ssh_config ConnectTimeout takes precedence",
+    )
+    .keywords(&["ssh", "timeout", "connect", "handshake", "seconds"]),
+    row(
+        "ui.ssh_keepalive_secs",
+        Kind::Int { min: 0, max: 300 },
+        DefaultValue::Absent(&DefaultValue::Int(30)),
+        Some(Page::General),
+        "SSH keepalive interval (seconds)",
+        "Default keepalive interval in seconds (0 to 300; 0 disables keepalive); bookmark settings and ssh_config ServerAliveInterval take precedence",
+    )
+    .keywords(&["ssh", "keepalive", "alive", "idle", "heartbeat", "seconds"]),
+    row(
+        "ssh.connection_sharing",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "Share SSH connections across panes and Files",
+        "Reuses an already-authenticated SSH transport for splits, matching tabs, and SFTP file browsing when all security and proxy settings match. Private tabs never share.",
+    )
+    .portable()
+    .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
     // Terminal page
     row(
         "font_family",
@@ -1046,6 +1118,16 @@ static REGISTRY: &[SettingInfo] = &[
     .portable()
     .connection()
     .keywords(&["zoom", "text size", "bigger", "smaller"]),
+    row(
+        "ui.font_ligatures",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Terminal),
+        "Font ligatures",
+        "Render programming ligatures (such as -> and !=) when the chosen font supports them. Absent means off",
+    )
+    .profile()
+    .keywords(&["ligature", "ligatures", "calt", "liga", "font", "arrows"]),
     row(
         "theme_id",
         Kind::Text,
@@ -1200,6 +1282,33 @@ static REGISTRY: &[SettingInfo] = &[
         "clipboard",
         "putty",
         "mouse",
+    ]),
+    row(
+        "ui.osc52",
+        Kind::Choice(OSC52_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("write")),
+        Some(Page::Terminal),
+        "Clipboard access (OSC 52)",
+        "Write only lets programs such as tmux or Neovim copy text to the clipboard without ever letting remote programs read from it. Absent means write only",
+    )
+    .keywords(&["osc52", "osc 52", "clipboard", "copy", "yank", "tmux", "neovim", "remote"]),
+    row(
+        "ui.notifications",
+        Kind::Choice(NOTIFICATION_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("background")),
+        Some(Page::Terminal),
+        "Terminal notifications",
+        "Show a toast when a program sends an escape notification (OSC 9, 777 or 99). Background tabs notifies only when the pane is not focused or the window is inactive. Absent means background tabs",
+    )
+    .keywords(&[
+        "notification",
+        "notifications",
+        "toast",
+        "alert",
+        "osc9",
+        "osc777",
+        "osc99",
+        "background",
     ]),
     row(
         "ui.paste_confirm",
@@ -1569,6 +1678,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.trusted_agent_hosts",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Hosts allowed SSH agent forwarding",
+        "records of host keys the user allowed to receive SSH agent forwarding",
+    )
+    .secret(),
+    row(
         "last_run_version",
         Kind::Text,
         DefaultValue::Unset,
@@ -1726,7 +1844,32 @@ mod tests {
         assert_eq!(eff("ui.bg_image_dim"), json!(60));
         assert_eq!(eff("ui.expanded_groups"), json!([]));
         assert_eq!(eff("ui.confirmed_bindings"), json!([]));
+        assert_eq!(eff("ui.osc52"), json!("write"));
+        assert_eq!(eff("ui.notifications"), json!("background"));
+        assert_eq!(eff("ui.font_ligatures"), json!(false));
         assert_eq!(eff("default_shell"), Value::Null);
+    }
+
+    #[test]
+    fn osc52_notifications_and_ligatures_are_registered_on_terminal_page() {
+        let osc = find("ui.osc52").expect("ui.osc52 registered");
+        assert_eq!(osc.page, Some(Page::Terminal));
+        assert!(osc.check_value(&json!("off")));
+        assert!(osc.check_value(&json!("write")));
+        assert!(!osc.check_value(&json!("read")));
+
+        let notif = find("ui.notifications").expect("ui.notifications registered");
+        assert_eq!(notif.page, Some(Page::Terminal));
+        assert!(notif.check_value(&json!("off")));
+        assert!(notif.check_value(&json!("background")));
+        assert!(notif.check_value(&json!("always")));
+        assert!(!notif.check_value(&json!("never")));
+
+        let lig = find("ui.font_ligatures").expect("ui.font_ligatures registered");
+        assert_eq!(lig.page, Some(Page::Terminal));
+        assert!(lig.scopes.contains(&Scope::Profile));
+        assert!(matches!(lig.kind, Kind::Bool));
+        assert_eq!(lig.default.effective_json(), json!(false));
     }
 
     #[test]
@@ -2184,5 +2327,33 @@ mod search_reset_tests {
         assert!(row.is_changed(&s));
         assert!(row.reset(&mut s));
         assert!(!row.is_changed(&s));
+    }
+
+    #[test]
+    fn ssh_reliability_and_connection_defaults_are_registered() {
+        let ar = find("ui.auto_reconnect").expect("ui.auto_reconnect");
+        assert!(matches!(ar.kind, Kind::Bool));
+        assert_eq!(ar.default.effective_json(), json!(false));
+        assert_eq!(ar.page, Some(Page::General));
+        assert!(ar.check_value(&json!(true)));
+        assert!(!ar.check_value(&json!(1)));
+
+        let ct = find("ui.ssh_connect_timeout_secs").expect("ui.ssh_connect_timeout_secs");
+        assert!(matches!(ct.kind, Kind::Int { min: 5, max: 120 }));
+        assert_eq!(ct.default.effective_json(), json!(15));
+        assert_eq!(ct.page, Some(Page::General));
+        assert!(ct.check_value(&json!(5)));
+        assert!(ct.check_value(&json!(120)));
+        assert!(!ct.check_value(&json!(4)));
+        assert!(!ct.check_value(&json!(121)));
+
+        let ka = find("ui.ssh_keepalive_secs").expect("ui.ssh_keepalive_secs");
+        assert!(matches!(ka.kind, Kind::Int { min: 0, max: 300 }));
+        assert_eq!(ka.default.effective_json(), json!(30));
+        assert_eq!(ka.page, Some(Page::General));
+        assert!(ka.check_value(&json!(0)));
+        assert!(ka.check_value(&json!(300)));
+        assert!(!ka.check_value(&json!(-1)));
+        assert!(!ka.check_value(&json!(301)));
     }
 }

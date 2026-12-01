@@ -1,5 +1,6 @@
 //! Establishing connections (jump chain, proxy, handshake, auth) and using them.
 
+use super::agent_forward::{AgentForward, AgentForwardEvent, AgentForwardStatus};
 use super::algorithms;
 use super::auth::{self, AuthCtx};
 use super::channel::SessionChannel;
@@ -30,9 +31,12 @@ pub struct SshConnection {
     loss: watch::Receiver<Option<SshError>>,
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
+    agent_forward: Arc<AgentForward>,
     defaults: ShellOptions,
     /// `host:port` of the server (the host key was verified under this name).
     peer: String,
+    /// Authenticated username on the target hop (after any `ask_user` prompt).
+    user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
     host_key: Option<String>,
 }
@@ -96,6 +100,7 @@ impl SshConnection {
         let (loss_sig, loss_rx) = LossSignal::new();
         let forwards = ForwardRegistry::new();
         let x11 = X11Forwarder::from_options(opts)?;
+        let agent_forward = AgentForward::from_options(opts);
 
         let hops: Vec<&Endpoint> = opts
             .jumps
@@ -177,6 +182,7 @@ impl SshConnection {
                 loss: loss_sig.clone(),
                 forwards: is_last.then(|| forwards.clone()),
                 x11: if is_last { x11.clone() } else { None },
+                agent_forward: is_last.then(|| agent_forward.clone()),
                 banner_bytes: 0,
                 banners: 0,
                 seen_key: seen_key.clone(),
@@ -249,17 +255,20 @@ impl SshConnection {
                 if let Some(x) = &x11 {
                     x.watch(loss_rx.clone());
                 }
+                agent_forward.watch(loss_rx.clone());
                 let conn = SshConnection {
                     handle,
                     _hops: handles,
                     loss: loss_rx,
                     forwards,
                     peer: format!("{}:{}", ep.host, ep.port),
+                    user: ep.user.clone(),
                     host_key: seen_key
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                     x11,
+                    agent_forward,
                     defaults: ShellOptions {
                         pty: true,
                         term: opts.term.clone(),
@@ -304,6 +313,11 @@ impl SshConnection {
         &self.peer
     }
 
+    /// Authenticated user name on the target hop.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
     /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
     /// (known, or confirmed by the user). Part of the identity of an SFTP session, so a
     /// partial file is only continued against the same server key.
@@ -328,7 +342,14 @@ impl SshConnection {
             .channel_open_session()
             .await
             .map_err(SshError::from)?;
-        shell::start(ch, opts, self.loss.clone(), self.x11.as_deref()).await
+        shell::start(
+            ch,
+            opts,
+            self.loss.clone(),
+            self.x11.as_deref(),
+            Some(&self.agent_forward),
+        )
+        .await
     }
 
     /// Like [`open_shell`](Self::open_shell), but the shell keeps the connection alive: it is
@@ -415,6 +436,33 @@ impl SshConnection {
         }
     }
 
+    /// SSH agent forwarding status on this connection.
+    pub fn agent_forward_status(&self) -> AgentForwardStatus {
+        self.agent_forward.status()
+    }
+
+    /// Subscribe to SSH agent forwarding events (enabled, active, refused, channel changes).
+    pub fn agent_forward_events(&self) -> tokio::sync::broadcast::Receiver<AgentForwardEvent> {
+        self.agent_forward.subscribe()
+    }
+
+    /// Explicitly enable SSH agent forwarding for this connection (after host-key verification
+    /// and user consent). Returns `false` if forwarding was already stopped.
+    pub fn enable_agent_forward(&self) -> bool {
+        self.agent_forward.enable()
+    }
+
+    /// Stop SSH agent forwarding on this connection: closes open forwarded agent channels and
+    /// refuses any future requests. Running shells stay open.
+    pub fn stop_agent_forward(&self) {
+        self.agent_forward.stop();
+    }
+
+    /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.
+    pub(crate) fn subscribe_loss(&self) -> watch::Receiver<Option<SshError>> {
+        self.loss.clone()
+    }
+
     /// True once the transport is gone.
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed() || self.loss.borrow().is_some()
@@ -455,6 +503,7 @@ impl SshConnection {
         if let Some(x) = &self.x11 {
             x.shutdown();
         }
+        self.agent_forward.shutdown();
         let _ = self
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -468,5 +517,6 @@ impl Drop for SshConnection {
         if let Some(x) = &self.x11 {
             x.shutdown();
         }
+        self.agent_forward.shutdown();
     }
 }

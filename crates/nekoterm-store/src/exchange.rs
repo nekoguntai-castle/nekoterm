@@ -1321,7 +1321,7 @@ fn apply(
     }
 
     // ---- quick commands -------------------------------------------------------
-    apply_quick_commands(tx, doc, strat, report)?;
+    apply_quick_commands(tx, doc, strat, report, &plan.bookmark_ids)?;
 
     // ---- settings -----------------------------------------------------------
     if opts.include_settings {
@@ -1635,19 +1635,58 @@ fn apply_quick_commands(
     doc: &ExportDoc,
     strat: MergeStrategy,
     report: &mut ImportReport,
+    bookmark_ids: &HashMap<String, String>,
 ) -> Result<()> {
     let mut touched: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for q in &doc.quick_commands {
         let shown = crate::util::shown_name(&q.name);
+        let mut resolved_bookmark = q
+            .bookmark_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                bookmark_ids
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| id.to_string())
+            });
         let input = QuickCommandInput {
             name: q.name.clone(),
             text: q.text.clone(),
             enter: q.enter,
             description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: resolved_bookmark.clone(),
         };
-        let v = match input.validated() {
+        let mut v = match input.validated() {
             Ok(v) => v,
+            Err(quick_commands::QuickCommandError::BookmarkInvalid)
+                if resolved_bookmark.is_some() =>
+            {
+                // Fall back to global if the bookmark id itself is invalid.
+                resolved_bookmark = None;
+                let retry = QuickCommandInput {
+                    bookmark_id: None,
+                    ..input
+                };
+                match retry.validated() {
+                    Ok(v) => {
+                        report.warnings.push(format!(
+                            "quick command {shown:?}: scoped bookmark id was invalid and was imported as global"
+                        ));
+                        v
+                    }
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("quick command {shown:?} skipped: {e}"));
+                        report.record("quick command", &q.id, &shown, Action::Invalid);
+                        continue;
+                    }
+                }
+            }
             Err(e) => {
                 report
                     .warnings
@@ -1656,6 +1695,14 @@ fn apply_quick_commands(
                 continue;
             }
         };
+        if let Some(ref bid) = v.bookmark_id {
+            if !quick_commands::bookmark_exists_raw(tx, bid)? {
+                report.warnings.push(format!(
+                    "quick command {shown:?}: scoped bookmark was not found and was imported as global"
+                ));
+                v.bookmark_id = None;
+            }
+        }
         // A document that lists one id twice: the first wins, the rest are skipped.
         if !crate::util::valid_id(&q.id) || !seen.insert(q.id.as_str()) {
             report.warnings.push(format!(
@@ -1699,6 +1746,8 @@ fn apply_quick_commands(
                     text: v.text.clone(),
                     enter: v.enter,
                     description: v.description.clone(),
+                    folder: v.folder.clone(),
+                    bookmark_id: v.bookmark_id.clone(),
                     sort_order: quick_commands::next_order_raw(tx)?,
                     reviewed: false,
                 };

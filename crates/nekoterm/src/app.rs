@@ -27,6 +27,8 @@ pub struct Services {
     secret_generation: Arc<AtomicU64>,
     /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
     trust_key: Arc<crate::binding_trust::TrustKey>,
+    /// Shared pool of live SSH connections for multiplexing split panes and SFTP views.
+    ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
 }
 
 impl Global for Services {}
@@ -57,6 +59,7 @@ impl Services {
             secret: Arc::new(Mutex::new(None)),
             secret_generation: Arc::new(AtomicU64::new(0)),
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+            ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
         }
     }
 
@@ -64,6 +67,11 @@ impl Services {
     pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
         self.trust_key = key;
         self
+    }
+
+    /// Shared SSH connection pool across windows/tabs in this profile.
+    pub fn ssh_pool(&self) -> &Arc<nekoterm_core::ssh::SshConnectionPool> {
+        &self.ssh_pool
     }
 
     /// The key that fingerprints resolved connections for confirmed shortcuts.
@@ -297,6 +305,14 @@ pub struct X11TrustSpec {
     pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// The danger confirmation before SSH agent forwarding is enabled for a host (`agent_fwd_dialog`).
+#[derive(Clone)]
+pub struct AgentFwdTrustSpec {
+    pub ask: crate::agent_fwd::AskRequest,
+    /// Run when the user chooses "Remember for this host" (remembers the host key).
+    pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -314,7 +330,9 @@ pub struct PromptSpec {
 pub enum DialogKind {
     Editor(EditTarget),
     Settings(SettingsSection),
+    SettingsQuickNew,
     SecretsManager,
+    KnownHosts,
     ImportExport,
     Sync,
     /// Ask for the vault master password (or create one when the vault is new).
@@ -324,8 +342,12 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// SSH agent forwarding for a host key: cancel / skip / allow once / remember.
+    AgentFwdTrust(AgentFwdTrustSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
+    /// Prompt for `{{placeholder}}` variables of a quick command (`quick_prompt.rs`).
+    QuickPrompt(crate::quick_prompt::QuickPromptSpec),
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
@@ -364,6 +386,10 @@ pub enum AppRequest {
         bookmark_id: String,
         new_tab: bool,
     },
+    /// Open an SSH bookmark in a new tab on its own independent connection (bypassing pooling).
+    ConnectFresh {
+        bookmark_id: String,
+    },
     /// Open the file browser (SFTP) for an SSH bookmark.
     OpenFiles {
         bookmark_id: String,
@@ -372,9 +398,16 @@ pub enum AppRequest {
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
     /// The root applies it to its own copy of the list at once and writes the store.
     RevokeX11Host(String),
+    /// Settings: forget a host that was allowed SSH agent forwarding (by host key fingerprint).
+    RevokeAgentFwdHost(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
+    /// Quick commands were added, edited, duplicated, deleted, or reordered.
     QuickCommandsChanged,
+    /// Open Settings directly to Quick commands (optionally opening the new-command editor).
+    OpenQuickCommands {
+        create: bool,
+    },
     ThemesChanged,
     /// Close Settings (after flushing) and enter toolbar customize mode with its latest config.
     CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
@@ -614,6 +647,13 @@ mod tests {
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
             crate::ui::titlebar::KEY,
+            crate::agent_fwd::SETTING_KEY,
+            crate::reconnect::AUTO_RECONNECT_KEY,
+            crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+            crate::connect::mapping::SSH_KEEPALIVE_KEY,
+            crate::osc52::KEY,
+            crate::notifications::KEY,
+            crate::ligatures::KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }
@@ -666,5 +706,12 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &second));
             assert!(Arc::ptr_eq(&first, &cx.global::<FontsGlobal>().0));
         });
+    }
+
+    #[test]
+    fn services_provides_an_initially_empty_ssh_pool() {
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        assert!(svc.ssh_pool().is_empty());
+        assert_eq!(svc.ssh_pool().total_leases(), 0);
     }
 }

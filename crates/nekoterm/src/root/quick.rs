@@ -9,8 +9,12 @@
 use super::*;
 use crate::quick_review;
 use crate::quick_run::{self, Decision, Facts, FinishFacts, Gate, Outcome};
-use nekoterm_store::quick_commands::has_line_break;
+use nekoterm_store::quick_commands::{
+    check_resolved_text, has_line_break, has_placeholders, parse_placeholders,
+    substitute_placeholders_bounded,
+};
 use nekoterm_store::{Error as StoreError, QuickCommand};
+use std::collections::HashMap;
 
 /// Why a command could not be read for a run.
 enum Lookup {
@@ -165,22 +169,84 @@ impl Root {
         let (go, skipped) = self.quick_targets(src, cx);
         let fp = q.fingerprint();
         let session = self.quick_session(src, cx);
+        let placeholders = parse_placeholders(&q.text);
+        if !placeholders.is_empty() {
+            if q.check().is_err() {
+                self.toast(
+                    ToastLevel::Info,
+                    quick_run::refusal_message(&q.name, quick_run::Refusal::Damaged),
+                    cx,
+                );
+                return;
+            }
+            if let Some(refusal) = quick_run::gate_refusal(self.quick_gate(src, cx)) {
+                self.toast(
+                    ToastLevel::Info,
+                    quick_run::refusal_message(&q.name, refusal),
+                    cx,
+                );
+                return;
+            }
+            let this = cx.entity();
+            let name = q.name.clone();
+            let reviewed = q.reviewed || approved.as_deref() == Some(fp.as_str());
+            let spec = crate::quick_prompt::QuickPromptSpec {
+                name: q.name.clone(),
+                template_text: q.text.clone(),
+                enter: q.enter,
+                reviewed,
+                panes: go.len(),
+                skipped,
+                unattended,
+                placeholders,
+                then: std::rc::Rc::new(move |resolved, window, cx| {
+                    let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
+                    this.update(cx, |r, cx| {
+                        r.finish_quick_command_inner(
+                            id,
+                            fp,
+                            name,
+                            src,
+                            session,
+                            go,
+                            skipped,
+                            Some(resolved),
+                            window,
+                            cx,
+                        )
+                    })
+                }),
+            };
+            self.open_dialog(DialogKind::QuickPrompt(spec), window, cx);
+            return;
+        }
+        let resolved = match substitute_placeholders_bounded(&q.text, &HashMap::new()) {
+            Ok(r) => r,
+            Err(_) => {
+                self.toast(
+                    ToastLevel::Info,
+                    quick_run::refusal_message(&q.name, quick_run::Refusal::Damaged),
+                    cx,
+                );
+                return;
+            }
+        };
         let facts = Facts {
             gate: self.quick_gate(src, cx),
             others: go.len() - 1,
-            has_break: has_line_break(&q.text),
+            has_break: has_line_break(&resolved),
             enter: q.enter,
-            lines: quick_review::line_total(&q.text),
-            chars: q.text.chars().count(),
+            lines: quick_review::line_total(&resolved),
+            chars: resolved.chars().count(),
             reviewed: q.reviewed,
             shown: approved.as_deref() == Some(fp.as_str()),
-            damaged: q.check().is_err(),
+            damaged: q.check().is_err() || check_resolved_text(&resolved).is_err(),
         };
         match quick_run::decide(&facts) {
             Decision::Refuse(r) => {
                 self.toast(ToastLevel::Info, quick_run::refusal_message(&q.name, r), cx)
             }
-            Decision::Send => self.deliver_quick(&q, &go, skipped, cx),
+            Decision::Send => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx),
             Decision::Ask(question) => {
                 let this = cx.entity();
                 let name = q.name.clone();
@@ -192,7 +258,7 @@ impl Root {
                     unattended,
                     quiet_period: false,
                     alt: None,
-                    details: quick_run::detail_lines(&q.text, q.enter),
+                    details: quick_run::detail_lines(&resolved, q.enter),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
                         this.update(cx, |r, cx| {
@@ -211,6 +277,7 @@ impl Root {
     /// command says (`quick_run::answer_check`), to the pane it was about, which must still be
     /// ready, and under broadcast only to panes that were promised it and still receive. Answering
     /// "Run" is the review of the shown content.
+    #[allow(clippy::too_many_arguments)]
     fn finish_quick_command(
         &mut self,
         id: String,
@@ -220,6 +287,25 @@ impl Root {
         session: u64,
         planned: Vec<PaneId>,
         skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_quick_command_inner(
+            id, shown, name, src, session, planned, skipped, None, window, cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_quick_command_inner(
+        &mut self,
+        id: String,
+        shown: String,
+        name: String,
+        src: PaneId,
+        session: u64,
+        planned: Vec<PaneId>,
+        skipped: usize,
+        override_text: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -265,10 +351,14 @@ impl Root {
                     .and_then(|p| p.view.terminal(cx))
                     .map(|t| t.read(cx).session_token());
                 let gate_of = |p: PaneId| gates.get(&p).copied().unwrap_or(Gate::NotAtTerminal);
+                let damaged = q.as_ref().is_some_and(|q| q.check().is_err())
+                    || override_text
+                        .as_deref()
+                        .is_some_and(|t| check_resolved_text(t).is_err());
                 let outcome = quick_run::finish(&FinishFacts {
                     shown: &shown,
                     now: now_fp.as_deref(),
-                    damaged: q.as_ref().is_some_and(|q| q.check().is_err()),
+                    damaged,
                     src,
                     active: root.ws.active_pane_id(),
                     session_then: session,
@@ -290,7 +380,35 @@ impl Root {
                     }
                     Outcome::Send { panes, skipped } => {
                         if let Some(q) = q {
-                            root.deliver_quick(&q, &panes, skipped, cx);
+                            let resolved = match override_text {
+                                Some(t) => t,
+                                None => {
+                                    match substitute_placeholders_bounded(&q.text, &HashMap::new())
+                                    {
+                                        Ok(r) => r,
+                                        Err(_) => {
+                                            root.toast(
+                                                ToastLevel::Info,
+                                                quick_run::refusal_message(
+                                                    &name,
+                                                    quick_run::Refusal::Damaged,
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
+                            if check_resolved_text(&resolved).is_err() {
+                                root.toast(
+                                    ToastLevel::Info,
+                                    quick_run::refusal_message(&name, quick_run::Refusal::Damaged),
+                                    cx,
+                                );
+                                return;
+                            }
+                            root.deliver_quick(&q.name, &resolved, q.enter, &panes, skipped, cx);
                         }
                     }
                 }
@@ -298,20 +416,22 @@ impl Root {
         );
     }
 
-    /// Send the command to each pane of `go` and say so when it was more than one.
+    /// Send `text` (with optional `enter`) to each pane of `go` and say so when it was more than one.
     fn deliver_quick(
         &mut self,
-        q: &QuickCommand,
+        cmd_name: &str,
+        text: &str,
+        enter: bool,
         go: &[PaneId],
         skipped: usize,
         cx: &mut Context<Self>,
     ) {
         for id in go {
             if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
-                t.update(cx, |v, cx| v.run_text(&q.text, q.enter, cx));
+                t.update(cx, |v, cx| v.run_text(text, enter, cx));
             }
         }
-        let name = crate::ui::display::display_text(&q.name, 60);
+        let name = crate::ui::display::display_text(cmd_name, 60);
         if go.len() > 1 || skipped > 0 {
             let mut m = format!(
                 "Quick command \"{name}\" sent to {} pane{}.",
@@ -435,6 +555,12 @@ impl Root {
                     return root.run_quick_command(id, None, true, window, cx);
                 }
                 let content = q.fingerprint();
+                let preview_text = if has_placeholders(&q.text) {
+                    q.text.clone()
+                } else {
+                    substitute_placeholders_bounded(&q.text, &HashMap::new())
+                        .unwrap_or_else(|_| q.text.clone())
+                };
                 let this = cx.entity();
                 let spec = app::ConfirmSpec {
                     title: "Run this keyboard shortcut?".into(),
@@ -443,14 +569,14 @@ impl Root {
                         chord.pretty(),
                         crate::ui::display::display_text(&q.name, 60),
                         if q.enter { " and presses Enter" } else { "" },
-                        quick_review::summary(&q.text),
+                        quick_review::summary(&preview_text),
                     ),
                     confirm_label: "Run and allow".into(),
                     danger: true,
                     unattended: true,
                     quiet_period: false,
                     alt: None,
-                    details: quick_run::detail_lines(&q.text, q.enter),
+                    details: quick_run::detail_lines(&preview_text, q.enter),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, content) = (rec.clone(), id.clone(), content.clone());
                         this.update(cx, |r, cx| {

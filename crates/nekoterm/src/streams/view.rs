@@ -73,14 +73,21 @@ pub enum StreamEvent {
     /// The user clicked the mark of a question this pane is too small for: an explicit move,
     /// honoured by the root at once (like `SshEvent::ClaimKeyboard`).
     ClaimKeyboard,
-    /// Enter on a dead tab: the root reloads the saved password and calls `restart`.
-    ReconnectRequested,
+    /// Enter on a dead tab or auto-reconnect: the root reloads the saved password (unless `auto`) and calls `restart`.
+    ReconnectRequested {
+        auto: bool,
+    },
     /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
     Activity {
         bell: bool,
     },
     /// A rate-limited trigger alert matched terminal output.
     TriggerAlert(String),
+    /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
+    Notification {
+        title: String,
+        body: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +181,9 @@ pub struct StreamView {
     banner_aside: bool,
     /// The last banner the user acted on (Reconnect, retry, Close).
     answered: Option<QuestionId>,
+    /// Bounded opt-in auto-reconnect state and countdown task (Telnet only).
+    auto_reconnect: crate::reconnect::AutoReconnect,
+    _auto_reconnect_task: Option<gpui::Task<()>>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -239,6 +249,8 @@ impl StreamView {
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
+            auto_reconnect: crate::reconnect::AutoReconnect::new(),
+            _auto_reconnect_task: None,
         };
         // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
         let dialog = v.dialog_focus.clone();
@@ -301,6 +313,8 @@ impl StreamView {
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
+            auto_reconnect: crate::reconnect::AutoReconnect::new(),
+            _auto_reconnect_task: None,
         }
     }
     pub fn is_ended(&self) -> bool {
@@ -432,6 +446,10 @@ impl StreamView {
             plan.release_password();
             return;
         }
+        if stream_target_changed(&self.plan, self.edited, &plan) {
+            self.auto_reconnect.reset_for_new_target();
+            self._auto_reconnect_task = None;
+        }
         self.plan.release_password();
         self.plan = plan;
         self.edited = false;
@@ -516,6 +534,10 @@ impl StreamView {
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the previous terminal closes its session and flushes its log.
         // Its text is kept for the new session (nothing is kept from a session that never printed).
+        self._auto_reconnect_task = None;
+        if self.auto_reconnect.is_counting_down() {
+            self.auto_reconnect.on_manual_reconnect();
+        }
         if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
             self.kept = Some(old);
         }
@@ -587,7 +609,7 @@ impl StreamView {
             )
         });
         self._sub = Some(
-            cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
+            cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
                 ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
                 ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
@@ -598,9 +620,13 @@ impl StreamView {
                     })
                 }
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
-                ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
                 ViewEvent::TriggerAlert(name) => cx.emit(StreamEvent::TriggerAlert(name.clone())),
+                ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
+                    title: title.clone(),
+                    body: body.clone(),
+                }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
@@ -627,6 +653,8 @@ impl StreamView {
         self.last_login = st.login;
         if st.was_connected() && !self.established {
             self.established = true;
+            self.auto_reconnect.on_connected();
+            self._auto_reconnect_task = None;
             cx.emit(StreamEvent::Established);
         }
         if st.login != was_login
@@ -647,7 +675,140 @@ impl StreamView {
         cx.notify();
     }
 
-    fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
+    pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect.on_manual_reconnect();
+        self._auto_reconnect_task = None;
+        cx.notify();
+    }
+
+    pub fn is_auto_reconnect_attempting(&self) -> bool {
+        self.auto_reconnect.is_attempting()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_auto_reconnect_counting_down(&self) -> bool {
+        self.auto_reconnect.is_counting_down()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_stream_for_test(&mut self) {
+        self.term = None;
+        self._sub = None;
+        self._obs = None;
+        self.ended = Some(SessionEnd::Lost("drop".into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_arm_countdown(&mut self) -> u64 {
+        self.stop_stream_for_test();
+        self.auto_reconnect.on_connected();
+        let (g, _) = self
+            .auto_reconnect
+            .on_disconnect(
+                Transport::Telnet,
+                &Reason::ConnectionLost("drop".into()),
+                true,
+                false,
+                Instant::now(),
+            )
+            .expect("arm");
+        g
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enter_attempting(&mut self) {
+        let g = self.test_arm_countdown();
+        let future = Instant::now() + Duration::from_secs(60);
+        assert!(self.auto_reconnect.take_due(g, future));
+    }
+
+    pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect.cancel();
+        self._auto_reconnect_task = None;
+        cx.notify();
+    }
+
+    fn maybe_schedule_auto_reconnect(
+        &mut self,
+        reason: &Reason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = crate::reconnect::enabled(&crate::app::settings(cx));
+        let now = Instant::now();
+        let min_delay = self
+            .retry_at
+            .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        let Some((generation, delay)) = self.auto_reconnect.on_disconnect_at(
+            self.transport(),
+            reason,
+            enabled,
+            self.plan.private,
+            min_delay,
+            now,
+        ) else {
+            self._auto_reconnect_task = None;
+            return;
+        };
+        let until = now + delay;
+        self._auto_reconnect_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let now = Instant::now();
+                if now >= until {
+                    break;
+                }
+                let left = until.saturating_duration_since(now);
+                cx.background_executor()
+                    .timer(left.min(Duration::from_secs(1)) + Duration::from_millis(20))
+                    .await;
+                let keep_going = this
+                    .update(cx, |v, cx| {
+                        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
+                            v.cancel_auto_reconnect(cx);
+                            return false;
+                        }
+                        let still =
+                            v.down() && !v.edit_open() && v.auto_reconnect.is_counting_down();
+                        cx.notify();
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.fire_auto_reconnect(generation, window, cx);
+            });
+        }));
+    }
+
+    fn fire_auto_reconnect(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
+            self.cancel_auto_reconnect(cx);
+            return;
+        }
+        if !self.down()
+            || self.edit_open()
+            || self.reconnecting()
+            || !self.may_retry()
+            || self.auto_reconnect.is_attempting()
+        {
+            return;
+        }
+        if !self.auto_reconnect.take_due(generation, Instant::now()) {
+            return;
+        }
+        self._auto_reconnect_task = None;
+        self.trigger_reconnect(true, window, cx);
+    }
+
+    fn on_end(&mut self, end: SessionEnd, window: &mut Window, cx: &mut Context<Self>) {
         if self.ended.is_some() {
             return;
         }
@@ -656,6 +817,8 @@ impl StreamView {
             self.popover = None;
         }
         if end.is_clean() {
+            self.auto_reconnect.cancel();
+            self._auto_reconnect_task = None;
             cx.emit(StreamEvent::Close);
         }
         // Read live status directly from `shared.stream`: `on_end` runs before `cx.observe`
@@ -664,12 +827,25 @@ impl StreamView {
         // Back-off: an attempt that never connected makes the next one wait longer.
         if st.was_connected() {
             self.failures = 0;
+            if !self.established {
+                self.established = true;
+                self.auto_reconnect.on_connected();
+            }
         } else {
             self.failures = self.failures.saturating_add(1);
         }
         let wait = retry_delay(self.failures);
         self.retry_at = Some(Instant::now() + wait);
+        let reason = Reason::from_end(self.transport(), &end, st.was_connected());
+        let retryable =
+            !end.is_clean() && crate::reconnect::is_retryable_end(self.transport(), &end, &reason);
         self.ended = Some(end);
+        if retryable {
+            self.maybe_schedule_auto_reconnect(&reason, window, cx);
+        } else {
+            self.auto_reconnect.cancel();
+            self._auto_reconnect_task = None;
+        }
         cx.emit(StreamEvent::WantsFocus);
         cx.notify();
         // Repaint the banner as the wait runs down.
@@ -706,6 +882,17 @@ impl StreamView {
         {
             cx.stop_propagation();
             self.bring_banner_back(cx);
+            return;
+        }
+        if self.auto_reconnect.is_counting_down()
+            && ks.key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && !m.shift
+        {
+            cx.stop_propagation();
+            self.cancel_auto_reconnect(cx);
             return;
         }
         let mods = Mods {
@@ -905,6 +1092,10 @@ impl StreamView {
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
         self.asked = None;
+        if self.auto_reconnect.is_attempting() || self.auto_reconnect.is_counting_down() {
+            self.auto_reconnect.cancel();
+            self._auto_reconnect_task = None;
+        }
         cx.notify();
     }
 
@@ -919,13 +1110,18 @@ impl StreamView {
         if !self.may_retry() {
             return;
         }
+        self.on_manual_reconnect(cx);
+        self.trigger_reconnect(false, window, cx);
+    }
+
+    fn trigger_reconnect(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.answered = self.banner_id();
         if self.edited {
             self.start(window, cx);
             return;
         }
         self.asked = Some(Instant::now());
-        cx.emit(StreamEvent::ReconnectRequested);
+        cx.emit(StreamEvent::ReconnectRequested { auto });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
     }
@@ -945,6 +1141,8 @@ impl StreamView {
             Action::Reconnect => self.ask_reconnect(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
+                self.auto_reconnect.cancel();
+                self._auto_reconnect_task = None;
                 self.answered = self.banner_id();
                 cx.emit(StreamEvent::Close)
             }
@@ -955,6 +1153,8 @@ impl StreamView {
         if !self.down() {
             return;
         }
+        self.auto_reconnect.cancel();
+        self._auto_reconnect_task = None;
         self.banner_aside = false;
         let kind = self.form_kind();
         let initial: Vec<String> = match &self.plan.target {
@@ -1021,6 +1221,8 @@ impl StreamView {
         if !self.down() {
             return;
         }
+        self.auto_reconnect.reset_for_new_target();
+        self._auto_reconnect_task = None;
         self.answered = self.banner_id();
         self.plan.release_password();
         self.plan.set_password(None);
@@ -1051,6 +1253,7 @@ impl StreamView {
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Click::Act(a) => self.run_action(a, None, window, cx),
+            Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
         }
@@ -1216,6 +1419,10 @@ impl StreamView {
             return;
         }
         cx.stop_propagation();
+        if esc && self.auto_reconnect.is_counting_down() {
+            self.cancel_auto_reconnect(cx);
+            return;
+        }
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             self.banner_aside = true;
             cx.emit(StreamEvent::WantsFocus);
@@ -1268,6 +1475,9 @@ impl StreamView {
         {
             notes.push(disconnect::TOO_SOON.to_string());
         }
+        if let Some(msg) = self.auto_reconnect.stopped_message() {
+            notes.push(msg.to_string());
+        }
         let reconnect_to = match &self.plan.target {
             StreamTarget::Telnet { session: t, .. } => disconnect::target_label(&t.host, t.port),
             StreamTarget::Serial(s) => disconnect::target_label(&s.port, 0),
@@ -1280,6 +1490,7 @@ impl StreamView {
             reconnect_to,
             pending: self.reconnecting(),
             wait,
+            auto_reconnect: self.auto_reconnect.countdown(Instant::now()),
             form,
             hint,
         })
@@ -1712,7 +1923,22 @@ impl Render for StreamView {
 
 impl Drop for StreamView {
     fn drop(&mut self) {
+        self._auto_reconnect_task = None;
+        self.auto_reconnect.cancel();
         self.plan.release_password();
+    }
+}
+
+fn stream_target_changed(prev: &StreamPlan, prev_edited: bool, next: &StreamPlan) -> bool {
+    if prev_edited || prev.private != next.private {
+        return true;
+    }
+    match (&prev.target, &next.target) {
+        (StreamTarget::Telnet { session: a, .. }, StreamTarget::Telnet { session: b, .. }) => {
+            a.host != b.host || a.port != b.port || a.login_user() != b.login_user()
+        }
+        (StreamTarget::Serial(a), StreamTarget::Serial(b)) => a.port != b.port,
+        _ => true,
     }
 }
 
@@ -1769,5 +1995,156 @@ mod tests {
         assert_eq!(next_baud(100_000, -1), Some(57_600));
         assert_eq!(next_baud(921_600, 1), None);
         assert_eq!(next_baud(300, -1), None);
+    }
+
+    #[cfg(not(windows))]
+    fn test_telnet_plan(host: &str, port: u16) -> StreamPlan {
+        StreamPlan {
+            target: StreamTarget::Telnet {
+                session: nekoterm_store::model::TelnetSession {
+                    host: host.into(),
+                    port,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            label: host.into(),
+            bookmark_id: None,
+            trust: None,
+            log: None,
+            terminal: Default::default(),
+            notices: Vec::new(),
+            private: false,
+        }
+    }
+
+    #[test]
+    fn stream_target_changed_detects_endpoint_and_edited_changes() {
+        let a = test_telnet_plan("one.example", 23);
+        let same = test_telnet_plan("one.example", 23);
+        assert!(!stream_target_changed(&a, false, &same));
+        assert!(stream_target_changed(&a, true, &same));
+
+        let diff_host = test_telnet_plan("two.example", 23);
+        assert!(stream_target_changed(&a, false, &diff_host));
+
+        let diff_port = test_telnet_plan("one.example", 2323);
+        assert!(stream_target_changed(&a, false, &diff_port));
+
+        let mut diff_priv = same.clone();
+        diff_priv.private = true;
+        assert!(stream_target_changed(&a, false, &diff_priv));
+    }
+
+    #[cfg(not(windows))]
+    fn set_auto_reconnect_global(cx: &mut gpui::VisualTestContext, enabled: bool) {
+        cx.update(|_, app| {
+            let mut s = nekoterm_store::settings::AppSettings::default();
+            crate::reconnect::set_enabled(&mut s, enabled);
+            app.set_global(crate::app::SettingsGlobal(Arc::new(s)));
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_disabling_setting_and_may_retry_block_auto_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new(
+                test_telnet_plan("one.example", 23),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v.term = None;
+            v._sub = None;
+            v._obs = None;
+            v.ended = Some(SessionEnd::Lost("drop".into()));
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        let requested = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_c = requested.clone();
+        cx.update(|_, app| {
+            app.subscribe(&view, move |_, ev: &StreamEvent, _| {
+                if matches!(ev, StreamEvent::ReconnectRequested { .. }) {
+                    req_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        // 1. Respects may_retry(): when retry_at is in the future, fire_auto_reconnect does not fire.
+        let gen_id = view.update(cx, |v, _| {
+            v.auto_reconnect.on_connected();
+            v.retry_at = Some(Instant::now() + Duration::from_secs(30));
+            let (g, _) = v
+                .auto_reconnect
+                .on_disconnect(
+                    Transport::Telnet,
+                    &Reason::ConnectionLost("drop".into()),
+                    true,
+                    false,
+                    Instant::now(),
+                )
+                .expect("arm");
+            g
+        });
+        cx.update(|w, app| {
+            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+        });
+        assert_eq!(requested.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+
+        // 2. Disabling ui.auto_reconnect cancels the active countdown cleanly.
+        set_auto_reconnect_global(cx, false);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+        });
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+        assert_eq!(requested.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_restart_with_new_destination_resets_ever_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new(
+                test_telnet_plan("one.example", 23),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v.term = None;
+            v._sub = None;
+            v._obs = None;
+            v.ended = Some(SessionEnd::Lost("drop".into()));
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        view.update(cx, |v, _| v.auto_reconnect.on_connected());
+        assert!(view.read_with(cx, |v, _| v.auto_reconnect.ever_connected()));
+
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.restart(test_telnet_plan("two.example", 23), w, cx);
+                v.term = None;
+                v._sub = None;
+                v._obs = None;
+                v.on_end(SessionEnd::Lost("drop".into()), w, cx);
+            });
+        });
+
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.ever_connected()));
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
     }
 }

@@ -157,13 +157,24 @@ pub fn ssh_args(t: &Target) -> SshArgs {
 }
 
 /// Resolve a checked target once: SSH through ssh_config (`load` supplies it), others as they are.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_target(
     t: &Target,
     load: impl FnOnce() -> Result<std::sync::Arc<nekoterm_core::ssh::SshConfig>, String>,
 ) -> Result<Resolved, String> {
+    resolve_target_with(t, None, load)
+}
+
+/// [`resolve_target`] applying global UI SSH defaults from `settings` when `ssh_config` does not override them.
+pub fn resolve_target_with(
+    t: &Target,
+    settings: Option<&nekoterm_store::settings::AppSettings>,
+    load: impl FnOnce() -> Result<std::sync::Arc<nekoterm_core::ssh::SshConfig>, String>,
+) -> Result<Resolved, String> {
     let r = match t.scheme {
-        Scheme::Ssh => Resolved::Ssh(Box::new(crate::ssh_view::SshStart::from_args_in(
+        Scheme::Ssh => Resolved::Ssh(Box::new(crate::ssh_view::SshStart::from_args_in_with(
             &ssh_args(t),
+            settings,
             load,
         )?)),
         Scheme::Telnet => Resolved::Telnet {
@@ -312,12 +323,13 @@ impl Root {
             return;
         };
         let t = target.clone();
+        let settings = app::settings(cx);
         app::bg_in(
             window,
             cx,
             move || {
                 let bookmarks = svc.store().list_bookmarks().unwrap_or_default();
-                let resolved = resolve_target(&t, || {
+                let resolved = resolve_target_with(&t, Some(&settings), || {
                     nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
                 });
                 (deep_link::matching_bookmark(&bookmarks, &t), resolved)
@@ -410,11 +422,12 @@ impl Root {
             }
         };
         let t = target.clone();
+        let settings = app::settings(cx);
         app::bg_in(
             window,
             cx,
             move || {
-                resolve_target(&t, || {
+                resolve_target_with(&t, Some(&settings), || {
                     nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
                 })
             },

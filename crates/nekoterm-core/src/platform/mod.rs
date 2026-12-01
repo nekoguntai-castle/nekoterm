@@ -477,7 +477,7 @@ pub fn normalize_pipe_name(s: &str) -> Option<String> {
 /// Accepted ambiguity: because a backslash is not doubled, a value that ends in a backslash
 /// shows it right before the closing quote (`"C:\dir\"`, which reads like an escaped quote),
 /// and a literal `\n` typed by the user looks like an escaped line feed.
-pub(crate) fn quote_untrusted(s: &str, max: usize) -> String {
+pub fn quote_untrusted(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max) + 4);
     out.push('"');
     let mut chars = s.chars();
@@ -570,6 +570,44 @@ pub fn agent_choice(explicit: Option<&Path>) -> Result<Option<AgentChoice>, Stri
     agent_choice_with(explicit, std::env::var_os("SSH_AUTH_SOCK"), cfg!(windows))
 }
 
+/// Sanitised one-line description of an [`AgentEndpoint`] for UI display and logs.
+pub fn sanitize_agent_endpoint(endpoint: &AgentEndpoint) -> String {
+    match endpoint {
+        AgentEndpoint::UnixSocket(p) | AgentEndpoint::NamedPipe(p) => {
+            quote_untrusted(&p.to_string_lossy(), 120)
+        }
+        AgentEndpoint::Pageant => "Pageant".to_string(),
+    }
+}
+
+/// Validate that `path` is a local Windows named pipe (`\\.\pipe\...`) before opening it.
+/// Rejects remote UNC pipe paths (`\\server\pipe\...`) with `PermissionDenied` so callers
+/// cannot authenticate over SMB to an untrusted host.
+#[cfg_attr(not(all(windows, feature = "ssh")), allow(dead_code))]
+pub(crate) fn validated_local_pipe(path: &Path) -> std::io::Result<String> {
+    let raw = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-UTF-8 Windows named pipe path",
+        )
+    })?;
+    normalize_pipe_name(raw).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-local or invalid Windows named pipe path",
+        )
+    })
+}
+
+/// Connect a bidirectional byte stream to the local SSH agent endpoint.
+/// Pageant does not provide a socket or named-pipe stream and returns `Unsupported`.
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_agent_stream(
+    endpoint: &AgentEndpoint,
+) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_agent_stream(endpoint).await
+}
+
 // -------------------------------------------------------------- file security
 
 /// Make `opts` create files readable by the owner only (0600 on Unix; a no-op on Windows,
@@ -606,6 +644,130 @@ pub fn dir_is_shared(path: &Path) -> bool {
 /// Show a folder in the system file manager. Returns once the helper program has been started.
 pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     os::open_in_file_manager(dir)
+}
+
+/// Returns `true` when `name` has an executable, script-launcher, or package extension that
+/// must never be opened through an OS launcher/editor.
+pub fn is_dangerous_edit_extension(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .or_else(|| trimmed.strip_prefix('.').filter(|s| !s.contains('.')));
+    let Some(ext) = ext else {
+        return false;
+    };
+    const DANGEROUS: &[&str] = &[
+        "exe", "bat", "cmd", "com", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp",
+        "scr", "pif", "lnk", "reg", "ps1", "cpl", "msc", "jar", "dll", "app", "pkg", "dmg",
+        "command", "tool", "terminal", "inetloc", "webloc", "scpt", "workflow", "action",
+        "desktop", "appimage",
+    ];
+    DANGEROUS.iter().any(|d| ext.eq_ignore_ascii_case(d))
+}
+
+/// Pure Linux `$VISUAL` / `$EDITOR` selection: accepts only a single safe GUI editor command
+/// without shell metacharacters (terminal-only editors like `vim` or `nano` cannot run without a
+/// TTY here, so the caller falls back to `xdg-open`).
+pub fn linux_editor_command(
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    const GUI_EDITORS: &[&str] = &[
+        "code",
+        "codium",
+        "cursor",
+        "zed",
+        "subl",
+        "sublime_text",
+        "gedit",
+        "gnome-text-editor",
+        "kate",
+        "kwrite",
+        "mousepad",
+        "xed",
+        "pluma",
+        "geany",
+        "leafpad",
+        "featherpad",
+        "gvim",
+        "neovide",
+        "emacs",
+        "lapce",
+        "atom",
+        "pulsar",
+        "lite-xl",
+        "meld",
+        "notepadqq",
+    ];
+    for raw in [visual, editor].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '|' | '&'
+                            | ';'
+                            | '$'
+                            | '`'
+                            | '>'
+                            | '<'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '*'
+                            | '?'
+                            | '!'
+                            | '\''
+                            | '"'
+                            | '\\'
+                    )
+            })
+        {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(prog) = parts.next() else {
+            continue;
+        };
+        if prog.contains('=') {
+            continue;
+        }
+        let base = Path::new(prog)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(prog);
+        if GUI_EDITORS.iter().any(|e| base.eq_ignore_ascii_case(e)) {
+            let args = parts.map(str::to_string).collect();
+            return Some((prog.to_string(), args));
+        }
+    }
+    None
+}
+
+/// Open a local temporary file strictly in a text editor (never executes bundles, launchers, or
+/// executables).
+pub fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_dangerous_edit_extension(name)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Executable or launcher files cannot be opened in a local editor.",
+        ));
+    }
+    os::open_in_editor(path)
+}
+
+/// Atomically rename `from` to `to` without replacing a distinct existing entry, while allowing
+/// same-entry case/Unicode-normalization renames on case-insensitive filesystems.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    os::rename_no_replace(from, to)
 }
 
 /// Give a file we just created owner-only protection (the protected DACL on Windows, see the
@@ -1071,5 +1233,120 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains('\x1b') && !e.contains('\n'));
+    }
+
+    #[test]
+    fn local_pipe_validator_rejects_remote_unc_and_accepts_local_pipe() {
+        let err = validated_local_pipe(Path::new(r"\\evil\pipe\openssh-ssh-agent")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err_slash =
+            validated_local_pipe(Path::new("//evil/pipe/openssh-ssh-agent")).unwrap_err();
+        assert_eq!(err_slash.kind(), std::io::ErrorKind::PermissionDenied);
+
+        assert_eq!(
+            validated_local_pipe(Path::new(r"\\.\pipe\openssh-ssh-agent"))
+                .expect("local pipe accepted"),
+            r"\\.\pipe\openssh-ssh-agent"
+        );
+    }
+
+    #[test]
+    fn dangerous_edit_extensions_are_rejected_and_safe_ones_allowed() {
+        for bad in [
+            "run.exe",
+            "SCRIPT.BAT",
+            "launch.cmd",
+            "old.com",
+            "evil.vbs",
+            "evil.vbe",
+            "evil.js",
+            "evil.jse",
+            "evil.wsf",
+            "evil.wsh",
+            "evil.hta",
+            "inst.msi",
+            "patch.msp",
+            "saver.scr",
+            "old.pif",
+            "short.lnk",
+            "keys.reg",
+            "deploy.ps1",
+            "panel.cpl",
+            "snap.msc",
+            "app.jar",
+            "lib.dll",
+            "Malware.app",
+            "Update.pkg",
+            "Disk.dmg",
+            "run.command",
+            "run.tool",
+            "profile.terminal",
+            "link.inetloc",
+            "site.webloc",
+            "auto.scpt",
+            "auto.workflow",
+            "auto.action",
+            "launcher.desktop",
+            "Tool.AppImage",
+            "trail.exe. ",
+            ".desktop",
+        ] {
+            assert!(is_dangerous_edit_extension(bad), "should reject {bad}");
+        }
+        for ok in [
+            "config.toml",
+            "notes.txt",
+            "README.md",
+            ".env",
+            ".bashrc",
+            "script.sh",
+            "main.rs",
+            "data.json",
+            "Makefile",
+        ] {
+            assert!(!is_dangerous_edit_extension(ok), "should allow {ok}");
+        }
+    }
+
+    #[test]
+    fn linux_editor_command_picks_safe_gui_editors_only() {
+        assert_eq!(
+            linux_editor_command(Some("code --wait"), Some("vim")),
+            Some(("code".into(), vec!["--wait".into()]))
+        );
+        assert_eq!(
+            linux_editor_command(Some("vim"), Some("gedit")),
+            Some(("gedit".into(), vec![]))
+        );
+        assert_eq!(linux_editor_command(Some("nano"), Some("vi")), None);
+        assert_eq!(
+            linux_editor_command(Some("code; rm -rf /"), Some("kate")),
+            Some(("kate".into(), vec![]))
+        );
+    }
+
+    #[test]
+    fn open_in_editor_refuses_dangerous_extensions_before_launching() {
+        let err = open_in_editor(Path::new("/tmp/nonexistent-evil.command")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn rename_no_replace_renames_and_refuses_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        std::fs::write(&a, b"alpha").unwrap();
+        std::fs::write(&b, b"beta").unwrap();
+
+        let err = rename_no_replace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&b).unwrap(), b"beta");
+
+        rename_no_replace(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"alpha");
     }
 }

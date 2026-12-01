@@ -12,6 +12,7 @@
 //! All connections run on one shared tokio runtime ([`runtime`]), so callers
 //! without their own runtime can `runtime::spawn` and talk over channels.
 
+pub mod agent_forward;
 pub mod algorithms;
 mod auth;
 mod channel;
@@ -26,6 +27,7 @@ pub mod known_hosts;
 pub mod metrics;
 mod names;
 mod options;
+pub mod pool;
 pub(crate) mod prompter;
 pub mod runtime;
 mod session_trust;
@@ -35,6 +37,9 @@ mod transport;
 mod util;
 pub mod x11;
 
+pub use agent_forward::{
+    AgentForwardEvent, AgentForwardState, AgentForwardStatus, MAX_AGENT_CHANNELS,
+};
 pub use channel::SessionChannel;
 pub use config::{HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked};
 pub use connection::SshConnection;
@@ -47,6 +52,10 @@ pub use names::{valid_host, valid_user};
 pub use options::{
     AuthMethod, ConnectOptions, Endpoint, ForwardSpec, Proxy, StrictHostKeyChecking,
     default_auth_order,
+};
+pub use pool::{
+    AcquireStatus, AcquiredSsh, AuthFingerprint, AuthMaterial, LeasedForward, SharedSshLease,
+    SharedSshObserver, SshConnectionPool, SshShareKey,
 };
 pub use prompter::{
     ChangedHostKey, DenyPrompter, Hop, KbdIntRequest, KbdPrompt, PassphraseRequest,

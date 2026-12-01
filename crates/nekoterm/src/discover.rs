@@ -79,6 +79,7 @@ pub fn group_of(a: &Action) -> Group {
         Action::QuickConnect
         | Action::OpenBookmark { .. }
         | Action::Reconnect
+        | Action::ReconnectFresh
         | Action::OpenFiles
         | Action::FilesArrangement
         | Action::SerialToggleDtr
@@ -91,11 +92,13 @@ pub fn group_of(a: &Action) -> Group {
         | Action::NoticeHistory
         | Action::Containers => Group::Connections,
         Action::ToggleSidebar
+        | Action::ToggleQuickCommands
         | Action::FocusSidebar
         | Action::FocusSearch
         | Action::NewBookmark
         | Action::NewGroup => Group::Sidebar,
         Action::Secrets
+        | Action::ManageKnownHosts
         | Action::LockVault
         | Action::CancelKeychainWait
         | Action::ImportExport

@@ -77,6 +77,11 @@ impl Root {
         self.sidebar_visible && self.panel.mode.shows_files()
     }
 
+    /// Is the dedicated Quick Commands drawer currently shown in the left panel?
+    pub(super) fn quick_drawer_shown(&self) -> bool {
+        self.sidebar_visible && self.panel.mode.shows_quick_commands()
+    }
+
     /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
     pub(super) fn bookmarks_shown(&self) -> bool {
         if !self.sidebar_visible || !self.panel.mode.shows_bookmarks() {
@@ -234,6 +239,67 @@ impl Root {
         self.local = Some((view, sub));
     }
 
+    /// Update the Quick Commands drawer with the active pane's bookmark id and title.
+    pub(super) fn sync_quick_drawer_bookmark(&self, cx: &mut Context<Self>) {
+        let (id, title) = match self.ws.active_pane() {
+            Some((_, ps)) => {
+                let id = ps.bookmark_id.clone();
+                let title = id
+                    .as_ref()
+                    .map(|_| crate::ui::display::title_text(&ps.open_label, "this host"));
+                (id, title)
+            }
+            None => (None, None),
+        };
+        if self
+            .quick_drawer
+            .read(cx)
+            .matches_active_bookmark(id.as_deref(), title.as_deref())
+        {
+            return;
+        }
+        self.quick_drawer
+            .update(cx, |q, cx| q.set_active_bookmark(id, title, cx));
+    }
+
+    /// Toggle the Quick Commands drawer in the left panel.
+    pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_drawer_shown() {
+            let had_left_focus = self.left_has_focus(window, cx);
+            let restore = if self.quick_drawer_prev_mode == PanelMode::QuickCommands {
+                PanelMode::Bookmarks
+            } else {
+                self.quick_drawer_prev_mode
+            };
+            self.panel.mode = restore;
+            self.panel_saved_mode = restore;
+            self.save_panel(cx);
+            let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
+            if self.sidebar_forced {
+                self.set_sidebar_visible(false, window, cx);
+            } else if opened_for_drawer {
+                self.apply_sidebar_shown(window, cx);
+            }
+            if had_left_focus || !self.left_has_focus(window, cx) {
+                self.intent = Some(Intent::ActivePane);
+            }
+            self.sync_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.panel.mode != PanelMode::QuickCommands {
+            self.quick_drawer_prev_mode = self.panel.mode;
+        }
+        if !self.sidebar_visible {
+            self.quick_drawer_opened_sidebar = true;
+            self.apply_sidebar_shown(window, cx);
+        }
+        self.set_panel_mode_inner(PanelMode::QuickCommands, true, window, cx);
+        self.intent = Some(Intent::Sidebar);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
     /// The switch at the top of the panel.
     pub(super) fn set_panel_mode(
         &mut self,
@@ -253,12 +319,20 @@ impl Root {
     ) {
         let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved_mode != mode;
+        if !mode.shows_quick_commands() {
+            self.quick_drawer_prev_mode = mode;
+        } else if self.panel.mode != PanelMode::QuickCommands {
+            self.quick_drawer_prev_mode = self.panel.mode;
+        }
         self.panel.mode = mode;
         self.panel_saved_mode = mode;
         if save && changed {
             self.save_panel(cx);
         }
-        if !self.sidebar_visible {
+        if !mode.shows_quick_commands() && self.quick_drawer_opened_sidebar {
+            self.quick_drawer_opened_sidebar = false;
+            self.set_sidebar_visible(true, window, cx);
+        } else if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
         }
         self.ensure_local(window, cx);
@@ -267,9 +341,13 @@ impl Root {
         if mode.shows_files() && self.panel.side.shows_remote() {
             self.open_dock_for_active(window, cx);
         }
+        if mode.shows_quick_commands() {
+            self.sync_quick_drawer_bookmark(cx);
+            self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        }
         // The keyboard cannot stay in a view that is no longer drawn.
-        if !mode.shows_files()
-            || !mode.shows_bookmarks()
+        if (!mode.shows_files() && !mode.shows_quick_commands())
+            || (!mode.shows_bookmarks() && !mode.shows_quick_commands())
             || (was_in_left && !self.left_has_focus(window, cx))
         {
             self.intent = Some(Intent::ActivePane);
@@ -492,7 +570,7 @@ impl Root {
         match ev {
             SshEvent::App(r) => self.handle_request(r.clone(), None, window, cx),
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
-            SshEvent::ReconnectRequested => self.reconnect_dock(id, window, cx),
+            SshEvent::ReconnectRequested { auto } => self.reconnect_dock(id, *auto, window, cx),
             SshEvent::SavePassword { secret, dest } => {
                 let bm = self
                     .dock_view(id)
@@ -514,6 +592,18 @@ impl Root {
     pub(super) fn reconnect_dock(
         &mut self,
         id: PaneId,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_dock_with_mode(id, false, auto, window, cx);
+    }
+
+    pub(super) fn reconnect_dock_with_mode(
+        &mut self,
+        id: PaneId,
+        fresh: bool,
+        auto: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,11 +616,18 @@ impl Root {
         let v = v.clone();
         let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         // Only a request made now may restart this view if it is still alive when the answer comes.
-        v.update(cx, |v, _| v.mark_reconnect());
+        v.update(cx, |v, cx| {
+            if !auto {
+                v.on_manual_reconnect(cx);
+            }
+            v.mark_reconnect();
+        });
         match bookmark {
-            Some(b) => self.connect_bookmark(b, Dest::Pane(id), window, cx),
+            Some(b) => {
+                self.connect_bookmark_with(b, Dest::Pane { id, fresh }, None, auto, window, cx)
+            }
             None => v.update(cx, |v, cx| {
-                v.restart_same(SavedSecrets::default(), window, cx)
+                v.restart_same_with_mode(SavedSecrets::default(), fresh, window, cx)
             }),
         }
     }
@@ -803,15 +900,31 @@ impl Root {
         let p = self.palette;
         let side = self.acting_side();
         let s = self.bar_state_with(shown_remote, cx);
-        let (colour, label) = match side {
-            Which::Local => (p.side_local, "Local".to_string()),
+        let (colour, label, label_tooltip) = match side {
+            Which::Local => (p.side_local, "Local".to_string(), "Local".to_string()),
             Which::Remote => {
-                let (name, private) = self.active_host(cx).map_or_else(
+                let host = self.active_host(cx);
+                let (name, private) = host.as_ref().map_or_else(
                     || ("no server".to_string(), false),
-                    |a| (a.1, host_is_private(&a.0)),
+                    |a| (a.1.clone(), host_is_private(&a.0)),
                 );
                 let mark = if private { " (private)" } else { "" };
-                (p.side_remote, format!("Remote: {name}{mark}"))
+                let label = format!("Remote: {name}{mark}");
+                let shared = host
+                    .as_ref()
+                    .and_then(|(k, _)| self.dock_at(k))
+                    .and_then(|i| match &self.docks[i].state.view {
+                        Pane::Ssh(v) => {
+                            let n = v.read(cx).shared_channels();
+                            (n > 1).then_some(n)
+                        }
+                        _ => None,
+                    });
+                let tip = match shared {
+                    Some(n) => format!("{label}\nShared SSH connection ({n} channels)"),
+                    None => label.clone(),
+                };
+                (p.side_remote, label, tip)
             }
         };
         let remote = side == Which::Remote;
@@ -851,7 +964,7 @@ impl Root {
                 "Upload: works on the server side (click into it first)",
                 "Download: works on the server side (click into it first)",
                 "Up one folder (Backspace)",
-                "New folder: works on the server side",
+                "New folder (F7)",
             )
         };
         div()
@@ -871,7 +984,7 @@ impl Root {
             // Cut with "…" at paint time, the full name in the tooltip (rc.4 second on-screen
             // check, item 4: "Remote: nek" was cut with no mark).
             .child(
-                crate::ui::ellipsis::fitted("files-bar-label", label.clone(), label, p)
+                crate::ui::ellipsis::fitted("files-bar-label", label, label_tooltip, p)
                     .ml(px(6.0))
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::BOLD)
@@ -938,20 +1051,20 @@ impl Root {
         let mut items = Vec::new();
         if side == Which::Remote {
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
-            items.push(
-                MenuItem::new("bar-rename", "Rename")
-                    .shortcut("F2")
-                    .enabled(s.rename),
-            );
-            items.push(
-                MenuItem::new("bar-delete", "Delete")
-                    .shortcut("Delete")
-                    .enabled(s.delete)
-                    .danger(),
-            );
         } else if cfg!(windows) {
             items.push(MenuItem::new("bar-drives", "Drives").enabled(s.drives));
         }
+        items.push(
+            MenuItem::new("bar-rename", "Rename")
+                .shortcut("F2")
+                .enabled(s.rename),
+        );
+        items.push(
+            MenuItem::new("bar-delete", "Delete")
+                .shortcut("Delete")
+                .enabled(s.delete)
+                .danger(),
+        );
         items.push(
             MenuItem::new("bar-copy-path", "Copy path")
                 .enabled(s.copy_path)
@@ -1246,11 +1359,18 @@ impl Root {
                 pick(PanelMode::Both),
             ),
         ];
+        let qc_active = mode == PanelMode::QuickCommands;
+        let qc_tip = crate::discover::action_tip(
+            &self.keymap,
+            "Quick commands",
+            &Action::ToggleQuickCommands,
+        );
+        let qc_hover = p.hover;
         let bar = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .px(px(6.0))
             .h(px(left_panel::metrics::SHOW_BAR))
             .flex_none()
@@ -1272,7 +1392,49 @@ impl Root {
                         "A server's file browser that is not on screen wants a look: a question to answer or a transfer that failed.".into()
                     })
                 },
-            ));
+            ))
+            .child(
+                div()
+                    .id("left-quick-commands")
+                    .ml_auto()
+                    .flex_none()
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(if qc_active { p.accent } else { p.border }))
+                    .bg(hsla(if qc_active { p.selected } else { p.raised }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(qc_hover)))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::QUICK_CMD,
+                        hsla(if qc_active { p.selected_text } else { p.text_dim }),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
+                    .on_click(cx.listener(|this, _e: &ClickEvent, window, cx| {
+                        this.toggle_quick_commands(window, cx);
+                    })),
+            );
+
+        if mode.shows_quick_commands() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(bar)
+                .child(
+                    div()
+                        .debug_selector(|| "left-quick-commands-body".to_string())
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(self.quick_drawer.clone()),
+                )
+                .into_any_element();
+        }
 
         // The plan, from the size the panel body had when it last painted.
         let shown_remote = self.shown_remote(cx);
@@ -1762,18 +1924,21 @@ impl Root {
 
     // ------------------------------------------------------------ the pure facts, for tests
 
-    /// Is the keyboard's current place the bookmark list or the docked Files view (only counting
-    /// views that are currently shown)? (For the focus rules in `root.rs`.)
+    /// Is the keyboard's current place the bookmark list, Quick Commands drawer, or the docked
+    /// Files view (only counting views that are currently shown)? (For the focus rules in `root.rs`.)
     pub(super) fn left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         (self.bookmarks_shown() && self.sidebar.read(cx).has_focus(window, cx))
+            || (self.quick_drawer_shown() && self.quick_drawer.read(cx).has_focus(window, cx))
             || self.dock_has_focus(window, cx)
     }
 
-    /// Does any handle belonging to the left panel (bookmark list, local browser, or any docked
-    /// remote browser, whether currently shown or hidden) hold gpui focus? Used by `focus_place`
-    /// so a hidden left-panel handle is classified as `Place::Other` rather than `Place::Unknown`.
+    /// Does any handle belonging to the left panel (bookmark list, Quick Commands drawer, local
+    /// browser, or any docked remote browser, whether currently shown or hidden) hold gpui focus?
+    /// Used by `focus_place` so a hidden left-panel handle is classified as `Place::Other` rather
+    /// than `Place::Unknown`.
     pub(super) fn any_left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.sidebar.read(cx).has_focus(window, cx)
+            || self.quick_drawer.read(cx).has_focus(window, cx)
             || self.local.as_ref().is_some_and(|(l, _)| {
                 l.read(cx)
                     .handles(cx)

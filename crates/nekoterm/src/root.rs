@@ -442,6 +442,7 @@ pub(crate) enum ModalRole {
     Settings,
     Link,
     X11Trust,
+    AgentFwdTrust,
     UnlockQueue(Entity<crate::secrets_ui::UnlockDialog>),
     ShortcutTrust(String),
 }
@@ -491,14 +492,20 @@ fn should_drop_preview<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Dest {
     NewTab,
+    /// Open in a new tab with its own independent SSH connection (bypasses the shared pool).
+    NewTabFresh,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
     ActiveIfDead,
     /// A new tab that takes the place of a Reconnect tab: the placeholder is closed only after the
     /// new tab was really opened (the connect may wait for an unlock or a question, fail, or be
     /// cancelled, and the placeholder must stay until then).
     Replace(PaneId),
-    /// Reconnect this pane (by id; it may have been closed meanwhile).
-    Pane(PaneId),
+    /// Reconnect this pane (by id; it may have been closed meanwhile). `fresh` forces a brand-new
+    /// independent SSH connection instead of reusing the pool, applied only once confirmed.
+    Pane {
+        id: PaneId,
+        fresh: bool,
+    },
     /// Not a connection: the "Save password" offer of this pane waits for the unlock (its own purpose
     /// in the same queue; the bookmark id is the offer's bookmark).
     SaveOffer(PaneId),
@@ -608,6 +615,12 @@ fn stale_replace(dest: &Dest, placeholder_exists: bool) -> bool {
     matches!(dest, Dest::Replace(_)) && !placeholder_exists
 }
 
+/// Whether a `Dest` targets a Files (SFTP) pane (either opening a new Files pane or
+/// reconnecting an existing Files pane).
+fn dest_is_files(dest: &Dest, existing_is_files: bool) -> bool {
+    matches!(dest, Dest::Files(_)) || existing_is_files
+}
+
 impl Dest {
     fn placement(&self) -> Placement {
         match self {
@@ -646,8 +659,9 @@ impl PendingQueue {
             return false;
         }
         // A newer request for the same pane replaces the older one.
-        if let Dest::Pane(id) = p.dest {
-            self.items.retain(|q| q.dest != Dest::Pane(id));
+        if let Dest::Pane { id, .. } = p.dest {
+            self.items
+                .retain(|q| !matches!(q.dest, Dest::Pane { id: qid, .. } if qid == id));
         }
         self.items.push(p);
         true
@@ -661,7 +675,7 @@ impl PendingQueue {
     }
     fn drop_pane(&mut self, id: PaneId) {
         self.items.retain(|q| {
-            q.dest != Dest::Pane(id)
+            !matches!(q.dest, Dest::Pane { id: qid, .. } if qid == id)
                 && q.dest != Dest::Replace(id)
                 && q.dest != Dest::SaveOffer(id)
                 && !matches!(q.dest, Dest::Split { target, .. } if target == id)
@@ -798,6 +812,11 @@ pub struct Root {
     /// Whether this window was created with the custom title bar (creation-only in gpui).
     custom_titlebar: bool,
     sidebar: Entity<Sidebar>,
+    quick_drawer: Entity<crate::quick_drawer::QuickDrawer>,
+    quick_drawer_prev_mode: crate::left_panel::PanelMode,
+    /// True when `ToggleQuickCommands` revealed an otherwise-hidden sidebar so toggling it off
+    /// hides the sidebar symmetrically without overwriting `SIDEBAR_VISIBLE`.
+    quick_drawer_opened_sidebar: bool,
     sidebar_visible: bool,
     /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
     sidebar_pref: bool,
@@ -865,6 +884,9 @@ pub struct Root {
     /// Connections waiting to be asked about trusted X11 forwarding, oldest first. Questions are
     /// asked one at a time and only when no other dialog is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    /// Connections waiting to be asked about SSH agent forwarding, oldest first.
+    agent_fwd_asks:
+        std::collections::VecDeque<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
     /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
     key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
@@ -926,6 +948,7 @@ pub struct Root {
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
+    _quick_drawer_sub: Option<Subscription>,
     /// File browsers that were closed with transfers running: the app waits (a bounded time) for
     /// the engine to remove their partial files before it exits.
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
@@ -1186,6 +1209,31 @@ impl Root {
         root
     }
 
+    #[cfg(all(test, not(windows)))]
+    fn new_in_memory_for_test(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Root {
+        let mut root = Self::new_bare(window, cx, Vec::new(), true);
+        root.initial = None;
+        let settings = store.settings().unwrap_or_default();
+        let themes = store
+            .list_themes()
+            .unwrap_or_else(|_| nekoterm_store::theme::builtin_themes());
+        let profiles = store.list_profiles().unwrap_or_default();
+        root.on_store_opened(
+            Ok(Opened {
+                store,
+                settings,
+                themes,
+                profiles,
+                trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+                profile_existed: false,
+                restore: (None, crate::update::restore::Taken::NoFile),
+            }),
+            window,
+            cx,
+        );
+        root
+    }
+
     fn new_bare(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1218,6 +1266,7 @@ impl Root {
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let ai_panel = cx.new(|cx| crate::ai_panel::AiPanel::new(window, cx));
         let widgets_panel = cx.new(|cx| crate::widgets_panel::WidgetsPanel::new(window, cx));
+        let quick_drawer = cx.new(|cx| crate::quick_drawer::QuickDrawer::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
         cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         let update = cx.new(|_| crate::update::UpdateController::new());
@@ -1252,6 +1301,9 @@ impl Root {
             keymap,
             custom_titlebar,
             sidebar: sidebar.clone(),
+            quick_drawer: quick_drawer.clone(),
+            quick_drawer_prev_mode: crate::left_panel::PanelMode::Bookmarks,
+            quick_drawer_opened_sidebar: false,
             sidebar_visible: true,
             sidebar_pref: true,
             sidebar_forced: false,
@@ -1286,6 +1338,7 @@ impl Root {
             next_modal: 1,
             shortcut_lookups: std::collections::HashSet::new(),
             x11_asks: std::collections::VecDeque::new(),
+            agent_fwd_asks: std::collections::VecDeque::new(),
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
@@ -1322,6 +1375,7 @@ impl Root {
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
+            _quick_drawer_sub: None,
             cleanups: Vec::new(),
         };
         // A tree that loads or changes redraws the marks that depend on it; a sidebar context
@@ -1365,6 +1419,13 @@ impl Root {
             window,
             |this, _p, ev: &crate::widgets_panel::WidgetsPanelEvent, window, cx| {
                 this.on_widgets_panel_event(ev.clone(), window, cx)
+            },
+        ));
+        root._quick_drawer_sub = Some(cx.subscribe_in(
+            &quick_drawer,
+            window,
+            |this, _q, req: &AppRequest, window, cx| {
+                this.handle_request(req.clone(), None, window, cx)
             },
         ));
         // The update mark in the tab bar follows the controller.
@@ -1448,24 +1509,27 @@ impl Root {
             match i {
                 Initial::Stream(plan) => self.open_stream(*plan, window, cx),
                 Initial::Open(o) => self.enqueue_open(o, window, cx),
-                Initial::Ssh(args) => match SshStart::from_args(&args) {
-                    Ok(start) => self.open_ssh(
-                        start,
-                        SavedSecrets::default(),
-                        Layers::default(),
-                        None,
-                        window,
-                        cx,
-                    ),
-                    Err(e) => {
-                        eprintln!("nekoterm: {e}");
-                        self.open_quick_connect(
-                            Some((crate::ssh_view::strip_target_password(&args.target), e)),
+                Initial::Ssh(args) => {
+                    let s = app::settings(cx);
+                    match SshStart::from_args_with(&args, Some(&s)) {
+                        Ok(start) => self.open_ssh(
+                            start,
+                            SavedSecrets::default(),
+                            Layers::default(),
+                            None,
                             window,
                             cx,
-                        );
+                        ),
+                        Err(e) => {
+                            eprintln!("nekoterm: {e}");
+                            self.open_quick_connect(
+                                Some((crate::ssh_view::strip_target_password(&args.target), e)),
+                                window,
+                                cx,
+                            );
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -1656,6 +1720,7 @@ impl Root {
                     cx,
                 );
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
             }
         }
         self.open_initial(window, cx);
@@ -2212,6 +2277,26 @@ impl Root {
         self.refresh_palette(cx);
         self.refresh_toolbar_refs(cx);
         self.measured.set(None);
+        if old.ssh_connection_sharing
+            && !settings.ssh_connection_sharing
+            && let Some(svc) = app::services(cx)
+        {
+            svc.ssh_pool().detach_all();
+        }
+        for (_, p) in self.ws.panes() {
+            if let Pane::Ssh(v) = &p.view {
+                v.update(cx, |v, _| {
+                    v.set_sharing_enabled(settings.ssh_connection_sharing)
+                });
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view {
+                v.update(cx, |v, _| {
+                    v.set_sharing_enabled(settings.ssh_connection_sharing)
+                });
+            }
+        }
         self.apply_to_panes(window, cx);
         self.apply_sizes(window, cx);
         self.schedule_auto_lock(cx);
@@ -2748,6 +2833,9 @@ impl Root {
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
             ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
             ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+            ViewEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
         });
         self.push_tab(
             id,
@@ -2893,7 +2981,7 @@ impl Root {
             ),
             SshEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            SshEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            SshEvent::ReconnectRequested { auto } => this.connect_pane_again(id, *auto, window, cx),
             SshEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -2905,10 +2993,16 @@ impl Root {
                 this.sync_unlock_dialog(window, cx);
             }
             SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
+            SshEvent::AgentFwdAsk(req) => {
+                this.agent_fwd_ask(req.clone(), v.downgrade(), window, cx)
+            }
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
             SshEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+            SshEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
         });
         let placed = self
             .push_tab(
@@ -3028,9 +3122,14 @@ impl Root {
             }
             StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            StreamEvent::ReconnectRequested { auto } => {
+                this.connect_pane_again(id, *auto, window, cx)
+            }
             StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
             StreamEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+            StreamEvent::Notification { title, body } => {
+                this.pane_notification(id, title, body, window, cx)
+            }
             StreamEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
                     this.intent = Some(Intent::ActivePane);
@@ -3128,7 +3227,9 @@ impl Root {
             }
             RemoteDesktopViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             RemoteDesktopViewEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-            RemoteDesktopViewEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            RemoteDesktopViewEvent::ReconnectRequested => {
+                this.connect_pane_again(id, false, window, cx)
+            }
             RemoteDesktopViewEvent::Bell => this.pane_activity(id, true, cx),
             RemoteDesktopViewEvent::ClaimKeyboard => {
                 if this.ws.is_active(id) {
@@ -3602,6 +3703,38 @@ impl Root {
         }
     }
 
+    /// A terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) arrived from `pane`. Show a toast
+    /// naming the tab when allowed by `ui.notifications` (never leaking raw untrusted text to logs).
+    fn pane_notification(
+        &mut self,
+        pane: PaneId,
+        title: &str,
+        body: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
+        let focused_active = shown && self.ws.is_active(pane);
+        let mode = crate::notifications::chosen(&self.settings);
+        if !crate::notifications::should_notify(mode, focused_active, window.is_window_active()) {
+            return;
+        }
+        let tab_label = self
+            .ws
+            .tabs
+            .get(tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("Terminal");
+        let text = crate::notifications::format_toast(tab_label, title, body);
+        if !text.is_empty() {
+            self.toast(ToastLevel::Info, text, cx);
+        }
+    }
+
     /// A pane printed output that changed its screen, or rang the bell: mark it when its tab is
     /// not the one on screen (`tab_activity`). A docked pane is in no tab and gets no mark.
     fn pane_activity(&mut self, pane: PaneId, bell: bool, cx: &mut Context<Self>) {
@@ -3658,10 +3791,37 @@ impl Root {
     }
 
     /// Connect a pane's session again. A bookmark pane loads its secrets afresh (and asks for an
-    /// unlock if the vault is locked); a quick-connect pane has none.
-    fn connect_pane_again(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    /// unlock if the vault is locked, unless `auto` is true); a quick-connect pane has none.
+    fn connect_pane_again(
+        &mut self,
+        pane: PaneId,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_pane_with_mode(pane, false, auto, window, cx)
+    }
+
+    /// Connect a pane's session again on a brand-new independent SSH transport.
+    fn connect_pane_again_fresh(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_pane_with_mode(pane, true, false, window, cx)
+    }
+
+    fn connect_pane_with_mode(
+        &mut self,
+        pane: PaneId,
+        fresh: bool,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dock_by_id(pane).is_some() {
-            self.reconnect_dock(pane, window, cx);
+            self.reconnect_dock_with_mode(pane, fresh, auto, window, cx);
             return;
         }
         self.broadcast_reconcile(true, cx);
@@ -3670,9 +3830,24 @@ impl Root {
         };
         if let Pane::Stream(v) = &ps.view {
             // Only a request made now may restart this pane if it is still alive when the answer comes.
-            v.update(cx, |v, _| v.mark_reconnect());
+            v.update(cx, |v, cx| {
+                if !auto {
+                    v.on_manual_reconnect(cx);
+                }
+                v.mark_reconnect();
+            });
             match ps.bookmark_id.clone() {
-                Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+                Some(b) => self.connect_bookmark_with(
+                    b,
+                    Dest::Pane {
+                        id: pane,
+                        fresh: false,
+                    },
+                    None,
+                    auto,
+                    window,
+                    cx,
+                ),
                 None => {
                     let v = v.clone();
                     v.update(cx, |v, cx| v.restart_same(window, cx));
@@ -3682,7 +3857,15 @@ impl Root {
         }
         if let Pane::RemoteDesktop(v) = &ps.view {
             match ps.bookmark_id.clone() {
-                Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+                Some(b) => self.connect_bookmark(
+                    b,
+                    Dest::Pane {
+                        id: pane,
+                        fresh: false,
+                    },
+                    window,
+                    cx,
+                ),
                 None => {
                     let v = v.clone();
                     v.update(cx, |v, cx| v.restart_same(window, cx));
@@ -3692,16 +3875,64 @@ impl Root {
         }
         let Pane::Ssh(v) = &ps.view else { return };
         // Only a request made now may restart this pane if it is still alive when the answer comes.
-        v.update(cx, |v, _| v.mark_reconnect());
+        // Do NOT mutate share state or detach from pool yet: if Unlock or "bookmark changed" is
+        // cancelled, the live pane stays completely intact.
+        v.update(cx, |v, cx| {
+            if !auto {
+                v.on_manual_reconnect(cx);
+            }
+            v.mark_reconnect();
+        });
         let bookmark = v.read(cx).bookmark_id().map(str::to_string);
         match bookmark {
-            Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
+            Some(b) => self.connect_bookmark_with(
+                b,
+                Dest::Pane { id: pane, fresh },
+                None,
+                auto,
+                window,
+                cx,
+            ),
             None => {
                 let v = v.clone();
                 v.update(cx, |v, cx| {
-                    v.restart_same(SavedSecrets::default(), window, cx)
+                    v.restart_same_with_mode(SavedSecrets::default(), fresh, window, cx)
                 });
             }
+        }
+    }
+
+    fn abort_auto_reconnect(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let Some(ps) = self.pane_any(pane) else {
+            return;
+        };
+        match &ps.view {
+            Pane::Ssh(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| {
+                    v.reconnect_question_open(cx);
+                    v.cancel_auto_reconnect(cx);
+                });
+            }
+            Pane::Stream(v) => {
+                let v = v.clone();
+                v.update(cx, |v, cx| {
+                    v.reconnect_question_open(cx);
+                    v.cancel_auto_reconnect(cx);
+                });
+            }
+            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => {}
+        }
+    }
+
+    fn auto_reconnect_still_attempting(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        let Some(ps) = self.pane_any(pane) else {
+            return false;
+        };
+        match &ps.view {
+            Pane::Ssh(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Stream(v) => v.read(cx).is_auto_reconnect_attempting(),
+            Pane::Local(_) | Pane::Notice(_) | Pane::RemoteDesktop(_) => false,
         }
     }
 
@@ -3799,7 +4030,7 @@ impl Root {
     /// there it is of another kind (the bookmark was changed while the request waited): say so.
     /// A pane that was closed meanwhile needs no message.
     fn reconnect_dropped(&mut self, dest: &Dest, cx: &mut Context<Self>) {
-        if let Dest::Pane(id) = dest
+        if let Dest::Pane { id, .. } = dest
             && self.pane_any(*id).is_some()
         {
             self.toast(
@@ -3916,6 +4147,7 @@ impl Root {
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),
         ));
+        self.sync_quick_drawer_bookmark(cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -4309,8 +4541,8 @@ impl Root {
             v.update(cx, |v, cx| v.teardown(Some(window), cx));
         }
         if let Some(f) = view.files(cx) {
-            // Its conflict question dies with it: the dialog must not stay behind with no owner.
-            if let Some(eid) = f.read(cx).open_dialog_entity() {
+            // Its open dialogs die with it: they must not stay behind with no owner.
+            for eid in f.read(cx).open_dialog_entities() {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
             }
             let places = f.read(cx).leftover_places();
@@ -4411,6 +4643,9 @@ impl Root {
                 .detach();
                 return;
             }
+        }
+        if let Some(svc) = app::services(cx) {
+            svc.ssh_pool().close_all_in_background();
         }
         cx.quit();
     }
@@ -4629,7 +4864,11 @@ impl Root {
                 .quick
                 .as_ref()
                 .map(|(q, _)| q.read(cx).focus_handle(cx)),
-            Layer::Sidebar => Some(self.sidebar.read(cx).focus_handle(cx)),
+            Layer::Sidebar => Some(if self.quick_drawer_shown() {
+                self.quick_drawer.read(cx).focus_handle(cx)
+            } else {
+                self.sidebar.read(cx).focus_handle(cx)
+            }),
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
             Layer::PaneQuestion => self
@@ -4800,7 +5039,23 @@ impl Root {
             Intent::Sidebar
                 if matches!(
                     owner,
-                    Layer::Terminal | Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel
+                    Layer::Terminal
+                        | Layer::SshPrompt
+                        | Layer::Sidebar
+                        | Layer::AiPanel
+                        | Layer::WidgetsPanel
+                ) && self.quick_drawer_shown() =>
+            {
+                Some(self.quick_drawer.read(cx).focus_handle(cx))
+            }
+            Intent::Sidebar
+                if matches!(
+                    owner,
+                    Layer::Terminal
+                        | Layer::SshPrompt
+                        | Layer::Sidebar
+                        | Layer::AiPanel
+                        | Layer::WidgetsPanel
                 ) && self.bookmarks_shown() =>
             {
                 Some(self.sidebar.read(cx).focus_handle(cx))
@@ -4845,6 +5100,8 @@ impl Root {
                             .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
                             || (self.bookmarks_shown()
                                 && h == self.sidebar.read(cx).focus_handle(cx))
+                            || (self.quick_drawer_shown()
+                                && self.quick_drawer.read(cx).owns_handle(&h, window, cx))
                             || self.dock_owns_handle(&h, cx)
                             || (self.ai_panel_visible
                                 && self.ai_panel.read(cx).focus_handles(cx).contains(&h))
@@ -4895,16 +5152,23 @@ impl Root {
     /// Everything that held decrypted secrets lets go (the vault was locked): offers in tabs and
     /// the secrets held by open dialogs. Queued connects stay: they wait for the unlock.
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        if let Some(svc) = app::services(cx) {
+            svc.ssh_pool().detach_all();
+        }
         for (_, p) in self.ws.panes() {
             match &p.view {
                 Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
                 Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
-                _ => {}
+                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
         for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, cx| v.clear_secrets(cx));
+            match &d.state.view {
+                Pane::Ssh(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.clear_secrets(cx)),
+                Pane::Stream(v) => v.update(cx, |v, cx| v.cancel_auto_reconnect(cx)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
         let fs: Vec<_> = self
@@ -5114,19 +5378,36 @@ impl Root {
                 window,
                 cx,
             ),
+            AppRequest::ConnectFresh { bookmark_id } => {
+                self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx)
+            }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
+            AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
                 self.revalidate_offers(cx);
                 self.refresh_tints(window, cx);
                 self.refresh_toolbar_refs(cx);
             }
             AppRequest::QuickCommandsChanged => {
+                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
                 self.refresh_toolbar_refs(cx);
             }
             AppRequest::CustomizeToolbar(cfg) => {
                 self.open_toolbar_editor(Some(cfg), window, cx);
+            }
+            AppRequest::OpenQuickCommands { create } => {
+                self.open_dialog(
+                    if create {
+                        DialogKind::SettingsQuickNew
+                    } else {
+                        DialogKind::Settings(SettingsSection::QuickCommands)
+                    },
+                    window,
+                    cx,
+                );
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -5226,7 +5507,10 @@ impl Root {
             ModalRole::Link => self.link_modal_closed(window, cx),
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
-            ModalRole::General | ModalRole::X11Trust | ModalRole::ShortcutTrust(_) => {}
+            ModalRole::General
+            | ModalRole::X11Trust
+            | ModalRole::AgentFwdTrust
+            | ModalRole::ShortcutTrust(_) => {}
         }
         if was_top && let Some(h) = entry.prev.clone() {
             self.intent = Some(Intent::Restore(h));
@@ -5239,9 +5523,10 @@ impl Root {
         }
         self.sync_focus(window, cx);
         cx.notify();
-        // Whatever dialog just went, the next waiting X11 question may now be asked.
+        // Whatever dialog just went, the next waiting X11 or agent-forwarding question may now be asked.
         if self.modals.is_empty() {
             self.pump_x11_asks(window, cx);
+            self.pump_agent_fwd_asks(window, cx);
         }
     }
 
@@ -5394,6 +5679,124 @@ impl Root {
         }
     }
 
+    // ------------------------------------------------------ SSH agent forwarding questions
+
+    fn agent_fwd_ask(
+        &mut self,
+        req: crate::agent_fwd::AskRequest,
+        pane: gpui::WeakEntity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_fwd_asks.push_back((req, pane));
+        self.pump_agent_fwd_asks(window, cx);
+    }
+
+    fn pump_agent_fwd_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        loop {
+            let step = {
+                let recs = crate::agent_fwd::records(&self.settings, svc.trust_key());
+                let pending: Vec<crate::agent_fwd::Pending<'_>> = self
+                    .agent_fwd_asks
+                    .iter()
+                    .map(|(a, _)| crate::agent_fwd::Pending {
+                        key: &a.key,
+                        gone: a.reply.is_gone(),
+                    })
+                    .collect();
+                crate::agent_fwd::next_step(
+                    &pending,
+                    &|k| crate::agent_fwd::is_remembered(&recs, k),
+                    !self.modals.is_empty(),
+                )
+            };
+            use crate::agent_fwd::Step;
+            match step {
+                Step::Idle | Step::Wait => break,
+                Step::Drop(i) => {
+                    self.agent_fwd_asks.remove(i);
+                }
+                Step::Remembered(i) => {
+                    if let Some((ask, _)) = self.agent_fwd_asks.remove(i) {
+                        eprintln!("nekoterm: agent forwarding answered from the remembered list");
+                        ask.reply.send(crate::agent_fwd::Answer::Remembered);
+                    }
+                }
+                Step::Show(i) => {
+                    let Some((ask, _)) = self.agent_fwd_asks.remove(i) else {
+                        break;
+                    };
+                    let this = cx.entity();
+                    let rec = crate::agent_fwd::record(svc.trust_key(), &ask.key, &ask.label);
+                    let spec = app::AgentFwdTrustSpec {
+                        ask,
+                        allow: std::rc::Rc::new(move |_window, cx| {
+                            let rec = rec.clone();
+                            this.update(cx, |r, cx| r.remember_agent_fwd_host(rec, cx))
+                        }),
+                    };
+                    if self
+                        .open_dialog_id(DialogKind::AgentFwdTrust(spec), window, cx)
+                        .is_some()
+                    {
+                        eprintln!("nekoterm: agent forwarding trust question shown");
+                        break;
+                    }
+                }
+            }
+        }
+        for (ask, pane) in &self.agent_fwd_asks {
+            if !ask.reply.is_gone() {
+                let _ = pane.update(cx, |v, cx| v.set_agent_fwd_waiting(true, cx));
+            }
+        }
+    }
+
+    fn remember_agent_fwd_host(&mut self, record: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::remember(std::sync::Arc::make_mut(&mut self.settings), &record);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        crate::agent_fwd::remember(st, &record);
+                    })
+                    .ok()
+            },
+            |_, _, _| {},
+        );
+    }
+
+    fn revoke_agent_fwd_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        crate::agent_fwd::revoke(std::sync::Arc::make_mut(&mut self.settings), &fingerprint);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        crate::agent_fwd::revoke(st, &fingerprint);
+                    })
+                    .map(|_| ())
+            },
+            |this, r, cx| {
+                if let Some(Err(e)) = r {
+                    this.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "Revoked for now, but it could not be saved ({}). It may come back after a restart.",
+                            app::describe_store_error(&e)
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.open_dialog_id(kind, window, cx);
     }
@@ -5611,6 +6014,9 @@ impl Root {
                 Dest::Files(Placement::Dock) => {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(p.bookmark_id));
+                }
+                Dest::Pane { id: pane, .. } => {
+                    self.abort_auto_reconnect(pane, cx);
                 }
                 _ => {}
             }
@@ -5915,6 +6321,7 @@ impl Root {
             Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
+            Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),
             Action::FocusSidebar => {
                 self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
@@ -5955,6 +6362,7 @@ impl Root {
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::SyncNow => self.open_dialog(DialogKind::Sync, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
+            Action::ManageKnownHosts => self.open_dialog(DialogKind::KnownHosts, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::ToggleLogging => self.toggle_logging(cx),
@@ -5997,12 +6405,42 @@ impl Root {
                             alt: None,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
-                                this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
+                                this.update(cx, |r, cx| r.connect_pane_again(id, false, window, cx))
                             }),
                         };
                         self.open_dialog(DialogKind::Confirm(spec), window, cx);
                     } else {
-                        self.connect_pane_again(id, window, cx);
+                        self.connect_pane_again(id, false, window, cx);
+                    }
+                }
+            }
+            Action::ReconnectFresh => {
+                let target = self
+                    .ws
+                    .active_pane()
+                    .filter(|(_, p)| matches!(p.view, Pane::Ssh(_)))
+                    .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
+                if let Some((id, title, live)) = target {
+                    if reconnect_asks(live) {
+                        let this = cx.entity();
+                        let spec = app::ConfirmSpec {
+                            title: "Reconnect with a new connection?".into(),
+                            message: format!(
+                                "\"{title}\" still has a running session. Reconnecting ends this pane's session and opens a fresh independent SSH connection (sibling shared panes stay running)."
+                            ),
+                            confirm_label: "Reconnect".into(),
+                            danger: true,
+                            unattended: false,
+                            quiet_period: false,
+                            alt: None,
+                            details: Vec::new(),
+                            then: std::rc::Rc::new(move |window, cx| {
+                                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+                            }),
+                        };
+                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                    } else {
+                        self.connect_pane_again_fresh(id, window, cx);
                     }
                 }
             }
@@ -7555,10 +7993,16 @@ impl Root {
         );
     }
 
+    fn desired_sidebar_shown(&self, width: f32) -> bool {
+        crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            || self.quick_drawer_opened_sidebar
+    }
+
     /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
     /// choice is remembered; a narrow window hides the panel by itself (`left_panel::sidebar_shown`).
     fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
+        self.quick_drawer_opened_sidebar = false;
         let width = f32::from(window.viewport_size().width);
         if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width) != v {
             let (pref, forced) =
@@ -7581,7 +8025,7 @@ impl Root {
         if width >= crate::left_panel::AUTO_COLLAPSE_WIDTH {
             self.sidebar_forced = false;
         }
-        let shown = crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width);
+        let shown = self.desired_sidebar_shown(width);
         if shown != self.sidebar_visible {
             self.sidebar_visible = shown;
             self.resize_all(window, cx);
@@ -7741,7 +8185,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
-        let mut prepared = quick_form::prepare(text, private)?;
+        let mut prepared = {
+            let s = app::settings(cx);
+            quick_form::prepare_with(text, private, Some(&s))?
+        };
         // A split of a pane whose user name was typed logs in to the same host as that user, without
         // asking again (rc.5 on-screen check).
         if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
@@ -8115,10 +8562,25 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_bookmark_with(bookmark_id, dest, expect, false, window, cx)
+    }
+
+    fn connect_bookmark_with(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(svc) = app::services(cx) else {
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.dock_opening
                     .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+            }
+            if let Dest::Pane { id, .. } = dest {
+                self.abort_auto_reconnect(id, cx);
             }
             self.toast(
                 ToastLevel::Error,
@@ -8129,13 +8591,21 @@ impl Root {
         };
         let id = bookmark_id.clone();
         let want = expect.clone();
+        let settings = app::settings(cx);
         // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
         app::bg_in(
             window,
             cx,
-            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config(), want.as_deref()),
+            move || {
+                flow::prepare(
+                    &svc,
+                    &id,
+                    &PlanDefaults::from_ssh_config_with_settings(&settings),
+                    want.as_deref(),
+                )
+            },
             move |root: &mut Root, r, window, cx| {
-                root.on_prepared(bookmark_id, dest, expect, r, window, cx);
+                root.on_prepared(bookmark_id, dest, expect, auto, r, window, cx);
                 root.sync_focus(window, cx);
             },
         );
@@ -8146,10 +8616,24 @@ impl Root {
         bookmark_id: String,
         dest: Dest,
         expect: Option<String>,
+        auto: bool,
         r: Prepared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An automatic reconnect cancelled/locked/superseded while `prepare` ran goes nowhere.
+        if auto {
+            let active = matches!(
+                dest,
+                Dest::Pane { id, .. } if self.auto_reconnect_still_attempting(id, cx)
+            );
+            if !active {
+                if let Prepared::Stream(plan) = r {
+                    plan.release_password();
+                }
+                return;
+            }
+        }
         // A Reconnect tab's connect answered: its next press may retry. If the placeholder is
         // gone (closed meanwhile, or already replaced by an earlier press) nothing is opened.
         if let Dest::Replace(old) = &dest {
@@ -8207,7 +8691,7 @@ impl Root {
         // opened with asks first, with the same content as the first-use dialog.
         // (A split of a pane opens that pane's bookmark again: the same question.)
         let reference = match &dest {
-            Dest::Pane(id) => Some(*id),
+            Dest::Pane { id, .. } => Some(*id),
             Dest::Split { target, .. } => Some(*target),
             Dest::Files(Placement::Split { target, .. }) => Some(*target),
             _ => None,
@@ -8217,6 +8701,13 @@ impl Root {
             if let Some(opened) = opened
                 && opened.as_deref() != Some(trust.fingerprint.as_str())
             {
+                if auto {
+                    if let Prepared::Stream(plan) = r {
+                        plan.release_password();
+                    }
+                    self.abort_auto_reconnect(tab_id, cx);
+                    return;
+                }
                 let (fp, id, again) =
                     (trust.fingerprint.clone(), bookmark_id.clone(), dest.clone());
                 let splitting = split_target(&dest).is_some();
@@ -8247,7 +8738,7 @@ impl Root {
                 };
                 // The dialog is modal: the banner's wait for the root ends now, so Cancel gives the
                 // banner back at once.
-                if let Dest::Pane(id) = &dest
+                if let Dest::Pane { id, .. } = &dest
                     && let Some(ps) = self.pane_any(*id)
                 {
                     match &ps.view {
@@ -8293,13 +8784,33 @@ impl Root {
                 plan,
                 saved,
                 notes,
+                degraded_secrets,
                 ..
             } => {
                 let mut notices = notes;
                 notices.extend(plan.warnings.iter().cloned());
                 // From the plan, not a new ssh_config lookup: this is where the login goes.
                 let destination = plan.target_destination().cloned();
-                let start = SshStart {
+                let existing_is_files = match &dest {
+                    Dest::Pane { id, .. } => self
+                        .pane_any(*id)
+                        .is_some_and(|p| matches!(&p.view, Pane::Ssh(v) if v.read(cx).is_files())),
+                    _ => false,
+                };
+                let target_pane = split_target(&dest)
+                    .and_then(|id| self.ws.pane(id))
+                    .and_then(|ps| match &ps.view {
+                        Pane::Ssh(v) => Some(v.clone()),
+                        _ => None,
+                    });
+                let target_independent = target_pane
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).is_independent());
+                let is_files = dest_is_files(&dest, existing_is_files);
+                let force_new_connection =
+                    matches!(dest, Dest::NewTabFresh | Dest::Pane { fresh: true, .. })
+                        || (is_files && target_independent);
+                let mut start = SshStart {
                     opts: plan.options,
                     label: if bookmark.title.is_empty() {
                         plan.title
@@ -8311,14 +8822,47 @@ impl Root {
                     destination,
                     notices,
                     x11: plan.x11,
-                    files: matches!(dest, Dest::Files(_)),
+                    agent_forwarding: plan.agent_forwarding,
+                    files: is_files,
                     private: false,
                     pending_history: None,
                     typed_user: false,
+                    degraded_secrets,
+                    force_new_connection,
+                    reuse_lease: None,
                 };
+                if start.files
+                    && !start.force_new_connection
+                    && !start.degraded_secrets
+                    && self.settings.ssh_connection_sharing
+                    && !app::is_temporary(cx)
+                {
+                    let auth_mat = saved.auth_material_for_bookmark(Some(&bookmark.id));
+                    let candidate = target_pane
+                        .into_iter()
+                        .chain(self.ws.active_pane().into_iter().filter_map(
+                            |(_, ps)| match &ps.view {
+                                Pane::Ssh(v) => Some(v.clone()),
+                                _ => None,
+                            },
+                        ))
+                        .chain(self.ws.panes().filter_map(|(_, ps)| match &ps.view {
+                            Pane::Ssh(v)
+                                if v.read(cx).bookmark_id() == Some(bookmark.id.as_str()) =>
+                            {
+                                Some(v.clone())
+                            }
+                            _ => None,
+                        }))
+                        .find_map(|v| {
+                            v.read(cx)
+                                .active_lease_for_files(&start.opts, &auth_mat, true)
+                        });
+                    start.reuse_lease = candidate;
+                }
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
-                    Dest::Pane(id) => self
+                    Dest::Pane { id, .. } => self
                         .ws
                         .pane(id)
                         .and_then(|p| match &p.view {
@@ -8343,6 +8887,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
@@ -8367,10 +8912,15 @@ impl Root {
                             start.label.clone(),
                             cx,
                         );
-                        v.update(cx, |v, cx| v.restart(start, saved, window, cx))
+                        v.update(cx, |v, cx| {
+                            if matches!(dest, Dest::ActiveIfDead) {
+                                v.on_manual_reconnect(cx);
+                            }
+                            v.restart(start, saved, window, cx);
+                        })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => self.reconnect_dropped(&dest, cx),
+                    None if matches!(dest, Dest::Pane { .. }) => self.reconnect_dropped(&dest, cx),
                     None => {
                         if let Some(id) = self.open_ssh_at(
                             start,
@@ -8392,7 +8942,7 @@ impl Root {
             }
             Prepared::Stream(plan) => {
                 let existing = match dest {
-                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
+                    Dest::Pane { id, .. } => self.ws.pane(id).and_then(|p| match &p.view {
                         Pane::Stream(v) => Some((id, v.clone())),
                         _ => None,
                     }),
@@ -8412,6 +8962,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
@@ -8432,10 +8983,15 @@ impl Root {
                             plan.label.clone(),
                             cx,
                         );
-                        v.update(cx, |v, cx| v.restart(*plan, window, cx))
+                        v.update(cx, |v, cx| {
+                            if matches!(dest, Dest::ActiveIfDead) {
+                                v.on_manual_reconnect(cx);
+                            }
+                            v.restart(*plan, window, cx);
+                        })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => {
+                    None if matches!(dest, Dest::Pane { .. }) => {
                         plan.release_password();
                         self.reconnect_dropped(&dest, cx);
                     }
@@ -8449,7 +9005,7 @@ impl Root {
             }
             Prepared::RemoteDesktop(plan) => {
                 let existing = match dest {
-                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
+                    Dest::Pane { id, .. } => self.ws.pane(id).and_then(|p| match &p.view {
                         Pane::RemoteDesktop(v) => Some((id, v.clone())),
                         _ => None,
                     }),
@@ -8469,6 +9025,7 @@ impl Root {
                         _ => None,
                     },
                     Dest::NewTab
+                    | Dest::NewTabFresh
                     | Dest::Replace(_)
                     | Dest::SaveOffer(_)
                     | Dest::Split { .. }
@@ -8484,7 +9041,7 @@ impl Root {
                         }
                         v.update(cx, |v, cx| v.restart(*plan, window, cx))
                     }
-                    None if matches!(dest, Dest::Pane(_)) => {
+                    None if matches!(dest, Dest::Pane { .. }) => {
                         plan.release_password();
                         self.reconnect_dropped(&dest, cx);
                     }
@@ -8534,12 +9091,21 @@ impl Root {
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
-                self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
+                if auto {
+                    if let Dest::Pane { id, .. } = dest {
+                        self.abort_auto_reconnect(id, cx);
+                    }
+                } else {
+                    self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
+                }
             }
             Prepared::Failed(msg) => {
                 if matches!(dest, Dest::Files(Placement::Dock)) {
                     self.dock_opening
                         .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                }
+                if let Dest::Pane { id, .. } = dest {
+                    self.abort_auto_reconnect(id, cx);
                 }
                 self.toast(ToastLevel::Error, msg, cx);
             }
@@ -8584,7 +9150,8 @@ impl Root {
             cx.stop_propagation();
             return;
         }
-        // Esc in the sidebar or right-side drawers hands the keyboard back to the terminal.
+        // Esc in the sidebar or right-side drawers hands the keyboard back to the terminal
+        // (clearing any Quick Commands drawer filter on the first Esc).
         if ((owner == Layer::Sidebar && !self.dock_has_focus(window, cx))
             || matches!(owner, Layer::AiPanel | Layer::WidgetsPanel))
             && ks.key == "escape"
@@ -8592,10 +9159,14 @@ impl Root {
             && !m.alt
             && !m.shift
         {
-            self.intent = Some(Intent::ActivePane);
-            self.sync_focus(window, cx);
-            cx.stop_propagation();
-            return;
+            if self.quick_drawer_shown() && !self.quick_drawer.read(cx).search_empty(cx) {
+                // Let QuickDrawer's search TextField handle Esc and clear the filter first.
+            } else {
+                self.intent = Some(Intent::ActivePane);
+                self.sync_focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         // Plain Esc is never taken here: with the terminal as the keyboard owner it belongs to
         // the program in it (an editor, a pager). A keychain wait is ended by the bar's Cancel
@@ -9760,8 +10331,7 @@ impl Render for Root {
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
-        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
-            != self.sidebar_visible
+        if self.desired_sidebar_shown(width) != self.sidebar_visible
             || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
         {
             let this = cx.entity();
@@ -9833,10 +10403,23 @@ impl Render for Root {
                     TabSpec {
                         id: t.id,
                         title: t.title.clone(),
-                        tooltip: crate::tab_label::tooltip(
-                            &t.title,
-                            self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
-                        ),
+                        tooltip: {
+                            let base = crate::tab_label::tooltip(
+                                &t.title,
+                                self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
+                            );
+                            let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
+                                Pane::Ssh(v) => {
+                                    let n = v.read(cx).shared_channels();
+                                    (n > 1).then_some(n)
+                                }
+                                _ => None,
+                            });
+                            match shared {
+                                Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                                None => base,
+                            }
+                        },
                         // Only a tab that is a local shell (its origin pane is one): the program running in the
                         // active local pane, else in the origin.
                         secondary: self
@@ -9945,7 +10528,7 @@ impl Render for Root {
                     t_files.update(cx, |r, cx| r.run_action(Action::OpenFiles, window, cx))
                 })
         });
-        let (t_keys, t_pal) = (this.clone(), this.clone());
+        let (t_qc, t_keys, t_pal) = (this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
         let side_tip = tip(
@@ -9956,6 +10539,8 @@ impl Render for Root {
             },
             &Action::ToggleSidebar,
         );
+        let qc_tip = tip("Quick commands", &Action::ToggleQuickCommands);
+        let qc_open = self.quick_drawer_shown();
         let set_tip = tip("Settings", &Action::Settings);
         let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
         let pal_tip = tip("Command palette", &Action::CommandPalette);
@@ -10024,6 +10609,29 @@ impl Render for Root {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
             .children(files_chrome)
+            .child(
+                div()
+                    .id("toggle-quick-commands")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(if qc_open { p.text } else { p.text_dim }))
+                    .when(qc_open, |d| {
+                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
+                    })
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::QUICK_CMD,
+                        hsla(if qc_open { p.text } else { p.text_dim }),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
+                    .on_click(move |_e, window, cx| {
+                        t_qc.update(cx, |r, cx| {
+                            r.run_action(Action::ToggleQuickCommands, window, cx)
+                        })
+                    }),
+            )
             .child(
                 div()
                     .id("open-keyboard")
@@ -10576,7 +11184,13 @@ mod tests {
         let mut q = PendingQueue::default();
         assert!(q.push(pend("a", Dest::NewTab)));
         assert!(
-            q.push(pend("b", Dest::Pane(pid(7)))),
+            q.push(pend(
+                "b",
+                Dest::Pane {
+                    id: pid(7),
+                    fresh: false
+                }
+            )),
             "a second request no longer overwrites the first"
         );
         assert_eq!(q.len(), 2);
@@ -10651,7 +11265,13 @@ mod tests {
         let mut q = PendingQueue::default();
         assert!(q.push(pend("a", split(1, Axis::Horizontal))));
         assert!(q.push(pend("b", split(2, Axis::Vertical))));
-        assert!(q.push(pend("c", Dest::Pane(pid(1)))));
+        assert!(q.push(pend(
+            "c",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false
+            }
+        )));
         // The target closes while the unlock dialog is up: its split and its reconnect are
         // dropped, the other pane's split stays.
         q.drop_pane(pid(1));
@@ -10663,7 +11283,18 @@ mod tests {
         let t = pid(3);
         assert_eq!(Dest::NewTab.placement(), Placement::NewTab);
         assert_eq!(Dest::ActiveIfDead.placement(), Placement::NewTab);
-        assert_eq!(Dest::Pane(t).placement(), Placement::NewTab);
+        assert_eq!(
+            Dest::Pane {
+                id: t,
+                fresh: false
+            }
+            .placement(),
+            Placement::NewTab
+        );
+        assert_eq!(
+            Dest::Pane { id: t, fresh: true }.placement(),
+            Placement::NewTab
+        );
         assert_eq!(
             Dest::Split {
                 target: t,
@@ -10680,10 +11311,31 @@ mod tests {
     #[test]
     fn a_newer_reconnect_of_the_same_tab_replaces_the_older() {
         let mut q = PendingQueue::default();
-        q.push(pend("a", Dest::Pane(pid(1))));
-        q.push(pend("b", Dest::Pane(pid(1))));
+        q.push(pend(
+            "a",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false,
+            },
+        ));
+        q.push(pend(
+            "b",
+            Dest::Pane {
+                id: pid(1),
+                fresh: true,
+            },
+        ));
         let all = q.take_all();
-        assert_eq!(all, vec![pend("b", Dest::Pane(pid(1)))]);
+        assert_eq!(
+            all,
+            vec![pend(
+                "b",
+                Dest::Pane {
+                    id: pid(1),
+                    fresh: true
+                }
+            )]
+        );
         assert_eq!(
             q.len(),
             0,
@@ -10694,8 +11346,20 @@ mod tests {
     #[test]
     fn cancelling_or_closing_a_tab_clears_what_waited_for_it() {
         let mut q = PendingQueue::default();
-        q.push(pend("a", Dest::Pane(pid(1))));
-        q.push(pend("b", Dest::Pane(pid(2))));
+        q.push(pend(
+            "a",
+            Dest::Pane {
+                id: pid(1),
+                fresh: false,
+            },
+        ));
+        q.push(pend(
+            "b",
+            Dest::Pane {
+                id: pid(2),
+                fresh: false,
+            },
+        ));
         q.push(pend("c", Dest::NewTab));
         q.drop_pane(pid(1));
         assert_eq!(q.len(), 2);
@@ -10712,7 +11376,13 @@ mod tests {
             !q.push(pend("bm", Dest::SaveOffer(pid(4)))),
             "one wait per offer"
         );
-        q.push(pend("bm", Dest::Pane(pid(4))));
+        q.push(pend(
+            "bm",
+            Dest::Pane {
+                id: pid(4),
+                fresh: false,
+            },
+        ));
         assert_eq!(
             q.len(),
             2,
@@ -10799,7 +11469,13 @@ mod tests {
     fn a_withdrawn_offer_takes_its_wait_with_it_and_the_dialog_has_nothing_left_to_do() {
         let mut q = PendingQueue::default();
         q.push(pend("bm", Dest::SaveOffer(pid(4))));
-        q.push(pend("other", Dest::Pane(pid(2))));
+        q.push(pend(
+            "other",
+            Dest::Pane {
+                id: pid(2),
+                fresh: false,
+            },
+        ));
         q.drop_offer(pid(4));
         assert_eq!(q.len(), 1, "the reconnect stays: it still needs the unlock");
         assert!(!q.is_empty());
@@ -10857,7 +11533,10 @@ mod tests {
         for d in [
             Dest::NewTab,
             Dest::ActiveIfDead,
-            Dest::Pane(old),
+            Dest::Pane {
+                id: old,
+                fresh: false,
+            },
             Dest::SaveOffer(old),
         ] {
             assert_eq!(placeholder_to_close(&d, Some(new)), None, "{d:?}");
@@ -10906,7 +11585,13 @@ mod tests {
         assert!(!stale_replace(&Dest::Replace(old), true));
         // Only a replace can be stale this way.
         assert!(!stale_replace(&Dest::NewTab, false));
-        assert!(!stale_replace(&Dest::Pane(old), false));
+        assert!(!stale_replace(
+            &Dest::Pane {
+                id: old,
+                fresh: false
+            },
+            false
+        ));
     }
 
     #[test]
@@ -11046,6 +11731,41 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    fn test_ssh_start(target: &str, bookmark_id: Option<&str>) -> SshStart {
+        let mut s = SshStart::from_args_in(
+            &crate::ssh_view::SshArgs {
+                target: target.into(),
+                ..Default::default()
+            },
+            || Ok(Arc::new(nekoterm_core::ssh::SshConfig::default())),
+        )
+        .expect("start");
+        s.bookmark_id = bookmark_id.map(str::to_string);
+        s
+    }
+
+    #[cfg(not(windows))]
+    fn test_telnet_plan(host: &str, bookmark_id: Option<&str>) -> StreamPlan {
+        StreamPlan {
+            target: crate::streams::plan::StreamTarget::Telnet {
+                session: nekoterm_store::model::TelnetSession {
+                    host: host.into(),
+                    port: 23,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            label: host.into(),
+            bookmark_id: bookmark_id.map(str::to_string),
+            trust: None,
+            log: None,
+            terminal: Default::default(),
+            notices: Vec::new(),
+            private: false,
+        }
+    }
+
+    #[cfg(not(windows))]
     #[gpui::test]
     fn root_drop_pane_on_tab_and_new_tab_clears_drag_hover_and_snap_state(
         cx: &mut gpui::TestAppContext,
@@ -11177,6 +11897,169 @@ mod tests {
 
     #[cfg(not(windows))]
     #[gpui::test]
+    async fn auto_reconnect_never_opens_unlock_or_bookmark_changed_dialogs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+
+        let ssh_id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", Some("bm-1")),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.fingerprint = Some("old-fp".into());
+                    if let Pane::Ssh(v) = &ps.view {
+                        v.update(cx, |v, _| v.test_enter_attempting());
+                    }
+                }
+                id
+            })
+        });
+
+        // 1. Auto-reconnect hitting NeedsUnlock must NOT open UnlockDialog, and cancels cleanly.
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_prepared(
+                    "bm-1".into(),
+                    Dest::Pane {
+                        id: ssh_id,
+                        fresh: false,
+                    },
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::NeedsUnlock {
+                        bookmark_title: "bm-1".into(),
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        root.read_with(cx, |r, app| {
+            assert!(
+                r.modals.is_empty(),
+                "auto-reconnect must not open UnlockDialog"
+            );
+            assert!(r.pending.is_empty());
+            let Pane::Ssh(v) = &r.ws.pane(ssh_id).expect("pane").view else {
+                panic!("ssh pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+
+        // 2. Auto-reconnect encountering a changed bookmark fingerprint must NOT open Confirm dialog.
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                if let Some(ps) = r.ws.pane(ssh_id)
+                    && let Pane::Ssh(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| v.test_enter_attempting());
+                }
+                let mut bm = nekoterm_store::Bookmark::new(
+                    "bm-1",
+                    nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+                        host: "two.example".into(),
+                        username: "alice".into(),
+                        ..Default::default()
+                    }),
+                );
+                bm.id = "bm-1".into();
+                let plan =
+                    crate::connect::plan_from_bookmark(&bm, &|_| None, &PlanDefaults::default())
+                        .expect("plan");
+                let trust = Box::new(binding_trust::Trust {
+                    title: "bm-1".into(),
+                    fingerprint: "new-fp".into(),
+                    lines: Vec::new(),
+                });
+                r.on_prepared(
+                    "bm-1".into(),
+                    Dest::Pane {
+                        id: ssh_id,
+                        fresh: false,
+                    },
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::Ssh {
+                        bookmark: Box::new(bm),
+                        plan: Box::new(plan),
+                        saved: SavedSecrets::default(),
+                        trust,
+                        notes: Vec::new(),
+                        degraded_secrets: false,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        root.read_with(cx, |r, app| {
+            assert!(
+                r.modals.is_empty(),
+                "auto-reconnect must not open 'This bookmark changed' dialog"
+            );
+            let Pane::Ssh(v) = &r.ws.pane(ssh_id).expect("pane").view else {
+                panic!("ssh pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+
+        // 3. Same guarantee for StreamView: auto-reconnect hitting NeedsUnlock never opens UnlockDialog.
+        let stream_id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("telnet.example", Some("bm-stream")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane(id)
+                    && let Pane::Stream(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| v.test_enter_attempting());
+                }
+                r.on_prepared(
+                    "bm-stream".into(),
+                    Dest::Pane { id, fresh: false },
+                    None,
+                    true,
+                    crate::connect::flow::Prepared::NeedsUnlock {
+                        bookmark_title: "bm-stream".into(),
+                    },
+                    w,
+                    cx,
+                );
+                id
+            })
+        });
+        root.read_with(cx, |r, app| {
+            assert!(r.modals.is_empty());
+            let Pane::Stream(v) = &r.ws.pane(stream_id).expect("pane").view else {
+                panic!("stream pane");
+            };
+            assert!(!v.read(app).is_auto_reconnect_attempting());
+            assert!(!v.read(app).is_auto_reconnect_counting_down());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
     fn root_focus_pane_move_resize_active_and_border_inset(cx: &mut gpui::TestAppContext) {
         use crate::ui::floating::SnapZone;
         use crate::ui::tiles::{Dir, FocusTarget};
@@ -11217,6 +12100,132 @@ mod tests {
         });
     }
 
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn on_vault_locked_cancels_auto_reconnect_across_tabs_and_docks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+
+        let (ssh_id, stream_id, dock_view) = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let ssh_id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                let stream_id = r
+                    .open_stream_at(
+                        test_telnet_plan("telnet.example", None),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+
+                let dock_id = PaneId::alloc();
+                let dock_ssh = cx.new(|cx| {
+                    SshView::new(
+                        test_ssh_start("alice@dock.example", None),
+                        SavedSecrets::default(),
+                        TermSettings::default(),
+                        Arc::new(Theme::default()),
+                        None,
+                        w,
+                        cx,
+                    )
+                });
+                let dock_sub = cx.subscribe(&dock_ssh, |_, _, _, _| {});
+                r.docks.push(left::Dock {
+                    id: dock_id,
+                    host: files_toggle::HostKey::Target {
+                        user: "alice".into(),
+                        host: "dock.example".into(),
+                        port: 22,
+                        private: false,
+                    },
+                    state: PaneState {
+                        view: Pane::Ssh(dock_ssh.clone()),
+                        title: "dock".into(),
+                        osc: String::new(),
+                        bookmark_id: None,
+                        quick_text: None,
+                        private: false,
+                        layers: Layers::default(),
+                        log: crate::streams::logging::LogMeta {
+                            overrides: None,
+                            host: "dock.example".into(),
+                            kind: "ssh",
+                            title: "dock".into(),
+                            stopped: false,
+                        },
+                        fingerprint: None,
+                        open_label: "dock".into(),
+                        activity: Default::default(),
+                        _sub: dock_sub,
+                    },
+                });
+
+                if let Some(ps) = r.ws.pane(ssh_id)
+                    && let Pane::Ssh(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| {
+                        v.test_arm_countdown();
+                    });
+                }
+                if let Some(ps) = r.ws.pane(stream_id)
+                    && let Pane::Stream(v) = &ps.view
+                {
+                    let v = v.clone();
+                    v.update(cx, |v, _| {
+                        v.test_arm_countdown();
+                    });
+                }
+                dock_ssh.update(cx, |v, _| {
+                    v.test_arm_countdown();
+                });
+
+                (ssh_id, stream_id, dock_ssh)
+            })
+        });
+
+        root.read_with(cx, |r, app| {
+            let Pane::Ssh(s) = &r.ws.pane(ssh_id).unwrap().view else {
+                panic!("ssh");
+            };
+            let Pane::Stream(st) = &r.ws.pane(stream_id).unwrap().view else {
+                panic!("stream");
+            };
+            assert!(s.read(app).is_auto_reconnect_counting_down());
+            assert!(st.read(app).is_auto_reconnect_counting_down());
+            assert!(dock_view.read(app).is_auto_reconnect_counting_down());
+        });
+
+        cx.update(|_, app| {
+            root.update(app, |r, cx| r.on_vault_locked(cx));
+        });
+
+        root.read_with(cx, |r, app| {
+            let Pane::Ssh(s) = &r.ws.pane(ssh_id).unwrap().view else {
+                panic!("ssh");
+            };
+            let Pane::Stream(st) = &r.ws.pane(stream_id).unwrap().view else {
+                panic!("stream");
+            };
+            assert!(!s.read(app).is_auto_reconnect_counting_down());
+            assert!(!st.read(app).is_auto_reconnect_counting_down());
+            assert!(!dock_view.read(app).is_auto_reconnect_counting_down());
+        });
+    }
+
     #[test]
     fn ai_insert_triggers_confirm_for_bidi_and_combines_private_multiline_warnings() {
         let bidi = "echo hi\u{202E}txt";
@@ -11243,5 +12252,202 @@ mod tests {
         assert_eq!(super::right_drawer_width(780.0), 280.0);
         assert_eq!(super::right_drawer_width(1280.0), 340.0);
         assert_eq!(super::right_drawer_width(400.0), 240.0);
+    }
+
+    #[test]
+    fn new_tab_fresh_places_as_new_tab_and_does_not_replace() {
+        assert_eq!(Dest::NewTabFresh.placement(), Placement::NewTab);
+        assert_eq!(placeholder_to_close(&Dest::NewTabFresh, Some(pid(5))), None);
+        assert!(!stale_replace(&Dest::NewTabFresh, false));
+    }
+
+    #[test]
+    fn dest_is_files_preserves_existing_files_pane_on_reconnect() {
+        let p = pid(9);
+        assert!(dest_is_files(&Dest::Files(Placement::NewTab), false));
+        assert!(dest_is_files(
+            &Dest::Pane {
+                id: p,
+                fresh: false
+            },
+            true
+        ));
+        assert!(!dest_is_files(
+            &Dest::Pane {
+                id: p,
+                fresh: false
+            },
+            false
+        ));
+        assert!(!dest_is_files(&Dest::NewTab, false));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toggle_quick_commands_focuses_drawer_restores_after_dialog_esc_and_sidebar_symmetry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::session::{Connected, EventSource, Session, SessionEvent};
+        use crate::view::TerminalView;
+        use gpui::{VisualTestContext, size};
+        use nekoterm_store::{QuickCommandInput, Store};
+        use std::sync::mpsc::channel;
+
+        struct NullSession;
+        impl Session for NullSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct Events(std::sync::mpsc::Receiver<SessionEvent>);
+        impl EventSource for Events {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_quick_command(&QuickCommandInput {
+                name: "Echo".into(),
+                text: "echo hi".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (root, cx): (Entity<Root>, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| {
+                let mut r = Root::new_in_memory_for_test(store, window, cx);
+                let (_tx, rx) = channel();
+                let term = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        Default::default(),
+                        Arc::new(crate::theme::Theme::default()),
+                        "local".into(),
+                        Connected {
+                            session: Arc::new(NullSession),
+                            events: Box::new(Events(rx)),
+                        },
+                        None,
+                        80,
+                        24,
+                        cx,
+                    )
+                });
+                let pid = PaneId::alloc();
+                let sub = cx.subscribe(&term, |_, _, _, _| {});
+                let ps = PaneState {
+                    view: Pane::Local(term),
+                    title: "local".into(),
+                    osc: String::new(),
+                    bookmark_id: None,
+                    fingerprint: None,
+                    layers: Default::default(),
+                    log: Default::default(),
+                    private: false,
+                    quick_text: None,
+                    open_label: "local".into(),
+                    activity: Default::default(),
+                    _sub: sub,
+                };
+                r.ws.push_tab(1, "local".into(), pid, ps);
+                r.intent = Some(Intent::ActivePane);
+                r.sync_focus(window, cx);
+                r
+            });
+        cx.simulate_resize(size(px(1200.0), px(720.0)));
+        cx.run_until_parked();
+
+        // Hide the sidebar on a wide window first to test symmetry.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.set_sidebar_visible(false, window, cx);
+                assert!(!r.sidebar_visible);
+                assert!(!r.sidebar_pref);
+            });
+        });
+        cx.run_until_parked();
+
+        // 1) ToggleQuickCommands auto-opens sidebar (without setting sidebar_pref) and focuses QuickDrawer.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::ToggleQuickCommands, window, cx);
+                assert!(r.sidebar_visible);
+                assert!(r.quick_drawer_shown());
+                assert!(
+                    !r.sidebar_pref,
+                    "auto-opening QuickDrawer must not overwrite SIDEBAR_VISIBLE pref"
+                );
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+                let qd_search = r.quick_drawer.read(cx).focus_handle(cx);
+                assert!(qd_search.is_focused(window));
+            });
+        });
+        cx.run_until_parked();
+
+        // 2) Open a dialog from QuickDrawer (focus on + New button via Tab) and close it -> restores focus to QuickDrawer.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                assert!(r.quick_drawer.read(cx).has_focus(window, cx));
+                assert!(!r.quick_drawer.read(cx).focus_handle(cx).is_focused(window));
+                r.open_dialog(DialogKind::About, window, cx);
+                assert_eq!(r.modals.len(), 1);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                let id = r.modals[0].id;
+                r.remove_modal(id, window, cx);
+                assert!(r.modals.is_empty());
+                assert!(
+                    r.quick_drawer.read(cx).has_focus(window, cx),
+                    "closing dialog opened from QuickDrawer must restore focus to QuickDrawer"
+                );
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+            });
+        });
+        cx.run_until_parked();
+
+        // 3) Set non-empty search while focus is on + New button (not search), press Esc once -> clears
+        // search & stays in QuickDrawer; press Esc a second time -> returns focus to terminal pane.
+        root.update(cx, |r, cx| {
+            r.quick_drawer.update(cx, |qd, cx| {
+                qd.search_field()
+                    .update(cx, |tf, cx| tf.set_text("Echo", cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let r = root.read(cx);
+            assert!(r.quick_drawer.read(cx).search_empty(cx));
+            assert!(r.quick_drawer.read(cx).has_focus(window, cx));
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let r = root.read(cx);
+            assert!(!r.quick_drawer.read(cx).has_focus(window, cx));
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+        });
+
+        // 4) Re-focus QuickDrawer via ToggleQuickCommands, then toggle off -> sidebar hides symmetrically.
+        cx.update(|window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::ToggleQuickCommands, window, cx);
+                assert!(!r.quick_drawer_shown());
+                assert!(
+                    !r.sidebar_visible,
+                    "second ToggleQuickCommands must hide auto-opened sidebar"
+                );
+                assert!(!r.sidebar_pref);
+                assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+            });
+        });
     }
 }
