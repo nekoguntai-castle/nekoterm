@@ -631,6 +631,8 @@ fn hash_quick_command(q: &QuickCommand) -> String {
         text: &'a str,
         enter: bool,
         description: &'a str,
+        folder: &'a str,
+        bookmark_id: Option<&'a str>,
     }
     hash_canonical(
         b"quick-command-v1",
@@ -640,6 +642,8 @@ fn hash_quick_command(q: &QuickCommand) -> String {
             text: &q.text,
             enter: q.enter,
             description: &q.description,
+            folder: &q.folder,
+            bookmark_id: q.bookmark_id.as_deref(),
         },
     )
 }
@@ -2294,14 +2298,32 @@ fn validate_remote_quick_command(
         text: q.text.clone(),
         enter: q.enter,
         description: q.description.clone(),
+        folder: q.folder.clone(),
+        bookmark_id: q.bookmark_id.clone(),
     };
-    match input.validated() {
+    let validated = match input.validated() {
+        Ok(v) => Ok(v),
+        Err(quick_commands::QuickCommandError::BookmarkInvalid) if input.bookmark_id.is_some() => {
+            warnings.push(format!(
+                "quick command {shown:?}: scoped bookmark id was invalid and was synced as global"
+            ));
+            QuickCommandInput {
+                bookmark_id: None,
+                ..input
+            }
+            .validated()
+        }
+        Err(e) => Err(e),
+    };
+    match validated {
         Ok(v) => Some(QuickCommand {
             id: q.id.clone(),
             name: v.name,
             text: v.text,
             enter: v.enter,
             description: v.description,
+            folder: v.folder,
+            bookmark_id: v.bookmark_id,
             sort_order: q.sort_order,
             // Imported/synced quick commands NEVER arrive pre-reviewed.
             reviewed: false,
@@ -2600,6 +2622,15 @@ fn apply_local_tx(
             continue;
         }
         let is_copy = m.quick_copy_ids.contains(&q.id) && !m.names_resolved;
+        if let Some(ref bid) = q.bookmark_id {
+            if !quick_commands::bookmark_exists_raw(tx, bid)? {
+                let shown = crate::util::shown_name(&q.name);
+                warnings.push(format!(
+                    "quick command {shown:?}: scoped bookmark was not found and was synced as global"
+                ));
+                q.bookmark_id = None;
+            }
+        }
         let input = QuickCommandInput {
             name: if is_copy {
                 quick_commands::copy_name(tx, &q.name)?
@@ -2609,6 +2640,8 @@ fn apply_local_tx(
             text: q.text.clone(),
             enter: q.enter,
             description: q.description.clone(),
+            folder: q.folder.clone(),
+            bookmark_id: q.bookmark_id.clone(),
         };
         q.name = input.name.clone();
         if let Some(_old) = quick_commands::get_raw(tx, &q.id)? {
@@ -2620,6 +2653,8 @@ fn apply_local_tx(
                 text: input.text,
                 enter: input.enter,
                 description: input.description,
+                folder: input.folder,
+                bookmark_id: input.bookmark_id,
                 sort_order: quick_commands::next_order_raw(tx)?,
                 reviewed: false,
             };
@@ -3501,6 +3536,7 @@ mod tests {
                 text: "sudo systemctl restart app".into(),
                 enter: true,
                 description: "Restart service".into(),
+                ..Default::default()
             })
             .unwrap();
         assert!(qc.reviewed);
@@ -3855,6 +3891,7 @@ mod tests {
                 text: "uptime".into(),
                 enter: true,
                 description: "check".into(),
+                ..Default::default()
             })
             .unwrap();
         let mut t_a = builtin_theme("builtin:neko-dark").unwrap();
@@ -3883,6 +3920,7 @@ mod tests {
                 text: "ls".into(),
                 enter: true,
                 description: "".into(),
+                ..Default::default()
             })
             .unwrap();
         let pb1 = prepare_sync(
@@ -3937,6 +3975,7 @@ mod tests {
                     text: "uptime -p".into(),
                     enter: true,
                     description: "A".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3974,6 +4013,7 @@ mod tests {
                     text: "w".into(),
                     enter: true,
                     description: "B".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();

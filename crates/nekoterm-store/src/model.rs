@@ -344,6 +344,9 @@ pub struct SshSession {
     /// X11 forwarding (`Off` when absent).
     #[serde(default, skip_serializing_if = "X11Mode::is_off")]
     pub x11: X11Mode,
+    /// Forward the local SSH agent to the remote host (`false` when absent).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_forwarding: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -370,6 +373,7 @@ impl Default for SshSession {
             term: default_term(),
             forwards: Vec::new(),
             x11: X11Mode::Off,
+            agent_forwarding: false,
             extra: Extra::new(),
         }
     }
@@ -1109,6 +1113,25 @@ mod tests {
             assert!(s.extra.is_empty(), "known field, not extra");
             assert_eq!(serde_json::to_value(&s).unwrap()["x11"], json!(text));
         }
+    }
+
+    #[test]
+    fn agent_forwarding_is_off_when_absent_and_stored_only_when_on() {
+        let old: SshSession = serde_json::from_value(json!({"host": "h"})).unwrap();
+        assert!(!old.agent_forwarding);
+        assert!(old.extra.is_empty());
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("agent_forwarding")
+            .is_none());
+        let on: SshSession =
+            serde_json::from_value(json!({"host": "h", "agent_forwarding": true})).unwrap();
+        assert!(on.agent_forwarding);
+        assert!(on.extra.is_empty(), "known field, not extra");
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["agent_forwarding"],
+            json!(true)
+        );
     }
 
     #[test]

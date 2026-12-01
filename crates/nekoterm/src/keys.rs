@@ -1,20 +1,38 @@
-//! Key press to terminal byte sequence mapping (xterm conventions).
+//! Key press to terminal byte sequence mapping (xterm conventions and Kitty keyboard protocol).
+
+use alacritty_terminal::term::TermMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub super_key: bool,
 }
 
 impl Mods {
-    /// xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl; 1 means none.
+    /// xterm / Kitty modifier parameter: 1 + shift(1) + alt(2) + ctrl(4) + super(8); 1 means none.
     fn param(self) -> u8 {
-        1 + u8::from(self.shift) + 2 * u8::from(self.alt) + 4 * u8::from(self.ctrl)
+        1 + u8::from(self.shift)
+            + 2 * u8::from(self.alt)
+            + 4 * u8::from(self.ctrl)
+            + 8 * u8::from(self.super_key)
     }
 
     fn any(self) -> bool {
-        self.ctrl || self.alt || self.shift
+        self.ctrl || self.alt || self.shift || self.super_key
+    }
+
+    fn any_non_shift(self) -> bool {
+        self.ctrl || self.alt || self.super_key
+    }
+}
+
+fn csi_u(codepoint: u32, m: Mods) -> Vec<u8> {
+    if m.any() {
+        format!("\x1b[{codepoint};{}u", m.param()).into_bytes()
+    } else {
+        format!("\x1b[{codepoint}u").into_bytes()
     }
 }
 
@@ -42,6 +60,7 @@ fn keypad_operator(key: &str) -> Option<(u8, &'static str)> {
 /// Application keypad: gpui does not tell the keypad digits and Enter from the
 /// main row's (`KP_5` and `5` both arrive as key "5"), so only the keypad
 /// operator keys (+ - * / . , =) switch to their `ESC O x` sequences.
+#[cfg(test)]
 pub fn key_to_bytes(
     key: &str,
     key_char: Option<&str>,
@@ -49,6 +68,26 @@ pub fn key_to_bytes(
     app_cursor: bool,
     app_keypad: bool,
 ) -> Option<Vec<u8>> {
+    let mut mode = TermMode::NONE;
+    mode.set(TermMode::APP_CURSOR, app_cursor);
+    mode.set(TermMode::APP_KEYPAD, app_keypad);
+    key_to_bytes_with_mode(key, key_char, m, mode)
+}
+
+/// Translate a key press using full terminal mode flags (legacy xterm plus Kitty keyboard
+/// protocol when `DISAMBIGUATE_ESC_CODES` or `REPORT_ALL_KEYS_AS_ESC` is active).
+pub fn key_to_bytes_with_mode(
+    key: &str,
+    key_char: Option<&str>,
+    m: Mods,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let app_keypad = mode.contains(TermMode::APP_KEYPAD);
+    let kitty =
+        mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let report_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+
     // Cursor keys and Home/End: CSI (or SS3 in application mode) + letter.
     let cursor_letter = match key {
         "up" => Some('A'),
@@ -62,7 +101,7 @@ pub fn key_to_bytes(
     if let Some(l) = cursor_letter {
         return Some(if m.any() {
             format!("\x1b[1;{}{l}", m.param()).into_bytes()
-        } else if app_cursor {
+        } else if app_cursor && !report_all {
             format!("\x1bO{l}").into_bytes()
         } else {
             format!("\x1b[{l}").into_bytes()
@@ -99,7 +138,17 @@ pub fn key_to_bytes(
             format!("\x1b[{n}~").into_bytes()
         });
     }
-    // F1-F4: SS3 P..S, CSI 1;m P..S with modifiers.
+    // F1-F4: SS3 P..S, CSI 1;m P..S with modifiers (Kitty encodes F3 as tilde 13 and uses
+    // CSI P/Q/S instead of SS3 when REPORT_ALL_KEYS_AS_ESC is active).
+    if key == "f3" && kitty {
+        return Some(if m.any() {
+            format!("\x1b[13;{}~", m.param()).into_bytes()
+        } else if report_all {
+            b"\x1b[13~".to_vec()
+        } else {
+            b"\x1bOR".to_vec()
+        });
+    }
     let ss3 = match key {
         "f1" => Some('P'),
         "f2" => Some('Q'),
@@ -110,12 +159,20 @@ pub fn key_to_bytes(
     if let Some(l) = ss3 {
         return Some(if m.any() {
             format!("\x1b[1;{}{l}", m.param()).into_bytes()
+        } else if kitty && report_all {
+            format!("\x1b[{l}").into_bytes()
         } else {
             format!("\x1bO{l}").into_bytes()
         });
     }
 
     if let Some((fin, typed)) = keypad_operator(key) {
+        if kitty
+            && (m.any_non_shift() || (report_all && !app_keypad))
+            && let Some(ch) = typed.chars().next()
+        {
+            return Some(csi_u(ch as u32, m));
+        }
         if app_keypad {
             return Some(if m.any() {
                 format!("\x1bO{}{}", m.param(), fin as char).into_bytes()
@@ -138,9 +195,22 @@ pub fn key_to_bytes(
         v
     };
     match key {
-        "enter" => return Some(alt_prefix(vec![b'\r'])),
-        "escape" => return Some(alt_prefix(vec![0x1b])),
+        "enter" => {
+            if kitty && (m.any() || report_all) {
+                return Some(csi_u(13, m));
+            }
+            return Some(alt_prefix(vec![b'\r']));
+        }
+        "escape" => {
+            if kitty {
+                return Some(csi_u(27, m));
+            }
+            return Some(alt_prefix(vec![0x1b]));
+        }
         "tab" => {
+            if kitty && (m.any() || report_all) {
+                return Some(csi_u(9, m));
+            }
             // Shift+Tab is CSI Z; Alt adds the ESC prefix to either form.
             return Some(alt_prefix(if m.shift {
                 b"\x1b[Z".to_vec()
@@ -149,9 +219,15 @@ pub fn key_to_bytes(
             }));
         }
         "backspace" => {
+            if kitty && (m.any() || report_all) {
+                return Some(csi_u(127, m));
+            }
             return Some(alt_prefix(vec![if m.ctrl { 0x08 } else { 0x7f }]));
         }
         "space" => {
+            if kitty && (m.any_non_shift() || report_all) {
+                return Some(csi_u(32, m));
+            }
             return Some(alt_prefix(if m.ctrl { vec![0] } else { vec![b' '] }));
         }
         _ => {}
@@ -166,6 +242,15 @@ pub fn key_to_bytes(
             return None;
         }
     };
+
+    if kitty && (m.any_non_shift() || report_all) {
+        let mut lower = base.to_lowercase();
+        let unshifted = match (lower.next(), lower.next()) {
+            (Some(c), None) => c,
+            _ => base,
+        };
+        return Some(csi_u(unshifted as u32, m));
+    }
 
     if m.ctrl {
         let b = match base.to_ascii_lowercase() {
@@ -209,21 +294,31 @@ mod tests {
         ctrl: false,
         alt: false,
         shift: false,
+        super_key: false,
     };
     const CTRL: Mods = Mods {
         ctrl: true,
         alt: false,
         shift: false,
+        super_key: false,
     };
     const ALT: Mods = Mods {
         ctrl: false,
         alt: true,
         shift: false,
+        super_key: false,
     };
     const SHIFT: Mods = Mods {
         ctrl: false,
         alt: false,
         shift: true,
+        super_key: false,
+    };
+    const SUPER: Mods = Mods {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        super_key: true,
     };
 
     fn k(key: &str, ch: Option<&str>, m: Mods) -> Vec<u8> {
@@ -322,6 +417,7 @@ mod tests {
             ctrl: true,
             alt: true,
             shift: false,
+            super_key: false,
         };
         assert_eq!(k("b", None, ctrl_alt), vec![0x1b, 2]);
     }
@@ -332,6 +428,7 @@ mod tests {
             ctrl: false,
             alt: true,
             shift: true,
+            super_key: false,
         };
         // The ESC prefix of Alt must not be lost on Shift+Tab (Alacritty and xterm send ESC ESC [ Z).
         assert_eq!(k("tab", None, alt_shift), b"\x1b\x1b[Z");
@@ -346,6 +443,7 @@ mod tests {
             ctrl: true,
             alt: true,
             shift: true,
+            super_key: false,
         };
         assert_eq!(k("up", None, all), b"\x1b[1;8A");
         assert_eq!(k("1", Some("!"), alt_shift), b"\x1b!");
@@ -406,5 +504,95 @@ mod tests {
         assert!(key_to_bytes("shift", None, SHIFT, false, false).is_none());
         assert!(key_to_bytes("control", None, CTRL, false, false).is_none());
         assert!(key_to_bytes("capslock", None, NONE, false, false).is_none());
+    }
+
+    #[test]
+    fn kitty_disambiguate_esc_codes() {
+        let mode = TermMode::DISAMBIGUATE_ESC_CODES;
+        let kd = |key: &str, ch: Option<&str>, m: Mods| {
+            key_to_bytes_with_mode(key, ch, m, mode).expect("mapped")
+        };
+
+        // Escape is always CSI 27 u.
+        assert_eq!(kd("escape", None, NONE), b"\x1b[27u");
+        assert_eq!(kd("escape", None, ALT), b"\x1b[27;3u");
+
+        // Disambiguated Ctrl combos that legacy mode collides with Tab / Enter / Esc.
+        assert_eq!(kd("i", None, CTRL), b"\x1b[105;5u");
+        assert_eq!(kd("m", None, CTRL), b"\x1b[109;5u");
+        assert_eq!(kd("[", None, CTRL), b"\x1b[91;5u");
+
+        // Ctrl+Shift+a uses unshifted codepoint 'a' (97) with modifier 1 + 1 + 4 = 6.
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            super_key: false,
+        };
+        assert_eq!(kd("a", Some("A"), ctrl_shift), b"\x1b[97;6u");
+        assert_eq!(kd("A", Some("A"), ctrl_shift), b"\x1b[97;6u");
+        assert_eq!(kd("a", None, SUPER), b"\x1b[97;9u");
+
+        // Plain printable and Shift-only text remain plain text when only DISAMBIGUATE is set.
+        assert_eq!(kd("a", Some("a"), NONE), b"a");
+        assert_eq!(kd("a", Some("A"), SHIFT), b"A");
+        assert_eq!(kd("space", Some(" "), NONE), b" ");
+        assert_eq!(kd("space", None, CTRL), b"\x1b[32;5u");
+
+        // Enter / Tab / Backspace: unmodified stay legacy, modified become CSI u.
+        assert_eq!(kd("enter", None, NONE), b"\r");
+        assert_eq!(kd("enter", None, SHIFT), b"\x1b[13;2u");
+        assert_eq!(kd("enter", None, CTRL), b"\x1b[13;5u");
+        assert_eq!(kd("tab", None, NONE), b"\t");
+        assert_eq!(kd("tab", None, SHIFT), b"\x1b[9;2u");
+        assert_eq!(kd("tab", None, CTRL), b"\x1b[9;5u");
+        assert_eq!(kd("backspace", None, NONE), b"\x7f");
+        assert_eq!(kd("backspace", None, CTRL), b"\x1b[127;5u");
+        assert_eq!(kd("backspace", None, ALT), b"\x1b[127;3u");
+
+        // Arrows, Home/End, PageUp/PageDown, F1-F12 with modifiers.
+        assert_eq!(kd("up", None, NONE), b"\x1b[A");
+        assert_eq!(kd("up", None, CTRL), b"\x1b[1;5A");
+        assert_eq!(kd("home", None, SHIFT), b"\x1b[1;2H");
+        assert_eq!(kd("end", None, SUPER), b"\x1b[1;9F");
+        assert_eq!(kd("pageup", None, CTRL), b"\x1b[5;5~");
+        assert_eq!(kd("pagedown", None, ALT), b"\x1b[6;3~");
+        assert_eq!(kd("f1", None, NONE), b"\x1bOP");
+        assert_eq!(kd("f1", None, CTRL), b"\x1b[1;5P");
+        assert_eq!(kd("f3", None, NONE), b"\x1bOR");
+        assert_eq!(kd("f3", None, CTRL), b"\x1b[13;5~");
+        assert_eq!(kd("f12", None, SHIFT), b"\x1b[24;2~");
+        // Unicode uppercase key uses its lowercase codepoint in CSI u.
+        assert_eq!(kd("É", None, CTRL), b"\x1b[233;5u");
+
+        // Bare modifiers still return None.
+        assert!(key_to_bytes_with_mode("shift", None, SHIFT, mode).is_none());
+    }
+
+    #[test]
+    fn kitty_report_all_keys_encodes_unmodified_keys() {
+        let mode = TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let ka = |key: &str, ch: Option<&str>, m: Mods| {
+            key_to_bytes_with_mode(key, ch, m, mode).expect("mapped")
+        };
+        assert_eq!(ka("a", Some("a"), NONE), b"\x1b[97u");
+        assert_eq!(ka("a", Some("A"), SHIFT), b"\x1b[97;2u");
+        assert_eq!(ka("É", Some("É"), SHIFT), b"\x1b[233;2u");
+        assert_eq!(ka("enter", None, NONE), b"\x1b[13u");
+        assert_eq!(ka("tab", None, NONE), b"\x1b[9u");
+        assert_eq!(ka("backspace", None, NONE), b"\x1b[127u");
+        assert_eq!(ka("space", Some(" "), NONE), b"\x1b[32u");
+        assert_eq!(ka("f1", None, NONE), b"\x1b[P");
+        assert_eq!(ka("f3", None, NONE), b"\x1b[13~");
+        assert_eq!(ka("f3", None, CTRL), b"\x1b[13;5~");
+        // Legacy mode remains untouched when Kitty flags are 0.
+        assert_eq!(
+            key_to_bytes_with_mode("escape", None, NONE, TermMode::NONE).unwrap(),
+            b"\x1b"
+        );
+        assert_eq!(
+            key_to_bytes_with_mode("i", None, CTRL, TermMode::NONE).unwrap(),
+            vec![9]
+        );
     }
 }

@@ -778,6 +778,7 @@ mod tests {
                             group: None,
                         })
                     }
+                    ShellEvent::Notification { .. } => {}
                 },
             );
         }

@@ -411,6 +411,10 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 /// temp file gets the protected DACL (see `platform`) before any content is written, so a
 /// rewrite replaces an existing file with one carrying that DACL (`copy_permissions` is a no-op there).
 fn write_atomic(target: &Path, content: &str) -> std::io::Result<()> {
+    write_atomic_bytes(target, content.as_bytes())
+}
+
+fn write_atomic_bytes(target: &Path, content: &[u8]) -> std::io::Result<()> {
     let dir = target
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -429,7 +433,7 @@ fn write_atomic(target: &Path, content: &str) -> std::io::Result<()> {
         oo.write(true).create_new(true);
         let mut f = crate::platform::private_file(&mut oo).open(&tmp)?;
         crate::platform::restrict_file(&tmp)?;
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         if let Ok(m) = std::fs::metadata(target) {
             crate::platform::copy_permissions(&m, &f)?;
         }
@@ -648,6 +652,193 @@ fn swap_first_field(raw: &str, field: &str) -> String {
         .find(char::is_whitespace)
         .map_or(raw.len(), |i| start + i);
     format!("{}{field}{}", &raw[..start], &raw[end..])
+}
+
+/// Hard cap on known_hosts file size read by [`list_entries`] and [`remove_entry`].
+const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum KnownHostsError {
+    Io(std::io::Error),
+    TooLarge { path: PathBuf, max_bytes: u64 },
+}
+
+impl std::fmt::Display for KnownHostsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KnownHostsError::Io(e) => write!(f, "{e}"),
+            KnownHostsError::TooLarge { path, max_bytes } => {
+                write!(
+                    f,
+                    "known_hosts file {} exceeds {} bytes",
+                    path.display(),
+                    max_bytes
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for KnownHostsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            KnownHostsError::Io(e) => Some(e),
+            KnownHostsError::TooLarge { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for KnownHostsError {
+    fn from(e: std::io::Error) -> Self {
+        KnownHostsError::Io(e)
+    }
+}
+
+/// One parsed host-key entry from a `known_hosts` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    /// Exact 1-based line number in the file.
+    pub line_number: usize,
+    pub host_pattern: String,
+    pub hashed: bool,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub raw_key_b64: String,
+}
+
+fn check_regular_bounded(path: &Path, md: &std::fs::Metadata) -> Result<(), KnownHostsError> {
+    if !md.is_file() {
+        return Err(KnownHostsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "known_hosts path is not a regular file",
+        )));
+    }
+    if md.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(KnownHostsError::TooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_KNOWN_HOSTS_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, KnownHostsError> {
+    use std::io::Read;
+    // Check metadata before opening so a FIFO/special device does not block inside open().
+    let md = match std::fs::metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KnownHostsError::Io(e)),
+    };
+    check_regular_bounded(path, &md)?;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KnownHostsError::Io(e)),
+    };
+    let fmd = file.metadata()?;
+    check_regular_bounded(path, &fmd)?;
+    let mut buf = Vec::new();
+    file.take(MAX_KNOWN_HOSTS_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_KNOWN_HOSTS_BYTES {
+        return Err(KnownHostsError::TooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_KNOWN_HOSTS_BYTES,
+        });
+    }
+    Ok(Some(buf))
+}
+
+fn parse_entry_line(index: usize, raw: &str) -> Option<KnownHostEntry> {
+    let raw = if index == 0 {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    } else {
+        raw
+    };
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with('#') || raw.starts_with('@') {
+        return None;
+    }
+    let mut it = raw.split_whitespace();
+    let (Some(hosts), Some(alg), Some(b64)) = (it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    let key = PublicKey::from_openssh(&format!("{alg} {b64}")).ok()?;
+    Some(KnownHostEntry {
+        line_number: index + 1,
+        host_pattern: hosts.to_string(),
+        hashed: hosts.starts_with("|1|"),
+        key_type: key.algorithm().as_str().to_string(),
+        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        raw_key_b64: b64.to_string(),
+    })
+}
+
+/// List trusted host-key entries in `path`, preserving 1-based line numbers.
+/// Missing files return an empty list; comments, blank lines, `@marker` lines, and malformed lines
+/// are skipped safely without aborting the list.
+pub fn list_entries(path: &Path) -> Result<Vec<KnownHostEntry>, KnownHostsError> {
+    let Some(bytes) = read_bounded(path)? else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        if let Some(entry) = parse_entry_line(i, raw) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// Remove the entry at 1-based `line_number` from `path` if and only if that line still parses to
+/// a host-key entry whose SHA-256 fingerprint matches `expected_fingerprint`.
+/// Preserves all other lines, comments, permissions, and line endings. Returns `Ok(true)` when a
+/// line was removed, `Ok(false)` when the file is missing or the line/fingerprint no longer matches.
+pub fn remove_entry(
+    path: &Path,
+    line_number: usize,
+    expected_fingerprint: &str,
+) -> Result<bool, KnownHostsError> {
+    if line_number == 0 {
+        return Ok(false);
+    }
+    let target = resolve_symlinks(path);
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(KnownHostsError::Io(e)),
+    }
+    let _lock = FileLock::acquire(&target)?;
+    let Some(bytes) = read_bounded(&target)? else {
+        return Ok(false);
+    };
+    let mut matched = false;
+    let mut kept = Vec::with_capacity(bytes.len());
+    for (i, chunk) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        if i + 1 == line_number {
+            let body = chunk
+                .strip_suffix(b"\r\n")
+                .or_else(|| chunk.strip_suffix(b"\n"))
+                .unwrap_or(chunk);
+            let body_str = std::str::from_utf8(body).map_err(|e| {
+                KnownHostsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+            if let Some(entry) = parse_entry_line(i, body_str)
+                && entry.fingerprint == expected_fingerprint
+            {
+                matched = true;
+                continue;
+            }
+            return Ok(false);
+        }
+        kept.extend_from_slice(chunk);
+    }
+    if !matched {
+        return Ok(false);
+    }
+    write_atomic_bytes(&target, &kept)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1224,6 +1415,139 @@ mod tests {
                     "lost host-{t}-{i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn list_entries_handles_missing_plain_hashed_comments_markers_and_malformed() {
+        let d = tempfile::tempdir().expect("tmp");
+        let missing = d.path().join("does-not-exist");
+        assert!(list_entries(&missing).expect("missing").is_empty());
+
+        let p = d.path().join("kh");
+        let hashed = host_field("secret.example.com", 22, true);
+        let content = format!(
+            "\u{feff}# leading comment\n\nplain.example.com {K1} trailing comment\nnot-enough-fields\nbadhost ssh-ed25519 !!!not-base64!!!\n@revoked rev.example.com {K2}\n@cert-authority *.ca.example {K1}\n{hashed} {K2}\n[alt.example.com]:2222 {K1}\n"
+        );
+        std::fs::write(&p, content).expect("w");
+
+        let entries = list_entries(&p).expect("list");
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].line_number, 3);
+        assert_eq!(entries[0].host_pattern, "plain.example.com");
+        assert!(!entries[0].hashed);
+        assert_eq!(entries[0].key_type, "ssh-ed25519");
+        assert_eq!(
+            entries[0].fingerprint,
+            key(K1).fingerprint(HashAlg::Sha256).to_string()
+        );
+        assert!(entries[0].fingerprint.starts_with("SHA256:"));
+        assert_eq!(
+            entries[0].raw_key_b64,
+            K1.split_whitespace().nth(1).unwrap()
+        );
+
+        assert_eq!(entries[1].line_number, 8);
+        assert_eq!(entries[1].host_pattern, hashed);
+        assert!(entries[1].hashed);
+        assert_eq!(
+            entries[1].fingerprint,
+            key(K2).fingerprint(HashAlg::Sha256).to_string()
+        );
+
+        assert_eq!(entries[2].line_number, 9);
+        assert_eq!(entries[2].host_pattern, "[alt.example.com]:2222");
+        assert!(!entries[2].hashed);
+        assert_eq!(entries[2].fingerprint, entries[0].fingerprint);
+    }
+
+    #[test]
+    fn remove_entry_verifies_fingerprint_and_preserves_comments_and_endings() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        assert!(!remove_entry(&p, 1, "SHA256:abc").expect("missing"));
+
+        let fp1 = key(K1).fingerprint(HashAlg::Sha256).to_string();
+        let fp2 = key(K2).fingerprint(HashAlg::Sha256).to_string();
+        let original = format!(
+            "# keep comment\r\nfirst.example {K1}\r\nsecond.example {K2}\r\nthird.example {K1}"
+        );
+        std::fs::write(&p, &original).expect("w");
+
+        // Wrong line number or wrong fingerprint refuses removal and leaves file untouched.
+        assert!(!remove_entry(&p, 0, &fp1).expect("line 0"));
+        assert!(!remove_entry(&p, 1, &fp1).expect("comment line"));
+        assert!(!remove_entry(&p, 2, &fp2).expect("mismatched fp"));
+        assert!(!remove_entry(&p, 99, &fp1).expect("out of bounds"));
+        assert_eq!(std::fs::read_to_string(&p).expect("r"), original);
+
+        // Matching line + fingerprint removes only line 2, preserving CRLF and all other lines.
+        assert!(remove_entry(&p, 2, &fp1).expect("remove line 2"));
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("# keep comment\r\nsecond.example {K2}\r\nthird.example {K1}")
+        );
+
+        let entries = list_entries(&p).expect("list after remove");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[0].line_number, entries[0].host_pattern.as_str()),
+            (2, "second.example")
+        );
+        assert_eq!(
+            (entries[1].line_number, entries[1].host_pattern.as_str()),
+            (3, "third.example")
+        );
+    }
+
+    #[test]
+    fn list_and_remove_preserve_non_utf8_comments_byte_for_byte() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let fp1 = key(K1).fingerprint(HashAlg::Sha256).to_string();
+        let raw_comment: &[u8] = b"# legacy comment \xff\xfe\xfd end\n";
+        let mut content = Vec::new();
+        content.extend_from_slice(raw_comment);
+        content.extend_from_slice(format!("first.example {K1}\n").as_bytes());
+        content.extend_from_slice(b"# second \x80\x81 comment\r\n");
+        content.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        std::fs::write(&p, &content).expect("w");
+
+        let entries = list_entries(&p).expect("list");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line_number, 2);
+        assert_eq!(entries[0].host_pattern, "first.example");
+        assert_eq!(entries[1].line_number, 4);
+        assert_eq!(entries[1].host_pattern, "second.example");
+
+        assert!(remove_entry(&p, 2, &fp1).expect("remove"));
+        let after = std::fs::read(&p).expect("read");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(raw_comment);
+        expected.extend_from_slice(b"# second \x80\x81 comment\r\n");
+        expected.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn list_entries_rejects_non_regular_files() {
+        let d = tempfile::tempdir().expect("tmp");
+        assert!(list_entries(d.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            let fifo = d.path().join("fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let err = list_entries(&fifo).expect_err("fifo must be rejected without blocking");
+            assert!(matches!(
+                err,
+                KnownHostsError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput
+            ));
         }
     }
 }

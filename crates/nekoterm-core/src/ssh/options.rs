@@ -20,7 +20,7 @@ pub enum AuthMethod {
 }
 
 /// What to do about host keys that are not in known_hosts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum StrictHostKeyChecking {
     /// Refuse unknown hosts.
@@ -144,7 +144,7 @@ pub enum Proxy {
 /// an empty form field must mean). Listening on other interfaces needs an explicit value:
 /// `Some("*")` or `Some("0.0.0.0")` for all IPv4 (`"::"` for IPv6), or a specific address.
 /// `Some("")` is refused so that a blank text field can never silently expose a port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "type")]
 pub enum ForwardSpec {
     /// `-L bind_host:bind_port:dest_host:dest_port`: listen here, connect there via the server.
@@ -225,6 +225,9 @@ pub struct ConnectOptions {
     /// `XAuthLocation`, parsed for compatibility and otherwise unused: the authority file is read
     /// directly and no `xauth` program is ever started.
     pub xauth_location: Option<PathBuf>,
+    /// SSH agent forwarding (`ForwardAgent`, `ssh -A`): request it on shell sessions when
+    /// explicitly enabled. Default is `false` (off everywhere).
+    pub forward_agent: bool,
     /// Host keys accepted for this session only (a private connection): when set, an accepted
     /// new or changed key is kept here and never written to `known_hosts`; the file is still
     /// read and a key recorded there is verified as usual. Not stored or exported.
@@ -258,6 +261,7 @@ impl Default for ConnectOptions {
             x11_xauthority: None,
             allow_remote_display: false,
             xauth_location: None,
+            forward_agent: false,
             session_trust: None,
         }
     }

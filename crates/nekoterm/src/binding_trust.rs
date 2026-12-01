@@ -607,6 +607,13 @@ fn entry_lines(
                         true,
                     )),
                 }
+                if s.agent_forwarding {
+                    out.push(DetailLine::new(
+                        l("SSH agent forwarding"),
+                        "forwards your local SSH agent to the host (programs there can use your agent keys; asks before forwarding to a new host)",
+                        true,
+                    ));
+                }
             }
             for j in &s.jump_chain {
                 match j {
@@ -1029,6 +1036,33 @@ mod tests {
         assert!(off_lines.iter().all(|l| !l.label.contains("X11")));
         assert!(r_lines.iter().any(|l| l.label.contains("X11") && !l.danger));
         assert!(t_lines.iter().any(|l| l.label.contains("X11") && l.danger));
+    }
+
+    #[test]
+    fn the_agent_forwarding_setting_changes_the_fingerprint_and_is_shown() {
+        let key = TrustKey::ephemeral();
+        let base = Bookmark::ssh("web", "web.example", "me");
+        let fp = |enabled: bool| {
+            let mut b = base.clone();
+            if let Session::Ssh(s) = &mut b.session {
+                s.agent_forwarding = enabled;
+            }
+            let r = resolve(&b, &|_| None);
+            (Trust::of_with(&key, &r, None).fingerprint, r.lines())
+        };
+        let (off, off_lines) = fp(false);
+        let (on, on_lines) = fp(true);
+        assert_ne!(off, on);
+        assert!(
+            off_lines
+                .iter()
+                .all(|l| !l.label.contains("agent forwarding"))
+        );
+        assert!(
+            on_lines
+                .iter()
+                .any(|l| l.label.contains("agent forwarding") && l.danger)
+        );
     }
 
     fn local(shell: &str) -> Bookmark {

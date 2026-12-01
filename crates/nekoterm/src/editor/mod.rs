@@ -1512,6 +1512,7 @@ impl BookmarkEditor {
         let b = self.build_bookmark();
         let typed = self.typed_secrets(cx);
         let svc = app::services(cx);
+        let settings = app::settings(cx);
         self.test = TestState::Running;
         self.test_needs_unlock = false;
         self.test_guard = None;
@@ -1530,8 +1531,12 @@ impl BookmarkEditor {
                     all = v.into_iter().map(|b| (b.id.clone(), b)).collect();
                 }
                 let lookup = |id: &str| all.get(id).cloned();
-                let plan = plan_from_bookmark(&b, &lookup, &PlanDefaults::from_ssh_config())
-                    .map_err(|e| e.to_string())?;
+                let plan = plan_from_bookmark(
+                    &b,
+                    &lookup,
+                    &PlanDefaults::from_ssh_config_with_settings(&settings),
+                )
+                .map_err(|e| e.to_string())?;
                 let mut saved = SavedSecrets::none();
                 let mut warnings = plan.warnings.clone();
                 let mut locked = false;
@@ -2488,6 +2493,18 @@ impl BookmarkEditor {
                 );
             }
         }
+        c = c.child(form_row(
+            "Agent forwarding",
+            Some(crate::agent_fwd::EDITOR_NOTE.into()),
+            self.check(
+                "agent-forwarding".into(),
+                "Forward local SSH agent keys to this host",
+                m.agent_forwarding,
+                cx,
+                |m, v| m.agent_forwarding = v,
+            ),
+            &p,
+        ));
         c = c.child(self.row("Terminal type", "term", None));
         c = c.child(section_title("Startup", &p));
         c = c.child(self.row(

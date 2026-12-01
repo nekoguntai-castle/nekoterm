@@ -1,5 +1,6 @@
-//! The "Quick commands" section of Settings: the list (add, edit, duplicate, delete with a
-//! question, reorder with buttons or Alt+Up / Alt+Down) and the editor.
+//! The "Quick commands" section of Settings: the list (filter, add, edit, duplicate, delete with
+//! a question, reorder with buttons or Alt+Up / Alt+Down) and the editor (name, text with optional
+//! `{{placeholder}}` variables, Enter flag, description, folder, and bookmark scope).
 //!
 //! The list is read from the store when the section opens and after every change, never kept as
 //! the truth: each action goes to the store and the list is read again. The text of a command is
@@ -7,9 +8,12 @@
 //! An error names a limit, not the content (`QuickCommandError` carries no text).
 
 use super::SettingsDialog;
+use crate::actions::Action;
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
+use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
     ButtonKind, button, checkbox, focus_ring_edge, form_row, message, section_title,
@@ -19,9 +23,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use nekoterm_store::quick_commands::{
-    MAX_COMMANDS, MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_TEXT_BYTES, Move,
+    MAX_COMMANDS, MAX_DESCRIPTION_CHARS, MAX_FOLDER_CHARS, MAX_NAME_CHARS, MAX_TEXT_BYTES, Move,
+    parse_placeholders,
 };
 use nekoterm_store::{Error as StoreError, QuickCommand, QuickCommandInput};
+use std::collections::{BTreeSet, HashMap};
 
 /// The one line shown whenever the text has a line break.
 pub const LINE_BREAK_WARNING: &str = "Each line break runs the line.";
@@ -38,11 +44,17 @@ pub struct Editing {
 pub struct QuickUi {
     /// `None` while the first read is running.
     pub list: Option<Vec<QuickCommand>>,
+    /// Saved bookmarks `(id, title)` for scoping.
+    pub bookmarks: Vec<(String, String)>,
+    pub search: Entity<TextField>,
     pub selected: Option<String>,
     pub editing: Option<Editing>,
     pub name: Entity<TextField>,
     pub text: Entity<TextField>,
     pub description: Entity<TextField>,
+    pub folder_text: Entity<TextField>,
+    pub folder_combo: Entity<Combo>,
+    pub scope_select: Entity<Select>,
     pub msg: Option<(bool, String)>,
     /// Guards quick-command save against duplicate submissions (e.g. double Enter).
     pub saving: crate::ui::in_flight::InFlight,
@@ -76,8 +88,72 @@ pub fn selection_after_reload(cur: Option<&str>, list: &[QuickCommand]) -> Optio
         .or_else(|| list.first().map(|q| q.id.clone()))
 }
 
+/// Unique sorted non-empty folder names across `list`.
+pub fn unique_folders(list: &[QuickCommand]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for q in list {
+        let f = q.folder.trim();
+        if !f.is_empty() {
+            set.insert(f.to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Filter quick commands by `query` across name, folder, description, command text, and bookmark title.
+pub fn filter_quick_commands<'a>(
+    list: &'a [QuickCommand],
+    bookmark_titles: &HashMap<String, String>,
+    query: &str,
+) -> Vec<&'a QuickCommand> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return list.iter().collect();
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    list.iter()
+        .filter(|cmd| {
+            let bm_title = cmd
+                .bookmark_id
+                .as_deref()
+                .and_then(|id| bookmark_titles.get(id))
+                .map(String::as_str)
+                .unwrap_or("");
+            let hay = format!(
+                "{}\n{}\n{}\n{}\n{}",
+                cmd.name, cmd.folder, cmd.description, cmd.text, bm_title
+            )
+            .to_lowercase();
+            terms.iter().all(|t| hay.contains(t))
+        })
+        .collect()
+}
+
+/// Build SelectOptions for bookmark scoping (`""` = Global).
+pub fn scope_options(bookmarks: &[(String, String)], current: Option<&str>) -> Vec<SelectOption> {
+    let mut opts = vec![SelectOption::new("", "Global (all connections)")];
+    let mut seen_cur = current.is_none_or(str::is_empty);
+    for (id, title) in bookmarks {
+        if current == Some(id.as_str()) {
+            seen_cur = true;
+        }
+        opts.push(SelectOption::new(id.clone(), display_text(title, 60)));
+    }
+    if !seen_cur && let Some(id) = current {
+        opts.push(SelectOption::new(
+            id.to_string(),
+            format!("Missing bookmark ({})", display_text(id, 24)),
+        ));
+    }
+    opts
+}
+
 impl QuickUi {
-    pub fn new(cx: &mut Context<SettingsDialog>) -> QuickUi {
+    pub fn new(p: Palette, cx: &mut Context<SettingsDialog>) -> QuickUi {
+        let search = cx.new(|cx| {
+            TextField::new("quick-list-search", cx)
+                .placeholder("Filter by name, folder, or command...")
+        });
         let name = cx.new(|cx| {
             TextField::new("quick-name", cx)
                 .placeholder("a short name")
@@ -86,14 +162,42 @@ impl QuickUi {
         let text = cx.new(|cx| {
             TextField::new("quick-text", cx)
                 .multiline(6)
-                .placeholder("the text to send")
+                .placeholder("the text to send (optional {{name}} or {{name=default}})")
         });
         let description = cx.new(|cx| {
             TextField::new("quick-desc", cx)
                 .placeholder("optional")
                 .with_max_chars(MAX_DESCRIPTION_CHARS)
         });
+        let folder_text = cx.new(|cx| {
+            TextField::new("quick-folder", cx)
+                .placeholder("optional folder")
+                .with_max_chars(MAX_FOLDER_CHARS)
+        });
+        let folder_combo = cx.new(|cx| {
+            let mut c = Combo::new(folder_text.clone(), Vec::new(), 0, p, cx);
+            c.set_width(240.0);
+            c
+        });
+        let scope_select = cx.new(|cx| {
+            let mut s = Select::new(scope_options(&[], None), Some(String::new()), p, cx);
+            s.set_width(px(240.0));
+            s
+        });
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(
+            &search,
+            |_this: &mut SettingsDialog, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => cx.notify(),
+                FieldEvent::Cancel => {
+                    if !f.read(cx).text().is_empty() {
+                        f.update(cx, |tf, cx| tf.clear(cx));
+                        cx.notify();
+                    }
+                }
+                FieldEvent::Submit => {}
+            },
+        ));
         for f in [&name, &description] {
             subs.push(cx.subscribe(
                 f,
@@ -123,13 +227,42 @@ impl QuickUi {
                 FieldEvent::Submit => {}
             },
         ));
+        subs.push(cx.subscribe(
+            &folder_combo,
+            |this: &mut SettingsDialog, _f, ev: &ComboEvent, cx| match ev {
+                ComboEvent::Submit => this.quick_save(cx),
+                ComboEvent::Cancel => this.quick_cancel_edit(cx),
+                ComboEvent::Typed | ComboEvent::Picked(_) => {
+                    if let Some(e) = this.quick.editing.as_mut() {
+                        e.err = None;
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe(
+            &scope_select,
+            |this: &mut SettingsDialog, _s, ev: &SelectEvent, cx| match ev {
+                SelectEvent::Changed(_) => {
+                    if let Some(e) = this.quick.editing.as_mut() {
+                        e.err = None;
+                    }
+                    cx.notify();
+                }
+            },
+        ));
         QuickUi {
             list: None,
+            bookmarks: Vec::new(),
+            search,
             selected: None,
             editing: None,
             name,
             text,
             description,
+            folder_text,
+            folder_combo,
+            scope_select,
             msg: None,
             saving: Default::default(),
             edit_checks: Default::default(),
@@ -139,27 +272,65 @@ impl QuickUi {
     }
 
     pub fn push_palette(&self, p: Palette, cx: &mut Context<SettingsDialog>) {
-        for f in [&self.name, &self.text, &self.description] {
+        for f in [
+            &self.search,
+            &self.name,
+            &self.text,
+            &self.description,
+            &self.folder_text,
+        ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
+        self.folder_combo.update(cx, |c, _| c.set_palette(p));
+        self.scope_select.update(cx, |s, _| s.set_palette(p));
     }
 }
 
 impl SettingsDialog {
-    /// Read the list again (also the first time the section is shown).
+    /// Read the list and bookmark list again (also the first time the section is shown).
     pub(super) fn quick_reload(&mut self, cx: &mut Context<Self>) {
         let token = self.quick.reload_checks.next();
         with_store(
             cx,
-            |svc| svc.store().list_quick_commands().map_err(|e| describe(&e)),
+            |svc| {
+                let list = svc
+                    .store()
+                    .list_quick_commands()
+                    .map_err(|e| describe(&e))?;
+                let mut bms: Vec<(String, String)> = svc
+                    .store()
+                    .list_summaries()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| (b.id, b.title))
+                    .collect();
+                bms.sort_by_key(|a| a.1.to_lowercase());
+                Ok::<_, String>((list, bms))
+            },
             move |this, r, cx| {
                 if !this.quick.reload_checks.is_current(token) {
                     return;
                 }
                 match r {
-                    Some(Ok(list)) => {
+                    Some(Ok((list, bms))) => {
                         this.quick.selected =
                             selection_after_reload(this.quick.selected.as_deref(), &list);
+                        let folders = unique_folders(&list);
+                        let n_folders = folders.len();
+                        this.quick
+                            .folder_combo
+                            .update(cx, |c, cx| c.set_options(folders, n_folders, cx));
+                        let cur_scope = this
+                            .quick
+                            .scope_select
+                            .read(cx)
+                            .selected()
+                            .map(str::to_string);
+                        this.quick.scope_select.update(cx, |s, cx| {
+                            s.set_options(scope_options(&bms, cur_scope.as_deref()), cx);
+                        });
+                        this.quick.bookmarks = bms;
+                        this.set_quick_commands_meta(&list);
                         this.quick.list = Some(list);
                     }
                     Some(Err(e)) => {
@@ -178,13 +349,18 @@ impl SettingsDialog {
         self.quick.list.as_ref()?.iter().find(|q| q.id == id)
     }
 
-    fn quick_begin_edit(
+    pub fn open_quick_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_reload(cx);
+        self.quick_begin_edit(None, window, cx);
+    }
+
+    pub(super) fn quick_begin_edit(
         &mut self,
         id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (name, text, desc, enter) = match id
+        let (name, text, desc, folder, bookmark_id, enter) = match id
             .as_deref()
             .and_then(|i| self.quick.list.as_ref()?.iter().find(|q| q.id == i))
         {
@@ -192,15 +368,34 @@ impl SettingsDialog {
                 q.name.clone(),
                 q.text.clone(),
                 q.description.clone(),
+                q.folder.clone(),
+                q.bookmark_id.clone(),
                 q.enter,
             ),
-            None => (String::new(), String::new(), String::new(), false),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                false,
+            ),
         };
         self.quick.name.update(cx, |f, cx| f.set_text(&name, cx));
         self.quick.text.update(cx, |f, cx| f.set_text(&text, cx));
         self.quick
             .description
             .update(cx, |f, cx| f.set_text(&desc, cx));
+        self.quick
+            .folder_text
+            .update(cx, |f, cx| f.set_text(&folder, cx));
+        self.quick.folder_combo.update(cx, |c, cx| c.close(cx));
+        let bms = self.quick.bookmarks.clone();
+        let scope_val = bookmark_id.as_deref().unwrap_or("");
+        self.quick.scope_select.update(cx, |s, cx| {
+            s.set_options(scope_options(&bms, Some(scope_val)), cx);
+            s.set_selected(Some(scope_val), cx);
+        });
         self.quick.edit_checks.next();
         self.quick.editing = Some(Editing {
             id,
@@ -215,6 +410,7 @@ impl SettingsDialog {
     pub(super) fn quick_cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.quick.editing.take().is_some() {
             self.quick.edit_checks.next();
+            self.quick.folder_combo.update(cx, |c, cx| c.close(cx));
             // The text left the fields too: nothing of it stays behind in a hidden widget.
             self.quick.text.update(cx, |f, cx| f.clear(cx));
             cx.notify();
@@ -229,11 +425,20 @@ impl SettingsDialog {
             return;
         };
         let (id, enter) = (ed.id.clone(), ed.enter);
+        let scope = self
+            .quick
+            .scope_select
+            .read(cx)
+            .selected()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let input = QuickCommandInput {
             name: self.quick.name.read(cx).text().to_string(),
             text: self.quick.text.read(cx).text().to_string(),
             enter,
             description: self.quick.description.read(cx).text().to_string(),
+            folder: self.quick.folder_text.read(cx).text().to_string(),
+            bookmark_id: scope,
         };
         if let Err(e) = input.validated() {
             if let Some(ed) = self.quick.editing.as_mut() {
@@ -268,6 +473,8 @@ impl SettingsDialog {
                             this.quick.text.update(cx, |f, cx| f.clear(cx));
                             this.quick.msg = Some((true, "Saved.".into()));
                         }
+                        this.upsert_quick_command_meta(&q);
+                        cx.emit(AppRequest::QuickCommandsChanged);
                         this.quick_reload(cx);
                         cx.emit(AppRequest::QuickCommandsChanged);
                     }
@@ -305,6 +512,7 @@ impl SettingsDialog {
                     Some(Ok(q)) => {
                         this.quick.selected = Some(q.id);
                         this.quick.msg = Some((true, "Duplicated.".into()));
+                        cx.emit(AppRequest::QuickCommandsChanged);
                     }
                     Some(Err(e)) => this.quick.msg = Some((false, e)),
                     None => {}
@@ -316,6 +524,9 @@ impl SettingsDialog {
     }
 
     fn quick_move(&mut self, dir: Move, cx: &mut Context<Self>) {
+        if !self.quick.search.read(cx).text().trim().is_empty() {
+            return;
+        }
         let Some(id) = self.quick.selected.clone() else {
             return;
         };
@@ -327,8 +538,11 @@ impl SettingsDialog {
                     .map_err(|e| describe(&e))
             },
             |this, r, cx| {
-                if let Some(Err(e)) = r {
-                    this.quick.msg = Some((false, e));
+                match r {
+                    Some(Ok(true)) => cx.emit(AppRequest::QuickCommandsChanged),
+                    Some(Ok(false)) => {}
+                    Some(Err(e)) => this.quick.msg = Some((false, e)),
+                    None => {}
                 }
                 this.quick_reload(cx);
             },
@@ -351,7 +565,7 @@ impl SettingsDialog {
         cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
             title: "Delete quick command".into(),
             message: format!(
-                "Delete the quick command \"{name}\"? A shortcut that runs it stops working (it says the command no longer exists)."
+                "Delete the quick command \"{name}\"? Any keyboard shortcut bound to it will also be removed."
             ),
             confirm_label: "Delete".into(),
             danger: true,
@@ -363,6 +577,7 @@ impl SettingsDialog {
                 let (id, ids) = (id.clone(), ids.clone());
                 me.update(cx, |_d, cx| {
                     let next = selection_after_delete(&ids, &id);
+                    let deleted_id = id.clone();
                     with_store(
                         cx,
                         move |svc| {
@@ -372,9 +587,13 @@ impl SettingsDialog {
                         },
                         move |this, r, cx| {
                             match r {
-                                Some(Ok(_)) => {
+                                Some(Ok(removed)) => {
                                     this.quick.selected = next;
                                     this.quick.msg = Some((true, "Deleted.".into()));
+                                    if removed {
+                                        this.unbind_deleted_quick_command(&deleted_id, cx);
+                                        cx.emit(AppRequest::QuickCommandsChanged);
+                                    }
                                 }
                                 Some(Err(e)) => this.quick.msg = Some((false, e)),
                                 None => {}
@@ -401,6 +620,8 @@ impl SettingsDialog {
             return false;
         }
         let key = ev.keystroke.key.as_str();
+        let query = self.quick.search.read(cx).text().to_string();
+        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
         match (key, m.alt) {
             ("up", true) => self.quick_move(Move::Up, cx),
             ("down", true) => self.quick_move(Move::Down, cx),
@@ -408,18 +629,22 @@ impl SettingsDialog {
                 let Some(list) = self.quick.list.as_ref() else {
                     return true;
                 };
+                let visible = filter_quick_commands(list, &bm_map, &query);
+                if visible.is_empty() {
+                    return true;
+                }
                 let i = self
                     .quick
                     .selected
                     .as_deref()
-                    .and_then(|s| list.iter().position(|q| q.id == s))
+                    .and_then(|s| visible.iter().position(|q| q.id == s))
                     .unwrap_or(0);
                 let j = if key == "up" {
                     i.saturating_sub(1)
                 } else {
-                    (i + 1).min(list.len().saturating_sub(1))
+                    (i + 1).min(visible.len().saturating_sub(1))
                 };
-                self.quick.selected = list.get(j).map(|q| q.id.clone());
+                self.quick.selected = visible.get(j).map(|q| q.id.clone());
                 cx.notify();
             }
             ("enter", false) => {
@@ -435,6 +660,10 @@ impl SettingsDialog {
 
     pub(super) fn quick_escape(&mut self, cx: &mut Context<Self>) -> bool {
         if self.quick.editing.is_some() {
+            if self.quick.folder_combo.read(cx).is_open() {
+                self.quick.folder_combo.update(cx, |c, cx| c.close(cx));
+                return true;
+            }
             self.quick_cancel_edit(cx);
             return true;
         }
@@ -450,6 +679,11 @@ impl SettingsDialog {
             return self.render_quick_editor(p, cx);
         }
         let list = self.quick.list.clone().unwrap_or_default();
+        let query = self.quick.search.read(cx).text().to_string();
+        let filtering = !query.trim().is_empty();
+        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
+        let visible = filter_quick_commands(&list, &bm_map, &query);
+
         let mut rows = div().flex().flex_col().gap(px(1.0));
         if list.is_empty() {
             rows = rows.child(
@@ -457,24 +691,100 @@ impl SettingsDialog {
                     .py(px(8.0))
                     .text_size(px(13.0))
                     .text_color(hsla(p.text_dim))
-                    .child("No quick commands yet. Add one, then run it from the command palette (Run quick command)."),
+                    .child("No quick commands yet. Add one, then run it from the Quick commands drawer, command palette, or a shortcut."),
+            );
+        } else if visible.is_empty() {
+            rows = rows.child(
+                div()
+                    .py(px(8.0))
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("No quick commands match the filter."),
             );
         }
-        for q in &list {
+        for q in &visible {
             let id = q.id.clone();
             let sel = self.quick.selected.as_deref() == Some(q.id.as_str());
+            let vars = parse_placeholders(&q.text);
             let sub = if !q.reviewed {
                 "from an imported file: asks before its first run".to_string()
             } else if q.description.is_empty() {
+                let var_note = if vars.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", {} variable{}",
+                        vars.len(),
+                        if vars.len() == 1 { "" } else { "s" }
+                    )
+                };
                 format!(
-                    "{} line{}{}",
+                    "{} line{}{}{}",
                     q.lines(),
                     if q.lines() == 1 { "" } else { "s" },
+                    var_note,
                     if q.enter { ", then Enter" } else { "" }
                 )
             } else {
                 display_text(&q.description, 80)
             };
+            let chord = self
+                .keymap
+                .label(&Action::RunQuickCommand { id: q.id.clone() });
+            let scope_badge = q.bookmark_id.as_deref().map(|bid| {
+                bm_map
+                    .get(bid)
+                    .map(|t| format!("Host: {}", display_text(t, 28)))
+                    .unwrap_or_else(|| "Host: missing".into())
+            });
+
+            let mut header_row = div().flex().flex_row().items_center().gap(px(6.0)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(13.0))
+                    .child(display_text(&q.name, 60)),
+            );
+            if !q.folder.is_empty() {
+                header_row = header_row.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(hsla(p.panel))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .text_size(px(10.0))
+                        .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                        .child(display_text(&q.folder, 24)),
+                );
+            }
+            if let Some(badge) = scope_badge {
+                header_row = header_row.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(hsla(p.panel))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .text_size(px(10.0))
+                        .text_color(hsla(if sel { p.selected_text } else { p.accent_fg }))
+                        .child(badge),
+                );
+            }
+            if let Some(ch) = chord {
+                header_row = header_row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
+                        .child(ch),
+                );
+            }
+
             let row = div()
                 .id(gpui::ElementId::Name(format!("quick-{}", q.id).into()))
                 .flex()
@@ -497,7 +807,7 @@ impl SettingsDialog {
                         cx.stop_propagation();
                     }
                 }))
-                .child(div().text_size(px(13.0)).child(display_text(&q.name, 80)))
+                .child(header_row)
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -519,8 +829,8 @@ impl SettingsDialog {
             .selected
             .as_deref()
             .and_then(|s| list.iter().position(|q| q.id == s));
-        let can_up = has_sel && pos.is_some_and(|i| i > 0);
-        let can_down = has_sel && pos.is_some_and(|i| i + 1 < n);
+        let can_up = !filtering && has_sel && pos.is_some_and(|i| i > 0);
+        let can_down = !filtering && has_sel && pos.is_some_and(|i| i + 1 < n);
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -587,10 +897,12 @@ impl SettingsDialog {
                     .text_size(px(11.0))
                     .text_color(hsla(p.text_dim))
                     .pb(px(6.0))
-                    .child("Saved text that is sent to the active terminal like a paste. Run one from the command palette (Ctrl+Shift+P, \"Run quick command\"). A command that came from an imported file asks before its first run. Up / Down select, Alt+Up / Alt+Down move, Enter edits, Delete deletes."),
-            )
-            .child(rows)
-            .child(buttons);
+                    .child("Saved text sent to the active terminal. Supports {{name}} and {{name=default}} variables. Run from the Quick commands drawer, command palette (Ctrl+Shift+P), or bind a key in Settings > Keybindings."),
+            );
+        if !list.is_empty() {
+            c = c.child(div().pb(px(6.0)).child(self.quick.search.clone()));
+        }
+        c = c.child(rows).child(buttons);
         if let Some((ok, m)) = &self.quick.msg {
             c = c.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
         }
@@ -602,9 +914,10 @@ impl SettingsDialog {
             Some(e) => (e.enter, e.err.clone(), e.id.is_none()),
             None => (false, None, true),
         };
-        let has_break =
-            nekoterm_store::quick_commands::has_line_break(self.quick.text.read(cx).text());
-        let text_len = self.quick.text.read(cx).text().len();
+        let raw_text = self.quick.text.read(cx).text().to_string();
+        let has_break = nekoterm_store::quick_commands::has_line_break(&raw_text);
+        let text_len = raw_text.len();
+        let vars = parse_placeholders(&raw_text);
         // The terminal's own font (the best installed monospace font for the default setting):
         // the generic name "monospace" is not resolved by the text system on its own.
         let family = crate::appearance::font_for_setting(&self.s.font_family, &self.fonts).family;
@@ -624,6 +937,25 @@ impl SettingsDialog {
                     "{text_len} of {MAX_TEXT_BYTES} bytes. Stored as plain text and included in exports: do not put passwords in it."
                 )),
         );
+        if !vars.is_empty() {
+            let var_names: Vec<String> = vars
+                .iter()
+                .map(|v| match &v.default {
+                    Some(d) => format!(
+                        "{} (default: {})",
+                        display_text(&v.name, 24),
+                        display_text(d, 20)
+                    ),
+                    None => display_text(&v.name, 24),
+                })
+                .collect();
+            text_col = text_col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.accent_fg))
+                    .child(format!("Variables: {}", var_names.join(", "))),
+            );
+        }
         if has_break {
             text_col = text_col.child(message(LINE_BREAK_WARNING, p.warn));
         }
@@ -641,7 +973,7 @@ impl SettingsDialog {
             .child(form_row("Name", None, self.quick.name.clone(), p))
             .child(form_row(
                 "Text",
-                Some("Sent as typed, no placeholders".into()),
+                Some("Supports {{name}} and {{name=default}} (escape with {{{{ and }}}})".into()),
                 text_col,
                 p,
             ))
@@ -667,6 +999,18 @@ impl SettingsDialog {
                 "Description",
                 Some("Shown in the palette and searched".into()),
                 self.quick.description.clone(),
+                p,
+            ))
+            .child(form_row(
+                "Folder",
+                Some("Optional group in the Quick commands drawer".into()),
+                self.quick.folder_combo.clone(),
+                p,
+            ))
+            .child(form_row(
+                "Scope",
+                Some("Global or highlighted for one bookmark".into()),
+                self.quick.scope_select.clone(),
                 p,
             ));
         if let Some(e) = err {
@@ -705,6 +1049,20 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn cmd(id: &str, name: &str, folder: &str, text: &str, bm: Option<&str>) -> QuickCommand {
+        QuickCommand {
+            id: id.into(),
+            name: name.into(),
+            text: text.into(),
+            enter: false,
+            description: String::new(),
+            folder: folder.into(),
+            bookmark_id: bm.map(str::to_string),
+            sort_order: 0,
+            reviewed: true,
+        }
+    }
+
     #[test]
     fn selection_moves_to_the_neighbour_after_a_delete() {
         let l = ids(&["a", "b", "c"]);
@@ -717,16 +1075,7 @@ mod tests {
 
     #[test]
     fn selection_survives_a_reload_or_falls_back_to_the_first() {
-        let q = |id: &str| QuickCommand {
-            id: id.into(),
-            name: id.into(),
-            text: "x".into(),
-            enter: false,
-            description: String::new(),
-            sort_order: 0,
-            reviewed: true,
-        };
-        let l = vec![q("a"), q("b")];
+        let l = vec![cmd("a", "a", "", "x", None), cmd("b", "b", "", "x", None)];
         assert_eq!(selection_after_reload(Some("b"), &l).as_deref(), Some("b"));
         assert_eq!(
             selection_after_reload(Some("gone"), &l).as_deref(),
@@ -740,5 +1089,29 @@ mod tests {
     fn the_line_break_warning_is_one_line() {
         assert!(!LINE_BREAK_WARNING.contains('\n'));
         assert!(LINE_BREAK_WARNING.contains("line break runs the line"));
+    }
+
+    #[test]
+    fn filter_and_folder_extraction_match_name_folder_command_and_bookmark() {
+        let list = vec![
+            cmd("1", "Logs", "Ops", "journalctl -f", None),
+            cmd(
+                "2",
+                "Restart",
+                "Deploy",
+                "systemctl restart web",
+                Some("b1"),
+            ),
+            cmd("3", "Disk", "", "df -h", None),
+        ];
+        assert_eq!(unique_folders(&list), vec!["Deploy", "Ops"]);
+        let mut bms = HashMap::new();
+        bms.insert("b1".into(), "Prod Server".into());
+
+        assert_eq!(filter_quick_commands(&list, &bms, "").len(), 3);
+        assert_eq!(filter_quick_commands(&list, &bms, "ops")[0].id, "1");
+        assert_eq!(filter_quick_commands(&list, &bms, "df -h")[0].id, "3");
+        assert_eq!(filter_quick_commands(&list, &bms, "prod")[0].id, "2");
+        assert!(filter_quick_commands(&list, &bms, "nonexistent").is_empty());
     }
 }

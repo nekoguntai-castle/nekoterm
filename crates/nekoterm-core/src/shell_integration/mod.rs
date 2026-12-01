@@ -32,8 +32,10 @@
 pub mod cwd;
 pub mod marks;
 pub mod osc;
+pub mod osc_notify;
 
 pub use crate::platform::OsDir;
 pub use cwd::WorkingDir;
 pub use marks::{LineId, MarkKind, MarkTracker, Pos, Record};
 pub use osc::{OscScanner, ShellEvent};
+pub use osc_notify::{MAX_BODY_CHARS, MAX_TITLE_CHARS, TermNotification};

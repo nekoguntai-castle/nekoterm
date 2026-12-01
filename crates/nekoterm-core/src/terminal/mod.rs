@@ -5,6 +5,7 @@ pub mod asciinema;
 pub mod graphics;
 
 use crate::shell_integration::osc::{self, MAX_OSC_BYTES, ShellEvent};
+use crate::shell_integration::osc_notify::Osc99State;
 use graphics::{GraphicsEvent, MAX_IMAGE_ENCODED_BYTES};
 
 /// Maximum control header bytes collected before an image payload.
@@ -53,6 +54,7 @@ pub struct StreamScanner {
     buf: Vec<u8>,
     dcs_params: Vec<u8>,
     local_host: String,
+    osc99: Osc99State,
 }
 
 impl StreamScanner {
@@ -63,6 +65,7 @@ impl StreamScanner {
             buf: Vec::new(),
             dcs_params: Vec::new(),
             local_host: local_host.into(),
+            osc99: Osc99State::default(),
         }
     }
 
@@ -357,7 +360,7 @@ impl StreamScanner {
 
     fn collect_osc_prefix(&mut self, b: u8) {
         self.buf.push(b);
-        const SHELL_PREFIXES: [&[u8]; 3] = [b"7;", b"9;9;", b"133;"];
+        const SHELL_PREFIXES: [&[u8]; 5] = [b"7;", b"9;", b"133;", b"777;notify;", b"99;"];
         const ITERM2_PREFIX: &[u8] = b"1337;File=";
 
         if SHELL_PREFIXES.contains(&self.buf.as_slice()) {
@@ -421,7 +424,9 @@ impl StreamScanner {
     fn finish_osc(&mut self, kind: OscKind) -> Option<StreamEvent> {
         self.state = State::Ground;
         let ev = match kind {
-            OscKind::Shell => osc::parse(&self.buf, &self.local_host).map(StreamEvent::Shell),
+            OscKind::Shell => {
+                osc::parse(&self.buf, &self.local_host, &mut self.osc99).map(StreamEvent::Shell)
+            }
             OscKind::ITerm2 => self
                 .buf
                 .strip_prefix(b"1337;File=")

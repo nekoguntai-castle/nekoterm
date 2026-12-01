@@ -265,6 +265,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
     let (bookmarks, files) = match s.mode {
         PanelMode::Bookmarks => (Part::Shown(h), Part::Hidden),
         PanelMode::Files => (Part::Hidden, Part::Shown(h)),
+        PanelMode::QuickCommands => (Part::Hidden, Part::Hidden),
         PanelMode::Both => {
             let room = h - metrics::GRIP;
             let need = files_min(s.side, side_by_side, extra);
@@ -341,17 +342,25 @@ pub enum PanelMode {
     Files,
     /// Both stacked: the bookmarks above, the files below.
     Both,
+    /// Dedicated Quick Commands drawer.
+    QuickCommands,
 }
 
 impl PanelMode {
     #[cfg(test)]
-    pub const ALL: [PanelMode; 3] = [PanelMode::Bookmarks, PanelMode::Files, PanelMode::Both];
+    pub const ALL: [PanelMode; 4] = [
+        PanelMode::Bookmarks,
+        PanelMode::Files,
+        PanelMode::Both,
+        PanelMode::QuickCommands,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             PanelMode::Bookmarks => "bookmarks",
             PanelMode::Files => "files",
             PanelMode::Both => "both",
+            PanelMode::QuickCommands => "quick_commands",
         }
     }
 
@@ -360,6 +369,7 @@ impl PanelMode {
         match s {
             "files" => PanelMode::Files,
             "both" => PanelMode::Both,
+            "quick_commands" => PanelMode::QuickCommands,
             _ => PanelMode::Bookmarks,
         }
     }
@@ -370,6 +380,7 @@ impl PanelMode {
             PanelMode::Bookmarks => "Bookmarks",
             PanelMode::Files => "Files",
             PanelMode::Both => "Both",
+            PanelMode::QuickCommands => "Commands",
         }
     }
 
@@ -379,6 +390,10 @@ impl PanelMode {
 
     pub fn shows_files(self) -> bool {
         matches!(self, PanelMode::Files | PanelMode::Both)
+    }
+
+    pub fn shows_quick_commands(self) -> bool {
+        matches!(self, PanelMode::QuickCommands)
     }
 }
 
@@ -798,6 +813,11 @@ mod tests {
         assert!(PanelMode::Bookmarks.shows_bookmarks() && !PanelMode::Bookmarks.shows_files());
         assert!(!PanelMode::Files.shows_bookmarks() && PanelMode::Files.shows_files());
         assert!(PanelMode::Both.shows_bookmarks() && PanelMode::Both.shows_files());
+        assert!(
+            PanelMode::QuickCommands.shows_quick_commands()
+                && !PanelMode::QuickCommands.shows_bookmarks()
+                && !PanelMode::QuickCommands.shows_files()
+        );
         assert!(FilesSide::Local.shows_local() && !FilesSide::Local.shows_remote());
         assert!(!FilesSide::Remote.shows_local() && FilesSide::Remote.shows_remote());
         assert!(FilesSide::Both.shows_local() && FilesSide::Both.shows_remote());

@@ -45,6 +45,12 @@ pub const DEFAULT_IO_LEN: u32 = 32 * 1024;
 const MIN_IO_LEN: u32 = 1024;
 const MAX_IO_LEN: u32 = 1 << 20;
 
+/// Mask a POSIX mode down to the 12 permission and special bits (`0o7777`: owner/group/other
+/// `rwx` plus setuid, setgid, and sticky).
+pub const fn mask_permission_bits(mode: u32) -> u32 {
+    mode & 0o7777
+}
+
 #[derive(Debug, Clone)]
 pub struct SftpOptions {
     /// Fail the session when requests are outstanding and no byte arrived for this long.
@@ -285,6 +291,9 @@ struct Guard {
     sh: Arc<Shared>,
     /// Keeps the SSH connection alive for as long as any clone of the client exists.
     _conn: Option<Arc<SshConnection>>,
+    /// Optional external lease (such as a pooled [`crate::ssh::SharedSshLease`]) held for the
+    /// lifetime of this client.
+    _owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Drop for Guard {
@@ -332,10 +341,31 @@ impl SftpClient {
         conn: &Arc<SshConnection>,
         opts: SftpOptions,
     ) -> Result<SftpClient, SftpError> {
-        let mut ch = conn
-            .open_session_channel_owned()
-            .await
-            .map_err(SftpError::Ssh)?;
+        Self::open_inner(conn, opts, None).await
+    }
+
+    /// Start the `sftp` subsystem on a new channel of `conn`, retaining `owner` (typically a
+    /// [`crate::ssh::SharedSshLease`]) until the last clone of this client is dropped.
+    pub async fn open_with_owner(
+        conn: &Arc<SshConnection>,
+        opts: SftpOptions,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<SftpClient, SftpError> {
+        Self::open_inner(conn, opts, Some(owner)).await
+    }
+
+    async fn open_inner(
+        conn: &Arc<SshConnection>,
+        opts: SftpOptions,
+        owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<SftpClient, SftpError> {
+        let mut ch = if owner.is_some() {
+            conn.open_session_channel().await.map_err(SftpError::Ssh)?
+        } else {
+            conn.open_session_channel_owned()
+                .await
+                .map_err(SftpError::Ssh)?
+        };
         ch.request_subsystem("sftp").await.map_err(SftpError::Ssh)?;
         let (rd, wr) = ch.into_stream().split();
         let mut opts = opts;
@@ -347,7 +377,7 @@ impl SftpClient {
                 None => conn.peer().to_string(),
             });
         }
-        SftpClient::from_parts(rd, wr, opts, Some(conn.clone())).await
+        SftpClient::from_parts(rd, wr, opts, Some(conn.clone()), owner).await
     }
 
     /// Run SFTP over any byte stream (a pipe to `sftp-server`, an in-memory stream in tests).
@@ -356,7 +386,7 @@ impl SftpClient {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (rd, wr) = tokio::io::split(stream);
-        SftpClient::from_parts(rd, wr, opts, None).await
+        SftpClient::from_parts(rd, wr, opts, None, None).await
     }
 
     async fn from_parts<R, W>(
@@ -364,6 +394,7 @@ impl SftpClient {
         mut wr: W,
         opts: SftpOptions,
         conn: Option<Arc<SshConnection>>,
+        owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<SftpClient, SftpError>
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -555,7 +586,11 @@ impl SftpClient {
         ];
 
         let client = SftpClient {
-            g: Arc::new(Guard { sh, _conn: conn }),
+            g: Arc::new(Guard {
+                sh,
+                _conn: conn,
+                _owner: owner,
+            }),
         };
         if client.sh().ext.limits {
             // Failure to read limits is not fatal: keep the conservative defaults.
@@ -914,11 +949,30 @@ impl SftpClient {
         self.set_attrs(
             path,
             &Attrs {
-                permissions: Some(mode & 0o7777),
+                permissions: Some(mask_permission_bits(mode)),
                 ..Attrs::default()
             },
         )
         .await
+    }
+
+    /// Set permission bits on `path` (`0o7777`: owner/group/other `rwx` plus setuid/setgid/sticky).
+    ///
+    /// Refuses symbolic links via `lstat`: POSIX `chmod(2)` / SFTP `FXP_SETSTAT` follows
+    /// symlinks and would change the target's permissions instead of the link.
+    pub async fn set_permissions(
+        &self,
+        path: impl Into<RemotePath>,
+        mode: u32,
+    ) -> Result<(), SftpError> {
+        let path = path.into();
+        let attrs = self.lstat(&path).await?;
+        if attrs.is_symlink() {
+            return Err(SftpError::Unsupported {
+                what: "changing permissions of a symbolic link",
+            });
+        }
+        self.chmod(&path, mask_permission_bits(mode)).await
     }
 
     pub async fn chown(
@@ -1811,5 +1865,144 @@ mod tests {
             "expected request timeout, got {r:?}"
         );
         assert!(client.is_closed());
+    }
+
+    async fn read_frame(s: &mut tokio::io::DuplexStream) -> Option<(u8, u32, Bytes)> {
+        let mut len_buf = [0u8; 4];
+        if s.read_exact(&mut len_buf).await.is_err() {
+            return None;
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).await.ok()?;
+        let mut rd = Rd::new(&body);
+        let ty = rd.u8().ok()?;
+        let id = rd.u32().ok()?;
+        let rest = Bytes::copy_from_slice(&body[rd.pos..]);
+        Some((ty, id, rest))
+    }
+
+    async fn handshake(s: &mut tokio::io::DuplexStream) {
+        let mut init = [0u8; 9];
+        s.read_exact(&mut init).await.unwrap();
+        // SSH_FXP_VERSION = 3
+        s.write_all(&[0, 0, 0, 5, FXP_VERSION, 0, 0, 0, 3])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn mask_permission_bits_strips_file_type_and_keeps_special_bits() {
+        assert_eq!(mask_permission_bits(0o100_644), 0o0644);
+        assert_eq!(mask_permission_bits(0o040_755), 0o0755);
+        assert_eq!(mask_permission_bits(0o120_777), 0o0777);
+        assert_eq!(mask_permission_bits(0o4755), 0o4755);
+        assert_eq!(mask_permission_bits(0o2750), 0o2750);
+        assert_eq!(mask_permission_bits(0o1777), 0o1777);
+        assert_eq!(mask_permission_bits(0o7777), 0o7777);
+        assert_eq!(mask_permission_bits(u32::MAX), 0o7777);
+    }
+
+    #[tokio::test]
+    async fn set_permissions_refuses_symlinks_via_lstat() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handshake(&mut b).await;
+            let (ty, id, _rest) = read_frame(&mut b).await.unwrap();
+            assert_eq!(ty, FXP_LSTAT);
+            let mut w = Wr::new(FXP_ATTRS, 32);
+            w.u32(id).attrs(&Attrs {
+                permissions: Some(0o120_777),
+                ..Attrs::default()
+            });
+            b.write_all(&w.finish()).await.unwrap();
+            // Client must not send FXP_SETSTAT after seeing a symlink.
+            assert!(read_frame(&mut b).await.is_none());
+        });
+        let client = SftpClient::from_stream(a, SftpOptions::default())
+            .await
+            .unwrap();
+        let err = client
+            .set_permissions("/tmp/link", 0o644)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SftpError::Unsupported { .. }), "{err:?}");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_permissions_masks_and_sends_setstat_for_regular_file() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handshake(&mut b).await;
+            let (ty, id, _rest) = read_frame(&mut b).await.unwrap();
+            assert_eq!(ty, FXP_LSTAT);
+            let mut w = Wr::new(FXP_ATTRS, 32);
+            w.u32(id).attrs(&Attrs {
+                permissions: Some(0o100_644),
+                ..Attrs::default()
+            });
+            b.write_all(&w.finish()).await.unwrap();
+
+            let (ty2, id2, rest2) = read_frame(&mut b).await.unwrap();
+            assert_eq!(ty2, FXP_SETSTAT);
+            let mut rd = Rd::new(&rest2);
+            assert_eq!(rd.string().unwrap(), b"/tmp/file");
+            let attrs = rd.attrs().unwrap();
+            assert_eq!(attrs.permissions, Some(0o1755));
+            let mut ok = Wr::new(FXP_STATUS, 32);
+            ok.u32(id2).u32(0).string(b"").string(b"");
+            b.write_all(&ok.finish()).await.unwrap();
+        });
+        let client = SftpClient::from_stream(a, SftpOptions::default())
+            .await
+            .unwrap();
+        client
+            .set_permissions("/tmp/file", 0o101_755)
+            .await
+            .unwrap();
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readlink_returns_target_and_rejects_nul() {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            handshake(&mut b).await;
+            // First readlink: valid target.
+            let (ty, id, rest) = read_frame(&mut b).await.unwrap();
+            assert_eq!(ty, FXP_READLINK);
+            let mut rd = Rd::new(&rest);
+            assert_eq!(rd.string().unwrap(), b"/tmp/good");
+            let mut w = Wr::new(FXP_NAME, 64);
+            w.u32(id)
+                .u32(1)
+                .string(b"../target.txt")
+                .string(b"")
+                .attrs(&Attrs::default());
+            b.write_all(&w.finish()).await.unwrap();
+
+            // Second readlink: hostile NUL in target.
+            let (ty2, id2, _rest2) = read_frame(&mut b).await.unwrap();
+            assert_eq!(ty2, FXP_READLINK);
+            let mut w2 = Wr::new(FXP_NAME, 64);
+            w2.u32(id2)
+                .u32(1)
+                .string(b"bad\0target")
+                .string(b"")
+                .attrs(&Attrs::default());
+            b.write_all(&w2.finish()).await.unwrap();
+        });
+        let client = SftpClient::from_stream(a, SftpOptions::default())
+            .await
+            .unwrap();
+        let target = client.readlink("/tmp/good").await.unwrap();
+        assert_eq!(target.as_bytes(), b"../target.txt");
+        let err = client.readlink("/tmp/evil").await.unwrap_err();
+        assert!(matches!(err, SftpError::Protocol(_)), "{err:?}");
+        drop(client);
+        server.await.unwrap();
     }
 }

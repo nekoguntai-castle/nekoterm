@@ -367,6 +367,7 @@ pub const ICON_CHOICES: &[(&str, &str, &[Seg])] = &[
     ("palette", "Palette", PALETTE),
     ("keyboard", "Keyboard", KEYBOARD),
     ("refresh", "Reconnect", REFRESH),
+    ("quick_cmd", "Quick commands", QUICK_CMD),
     ("close", "Close", CLOSE),
     ("more", "More", MORE),
 ];
@@ -399,15 +400,24 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         Action::ToggleBroadcast { .. } | Action::StopBroadcast => "broadcast",
         Action::ToggleLogging => "record",
         Action::ToggleZoom => "zoom",
-        Action::Reconnect => "refresh",
+        Action::Reconnect | Action::ReconnectFresh => "refresh",
         Action::LockVault | Action::Secrets => "lock",
         Action::OpenBookmark { .. } => "bookmark",
         Action::SendText { .. } | Action::RunQuickCommand { .. } => "send_text",
+        Action::ToggleQuickCommands => "quick_cmd",
         Action::ShowShortcuts => "keyboard",
         _ => "terminal",
     }
 }
 
+/// Quick commands: a prompt chevron `>_` inside a rounded frame.
+pub const QUICK_CMD: &[Seg] = &[
+    // chevron `>`
+    ((3.0, 4.5), (7.5, 8.0)),
+    ((7.5, 8.0), (3.0, 11.5)),
+    // underscore `_`
+    ((8.5, 11.5), (13.5, 11.5)),
+];
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -444,6 +454,7 @@ mod tests {
             ("download", DOWNLOAD),
             ("new folder", NEW_FOLDER),
             ("more", MORE),
+            ("quick_cmd", QUICK_CMD),
             ("gear", GEAR),
             ("bell", BELL),
             ("win_minimize", WIN_MINIMIZE),

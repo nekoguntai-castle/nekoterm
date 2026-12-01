@@ -198,6 +198,16 @@ CREATE INDEX history_quick_connect_used ON history_quick_connect(used_at DESC);
 ",
         apply: Some(backfill_bookmark_summary_cols),
     },
+    Migration {
+        version: 9,
+        name: "quick command folders and bookmark scoping",
+        sql: "
+ALTER TABLE quick_commands ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+ALTER TABLE quick_commands ADD COLUMN bookmark_id TEXT REFERENCES bookmarks(id) ON DELETE SET NULL;
+CREATE INDEX quick_commands_bookmark ON quick_commands(bookmark_id);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

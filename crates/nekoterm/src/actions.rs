@@ -130,6 +130,7 @@ pub enum Action {
     },
     QuickConnect,
     ToggleSidebar,
+    ToggleQuickCommands,
     FocusSidebar,
     FocusSearch,
     NewBookmark,
@@ -142,11 +143,14 @@ pub enum Action {
     ImportExport,
     SyncNow,
     Secrets,
+    ManageKnownHosts,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
     CancelKeychainWait,
     Themes,
     Reconnect,
+    /// Disconnect/detach this SSH pane's pooled entry and reconnect on a fresh SSH transport.
+    ReconnectFresh,
     ToggleLogging,
     OpenLogFolder,
     /// Serial and telnet tabs: what the status bar offers with the mouse, for the keyboard.
@@ -414,6 +418,11 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
     plain(
+        "toggle_quick_commands",
+        "Toggle quick commands",
+        &["ctrl-shift-f8"],
+    ),
+    plain(
         "focus_sidebar",
         "Focus the bookmark list",
         &["ctrl-shift-e"],
@@ -457,6 +466,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("import_export", "Import / export", &[]),
     plain("sync_now", "Sync now", &[]),
     plain("secrets", "Saved passwords", &[]),
+    plain("manage_known_hosts", "Manage known hosts", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
         "cancel_keychain_wait",
@@ -465,6 +475,11 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
+    plain(
+        "reconnect_fresh",
+        "Reconnect with a new SSH connection",
+        &[],
+    ),
     plain("rename_tab", "Rename tab", &[]),
     plain(
         "files_arrangement",
@@ -1248,6 +1263,7 @@ impl Action {
             ),
             Action::QuickConnect => ("quick_connect", vec![]),
             Action::ToggleSidebar => ("toggle_sidebar", vec![]),
+            Action::ToggleQuickCommands => ("toggle_quick_commands", vec![]),
             Action::FocusSidebar => ("focus_sidebar", vec![]),
             Action::FocusSearch => ("focus_search", vec![]),
             Action::NewBookmark => ("new_bookmark", vec![]),
@@ -1261,10 +1277,12 @@ impl Action {
             Action::ImportExport => ("import_export", vec![]),
             Action::SyncNow => ("sync_now", vec![]),
             Action::Secrets => ("secrets", vec![]),
+            Action::ManageKnownHosts => ("manage_known_hosts", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
             Action::Themes => ("themes", vec![]),
             Action::Reconnect => ("reconnect", vec![]),
+            Action::ReconnectFresh => ("reconnect_fresh", vec![]),
             Action::ToggleLogging => ("toggle_logging", vec![]),
             Action::OpenLogFolder => ("open_log_folder", vec![]),
             Action::SerialToggleDtr => ("serial_toggle_dtr", vec![]),
@@ -1354,6 +1372,7 @@ impl Action {
             Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::RenameTab
                 | Action::CustomizeToolbar
                 | Action::ToggleToolbar
@@ -1642,6 +1661,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "quick_connect" => Action::QuickConnect,
         "toggle_sidebar" => Action::ToggleSidebar,
+        "toggle_quick_commands" => Action::ToggleQuickCommands,
         "focus_sidebar" => Action::FocusSidebar,
         "focus_search" => Action::FocusSearch,
         "new_bookmark" => Action::NewBookmark,
@@ -1654,10 +1674,12 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "import_export" => Action::ImportExport,
         "sync_now" => Action::SyncNow,
         "secrets" => Action::Secrets,
+        "manage_known_hosts" => Action::ManageKnownHosts,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
         "themes" => Action::Themes,
         "reconnect" => Action::Reconnect,
+        "reconnect_fresh" => Action::ReconnectFresh,
         "toggle_logging" => Action::ToggleLogging,
         "open_log_folder" => Action::OpenLogFolder,
         "serial_toggle_dtr" => Action::SerialToggleDtr,
@@ -2118,6 +2140,7 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::StopBroadcast, "ctrl-shift-f5"),
     // Floating panes & edge snapping: added with Wave 4 so user bindings on these chords win.
     (Action::ToggleFloatPane, "ctrl-shift-f7"),
+    (Action::ToggleQuickCommands, "ctrl-shift-f8"),
     (
         Action::SnapPane {
             zone: crate::ui::floating::SnapZone::LeftHalf,
@@ -3683,75 +3706,78 @@ mod tests {
                 Action::NewTab => 0,
                 Action::CloseTab => 1,
                 Action::CycleTab { .. } => 2,
-                Action::MoveTab { .. } => 47,
-                Action::QuickConnect => 3,
-                Action::ToggleSidebar => 4,
-                Action::FocusSidebar => 5,
-                Action::FocusSearch => 6,
-                Action::NewBookmark => 7,
-                Action::NewGroup => 8,
-                Action::Settings => 9,
-                Action::CommandPalette => 10,
-                Action::ChangeFontSize { .. } => 11,
-                Action::ImportExport => 12,
-                Action::SyncNow => 55,
-                Action::Secrets => 13,
-                Action::LockVault => 14,
-                Action::Themes => 15,
-                Action::Reconnect => 16,
-                Action::Quit => 17,
-                Action::SwitchToTab { .. } => 18,
-                Action::OpenBookmark { .. } => 19,
-                Action::ToggleLogging => 20,
-                Action::OpenLogFolder => 21,
-                Action::SerialToggleDtr => 22,
-                Action::SerialToggleRts => 23,
-                Action::SerialSendBreak => 24,
-                Action::SerialBaudUp => 25,
-                Action::SerialBaudDown => 26,
-                Action::TelnetDetails => 27,
-                Action::DismissNotices => 28,
-                Action::NoticeHistory => 29,
-                Action::CancelKeychainWait => 30,
-                Action::SplitPane { .. } => 31,
-                Action::ClosePane => 33,
-                Action::FocusPane { .. } => 34,
-                Action::ResizePane { .. } => 35,
-                Action::ToggleZoom => 36,
-                Action::ToggleFloatPane => 59,
-                Action::Arrange { .. } => 60,
-                Action::SnapPane { .. } => 61,
-                Action::ToggleBroadcast { .. } => 37,
-                Action::StopBroadcast => 38,
-                Action::PreviousPrompt => 39,
-                Action::NextPrompt => 40,
-                Action::CopyLastOutput => 41,
-                Action::ShowShellIntegration => 42,
+                Action::MoveTab { .. } => 3,
+                Action::QuickConnect => 4,
+                Action::ToggleSidebar => 5,
+                Action::ToggleQuickCommands => 6,
+                Action::FocusSidebar => 7,
+                Action::FocusSearch => 8,
+                Action::NewBookmark => 9,
+                Action::NewGroup => 10,
+                Action::Settings => 11,
+                Action::CommandPalette => 12,
+                Action::ChangeFontSize { .. } => 13,
+                Action::ImportExport => 14,
+                Action::SyncNow => 15,
+                Action::Secrets => 16,
+                Action::ManageKnownHosts => 17,
+                Action::LockVault => 18,
+                Action::CancelKeychainWait => 19,
+                Action::Themes => 20,
+                Action::Reconnect => 21,
+                Action::ReconnectFresh => 22,
+                Action::ToggleLogging => 23,
+                Action::OpenLogFolder => 24,
+                Action::SerialToggleDtr => 25,
+                Action::SerialToggleRts => 26,
+                Action::SerialSendBreak => 27,
+                Action::SerialBaudUp => 28,
+                Action::SerialBaudDown => 29,
+                Action::TelnetDetails => 30,
+                Action::DismissNotices => 31,
+                Action::NoticeHistory => 32,
+                Action::Quit => 33,
+                Action::SwitchToTab { .. } => 34,
+                Action::OpenBookmark { .. } => 35,
+                Action::SplitPane { .. } => 36,
+                Action::SplitPaneLocal { .. } => 37,
+                Action::RenameTab => 38,
+                Action::OpenFiles => 39,
+                Action::FilesArrangement => 40,
+                Action::ClosePane => 41,
+                Action::FocusPane { .. } => 42,
+                Action::ResizePane { .. } => 43,
+                Action::ToggleZoom => 44,
+                Action::ToggleFloatPane => 45,
+                Action::Arrange { .. } => 46,
+                Action::SnapPane { .. } => 47,
+                Action::ToggleBroadcast { .. } => 48,
+                Action::StopBroadcast => 49,
+                Action::PreviousPrompt => 50,
+                Action::NextPrompt => 51,
+                Action::CopyLastOutput => 52,
                 Action::FindInTerminal => 53,
-                Action::OpenFiles => 43,
-                Action::RunQuickCommand { .. } => 44,
-                Action::CheckForUpdates => 45,
-                Action::OpenProfiles => 46,
-                Action::ReportProblem => 48,
-                Action::ShowShortcuts => 49,
-                Action::ShowAbout => 50,
-                Action::SplitPaneLocal { .. } => 51,
-                Action::RenameTab => 52,
-                Action::FilesArrangement => 54,
+                Action::ShowShellIntegration => 54,
+                Action::RunQuickCommand { .. } => 55,
                 Action::SendText { .. } => 56,
                 Action::CustomizeToolbar => 57,
                 Action::ToggleToolbar => 58,
-                Action::ToggleAsciinemaRecord => 62,
-                Action::ExportAsciinema => 63,
-                Action::ManageTriggers => 64,
-                Action::GenerateSshKey => 65,
-                Action::Containers => 66,
-                Action::ToggleAiAssistant => 67,
-                Action::ToggleWidgets => 68,
-                Action::ManageMcpServers => 69,
+                Action::CheckForUpdates => 59,
+                Action::OpenProfiles => 60,
+                Action::ReportProblem => 61,
+                Action::ShowShortcuts => 62,
+                Action::ShowAbout => 63,
+                Action::ToggleAsciinemaRecord => 64,
+                Action::ExportAsciinema => 65,
+                Action::ManageTriggers => 66,
+                Action::GenerateSshKey => 67,
+                Action::Containers => 68,
+                Action::ToggleAiAssistant => 69,
+                Action::ToggleWidgets => 70,
+                Action::ManageMcpServers => 71,
             }
         }
-        const VARIANTS: usize = 69;
+        const VARIANTS: usize = 72;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4046,6 +4072,7 @@ mod tests {
                 | Action::MoveTab { .. }
                 | Action::QuickConnect
                 | Action::ToggleSidebar
+                | Action::ToggleQuickCommands
                 | Action::FocusSidebar
                 | Action::FocusSearch
                 | Action::NewBookmark
@@ -4056,10 +4083,12 @@ mod tests {
                 | Action::ImportExport
                 | Action::SyncNow
                 | Action::Secrets
+                | Action::ManageKnownHosts
                 | Action::LockVault
                 | Action::CancelKeychainWait
                 | Action::Themes
                 | Action::Reconnect
+                | Action::ReconnectFresh
                 | Action::ToggleLogging
                 | Action::OpenLogFolder
                 | Action::SerialToggleDtr

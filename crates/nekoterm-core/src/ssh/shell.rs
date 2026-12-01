@@ -10,14 +10,15 @@
 //! other shells, forwards, keystrokes and keepalives keep working. Input, resize and
 //! close use their own queues and are never behind output.
 
+use super::agent_forward::AgentForward;
 use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::x11::X11Forwarder;
 use bytes::Bytes;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, watch};
 
 /// Output frames buffered between the SSH reader and the consumer.
@@ -96,10 +97,20 @@ enum Ctl {
     Close,
 }
 
+#[derive(Default)]
+struct KeepSlot {
+    ended: bool,
+    owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+fn lock_keep(m: &Mutex<KeepSlot>) -> std::sync::MutexGuard<'_, KeepSlot> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The write side of a running shell. Dropping it closes the channel (and
 /// releases the connection when it was the last user of it).
 pub struct ShellSession {
-    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    _keep: Arc<Mutex<KeepSlot>>,
     /// Bounded input queue; `send().await` from async code, `blocking_send` from threads.
     pub input_tx: mpsc::Sender<Bytes>,
     ctl: mpsc::UnboundedSender<Ctl>,
@@ -127,9 +138,14 @@ impl ShellSession {
         let _ = self.ctl.send(Ctl::Close);
     }
 
-    /// Keep `owner` (typically the `Arc<SshConnection>`) alive as long as this shell lives.
-    pub fn with_owner(mut self, owner: Arc<dyn std::any::Any + Send + Sync>) -> ShellSession {
-        self._keep = Some(owner);
+    /// Keep `owner` (typically an `Arc<SshConnection>` or a `SharedSshLease`) alive while this shell lives.
+    pub fn with_owner(self, owner: Arc<dyn std::any::Any + Send + Sync>) -> ShellSession {
+        {
+            let mut slot = lock_keep(&self._keep);
+            if !slot.ended {
+                slot.owner = Some(owner);
+            }
+        }
         self
     }
 
@@ -137,7 +153,7 @@ impl ShellSession {
     pub(crate) fn dummy_for_test(input_tx: mpsc::Sender<Bytes>) -> ShellSession {
         let (ctl, _rx) = mpsc::unbounded_channel();
         ShellSession {
-            _keep: None,
+            _keep: Arc::new(Mutex::new(KeepSlot::default())),
             input_tx,
             ctl,
         }
@@ -147,6 +163,12 @@ impl ShellSession {
 impl Drop for ShellSession {
     fn drop(&mut self) {
         self.close();
+        let owner = {
+            let mut slot = lock_keep(&self._keep);
+            slot.ended = true;
+            slot.owner.take()
+        };
+        drop(owner);
     }
 }
 
@@ -182,6 +204,7 @@ pub(crate) async fn start(
     opts: &ShellOptions,
     loss: watch::Receiver<Option<SshError>>,
     x11: Option<&X11Forwarder>,
+    agent_forward: Option<&AgentForward>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     use russh::Pty;
     if opts.pty {
@@ -202,6 +225,12 @@ pub(crate) async fn start(
     // X11 forwarding is requested after the pty and before the shell or command, as OpenSSH does.
     // A refusal by the server is a notice (events and status), not an error.
     let x11_grant = match x11 {
+        Some(f) => f.begin_session(&mut channel).await?,
+        None => None,
+    };
+    // Agent forwarding is requested only when explicitly enabled for the connection; a refusal or
+    // unavailable local agent records a notice and never fails the shell.
+    let agent_grant = match agent_forward {
         Some(f) => f.begin_session(&mut channel).await?,
         None => None,
     };
@@ -237,6 +266,8 @@ pub(crate) async fn start(
     let closed_flag = closed_by_us.clone();
     let local_close = Arc::new(Notify::new());
     let (local_close_w, pipe_w) = (local_close.clone(), pipe.clone());
+    let keep = Arc::new(Mutex::new(KeepSlot::default()));
+    let keep_r = keep.clone();
 
     // Writer: input, resize, close. Separate from the reader so a stalled consumer never
     // blocks keystrokes or resizes, and watching the control queue *while* a write waits for
@@ -284,6 +315,7 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         // Forwarding stays on for as long as this session does.
         let _x11 = x11_grant;
+        let _agent = agent_grant;
         let mut code: Option<i32> = None;
         let mut signal: Option<String> = None;
         let mut consumer_gone = false;
@@ -315,6 +347,12 @@ pub(crate) async fn start(
             }
         }
         if consumer_gone {
+            let owner = {
+                let mut slot = lock_keep(&keep_r);
+                slot.ended = true;
+                slot.owner.take()
+            };
+            drop(owner);
             return;
         }
         let end = if let Some(s) = signal {
@@ -345,12 +383,18 @@ pub(crate) async fn start(
                 None => ShellEnd::ClosedByRemote,
             }
         };
+        let owner = {
+            let mut slot = lock_keep(&keep_r);
+            slot.ended = true;
+            slot.owner.take()
+        };
+        drop(owner);
         let _ = out_tx.send(ShellEvent::End(end)).await;
     });
 
     Ok((
         ShellSession {
-            _keep: None,
+            _keep: keep,
             input_tx,
             ctl: ctl_tx,
         },
