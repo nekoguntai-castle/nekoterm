@@ -133,6 +133,7 @@ pub enum Action {
     },
     ImportExport,
     Secrets,
+    ManageKnownHosts,
     LockVault,
     /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
     CancelKeychainWait,
@@ -410,6 +411,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain("import_export", "Import / export", &[]),
     plain("secrets", "Saved passwords", &[]),
+    plain("manage_known_hosts", "Manage known hosts", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
         "cancel_keychain_wait",
@@ -968,6 +970,7 @@ impl Action {
             ),
             Action::ImportExport => ("import_export", vec![]),
             Action::Secrets => ("secrets", vec![]),
+            Action::ManageKnownHosts => ("manage_known_hosts", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
             Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
             Action::Themes => ("themes", vec![]),
@@ -1336,6 +1339,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "import_export" => Action::ImportExport,
         "secrets" => Action::Secrets,
+        "manage_known_hosts" => Action::ManageKnownHosts,
         "lock_vault" => Action::LockVault,
         "cancel_keychain_wait" => Action::CancelKeychainWait,
         "themes" => Action::Themes,
@@ -3329,6 +3333,7 @@ mod tests {
                 Action::ChangeFontSize { .. } => 11,
                 Action::ImportExport => 12,
                 Action::Secrets => 13,
+                Action::ManageKnownHosts => 54,
                 Action::LockVault => 14,
                 Action::Themes => 15,
                 Action::Reconnect => 16,
@@ -3367,10 +3372,10 @@ mod tests {
                 Action::ShowAbout => 50,
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
-                Action::FilesArrangement => 54,
+                Action::FilesArrangement => 55,
             }
         }
-        const VARIANTS: usize = 54;
+        const VARIANTS: usize = 55;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3664,6 +3669,7 @@ mod tests {
                 | Action::ChangeFontSize { .. }
                 | Action::ImportExport
                 | Action::Secrets
+                | Action::ManageKnownHosts
                 | Action::LockVault
                 | Action::CancelKeychainWait
                 | Action::Themes

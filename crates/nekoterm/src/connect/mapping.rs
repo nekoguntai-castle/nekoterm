@@ -9,6 +9,7 @@ use nekoterm_core::ssh::{
     Proxy as CoreProxy, ResolvedHost, SshConfig, StrictHostKeyChecking, valid_host, valid_user,
 };
 use nekoterm_store::model::{AuthMethod, JumpHost, PortForward, Proxy as StoreProxy, SshSession};
+use nekoterm_store::settings::AppSettings;
 use nekoterm_store::util::has_control_chars;
 use nekoterm_store::{Bookmark, Session};
 use std::path::PathBuf;
@@ -17,9 +18,87 @@ use std::sync::Arc;
 /// Longest jump chain we follow through bookmark references.
 pub const MAX_JUMP_DEPTH: usize = 8;
 
+/// Stored generic settings keys and bounds for SSH connection defaults.
+pub const SSH_CONNECT_TIMEOUT_KEY: &str = "ui.ssh_connect_timeout_secs";
+pub const SSH_KEEPALIVE_KEY: &str = "ui.ssh_keepalive_secs";
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const MIN_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+pub const MAX_SSH_CONNECT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_SSH_KEEPALIVE_SECS: u64 = 30;
+pub const MAX_SSH_KEEPALIVE_SECS: u64 = 300;
+
+fn read_clamped_u64(s: &AppSettings, key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let Some(v) = s.extra.get(key) else {
+        return default;
+    };
+    let n = v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64));
+    n.map_or(default, |n| n.clamp(min, max))
+}
+
+/// Global default SSH connect timeout in seconds (`5..=120`, default `15`).
+pub fn ssh_connect_timeout_secs(s: &AppSettings) -> u64 {
+    read_clamped_u64(
+        s,
+        SSH_CONNECT_TIMEOUT_KEY,
+        DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        MIN_SSH_CONNECT_TIMEOUT_SECS,
+        MAX_SSH_CONNECT_TIMEOUT_SECS,
+    )
+}
+
+/// Persist global default SSH connect timeout in seconds (default removes the key).
+pub fn set_ssh_connect_timeout_secs(s: &mut AppSettings, secs: u64) {
+    let v = secs.clamp(MIN_SSH_CONNECT_TIMEOUT_SECS, MAX_SSH_CONNECT_TIMEOUT_SECS);
+    if v == DEFAULT_SSH_CONNECT_TIMEOUT_SECS {
+        s.extra.remove(SSH_CONNECT_TIMEOUT_KEY);
+    } else {
+        s.extra
+            .insert(SSH_CONNECT_TIMEOUT_KEY.to_string(), v.into());
+    }
+}
+
+/// Global default SSH keepalive interval in seconds (`0..=300`, default `30`; `0` disables).
+pub fn ssh_keepalive_secs(s: &AppSettings) -> u64 {
+    read_clamped_u64(
+        s,
+        SSH_KEEPALIVE_KEY,
+        DEFAULT_SSH_KEEPALIVE_SECS,
+        0,
+        MAX_SSH_KEEPALIVE_SECS,
+    )
+}
+
+/// Persist global default SSH keepalive interval in seconds (default removes the key).
+pub fn set_ssh_keepalive_secs(s: &mut AppSettings, secs: u64) {
+    let v = secs.clamp(0, MAX_SSH_KEEPALIVE_SECS);
+    if v == DEFAULT_SSH_KEEPALIVE_SECS {
+        s.extra.remove(SSH_KEEPALIVE_KEY);
+    } else {
+        s.extra.insert(SSH_KEEPALIVE_KEY.to_string(), v.into());
+    }
+}
+
+/// Apply global keepalive/timeout defaults onto `opts` whenever `ssh_config` did not set them
+/// explicitly (`ServerAliveInterval` / `ConnectTimeout`).
+pub fn apply_global_ssh_defaults(
+    opts: &mut ConnectOptions,
+    keepalive_explicit: bool,
+    connect_timeout_explicit: bool,
+    keepalive_default_secs: u64,
+    connect_timeout_secs: u64,
+) {
+    if !keepalive_explicit {
+        opts.keepalive_interval_secs =
+            (keepalive_default_secs > 0).then_some(keepalive_default_secs);
+    }
+    if !connect_timeout_explicit {
+        opts.connect_timeout_secs = connect_timeout_secs;
+    }
+}
+
 /// What every bookmark connection inherits and the bookmark itself does not set.
 ///
-/// Built in one place ([`PlanDefaults::from_ssh_config`]) for every bookmark connection, so a
+/// Built in one place ([`PlanDefaults::from_ssh_config_with_settings`]) for every bookmark connection, so a
 /// bookmark behaves like quick connect with respect to `~/.ssh/config`: the bookmark's host is
 /// looked up as an alias exactly the way a typed host is (`SshConfig::resolve`, see
 /// [`resolve_alias`]), which brings HostName, User, Port, IdentityFile, ProxyJump / ProxyCommand,
@@ -35,6 +114,11 @@ pub struct PlanDefaults {
     pub hash_known_hosts: bool,
     pub keepalive_default_secs: u64,
     pub connect_timeout_secs: u64,
+    /// Pure global UI defaults (`ui.ssh_keepalive_secs` / `ui.ssh_connect_timeout_secs`) kept
+    /// separate from `GENERIC_ALIAS`-matched `ssh_config` blocks so excluded hosts (e.g. `Host !prod *`)
+    /// fall back to the UI defaults rather than inheriting another block's directives.
+    pub global_keepalive_secs: u64,
+    pub global_connect_timeout_secs: u64,
 }
 
 impl Default for PlanDefaults {
@@ -44,8 +128,10 @@ impl Default for PlanDefaults {
             known_hosts: None,
             strict: StrictHostKeyChecking::Ask,
             hash_known_hosts: false,
-            keepalive_default_secs: 30,
-            connect_timeout_secs: 15,
+            keepalive_default_secs: DEFAULT_SSH_KEEPALIVE_SECS,
+            connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            global_keepalive_secs: DEFAULT_SSH_KEEPALIVE_SECS,
+            global_connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
         }
     }
 }
@@ -54,15 +140,26 @@ impl Default for PlanDefaults {
 const GENERIC_ALIAS: &str = "nekoterm-defaults.invalid";
 
 impl PlanDefaults {
-    /// The defaults from the user's ssh_config (`NEKOTERM_SSH_CONFIG` or `~/.ssh/config`); the built-in
-    /// ones when the file is missing or unreadable.
+    /// Defaults from the user's ssh_config (`NEKOTERM_SSH_CONFIG` or `~/.ssh/config`) seeded with
+    /// global UI defaults from `settings` (`ui.ssh_connect_timeout_secs`, `ui.ssh_keepalive_secs`).
+    /// Explicit `ssh_config` directives still override them.
     ///
     /// BLOCKING (a few `stat`s, and a parse when the file changed): call it on a worker thread,
     /// once per connection attempt; the plan then carries everything resolved from it.
-    pub fn from_ssh_config() -> PlanDefaults {
+    pub fn from_ssh_config_with_settings(settings: &AppSettings) -> PlanDefaults {
         match SshConfig::load_default_cached() {
-            Ok(cfg) => PlanDefaults::from_shared(cfg),
-            Err(_) => PlanDefaults::default(),
+            Ok(cfg) => PlanDefaults::from_shared_with_settings(cfg, Some(settings)),
+            Err(_) => {
+                let keepalive = ssh_keepalive_secs(settings);
+                let timeout = ssh_connect_timeout_secs(settings);
+                PlanDefaults {
+                    keepalive_default_secs: keepalive,
+                    connect_timeout_secs: timeout,
+                    global_keepalive_secs: keepalive,
+                    global_connect_timeout_secs: timeout,
+                    ..PlanDefaults::default()
+                }
+            }
         }
     }
 
@@ -73,9 +170,25 @@ impl PlanDefaults {
     }
 
     /// [`PlanDefaults::from_config`] for a config that is already shared (the cached one).
+    #[cfg(test)]
     pub fn from_shared(cfg: Arc<SshConfig>) -> PlanDefaults {
+        Self::from_shared_with_settings(cfg, None)
+    }
+
+    /// [`PlanDefaults::from_shared`] seeded with global UI defaults when `ssh_config` does not
+    /// specify `ServerAliveInterval` / `ConnectTimeout` explicitly.
+    pub fn from_shared_with_settings(
+        cfg: Arc<SshConfig>,
+        settings: Option<&AppSettings>,
+    ) -> PlanDefaults {
+        let global_ka = settings.map_or(DEFAULT_SSH_KEEPALIVE_SECS, ssh_keepalive_secs);
+        let global_ct = settings.map_or(DEFAULT_SSH_CONNECT_TIMEOUT_SECS, ssh_connect_timeout_secs);
         let mut d = PlanDefaults {
             config: Some(cfg.clone()),
+            keepalive_default_secs: global_ka,
+            connect_timeout_secs: global_ct,
+            global_keepalive_secs: global_ka,
+            global_connect_timeout_secs: global_ct,
             ..PlanDefaults::default()
         };
         if let Ok(r) = cfg.resolve(GENERIC_ALIAS, None, None) {
@@ -83,8 +196,12 @@ impl PlanDefaults {
             d.known_hosts = o.known_hosts;
             d.strict = o.strict_host_key_checking;
             d.hash_known_hosts = o.hash_known_hosts;
-            d.keepalive_default_secs = o.keepalive_interval_secs.unwrap_or(0);
-            d.connect_timeout_secs = o.connect_timeout_secs;
+            if r.keepalive_explicit {
+                d.keepalive_default_secs = o.keepalive_interval_secs.unwrap_or(0);
+            }
+            if r.connect_timeout_explicit {
+                d.connect_timeout_secs = o.connect_timeout_secs;
+            }
         }
         d
     }
@@ -476,23 +593,19 @@ fn endpoint_of_session(
     title: &str,
     s: &SshSession,
     cfg: Option<&SshConfig>,
-) -> Result<(Endpoint, Option<ConnectOptions>), PlanError> {
-    let mut preferred_auth_explicit = false;
+) -> Result<(Endpoint, Option<ResolvedHost>), PlanError> {
     let resolved = match cfg {
-        Some(c) => {
-            let r = resolve_alias(c, &s.host, s.port, &s.username).map_err(|e| {
-                PlanError::SshConfig {
-                    title: title.into(),
-                    why: e.to_string(),
-                }
-            })?;
-            preferred_auth_explicit = r.preferred_auth_explicit;
-            Some(r.options)
-        }
+        Some(c) => Some(resolve_alias(c, &s.host, s.port, &s.username).map_err(|e| {
+            PlanError::SshConfig {
+                title: title.into(),
+                why: e.to_string(),
+            }
+        })?),
         None => None,
     };
+    let preferred_auth_explicit = resolved.as_ref().is_some_and(|r| r.preferred_auth_explicit);
     let mut ep = match &resolved {
-        Some(o) => o.target.clone(),
+        Some(r) => r.options.target.clone(),
         None => Endpoint::new(s.host.trim(), s.port, s.username.trim()),
     };
     check_names(title, &ep.host, &ep.user)?;
@@ -763,14 +876,28 @@ pub fn plan_from_bookmark(
     let cfg = d.config.as_deref();
     let (target, from_cfg) = endpoint_of_session(&b.title, s, cfg)?;
     // The resolved block is the starting point; without one, the plain defaults.
-    let mut opts = from_cfg.unwrap_or_else(|| ConnectOptions {
-        keepalive_interval_secs: (d.keepalive_default_secs > 0).then_some(d.keepalive_default_secs),
-        connect_timeout_secs: d.connect_timeout_secs,
-        known_hosts: d.known_hosts.clone(),
-        strict_host_key_checking: d.strict,
-        hash_known_hosts: d.hash_known_hosts,
-        ..ConnectOptions::default()
-    });
+    let mut opts = match from_cfg {
+        Some(r) => {
+            let mut o = r.options;
+            apply_global_ssh_defaults(
+                &mut o,
+                r.keepalive_explicit,
+                r.connect_timeout_explicit,
+                d.global_keepalive_secs,
+                d.global_connect_timeout_secs,
+            );
+            o
+        }
+        None => ConnectOptions {
+            keepalive_interval_secs: (d.keepalive_default_secs > 0)
+                .then_some(d.keepalive_default_secs),
+            connect_timeout_secs: d.connect_timeout_secs,
+            known_hosts: d.known_hosts.clone(),
+            strict_host_key_checking: d.strict,
+            hash_known_hosts: d.hash_known_hosts,
+            ..ConnectOptions::default()
+        },
+    };
     // The bookmark's own X11 setting is the only thing that decides (`crate::x11::Plan`): Off means
     // off, whatever ssh_config says for this host (`Host * / ForwardX11 yes` is common). The
     // options leave here with forwarding off too: the tab switches it on when the plan asks for
@@ -1095,6 +1222,7 @@ mod tests {
             hash_known_hosts: true,
             keepalive_default_secs: 0,
             connect_timeout_secs: 5,
+            ..PlanDefaults::default()
         };
         let p = plan_from_bookmark(&b, &none, &d).expect("plan");
         assert_eq!(p.options.known_hosts, Some(PathBuf::from("kh")));
@@ -2275,5 +2403,146 @@ mod tests {
         let lookup = |id: &str| (id == "jump-bm").then(|| jump.clone());
         let p = plan_from_bookmark(&target, &lookup, &PlanDefaults::default()).expect("plan");
         assert_eq!(p.proxy_owner.as_deref(), Some("jump-bm"));
+    }
+
+    #[test]
+    fn global_ssh_defaults_apply_unless_ssh_config_or_bookmark_overrides() {
+        let mut settings = AppSettings::default();
+        assert_eq!(ssh_connect_timeout_secs(&settings), 15);
+        assert_eq!(ssh_keepalive_secs(&settings), 30);
+
+        set_ssh_connect_timeout_secs(&mut settings, 45);
+        set_ssh_keepalive_secs(&mut settings, 12);
+        assert_eq!(ssh_connect_timeout_secs(&settings), 45);
+        assert_eq!(ssh_keepalive_secs(&settings), 12);
+
+        // 1. Empty ssh_config + bookmark with no overrides inherits global defaults.
+        let empty_cfg = Arc::new(SshConfig::parse(
+            "",
+            std::path::Path::new("ssh_config"),
+            std::path::Path::new("."),
+        ));
+        let d_empty = PlanDefaults::from_shared_with_settings(empty_cfg, Some(&settings));
+        assert_eq!(d_empty.connect_timeout_secs, 45);
+        assert_eq!(d_empty.keepalive_default_secs, 12);
+
+        let b_plain = Bookmark::new(
+            "plain",
+            Session::Ssh(SshSession {
+                host: "plain.example".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        let p_plain = plan_from_bookmark(&b_plain, &|_| None, &d_empty).expect("plan");
+        assert_eq!(p_plain.options.connect_timeout_secs, 45);
+        assert_eq!(p_plain.options.keepalive_interval_secs, Some(12));
+
+        // 2. Setting keepalive_secs = 0 disables keepalive globally when not overridden.
+        set_ssh_keepalive_secs(&mut settings, 0);
+        let d_off = PlanDefaults::from_shared_with_settings(
+            Arc::new(SshConfig::parse(
+                "",
+                std::path::Path::new("ssh_config"),
+                std::path::Path::new("."),
+            )),
+            Some(&settings),
+        );
+        let p_off = plan_from_bookmark(&b_plain, &|_| None, &d_off).expect("plan");
+        assert_eq!(p_off.options.keepalive_interval_secs, None);
+
+        // 3. ssh_config ServerAliveInterval / ConnectTimeout override global defaults.
+        set_ssh_keepalive_secs(&mut settings, 12);
+        let cfg_host = Arc::new(SshConfig::parse(
+            "Host special\n  HostName s.example\n  ConnectTimeout 8\n  ServerAliveInterval 90\n",
+            std::path::Path::new("ssh_config"),
+            std::path::Path::new("."),
+        ));
+        let d_cfg = PlanDefaults::from_shared_with_settings(cfg_host, Some(&settings));
+        let b_special = Bookmark::new(
+            "special",
+            Session::Ssh(SshSession {
+                host: "special".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        let p_special = plan_from_bookmark(&b_special, &|_| None, &d_cfg).expect("plan");
+        assert_eq!(p_special.options.connect_timeout_secs, 8);
+        assert_eq!(p_special.options.keepalive_interval_secs, Some(90));
+
+        // 4. Bookmark explicit keepalive (including Some(0)) wins over both global and ssh_config.
+        let b_bm_ka = Bookmark::new(
+            "special-ka",
+            Session::Ssh(SshSession {
+                host: "special".into(),
+                username: "u".into(),
+                keepalive_interval_secs: Some(5),
+                ..Default::default()
+            }),
+        );
+        let p_bm_ka = plan_from_bookmark(&b_bm_ka, &|_| None, &d_cfg).expect("plan");
+        assert_eq!(p_bm_ka.options.keepalive_interval_secs, Some(5));
+
+        let b_bm_off = Bookmark::new(
+            "special-off",
+            Session::Ssh(SshSession {
+                host: "special".into(),
+                username: "u".into(),
+                keepalive_interval_secs: Some(0),
+                ..Default::default()
+            }),
+        );
+        let p_bm_off = plan_from_bookmark(&b_bm_off, &|_| None, &d_cfg).expect("plan");
+        assert_eq!(p_bm_off.options.keepalive_interval_secs, None);
+
+        // 5. Out-of-range values clamp cleanly; restoring defaults removes keys.
+        set_ssh_connect_timeout_secs(&mut settings, 1);
+        assert_eq!(ssh_connect_timeout_secs(&settings), 5);
+        set_ssh_connect_timeout_secs(&mut settings, 999);
+        assert_eq!(ssh_connect_timeout_secs(&settings), 120);
+        set_ssh_connect_timeout_secs(&mut settings, DEFAULT_SSH_CONNECT_TIMEOUT_SECS);
+        set_ssh_keepalive_secs(&mut settings, DEFAULT_SSH_KEEPALIVE_SECS);
+        assert!(!settings.extra.contains_key(SSH_CONNECT_TIMEOUT_KEY));
+        assert!(!settings.extra.contains_key(SSH_KEEPALIVE_KEY));
+    }
+
+    #[test]
+    fn excluded_host_block_does_not_leak_ssh_config_defaults_via_generic_alias() {
+        let mut settings = AppSettings::default();
+        set_ssh_connect_timeout_secs(&mut settings, 45);
+        set_ssh_keepalive_secs(&mut settings, 15);
+
+        let cfg_negated = Arc::new(SshConfig::parse(
+            "Host !prod *\n  ServerAliveInterval 60\n  ConnectTimeout 5\n",
+            std::path::Path::new("ssh_config"),
+            std::path::Path::new("."),
+        ));
+        let d = PlanDefaults::from_shared_with_settings(cfg_negated, Some(&settings));
+
+        let b_prod = Bookmark::new(
+            "prod",
+            Session::Ssh(SshSession {
+                host: "prod".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+        let b_dev = Bookmark::new(
+            "dev",
+            Session::Ssh(SshSession {
+                host: "dev".into(),
+                username: "u".into(),
+                ..Default::default()
+            }),
+        );
+
+        let p_prod = plan_from_bookmark(&b_prod, &|_| None, &d).expect("prod plan");
+        assert_eq!(p_prod.options.connect_timeout_secs, 45);
+        assert_eq!(p_prod.options.keepalive_interval_secs, Some(15));
+
+        let p_dev = plan_from_bookmark(&b_dev, &|_| None, &d).expect("dev plan");
+        assert_eq!(p_dev.options.connect_timeout_secs, 5);
+        assert_eq!(p_dev.options.keepalive_interval_secs, Some(60));
     }
 }

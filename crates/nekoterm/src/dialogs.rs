@@ -112,6 +112,10 @@ pub fn open(
             let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::KnownHosts => {
+            let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
     }
 }
@@ -135,5 +139,6 @@ mod tests {
         assert!(!can_open(&DialogKind::ImportExport, false));
         assert!(can_open(&DialogKind::About, false));
         assert!(can_open(&DialogKind::Shortcuts, false));
+        assert!(can_open(&DialogKind::KnownHosts, false));
     }
 }

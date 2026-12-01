@@ -159,6 +159,10 @@ pub struct ResolvedHost {
     /// A `PreferredAuthentications` line applied to this host, so `options.target.auth` is an order
     /// the user chose (minus what other lines switched off), not the default one.
     pub preferred_auth_explicit: bool,
+    /// A `ServerAliveInterval` line applied to this host.
+    pub keepalive_explicit: bool,
+    /// A `ConnectTimeout` line applied to this host.
+    pub connect_timeout_explicit: bool,
     pub warnings: Vec<String>,
 }
 
@@ -770,14 +774,18 @@ impl SshConfig {
             target: ep,
             ..ConnectOptions::default()
         };
+        let mut keepalive_explicit = false;
         if let Some(v) = first("serveraliveinterval").and_then(|v| v.parse::<u64>().ok()) {
             opts.keepalive_interval_secs = (v > 0).then_some(v);
+            keepalive_explicit = true;
         }
         if let Some(v) = first("serveralivecountmax").and_then(|v| v.parse::<u32>().ok()) {
             opts.keepalive_max = v.max(1);
         }
+        let mut connect_timeout_explicit = false;
         if let Some(v) = first("connecttimeout").and_then(|v| v.parse::<u64>().ok()) {
             opts.connect_timeout_secs = v.max(1);
+            connect_timeout_explicit = true;
         }
         if let Some(v) = first("stricthostkeychecking") {
             opts.strict_host_key_checking = match v.to_lowercase().as_str() {
@@ -972,6 +980,8 @@ impl SshConfig {
             options: opts,
             user_known,
             preferred_auth_explicit,
+            keepalive_explicit,
+            connect_timeout_explicit,
             warnings,
         })
     }

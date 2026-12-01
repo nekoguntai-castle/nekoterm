@@ -84,7 +84,7 @@ fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<Stri
 }
 
 /// `defaults` are read from ssh_config **once** by the caller (on this worker thread: see
-/// `PlanDefaults::from_ssh_config`). From the plan on, every destination is the one the plan
+/// `PlanDefaults::from_ssh_config_with_settings`). From the plan on, every destination is the one the plan
 /// resolved: saved secrets are checked against `HopRef::dest` (not a second lookup), and the
 /// save offer after login carries `ConnectPlan::target_destination`, so a config edit while
 /// this runs cannot make a secret be used or saved for a host the connection does not go to.

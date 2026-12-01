@@ -74,6 +74,7 @@ pub fn strip_target_password(target: &str) -> String {
 }
 
 /// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
+#[cfg(test)]
 pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
     resolve_in(args, || {
         SshConfig::load_default_cached().map_err(|e| e.to_string())
@@ -81,8 +82,18 @@ pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
 }
 
 /// [`resolve`] with the config supplied by `load` (called after the target is checked).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_in(
     args: &SshArgs,
+    load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+) -> Result<(ConnectOptions, String), String> {
+    resolve_in_with(args, None, load)
+}
+
+/// [`resolve`] with optional global UI defaults (`ui.ssh_*`) and `ssh_config` supplied by `load`.
+pub(crate) fn resolve_in_with(
+    args: &SshArgs,
+    settings: Option<&nekoterm_store::settings::AppSettings>,
     load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
 ) -> Result<(ConnectOptions, String), String> {
     let (u, host, p) = parse_target(args.target.trim());
@@ -101,7 +112,18 @@ pub(crate) fn resolve_in(
         .resolve(&host, user.as_deref(), port)
         .map_err(|e| e.to_string())?;
     let user_known = r.user_known;
+    let keepalive_explicit = r.keepalive_explicit;
+    let connect_timeout_explicit = r.connect_timeout_explicit;
     let mut opts = r.options;
+    if let Some(s) = settings {
+        crate::connect::mapping::apply_global_ssh_defaults(
+            &mut opts,
+            keepalive_explicit,
+            connect_timeout_explicit,
+            crate::connect::mapping::ssh_keepalive_secs(s),
+            crate::connect::mapping::ssh_connect_timeout_secs(s),
+        );
+    }
     // Nobody said who to log in as (no `user@`, no User field, no `User` in ssh_config): the tab asks,
     // after the host key and before any login. `target.user` stays the local account name, the hint.
     opts.target.ask_user = !user_known;
@@ -159,16 +181,30 @@ pub struct SshStart {
 }
 
 impl SshStart {
-    pub fn from_args(args: &SshArgs) -> Result<SshStart, String> {
-        Self::from_resolved(resolve(args)?)
+    pub fn from_args_with(
+        args: &SshArgs,
+        settings: Option<&nekoterm_store::settings::AppSettings>,
+    ) -> Result<SshStart, String> {
+        Self::from_args_in_with(args, settings, || {
+            SshConfig::load_default_cached().map_err(|e| e.to_string())
+        })
     }
 
-    /// [`SshStart::from_args`] with the config supplied by `load`.
+    /// [`SshStart::from_args_with`] with the config supplied by `load`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_args_in(
         args: &SshArgs,
         load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
     ) -> Result<SshStart, String> {
-        Self::from_resolved(resolve_in(args, load)?)
+        Self::from_args_in_with(args, None, load)
+    }
+
+    pub(crate) fn from_args_in_with(
+        args: &SshArgs,
+        settings: Option<&nekoterm_store::settings::AppSettings>,
+        load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+    ) -> Result<SshStart, String> {
+        Self::from_resolved(resolve_in_with(args, settings, load)?)
     }
 
     /// Point this start at an edited target for one retry ("Edit and retry"). It keeps the keys,
@@ -546,8 +582,10 @@ pub enum SshEvent {
     /// The tab wants its keyboard handle focused (a prompt appeared, it connected, ...). The
     /// root grants it only when this tab is the active one and nothing above it owns the keyboard.
     WantsFocus,
-    /// The user asked to reconnect (Enter on a dead tab). The root reloads the secrets.
-    ReconnectRequested,
+    /// The user or auto-reconnect asked to reconnect. The root reloads the secrets (unless `auto`).
+    ReconnectRequested {
+        auto: bool,
+    },
     /// The user clicked the tab's prompt while the keyboard was elsewhere (the sidebar, say):
     /// an explicit move, honoured by the root at once (unlike `WantsFocus`).
     ClaimKeyboard,
@@ -671,6 +709,11 @@ pub struct SshView {
     /// The last question of this pane the user answered or cancelled (in the pane or the dialog):
     /// a dialog that closes because of it says nothing (`pane_question::closed`).
     answered: Option<QuestionId>,
+    /// Bounded opt-in auto-reconnect state and countdown task.
+    auto_reconnect: crate::reconnect::AutoReconnect,
+    _auto_reconnect_task: Option<Task<()>>,
+    /// An interactive credential/user prompt was shown during the current connect attempt.
+    saw_interactive_prompt: bool,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -1105,6 +1148,9 @@ impl SshView {
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
+            auto_reconnect: crate::reconnect::AutoReconnect::new(),
+            _auto_reconnect_task: None,
+            saw_interactive_prompt: false,
         };
         // A question raised while the tab was in the background (or under a dialog) has not been
         // seen yet: its quiet period counts from the moment the keyboard reaches the tab, or the
@@ -1154,6 +1200,59 @@ impl SshView {
     /// Ask the root to connect again. The root loads the saved secrets (asking for an unlock
     /// when the vault is locked) and calls [`SshView::restart`]; the tab keeps none.
     pub fn request_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_manual_reconnect(cx);
+        self.trigger_reconnect(false, window, cx);
+    }
+
+    /// Manual reconnect (button / `R` / Enter / `Action::Reconnect` / sidebar): stop any timer and
+    /// reset the attempt counter so a fresh cycle is available once connected again.
+    pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect.on_manual_reconnect();
+        self._auto_reconnect_task = None;
+        cx.notify();
+    }
+
+    pub fn is_auto_reconnect_attempting(&self) -> bool {
+        self.auto_reconnect.is_attempting()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_auto_reconnect_counting_down(&self) -> bool {
+        self.auto_reconnect.is_counting_down()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_connect_for_test(&mut self) {
+        self._connect = None;
+        self._pump = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_arm_countdown(&mut self) -> u64 {
+        self.cancel_connect_for_test();
+        self.auto_reconnect.on_connected();
+        self.state = State::Failed(Reason::ConnectionLost("drop".into()));
+        let (g, _) = self
+            .auto_reconnect
+            .on_disconnect(
+                Transport::Ssh,
+                &Reason::ConnectionLost("drop".into()),
+                true,
+                false,
+                std::time::Instant::now(),
+            )
+            .expect("arm");
+        g
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enter_attempting(&mut self) {
+        let g = self.test_arm_countdown();
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(self.auto_reconnect.take_due(g, future));
+    }
+
+    fn trigger_reconnect(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.edited {
             // An edited tab retries what was edited, with no saved secret (the root would reload the
             // bookmark's own target).
@@ -1161,9 +1260,96 @@ impl SshView {
             return;
         }
         self.asked = Some(std::time::Instant::now());
-        cx.emit(SshEvent::ReconnectRequested);
+        cx.emit(SshEvent::ReconnectRequested { auto });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
+    }
+
+    pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect.cancel();
+        self._auto_reconnect_task = None;
+        cx.notify();
+    }
+
+    fn maybe_schedule_auto_reconnect(
+        &mut self,
+        reason: &Reason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = crate::reconnect::enabled(&crate::app::settings(cx));
+        let now = std::time::Instant::now();
+        let Some((generation, delay)) = self.auto_reconnect.on_disconnect(
+            Transport::Ssh,
+            reason,
+            enabled,
+            self.start.private,
+            now,
+        ) else {
+            self._auto_reconnect_task = None;
+            return;
+        };
+        let until = now + delay;
+        self._auto_reconnect_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let now = std::time::Instant::now();
+                if now >= until {
+                    break;
+                }
+                let left = until.saturating_duration_since(now);
+                cx.background_executor()
+                    .timer(
+                        left.min(std::time::Duration::from_secs(1))
+                            + std::time::Duration::from_millis(20),
+                    )
+                    .await;
+                let keep_going = this
+                    .update(cx, |v, cx| {
+                        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
+                            v.cancel_auto_reconnect(cx);
+                            return false;
+                        }
+                        let still =
+                            v.down() && !v.edit_open() && v.auto_reconnect.is_counting_down();
+                        cx.notify();
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.fire_auto_reconnect(generation, window, cx);
+            });
+        }));
+    }
+
+    fn fire_auto_reconnect(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
+            self.cancel_auto_reconnect(cx);
+            return;
+        }
+        if !self.down()
+            || self.edit_open()
+            || self.reconnecting()
+            || self.auto_reconnect.is_attempting()
+        {
+            return;
+        }
+        if !self
+            .auto_reconnect
+            .take_due(generation, std::time::Instant::now())
+        {
+            return;
+        }
+        self._auto_reconnect_task = None;
+        self.trigger_reconnect(true, window, cx);
     }
 
     /// Repaint once after `d` (a note or a wait that runs out).
@@ -1182,6 +1368,10 @@ impl SshView {
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
         self.asked = None;
+        if self.auto_reconnect.is_attempting() || self.auto_reconnect.is_counting_down() {
+            self.auto_reconnect.cancel();
+            self._auto_reconnect_task = None;
+        }
         cx.notify();
     }
 
@@ -1201,6 +1391,10 @@ impl SshView {
     ) {
         if !self.restart_allowed() {
             return;
+        }
+        if ssh_target_changed(&self.start, self.edited, &start) {
+            self.auto_reconnect.reset_for_new_target();
+            self._auto_reconnect_task = None;
         }
         self.start = start;
         self.edited = false;
@@ -1256,6 +1450,7 @@ impl SshView {
         if let Ok(mut c) = self.capture.lock() {
             drop(c.take());
         }
+        self.cancel_auto_reconnect(cx);
     }
 
     /// Remove the offer (if any) and tell the root, so a queued save and the Unlock dialog opened
@@ -1532,6 +1727,11 @@ impl SshView {
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
         self.restart_guard.new_attempt();
+        self._auto_reconnect_task = None;
+        if self.auto_reconnect.is_counting_down() {
+            self.auto_reconnect.on_manual_reconnect();
+        }
+        self.saw_interactive_prompt = false;
         self.edit = None;
         self.gate = None;
         self.asked = None;
@@ -1827,6 +2027,15 @@ impl SshView {
     }
 
     fn make_prompt(&mut self, req: PromptReq, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            req,
+            PromptReq::Password { .. }
+                | PromptReq::Passphrase { .. }
+                | PromptReq::Kbd { .. }
+                | PromptReq::User { .. }
+        ) {
+            self.saw_interactive_prompt = true;
+        }
         // A host key seen for the first time is a Yes / No question: no text field.
         let yes_no = match &req {
             PromptReq::Unknown { info, .. } => {
@@ -2079,7 +2288,7 @@ impl SshView {
                 self._term_sub = Some(cx.subscribe_in(
                     &view,
                     window,
-                    |this, _v, ev, _window, cx| match ev {
+                    |this, _v, ev, window, cx| match ev {
                         ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
                         ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
                         ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
@@ -2093,12 +2302,15 @@ impl SshView {
                             crate::ui::display::push_notice(&mut this.notices, n);
                             cx.notify();
                         }
-                        ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                        ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                         ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
                     },
                 ));
                 self.term = Some(view);
                 self.state = State::Running;
+                self.saw_interactive_prompt = false;
+                self.auto_reconnect.on_connected();
+                self._auto_reconnect_task = None;
                 for f in failures {
                     if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
                         cx.emit(SshEvent::Notice(f));
@@ -2159,6 +2371,9 @@ impl SshView {
                     return;
                 }
                 self.state = State::Running;
+                self.saw_interactive_prompt = false;
+                self.auto_reconnect.on_connected();
+                self._auto_reconnect_task = None;
                 for f in failures {
                     if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
                         cx.emit(SshEvent::Notice(f));
@@ -2193,13 +2408,16 @@ impl SshView {
                     .map_or(why.clone(), str::to_string);
                 if matches!(self.state, State::Running) && self.files_mode {
                     self.files_down(&why, cx);
+                    let reason = Reason::ConnectionLost(why.clone());
                     self.state = State::Ended(SessionEnd::Lost(why));
+                    self.maybe_schedule_auto_reconnect(&reason, window, cx);
                     cx.emit(SshEvent::WantsFocus);
                     cx.emit(SshEvent::TitleChanged);
                     cx.notify();
                 }
             }
             UiMsg::Connected(Err(e), _, _, _) => {
+                let prompt_was_open = self.prompt.is_some();
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
@@ -2211,9 +2429,16 @@ impl SshView {
                 if self.files_mode {
                     self.files_down(&why, cx);
                 }
-                self.state = State::Failed(reason);
+                self.state = State::Failed(reason.clone());
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
+                }
+                if prompt_was_open || self.saw_interactive_prompt {
+                    self.saw_interactive_prompt = false;
+                    self.auto_reconnect.cancel();
+                    self._auto_reconnect_task = None;
+                } else {
+                    self.maybe_schedule_auto_reconnect(&reason, window, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::TitleChanged);
@@ -2222,17 +2447,27 @@ impl SshView {
         }
     }
 
-    fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
+    fn on_end(&mut self, end: SessionEnd, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::Ended(_) | State::Closed) {
             return;
         }
         self.halt_x11_on_end();
         self.stop_agent_fwd_on_end();
         if end.is_clean() {
+            self.auto_reconnect.cancel();
+            self._auto_reconnect_task = None;
             self.state = State::Closed;
             cx.emit(SshEvent::Close);
         } else {
+            let reason = Reason::from_end(Transport::Ssh, &end, true);
+            let retryable = crate::reconnect::is_retryable_end(Transport::Ssh, &end, &reason);
             self.state = State::Ended(end);
+            if retryable {
+                self.maybe_schedule_auto_reconnect(&reason, window, cx);
+            } else {
+                self.auto_reconnect.cancel();
+                self._auto_reconnect_task = None;
+            }
         }
         cx.notify();
     }
@@ -2302,6 +2537,8 @@ impl SshView {
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
+        self.auto_reconnect.cancel();
+        self._auto_reconnect_task = None;
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
@@ -2358,6 +2595,18 @@ impl SshView {
         {
             cx.stop_propagation();
             self.bring_banner_back(cx);
+            return;
+        }
+        if self.down()
+            && self.auto_reconnect.is_counting_down()
+            && ks.key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && !m.shift
+        {
+            cx.stop_propagation();
+            self.cancel_auto_reconnect(cx);
             return;
         }
         // The banner's letters and Enter, only while the session is down and the keyboard is in the panes.
@@ -2868,6 +3117,8 @@ impl SshView {
             }
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
+                self.auto_reconnect.cancel();
+                self._auto_reconnect_task = None;
                 self.answered = self.banner_id();
                 cx.emit(SshEvent::Close)
             }
@@ -2878,6 +3129,8 @@ impl SshView {
         if !self.down() {
             return;
         }
+        self.auto_reconnect.cancel();
+        self._auto_reconnect_task = None;
         self.banner_aside = false;
         let t = &self.start.opts.target;
         let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
@@ -2937,6 +3190,8 @@ impl SshView {
         if !self.down() {
             return;
         }
+        self.auto_reconnect.reset_for_new_target();
+        self._auto_reconnect_task = None;
         self.answered = self.banner_id();
         self.start.retarget(&t);
         self.edited = true;
@@ -2952,6 +3207,7 @@ impl SshView {
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Click::Act(a) => self.run_action(a, None, window, cx),
+            Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
         }
@@ -3003,6 +3259,9 @@ impl SshView {
         {
             notes.push(disconnect::TOO_SOON.to_string());
         }
+        if let Some(msg) = self.auto_reconnect.stopped_message() {
+            notes.push(msg.to_string());
+        }
         let t = &self.start.opts.target;
         Some(f(DownBanner {
             shown: &shown,
@@ -3010,6 +3269,7 @@ impl SshView {
             reconnect_to: disconnect::target_label(&t.host, t.port),
             pending: self.reconnecting(),
             wait: None,
+            auto_reconnect: self.auto_reconnect.countdown(std::time::Instant::now()),
             form,
             hint,
         }))
@@ -3205,6 +3465,10 @@ impl SshView {
             return;
         }
         cx.stop_propagation();
+        if esc && self.auto_reconnect.is_counting_down() {
+            self.cancel_auto_reconnect(cx);
+            return;
+        }
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             // Not now: the pane keeps its mark; a click on it brings the banner back.
             self.banner_aside = true;
@@ -3562,10 +3826,20 @@ impl Render for SshView {
 
 impl Drop for SshView {
     fn drop(&mut self) {
+        self._auto_reconnect_task = None;
+        self.auto_reconnect.cancel();
         // The prompt's own drop answers "no" through its reply channels (senders drop).
         self.prompt = None;
         self.stop_agent_fwd_on_end();
     }
+}
+
+fn ssh_target_changed(prev: &SshStart, prev_edited: bool, next: &SshStart) -> bool {
+    prev_edited
+        || prev.opts.target.host != next.opts.target.host
+        || prev.opts.target.port != next.opts.target.port
+        || prev.opts.target.user != next.opts.target.user
+        || prev.private != next.private
 }
 
 /// The X11 plan a connection of this view runs with: a Files pane (SFTP only, no shell) never
@@ -3876,6 +4150,42 @@ mod tests {
         assert!(!asks("bob@plain.example.org", None), "user@host");
         assert!(!asks("plain.example.org", Some("bob")), "the User field");
         assert!(!asks("web", None), "ssh_config User");
+    }
+
+    #[test]
+    fn quick_connect_inherits_global_ssh_defaults_unless_ssh_config_overrides() {
+        let cfg = Arc::new(SshConfig::parse(
+            "Host custom\n  ConnectTimeout 7\n  ServerAliveInterval 55\n",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        crate::connect::mapping::set_ssh_connect_timeout_secs(&mut s, 42);
+        crate::connect::mapping::set_ssh_keepalive_secs(&mut s, 19);
+
+        let (plain_opts, _) = resolve_in_with(
+            &SshArgs {
+                target: "alice@plain.example".into(),
+                ..SshArgs::default()
+            },
+            Some(&s),
+            || Ok(cfg.clone()),
+        )
+        .expect("resolve plain");
+        assert_eq!(plain_opts.connect_timeout_secs, 42);
+        assert_eq!(plain_opts.keepalive_interval_secs, Some(19));
+
+        let (custom_opts, _) = resolve_in_with(
+            &SshArgs {
+                target: "alice@custom".into(),
+                ..SshArgs::default()
+            },
+            Some(&s),
+            || Ok(cfg.clone()),
+        )
+        .expect("resolve custom");
+        assert_eq!(custom_opts.connect_timeout_secs, 7);
+        assert_eq!(custom_opts.keepalive_interval_secs, Some(55));
     }
 
     /// rc.5 on-screen check: the tab and the dialog titles said "<local account>@host" before the
@@ -4200,6 +4510,257 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn ssh_target_changed_detects_destination_changes_and_edited() {
+        let a = SshStart::from_args_in(
+            &SshArgs {
+                target: "alice@one.example:22".into(),
+                ..Default::default()
+            },
+            || Ok(Arc::new(SshConfig::default())),
+        )
+        .expect("start a");
+        let same = a.clone();
+        assert!(!ssh_target_changed(&a, false, &same));
+        assert!(ssh_target_changed(&a, true, &same));
+
+        let mut diff_host = a.clone();
+        diff_host.opts.target.host = "two.example".into();
+        assert!(ssh_target_changed(&a, false, &diff_host));
+
+        let mut diff_port = a.clone();
+        diff_port.opts.target.port = 2222;
+        assert!(ssh_target_changed(&a, false, &diff_port));
+
+        let mut diff_user = a.clone();
+        diff_user.opts.target.user = "bob".into();
+        assert!(ssh_target_changed(&a, false, &diff_user));
+
+        let mut diff_private = a.clone();
+        diff_private.private = true;
+        assert!(ssh_target_changed(&a, false, &diff_private));
+    }
+
+    #[cfg(not(windows))]
+    fn test_ssh_start(target: &str) -> SshStart {
+        SshStart::from_args_in(
+            &SshArgs {
+                target: target.into(),
+                ..Default::default()
+            },
+            || Ok(Arc::new(SshConfig::default())),
+        )
+        .expect("start")
+    }
+
+    #[cfg(not(windows))]
+    fn set_auto_reconnect_global(cx: &mut gpui::VisualTestContext, enabled: bool) {
+        cx.update(|_, app| {
+            let mut s = nekoterm_store::settings::AppSettings::default();
+            crate::reconnect::set_enabled(&mut s, enabled);
+            app.set_global(crate::app::SettingsGlobal(Arc::new(s)));
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn disabling_auto_reconnect_cancels_active_countdown_in_ssh_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        let requested = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_c = requested.clone();
+        cx.update(|_, app| {
+            app.subscribe(&view, move |_, ev: &SshEvent, _| {
+                if matches!(ev, SshEvent::ReconnectRequested { .. }) {
+                    req_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        let gen_id = view.update(cx, |v, cx| {
+            v.auto_reconnect.on_connected();
+            v.state = State::Failed(Reason::ConnectionLost("drop".into()));
+            let now = std::time::Instant::now();
+            let (g, _) = v
+                .auto_reconnect
+                .on_disconnect(
+                    Transport::Ssh,
+                    &Reason::ConnectionLost("drop".into()),
+                    true,
+                    false,
+                    now,
+                )
+                .expect("should arm");
+            cx.notify();
+            g
+        });
+        assert!(view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+
+        // Disable setting and invoke fire_auto_reconnect: must cancel instead of firing.
+        set_auto_reconnect_global(cx, false);
+        cx.update(|w, app| {
+            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+        });
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+        assert!(!view.read_with(cx, |v, _| v.is_auto_reconnect_attempting()));
+        assert_eq!(requested.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn ssh_view_restart_with_new_destination_resets_ever_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        view.update(cx, |v, _| {
+            v.auto_reconnect.on_connected();
+            v.state = State::Failed(Reason::ConnectionLost("drop".into()));
+        });
+        assert!(view.read_with(cx, |v, _| v.auto_reconnect.ever_connected()));
+
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.restart(
+                    test_ssh_start("alice@two.example"),
+                    SavedSecrets::default(),
+                    w,
+                    cx,
+                );
+                v._connect = None;
+                v._pump = None;
+                v.on_msg(
+                    UiMsg::Connected(
+                        Err(SshError::Timeout { stage: "connect" }),
+                        80,
+                        24,
+                        Vec::new(),
+                    ),
+                    w,
+                    cx,
+                );
+            });
+        });
+
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.ever_connected()));
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn ssh_view_interactive_prompt_timeout_suppresses_auto_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        cx.update(|w, app| {
+            view.update(app, |v, cx| {
+                v.auto_reconnect.on_connected();
+                let (reply, _rx) = oneshot::channel();
+                v.make_prompt(
+                    PromptReq::Password {
+                        req: PasswordRequest {
+                            hop: nekoterm_core::ssh::Hop {
+                                host: "one.example".into(),
+                                port: 22,
+                                user: "alice".into(),
+                                index: 0,
+                                total: 1,
+                            },
+                            attempt: 1,
+                        },
+                        reply,
+                    },
+                    w,
+                    cx,
+                );
+                v.on_msg(
+                    UiMsg::Connected(Err(SshError::Timeout { stage: "auth" }), 80, 24, Vec::new()),
+                    w,
+                    cx,
+                );
+            });
+        });
+
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+        assert_eq!(view.read_with(cx, |v, _| v.auto_reconnect.attempts()), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn ssh_view_reconnect_question_open_clears_attempting_and_asked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        view.update(cx, |v, cx| {
+            v.test_enter_attempting();
+            v.asked = Some(std::time::Instant::now());
+            assert!(v.is_auto_reconnect_attempting());
+            assert!(v.reconnecting());
+            v.reconnect_question_open(cx);
+            assert!(!v.is_auto_reconnect_attempting());
+            assert!(!v.reconnecting());
+        });
+    }
 }
 
 /// A running SSH shell has a host to open files for (not a Files pane, not while connecting or
@@ -4325,6 +4886,7 @@ mod question_shape_tests {
             reconnect_to: disconnect::target_label("127.0.0.1", 2201),
             pending: false,
             wait: None,
+            auto_reconnect: None,
             form: None,
             hint: disconnect::form_hint(true, false),
         })

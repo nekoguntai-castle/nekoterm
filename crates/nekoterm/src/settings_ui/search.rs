@@ -250,6 +250,8 @@ impl SettingsDialog {
             self.hist_conn.read(cx).focus_handle(cx),
             self.hist_quick.read(cx).focus_handle(cx),
             self.auto_lock.read(cx).focus_handle(cx),
+            self.ssh_connect_timeout.read(cx).focus_handle(cx),
+            self.ssh_keepalive.read(cx).focus_handle(cx),
             l.rotate.read(cx).focus_handle(cx),
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
@@ -531,6 +533,15 @@ impl SettingsDialog {
                 "auto_lock_minutes" => {
                     let v = f64::from(self.s.auto_lock_minutes);
                     self.auto_lock.update(cx, |n, cx| n.set_value(v, cx));
+                }
+                crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY => {
+                    let v = crate::connect::mapping::ssh_connect_timeout_secs(&self.s) as f64;
+                    self.ssh_connect_timeout
+                        .update(cx, |n, cx| n.set_value(v, cx));
+                }
+                crate::connect::mapping::SSH_KEEPALIVE_KEY => {
+                    let v = crate::connect::mapping::ssh_keepalive_secs(&self.s) as f64;
+                    self.ssh_keepalive.update(cx, |n, cx| n.set_value(v, cx));
                 }
                 "default_shell" => {
                     let t = self.s.default_shell.clone().unwrap_or_default();
