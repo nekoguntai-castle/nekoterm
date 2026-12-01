@@ -989,6 +989,9 @@ impl ImportExportDialog {
     // -------------------------------------------------------------- import
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.busy() {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1001,8 +1004,12 @@ impl ImportExportDialog {
                 && let Some(p) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |d, window, cx| {
+                    if d.state.busy() {
+                        return;
+                    }
                     let s = p.to_string_lossy().to_string();
                     d.import_path.update(cx, |f, cx| f.set_text(&s, cx));
+                    d.detected = None;
                     d.options_changed(cx);
                     d.inspect(window, cx, false);
                 });
@@ -1029,19 +1036,24 @@ impl ImportExportDialog {
 
     /// `quiet`: the path may be half typed, so a file that cannot be read says nothing yet.
     fn inspect(&mut self, window: &mut Window, cx: &mut Context<Self>, quiet: bool) {
+        self._inspect_task = None;
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
+        if self.state.busy() {
+            return;
+        }
+        let ran_for = self.inspect_gen;
         let path = PathBuf::from(self.import_path.read(cx).text().trim());
         if path.as_os_str().is_empty() {
             return;
         }
-        self.inspect_gen = self.inspect_gen.wrapping_add(1);
-        let ran_for = self.inspect_gen;
         crate::app::bg_in(
             window,
             cx,
             move || run_inspect(&path),
             move |this, r, _w, cx| {
-                // The path was edited again while the file was being read: this answer is for another file.
-                if this.inspect_gen != ran_for {
+                // The path was edited or another inspect/preview/import started while the file
+                // was being read: drop this stale answer unconditionally.
+                if this.inspect_gen != ran_for || !matches!(this.state, ImportState::Idle) {
                     return;
                 }
                 match r {
@@ -1079,6 +1091,8 @@ impl ImportExportDialog {
         if self.state.busy() {
             return;
         }
+        self._inspect_task = None;
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
         if self.import_path.read(cx).text().trim().is_empty() {
             self.error = Some(OpError::plain("Choose the file to import."));
             cx.notify();
@@ -1150,6 +1164,8 @@ impl ImportExportDialog {
         if !self.state.may_apply(self.confirmed) {
             return;
         }
+        self._inspect_task = None;
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
         let (ImportState::Previewed(expected), Some(input)) =
             (&self.state, self.preview_input.clone())
         else {

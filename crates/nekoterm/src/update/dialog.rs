@@ -206,7 +206,7 @@ impl Render for UpdateDialog {
                         "NekoTerm is checking for updates. Install is available when that is done.",
                     ));
                 }
-                if !installable {
+                if !installable && version.is_some() {
                     body = body.child(div().text_color(hsla(p.text_dim)).child(format!(
                         "NekoTerm cannot install this itself on this computer yet. Get the new version from {}",
                         UpdateController::releases_page()
@@ -218,14 +218,17 @@ impl Render for UpdateDialog {
             body = body.child(div().text_color(hsla(p.danger)).child(why));
         }
 
+        let has_offer = version.is_some();
         let later = button(
             "update-dlg-later",
-            "Later",
+            if has_offer { "Later" } else { "Close" },
             ButtonKind::Secondary,
             true,
             &p,
-            cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                this.ctl.update(cx, |c, cx| c.later(cx));
+            cx.listener(move |this, _e: &gpui::ClickEvent, _w, cx| {
+                if has_offer {
+                    this.ctl.update(cx, |c, cx| c.later(cx));
+                }
                 this.close(cx);
             }),
         )
@@ -243,40 +246,42 @@ impl Render for UpdateDialog {
             )),
             _ => {
                 let mut f = div().flex().gap(px(8.0));
-                if ready || installable {
-                    f = f.child(
-                        button(
-                            "update-dlg-install",
-                            if ready {
-                                "Install and close"
-                            } else {
-                                "Install"
-                            },
+                if version.is_some() {
+                    if ready || installable {
+                        f = f.child(
+                            button(
+                                "update-dlg-install",
+                                if ready {
+                                    "Install and close"
+                                } else {
+                                    "Install"
+                                },
+                                ButtonKind::Primary,
+                                !checking && matches!(phase, Phase::Idle | Phase::Checking { .. }),
+                                &p,
+                                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                                    this.ctl.update(cx, |c, cx| c.install(cx))
+                                }),
+                            )
+                            .track_focus(&self.install_focus),
+                        );
+                    } else {
+                        f = f.child(button(
+                            "update-dlg-copy",
+                            "Copy address",
                             ButtonKind::Primary,
-                            !checking && matches!(phase, Phase::Idle | Phase::Checking { .. }),
+                            true,
                             &p,
-                            cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                                this.ctl.update(cx, |c, cx| c.install(cx))
+                            cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    UpdateController::releases_page().to_string(),
+                                ));
                             }),
-                        )
-                        .track_focus(&self.install_focus),
-                    );
-                } else {
-                    f = f.child(button(
-                        "update-dlg-copy",
-                        "Copy address",
-                        ButtonKind::Primary,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                UpdateController::releases_page().to_string(),
-                            ));
-                        }),
-                    ));
+                        ));
+                    }
                 }
                 f = f.child(later);
-                if phase == Phase::Idle {
+                if phase == Phase::Idle && version.is_some() {
                     f = f.child(
                         button(
                             "update-dlg-skip",

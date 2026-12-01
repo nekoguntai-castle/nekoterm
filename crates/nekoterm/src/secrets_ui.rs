@@ -778,11 +778,13 @@ enum Mode {
 
 /// What a reveal decrypted. The items are in a lease (`nekoterm_store::lease`, invariant 1): a
 /// lock wipes them at once and they are unreadable once the lock generation they were decrypted
-/// under has passed, so a value that arrives after a lock is never shown.
+/// under has passed, so a value that arrives after a lock is never shown. Owns the auto-hide
+/// timer so dropping or replacing `revealed` always cancels the timer.
 struct Revealed {
     owner: String,
     items: std::sync::Arc<nekoterm_store::lease::Leased<Vec<(&'static str, SecretString)>>>,
     shown: bool,
+    _hide_task: gpui::Task<()>,
 }
 
 const ROW_H: f32 = 34.0;
@@ -805,7 +807,19 @@ pub struct SecretsManagerDialog {
     rows: Vec<SecretRow>,
     mode: Mode,
     status: Option<(bool, String)>,
-    busy: bool,
+    /// The generation token of the active background change/reveal operation, if any.
+    busy_op: Option<u64>,
+    /// True while a background `change_master_password` call is still running, preventing a second
+    /// concurrent re-encryption even if the panel was dismissed.
+    change_in_flight: bool,
+    /// Numbers background `refresh` / `retry_keychain` scans so stale scans are discarded.
+    refresh_checks: crate::bg_image::Latest,
+    /// Numbers foreground modal operations (change, reveal, cancel, lock) so stale completions
+    /// cannot mutate a different mode or display a cancelled reveal.
+    op_checks: crate::bg_image::Latest,
+    /// Numbers row deletion operations separately from `op_checks` so deleting a row does not
+    /// invalidate an in-flight change-password or reveal operation.
+    delete_checks: crate::bg_image::Latest,
     /// The last scan failed because the system keychain did not answer: offer "Try again".
     keychain_silent: bool,
     /// Automatic choice not made yet and the keychain is silent: the built-in vault is in use for
@@ -814,7 +828,6 @@ pub struct SecretsManagerDialog {
     revealed: Option<Revealed>,
     /// Keychain backend: the user has acknowledged that the OS session is the only protection.
     reveal_confirmed: bool,
-    hide_task: Option<gpui::Task<()>>,
     reveal_pw: Entity<TextField>,
     old_pw: Entity<TextField>,
     new_pw: Entity<TextField>,
@@ -850,12 +863,15 @@ impl SecretsManagerDialog {
             rows: Vec::new(),
             mode: Mode::Main,
             status: None,
-            busy: false,
+            busy_op: None,
+            change_in_flight: false,
+            refresh_checks: Default::default(),
+            op_checks: Default::default(),
+            delete_checks: Default::default(),
             keychain_silent: false,
             auto_silent: false,
             revealed: None,
             reveal_confirmed: false,
-            hide_task: None,
             reveal_pw,
             old_pw,
             new_pw,
@@ -866,6 +882,32 @@ impl SecretsManagerDialog {
         };
         d.refresh(cx);
         d
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy_op
+            .is_some_and(|tok| self.op_checks.is_current(tok))
+    }
+
+    fn clear_password_fields(&mut self, cx: &mut Context<Self>) {
+        for f in [
+            &self.reveal_pw,
+            &self.old_pw,
+            &self.new_pw,
+            &self.confirm_pw,
+        ] {
+            f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        }
+    }
+
+    /// Return explicitly to the main list without ever closing the dialog.
+    fn return_to_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::Main;
+        self.busy_op = None;
+        self.status = None;
+        self.clear_password_fields(cx);
+        self.focus.focus(window);
+        cx.notify();
     }
 
     /// The explicit "try again" after the system keychain did not answer. It closes the circuit
@@ -879,6 +921,7 @@ impl SecretsManagerDialog {
         let Ok(svc) = services_or_error(cx) else {
             return;
         };
+        let refresh_tok = self.refresh_checks.next();
         svc.forget_secret_store();
         self.scan = Scan::Loading;
         self.keychain_silent = false;
@@ -889,16 +932,21 @@ impl SecretsManagerDialog {
                 nekoterm_store::keychain::Keychain::retry_probe()
                     .map_err(|e| (describe_store_error_for(&svc, &e), e))
             },
-            |this, r, cx| match r {
-                Ok(()) => {
-                    // It answers again: the next failure is worth telling the user about again.
-                    crate::connect::flow::reset_keychain_note();
-                    this.refresh(cx)
+            move |this, r, cx| {
+                if !this.refresh_checks.is_current(refresh_tok) {
+                    return;
                 }
-                Err((msg, e)) => {
-                    this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
-                    this.scan = Scan::Failed(msg);
-                    cx.notify();
+                match r {
+                    Ok(()) => {
+                        // It answers again: the next failure is worth telling the user about again.
+                        crate::connect::flow::reset_keychain_note();
+                        this.refresh(cx)
+                    }
+                    Err((msg, e)) => {
+                        this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
+                        this.scan = Scan::Failed(msg);
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -907,6 +955,7 @@ impl SecretsManagerDialog {
 
     /// Probe the backend and rescan the saved secrets, in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let refresh_tok = self.refresh_checks.next();
         self.keychain_silent = false;
         self.auto_silent = false;
         let svc = match services_or_error(cx) {
@@ -916,6 +965,7 @@ impl SecretsManagerDialog {
                 return;
             }
         };
+        let lock_tok = svc.store().lock_token();
         self.scan = Scan::Loading;
         bg(
             cx,
@@ -968,19 +1018,34 @@ impl SecretsManagerDialog {
                     (e, msg)
                 })
             },
-            |this, r, cx| {
+            move |this, r, cx| {
+                if !this.refresh_checks.is_current(refresh_tok) {
+                    return;
+                }
                 match r {
-                    Ok((info, rows, auto_silent)) => {
+                    Ok((mut info, rows, auto_silent)) => {
                         this.auto_silent = auto_silent;
-                        this.info = Some(info);
-                        match rows {
-                            Some(rows) => {
-                                this.rows = rows;
-                                this.scan = Scan::Done;
-                            }
-                            None => {
-                                this.rows.clear();
-                                this.scan = Scan::NeedUnlock;
+                        if info.backend == BackendKind::Vault
+                            && rows.is_some()
+                            && !lock_tok.is_current()
+                        {
+                            // The vault locked while the scan was running: never display the
+                            // stale unlocked list.
+                            info.unlocked = false;
+                            this.info = Some(info);
+                            this.rows.clear();
+                            this.scan = Scan::NeedUnlock;
+                        } else {
+                            this.info = Some(info);
+                            match rows {
+                                Some(rows) => {
+                                    this.rows = rows;
+                                    this.scan = Scan::Done;
+                                }
+                                None => {
+                                    this.rows.clear();
+                                    this.scan = Scan::NeedUnlock;
+                                }
                             }
                         }
                     }
@@ -999,18 +1064,8 @@ impl SecretsManagerDialog {
         match self.mode {
             Mode::Main => cx.emit(AppRequest::CloseDialog),
             _ => {
-                self.mode = Mode::Main;
-                self.status = None;
-                for f in [
-                    &self.reveal_pw,
-                    &self.old_pw,
-                    &self.new_pw,
-                    &self.confirm_pw,
-                ] {
-                    f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
-                }
-                self.focus.focus(window);
-                cx.notify();
+                self.op_checks.next();
+                self.return_to_main(window, cx);
             }
         }
     }
@@ -1019,7 +1074,13 @@ impl SecretsManagerDialog {
         if let Ok(svc) = services_or_error(cx) {
             svc.store().vault().lock();
         }
+        self.op_checks.next();
+        self.delete_checks.next();
+        self.busy_op = None;
         self.drop_revealed();
+        self.mode = Mode::Main;
+        self.status = None;
+        self.clear_password_fields(cx);
         cx.emit(AppRequest::VaultLocked);
         cx.emit(AppRequest::Toast(
             ToastLevel::Info,
@@ -1030,24 +1091,19 @@ impl SecretsManagerDialog {
 
     fn drop_revealed(&mut self) {
         self.revealed = None;
-        self.hide_task = None;
         self.reveal_confirmed = false;
     }
 
     /// The vault was locked (from anywhere): nothing decrypted stays on this dialog, and no
     /// half-entered master password or reveal step survives.
     pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.op_checks.next();
+        self.delete_checks.next();
+        self.busy_op = None;
         self.drop_revealed();
         self.mode = Mode::Main;
         self.status = None;
-        for f in [
-            &self.reveal_pw,
-            &self.old_pw,
-            &self.new_pw,
-            &self.confirm_pw,
-        ] {
-            f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
-        }
+        self.clear_password_fields(cx);
         self.refresh(cx);
     }
 
@@ -1063,6 +1119,13 @@ impl SecretsManagerDialog {
     }
 
     fn start_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change_in_flight {
+            return;
+        }
+        self.op_checks.next();
+        self.busy_op = None;
+        self.drop_revealed();
+        self.clear_password_fields(cx);
         self.mode = Mode::ChangePassword;
         self.status = None;
         self.old_pw.update(cx, |f, _| f.focus(window));
@@ -1070,7 +1133,7 @@ impl SecretsManagerDialog {
     }
 
     fn do_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, Mode::ChangePassword) || self.busy {
+        if !matches!(self.mode, Mode::ChangePassword) || self.is_busy() || self.change_in_flight {
             return;
         }
         let Ok(svc) = services_or_error(cx) else {
@@ -1084,7 +1147,9 @@ impl SecretsManagerDialog {
         } else if let Some(e) = master_password_error(&new, &conf) {
             self.status = Some((false, e));
         } else {
-            self.busy = true;
+            let op_tok = self.op_checks.next();
+            self.busy_op = Some(op_tok);
+            self.change_in_flight = true;
             self.status = Some((true, "Working... (re-encrypting saved passwords)".into()));
             // The lock generation at the start: a lock that lands while the passwords are being
             // re-encrypted stands (the store keeps the vault locked), and the dialog says so.
@@ -1094,12 +1159,18 @@ impl SecretsManagerDialog {
                 cx,
                 move || svc.store().vault().change_master_password(&old, &new),
                 move |this, r, window, cx| {
-                    this.busy = false;
+                    this.change_in_flight = false;
+                    if this.busy_op == Some(op_tok) {
+                        this.busy_op = None;
+                    }
+                    let same_op = this.op_checks.is_current(op_tok);
                     match r {
                         Ok(()) if !token.is_current() => {
                             // The data is under the new password but the vault was locked meanwhile.
                             cx.emit(AppRequest::Toast(ToastLevel::Info, "Master password changed. The vault was locked in the meantime: unlock it with the new password.".into()));
-                            this.back(window, cx);
+                            if same_op {
+                                this.return_to_main(window, cx);
+                            }
                             this.refresh(cx);
                         }
                         Ok(()) => {
@@ -1107,14 +1178,22 @@ impl SecretsManagerDialog {
                                 ToastLevel::Success,
                                 "Master password changed.".into(),
                             ));
-                            this.back(window, cx);
+                            if same_op {
+                                this.return_to_main(window, cx);
+                            }
                             this.refresh(cx);
                         }
                         Err(StoreError::WrongPassword) => {
-                            this.status =
-                                Some((false, "The current master password is wrong.".into()))
+                            if same_op {
+                                this.status =
+                                    Some((false, "The current master password is wrong.".into()));
+                            }
                         }
-                        Err(e) => this.status = Some((false, describe_store_error(&e))),
+                        Err(e) => {
+                            if same_op {
+                                this.status = Some((false, describe_store_error(&e)));
+                            }
+                        }
                     }
                     cx.notify();
                 },
@@ -1124,8 +1203,10 @@ impl SecretsManagerDialog {
     }
 
     fn start_reveal(&mut self, owner: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.revealed = None;
-        self.reveal_confirmed = false;
+        self.op_checks.next();
+        self.busy_op = None;
+        self.drop_revealed();
+        self.clear_password_fields(cx);
         self.status = None;
         self.mode = Mode::Reveal { owner };
         if self.info.is_some_and(|i| i.backend == BackendKind::Vault) {
@@ -1138,7 +1219,7 @@ impl SecretsManagerDialog {
         let Mode::Reveal { owner } = &self.mode else {
             return;
         };
-        if self.busy {
+        if self.is_busy() {
             return;
         }
         let owner = owner.clone();
@@ -1172,7 +1253,8 @@ impl SecretsManagerDialog {
         }
         self.reveal_pw
             .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
-        self.busy = true;
+        let op_tok = self.op_checks.next();
+        self.busy_op = Some(op_tok);
         self.status = Some((true, "Checking...".into()));
         // Taken before anything is decrypted. The master password is only *checked* (never used to
         // unlock): a vault that was locked meanwhile stays locked and nothing is revealed.
@@ -1195,7 +1277,13 @@ impl SecretsManagerDialog {
                 Ok(out)
             },
             move |this, r, window, cx| {
-                this.busy = false;
+                if this.busy_op == Some(op_tok) {
+                    this.busy_op = None;
+                }
+                if !this.op_checks.is_current(op_tok) {
+                    cx.notify();
+                    return;
+                }
                 let Some(svc) = services(cx) else { return };
                 match r {
                     Ok(_) if !tk.is_current() => {
@@ -1209,21 +1297,24 @@ impl SecretsManagerDialog {
                         this.mode = Mode::Main;
                         this.status = Some((true, format!("Shown for {REVEAL_SECS} seconds.")));
                         let items = svc.store().lease(token, items);
-                        this.revealed = Some(Revealed {
-                            owner,
-                            items,
-                            shown: false,
-                        });
-                        this.hide_task = Some(cx.spawn_in(window, async move |this, cx| {
+                        let hide_task = cx.spawn_in(window, async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_secs(REVEAL_SECS))
                                 .await;
                             let _ = this.update(cx, |d, cx| {
                                 d.revealed = None;
-                                d.status = None;
+                                if d.op_checks.is_current(op_tok) {
+                                    d.status = None;
+                                }
                                 cx.notify();
                             });
-                        }));
+                        });
+                        this.revealed = Some(Revealed {
+                            owner,
+                            items,
+                            shown: false,
+                            _hide_task: hide_task,
+                        });
                     }
                     Err(StoreError::WrongPassword) => {
                         this.status =
@@ -1265,8 +1356,16 @@ impl SecretsManagerDialog {
         let Ok(svc) = services_or_error(cx) else {
             return;
         };
+        let del_tok = self.delete_checks.next();
         if self.revealed.as_ref().is_some_and(|r| r.owner == row.owner) {
             self.revealed = None;
+        }
+        if matches!(&self.mode, Mode::Reveal { owner } if owner == &row.owner) {
+            self.op_checks.next();
+            self.busy_op = None;
+            self.mode = Mode::Main;
+            self.status = None;
+            self.clear_password_fields(cx);
         }
         bg(
             cx,
@@ -1277,7 +1376,7 @@ impl SecretsManagerDialog {
                 }
                 Ok(())
             },
-            |this, r, cx| {
+            move |this, r, cx| {
                 match r {
                     Ok(()) => {
                         cx.emit(AppRequest::Toast(
@@ -1286,7 +1385,11 @@ impl SecretsManagerDialog {
                         ));
                         this.refresh(cx);
                     }
-                    Err(e) => this.status = Some((false, describe_store_error(&e))),
+                    Err(e) => {
+                        if this.delete_checks.is_current(del_tok) {
+                            this.status = Some((false, describe_store_error(&e)));
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -1456,7 +1559,7 @@ impl Render for SecretsManagerDialog {
                     "change",
                     "Change master password...",
                     ButtonKind::Secondary,
-                    matches!(self.mode, Mode::Main),
+                    matches!(self.mode, Mode::Main) && !self.change_in_flight,
                     &p,
                     cx.listener(|this, _e, window, cx| this.start_change(window, cx)),
                 ));
@@ -1502,7 +1605,7 @@ impl Render for SecretsManagerDialog {
                                 "chg-cancel",
                                 "Cancel",
                                 ButtonKind::Secondary,
-                                !self.busy,
+                                !self.is_busy(),
                                 &p,
                                 cx.listener(|this, _e, window, cx| this.back(window, cx)),
                             ))
@@ -1510,7 +1613,7 @@ impl Render for SecretsManagerDialog {
                                 "chg-go",
                                 "Change",
                                 ButtonKind::Primary,
-                                !self.busy,
+                                !self.is_busy(),
                                 &p,
                                 cx.listener(|this, _e, window, cx| this.do_change(window, cx)),
                             )),
@@ -1548,7 +1651,7 @@ impl Render for SecretsManagerDialog {
                             "rev-cancel",
                             "Cancel",
                             ButtonKind::Secondary,
-                            !self.busy,
+                            !self.is_busy(),
                             &p,
                             cx.listener(|this, _e, window, cx| this.back(window, cx)),
                         ))
@@ -1560,7 +1663,7 @@ impl Render for SecretsManagerDialog {
                                 "Reveal"
                             },
                             ButtonKind::Primary,
-                            !self.busy,
+                            !self.is_busy(),
                             &p,
                             cx.listener(|this, _e, window, cx| this.do_reveal(window, cx)),
                         )),
