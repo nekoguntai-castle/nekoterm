@@ -1101,6 +1101,24 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["dim", "unfocused", "inactive", "pane", "split", "fade"]),
     row(
+        "ui.terminal_graphics",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Show inline terminal images",
+        "Render inline graphics sent via Kitty, iTerm2 (OSC 1337), or Sixel protocols. Absent means on",
+    )
+    .keywords(&["images", "graphics", "kitty", "sixel", "iterm2", "inline"]),
+    row(
+        "ui.sticky_prompt",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Show sticky prompt header",
+        "Pin a compact bar at the top of the terminal showing the running or scrolled command when its prompt scrolls out of view. Absent means on",
+    )
+    .keywords(&["sticky", "prompt", "command", "block", "header", "osc 133"]),
+    row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),

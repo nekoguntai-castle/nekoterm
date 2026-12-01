@@ -71,6 +71,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
+        | Action::ToggleAsciinemaRecord
+        | Action::ExportAsciinema
         | Action::RunQuickCommand { .. }
         | Action::SendText { .. } => Group::Terminal,
         Action::QuickConnect

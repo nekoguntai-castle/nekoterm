@@ -12,6 +12,22 @@ use nekoterm_store::theme::DEFAULT_DARK_ID;
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 72.0;
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+pub const TERMINAL_GRAPHICS_KEY: &str = "ui.terminal_graphics";
+pub const STICKY_PROMPT_KEY: &str = "ui.sticky_prompt";
+
+pub fn terminal_graphics(s: &AppSettings) -> bool {
+    s.extra
+        .get(TERMINAL_GRAPHICS_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn sticky_prompt(s: &AppSettings) -> bool {
+    s.extra
+        .get(STICKY_PROMPT_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
 
 /// The font for a family name from settings: the stored default `monospace` (or a family that
 /// is not installed) means "the best installed monospace font", anything else is used as is.
@@ -108,6 +124,8 @@ pub fn term_settings(
         cursor_blink: r.cursor_blink,
         copy_on_select: r.copy_on_select,
         right_click: crate::term_menu::chosen(s),
+        terminal_graphics: terminal_graphics(s),
+        sticky_prompt: sticky_prompt(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,

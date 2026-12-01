@@ -21,6 +21,7 @@ pub mod ssh;
 pub mod stream;
 #[cfg(feature = "telnet")]
 pub mod telnet;
+pub mod terminal;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod utf8;

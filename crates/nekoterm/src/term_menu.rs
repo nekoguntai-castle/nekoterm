@@ -78,6 +78,8 @@ pub struct MenuRequest {
     pub selection: Option<String>,
     /// A web link: the selection when it is one, else the one under the cursor.
     pub url: Option<String>,
+    /// Prompt line of the finished command block under the right-click, if any.
+    pub block_prompt_line: Option<nekoterm_core::shell_integration::marks::LineId>,
 }
 
 /// What the menu is built from.
@@ -96,6 +98,10 @@ pub struct MenuState {
     pub zoomed: bool,
     /// The pane is currently floating above the tiled layout.
     pub floating: bool,
+    /// Right-clicked inside a finished command block (offers Select/Copy command output).
+    pub has_block: bool,
+    /// Asciinema `.cast` recording is active in this pane.
+    pub recording: bool,
     /// The chords shown next to the pane entries (the user's own bindings).
     pub keys: PaneKeys,
 }
@@ -130,8 +136,12 @@ pub enum Cmd {
     ClosePane,
     OpenFiles,
     CopyLastOutput,
+    SelectCommandOutput,
+    CopyCommandOutput,
     PreviousPrompt,
     NextPrompt,
+    ToggleAsciinemaRecord,
+    ExportAsciinema,
 }
 
 const IDS: &[(&str, Cmd)] = &[
@@ -149,8 +159,12 @@ const IDS: &[(&str, Cmd)] = &[
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
     ("copy_last_output", Cmd::CopyLastOutput),
+    ("select_command_output", Cmd::SelectCommandOutput),
+    ("copy_command_output", Cmd::CopyCommandOutput),
     ("previous_prompt", Cmd::PreviousPrompt),
     ("next_prompt", Cmd::NextPrompt),
+    ("toggle_asciinema_record", Cmd::ToggleAsciinemaRecord),
+    ("export_asciinema", Cmd::ExportAsciinema),
 ];
 
 pub fn cmd_of(id: &str) -> Option<Cmd> {
@@ -226,6 +240,10 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
         }
+        if st.has_block {
+            v.push(MenuItem::new("select_command_output", "Select command output").separator());
+            v.push(MenuItem::new("copy_command_output", "Copy command output"));
+        }
         // The shell-integration commands: they say so when the shell sends no prompt marks.
         for (id, label, key) in [
             (
@@ -250,6 +268,16 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             }
             v.push(item);
         }
+        let rec_label = if st.recording {
+            "Stop recording (.cast)"
+        } else {
+            "Record terminal (.cast)"
+        };
+        v.push(MenuItem::new("toggle_asciinema_record", rec_label).separator());
+        v.push(MenuItem::new(
+            "export_asciinema",
+            "Export recording (.cast)...",
+        ));
         let (label, key) = if several {
             ("Close pane", &st.keys.close_pane)
         } else {
@@ -488,6 +516,8 @@ mod tests {
             panes: 1,
             zoomed: false,
             floating: false,
+            has_block: false,
+            recording: false,
             keys: PaneKeys::default(),
         }
     }
@@ -570,6 +600,8 @@ mod tests {
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
+                "toggle_asciinema_record",
+                "export_asciinema",
                 "close_pane"
             ]
         );
@@ -586,8 +618,19 @@ mod tests {
                 "copy_last_output",
                 "previous_prompt",
                 "next_prompt",
+                "toggle_asciinema_record",
+                "export_asciinema",
                 "close_pane"
             ]
+        );
+        let mut with_block = st(None, None, false);
+        with_block.has_block = true;
+        with_block.recording = true;
+        assert!(ids(&with_block).contains(&"select_command_output".to_string()));
+        assert!(ids(&with_block).contains(&"copy_command_output".to_string()));
+        assert_eq!(
+            entry(&with_block, "toggle_asciinema_record").map(|i| i.label),
+            Some("Stop recording (.cast)".into())
         );
     }
 
@@ -693,6 +736,7 @@ mod tests {
             st(None, None, false),
             MenuState {
                 panes: 2,
+                has_block: true,
                 ..st(None, None, false)
             },
         ];

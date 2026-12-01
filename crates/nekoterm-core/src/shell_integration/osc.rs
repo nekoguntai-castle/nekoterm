@@ -163,7 +163,8 @@ fn could_be_ours(buf: &[u8]) -> bool {
     })
 }
 
-fn parse(text: &[u8], local_host: &str) -> Option<ShellEvent> {
+/// Parse a collected shell-integration OSC payload (`7;...`, `9;9;...`, or `133;...`).
+pub(crate) fn parse(text: &[u8], local_host: &str) -> Option<ShellEvent> {
     if let Some(rest) = text.strip_prefix(b"7;") {
         return parse_osc7(rest, local_host).map(ShellEvent::Cwd);
     }

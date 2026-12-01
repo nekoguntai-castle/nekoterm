@@ -1347,6 +1347,9 @@ impl SshView {
         if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
             self.kept = Some(old);
         }
+        if let Some(old_term) = &self.term {
+            old_term.update(cx, |v, _| v.drop_gpu_images(window));
+        }
         self.term = None;
         self._term_sub = None;
         self._watch = None;

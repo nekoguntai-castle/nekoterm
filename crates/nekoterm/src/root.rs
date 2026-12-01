@@ -2782,15 +2782,37 @@ impl Root {
                 cx,
             )
             .then_some(id);
-        self.mark_private(placed, private)
+        self.mark_private(placed, private, cx)
     }
 
-    /// Record on a pane that was just placed that it is a private quick connect (the tab marker).
-    fn mark_private(&mut self, pane: Option<PaneId>, private: bool) -> Option<PaneId> {
+    /// Record on a pane that was just placed that it is a private quick connect (the tab marker),
+    /// and stop/discard any active `.cast` recording in that tab.
+    fn mark_private(
+        &mut self,
+        pane: Option<PaneId>,
+        private: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         if let (Some(id), true) = (pane, private)
             && let Some(p) = self.ws.pane_mut(id)
         {
             p.private = true;
+            let tab_panes: Vec<PaneId> = self
+                .ws
+                .tab_index_of(id)
+                .and_then(|ti| self.ws.tabs.get(ti))
+                .map(|t| t.layout.leaves())
+                .unwrap_or_else(|| vec![id]);
+            for pid in tab_panes {
+                if let Some(ps) = self.ws.pane(pid)
+                    && let Some(term_view) = ps.view.terminal(cx)
+                    && term_view.read(cx).is_casting()
+                {
+                    term_view.update(cx, |v, _| {
+                        let _ = v.discard_asciinema();
+                    });
+                }
+            }
         }
         pane
     }
@@ -2888,7 +2910,7 @@ impl Root {
                 cx,
             )
             .then_some(id);
-        self.mark_private(placed, private)
+        self.mark_private(placed, private, cx)
     }
 
     /// Run `f` on the active pane when it is a telnet or serial session (the palette's bar actions).
@@ -3020,6 +3042,151 @@ impl Root {
                     format!("Could not open {}", dir.display()),
                     cx,
                 ),
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_asciinema_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        if self.pane_is_private(id) {
+            if let Some(view) = ps.view.terminal(cx)
+                && view.read(cx).is_casting()
+            {
+                view.update(cx, |v, _| {
+                    let _ = v.discard_asciinema();
+                });
+                self.apply_sizes(window, cx);
+                cx.notify();
+            }
+            self.toast(
+                ToastLevel::Info,
+                "Terminal recording is disabled in Private tabs.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(view) = ps.view.terminal(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no terminal session to record yet.".into(),
+                cx,
+            );
+            return;
+        };
+        let title = ps.title.clone();
+        if view.read(cx).is_casting() {
+            let bytes = view.update(cx, |v, _| v.stop_asciinema());
+            self.apply_sizes(window, cx);
+            cx.notify();
+            if let Some(bytes) = bytes {
+                self.save_asciinema_bytes(bytes, cx);
+            }
+        } else {
+            if !view.read(cx).session_live() {
+                self.toast(
+                    ToastLevel::Info,
+                    "This session has ended, so there is nothing to record.".into(),
+                    cx,
+                );
+                return;
+            }
+            view.update(cx, |v, _| v.start_asciinema(Some(&title)));
+            self.apply_sizes(window, cx);
+            cx.notify();
+            self.toast(
+                ToastLevel::Info,
+                "Recording terminal (.cast). Run \"Record terminal (.cast)\" again to stop and save."
+                    .into(),
+                cx,
+            );
+        }
+    }
+
+    fn export_asciinema(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        if self.pane_is_private(id) {
+            self.toast(
+                ToastLevel::Info,
+                "Exporting a recording is disabled in Private tabs.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(view) = ps.view.terminal(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no terminal text to export yet.".into(),
+                cx,
+            );
+            return;
+        };
+        let title = ps.title.clone();
+        let Some(bytes) = view.read(cx).export_asciinema_snapshot(Some(&title)) else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no terminal text to export yet.".into(),
+                cx,
+            );
+            return;
+        };
+        self.save_asciinema_bytes(bytes, cx);
+    }
+
+    fn save_asciinema_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let dir = nekoterm_store::default_export_dir();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let (y, m, d) = crate::import_export::civil_from_unix(now_secs);
+        let suggested = format!("nekoterm-recording-{y:04}{m:02}{d:02}.cast");
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let picked = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.toast(
+                            ToastLevel::Error,
+                            format!("Could not open save dialog: {e}"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let write_path = picked.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    nekoterm_core::terminal::asciinema::write_cast_atomic(&write_path, &bytes)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    let name = picked
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "recording.cast".into());
+                    this.toast(
+                        ToastLevel::Success,
+                        format!("Saved recording to {name}"),
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    this.toast(
+                        ToastLevel::Error,
+                        format!("Could not save recording: {e}"),
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -3871,6 +4038,9 @@ impl Root {
     /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(term_view) = view.terminal(cx) {
+            term_view.update(cx, |v, _| v.drop_gpu_images(window));
+        }
         if let Some(f) = view.files(cx) {
             // Its conflict question dies with it: the dialog must not stay behind with no owner.
             if let Some(eid) = f.read(cx).open_dialog_entity() {
@@ -5417,6 +5587,8 @@ impl Root {
             Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::ToggleLogging => self.toggle_logging(cx),
             Action::OpenLogFolder => self.open_log_folder(cx),
+            Action::ToggleAsciinemaRecord => self.toggle_asciinema_record(window, cx),
+            Action::ExportAsciinema => self.export_asciinema(window, cx),
             Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
             Action::SerialToggleRts => self.with_stream(cx, |v, cx| v.toggle_rts(cx)),
             Action::SerialSendBreak => self.with_stream(cx, |v, cx| v.send_break(cx)),
@@ -7896,7 +8068,11 @@ impl Root {
             } else {
                 None
             };
-            let header = if several {
+            let casting = ps
+                .view
+                .terminal(cx)
+                .is_some_and(|v| v.read(cx).is_casting());
+            let header = if several || casting {
                 crate::ui::mark_bar::PANE_HEADER_HEIGHT
             } else {
                 0.0
@@ -7948,8 +8124,9 @@ impl Root {
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
-            // In a multi-pane tab every pane gets a draggable header with its mark chip (if any),
-            // title, and Float/Close actions (`pane_header` reserves its height in `apply_sizes`).
+            // In a multi-pane tab (or when recording a .cast) every pane gets a header with its
+            // mark chip / CAST badge, title, and Float/Close actions (`pane_header` reserves its
+            // height in `apply_sizes`).
             if header > 0.0 {
                 let drag_title = ps.title.clone();
                 let (t_float, t_close) = (this.clone(), this.clone());
@@ -7990,6 +8167,13 @@ impl Root {
                     );
                 if let Some(chip) = chip {
                     hdr = hdr.child(chip);
+                }
+                if casting {
+                    hdr = hdr.child(crate::ui::widgets::badge(
+                        "\u{25cf} CAST",
+                        p.danger,
+                        p.accent_text,
+                    ));
                 }
                 hdr = hdr
                     .child(
@@ -8753,17 +8937,25 @@ impl Root {
 
 impl Root {
     /// The height of the strip above `pane` that holds its header (drag handle, mark chip, actions):
-    /// floating panes always have one (unless zoomed), multi-pane tabs reserve one for every pane,
-    /// and a single tiled pane or zoomed pane reserves none.
-    fn pane_header(&self, pane: PaneId, _cx: &gpui::App) -> f32 {
+    /// floating panes always have one (unless zoomed), casting panes always have one, multi-pane
+    /// tabs reserve one for every pane, and a single non-casting tiled pane or zoomed pane reserves none.
+    fn pane_header(&self, pane: PaneId, cx: &gpui::App) -> f32 {
         let Some(tab) = self.ws.tab_index_of(pane).and_then(|i| self.ws.tabs.get(i)) else {
             return 0.0;
         };
+        let casting = self
+            .ws
+            .pane(pane)
+            .and_then(|p| p.view.terminal(cx))
+            .is_some_and(|v| v.read(cx).is_casting());
+        if tab.is_floating(pane) && tab.zoomed != Some(pane) {
+            return crate::ui::floating::FLOATING_HEADER_HEIGHT;
+        }
+        if casting {
+            return crate::ui::mark_bar::PANE_HEADER_HEIGHT;
+        }
         if tab.zoomed == Some(pane) {
             return 0.0;
-        }
-        if tab.is_floating(pane) {
-            return crate::ui::floating::FLOATING_HEADER_HEIGHT;
         }
         if tab.pane_count() > 1 {
             return crate::ui::mark_bar::PANE_HEADER_HEIGHT;
@@ -8911,21 +9103,30 @@ impl Render for Root {
                             )
                         }),
                     modified: false,
-                    // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
+                    // The active pane's badge, else any pane's: a tab with a pane being logged or cast shows it.
                     kind_icon: self
                         .ws
                         .pane(t.active)
                         .and_then(|p| p.view.terminal(cx))
-                        .and_then(|v| v.read(cx).log_status().badge())
+                        .and_then(|v| {
+                            let vr = v.read(cx);
+                            vr.log_status()
+                                .badge()
+                                .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
+                        })
                         .or_else(|| {
                             t.find_pane(|id| {
                                 if id == t.active {
                                     return None;
                                 }
-                                self.ws
-                                    .pane(id)
-                                    .and_then(|p| p.view.terminal(cx))
-                                    .and_then(|v| v.read(cx).log_status().badge())
+                                self.ws.pane(id).and_then(|p| p.view.terminal(cx)).and_then(
+                                    |v| {
+                                        let vr = v.read(cx);
+                                        vr.log_status()
+                                            .badge()
+                                            .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
+                                    },
+                                )
                             })
                         }),
                     zoomed: t.zoom_indicator().is_some(),
