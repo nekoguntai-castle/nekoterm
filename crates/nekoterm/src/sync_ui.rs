@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 
 pub const SYNC_PATH_KEY: &str = "ui.sync_path";
 pub const SYNC_AUTO_CHECK_KEY: &str = "ui.sync_auto_check";
+pub const SYNC_AUTO_SYNC_KEY: &str = "ui.sync_auto_sync";
 const MIN_NEW_PASSPHRASE_CHARS: usize = 8;
 
 pub fn sync_path_of(s: &AppSettings) -> String {
@@ -55,6 +56,13 @@ pub fn sync_path_of(s: &AppSettings) -> String {
 pub fn sync_auto_check_of(s: &AppSettings) -> bool {
     s.extra
         .get(SYNC_AUTO_CHECK_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn sync_auto_sync_of(s: &AppSettings) -> bool {
+    s.extra
+        .get(SYNC_AUTO_SYNC_KEY)
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
 }
@@ -228,6 +236,10 @@ pub enum TargetKind {
     Invalid(String),
 }
 
+pub(crate) fn can_close_dialog(stage: &SyncStage) -> bool {
+    !matches!(stage, SyncStage::Applying)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyncStage {
     Passphrase,
@@ -260,6 +272,7 @@ pub struct SyncDialog {
     temporary: bool,
     include_secrets: bool,
     remember_passphrase: bool,
+    auto_sync: bool,
     remembered_loaded: bool,
     pass_from_remembered: bool,
     target: TargetKind,
@@ -298,7 +311,9 @@ impl Drop for SyncDialog {
 impl SyncDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let temporary = is_sync_disabled(cx);
-        let init_path = sync_path_of(&crate::app::settings(cx));
+        let init_settings = crate::app::settings(cx);
+        let init_path = sync_path_of(&init_settings);
+        let init_auto_sync = sync_auto_sync_of(&init_settings);
         let path_field = cx.new(|cx| {
             let mut f = TextField::new("sync-path", cx)
                 .placeholder("Path to .nekosync file (OneDrive, iCloud, Dropbox, Syncthing, Git)")
@@ -378,6 +393,7 @@ impl SyncDialog {
             temporary,
             include_secrets: false,
             remember_passphrase: false,
+            auto_sync: init_auto_sync,
             remembered_loaded: false,
             pass_from_remembered: false,
             target: TargetKind::Empty,
@@ -503,6 +519,9 @@ impl SyncDialog {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        if !can_close_dialog(&self.stage) {
+            return;
+        }
         self.op_gen = self.op_gen.wrapping_add(1);
         self.pending_check = false;
         self.clear_passphrases(cx);
@@ -749,7 +768,7 @@ impl SyncDialog {
         self.stage = SyncStage::Preview;
     }
 
-    fn start_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_apply(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.stage, SyncStage::Preview) {
             return;
         }
@@ -786,49 +805,62 @@ impl SyncDialog {
         let op_gen = self.op_gen;
         self.stage = SyncStage::Applying;
         self.error = None;
+        crate::window_hub::on_manual_sync_started(cx);
         let remember = self.remember_passphrase;
         let path_str = plan.sync_path.to_string_lossy().to_string();
+        let applied_path = path_str.clone();
 
-        crate::app::bg_in(
-            window,
-            cx,
-            move || {
-                let sec = if plan.include_secrets {
-                    Some(open_secret_store(&svc)?)
-                } else {
-                    open_secret_store(&svc).ok()
-                };
-                let outcome = apply_sync(svc.store(), &plan, &pass, sec.as_deref(), lock_tok)?;
-                // Persist sync_path & prune stale shortcut trust records.
-                let _ = svc.store().update_settings(|st| {
-                    st.extra
-                        .insert(SYNC_PATH_KEY.to_string(), path_str.clone().into());
-                    crate::binding_trust::apply(st, &[]);
-                });
-                // Optionally save or remove remembered sync passphrase in SecretStore.
-                let rem_tok = svc.store().lock_token();
-                if let Some(store) = sec.as_deref()
-                    && store.state().ok() == Some(BackendState::Ready)
-                    && rem_tok.is_current()
-                    && let Ok(pid) = svc.store().profile_id()
-                {
-                    let key = sync_passphrase_key(&pid);
-                    if remember {
-                        let _ = store.set(&key, &SecretString::new(pass.as_str()));
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let sec = if plan.include_secrets {
+                        Some(open_secret_store(&svc)?)
                     } else {
-                        let _ = store.delete(&key);
+                        open_secret_store(&svc).ok()
+                    };
+                    let outcome = apply_sync(svc.store(), &plan, &pass, sec.as_deref(), lock_tok)?;
+                    // Persist sync_path & prune stale shortcut trust records.
+                    let _ = svc.store().update_settings(|st| {
+                        st.extra
+                            .insert(SYNC_PATH_KEY.to_string(), path_str.clone().into());
+                        crate::binding_trust::apply(st, &[]);
+                    });
+                    // Optionally save or remove remembered sync passphrase in SecretStore.
+                    let rem_tok = svc.store().lock_token();
+                    if let Some(store) = sec.as_deref()
+                        && store.state().ok() == Some(BackendState::Ready)
+                        && rem_tok.is_current()
+                        && let Ok(pid) = svc.store().profile_id()
+                    {
+                        let key = sync_passphrase_key(&pid);
+                        if remember {
+                            let _ = store.set(&key, &SecretString::new(pass.as_str()));
+                        } else {
+                            let _ = store.delete(&key);
+                        }
                     }
-                }
-                Ok::<_, SyncError>(outcome)
-            },
-            move |this, res, _w, cx| {
+                    let stamp = inspect_sync_header(Path::new(&path_str))
+                        .ok()
+                        .map(|(_, st)| (st.len, st.modified_ms));
+                    Ok::<_, SyncError>((outcome, stamp))
+                })
+                .await;
+            let _ = cx.update(crate::window_hub::on_manual_sync_finished);
+            let _ = this.update(cx, |this, cx| {
                 if this.op_gen != op_gen {
                     return;
                 }
                 match res {
-                    Ok(outcome) => {
+                    Ok((outcome, stamp)) => {
                         this.clear_passphrases(cx);
+                        crate::window_hub::on_manual_sync_completed(
+                            &applied_path,
+                            outcome.revision,
+                            stamp,
+                            cx,
+                        );
                         cx.emit(AppRequest::BookmarksChanged);
+                        cx.emit(AppRequest::LayoutsChanged);
                         cx.emit(AppRequest::ThemesChanged);
                         cx.emit(AppRequest::Toast(
                             ToastLevel::Success,
@@ -850,8 +882,9 @@ impl SyncDialog {
                     }
                 }
                 cx.notify();
-            },
-        );
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -892,6 +925,39 @@ impl SyncDialog {
         cx.notify();
     }
 
+    fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
+        let next = !self.auto_sync;
+        self.auto_sync = next;
+        cx.notify();
+        let Some(svc) = services(cx) else {
+            return;
+        };
+        let op_gen = self.op_gen;
+        crate::app::bg(
+            cx,
+            move || {
+                svc.store()
+                    .update_settings(|st| {
+                        if next {
+                            st.extra.insert(SYNC_AUTO_SYNC_KEY.to_string(), true.into());
+                        } else {
+                            st.extra.remove(SYNC_AUTO_SYNC_KEY);
+                        }
+                    })
+                    .and_then(|_| svc.store().settings())
+            },
+            move |this, res, cx| {
+                if this.op_gen != op_gen {
+                    return;
+                }
+                if let Ok(settings) = res {
+                    crate::window_hub::update_settings_optimistic(Arc::new(settings), cx);
+                    crate::window_hub::on_sync_auto_settings_changed(cx);
+                }
+            },
+        );
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.stage, SyncStage::Preview)
             && self.plan.as_ref().is_some_and(|p| p.is_dangerous())
@@ -909,7 +975,9 @@ impl SyncDialog {
             return;
         }
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            self.close(cx);
+            if can_close_dialog(&self.stage) {
+                self.close(cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -924,7 +992,7 @@ impl SyncDialog {
 
         col = col
             .child(div().text_color(hsla(p.text_dim)).child(
-                "Sync bookmarks, groups, profiles, themes, quick commands, and portable settings through an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or Git.",
+                "Sync bookmarks, groups, profiles, themes, quick commands, layouts, and portable settings through an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or Git.",
             ));
         if self.temporary {
             col = col.child(message("Sync is disabled in temporary sessions.", p.warn));
@@ -1024,6 +1092,32 @@ impl SyncDialog {
                     cx.notify();
                 }),
             ));
+
+        if !self.path_field.read(cx).text().trim().is_empty() {
+            col = col
+                .child(checkbox(
+                    "sync-auto-sync",
+                    "Automatically sync when files or settings change",
+                    self.auto_sync,
+                    !disabled,
+                    p,
+                    cx.listener(|this, _e, _w, cx| {
+                        if this.temporary {
+                            return;
+                        }
+                        this.toggle_auto_sync(cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .pl(px(22.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(
+                            "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts.",
+                        ),
+                );
+        }
 
         if let Some((err, locked)) = &self.error {
             col = col.child(message(message_text(err), p.danger));
@@ -1495,7 +1589,7 @@ impl Render for SyncDialog {
                     "sync-cancel-preview",
                     "Cancel",
                     ButtonKind::Secondary,
-                    true,
+                    !applying,
                     &p,
                     cx.listener(|this, _e, _w, cx| this.close(cx)),
                 ));
@@ -1585,6 +1679,19 @@ mod tests {
         );
         // Existing files don't use confirm field.
         assert!(validate_passphrase_inputs("/tmp/a.nekosync", false, "pw", "").is_ok());
+    }
+
+    #[test]
+    fn applying_stage_blocks_dialog_cancel() {
+        assert!(can_close_dialog(&SyncStage::Passphrase));
+        assert!(can_close_dialog(&SyncStage::Checking));
+        assert!(can_close_dialog(&SyncStage::Preview));
+        assert!(!can_close_dialog(&SyncStage::Applying));
+        assert!(can_close_dialog(&SyncStage::Failed {
+            message: "err".into(),
+            locked: false,
+            remote_changed: false,
+        }));
     }
 }
 

@@ -577,6 +577,7 @@ impl Store {
             return Err(Error::ReadOnly(theme.id));
         }
         self.with_tx(|tx| insert_theme(tx, &theme, false))?;
+        self.notify_event(&crate::store::StoreEvent::Themes);
         Ok(theme)
     }
 
@@ -598,6 +599,7 @@ impl Store {
         if n == 0 {
             return Err(Error::not_found("theme", &theme.id));
         }
+        self.notify_event(&crate::store::StoreEvent::Themes);
         Ok(())
     }
 
@@ -612,6 +614,7 @@ impl Store {
         if n == 0 {
             return Err(Error::not_found("theme", id));
         }
+        self.notify_event(&crate::store::StoreEvent::Themes);
         Ok(())
     }
 

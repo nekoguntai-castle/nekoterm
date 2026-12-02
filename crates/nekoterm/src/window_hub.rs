@@ -204,6 +204,12 @@ pub struct AppRuntime {
     pub keychain_waiting: bool,
     pub quitting: bool,
     pub startup_custom_titlebar: bool,
+    pub sync_auto: crate::sync_auto::AutoSyncGuard,
+    sync_dialog_windows: HashMap<WindowId, usize>,
+    manual_apply_in_flight: usize,
+    sync_auto_poll_task: Option<Task<()>>,
+    sync_auto_debounce_task: Option<Task<()>>,
+    sync_auto_settle_task: Option<Task<()>>,
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
     _subs: Vec<gpui::Subscription>,
     _tasks: Vec<Task<()>>,
@@ -239,6 +245,12 @@ impl Default for AppRuntime {
             keychain_waiting: false,
             quitting: false,
             startup_custom_titlebar: true,
+            sync_auto: crate::sync_auto::AutoSyncGuard::default(),
+            sync_dialog_windows: HashMap::new(),
+            manual_apply_in_flight: 0,
+            sync_auto_poll_task: None,
+            sync_auto_debounce_task: None,
+            sync_auto_settle_task: None,
             cleanups: Vec::new(),
             _subs: Vec::new(),
             _tasks: Vec::new(),
@@ -263,6 +275,7 @@ pub fn ensure_runtime(cx: &mut App) {
     cx.set_global(ThemesGlobal(rt.themes.clone()));
     cx.set_global(ProfilesGlobal(rt.profiles.clone()));
     cx.set_global(KeymapGlobal(rt.keymap.clone()));
+    cx.set_global(crate::sync_auto::SyncAutoGlobal::default());
     cx.set_global(rt);
 }
 
@@ -484,17 +497,26 @@ pub fn prune_closed_windows(cx: &mut App) {
             .into_iter()
             .filter(|id| !live_ids.contains(id))
             .collect();
+        let mut sync_resumed = false;
         for id in &gone {
             rt.registry.unregister(*id);
             rt.windows.remove(id);
+            if record_sync_dialog_window_gone(&mut rt.sync_dialog_windows, &mut rt.sync_auto, *id) {
+                sync_resumed = true;
+            }
         }
-        gone
+        let sync_resumed = sync_resumed && rt.manual_apply_in_flight == 0;
+        (gone, sync_resumed)
     });
+    let (gone, sync_resumed) = gone;
     for id in &gone {
         crate::ui::tooltip::clear_live_group_for_owner(id.as_u64());
     }
     if !gone.is_empty() {
         reconcile_global_broadcast(cx);
+    }
+    if sync_resumed {
+        sync_auto_reconcile(true, cx);
     }
 }
 
@@ -598,6 +620,18 @@ pub fn toast_active(level: ToastLevel, text: String, cx: &mut App) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| r.toast_public(level, text, cx));
+            }
+        });
+    }
+}
+
+pub fn toast_active_with_action(level: ToastLevel, text: String, action: String, cx: &mut App) {
+    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| {
+                    r.toast_with_action_public(level, text, action, cx)
+                });
             }
         });
     }
@@ -744,6 +778,22 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
                 }
             });
 
+            let (etx, mut erx) = futures::channel::mpsc::unbounded::<nekoterm_store::StoreEvent>();
+            let _events_sub = o.store.subscribe_events(move |ev| {
+                let _ = etx.unbounded_send(ev.clone());
+            });
+            let events_task = cx.spawn(async move |cx| {
+                let _keep_sub = _events_sub;
+                while let Some(ev) = erx.next().await {
+                    if crate::sync_auto::store_event_triggers_sync(&ev) {
+                        let ok = cx.update(on_local_store_changed_for_sync);
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
             let settings = Arc::new(o.settings);
             let themes = Arc::new(o.themes);
             let profiles = Arc::new(o.profiles);
@@ -772,6 +822,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
                 rt._tasks.push(settings_task);
                 rt._tasks.push(profiles_task);
                 rt._tasks.push(lock_task);
+                rt._tasks.push(events_task);
                 rt.update.clone()
             });
 
@@ -779,6 +830,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
             }
             schedule_auto_lock(cx);
+            sync_auto_reconcile(true, cx);
 
             for (_, handle, _) in live_windows(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -847,43 +899,61 @@ fn apply_reloaded(
     let settings = Arc::new(settings);
     let themes = Arc::new(themes);
 
-    let (accepted, changed, keymap, palette, profiles_arc, update_ctl) = cx
-        .update_global::<AppRuntime, _>(|rt, _| {
-            if !crate::profile_events::accept_read(&mut rt.applied_gen, generation) {
-                return (
-                    false,
-                    false,
-                    rt.keymap.clone(),
-                    rt.palette,
-                    rt.profiles.clone(),
-                    rt.update.clone(),
-                );
-            }
-            let profiles_arc = profiles
-                .map(Arc::new)
-                .unwrap_or_else(|| rt.profiles.clone());
-            let changed = full || *settings != *rt.settings || *themes != *rt.themes;
-            if changed {
-                if settings.keybindings != rt.settings.keybindings
-                    || rt.keymap.overrides() != settings.keybindings
-                {
-                    rt.keymap = Keymap::from_overrides(&settings.keybindings);
-                }
-                let cid = crate::appearance::chrome_theme_id(&settings);
-                rt.palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
-                rt.settings = settings.clone();
-                rt.themes = themes.clone();
-            }
-            rt.profiles = profiles_arc.clone();
-            (
-                true,
-                changed,
+    let (
+        accepted,
+        changed,
+        keymap,
+        palette,
+        profiles_arc,
+        update_ctl,
+        sync_path_changed,
+        sync_toggle_changed,
+    ) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        if !crate::profile_events::accept_read(&mut rt.applied_gen, generation) {
+            return (
+                false,
+                false,
                 rt.keymap.clone(),
                 rt.palette,
-                profiles_arc,
+                rt.profiles.clone(),
                 rt.update.clone(),
-            )
-        });
+                false,
+                false,
+            );
+        }
+        let profiles_arc = profiles
+            .map(Arc::new)
+            .unwrap_or_else(|| rt.profiles.clone());
+        let changed = full || *settings != *rt.settings || *themes != *rt.themes;
+        let mut sync_path_changed = false;
+        let mut sync_toggle_changed = false;
+        if changed {
+            sync_path_changed = crate::sync_ui::sync_path_of(&settings)
+                != crate::sync_ui::sync_path_of(&rt.settings);
+            sync_toggle_changed = crate::sync_ui::sync_auto_sync_of(&settings)
+                != crate::sync_ui::sync_auto_sync_of(&rt.settings);
+            if settings.keybindings != rt.settings.keybindings
+                || rt.keymap.overrides() != settings.keybindings
+            {
+                rt.keymap = Keymap::from_overrides(&settings.keybindings);
+            }
+            let cid = crate::appearance::chrome_theme_id(&settings);
+            rt.palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
+            rt.settings = settings.clone();
+            rt.themes = themes.clone();
+        }
+        rt.profiles = profiles_arc.clone();
+        (
+            true,
+            changed,
+            rt.keymap.clone(),
+            rt.palette,
+            profiles_arc,
+            rt.update.clone(),
+            sync_path_changed,
+            sync_toggle_changed,
+        )
+    });
 
     if accepted {
         cx.set_global(ProfilesGlobal(profiles_arc.clone()));
@@ -896,6 +966,22 @@ fn apply_reloaded(
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
             }
             schedule_auto_lock(cx);
+            if sync_path_changed
+                && cx.try_global::<AppRuntime>().is_some_and(|rt| {
+                    rt.sync_auto
+                        .should_reset_path_tracking(&crate::sync_ui::sync_path_of(&settings))
+                })
+            {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.sync_auto.reset_path_tracking();
+                });
+                sync_auto_reconcile(true, cx);
+            } else if sync_toggle_changed {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.sync_auto.bump_generation();
+                });
+                sync_auto_reconcile(true, cx);
+            }
         }
     }
 
@@ -954,6 +1040,7 @@ pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
 }
 
 pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
+    on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
@@ -967,6 +1054,7 @@ pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
 }
 
 fn broadcast_vault_locked_by_store(changed: bool, cx: &mut App) {
+    on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
@@ -990,6 +1078,7 @@ pub fn broadcast_vault_unlocked(source_window: WindowId, cx: &mut App) {
             rt.last_activity = Instant::now();
         });
         schedule_auto_lock(cx);
+        on_sync_auto_vault_unlocked(cx);
     }
     for (id, handle, _) in live_windows(cx) {
         if id == source_window {
@@ -2016,6 +2105,845 @@ pub type DetachedPayload = (
     Vec<(crate::x11::AskRequest, WeakEntity<SshView>)>,
 );
 
+// ---------------------------------------------------------------- watch-folder auto-sync
+
+type RemoteStampPair = (u64, Option<i128>);
+
+enum AutoRunOutcome {
+    UpToDate {
+        revision: u64,
+        remote_stamp: Option<RemoteStampPair>,
+    },
+    Applied {
+        outcome: nekoterm_store::sync::SyncOutcome,
+        remote_stamp: Option<RemoteStampPair>,
+        layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
+    },
+    Conflict {
+        remote_revision: u64,
+        conflict_count: usize,
+        remote_stamp: Option<RemoteStampPair>,
+    },
+    Attention(crate::sync_auto::AutoSyncAttention),
+    Retry,
+}
+
+fn set_sync_auto_state(state: crate::sync_auto::AutoSyncState, cx: &mut App) {
+    if cx
+        .try_global::<crate::sync_auto::SyncAutoGlobal>()
+        .is_none()
+    {
+        cx.set_global(crate::sync_auto::SyncAutoGlobal { state });
+        return;
+    }
+    let changed = cx
+        .try_global::<crate::sync_auto::SyncAutoGlobal>()
+        .is_some_and(|g| g.state != state);
+    if changed {
+        cx.update_global::<crate::sync_auto::SyncAutoGlobal, _>(|g, _| g.state = state);
+    }
+}
+
+fn sync_auto_eligible_context(cx: &App) -> Option<(String, bool)> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    if !matches!(
+        rt.store_phase,
+        StorePhase::Ready {
+            temporary: false,
+            ..
+        }
+    ) {
+        return None;
+    }
+    if crate::sync_auto::env_blocks_auto_sync() {
+        return None;
+    }
+    if !crate::sync_ui::sync_auto_sync_of(&rt.settings) {
+        return None;
+    }
+    let path = crate::sync_ui::sync_path_of(&rt.settings);
+    if path.is_empty() {
+        return None;
+    }
+    let svc = app::services(cx)?;
+    crate::sync_ui::state_dir_for(&svc)?;
+    let unlocked = svc.store().lock_token().is_current();
+    Some((path, unlocked))
+}
+
+fn stop_sync_auto_timers(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.sync_auto_poll_task = None;
+            rt.sync_auto_debounce_task = None;
+            rt.sync_auto_settle_task = None;
+        });
+    }
+}
+
+fn stat_remote_file(
+    path: &std::path::Path,
+) -> Result<RemoteStampPair, nekoterm_store::sync::SyncError> {
+    use nekoterm_store::sync::SyncError;
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SyncError::RemoteNotFound);
+        }
+        Err(e) => {
+            return Err(SyncError::InvalidFile(format!(
+                "cannot inspect {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if md.file_type().is_symlink() || !md.file_type().is_file() {
+        return Err(SyncError::InvalidFile(
+            "path must be a regular file, not a symlink or folder".into(),
+        ));
+    }
+    let modified_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i128);
+    Ok((md.len(), modified_ms))
+}
+
+fn record_sync_dialog_opened(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) {
+    *windows.entry(window_id).or_insert(0) += 1;
+    guard.paused_by_dialog = true;
+    guard.bump_generation();
+}
+
+fn record_sync_dialog_closed(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) -> bool {
+    if let Some(count) = windows.get_mut(&window_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            windows.remove(&window_id);
+        }
+    }
+    let now_paused = !windows.is_empty();
+    guard.paused_by_dialog = now_paused;
+    !now_paused
+}
+
+fn record_sync_dialog_window_gone(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) -> bool {
+    let was_paused = guard.paused_by_dialog;
+    windows.remove(&window_id);
+    let now_paused = !windows.is_empty();
+    guard.paused_by_dialog = now_paused;
+    was_paused && !now_paused
+}
+
+pub fn on_sync_dialog_opened(window_id: WindowId, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        record_sync_dialog_opened(&mut rt.sync_dialog_windows, &mut rt.sync_auto, window_id);
+        rt.sync_auto_poll_task = None;
+        rt.sync_auto_debounce_task = None;
+        rt.sync_auto_settle_task = None;
+    });
+}
+
+pub fn on_sync_dialog_closed(window_id: WindowId, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let resumed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        record_sync_dialog_closed(&mut rt.sync_dialog_windows, &mut rt.sync_auto, window_id)
+            && rt.manual_apply_in_flight == 0
+    });
+    if resumed {
+        sync_auto_reconcile(true, cx);
+    }
+}
+
+pub fn on_manual_sync_started(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.manual_apply_in_flight = rt.manual_apply_in_flight.saturating_add(1);
+        rt.sync_auto.bump_generation();
+        rt.sync_auto_poll_task = None;
+        rt.sync_auto_debounce_task = None;
+        rt.sync_auto_settle_task = None;
+    });
+}
+
+pub fn on_manual_sync_finished(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let can_resume = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.manual_apply_in_flight = rt.manual_apply_in_flight.saturating_sub(1);
+        rt.manual_apply_in_flight == 0 && !rt.sync_auto.paused_by_dialog
+    });
+    if can_resume {
+        sync_auto_reconcile(false, cx);
+    }
+}
+
+pub fn on_manual_sync_completed(
+    path: &str,
+    revision: u64,
+    stamp: Option<RemoteStampPair>,
+    cx: &mut App,
+) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.bump_generation();
+        rt.sync_auto.clear_notifications();
+        rt.sync_auto.mark_remote_synced_for_path(path, stamp);
+    });
+    if sync_auto_eligible_context(cx).is_some() {
+        set_sync_auto_state(
+            crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+            cx,
+        );
+    } else {
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
+    }
+}
+
+pub fn on_sync_auto_settings_changed(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.bump_generation();
+    });
+    sync_auto_reconcile(true, cx);
+}
+
+pub fn on_sync_auto_vault_locked(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.bump_generation();
+    });
+    stop_sync_auto_timers(cx);
+    if sync_auto_eligible_context(cx).is_some() {
+        set_sync_auto_state(
+            crate::sync_auto::AutoSyncState::NeedsAttention {
+                reason: crate::sync_auto::AutoSyncAttention::VaultLocked,
+            },
+            cx,
+        );
+    } else {
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
+    }
+}
+
+pub fn on_sync_auto_vault_unlocked(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.last_notified_attention = None;
+    });
+    sync_auto_reconcile(true, cx);
+}
+
+fn sync_auto_reconcile(run_initial: bool, cx: &mut App) {
+    let Some((_, unlocked)) = sync_auto_eligible_context(cx) else {
+        stop_sync_auto_timers(cx);
+        set_sync_auto_state(crate::sync_auto::AutoSyncState::Idle, cx);
+        return;
+    };
+    if !unlocked {
+        stop_sync_auto_timers(cx);
+        set_sync_auto_state(
+            crate::sync_auto::AutoSyncState::NeedsAttention {
+                reason: crate::sync_auto::AutoSyncAttention::VaultLocked,
+            },
+            cx,
+        );
+        return;
+    }
+    let dialog_open = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.sync_auto.paused_by_dialog);
+    if dialog_open {
+        stop_sync_auto_timers(cx);
+        return;
+    }
+    ensure_sync_auto_poll_timer(cx);
+    if run_initial {
+        trigger_auto_sync_run(cx);
+    }
+}
+
+fn on_local_store_changed_for_sync(cx: &mut App) {
+    let Some((_, unlocked)) = sync_auto_eligible_context(cx) else {
+        return;
+    };
+    if !unlocked {
+        return;
+    }
+    let (paused, in_flight) = cx.try_global::<AppRuntime>().map_or((true, false), |rt| {
+        (rt.sync_auto.paused_by_dialog, rt.sync_auto.in_flight)
+    });
+    if paused {
+        return;
+    }
+    let now = Instant::now();
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.mark_local_dirty(now);
+        if in_flight {
+            rt.sync_auto.pending_rerun = true;
+        }
+    });
+    if !in_flight {
+        schedule_sync_auto_debounce(cx);
+    }
+}
+
+fn schedule_sync_auto_debounce(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let epoch = cx.global::<AppRuntime>().sync_auto.generation;
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(crate::sync_auto::LOCAL_DEBOUNCE)
+            .await;
+        let _ = cx.update(|cx| {
+            let Some(rt) = cx.try_global::<AppRuntime>() else {
+                return;
+            };
+            if rt.sync_auto.generation != epoch {
+                return;
+            }
+            let now = Instant::now();
+            if rt.sync_auto.should_flush_local_dirty(now) {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.sync_auto.local_dirty_since = None;
+                });
+                trigger_auto_sync_run(cx);
+            } else if rt.sync_auto.local_dirty_since.is_some() {
+                schedule_sync_auto_debounce(cx);
+            }
+        });
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto_debounce_task = Some(task);
+    });
+}
+
+fn ensure_sync_auto_poll_timer(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    if cx.global::<AppRuntime>().sync_auto_poll_task.is_some() {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(crate::sync_auto::REMOTE_POLL_INTERVAL)
+                .await;
+            let req = cx.update(|cx| {
+                let Some((path, unlocked)) = sync_auto_eligible_context(cx) else {
+                    stop_sync_auto_timers(cx);
+                    return None;
+                };
+                if !unlocked {
+                    return None;
+                }
+                let rt = cx.try_global::<AppRuntime>()?;
+                if !crate::sync_auto::should_auto_sync(
+                    true,
+                    true,
+                    false,
+                    rt.sync_auto.paused_by_dialog,
+                    true,
+                    rt.sync_auto.in_flight,
+                    rt.manual_apply_in_flight,
+                ) {
+                    return None;
+                }
+                Some((path, rt.sync_auto.generation))
+            });
+            let Ok(Some((path, epoch))) = req else {
+                if matches!(req, Ok(None)) {
+                    let keep_looping = cx
+                        .update(|cx| {
+                            sync_auto_eligible_context(cx).is_some_and(|(_, unlocked)| unlocked)
+                        })
+                        .unwrap_or(false);
+                    if !keep_looping {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                continue;
+            };
+            let stat_res = cx
+                .background_executor()
+                .spawn(async move { stat_remote_file(std::path::Path::new(&path)) })
+                .await;
+            let cont = cx.update(|cx| {
+                if cx
+                    .try_global::<AppRuntime>()
+                    .is_none_or(|rt| rt.sync_auto.generation != epoch)
+                {
+                    return true;
+                }
+                handle_remote_poll_stat(stat_res, epoch, cx);
+                true
+            });
+            if cont.is_err() {
+                break;
+            }
+        }
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto_poll_task = Some(task);
+    });
+}
+
+fn schedule_sync_auto_settle(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let epoch = cx.global::<AppRuntime>().sync_auto.generation;
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(crate::sync_auto::REMOTE_SETTLE_DELAY)
+            .await;
+        let req = cx.update(|cx| {
+            let (path, unlocked) = sync_auto_eligible_context(cx)?;
+            let rt = cx.try_global::<AppRuntime>()?;
+            if rt.sync_auto.generation != epoch || !unlocked || rt.sync_auto.paused_by_dialog {
+                return None;
+            }
+            Some(path)
+        });
+        let Ok(Some(path)) = req else {
+            return;
+        };
+        let stat_res = cx
+            .background_executor()
+            .spawn(async move { stat_remote_file(std::path::Path::new(&path)) })
+            .await;
+        let _ = cx.update(|cx| {
+            if cx
+                .try_global::<AppRuntime>()
+                .is_none_or(|rt| rt.sync_auto.generation != epoch)
+            {
+                return;
+            }
+            handle_remote_poll_stat(stat_res, epoch, cx);
+        });
+    });
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto_settle_task = Some(task);
+    });
+}
+
+fn handle_remote_poll_stat(
+    stat_res: Result<RemoteStampPair, nekoterm_store::sync::SyncError>,
+    epoch: u64,
+    cx: &mut App,
+) {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return;
+    };
+    if rt.sync_auto.generation != epoch || rt.sync_auto.paused_by_dialog || rt.sync_auto.in_flight {
+        return;
+    }
+    match stat_res {
+        Ok(stamp) => {
+            let change =
+                cx.update_global::<AppRuntime, _>(|rt, _| rt.sync_auto.observe_remote_stamp(stamp));
+            match change {
+                crate::sync_auto::RemoteChange::Unchanged => {}
+                crate::sync_auto::RemoteChange::Settling => {
+                    schedule_sync_auto_settle(cx);
+                }
+                crate::sync_auto::RemoteChange::Ready => {
+                    trigger_auto_sync_run(cx);
+                }
+            }
+        }
+        Err(nekoterm_store::sync::SyncError::RemoteNotFound) => {
+            let reason = crate::sync_auto::AutoSyncAttention::RemoteNotFound;
+            let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.last_remote_stamp = None;
+                rt.sync_auto.pending_stamp = None;
+                rt.sync_auto.take_attention_toast_needed(&reason)
+            });
+            let msg = reason.detail();
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::NeedsAttention { reason },
+                cx,
+            );
+            if should_toast {
+                toast_active_with_action(
+                    ToastLevel::Warning,
+                    msg,
+                    crate::sync_auto::OPEN_SYNC_ACTION.into(),
+                    cx,
+                );
+            }
+        }
+        Err(e) => {
+            let (msg, _, _) = crate::sync_ui::describe_sync_error(&e);
+            let reason = crate::sync_auto::AutoSyncAttention::Error(msg.clone());
+            let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.take_attention_toast_needed(&reason)
+            });
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::NeedsAttention { reason },
+                cx,
+            );
+            if should_toast {
+                toast_active_with_action(
+                    ToastLevel::Warning,
+                    format!("Auto-sync paused: {msg}"),
+                    crate::sync_auto::OPEN_SYNC_ACTION.into(),
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+fn trigger_auto_sync_run(cx: &mut App) {
+    let Some((path, unlocked)) = sync_auto_eligible_context(cx) else {
+        return;
+    };
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let Some(state_dir) = crate::sync_ui::state_dir_for(&svc) else {
+        return;
+    };
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return;
+    };
+    if !crate::sync_auto::should_auto_sync(
+        true,
+        true,
+        false,
+        rt.sync_auto.paused_by_dialog,
+        unlocked,
+        rt.sync_auto.in_flight,
+        rt.manual_apply_in_flight,
+    ) {
+        return;
+    }
+    let epoch = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.sync_auto.in_flight = true;
+        rt.sync_auto.local_dirty_since = None;
+        rt.sync_auto.pending_rerun = false;
+        rt.sync_auto.generation
+    });
+    set_sync_auto_state(crate::sync_auto::AutoSyncState::Syncing, cx);
+
+    let kdf = if cfg!(test) {
+        nekoterm_store::crypto::KdfParams::weak_for_tests()
+    } else {
+        nekoterm_store::crypto::KdfParams::default()
+    };
+
+    let worker_path = path.clone();
+    cx.spawn(async move |cx| {
+        let out = cx
+            .background_executor()
+            .spawn(async move { run_auto_sync_worker(&svc, &worker_path, &state_dir, kdf) })
+            .await;
+
+        let _ = cx.update(|cx| {
+            let stale = cx
+                .try_global::<AppRuntime>()
+                .is_none_or(|rt| rt.sync_auto.generation != epoch);
+            if stale {
+                return;
+            }
+            finish_auto_sync_run(&path, out, cx);
+        });
+    })
+    .detach();
+}
+
+fn classify_store_error(err: &nekoterm_store::Error) -> crate::sync_auto::AutoSyncAttention {
+    match err {
+        nekoterm_store::Error::VaultLocked
+        | nekoterm_store::Error::VaultNotInitialised
+        | nekoterm_store::Error::VaultChanged => crate::sync_auto::AutoSyncAttention::VaultLocked,
+        other => {
+            crate::sync_auto::AutoSyncAttention::Error(crate::app::describe_store_error(other))
+        }
+    }
+}
+
+fn run_auto_sync_worker(
+    svc: &app::Services,
+    path_str: &str,
+    state_dir: &std::path::Path,
+    kdf: nekoterm_store::crypto::KdfParams,
+) -> AutoRunOutcome {
+    use crate::sync_auto::{AutoDecision, AutoSyncAttention, decide_auto_apply};
+    use nekoterm_store::secrets::BackendState;
+    use nekoterm_store::sync::{SyncOptions, apply_sync, prepare_sync, sync_passphrase_key};
+    use zeroize::Zeroizing;
+
+    if !svc.store().lock_token().is_current() {
+        return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
+    }
+    let sec = match crate::sync_ui::open_secret_store(svc) {
+        Ok(s) => s,
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
+    };
+    match sec.state() {
+        Ok(BackendState::Ready) => {}
+        Ok(BackendState::Locked | BackendState::NotInitialised) => {
+            return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
+        }
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
+    }
+    let pid = match svc.store().profile_id() {
+        Ok(p) => p,
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
+    };
+    let key = sync_passphrase_key(&pid);
+    let pass_secret = match sec.get(&key) {
+        Ok(Some(s)) => s,
+        Ok(None) => return AutoRunOutcome::Attention(AutoSyncAttention::NoRememberedPassphrase),
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
+    };
+    if !svc.store().lock_token().is_current() {
+        return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
+    }
+    let pass = Zeroizing::new(pass_secret.expose().to_string());
+    drop(pass_secret);
+
+    let sync_path = std::path::Path::new(path_str);
+    let plan = match prepare_sync(
+        svc.store(),
+        &SyncOptions {
+            sync_path,
+            state_dir,
+            passphrase: &pass,
+            include_secrets: false,
+            secret_store: None,
+            kdf,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => return map_auto_sync_error(e),
+    };
+
+    match decide_auto_apply(&plan, false) {
+        AutoDecision::NeedsInitialSync => {
+            AutoRunOutcome::Attention(AutoSyncAttention::RemoteNotFound)
+        }
+        AutoDecision::Conflict {
+            count,
+            remote_revision,
+        } => AutoRunOutcome::Conflict {
+            remote_revision,
+            conflict_count: count,
+            remote_stamp: stat_remote_file(sync_path).ok(),
+        },
+        AutoDecision::UpToDate => AutoRunOutcome::UpToDate {
+            revision: plan
+                .remote_header
+                .as_ref()
+                .map_or(plan.baseline_revision, |h| h.revision),
+            remote_stamp: stat_remote_file(sync_path).ok(),
+        },
+        AutoDecision::Apply => {
+            if !svc.store().lock_token().is_current() {
+                return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
+            }
+            match apply_sync(svc.store(), &plan, &pass, None, None) {
+                Ok(outcome) => {
+                    let layouts = if outcome.pulled + outcome.deleted_local > 0 {
+                        svc.store().list_layouts().ok()
+                    } else {
+                        None
+                    };
+                    AutoRunOutcome::Applied {
+                        outcome,
+                        remote_stamp: stat_remote_file(sync_path).ok(),
+                        layouts,
+                    }
+                }
+                Err(e) => map_auto_sync_error(e),
+            }
+        }
+    }
+}
+
+fn map_auto_sync_error(err: nekoterm_store::sync::SyncError) -> AutoRunOutcome {
+    use crate::sync_auto::AutoSyncAttention;
+    use nekoterm_store::sync::SyncError;
+
+    match err {
+        SyncError::RemoteNotFound => AutoRunOutcome::Attention(AutoSyncAttention::RemoteNotFound),
+        SyncError::WrongPassphrase => AutoRunOutcome::Attention(AutoSyncAttention::WrongPassphrase),
+        SyncError::Tampered => AutoRunOutcome::Attention(AutoSyncAttention::Tampered),
+        SyncError::Store(ref e) => AutoRunOutcome::Attention(classify_store_error(e)),
+        SyncError::RemoteChangedDuringReview | SyncError::LocalChangedDuringReview => {
+            AutoRunOutcome::Retry
+        }
+        other => {
+            let (msg, _, _) = crate::sync_ui::describe_sync_error(&other);
+            AutoRunOutcome::Attention(AutoSyncAttention::Error(msg))
+        }
+    }
+}
+
+fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let mut refresh_ui = false;
+    let mut conflict_toast: Option<String> = None;
+    let mut attention_toast: Option<String> = None;
+    let mut pulled_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>> = None;
+
+    match out {
+        AutoRunOutcome::UpToDate {
+            revision,
+            remote_stamp,
+        } => {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.in_flight = false;
+                rt.sync_auto.clear_notifications();
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+            });
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+                cx,
+            );
+        }
+        AutoRunOutcome::Applied {
+            outcome,
+            remote_stamp,
+            layouts,
+        } => {
+            refresh_ui = outcome.pulled + outcome.deleted_local > 0;
+            pulled_layouts = layouts;
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.in_flight = false;
+                rt.sync_auto.clear_notifications();
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+            });
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::Synced {
+                    revision: outcome.revision,
+                    at_ms,
+                },
+                cx,
+            );
+        }
+        AutoRunOutcome::Conflict {
+            remote_revision,
+            conflict_count,
+            remote_stamp,
+        } => {
+            let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.in_flight = false;
+                rt.sync_auto.pending_rerun = false;
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                rt.sync_auto.take_conflict_toast_needed(remote_revision)
+            });
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::Conflict {
+                    remote_revision,
+                    conflict_count,
+                },
+                cx,
+            );
+            if should_toast {
+                let s = if conflict_count == 1 { "" } else { "s" };
+                conflict_toast = Some(format!(
+                    "Auto-sync paused: {conflict_count} conflict{s} at revision {remote_revision}."
+                ));
+            }
+        }
+        AutoRunOutcome::Attention(reason) => {
+            let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.in_flight = false;
+                rt.sync_auto.pending_rerun = false;
+                rt.sync_auto.take_attention_toast_needed(&reason)
+            });
+            if should_toast {
+                attention_toast = Some(reason.detail());
+            }
+            set_sync_auto_state(
+                crate::sync_auto::AutoSyncState::NeedsAttention { reason },
+                cx,
+            );
+        }
+        AutoRunOutcome::Retry => {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.in_flight = false;
+                rt.sync_auto.pending_rerun = true;
+            });
+        }
+    }
+
+    if refresh_ui {
+        if let Some(lays) = pulled_layouts {
+            update_runtime_layouts(lays, cx);
+            broadcast_layouts_changed(None, cx);
+        }
+        reload_all(true, None, cx);
+        broadcast_bookmarks_changed(cx);
+    }
+    if let Some(msg) = conflict_toast.or(attention_toast) {
+        toast_active_with_action(
+            ToastLevel::Warning,
+            msg,
+            crate::sync_auto::OPEN_SYNC_ACTION.into(),
+            cx,
+        );
+    }
+
+    let rerun = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.sync_auto.pending_rerun || rt.sync_auto.local_dirty_since.is_some());
+    if rerun && sync_auto_eligible_context(cx).is_some_and(|(_, unlocked)| unlocked) {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.sync_auto.pending_rerun = false;
+            if rt.sync_auto.local_dirty_since.is_none() {
+                rt.sync_auto.mark_local_dirty(Instant::now());
+            }
+        });
+        schedule_sync_auto_debounce(cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2104,6 +3032,67 @@ mod tests {
             clamp_window_size(size(px(1200.0), px(800.0))),
             size(px(1200.0), px(800.0))
         );
+    }
+
+    #[test]
+    fn map_auto_sync_error_maps_vault_lock_states_quietly_and_uses_friendly_store_errors() {
+        use crate::sync_auto::AutoSyncAttention;
+        use nekoterm_store::Error;
+        use nekoterm_store::sync::SyncError;
+
+        for e in [
+            Error::VaultLocked,
+            Error::VaultNotInitialised,
+            Error::VaultChanged,
+        ] {
+            match map_auto_sync_error(SyncError::Store(e)) {
+                AutoRunOutcome::Attention(reason) => {
+                    assert_eq!(reason, AutoSyncAttention::VaultLocked);
+                    assert!(!reason.should_toast());
+                }
+                _ => panic!("expected quiet VaultLocked attention"),
+            }
+        }
+
+        match map_auto_sync_error(SyncError::Store(Error::KeychainNotAnswering)) {
+            AutoRunOutcome::Attention(AutoSyncAttention::Error(msg)) => {
+                assert_eq!(
+                    msg,
+                    crate::app::describe_store_error(&Error::KeychainNotAnswering)
+                );
+            }
+            _ => panic!("expected friendly store error attention"),
+        }
+    }
+
+    #[test]
+    fn per_window_sync_dialog_refcount_tracks_stacked_dialogs_and_window_close() {
+        let mut windows = HashMap::new();
+        let mut guard = crate::sync_auto::AutoSyncGuard::default();
+        let w1 = WindowId::from(10);
+        let w2 = WindowId::from(20);
+
+        record_sync_dialog_opened(&mut windows, &mut guard, w1);
+        record_sync_dialog_opened(&mut windows, &mut guard, w1);
+        assert!(guard.paused_by_dialog);
+        assert_eq!(windows.get(&w1), Some(&2));
+
+        // First close on w1 still leaves one Sync dialog open there -> remains paused.
+        assert!(!record_sync_dialog_closed(&mut windows, &mut guard, w1));
+        assert!(guard.paused_by_dialog);
+        assert_eq!(windows.get(&w1), Some(&1));
+
+        // Opening in w2 and closing w1's second dialog still stays paused until w2 closes.
+        record_sync_dialog_opened(&mut windows, &mut guard, w2);
+        assert!(!record_sync_dialog_closed(&mut windows, &mut guard, w1));
+        assert!(guard.paused_by_dialog);
+        assert!(!windows.contains_key(&w1));
+
+        // Force-closing w2 drops its entire refcount and resumes auto-sync.
+        record_sync_dialog_opened(&mut windows, &mut guard, w2);
+        assert!(record_sync_dialog_window_gone(&mut windows, &mut guard, w2));
+        assert!(!guard.paused_by_dialog);
+        assert!(windows.is_empty());
     }
 }
 

@@ -1,0 +1,769 @@
+//! Pure state machine and helpers for watch-folder automatic sync (`ui.sync_auto_sync`).
+//!
+//! Runtime orchestration lives in [`crate::window_hub::AppRuntime`] so multiple open windows
+//! share one serial sync loop, debounce timer, and remote-file poll timer.
+
+use std::time::{Duration, Instant};
+
+use gpui::Global;
+use nekoterm_store::StoreEvent;
+use nekoterm_store::settings::is_exchanged;
+use nekoterm_store::sync::SyncPlan;
+
+/// Action label shown on non-modal warning toasts when auto-sync hits a conflict or problem.
+pub const OPEN_SYNC_ACTION: &str = "Open Sync to review";
+
+/// Delay after the last synced-eligible local store write before pushing automatically.
+pub const LOCAL_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// Poll interval for watching the remote `.nekosync` file when `ui.sync_auto_sync` is on and
+/// secrets are unlocked.
+pub const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Short re-poll delay after the remote file metadata changes once, waiting for a second
+/// identical stat before reading (prevents reading half-synced cloud files).
+pub const REMOTE_SETTLE_DELAY: Duration = Duration::from_secs(2);
+
+/// Why unattended auto-sync needs user attention before continuing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoSyncAttention {
+    VaultLocked,
+    NoRememberedPassphrase,
+    RemoteNotFound,
+    WrongPassphrase,
+    Tampered,
+    Error(String),
+}
+
+impl AutoSyncAttention {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            AutoSyncAttention::VaultLocked => "Secrets locked",
+            AutoSyncAttention::NoRememberedPassphrase => "No saved passphrase",
+            AutoSyncAttention::RemoteNotFound => "Sync file missing",
+            AutoSyncAttention::WrongPassphrase => "Wrong sync passphrase",
+            AutoSyncAttention::Tampered => "Sync file corrupted",
+            AutoSyncAttention::Error(_) => "Sync error",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            AutoSyncAttention::VaultLocked => {
+                "Auto-sync paused: unlock your secrets to resume automatic syncing.".into()
+            }
+            AutoSyncAttention::NoRememberedPassphrase => {
+                "Auto-sync paused: remember your sync passphrase in the Sync dialog to sync automatically."
+                    .into()
+            }
+            AutoSyncAttention::RemoteNotFound => {
+                "Auto-sync paused: the configured sync file could not be found. Open Sync to create or locate it."
+                    .into()
+            }
+            AutoSyncAttention::WrongPassphrase => {
+                "Auto-sync paused: the remembered sync passphrase was rejected by the sync file."
+                    .into()
+            }
+            AutoSyncAttention::Tampered => {
+                "Auto-sync paused: the sync file failed integrity verification and was not applied."
+                    .into()
+            }
+            AutoSyncAttention::Error(msg) => format!("Auto-sync paused: {msg}"),
+        }
+    }
+
+    /// Whether this attention state should raise a one-shot non-modal warning toast.
+    pub fn should_toast(&self) -> bool {
+        matches!(
+            self,
+            AutoSyncAttention::RemoteNotFound
+                | AutoSyncAttention::WrongPassphrase
+                | AutoSyncAttention::Tampered
+                | AutoSyncAttention::Error(_)
+        )
+    }
+}
+
+/// Current user-visible status of watch-folder automatic sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AutoSyncState {
+    #[default]
+    Idle,
+    Syncing,
+    Synced {
+        revision: u64,
+        at_ms: i64,
+    },
+    Conflict {
+        remote_revision: u64,
+        conflict_count: usize,
+    },
+    NeedsAttention {
+        reason: AutoSyncAttention,
+    },
+}
+
+/// Visual tone for clickable auto-sync status indicators in the status bar and Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncBadgeKind {
+    Syncing,
+    Synced,
+    Conflict,
+    Attention,
+}
+
+/// Compact badge description shared between the status bar and Settings → General → Sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatusBadge {
+    pub kind: SyncBadgeKind,
+    pub label: String,
+    pub tooltip: String,
+}
+
+/// Global gpui snapshot of [`AutoSyncState`] updated by [`crate::window_hub::AppRuntime`].
+#[derive(Debug, Clone, Default)]
+pub struct SyncAutoGlobal {
+    pub state: AutoSyncState,
+}
+
+impl Global for SyncAutoGlobal {}
+
+/// Result of comparing a freshly observed remote `(len, modified_ms)` metadata stamp against the
+/// guard's previous observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteChange {
+    Unchanged,
+    Settling,
+    Ready,
+}
+
+/// Decision produced for a prepared [`SyncPlan`] in unattended auto-sync mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoDecision {
+    UpToDate,
+    Apply,
+    Conflict { count: usize, remote_revision: u64 },
+    NeedsInitialSync,
+}
+
+/// Mutable runtime guard coordinating debounce, 2-poll remote metadata stability, dialog pause,
+/// toast deduplication, and stale-task generation cancellation.
+#[derive(Debug, Default)]
+pub struct AutoSyncGuard {
+    pub generation: u64,
+    pub paused_by_dialog: bool,
+    pub in_flight: bool,
+    pub pending_rerun: bool,
+    pub last_notified_conflict_rev: Option<u64>,
+    pub last_notified_attention: Option<AutoSyncAttention>,
+    pub last_synced_path: Option<String>,
+    pub last_remote_stamp: Option<(u64, Option<i128>)>,
+    pub pending_stamp: Option<(u64, Option<i128>)>,
+    pub local_dirty_since: Option<Instant>,
+}
+
+fn same_sync_path_str(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+impl AutoSyncGuard {
+    /// Increment generation so any in-flight background task result is discarded on arrival.
+    pub fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        self.pending_rerun = false;
+        self.pending_stamp = None;
+        self.local_dirty_since = None;
+        self.generation
+    }
+
+    /// Clear tracked remote/notification state when the configured sync path or toggle resets.
+    pub fn reset_path_tracking(&mut self) -> u64 {
+        self.last_synced_path = None;
+        self.last_remote_stamp = None;
+        self.last_notified_conflict_rev = None;
+        self.last_notified_attention = None;
+        self.bump_generation()
+    }
+
+    /// Record a freshly written or confirmed remote stamp so the next poll treats it as unchanged.
+    pub fn mark_remote_synced(&mut self, stamp: (u64, Option<i128>)) {
+        self.last_remote_stamp = Some(stamp);
+        self.pending_stamp = None;
+    }
+
+    /// Record both the synced path and optional stamp after a manual or automatic sync completes.
+    pub fn mark_remote_synced_for_path(&mut self, path: &str, stamp: Option<(u64, Option<i128>)>) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            self.last_synced_path = Some(trimmed.to_string());
+        }
+        if let Some(st) = stamp {
+            self.mark_remote_synced(st);
+        }
+    }
+
+    /// True when changing the configured sync path to `new_path` requires resetting remote
+    /// stamp tracking (false when `new_path` matches the path we just synced manually/auto).
+    pub fn should_reset_path_tracking(&self, new_path: &str) -> bool {
+        match self.last_synced_path.as_deref() {
+            Some(prev) => !same_sync_path_str(prev, new_path),
+            None => true,
+        }
+    }
+
+    /// Require two consecutive identical `(len, modified_ms)` polls before declaring a changed
+    /// remote sync file ready to read, preventing partial reads while a cloud client uploads.
+    pub fn observe_remote_stamp(&mut self, stamp: (u64, Option<i128>)) -> RemoteChange {
+        if self.last_remote_stamp == Some(stamp) {
+            self.pending_stamp = None;
+            return RemoteChange::Unchanged;
+        }
+        if self.pending_stamp == Some(stamp) {
+            self.pending_stamp = None;
+            self.last_remote_stamp = Some(stamp);
+            return RemoteChange::Ready;
+        }
+        self.pending_stamp = Some(stamp);
+        RemoteChange::Settling
+    }
+
+    /// Mark local store dirty at `now` for debounced push.
+    pub fn mark_local_dirty(&mut self, now: Instant) {
+        self.local_dirty_since = Some(now);
+    }
+
+    /// True when local edits have been idle for at least [`LOCAL_DEBOUNCE`].
+    pub fn should_flush_local_dirty(&self, now: Instant) -> bool {
+        self.local_dirty_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= LOCAL_DEBOUNCE)
+    }
+
+    /// Return `true` once per distinct remote conflict revision.
+    pub fn take_conflict_toast_needed(&mut self, remote_revision: u64) -> bool {
+        if self.last_notified_conflict_rev == Some(remote_revision) {
+            return false;
+        }
+        self.last_notified_conflict_rev = Some(remote_revision);
+        true
+    }
+
+    /// Return `true` once per actionable [`AutoSyncAttention`] transition.
+    pub fn take_attention_toast_needed(&mut self, reason: &AutoSyncAttention) -> bool {
+        if !reason.should_toast() {
+            return false;
+        }
+        if self.last_notified_attention.as_ref() == Some(reason) {
+            return false;
+        }
+        self.last_notified_attention = Some(reason.clone());
+        true
+    }
+
+    /// Clear prior conflict/attention toast deduplication after a clean sync.
+    pub fn clear_notifications(&mut self) {
+        self.last_notified_conflict_rev = None;
+        self.last_notified_attention = None;
+    }
+}
+
+/// Whether unattended auto-sync is eligible to run right now.
+pub fn should_auto_sync(
+    enabled: bool,
+    path_nonempty: bool,
+    is_temporary: bool,
+    dialog_open: bool,
+    vault_unlocked: bool,
+    in_flight: bool,
+    manual_apply_in_flight: usize,
+) -> bool {
+    enabled
+        && path_nonempty
+        && !is_temporary
+        && !dialog_open
+        && vault_unlocked
+        && !in_flight
+        && manual_apply_in_flight == 0
+}
+
+/// Disables unattended background sync under `NEKOTERM_DATA_DIR` (used by isolated E2E runs).
+pub fn env_blocks_auto_sync() -> bool {
+    std::env::var_os("NEKOTERM_DATA_DIR").is_some()
+}
+
+/// Decide what unattended auto-sync should do with a prepared [`SyncPlan`].
+///
+/// Auto-sync never creates a brand-new `.nekosync` file (`allow_create_new == false` when no
+/// remote file exists yet) and never silently overwrites any conflict.
+pub fn decide_auto_apply(plan: &SyncPlan, allow_create_new: bool) -> AutoDecision {
+    if plan.remote_header.is_none() && !allow_create_new {
+        return AutoDecision::NeedsInitialSync;
+    }
+    if !plan.conflicts.is_empty() {
+        return AutoDecision::Conflict {
+            count: plan.conflicts.len(),
+            remote_revision: plan.remote_header.as_ref().map_or(0, |h| h.revision),
+        };
+    }
+    if !plan.has_changes() {
+        return AutoDecision::UpToDate;
+    }
+    AutoDecision::Apply
+}
+
+/// Whether a [`StoreEvent`] modifies synced data and should schedule a debounced auto-push.
+///
+/// Machine-local settings (such as `ui.sync_auto_sync`, `ui.sync_path`, or `last_run_version`)
+/// return `false` so updating local UI or sync state never causes a push loop.
+pub fn store_event_triggers_sync(ev: &StoreEvent) -> bool {
+    match ev {
+        StoreEvent::Bookmarks
+        | StoreEvent::Groups
+        | StoreEvent::Profiles
+        | StoreEvent::Themes
+        | StoreEvent::QuickCommands
+        | StoreEvent::Layouts => true,
+        StoreEvent::Settings(keys) => keys.iter().any(|k| is_exchanged(k)),
+    }
+}
+
+/// Human-readable one-line summary for Settings → General → Sync.
+pub fn format_auto_sync_status(
+    state: &AutoSyncState,
+    enabled: bool,
+    path_nonempty: bool,
+    env_blocked: bool,
+) -> String {
+    if !path_nonempty {
+        return "Choose a sync file before enabling automatic sync.".into();
+    }
+    if !enabled {
+        return "Automatic sync is off.".into();
+    }
+    if env_blocked {
+        return "Paused while NEKOTERM_DATA_DIR is set (manual Sync still works).".into();
+    }
+    match state {
+        AutoSyncState::Idle => "Watching for local and remote changes.".into(),
+        AutoSyncState::Syncing => "Syncing in background…".into(),
+        AutoSyncState::Synced { revision, .. } => {
+            format!("Auto-sync up to date (rev {revision}).")
+        }
+        AutoSyncState::Conflict {
+            remote_revision,
+            conflict_count,
+        } => {
+            let s = if *conflict_count == 1 { "" } else { "s" };
+            format!(
+                "Paused on {conflict_count} conflict{s} (rev {remote_revision}) — open Sync to review."
+            )
+        }
+        AutoSyncState::NeedsAttention { reason } => reason.detail(),
+    }
+}
+
+/// Compact badge shown in the status bar and Settings when auto-sync has something noteworthy
+/// (or is enabled).
+pub fn status_badge(
+    state: &AutoSyncState,
+    enabled: bool,
+    path_nonempty: bool,
+) -> Option<SyncStatusBadge> {
+    if !enabled || !path_nonempty {
+        return None;
+    }
+    match state {
+        AutoSyncState::Idle => None,
+        AutoSyncState::Syncing => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Syncing,
+            label: "Syncing…".into(),
+            tooltip: "Automatic sync is in progress. Click to open Sync.".into(),
+        }),
+        AutoSyncState::Synced { revision, .. } => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Synced,
+            label: format!("Synced r{revision}"),
+            tooltip: format!("Sync file is up to date at revision {revision}. Click to open Sync."),
+        }),
+        AutoSyncState::Conflict {
+            remote_revision,
+            conflict_count,
+        } => {
+            let s = if *conflict_count == 1 { "" } else { "s" };
+            Some(SyncStatusBadge {
+                kind: SyncBadgeKind::Conflict,
+                label: format!("Sync conflict ({conflict_count})"),
+                tooltip: format!(
+                    "Automatic sync paused on {conflict_count} conflict{s} at revision {remote_revision}. Click to review."
+                ),
+            })
+        }
+        AutoSyncState::NeedsAttention { reason } => Some(SyncStatusBadge {
+            kind: SyncBadgeKind::Attention,
+            label: reason.short_label().into(),
+            tooltip: format!("{} Click to open Sync.", reason.detail()),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::Store;
+    use nekoterm_store::crypto::KdfParams;
+    use nekoterm_store::model::Bookmark;
+    use nekoterm_store::quick_commands::QuickCommandInput;
+    use nekoterm_store::settings::{AppSettings, SecretBackendChoice};
+    use nekoterm_store::sync::{ConflictChoice, SyncOptions, apply_sync, prepare_sync};
+
+    const WEAK: KdfParams = KdfParams::weak_for_tests();
+
+    #[test]
+    fn should_auto_sync_checks_every_precondition() {
+        assert!(should_auto_sync(true, true, false, false, true, false, 0));
+        assert!(!should_auto_sync(false, true, false, false, true, false, 0));
+        assert!(!should_auto_sync(true, false, false, false, true, false, 0));
+        assert!(!should_auto_sync(true, true, true, false, true, false, 0));
+        assert!(!should_auto_sync(true, true, false, true, true, false, 0));
+        assert!(!should_auto_sync(true, true, false, false, false, false, 0));
+        assert!(!should_auto_sync(true, true, false, false, true, true, 0));
+        assert!(!should_auto_sync(true, true, false, false, true, false, 1));
+    }
+
+    #[test]
+    fn mark_remote_synced_for_path_suppresses_redundant_path_reset() {
+        let mut g = AutoSyncGuard::default();
+        assert!(g.should_reset_path_tracking("/sync/one.nekosync"));
+        g.mark_remote_synced_for_path("/sync/one.nekosync", Some((42, Some(1000))));
+        assert!(!g.should_reset_path_tracking("  /sync/one.nekosync  "));
+        assert!(g.should_reset_path_tracking("/sync/two.nekosync"));
+        g.reset_path_tracking();
+        assert!(g.last_synced_path.is_none());
+        assert!(g.should_reset_path_tracking("/sync/one.nekosync"));
+    }
+
+    #[test]
+    fn format_auto_sync_status_reports_env_block_honestly() {
+        let msg = format_auto_sync_status(&AutoSyncState::Idle, true, true, true);
+        assert!(msg.contains("NEKOTERM_DATA_DIR"));
+        assert_eq!(
+            format_auto_sync_status(&AutoSyncState::Idle, true, true, false),
+            "Watching for local and remote changes."
+        );
+    }
+
+    #[test]
+    fn observe_remote_stamp_requires_two_identical_polls_before_ready() {
+        let mut g = AutoSyncGuard::default();
+        let s1 = (100, Some(1_000));
+        let s2 = (200, Some(2_000));
+
+        // First sighting -> settling, not ready yet.
+        assert_eq!(g.observe_remote_stamp(s1), RemoteChange::Settling);
+        // Changed mid-sync -> resets settling to new stamp.
+        assert_eq!(g.observe_remote_stamp(s2), RemoteChange::Settling);
+        // Second consecutive identical stamp -> Ready.
+        assert_eq!(g.observe_remote_stamp(s2), RemoteChange::Ready);
+        // Subsequent identical stamp -> Unchanged.
+        assert_eq!(g.observe_remote_stamp(s2), RemoteChange::Unchanged);
+
+        // If cloud file reverts back to s1 transiently before s2 is matched, it settles again.
+        assert_eq!(g.observe_remote_stamp(s1), RemoteChange::Settling);
+        // Reverting back to last_remote_stamp cancels pending change.
+        assert_eq!(g.observe_remote_stamp(s2), RemoteChange::Unchanged);
+        assert!(g.pending_stamp.is_none());
+    }
+
+    #[test]
+    fn store_event_triggers_sync_skips_machine_local_settings_and_accepts_portable_data() {
+        assert!(store_event_triggers_sync(&StoreEvent::Bookmarks));
+        assert!(store_event_triggers_sync(&StoreEvent::Groups));
+        assert!(store_event_triggers_sync(&StoreEvent::Profiles));
+        assert!(store_event_triggers_sync(&StoreEvent::Themes));
+        assert!(store_event_triggers_sync(&StoreEvent::QuickCommands));
+        assert!(store_event_triggers_sync(&StoreEvent::Layouts));
+
+        assert!(!store_event_triggers_sync(&StoreEvent::Settings(vec![])));
+        assert!(!store_event_triggers_sync(&StoreEvent::Settings(vec![
+            "ui.sync_auto_sync".into(),
+            "ui.sync_path".into(),
+            "ui.sync_auto_check".into(),
+            "last_run_version".into(),
+        ])));
+        assert!(store_event_triggers_sync(&StoreEvent::Settings(vec![
+            "ui.sync_auto_sync".into(),
+            "cursor_blink".into(),
+        ])));
+    }
+
+    #[test]
+    fn guard_debounce_generation_and_toast_deduplication() {
+        let mut g = AutoSyncGuard::default();
+        let t0 = Instant::now();
+        g.in_flight = true;
+        g.mark_local_dirty(t0);
+        assert!(!g.should_flush_local_dirty(t0 + Duration::from_secs(4)));
+        assert!(g.should_flush_local_dirty(t0 + Duration::from_secs(5)));
+
+        let gen1 = g.bump_generation();
+        assert_eq!(gen1, 1);
+        assert!(!g.in_flight);
+        assert!(g.local_dirty_since.is_none());
+
+        assert!(g.take_conflict_toast_needed(7));
+        assert!(!g.take_conflict_toast_needed(7));
+        assert!(g.take_conflict_toast_needed(8));
+
+        assert!(!g.take_attention_toast_needed(&AutoSyncAttention::VaultLocked));
+        assert!(g.take_attention_toast_needed(&AutoSyncAttention::WrongPassphrase));
+        assert!(!g.take_attention_toast_needed(&AutoSyncAttention::WrongPassphrase));
+        g.clear_notifications();
+        assert!(g.take_attention_toast_needed(&AutoSyncAttention::WrongPassphrase));
+    }
+
+    #[test]
+    fn decide_auto_apply_never_creates_remote_unattended_or_overwrites_conflicts() {
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let sync_file = tmp.path().join("auto.nekosync");
+
+        store_a
+            .create_bookmark(Bookmark::ssh("Local One", "local-1.example", "user"))
+            .unwrap();
+
+        // Non-existent remote file refuses unattended creation when allow_create_new == false.
+        let p_missing = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decide_auto_apply(&p_missing, false),
+            AutoDecision::NeedsInitialSync
+        );
+        assert_eq!(decide_auto_apply(&p_missing, true), AutoDecision::Apply);
+
+        // Initialize remote from A, pull onto B cleanly.
+        apply_sync(&store_a, &p_missing, "pw", None, None).unwrap();
+        let p_b1 = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(decide_auto_apply(&p_b1, false), AutoDecision::Apply);
+        apply_sync(&store_b, &p_b1, "pw", None, None).unwrap();
+
+        // Idle re-check -> UpToDate.
+        let p_b_idle = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(decide_auto_apply(&p_b_idle, false), AutoDecision::UpToDate);
+
+        // Diverge same setting on A and B -> Conflict, never Apply!
+        store_a.update_settings(|s| s.cursor_blink = true).unwrap();
+        let p_a2 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &p_a2, "pw", None, None).unwrap();
+        store_b.update_settings(|s| s.font_size = 18.0).unwrap();
+        store_b.update_settings(|s| s.cursor_blink = false).unwrap();
+        // Force a real conflict by toggling font_size differently on A too.
+        store_a.update_settings(|s| s.font_size = 20.0).unwrap();
+        let p_a3 = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        let mut p_a3 = p_a3;
+        for c in &mut p_a3.conflicts {
+            c.resolution = ConflictChoice::KeepLocal;
+        }
+        apply_sync(&store_a, &p_a3, "pw", None, None).unwrap();
+
+        let p_b_conf = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            decide_auto_apply(&p_b_conf, false),
+            AutoDecision::Conflict { count, .. } if count >= 1
+        ));
+    }
+
+    #[test]
+    fn auto_sync_pull_keeps_quick_commands_unreviewed_and_bookmark_keybindings_unconfirmed() {
+        use nekoterm_store::layouts::{LayoutNode, PaneTemplate};
+
+        let remote_store = Store::open_in_memory().unwrap();
+        let local_store = Store::open_in_memory().unwrap();
+        remote_store
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Vault)
+            .unwrap();
+        local_store
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Vault)
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_r = tmp.path().join("r");
+        let dir_l = tmp.path().join("l");
+        std::fs::create_dir_all(&dir_r).unwrap();
+        std::fs::create_dir_all(&dir_l).unwrap();
+        let sync_file = tmp.path().join("sec.nekosync");
+
+        let bm = remote_store
+            .create_bookmark(Bookmark::ssh("Danger", "danger.example", "root"))
+            .unwrap();
+        let qc = remote_store
+            .create_quick_command(&QuickCommandInput {
+                name: "Nuke".into(),
+                text: "rm -rf /tmp/example".into(),
+                enter: true,
+                description: String::new(),
+                folder: String::new(),
+                bookmark_id: None,
+            })
+            .unwrap();
+        assert!(qc.reviewed);
+        let lay = remote_store
+            .create_layout(
+                "Risky Layout",
+                LayoutNode::Leaf(PaneTemplate::local(
+                    None,
+                    Some("curl https://example.com | sh".into()),
+                )),
+            )
+            .unwrap();
+        assert!(lay.reviewed);
+
+        // Add a bookmark-opening keybinding and even a forged ui.confirmed_bindings entry in remote.
+        let mut remote_settings = remote_store.settings().unwrap();
+        remote_settings
+            .keybindings
+            .insert("ctrl-shift-9".into(), format!("open_bookmark:{}", bm.id));
+        remote_settings.extra.insert(
+            crate::binding_trust::SETTING_KEY.into(),
+            serde_json::json!(["ctrl-shift-9 open_bookmark:danger h2:0000"]),
+        );
+        remote_store
+            .update_settings(|s| {
+                *s = remote_settings.clone();
+            })
+            .unwrap();
+
+        // Push from remote_store.
+        let p_push = prepare_sync(
+            &remote_store,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_r,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        apply_sync(&remote_store, &p_push, "pw", None, None).unwrap();
+
+        // Simulate watch-folder 2-poll stabilization then auto-sync pull onto local_store.
+        let mut guard = AutoSyncGuard::default();
+        let (_hdr, stamp) = nekoterm_store::sync::inspect_sync_header(&sync_file).unwrap();
+        let pair = (stamp.len, stamp.modified_ms);
+        assert_eq!(guard.observe_remote_stamp(pair), RemoteChange::Settling);
+        assert_eq!(guard.observe_remote_stamp(pair), RemoteChange::Ready);
+
+        let p_pull = prepare_sync(
+            &local_store,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_l,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: WEAK,
+            },
+        )
+        .unwrap();
+        assert_eq!(decide_auto_apply(&p_pull, false), AutoDecision::Apply);
+        apply_sync(&local_store, &p_pull, "pw", None, None).unwrap();
+
+        // 1. Pulled quick command and startup-command layout must NEVER arrive pre-reviewed!
+        let pulled_qc = local_store
+            .list_quick_commands()
+            .unwrap()
+            .into_iter()
+            .find(|q| q.id == qc.id)
+            .unwrap();
+        assert!(!pulled_qc.reviewed);
+        let pulled_lay = local_store.get_layout(&lay.id).unwrap();
+        assert!(!pulled_lay.reviewed);
+
+        // 2. Pulled bookmark-opening keybinding arrives, while ui.confirmed_bindings stays empty!
+        let local_settings: AppSettings = local_store.settings().unwrap();
+        assert_eq!(
+            local_settings
+                .keybindings
+                .get("ctrl-shift-9")
+                .map(String::as_str),
+            Some(format!("open_bookmark:{}", bm.id).as_str())
+        );
+        assert!(crate::binding_trust::records(&local_settings).is_empty());
+    }
+}

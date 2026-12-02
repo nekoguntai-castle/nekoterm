@@ -738,7 +738,7 @@ impl Store {
     /// Create a command at the end of the list. It counts as reviewed: the user just wrote it.
     pub fn create_quick_command(&self, input: &QuickCommandInput) -> Result<QuickCommand> {
         let v = input.validated()?;
-        self.with_tx(|tx| {
+        let q = self.with_tx(|tx| {
             if let Some(ref bid) = v.bookmark_id {
                 if !bookmark_exists_raw(tx, bid)? {
                     return Err(Error::not_found("bookmark", bid));
@@ -757,7 +757,9 @@ impl Store {
             };
             insert_raw(tx, &q, true)?;
             Ok(q)
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        Ok(q)
     }
 
     /// Edit a command. Saving never counts as a review of what it did not change: when the text
@@ -773,7 +775,7 @@ impl Store {
         input: &QuickCommandInput,
     ) -> Result<QuickCommand> {
         let v = input.validated()?;
-        self.with_tx(|tx| {
+        let q = self.with_tx(|tx| {
             if let Some(ref bid) = v.bookmark_id {
                 if !bookmark_exists_raw(tx, bid)? {
                     return Err(Error::not_found("bookmark", bid));
@@ -785,13 +787,15 @@ impl Store {
                 set_reviewed(tx, id, Some(content_fingerprint(&v.text, v.enter)))?;
             }
             get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        Ok(q)
     }
 
     /// A copy placed right after the original ("name (copy)"). It is as reviewed as the original
     /// was (the content is the same).
     pub fn duplicate_quick_command(&self, id: &str) -> Result<QuickCommand> {
-        self.with_tx(|tx| {
+        let copy = self.with_tx(|tx| {
             let src = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
             if count_raw(tx)? >= MAX_COMMANDS {
                 return Err(QuickCommandError::TooMany.into());
@@ -820,12 +824,14 @@ impl Store {
             }
             drop(upd);
             get_raw(tx, &copy.id)?.ok_or_else(|| Error::not_found("quick command", &copy.id))
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        Ok(copy)
     }
 
     /// Delete a command. Returns whether it existed. Its id is never given out again.
     pub fn delete_quick_command(&self, id: &str) -> Result<bool> {
-        self.with_tx(|tx| {
+        let deleted = self.with_tx(|tx| {
             let n = tx
                 .prepare_cached("DELETE FROM quick_commands WHERE id = ?1")?
                 .execute([id])?;
@@ -833,7 +839,11 @@ impl Store {
                 renumber(tx)?;
             }
             Ok(n > 0)
-        })
+        })?;
+        if deleted {
+            self.notify_event(&crate::store::StoreEvent::QuickCommands);
+        }
+        Ok(deleted)
     }
 
     /// Move a command in the list. A move past an end does nothing. Returns whether the order
