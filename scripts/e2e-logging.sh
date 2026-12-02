@@ -36,7 +36,7 @@ fresh() { # fresh NAME VAR=value ...: new data directory and log folder for a va
   seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secret-pw NEKOTERM_SEED_LOG_DIR="$LOGS" "$@"
 }
 login_by_hand() { # quick connect and type the user and password at the prompts
-  key ctrl+shift+n 1.0
+  key ctrl+shift+g 1.0
   $XI type "telnet://127.0.0.1:$TELNET_PORT"; sleep 0.3
   key Return 2.0
   $XI type "tester"; key Return 1.0

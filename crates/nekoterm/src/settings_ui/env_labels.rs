@@ -445,6 +445,7 @@ impl SettingsDialog {
             message,
             confirm_label: "Delete".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,

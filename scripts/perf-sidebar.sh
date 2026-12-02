@@ -42,7 +42,7 @@ shot 02-group-expanded
 echo "mark scroll-start" >>"$OUT/notes.txt"; $XI wheel down 40; sleep 1.0; echo "mark scroll-end" >>"$OUT/notes.txt"
 shot 03-scrolled
 echo "rss_kib_after_scroll $(rss)" >>"$OUT/notes.txt"
-$XI key ctrl+shift+f; sleep 0.6
+$XI key ctrl+shift+l; sleep 0.6
 for c in h o s t - 1 9 9 - 2; do echo "mark key-$c" >>"$OUT/notes.txt"; $XI type "$c"; sleep 0.5; done
 shot 04-search-results
 echo "rss_kib_after_search $(rss)" >>"$OUT/notes.txt"

@@ -77,8 +77,9 @@ More, including the workspace layout and the `xattr` patch: [docs/building.md](d
 
 | Key | Action |
 | --- | --- |
-| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
-| Ctrl+Shift+N | quick connect (`[user@]host[:port]`, SSH config alias, `telnet://host`, `serial:<port>`) |
+| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (the tab, when it has one pane) |
+| Ctrl+Shift+N | new window |
+| Ctrl+Shift+G | quick connect (`[user@]host[:port]`, SSH config alias, `telnet://host`, `serial:<port>`) |
 | Ctrl+Shift+P | command palette: every action with its shortcut |
 | Ctrl+Shift+B | show or hide the sidebar with bookmarks |
 | Ctrl+Shift+D / Ctrl+Shift+S | split pane right / down |

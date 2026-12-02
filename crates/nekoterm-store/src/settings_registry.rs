@@ -867,11 +867,11 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Bool,
         DefaultValue::Bool(true),
         Some(Page::General),
-        "Ask before closing a window with open sessions",
+        "Ask before closing tabs, panes or windows with running sessions",
         "",
     )
     .portable()
-    .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
+    .keywords(&["quit", "exit", "warn", "confirmation", "close window", "close tab", "close pane"]),
     row(
         "ui.locale",
         Kind::Choice(LOCALES),
@@ -1760,6 +1760,14 @@ static REGISTRY: &[SettingInfo] = &[
         "Imported keyboard shortcuts you allowed to open a bookmark",
     )
     .secret(),
+    row(
+        "ui.shell_integration_hint_shown",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        None,
+        "Shell integration hint shown",
+        "The one-time hint that points at the shell integration setup was shown. Absent means not yet",
+    ),
     row(
         "ui.trusted_x11_hosts",
         Kind::TextList,

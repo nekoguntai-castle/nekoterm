@@ -17,6 +17,7 @@ mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.
 rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/data}
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
 Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
@@ -85,8 +86,7 @@ $XI move $((WX+400)) $((WY+300)); $XI wheel down 6; sleep 0.8
 shot 5d-less-mouse-scrolled
 $XI type q; sleep 0.5
 $XI key ctrl+shift+w; sleep 0.8
-# a running shell asks before its tab closes
-$XI key Tab; sleep 0.3; $XI key Return; sleep 0.8
+# a shell idle at its prompt with nothing else running closes without a question
 shot 6-one-tab-left
 $XI resize "$W" 700 420; sleep 1.5
 $XI type 'stty size'; $XI key Return; sleep 0.8

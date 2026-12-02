@@ -198,6 +198,7 @@ impl McpServersDialog {
             message: "Enabling this MCP server allows NekoTerm to start the local command below and communicate over stdio when you request tools.".into(),
             confirm_label: "Confirm & Enable".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,

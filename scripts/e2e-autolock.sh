@@ -53,6 +53,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -94,7 +95,7 @@ sleep 4
 shot 37-locked-after-idle-toast
 sleep 75
 shot 38-no-second-toast
-key ctrl+shift+f 0.5; $XI type "Bravo"; sleep 0.6; key Down 0.4; key Return 2.0
+key ctrl+shift+l 0.5; $XI type "Bravo"; sleep 0.6; key Down 0.4; key Return 2.0
 shot 38b-connect-asks-for-the-master-password-because-it-locked
 check "auto-lock blocked Bravo from connecting without unlock (0 TCP connections)" '[ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" = 0 ]'
 $XI type "$MASTER"; key Return 0.4

@@ -46,6 +46,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash O="$OUT"
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -201,6 +202,8 @@ $XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
 key u 0.2; key Return 1.0
 run "stty size > \"$OUT/z_menu2\"" 0.6
 check "right-click menu, Unzoom pane: the size is back ($(cols "$OUT/z_menu2"))" '[ "$(cols "$OUT/z_menu2")" = "$(cols "$OUT/z_before")" ]'
+# A shell idle at its prompt closes without a question: give this one a job running.
+run "sleep 600 &" 0.5
 $XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
 key End 0.2; key Return 1.0
 shot p08e-menu-close-pane-asks
@@ -208,6 +211,7 @@ key Escape 0.8
 # Also verify Escape dismissed the Close-pane dialog rather than leaking into bash readline.
 run "echo ok > \"\$O/menu_close_ok\"" 0.5
 check "right-click menu, Close pane asked and Escape kept all three shells" '[ -s "$OUT/menu_close_ok" ] && pid_alive "$OUT/pid1" && pid_alive "$OUT/pid2" && pid_alive "$OUT/pid3"'
+run "kill %1" 0.5
 key ctrl+shift+z 0.8
 key alt+shift+Right 0.8
 shot p09-focus-move-ended-the-zoom
@@ -216,10 +220,12 @@ check "a focus move while zoomed ended the zoom and went to pane 2 ($(cols "$OUT
 hit f
 check "...and the keyboard is in pane 2 (hits $(hitsof 2))" '[ "$(hitsof 2)" = 2 ]'
 
-# --- 6. close the middle pane (pane 2, the top right one): asks, Enter confirms
-key ctrl+shift+x 1.0
+# --- 6. close the middle pane (pane 2, the top right one): with a job running it asks, and the
+# question starts on Close, so Enter confirms
+run "sleep 600 &" 0.5
+key ctrl+shift+w 1.0
 shot p10-close-pane-asks
-key Tab 0.4; key Return 1.2        # a dangerous dialog starts on Cancel: Tab to the confirm button
+key Return 1.2
 shot p11-pane-closed
 check "closing pane 2 ended only its shell" '! pid_alive "$OUT/pid2" && pid_alive "$OUT/pid1" && pid_alive "$OUT/pid3"'
 check "the app is still running" alive
@@ -233,19 +239,20 @@ check "exit in pane 3 closed only pane 3" '! pid_alive "$OUT/pid3" && pid_alive 
 hit h
 check "pane 1 got the keyboard and still runs (hits $(hitsof 1))" '[ "$(hitsof 1)" = 3 ]'
 
-# --- 8. a tab with three panes closes with one question
+# --- 8. a tab with three panes (one running a job) closes with one question, which starts on Close
 key ctrl+shift+d 1.0
 ident 4
 key ctrl+shift+s 1.0
 ident 5
+run "sleep 600 &" 0.5
 shot p13-three-panes-again
 key ctrl+shift+t 1.5
 ident 6
 shot p14-second-tab
 key ctrl+shift+Tab 0.8
-key ctrl+shift+w 1.0
+key ctrl+shift+p 0.8; $XI type "close tab"; sleep 0.4; key Return 1.0   # Close tab has no default key (Ctrl+Shift+W closes the pane)
 shot p15-close-tab-asks
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot p16-tab-closed
 check "closing the tab ended all three of its shells with one answer" '! pid_alive "$OUT/pid1" && ! pid_alive "$OUT/pid4" && ! pid_alive "$OUT/pid5"'
 check "the other tab is untouched" 'pid_alive "$OUT/pid6" && alive'
@@ -282,7 +289,7 @@ check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 
 # --- 9b. a quick-connect pane: a plain split shares the address connection; a Private pane's
 # plain split is a local shell (and a toast says why: look at the shot)
-key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+key ctrl+shift+g 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 key Return 2.5; $XI type "$PASSWORD"; key Return 4.0
 shot p22c-quick-pane
 QC=$(connections)
@@ -291,7 +298,7 @@ key ctrl+shift+s 3.0
 shot p22d-quick-split-is-the-same-address
 run "echo QUICKSPLIT-\$((6*7)) > /tmp/e2e-quicksplit" 1.5
 check "a plain split of a quick-connect pane shared the connection to the same address ($QC == $(connections), $QA == $(accepted))" '[ "$(connections)" = "$QC" ] && [ "$(accepted)" = "$QA" ] && docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit'
-key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+key ctrl+shift+g 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 $XI click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)); sleep 0.4      # the "Private (save nothing)" box
 shot p22e-private-checked
 $XI click $((WX+949)) $((WY+87)); sleep 2.5      # Connect (the click on the box moved the keyboard off the field: Enter would not do)
@@ -303,7 +310,7 @@ run "echo PRIVLOCAL > \"\$O/privlocal\"" 1.0
 check "a plain split of a Private pane opened a local shell, not a connection ($PC -> $(connections))" '[ -s "$OUT/privlocal" ] && [ "$(connections)" = "$PC" ]'
 
 # --- 10. a prompt that arrives in a pane hidden by a zoom: the zoom must not hide it
-key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
+key ctrl+shift+l 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
 $XI type "$PASSWORD"; key Return 4.0
 run "echo TYPED-\$((6*7))" 1.0
 palette "down with a local shell" 1.5      # a local shell below, active (a plain split of an SSH pane is SSH)

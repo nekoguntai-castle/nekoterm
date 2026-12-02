@@ -74,7 +74,7 @@ $XI click $((WX+600)) $((WY+300)); sleep 0.5
 check "D: the app is still running after DTR, RTS, BREAK and the baud menu" alive
 
 # --- B: local echo (the first tab is closed first: a port is open once)
-key ctrl+shift+w 1.0; key Tab 0.3; key Return 1.5
+key ctrl+shift+w 1.0; key Return 1.5
 pick SerialEcho 2.0
 shot b08-echo-tab
 $XI type "echoed-text"; sleep 1.0
@@ -89,7 +89,7 @@ check "B: the local echo is not in the session log (it is not output)" '! grep -
 BEFORE=$(pts)
 key ctrl+shift+w 1.0
 shot e10-close-confirm
-key Tab 0.3; key Return 1.5
+key Return 1.5   # the question starts on Close
 AFTER=$(pts)
 check "E: closing the serial tabs released the ports" '[ "$AFTER" -lt "$BEFORE" ]'
 check "the app survived" alive

@@ -512,6 +512,7 @@ impl Root {
             // Danger: focus starts on Cancel, Enter alone never confirms, and keys typed in the
             // first moments are ignored (the window may have been busy with something else).
             danger: true,
+            starts_on_confirm: false,
             unattended: true,
             // Raised by external input: Connect and the bookmark choice also wait for a quiet
             // period without key presses, so typing under the dialog cannot reach them.

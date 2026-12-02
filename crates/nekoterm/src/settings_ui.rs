@@ -2297,6 +2297,7 @@ impl SettingsDialog {
             ),
             confirm_label: "Delete".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
@@ -2503,6 +2504,7 @@ impl SettingsDialog {
             message: "Reset all keyboard shortcuts to their defaults? Custom shortcuts and unbound actions will be lost.".into(),
             confirm_label: "Reset all".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
@@ -5938,7 +5940,7 @@ mod tests {
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
-            Err(BindError::Conflict(Action::CloseTab))
+            Err(BindError::Conflict(Action::ClosePane))
         );
         let Capture::Chord(c) = chord_from_keystroke("c", true, false, false, false) else {
             panic!("chord")
