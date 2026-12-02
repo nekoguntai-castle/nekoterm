@@ -373,12 +373,8 @@ pub struct FilesView {
     list_h: Rc<std::cell::Cell<f32>>,
     /// Docked: closes this browser (the × on its path line).
     dock_close: Option<rows::CrumbFn>,
-    /// Canonical store host key for pinned folders (`None` in Private sessions).
-    pin_host_key: Option<String>,
-    /// Cached pinned folders for `pin_host_key`, kept in sync via `StoreEvent::PinnedPathsChanged`.
-    pinned_paths: Vec<nekoterm_store::PinnedPath>,
-    /// Monotonic epoch so stale background pin loads never overwrite newer results.
-    pins_load_epoch: u64,
+    /// Canonical host key, cached pinned folders, and monotonic load epoch.
+    pin_state: pins::PinState,
     /// Store event subscription cleaned up in `Drop`.
     pins_sub: Option<(
         nekoterm_store::Store,
@@ -479,30 +475,6 @@ impl FilesView {
             Some(dir) => edit::EditManager::new(&dir),
             None => edit::EditManager::new_ephemeral(),
         };
-        let (pins_sub, pins_events_task) = if pin_host_key.is_some() {
-            if let Some(svc) = crate::app::services(cx) {
-                let store = svc.store().clone();
-                let (ptx, mut prx) = mpsc::unbounded::<()>();
-                let sub_id = store.subscribe_events(move |ev| {
-                    if matches!(ev, nekoterm_store::StoreEvent::PinnedPathsChanged) {
-                        let _ = ptx.unbounded_send(());
-                    }
-                });
-                let task = cx.spawn(async move |this, cx| {
-                    while prx.next().await.is_some() {
-                        while prx.try_recv().is_ok() {}
-                        if this.update(cx, |v, cx| v.reload_pinned_paths(cx)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                (Some((store, sub_id)), Some(task))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
         let mut view = FilesView {
             host,
             link: Link::Connecting,
@@ -564,12 +536,11 @@ impl FilesView {
             marked: false,
             list_h: Rc::new(std::cell::Cell::new(0.0)),
             dock_close: None,
-            pin_host_key,
-            pinned_paths: Vec::new(),
-            pins_load_epoch: 0,
-            pins_sub,
-            _pins_events_task: pins_events_task,
+            pin_state: pins::PinState::new(private, pin_host_key),
+            pins_sub: None,
+            _pins_events_task: None,
         };
+        view.ensure_pins_subscription(cx);
         view.reload_pinned_paths(cx);
         view
     }
@@ -666,9 +637,9 @@ impl FilesView {
         let (pin, pinned, pin_private) = pins::bar_pin_state(
             self.private,
             connected,
-            self.pin_host_key.is_some(),
+            self.pin_state.host_key().is_some(),
             self.cwd.as_bytes(),
-            &self.pinned_paths,
+            self.pin_state.pins(),
         );
         BarState {
             up: self.cwd.parent().is_some(),
@@ -744,27 +715,66 @@ impl FilesView {
     }
 
     pub fn pinned_paths(&self) -> &[nekoterm_store::PinnedPath] {
-        &self.pinned_paths
+        self.pin_state.pins()
+    }
+
+    fn ensure_pins_subscription(&mut self, cx: &mut Context<Self>) {
+        if self.private || self.pin_state.host_key().is_none() || self.pins_sub.is_some() {
+            return;
+        }
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        let store = svc.store().clone();
+        let (ptx, mut prx) = mpsc::unbounded::<()>();
+        let sub_id = store.subscribe_events(move |ev| {
+            if matches!(ev, nekoterm_store::StoreEvent::PinnedPathsChanged) {
+                let _ = ptx.unbounded_send(());
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            while prx.next().await.is_some() {
+                while prx.try_recv().is_ok() {}
+                if this.update(cx, |v, cx| v.reload_pinned_paths(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.pins_sub = Some((store, sub_id));
+        self._pins_events_task = Some(task);
+    }
+
+    /// Update the canonical host key used for pinned folders (e.g. after "Save as bookmark" or
+    /// retargeting). Clears prior pins, invalidates any in-flight load, ensures the store event
+    /// subscription is active, and reloads pins for the new host key.
+    pub fn set_pin_host_key(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        if !self.pin_state.set_host_key(self.private, key) {
+            return;
+        }
+        if self.pin_state.host_key().is_none() {
+            if let Some((store, id)) = self.pins_sub.take() {
+                store.unsubscribe_events(id);
+            }
+            self._pins_events_task = None;
+        } else {
+            self.ensure_pins_subscription(cx);
+            self.reload_pinned_paths(cx);
+        }
+        cx.notify();
     }
 
     pub fn reload_pinned_paths(&mut self, cx: &mut Context<Self>) {
-        if self.private {
-            return;
-        }
-        let Some(host_key) = self.pin_host_key.clone() else {
+        self.ensure_pins_subscription(cx);
+        let Some((host_key, epoch)) = self.pin_state.begin_load(self.private) else {
             return;
         };
-        self.pins_load_epoch = self.pins_load_epoch.wrapping_add(1);
-        let epoch = self.pins_load_epoch;
         crate::app::with_store(
             cx,
             move |svc| svc.store().list_pinned_paths(&host_key),
             move |this, res, cx| {
-                if this.pins_load_epoch != epoch || this.private {
-                    return;
-                }
-                if let Some(Ok(list)) = res {
-                    this.pinned_paths = list;
+                if let Some(Ok(list)) = res
+                    && this.pin_state.apply_loaded(this.private, epoch, list)
+                {
                     cx.notify();
                 }
             },
@@ -772,7 +782,7 @@ impl FilesView {
     }
 
     pub fn jump_to_pin(&mut self, pin_id: &str, cx: &mut Context<Self>) {
-        if let Some(pin) = self.pinned_paths.iter().find(|p| p.id == pin_id) {
+        if let Some(pin) = self.pin_state.pins().iter().find(|p| p.id == pin_id) {
             let path = pin.path.clone();
             self.go(RemotePath::new(path.into_bytes()), cx);
         }
@@ -782,7 +792,7 @@ impl FilesView {
         if self.private {
             return;
         }
-        let Some(host_key) = self.pin_host_key.clone() else {
+        let Some(host_key) = self.pin_state.host_key().map(str::to_string) else {
             return;
         };
         let Some(path) = pins::cwd_string(self.cwd.as_bytes()) else {
@@ -798,7 +808,9 @@ impl FilesView {
             move |svc| svc.store().toggle_pinned_path(&host_key, &path, ""),
             |this, res, cx| match res {
                 Some(Ok(_)) => {
-                    this.reload_pinned_paths(cx);
+                    if this.pins_sub.is_none() {
+                        this.reload_pinned_paths(cx);
+                    }
                 }
                 Some(Err(e)) => {
                     this.toast(
@@ -821,7 +833,9 @@ impl FilesView {
             move |svc| svc.store().remove_pinned_path(&id),
             |this, res, cx| match res {
                 Some(Ok(())) => {
-                    this.reload_pinned_paths(cx);
+                    if this.pins_sub.is_none() {
+                        this.reload_pinned_paths(cx);
+                    }
                 }
                 Some(Err(e)) => {
                     this.toast(
@@ -867,7 +881,9 @@ impl FilesView {
             move |svc| svc.store().rename_pinned_path(&id, &label),
             |this, res, cx| match res {
                 Some(Ok(())) => {
-                    this.reload_pinned_paths(cx);
+                    if this.pins_sub.is_none() {
+                        this.reload_pinned_paths(cx);
+                    }
                 }
                 Some(Err(e)) => {
                     this.toast(
@@ -4413,9 +4429,9 @@ impl Render for FilesView {
                 let (can_pin, is_pinned, is_private) = pins::bar_pin_state(
                     self.private,
                     connected,
-                    self.pin_host_key.is_some(),
+                    self.pin_state.host_key().is_some(),
                     self.cwd.as_bytes(),
-                    &self.pinned_paths,
+                    self.pin_state.pins(),
                 );
                 let tip = pins::pin_button_tooltip(is_private, can_pin, is_pinned);
                 let mut btn = div()
@@ -4688,13 +4704,13 @@ impl Render for FilesView {
                 this.upload_paths(into, paths.paths().to_vec(), cx)
             }))
             .child(measure);
-        let pin_strip = if !self.private && !self.pinned_paths.is_empty() {
+        let pin_strip = if !self.private && !self.pin_state.pins().is_empty() {
             let cwd_norm = pins::cwd_string(self.cwd.as_bytes());
             let me_jump = me.clone();
             let me_remove = me.clone();
             let me_rename = me.clone();
             Some(pins::render_pin_strip(
-                &self.pinned_paths,
+                self.pin_state.pins(),
                 cwd_norm.as_deref(),
                 connected,
                 compact,
@@ -5007,7 +5023,7 @@ mod focus_tests {
         let events = Rc::new(RefCell::new(Vec::<String>::new()));
         let prop_in = propagated.clone();
         let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, cx| {
-            let view = cx.new(|cx| FilesView::new("host".into(), queue, false, cx));
+            let view = cx.new(|cx| FilesView::new("host".into(), queue, false, None, cx));
             FilesKeyHost {
                 view,
                 propagated: prop_in,
@@ -5094,7 +5110,8 @@ mod focus_tests {
     #[gpui::test]
     fn private_tabs_refuse_local_editing_with_clear_message(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
-        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, true, cx));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, true, None, cx));
         let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
         let toasts_sub = toasts.clone();
         cx.update(|_, cx| {
@@ -5369,6 +5386,40 @@ mod focus_tests {
                 v.set_link(Link::Connecting, cx);
                 assert!(!v.editing_path, "disconnect must exit editing_path");
             });
+        });
+    }
+
+    #[gpui::test]
+    fn set_pin_host_key_switches_loaded_pins_and_invalidates_prior_host(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let old_key = nekoterm_store::pinned_paths::host_key_for_target("alice", "h.example", 22);
+        let new_key = nekoterm_store::pinned_paths::host_key_for_bookmark("bm-1");
+        store.add_pinned_path(&old_key, "/var/log", "Logs").unwrap();
+        store.add_pinned_path(&new_key, "/srv/app", "App").unwrap();
+        cx.update(|cx| cx.set_global(crate::app::Services::new(store)));
+
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let k1 = old_key.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| {
+            FilesView::new("h.example".into(), queue, false, Some(k1), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.pinned_paths().len(), 1);
+            assert_eq!(v.pinned_paths()[0].path, "/var/log");
+        });
+
+        let k2 = new_key.clone();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pin_host_key(Some(k2), cx);
+                assert!(v.pinned_paths().is_empty());
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.pinned_paths().len(), 1);
+            assert_eq!(v.pinned_paths()[0].path, "/srv/app");
         });
     }
 }

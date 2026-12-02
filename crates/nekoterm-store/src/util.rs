@@ -24,9 +24,11 @@ pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
 }
 
-/// A name for a report line: the first 60 characters, control characters shown as spaces.
+/// A name for a report line: the first 60 characters, control characters shown as spaces and
+/// bidi/zero-width format characters stripped so untrusted names cannot spoof report text.
 pub(crate) fn shown_name(s: &str) -> String {
     s.chars()
+        .filter(|c| !is_unsafe_id_char(*c) || c.is_control())
         .take(60)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

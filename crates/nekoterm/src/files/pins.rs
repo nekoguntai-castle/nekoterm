@@ -21,6 +21,90 @@ use crate::ui::tooltip::tooltip;
 /// Maximum displayed label length for a pinned folder chip.
 const MAX_CHIP_LABEL_CHARS: usize = 32;
 
+/// Minimum docked left-panel width (in logical pixels) required to show the standalone
+/// `files-bar-pin` icon button on the shared Files toolbar. Below this width, pinning and
+/// pinned quick-jumps remain accessible via the toolbar's `"..."` menu (`files-bar-more`) and
+/// the compact chip strip, ensuring `files-bar-more` never clips at `MIN_SIDEBAR_WIDTH (180 px)`.
+pub const DOCKED_PIN_BUTTON_MIN_WIDTH: f32 = 220.0;
+
+/// Whether the docked Files toolbar should show the standalone Pin icon button.
+pub fn show_docked_pin_button(remote: bool, panel_width: f32) -> bool {
+    remote && panel_width.is_finite() && panel_width >= DOCKED_PIN_BUTTON_MIN_WIDTH
+}
+
+/// Fixed non-label horizontal chrome width (in logical pixels) of the docked Files toolbar:
+/// 3 px left stripe + 6 px label left margin + 4 px right padding + buttons (24 px each) +
+/// 1 px flex gap between children.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn docked_toolbar_fixed_width(show_pin: bool) -> f32 {
+    let buttons = if show_pin { 8.0 } else { 7.0 };
+    // Children: stripe + label + `buttons` => (buttons + 1) gaps of 1 px.
+    let gaps = buttons + 1.0;
+    3.0 + 6.0 + 4.0 + buttons * 24.0 + gaps
+}
+
+/// Cached pinned-folder state and monotonic load-epoch guard for a [`super::FilesView`].
+#[derive(Debug, Default, Clone)]
+pub struct PinState {
+    host_key: Option<String>,
+    pins: Vec<PinnedPath>,
+    load_epoch: u64,
+}
+
+impl PinState {
+    pub fn new(private: bool, host_key: Option<String>) -> Self {
+        Self {
+            host_key: if private { None } else { host_key },
+            pins: Vec::new(),
+            load_epoch: 0,
+        }
+    }
+
+    pub fn host_key(&self) -> Option<&str> {
+        self.host_key.as_deref()
+    }
+
+    pub fn pins(&self) -> &[PinnedPath] {
+        &self.pins
+    }
+
+    /// Update the canonical host key (for example after "Save as bookmark" or retargeting).
+    /// Returns `true` if the key changed, clearing prior pins and bumping `load_epoch` so any
+    /// in-flight background load for the previous key is discarded on arrival.
+    pub fn set_host_key(&mut self, private: bool, key: Option<String>) -> bool {
+        if private {
+            return false;
+        }
+        if self.host_key == key {
+            return false;
+        }
+        self.host_key = key;
+        self.pins.clear();
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Start a background load for the current host key, advancing `load_epoch`.
+    pub fn begin_load(&mut self, private: bool) -> Option<(String, u64)> {
+        if private {
+            return None;
+        }
+        let key = self.host_key.clone()?;
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        Some((key, self.load_epoch))
+    }
+
+    /// Commit a background load result only when `epoch` matches the latest load epoch and the
+    /// view is not Private. Returns `true` if the cached list was updated.
+    pub fn apply_loaded(&mut self, private: bool, epoch: u64, list: Vec<PinnedPath>) -> bool {
+        if private || self.load_epoch != epoch {
+            return false;
+        }
+        self.pins = list;
+        true
+    }
+}
+
 /// Convert a Files-toggle [`HostKey`] into the store's canonical pinned-path `host_key`.
 ///
 /// Returns `None` for Private sessions (so they never read or write persisted pins) or if
@@ -376,5 +460,68 @@ mod tests {
             bar_pin_state(false, true, true, b"/var/\xffbad", &pins),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn pin_state_switches_host_key_clears_old_pins_and_ignores_stale_loads() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let old_key = host_key_for_target("alice", "web.example", 22);
+        let new_key = host_key_for_bookmark("bm-web");
+        store.add_pinned_path(&old_key, "/var/log", "Old").unwrap();
+        store.add_pinned_path(&new_key, "/srv/app", "New").unwrap();
+
+        let mut st = PinState::new(false, Some(old_key.clone()));
+        let (k1, ep1) = st.begin_load(false).expect("load 1");
+        assert_eq!(k1, old_key);
+        let old_list = store.list_pinned_paths(&k1).unwrap();
+        assert!(st.apply_loaded(false, ep1, old_list.clone()));
+        assert_eq!(st.pins().len(), 1);
+        assert_eq!(st.pins()[0].path, "/var/log");
+
+        // Start a second load for the old key, then adopt a bookmark before it finishes.
+        let (_k_stale, stale_ep) = st.begin_load(false).expect("stale load");
+        assert!(st.set_host_key(false, Some(new_key.clone())));
+        assert!(
+            st.pins().is_empty(),
+            "changing host key must clear old pins"
+        );
+
+        // Stale load from old epoch is rejected.
+        assert!(!st.apply_loaded(false, stale_ep, old_list));
+        assert!(st.pins().is_empty());
+
+        // New key loads its own pins cleanly.
+        let (k2, ep2) = st.begin_load(false).expect("load 2");
+        assert_eq!(k2, new_key);
+        let new_list = store.list_pinned_paths(&k2).unwrap();
+        assert!(st.apply_loaded(false, ep2, new_list));
+        assert_eq!(st.pins().len(), 1);
+        assert_eq!(st.pins()[0].path, "/srv/app");
+
+        // Private sessions never accept a host key or load results.
+        let mut priv_st = PinState::new(true, Some(new_key.clone()));
+        assert_eq!(priv_st.host_key(), None);
+        assert!(!priv_st.set_host_key(true, Some(new_key)));
+        assert!(priv_st.begin_load(true).is_none());
+    }
+
+    #[test]
+    fn docked_toolbar_hides_pin_button_when_narrow_to_prevent_more_clipping() {
+        const MIN_SIDEBAR_W: f32 = 180.0;
+        assert!(!show_docked_pin_button(true, MIN_SIDEBAR_W));
+        assert!(!show_docked_pin_button(true, 219.9));
+        assert!(show_docked_pin_button(true, DOCKED_PIN_BUTTON_MIN_WIDTH));
+        assert!(!show_docked_pin_button(false, 320.0));
+
+        // At 220 px with the pin button shown, fixed chrome leaves room for label + more button.
+        assert!(
+            docked_toolbar_fixed_width(true) <= DOCKED_PIN_BUTTON_MIN_WIDTH,
+            "fixed width {} exceeds threshold {}",
+            docked_toolbar_fixed_width(true),
+            DOCKED_PIN_BUTTON_MIN_WIDTH
+        );
+        // Without the pin button, chrome fits comfortably below 200 px (and 25 px slimmer than with it).
+        assert!(docked_toolbar_fixed_width(false) < docked_toolbar_fixed_width(true));
+        assert!(docked_toolbar_fixed_width(false) <= 190.0);
     }
 }
