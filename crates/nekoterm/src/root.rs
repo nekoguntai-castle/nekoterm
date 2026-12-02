@@ -14859,6 +14859,7 @@ mod gpui_tests {
         });
         let about = DialogKind::About;
         let settings = DialogKind::Settings(SettingsSection::General);
+        let settings_quick_new = DialogKind::SettingsQuickNew;
 
         for (label, expected, kind) in [
             (
@@ -14881,6 +14882,11 @@ mod gpui_tests {
                 "settings",
                 crate::ui::modal::backdrop_dismisses(&settings),
                 settings,
+            ),
+            (
+                "settings-quick-new",
+                crate::ui::modal::backdrop_dismisses(&settings_quick_new),
+                settings_quick_new,
             ),
         ] {
             cx.update(|window, app| {

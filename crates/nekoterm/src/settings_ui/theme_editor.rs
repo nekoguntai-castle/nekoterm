@@ -31,7 +31,7 @@ impl ThemeEditUi {
         }
     }
 
-    fn clear_draft(&mut self) {
+    pub(super) fn clear_draft(&mut self) {
         self.draft_gen.next();
         self.draft = None;
         self.fields.clear();
@@ -287,5 +287,37 @@ impl SettingsDialog {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
         }
         Some(col)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::theme::builtin_themes;
+
+    #[test]
+    fn clear_draft_drops_dirty_draft_message_and_advances_generation() {
+        let mut custom = builtin_themes().remove(0);
+        custom.id = "custom:test-clear".into();
+        let mut draft = Draft::open(&custom).expect("open custom draft");
+        draft
+            .set_hex(Slot::Foreground, "#112233")
+            .expect("valid colour");
+        assert!(draft.is_dirty());
+
+        let mut ui = ThemeEditUi {
+            draft: Some(draft),
+            msg: Some((false, "unsaved".into())),
+            ..ThemeEditUi::default()
+        };
+        let prev_gen = ui.draft_gen.next();
+        assert!(ui.draft_gen.is_current(prev_gen));
+
+        ui.clear_draft();
+
+        assert!(ui.draft.is_none());
+        assert!(ui.fields.is_empty());
+        assert!(ui.msg.is_none());
+        assert!(!ui.draft_gen.is_current(prev_gen));
     }
 }

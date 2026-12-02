@@ -1988,12 +1988,19 @@ impl SettingsDialog {
         }
     }
 
-    /// Show another page. A theme that was only previewed does not come along.
+    /// Discard per-section transient edits (key capture, theme preview, unsaved theme draft)
+    /// when leaving the active page.
+    fn leave_section(&mut self, cx: &mut Context<Self>) {
+        self.bg.wanted = Default::default();
+        self.clear_key_edit();
+        self.revert_theme_pick(cx);
+        self.te.clear_draft();
+    }
+
+    /// Show another page. A theme that was only previewed or edited without saving does not come along.
     fn go_to(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
-            self.bg.wanted = Default::default();
-            self.clear_key_edit();
-            self.revert_theme_pick(cx);
+            self.leave_section(cx);
         }
         self.section = section;
     }
@@ -2152,9 +2159,7 @@ impl SettingsDialog {
         self.bg.wanted = Default::default();
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
-            // A theme that was only previewed does not come along.
-            self.clear_key_edit();
-            self.revert_theme_pick(cx);
+            self.leave_section(cx);
         }
         if scroll_resets(self.section, sec) {
             self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -4574,7 +4579,7 @@ impl SettingsDialog {
                 );
             }
             let preview_spec = preview::PreviewSpec::from_settings(&self.s, &t, &self.fonts);
-            let sample = preview::render_terminal_preview(&preview_spec, p);
+            let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
                 .child(div().text_size(px(14.0)).child(t.name.clone()))
                 .child(strip)
