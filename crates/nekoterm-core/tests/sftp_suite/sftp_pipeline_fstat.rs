@@ -444,16 +444,19 @@ async fn short_read_invalidates_speculative_end_fstat() {
     );
 }
 
-/// Resuming a paused download (`start > 0`) discards any offset-0 prefetch and resumes accurately
-/// from `start`, producing byte-exact output.
+/// Resuming a paused download (`start > 0`) skips the offset-0 prefetch entirely (sending zero
+/// reads at offset 0 on the resumed attempt) and resumes accurately from `start`, producing
+/// byte-exact output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
     let mem = Mem::new();
     let payload = pattern(512_000, 13);
     mem.file("/src/big", payload.clone(), 0o644, 3_000);
 
-    let poison_offset_zero = Arc::new(AtomicBool::new(false));
-    let poison2 = poison_offset_zero.clone();
+    let on_resume_attempt = Arc::new(AtomicBool::new(false));
+    let on_resume2 = on_resume_attempt.clone();
+    let resume_offset_zero_reads = Arc::new(AtomicUsize::new(0));
+    let resume_zero2 = resume_offset_zero_reads.clone();
     let park_once = Arc::new(AtomicBool::new(false));
 
     let (c, srv) = serve(&mem, ServerCfg::default(), move |r: &Req| {
@@ -462,10 +465,8 @@ async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
             if r.offset == 131_072 && !park_once.swap(true, Ordering::SeqCst) {
                 return Hook::Park("pause_mid".into());
             }
-            // On attempt 2 (resuming from >= 128 KiB), return distinct garbage for offset 0:
-            // if the offset-0 prefetch were not discarded, the output would be corrupted.
-            if r.offset == 0 && poison2.load(Ordering::SeqCst) {
-                return Hook::Reply(vec![data(r.id, &vec![0xFFu8; r.len as usize])]);
+            if r.offset == 0 && on_resume2.load(Ordering::SeqCst) {
+                resume_zero2.fetch_add(1, Ordering::SeqCst);
             }
         }
         Hook::Pass
@@ -520,8 +521,8 @@ async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
     );
     srv.release("pause_mid");
 
-    // Second attempt: resumes from start > 0, discarding the poisoned offset-0 prefetch.
-    poison_offset_zero.store(true, Ordering::SeqCst);
+    // Second attempt: resumes from start > 0 without issuing any offset-0 prefetch read.
+    on_resume_attempt.store(true, Ordering::SeqCst);
     let r2 = run_transfer_with(
         &Place::Remote(c, "/src/big".into()),
         &Place::Local(dst.clone()),
@@ -549,6 +550,11 @@ async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
         }
         other => panic!("expected Completed, got {other:?}"),
     }
+    assert_eq!(
+        resume_offset_zero_reads.load(Ordering::SeqCst),
+        0,
+        "resumed attempt must not issue an offset-0 prefetch read"
+    );
     assert_eq!(std::fs::read(&dst).unwrap(), payload);
     assert_eq!(count_partials(tmp.path()), 0);
 }
@@ -721,5 +727,319 @@ async fn zero_byte_remote_download_succeeds_without_prefetch_read() {
     );
     assert_eq!(std::fs::read(&dst).unwrap(), Vec::<u8>::new());
     assert_eq!(srv.count_for(FSTAT, "/src/empty"), 2);
+    assert_eq!(count_partials(tmp.path()), 0);
+}
+
+/// Regression (Finding 1): if the server silences `READ(0)` while answering subsequent chunks,
+/// `transfer_pass` must not block waiting on `READ(0)` so `pump` still pipelines chunks `1..depth`
+/// and `stuck_request_timeout` trips promptly (matching `sftp_review::finding13`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silenced_read_at_zero_trips_stuck_request_timeout() {
+    let mem = Mem::new();
+    mem.file("/src/stuck", pattern(256_000, 3), 0o644, 1_000);
+
+    let (c, _srv) = serve_with(
+        &mem,
+        ServerCfg::default(),
+        |r: &Req| {
+            if r.ty == READ && r.path.as_deref() == Some("/src/stuck") && r.offset == 0 {
+                Hook::Silence
+            } else {
+                Hook::Pass
+            }
+        },
+        SftpOptions {
+            stuck_request_timeout: Duration::from_millis(800),
+            request_timeout: Duration::from_secs(30),
+            ..SftpOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_transfer(
+            &Place::Remote(c, "/src/stuck".into()),
+            &Place::Local(tmp.path().join("out")),
+            dl_opts(),
+            ControlToken::new(),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("silenced READ(0) must trip stuck_request_timeout instead of hanging");
+
+    assert!(
+        matches!(res, Err(SftpError::Timeout { .. })),
+        "expected Timeout, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Regression (Finding 1): when `FSTAT` #1 succeeds and `READ(0)` is parked, `ctl.pause()`
+/// returns `Paused` promptly without ever releasing `READ(0)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_read_at_zero_allows_immediate_pause() {
+    let mem = Mem::new();
+    mem.file("/src/pause0", pattern(65_536, 5), 0o644, 1_000);
+
+    let (c, srv) = serve(&mem, ServerCfg::default(), |r: &Req| {
+        if r.ty == READ && r.path.as_deref() == Some("/src/pause0") && r.offset == 0 {
+            Hook::Park("read0".into())
+        } else {
+            Hook::Pass
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctl = ControlToken::new();
+    let ctl2 = ctl.clone();
+    let dst = tmp.path().join("out");
+    let task = tokio::spawn(async move {
+        run_transfer(
+            &Place::Remote(c, "/src/pause0".into()),
+            &Place::Local(dst),
+            dl_opts(),
+            ctl2,
+            |_| {},
+        )
+        .await
+    });
+
+    wait_until(|| srv.is_parked("read0"), "READ(0) parked").await;
+    ctl.pause();
+
+    let res = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("pause must not block on parked READ(0)")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(res, TransferResult::File(FileOutcome::Paused)),
+        "expected Paused, got {res:?}"
+    );
+}
+
+/// Regression (Finding 1): when `FSTAT` #1 reports `source_moved` while the first handle's
+/// `READ(0)` is parked, `transfer_pass` drops the prefetched read and replans immediately without
+/// ever releasing handle 1's `READ(0)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_read_at_zero_does_not_block_source_moved_replan() {
+    let mem = Mem::new();
+    let old = vec![b'A'; 4096];
+    let new = vec![b'B'; 8192];
+    mem.file("/src/moved", old, 0o644, 1_000);
+
+    let m2 = mem.clone();
+    let new2 = new.clone();
+    let open_once = Arc::new(AtomicBool::new(false));
+    let park_once = Arc::new(AtomicBool::new(false));
+
+    let (c, _srv) = serve(&mem, ServerCfg::default(), move |r: &Req| {
+        if r.ty == OPEN
+            && r.path.as_deref() == Some("/src/moved")
+            && !open_once.swap(true, Ordering::SeqCst)
+        {
+            m2.file("/src/moved", new2.clone(), 0o644, 1_001);
+        }
+        if r.ty == READ
+            && r.path.as_deref() == Some("/src/moved")
+            && r.offset == 0
+            && !park_once.swap(true, Ordering::SeqCst)
+        {
+            // Never released: pass 1 must replan immediately after FSTAT #1 sees the move.
+            return Hook::Park("stale_read0".into());
+        }
+        Hook::Pass
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("moved");
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_transfer(
+            &Place::Remote(c, "/src/moved".into()),
+            &Place::Local(dst.clone()),
+            dl_opts(),
+            ControlToken::new(),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("source_moved replan must not block on handle 1's parked READ(0)")
+    .unwrap();
+
+    assert!(
+        matches!(
+            res,
+            TransferResult::File(FileOutcome::Completed { bytes: 8192, .. })
+        ),
+        "{res:?}"
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), new);
+    assert_eq!(count_partials(tmp.path()), 0);
+}
+
+/// Regression (Finding 3): if chunk 1 gets a short read before chunk 0 returns `EOF`, and chunk 1's
+/// follow-up read also returns `EOF`, chunk 1's post-EOF buffer is never inserted into `done` and
+/// the transfer ends cleanly with `SizeMismatch` (when `fstat` still claims the old size) or
+/// replans cleanly (when `fstat` reflects the truncation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_eof_short_read_slot_is_not_inserted_into_done() {
+    let mem = Mem::new();
+    // Backing file is empty so Hook::Park on READ(0) and READ(32868) parks FX_EOF replies,
+    // while LSTAT/STAT/FSTAT claim 65536 bytes and READ(32768) replies short with 100 bytes.
+    mem.file("/src/race", Vec::new(), 0o644, 1_000);
+
+    let short_replied = Arc::new(AtomicBool::new(false));
+    let short2 = short_replied.clone();
+    let followup_seen = Arc::new(AtomicBool::new(false));
+    let followup2 = followup_seen.clone();
+
+    let (c, srv) = serve(&mem, ServerCfg::default(), move |r: &Req| {
+        if r.path.as_deref() == Some("/src/race") && r.ty == READ {
+            if r.offset == 0 {
+                return Hook::Park("read0".into());
+            }
+            if r.offset == 32_768 && !short2.swap(true, Ordering::SeqCst) {
+                return Hook::Reply(vec![data(r.id, &[b'Y'; 100])]);
+            }
+            if r.offset == 32_868 {
+                followup2.store(true, Ordering::SeqCst);
+                return Hook::Park("eof1".into());
+            }
+        }
+        if matches!(r.ty, LSTAT | STAT | FSTAT) && r.path.as_deref() == Some("/src/race") {
+            return Hook::Reply(vec![attrs(r.id, 0o100_644, Some(65_536))]);
+        }
+        Hook::Pass
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("race");
+    let task = tokio::spawn(async move {
+        run_transfer(
+            &Place::Remote(c, "/src/race".into()),
+            &Place::Local(dst),
+            dl_opts(),
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+    });
+
+    // Wait until chunk 0's EOF is parked AND chunk 1 received its 100-byte short read AND
+    // chunk 1's follow-up EOF at 32868 is parked.
+    wait_until(
+        || {
+            srv.is_parked("read0")
+                && short_replied.load(Ordering::SeqCst)
+                && followup_seen.load(Ordering::SeqCst)
+                && srv.is_parked("eof1")
+        },
+        "chunk 0 EOF and chunk 1 follow-up EOF both parked",
+    )
+    .await;
+
+    // Release chunk 0's EOF first (setting eof_at = Some(0)), then release chunk 1's follow-up EOF.
+    srv.release("read0");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    srv.release("eof1");
+
+    let err = task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SftpError::SizeMismatch {
+                expected: 65_536,
+                actual: 0,
+                ..
+            }
+        ),
+        "expected SizeMismatch(actual=0), got {err:?}"
+    );
+}
+
+/// Regression (Finding 4): if a speculative end-time `FSTAT` #2 is parked on the server when a
+/// short read arrives, dropping the dedicated `end_fstat` future invalidates it immediately and a
+/// fresh `FSTAT` runs once all reads finish, so the transfer completes without ever releasing the
+/// parked stale `FSTAT` #2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_stale_speculative_end_fstat_does_not_block_after_short_read() {
+    let mem = Mem::new();
+    let payload = pattern(65_536, 9);
+    mem.file("/src/short_park", payload.clone(), 0o644, 1_000);
+
+    let fstat_count = Arc::new(AtomicUsize::new(0));
+    let fstat2 = fstat_count.clone();
+    let short_once = Arc::new(AtomicBool::new(false));
+    let payload2 = payload.clone();
+
+    let (c, srv) = serve(
+        &mem,
+        ServerCfg {
+            // Small reply latency guarantees the server reads and parks speculative FSTAT #2
+            // before the client receives the short reply for READ(32768).
+            latency: Duration::from_millis(20),
+            ..ServerCfg::default()
+        },
+        move |r: &Req| {
+            if r.path.as_deref() == Some("/src/short_park") {
+                if r.ty == FSTAT && fstat2.fetch_add(1, Ordering::SeqCst) == 1 {
+                    // Park speculative FSTAT #2 forever (never released).
+                    return Hook::Park("stale_fstat2".into());
+                }
+                if r.ty == READ && r.offset == 32_768 && !short_once.swap(true, Ordering::SeqCst) {
+                    return Hook::Reply(vec![data(r.id, &payload2[32_768..49_152])]);
+                }
+            }
+            Hook::Pass
+        },
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("short_park");
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_transfer(
+            &Place::Remote(c, "/src/short_park".into()),
+            &Place::Local(dst.clone()),
+            dl_opts(),
+            ControlToken::new(),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("transfer must not wait on dropped stale FSTAT #2")
+    .unwrap();
+
+    assert!(
+        matches!(
+            res,
+            TransferResult::File(FileOutcome::Completed { bytes: 65_536, .. })
+        ),
+        "{res:?}"
+    );
+    assert!(
+        srv.is_parked("stale_fstat2"),
+        "speculative FSTAT #2 should have been sent and remained parked"
+    );
+    assert_eq!(
+        srv.count_for(FSTAT, "/src/short_park"),
+        3,
+        "expected open FSTAT #1, parked stale FSTAT #2, and fresh end FSTAT #3"
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
     assert_eq!(count_partials(tmp.path()), 0);
 }
