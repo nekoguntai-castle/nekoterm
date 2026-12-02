@@ -28,6 +28,11 @@ pub const TEXT: &str = "Prompt marks, jumps between commands and \"copy last out
 pub const FIRST_CHECK: Duration = Duration::from_secs(20);
 pub const POLL: Duration = Duration::from_secs(10);
 
+/// Set by the end-to-end scripts: the toast would cover the top of their screenshots.
+pub fn off_by_env() -> bool {
+    std::env::var_os("NEKOTERM_NO_SHELL_HINT").is_some()
+}
+
 /// Has the hint been shown already? (Absent or unreadable: no.)
 pub fn shown(s: &AppSettings) -> bool {
     s.extra.get(KEY).and_then(|v| v.as_bool()).unwrap_or(false)
@@ -50,6 +55,25 @@ pub struct Look<Id> {
     pub marks: bool,
 }
 
+/// What else a check needs to know, worked out by `Root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Stop checking: a local shell in this window has shown integration (so the user has it),
+    /// or [`MAX_CHECKS`] checks were made (no timer runs for the life of a window).
+    Done,
+    /// Not now, and the two checks in a row start over: the window is not the active one, a
+    /// dialog is open, or the settings store is not ready (the flag could not be saved).
+    NotNow,
+    /// Nothing in the way.
+    Open,
+}
+
+/// Checks per window before giving up (10 minutes at [`POLL`]).
+pub const MAX_CHECKS: u32 = 60;
+
+/// How long the hint stays on screen unless dismissed or used.
+pub const SHOWN_FOR: Duration = Duration::from_secs(30);
+
 /// What a check decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<Id> {
@@ -67,11 +91,15 @@ pub enum Step<Id> {
 pub fn step<Id: PartialEq + Copy>(
     already_shown: bool,
     temporary: bool,
+    gate: Gate,
     candidate: Option<Id>,
     active: Option<Look<Id>>,
 ) -> Step<Id> {
-    if already_shown || temporary {
+    if already_shown || temporary || gate == Gate::Done {
         return Step::Stop;
+    }
+    if gate == Gate::NotNow {
+        return Step::Wait { candidate: None };
     }
     let now = active
         .filter(|l| l.local && l.live && !l.marks)
@@ -98,16 +126,19 @@ mod tests {
     #[test]
     fn a_local_shell_without_marks_twice_in_a_row_shows_the_hint() {
         assert_eq!(
-            step(false, false, None, local(1, false)),
+            step(false, false, Gate::Open, None, local(1, false)),
             Step::Wait { candidate: Some(1) }
         );
-        assert_eq!(step(false, false, Some(1), local(1, false)), Step::Show);
+        assert_eq!(
+            step(false, false, Gate::Open, Some(1), local(1, false)),
+            Step::Show
+        );
     }
 
     #[test]
     fn a_different_pane_at_the_second_check_starts_over() {
         assert_eq!(
-            step(false, false, Some(1), local(2, false)),
+            step(false, false, Gate::Open, Some(1), local(2, false)),
             Step::Wait { candidate: Some(2) }
         );
     }
@@ -115,7 +146,7 @@ mod tests {
     #[test]
     fn marks_remote_panes_and_ended_shells_never_show_it() {
         assert_eq!(
-            step(false, false, Some(1), local(1, true)),
+            step(false, false, Gate::Open, Some(1), local(1, true)),
             Step::Wait { candidate: None }
         );
         let remote = Some(Look {
@@ -125,7 +156,7 @@ mod tests {
             marks: false,
         });
         assert_eq!(
-            step(false, false, Some(1), remote),
+            step(false, false, Gate::Open, Some(1), remote),
             Step::Wait { candidate: None }
         );
         let ended = Some(Look {
@@ -135,19 +166,46 @@ mod tests {
             marks: false,
         });
         assert_eq!(
-            step(false, false, Some(1), ended),
+            step(false, false, Gate::Open, Some(1), ended),
             Step::Wait { candidate: None }
         );
         assert_eq!(
-            step::<u32>(false, false, Some(1), None),
+            step::<u32>(false, false, Gate::Open, Some(1), None),
             Step::Wait { candidate: None }
         );
     }
 
     #[test]
     fn once_shown_or_in_a_temporary_profile_it_stops() {
-        assert_eq!(step(true, false, Some(1), local(1, false)), Step::Stop);
-        assert_eq!(step(false, true, Some(1), local(1, false)), Step::Stop);
+        assert_eq!(
+            step(true, false, Gate::Open, Some(1), local(1, false)),
+            Step::Stop
+        );
+        assert_eq!(
+            step(false, true, Gate::Open, Some(1), local(1, false)),
+            Step::Stop
+        );
+    }
+
+    #[test]
+    fn an_inactive_window_or_an_open_dialog_waits_and_starts_over() {
+        assert_eq!(
+            step(false, false, Gate::NotNow, Some(1), local(1, false)),
+            Step::Wait { candidate: None }
+        );
+        assert_eq!(
+            step(false, false, Gate::Open, None, local(1, false)),
+            Step::Wait { candidate: Some(1) },
+            "two checks in a row again after the pause"
+        );
+    }
+
+    #[test]
+    fn integration_seen_or_the_check_limit_stops() {
+        assert_eq!(
+            step(false, false, Gate::Done, Some(1), local(1, false)),
+            Step::Stop
+        );
     }
 
     #[test]

@@ -35,6 +35,7 @@ Host *
   ServerAliveInterval 5
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" NEKOTERM_EXPORT_DIR="$OUT/exports" NEKOTERM_PERF=1
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 # The first save resolves the secret backend (Automatic) by probing the system keychain. A developer's
 # keyring that is locked shows its own unlock dialog and the app then (rightly) waits for it, which this
