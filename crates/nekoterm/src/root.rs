@@ -2278,6 +2278,9 @@ impl Root {
                             cx.notify();
                         }
                     }
+                    SshEvent::FilesLocalChanged(p) => {
+                        this.refresh_local_if_affected(p, cx);
+                    }
                 })
             }
             Pane::Stream(view) => {

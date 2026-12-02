@@ -594,6 +594,9 @@ impl Root {
             SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
                 cx.notify();
             }
+            SshEvent::FilesLocalChanged(p) => {
+                self.refresh_local_if_affected(p, cx);
+            }
             _ => {}
         }
     }
@@ -856,7 +859,72 @@ impl Root {
 
     /// A command of the toolbar, on the side it acts on.
     pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        if a == BarAction::CompareSync {
+            self.open_dock_compare(cx);
+            return;
+        }
         self.bar_act_on(self.acting_side(), a, window, cx);
+    }
+
+    fn dock_compare_state(
+        &self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        cx: &gpui::App,
+    ) -> (bool, &'static str) {
+        let remote_ok = shown_remote.is_some_and(|(_, f)| f.read(cx).can_compare());
+        if !remote_ok {
+            return (false, "Compare & sync: connect to a remote folder first");
+        }
+        // When only the remote browser is shown, Compare opens the local folder picker rather
+        // than silently pairing with a hidden local browser.
+        if !self.panel.side.shows_local() {
+            return (true, "Compare & sync remote folder with a local folder...");
+        }
+        let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
+        if local_dir.is_some() {
+            (true, "Compare & sync local and remote folders")
+        } else {
+            (
+                false,
+                "Compare & sync: open a local folder first (cannot compare Drives root)",
+            )
+        }
+    }
+
+    fn open_dock_compare(&mut self, cx: &mut Context<Self>) {
+        let Some((_, remote)) = self.shown_remote(cx) else {
+            return;
+        };
+        if !remote.read(cx).can_compare() {
+            return;
+        }
+        if !self.panel.side.shows_local() {
+            remote.update(cx, |v, cx| v.open_compare_picker(cx));
+            cx.notify();
+            return;
+        }
+        let Some(local_dir) = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path()) else {
+            return;
+        };
+        remote.update(cx, |v, cx| v.open_compare_with(local_dir, cx));
+        cx.notify();
+    }
+
+    /// Refresh the docked local browser if its shown directory overlaps `changed`.
+    pub(super) fn refresh_local_if_affected(
+        &mut self,
+        changed: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((l, _)) = &self.local {
+            let overlaps = l.read(cx).cwd_path().is_some_and(|cwd| {
+                cwd == changed || cwd.starts_with(changed) || changed.starts_with(&cwd)
+            });
+            if overlaps {
+                let l = l.clone();
+                l.update(cx, |v, cx| v.refresh(cx));
+            }
+        }
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
@@ -1054,7 +1122,8 @@ impl Root {
                 cx,
             ));
         let panel_w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
-        if crate::files::pins::show_docked_pin_button(remote, panel_w) {
+        let pin_shown = crate::files::pins::show_docked_pin_button(remote, panel_w);
+        if pin_shown {
             let pin_tip = crate::files::pins::pin_button_tooltip(s.pin_private, s.pin, s.pinned);
             let mut pin_btn = self.bar_button(
                 "files-bar-pin",
@@ -1072,6 +1141,7 @@ impl Root {
             }
             bar = bar.child(pin_btn);
         }
+        let compare_avail_w = if pin_shown { panel_w - 25.0 } else { panel_w };
         bar.child(self.bar_button(
             "files-bar-upload",
             icons::UPLOAD,
@@ -1096,6 +1166,20 @@ impl Root {
             BarAction::NewFolder,
             cx,
         ))
+        .when(
+            left_panel::metrics::toolbar_shows_compare(compare_avail_w),
+            |d| {
+                let (cmp_ok, cmp_tip) = self.dock_compare_state(shown_remote, cx);
+                d.child(self.bar_button(
+                    "files-bar-compare",
+                    icons::COMPARE_SYNC,
+                    cmp_tip,
+                    cmp_ok,
+                    BarAction::CompareSync,
+                    cx,
+                ))
+            },
+        )
         .child(more)
         .into_any_element()
     }
@@ -1152,6 +1236,9 @@ impl Root {
                 .enabled(s.delete)
                 .danger(),
         );
+        let sr = self.shown_remote(cx);
+        let (cmp_ok, _) = self.dock_compare_state(sr.as_ref(), cx);
+        items.push(MenuItem::new("bar-compare", "Compare & sync...").enabled(cmp_ok));
         items.push(
             MenuItem::new("bar-copy-path", "Copy path")
                 .enabled(s.copy_path)
@@ -1239,6 +1326,7 @@ impl Root {
             "bar-delete" => BarAction::Delete,
             "bar-drives" => BarAction::Drives,
             "bar-copy-path" => BarAction::CopyPath,
+            "bar-compare" => BarAction::CompareSync,
             "bar-hidden" => BarAction::ToggleHidden,
             "bar-filter" => BarAction::Filter,
             "bar-path" => BarAction::EditPath,

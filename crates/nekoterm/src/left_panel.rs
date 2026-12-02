@@ -113,6 +113,28 @@ pub mod metrics {
     pub const BOOKMARKS_MIN: f32 = 96.0;
     /// The least width of one list when the two are side by side.
     pub const MIN_LIST_W: f32 = 170.0;
+    /// Minimum horizontal space reserved for the side label in the docked Files toolbar before
+    /// showing the optional Compare & Sync icon button directly on the bar (always in `...`).
+    pub const MIN_TOOLBAR_LABEL_W: f32 = 48.0;
+    const TOOLBAR_STRIPE_AND_PAD: f32 = 3.0 + 6.0 + 4.0;
+    const TOOLBAR_BTN_W: f32 = 24.0;
+    const TOOLBAR_GAP: f32 = 1.0;
+    const TOOLBAR_BASE_BUTTONS: usize = 7;
+
+    /// Total fixed pixel width of the docked Files toolbar chrome (excluding the flexible label).
+    pub fn toolbar_fixed_width(show_compare_button: bool) -> f32 {
+        let buttons = TOOLBAR_BASE_BUTTONS + usize::from(show_compare_button);
+        // Stripe + label + N buttons => N + 1 inter-item gaps.
+        TOOLBAR_STRIPE_AND_PAD
+            + (buttons as f32) * TOOLBAR_BTN_W
+            + ((buttons + 1) as f32) * TOOLBAR_GAP
+    }
+
+    /// True when `panel_width` is wide enough to show the Compare & Sync button directly on the
+    /// docked Files toolbar while keeping at least [`MIN_TOOLBAR_LABEL_W`] for the label.
+    pub fn toolbar_shows_compare(panel_width: f32) -> bool {
+        panel_width.is_finite() && panel_width >= toolbar_fixed_width(true) + MIN_TOOLBAR_LABEL_W
+    }
 
     /// The least height of one browser: path, header, four rows and the count line.
     pub fn side_min() -> f32 {
@@ -1411,5 +1433,25 @@ mod sidebar_tests {
         assert!(!n.failed(&"b".to_string()));
         assert_eq!(n.shown(), "a");
         assert!(n.arrived(&"c".to_string()));
+    }
+
+    #[test]
+    fn docked_files_toolbar_hides_compare_icon_at_min_sidebar_width_and_leaves_label_room() {
+        const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+        assert!(
+            !metrics::toolbar_shows_compare(MIN_SIDEBAR_WIDTH),
+            "at 180px the extra compare icon must stay in the ... menu to avoid overflow"
+        );
+        assert!(
+            !metrics::toolbar_shows_compare(f32::NAN),
+            "non-finite width hides optional button"
+        );
+        let threshold = metrics::toolbar_fixed_width(true) + metrics::MIN_TOOLBAR_LABEL_W;
+        assert!(!metrics::toolbar_shows_compare(threshold - 1.0));
+        assert!(metrics::toolbar_shows_compare(threshold));
+        assert!(
+            threshold - metrics::toolbar_fixed_width(true) >= metrics::MIN_TOOLBAR_LABEL_W,
+            "when shown, the label keeps at least MIN_TOOLBAR_LABEL_W"
+        );
     }
 }
