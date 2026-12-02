@@ -86,8 +86,7 @@ $XI move $((WX+400)) $((WY+300)); $XI wheel down 6; sleep 0.8
 shot 5d-less-mouse-scrolled
 $XI type q; sleep 0.5
 $XI key ctrl+shift+w; sleep 0.8
-# a running shell asks before its tab closes
-$XI key Tab; sleep 0.3; $XI key Return; sleep 0.8
+# a shell idle at its prompt with nothing else running closes without a question
 shot 6-one-tab-left
 $XI resize "$W" 700 420; sleep 1.5
 $XI type 'stty size'; $XI key Return; sleep 0.8

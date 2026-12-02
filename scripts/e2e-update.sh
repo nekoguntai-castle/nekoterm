@@ -116,6 +116,9 @@ stop_app
 # --- D: restart; the automatic check does not announce the skipped version, the manual one shows it
 dbw "DELETE FROM settings WHERE key='update.last_check'"
 start_app
+# A shell idle at its prompt is not asked about: give it something running, so the install in E and F
+# asks its quit question.
+$XI type "sleep 600"; key Return 0.5
 # The stable channel finds the one release and does not announce it; the release-candidate channel
 # leaves the skipped version out of the choice, so it finds nothing newer.
 case "$APP_VERSION" in
@@ -153,7 +156,7 @@ check "F: Cancel on the question starts nothing and the app stays" '[ ! -s "$OUT
 shot f2-ready
 key Return 3
 shot f3-quit-question-again
-key Tab 0.4; key Return 3
+key Return 3   # the question starts on "Install and close"
 check "F: the installer was started after the question (its path is logged)" '[ -s "$OUT/installer.log" ] && grep -aq "update: installer started" "$LOG"'
 INST=$(head -1 "$OUT/installer.log" 2>/dev/null)
 check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-0.2.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-0.2.0-x64.exe"'
@@ -255,10 +258,11 @@ VERIFIED0=$(count_log "update: installer verified")
 SAVED0=$(count_log "update: saved")
 export NEKOTERM_UPDATE_TEST_INSTALLER_FAIL=1
 start_app
+$XI type "sleep 600"; key Return 0.5   # a running session, so the quit question comes
 palette_check
 key shift+Tab 0.3; key Return 3
 check "I: the installer was verified" '[ "$(count_log "update: installer verified")" -gt "$VERIFIED0" ]'
-key Tab 0.4; key Return 3
+key Return 3
 shot i1-spawn-failed
 check "I: the failed start is logged in plain words" 'grep -aq "update: the installer could not be started" "$LOG"'
 check "I: nothing was written to the installer log" '[ "$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)" = "$INSTALLS" ]'

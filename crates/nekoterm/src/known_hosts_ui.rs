@@ -206,6 +206,7 @@ impl KnownHostsDialog {
             message: removal_confirmation_message(&entry),
             confirm_label: "Remove".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
