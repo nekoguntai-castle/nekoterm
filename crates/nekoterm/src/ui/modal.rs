@@ -185,6 +185,7 @@ pub fn backdrop_dismisses(kind: &crate::app::DialogKind) -> bool {
             | crate::app::DialogKind::ReportProblem
             | crate::app::DialogKind::Shortcuts
             | crate::app::DialogKind::About
+            | crate::app::DialogKind::Transfers
     )
 }
 
@@ -297,6 +298,7 @@ mod tests {
         assert!(backdrop_dismisses(&DialogKind::Shortcuts));
         assert!(backdrop_dismisses(&DialogKind::ReportProblem));
         assert!(backdrop_dismisses(&DialogKind::ShellSetup));
+        assert!(backdrop_dismisses(&DialogKind::Transfers));
 
         let confirm = |danger: bool| {
             DialogKind::Confirm(ConfirmSpec {

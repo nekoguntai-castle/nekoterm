@@ -31,6 +31,41 @@ pub const SETTING_KEY: &str = "ui.inband_transfers";
 
 /// How long a completed transfer summary stays visible before auto-dismissing.
 const DONE_AUTO_DISMISS: Duration = Duration::from_secs(8);
+/// Minimum interval between progress checkpoints written to `transfer_ledger`.
+const LEDGER_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+
+pub fn ledger_protocol(p: Protocol) -> nekoterm_store::TransferProtocol {
+    match p {
+        Protocol::Zmodem => nekoterm_store::TransferProtocol::Zmodem,
+        Protocol::Xmodem(_) => nekoterm_store::TransferProtocol::Xmodem,
+        Protocol::Ymodem { .. } => nekoterm_store::TransferProtocol::Ymodem,
+        Protocol::Trzsz => nekoterm_store::TransferProtocol::Trzsz,
+    }
+}
+
+pub fn ledger_direction(d: Direction) -> nekoterm_store::TransferDirection {
+    match d {
+        Direction::Download => nekoterm_store::TransferDirection::Download,
+        Direction::Upload => nekoterm_store::TransferDirection::Upload,
+    }
+}
+
+/// Snapshot of a currently active in-band transfer on a `TerminalView`, for the unified Transfers view.
+#[derive(Clone, Debug)]
+pub struct LiveInbandSnapshot {
+    pub ledger_id: String,
+    pub protocol: nekoterm_store::TransferProtocol,
+    pub direction: nekoterm_store::TransferDirection,
+    pub host_key: String,
+    pub host_label: String,
+    pub name: String,
+    pub local_path: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub rate_bps: f64,
+    pub cancelling: bool,
+    pub created_at: i64,
+}
 
 /// Is automatic in-band transfer detection enabled? (Absent or unreadable: on.)
 pub fn enabled(s: &AppSettings) -> bool {
@@ -1004,6 +1039,14 @@ pub struct InbandUi {
     pub done_timer: Option<gpui::Task<()>>,
     pub picker_task: Option<gpui::Task<()>>,
     pub picker_gen: u64,
+    pub private: bool,
+    pub host_key: String,
+    pub host_label: String,
+    pub active_ledger_id: Option<String>,
+    pub active_created_at: i64,
+    pub last_ledger_save: Option<std::time::Instant>,
+    pub last_file_name: Option<String>,
+    pub last_local_path: Option<String>,
 }
 
 impl InbandUi {
@@ -1016,11 +1059,175 @@ impl InbandUi {
         self.path_entry = None;
         self.done_timer = None;
         self.cancel_picker();
+        self.active_ledger_id = None;
+        self.last_ledger_save = None;
+        self.last_file_name = None;
+        self.last_local_path = None;
         self.state.phase = InbandPhase::Idle;
     }
 }
 
 impl TerminalView {
+    pub fn set_inband_ledger_context(
+        &mut self,
+        private: bool,
+        host_key: String,
+        host_label: String,
+    ) {
+        self.inband.private = private;
+        self.inband.host_key = if private { String::new() } else { host_key };
+        self.inband.host_label = host_label;
+    }
+
+    pub fn active_inband_snapshot(&self) -> Option<LiveInbandSnapshot> {
+        let InbandPhase::Transferring(t) = &self.inband.state.phase else {
+            return None;
+        };
+        let ledger_id = self
+            .inband
+            .active_ledger_id
+            .clone()
+            .unwrap_or_else(|| format!("inband-live:{}", t.id));
+        let name = t
+            .current_file
+            .clone()
+            .or_else(|| self.inband.last_file_name.clone())
+            .unwrap_or_else(|| format!("{} transfer", t.protocol));
+        let local_path = self
+            .inband
+            .last_local_path
+            .clone()
+            .or_else(|| t.dest_dir.as_ref().map(|d| d.display().to_string()))
+            .unwrap_or_default();
+        let host_label = if self.inband.host_label.is_empty() {
+            if self.title.is_empty() {
+                "Local".to_string()
+            } else {
+                self.title.clone()
+            }
+        } else {
+            self.inband.host_label.clone()
+        };
+        Some(LiveInbandSnapshot {
+            ledger_id,
+            protocol: ledger_protocol(t.protocol),
+            direction: ledger_direction(t.direction),
+            host_key: self.inband.host_key.clone(),
+            host_label,
+            name,
+            local_path,
+            bytes_done: t.file_bytes,
+            bytes_total: t.file_total,
+            rate_bps: t.rate_bps,
+            cancelling: t.cancelling,
+            created_at: self.inband.active_created_at,
+        })
+    }
+
+    fn begin_inband_ledger(
+        &mut self,
+        protocol: Protocol,
+        direction: Direction,
+        initial_name: Option<String>,
+        local_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = nekoterm_store::util::now_ms();
+        self.inband.active_created_at = now;
+        self.inband.last_file_name = initial_name;
+        self.inband.last_local_path = local_path;
+        self.inband.last_ledger_save = None;
+        if self.inband.private || crate::app::is_temporary(cx) {
+            self.inband.active_ledger_id = None;
+            return;
+        }
+        let id = format!("inband:{}", nekoterm_store::util::new_id());
+        self.inband.active_ledger_id = Some(id);
+        self.persist_inband_ledger(
+            protocol,
+            direction,
+            0,
+            None,
+            nekoterm_store::TransferStatus::Active,
+            String::new(),
+            true,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_inband_ledger(
+        &mut self,
+        protocol: Protocol,
+        direction: Direction,
+        done_bytes: u64,
+        total_bytes: Option<u64>,
+        status: nekoterm_store::TransferStatus,
+        error_text: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inband.private || crate::app::is_temporary(cx) {
+            return;
+        }
+        let Some(id) = self.inband.active_ledger_id.clone() else {
+            return;
+        };
+        if !force
+            && self
+                .inband
+                .last_ledger_save
+                .is_some_and(|t| t.elapsed() < LEDGER_PROGRESS_INTERVAL)
+        {
+            return;
+        }
+        self.inband.last_ledger_save = Some(std::time::Instant::now());
+        let name = self
+            .inband
+            .last_file_name
+            .clone()
+            .unwrap_or_else(|| format!("{protocol} transfer"));
+        let local_path = self.inband.last_local_path.clone().unwrap_or_default();
+        let host_label = if self.inband.host_label.is_empty() {
+            if self.title.is_empty() {
+                "Local".to_string()
+            } else {
+                self.title.clone()
+            }
+        } else {
+            self.inband.host_label.clone()
+        };
+        let now = nekoterm_store::util::now_ms();
+        let entry = nekoterm_store::TransferLedgerEntry {
+            id,
+            protocol: ledger_protocol(protocol),
+            direction: ledger_direction(direction),
+            host_key: self.inband.host_key.clone(),
+            host_label,
+            name,
+            local_path,
+            remote_path: String::new(),
+            total_bytes,
+            done_bytes,
+            status,
+            error_text,
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            created_at: self.inband.active_created_at,
+            updated_at: now,
+        };
+        if status.is_terminal() {
+            self.inband.active_ledger_id = None;
+        }
+        crate::app::with_store(
+            cx,
+            move |svc| {
+                let _ = svc.store().upsert_transfer(&entry);
+            },
+            |_, _, _| {},
+        );
+    }
     pub fn inband_handles(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
         let mut v = Vec::new();
         if let Some(p) = &self.inband.path_entry {
@@ -1094,6 +1301,54 @@ impl TerminalView {
         }
         let prev_tag = phase_tag(&self.inband.state.phase);
         let was_done = matches!(self.inband.state.phase, InbandPhase::Done(_));
+        let prev_transfer = match &self.inband.state.phase {
+            InbandPhase::Transferring(t) => Some((
+                t.id,
+                t.protocol,
+                t.direction,
+                t.dest_dir.clone(),
+                t.file_bytes,
+                t.file_total,
+                t.last_file_error.clone(),
+            )),
+            _ => None,
+        };
+        let msg_summary = match &msg {
+            InbandMsg::Transfer { id, event } => Some((
+                *id,
+                match event {
+                    TransferEvent::FileStarted { name, .. } => {
+                        (1u8, Some(name.clone()), None, 0u64)
+                    }
+                    TransferEvent::Progress { .. } => (2, None, None, 0),
+                    TransferEvent::Finished {
+                        files_failed,
+                        bytes,
+                        ..
+                    } => (
+                        3,
+                        None,
+                        if *files_failed > 0 {
+                            Some("Some files failed".to_string())
+                        } else {
+                            None
+                        },
+                        *bytes,
+                    ),
+                    TransferEvent::Cancelled { .. } => (4, None, None, 0),
+                    TransferEvent::Failed(why) => (5, None, Some(why.to_string()), 0),
+                    _ => (0, None, None, 0),
+                },
+            )),
+            InbandMsg::ControlIgnored(ign) => ign.id.map(|id| {
+                let code = match ign.control {
+                    ControlKind::Cancel => 4u8,
+                    ControlKind::Start | ControlKind::Accept => 5u8,
+                    _ => 0u8,
+                };
+                (id, (code, None, None, 0))
+            }),
+        };
         if let Some(effect) = self.inband.state.apply_msg(msg) {
             match effect {
                 InbandEffect::Cancel(id) => {
@@ -1103,23 +1358,129 @@ impl TerminalView {
                 }
             }
         }
+        let mut emit_transfer_changed = false;
+        if let InbandPhase::Transferring(t) = &self.inband.state.phase {
+            if let Some(name) = &t.current_file {
+                self.inband.last_file_name = Some(name.clone());
+                if let Some(dir) = &t.dest_dir {
+                    self.inband.last_local_path = Some(dir.join(name).display().to_string());
+                }
+            }
+            if let Some((_, (code, _, _, _))) = &msg_summary
+                && (*code == 1 || *code == 2)
+            {
+                let proto = t.protocol;
+                let dir = t.direction;
+                let bytes = t.file_bytes;
+                let total = t.file_total;
+                let force = *code == 1;
+                self.persist_inband_ledger(
+                    proto,
+                    dir,
+                    bytes,
+                    total,
+                    nekoterm_store::TransferStatus::Active,
+                    String::new(),
+                    force,
+                    cx,
+                );
+                emit_transfer_changed = true;
+            }
+        } else if let Some((prev_id, proto, dir, _dest, prev_bytes, prev_total, prev_err)) =
+            prev_transfer
+        {
+            emit_transfer_changed = true;
+            let (status, done_bytes, err_text) = match msg_summary {
+                Some((id, (3, _, err_opt, fin_bytes))) if id == prev_id => {
+                    let bytes = fin_bytes.max(prev_bytes);
+                    if err_opt.is_some() || prev_err.is_some() {
+                        (
+                            nekoterm_store::TransferStatus::Failed,
+                            bytes,
+                            prev_err.or(err_opt).unwrap_or_default(),
+                        )
+                    } else {
+                        (
+                            nekoterm_store::TransferStatus::Completed,
+                            bytes,
+                            String::new(),
+                        )
+                    }
+                }
+                Some((id, (4, _, _, _))) if id == prev_id => (
+                    nekoterm_store::TransferStatus::Cancelled,
+                    prev_bytes,
+                    String::new(),
+                ),
+                Some((id, (5, _, err_opt, _))) if id == prev_id => (
+                    nekoterm_store::TransferStatus::Failed,
+                    prev_bytes,
+                    err_opt.or(prev_err).unwrap_or_default(),
+                ),
+                _ => {
+                    let msg_err = match &self.inband.state.phase {
+                        InbandPhase::Done(d) if d.tone == DoneTone::Error => d.message.clone(),
+                        _ => String::new(),
+                    };
+                    let st = match &self.inband.state.phase {
+                        InbandPhase::Done(d) if d.tone == DoneTone::Error => {
+                            nekoterm_store::TransferStatus::Failed
+                        }
+                        InbandPhase::Done(d) if d.tone == DoneTone::Info => {
+                            nekoterm_store::TransferStatus::Cancelled
+                        }
+                        _ => nekoterm_store::TransferStatus::Completed,
+                    };
+                    (st, prev_bytes, msg_err)
+                }
+            };
+            let total = if status == nekoterm_store::TransferStatus::Completed {
+                prev_total.or(Some(done_bytes))
+            } else {
+                prev_total
+            };
+            self.persist_inband_ledger(proto, dir, done_bytes, total, status, err_text, true, cx);
+        }
         if phase_tag(&self.inband.state.phase) != prev_tag {
             self.inband.path_entry = None;
             self.inband.cancel_picker();
+            emit_transfer_changed = true;
         }
         if !matches!(self.inband.state.phase, InbandPhase::Done(_)) {
             self.inband.done_timer = None;
         } else if !was_done {
             self.schedule_inband_done_dismiss(cx);
         }
+        if emit_transfer_changed {
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
+        }
         cx.notify();
     }
 
     pub(super) fn on_inband_session_ended(&mut self, cx: &mut Context<Self>) {
         let was_done = matches!(self.inband.state.phase, InbandPhase::Done(_));
+        let prev = match &self.inband.state.phase {
+            InbandPhase::Transferring(t) => {
+                Some((t.protocol, t.direction, t.file_bytes, t.file_total))
+            }
+            _ => None,
+        };
         self.inband.state.on_session_ended();
         self.inband.path_entry = None;
         self.inband.cancel_picker();
+        if let Some((proto, dir, bytes, total)) = prev {
+            self.persist_inband_ledger(
+                proto,
+                dir,
+                bytes,
+                total,
+                nekoterm_store::TransferStatus::Failed,
+                "The session ended during the transfer".to_string(),
+                true,
+                cx,
+            );
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
+        }
         if !matches!(self.inband.state.phase, InbandPhase::Done(_)) {
             self.inband.done_timer = None;
         } else if !was_done {
@@ -1194,14 +1555,27 @@ impl TerminalView {
                 return;
             }
         };
+        let (offer_proto, initial_name) = match &self.inband.state.phase {
+            InbandPhase::Offered(o) => (o.protocol, o.files.first().map(|f| f.name.clone())),
+            _ => return,
+        };
         let Ok((id, _)) = self.inband.state.accept_receive() else {
             return;
         };
         self.inband.path_entry = None;
         self.inband.done_timer = None;
         self.inband.cancel_picker();
+        self.begin_inband_ledger(
+            offer_proto,
+            Direction::Download,
+            initial_name,
+            Some(dir.display().to_string()),
+            cx,
+        );
         if !ctl.accept(id, Role::Receive(sink)) {
             self.on_inband_session_ended(cx);
+        } else {
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
         }
         cx.notify();
     }
@@ -1237,9 +1611,12 @@ impl TerminalView {
         self.inband.done_timer = None;
         self.inband.cancel_picker();
         if let Some(id) = ctl.start(protocol, Role::Receive(sink)) {
+            let local = dir.display().to_string();
             self.inband
                 .state
                 .start_manual(id, Direction::Download, protocol, Some(dir));
+            self.begin_inband_ledger(protocol, Direction::Download, None, Some(local), cx);
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
         } else {
             self.on_inband_session_ended(cx);
         }
@@ -1250,6 +1627,11 @@ impl TerminalView {
         let Some(ctl) = self.inband_control() else {
             return;
         };
+        let first_name = paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| sanitize_filename(&n.to_string_lossy()));
+        let first_path = paths.first().map(|p| p.display().to_string());
         match &self.inband.state.phase {
             InbandPhase::Offered(o) if o.direction == Direction::Upload => {
                 let proto = o.protocol;
@@ -1267,8 +1649,11 @@ impl TerminalView {
                 self.inband.path_entry = None;
                 self.inband.done_timer = None;
                 self.inband.cancel_picker();
+                self.begin_inband_ledger(proto, Direction::Upload, first_name, first_path, cx);
                 if !ctl.accept(id, Role::Send(files)) {
                     self.on_inband_session_ended(cx);
+                } else {
+                    cx.emit(crate::view::ViewEvent::InbandTransferChanged);
                 }
                 cx.notify();
             }
@@ -1289,6 +1674,8 @@ impl TerminalView {
                     self.inband
                         .state
                         .start_manual(id, Direction::Upload, proto, None);
+                    self.begin_inband_ledger(proto, Direction::Upload, first_name, first_path, cx);
+                    cx.emit(crate::view::ViewEvent::InbandTransferChanged);
                 } else {
                     self.on_inband_session_ended(cx);
                 }
@@ -1313,14 +1700,33 @@ impl TerminalView {
         if let Some(t) = self.terminal() {
             t.shared.skip_pending_inband_asks();
         }
+        let prev = match &self.inband.state.phase {
+            InbandPhase::Transferring(t) => {
+                Some((t.protocol, t.direction, t.file_bytes, t.file_total))
+            }
+            _ => None,
+        };
         if let Some(id) = self.inband.state.begin_cancel() {
             let sent = self.inband_control().is_some_and(|ctl| ctl.cancel(id));
             if !sent {
                 self.inband.state.finish_cancel_if_driver_gone();
+                if let Some((proto, dir, bytes, total)) = prev {
+                    self.persist_inband_ledger(
+                        proto,
+                        dir,
+                        bytes,
+                        total,
+                        nekoterm_store::TransferStatus::Cancelled,
+                        String::new(),
+                        true,
+                        cx,
+                    );
+                }
                 if matches!(self.inband.state.phase, InbandPhase::Done(_)) {
                     self.schedule_inband_done_dismiss(cx);
                 }
             }
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
         }
         cx.notify();
     }

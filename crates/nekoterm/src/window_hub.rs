@@ -311,6 +311,7 @@ fn effective_custom_titlebar(cx: &App) -> bool {
 pub fn init_for_test(store: Store, cx: &mut App) {
     let snap = store.load_startup_snapshot().expect("snapshot");
     let layouts = store.list_layouts().unwrap_or_default();
+    let sftp_resume_key = store.sftp_resume_key().ok();
     let opened = Opened {
         store,
         settings: snap.settings,
@@ -318,6 +319,7 @@ pub fn init_for_test(store: Store, cx: &mut App) {
         profiles: snap.profiles,
         layouts,
         trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+        sftp_resume_key,
         profile_existed: snap.profile_existed,
         restore: (None, crate::update::restore::Taken::NoFile),
     };
@@ -725,7 +727,9 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             }
         }
         Ok(o) => {
-            let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
+            let services = Services::new(o.store.clone())
+                .with_trust_key(o.trust_key.clone())
+                .with_sftp_resume_key(if temporary { None } else { o.sftp_resume_key });
             cx.set_global(services);
 
             // Subscribe ONCE on the shared Store for settings, profiles, and vault lock.

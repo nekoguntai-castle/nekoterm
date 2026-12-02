@@ -37,8 +37,8 @@ pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_
 pub use error::SftpError;
 pub use fsops::{RemoveReport, remove_all};
 pub use partial::{
-    CleanupReport, Orphan, PARTIAL_SUFFIX, TempFiles, find_orphans, find_orphans_in_tree,
-    is_partial_name,
+    CleanupReport, Orphan, PARTIAL_SUFFIX, ResumeCheckpoint, TempFiles, find_orphans,
+    find_orphans_in_tree, is_partial_name,
 };
 pub use path::{
     LocalName, LocalNameRules, NameSet, RemoteName, RemotePath, check_remote_name,

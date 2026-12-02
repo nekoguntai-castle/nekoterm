@@ -480,6 +480,8 @@ pub enum ViewEvent {
     },
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
+    /// An in-band transfer (ZMODEM/XMODEM/YMODEM/trzsz) started, progressed, or finished.
+    InbandTransferChanged,
 }
 
 /// Size of one cell in the terminal font.

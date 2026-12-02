@@ -94,6 +94,8 @@ pub enum StreamEvent {
     },
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
+    /// Active in-band transfer state changed in the embedded terminal.
+    TransfersChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -635,9 +637,13 @@ impl StreamView {
         );
         let carry = self.kept.take();
         let view = cx.new(|cx| {
-            TerminalView::from_connected_with(
+            let mut tv = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
-            )
+            );
+            let private = self.plan.private;
+            let host_label = self.plan.label.clone();
+            tv.set_inband_ledger_context(private, String::new(), host_label);
+            tv
         });
         self._sub = Some(
             cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
@@ -661,6 +667,7 @@ impl StreamView {
                     body: body.clone(),
                 }),
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
+                ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

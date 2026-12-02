@@ -590,9 +590,15 @@ impl Root {
                 }
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
-            SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
-            SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
+            SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
+            SshEvent::Established => {
+                if let Some(f) = self.files_of_id(id, cx) {
+                    self.drain_pending_ledger_resumes(&f, cx);
+                }
                 cx.notify();
+            }
+            SshEvent::TransfersChanged => {
+                self.notify_transfers_changed(cx);
             }
             _ => {}
         }

@@ -112,6 +112,7 @@ mod terminal;
 mod theme;
 mod theme_edit;
 mod toolbar_editor;
+mod transfers_view;
 mod triggers_ui;
 mod ui;
 mod update;

@@ -51,8 +51,8 @@ use model::{
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
-    LocalNameRules, Location, QueueEvent, RemotePath, SftpClient, SftpError, TransferId,
-    TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
+    LocalNameRules, Location, QueueEvent, RemotePath, ResumeCheckpoint, SftpClient, SftpError,
+    TransferId, TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,6 +68,38 @@ const REPAINT_EVERY: Duration = Duration::from_millis(100);
 const SWEEP_BOUND: Duration = Duration::from_secs(12);
 /// How long closing the app waits for the clean-up of partial files after cancelling transfers.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+/// Minimum interval between progress checkpoints written to `transfer_ledger`.
+const LEDGER_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Snapshot of one live SFTP transfer row for the unified Transfers view.
+#[derive(Clone, Debug)]
+pub struct LiveSftpSnapshot {
+    pub transfer_id: TransferId,
+    pub ledger_id: String,
+    pub host_key: String,
+    pub host_label: String,
+    pub name: String,
+    pub direction: nekoterm_store::TransferDirection,
+    pub state: RowState,
+    pub online: bool,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub rate: f64,
+    pub eta: Option<Duration>,
+    pub error: Option<String>,
+    pub local_path: String,
+    pub remote_path: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+struct SftpLedgerMeta {
+    ledger_id: String,
+    local_path: String,
+    remote_path: String,
+    created_at: i64,
+    last_saved: Option<Instant>,
+}
 
 /// What the one toolbar of the docked Files view can do on a browser right now (a button for
 /// something it cannot do is drawn disabled).
@@ -333,6 +365,8 @@ pub struct FilesView {
     answers: BatchAnswers,
     /// Where each transfer puts its item (to find its partial files when a failed row is cleared).
     dests: HashMap<TransferId, ops::DestInfo>,
+    /// Persistent ledger metadata per live SFTP transfer (empty for Private / temporary sessions).
+    ledger_meta: HashMap<TransferId, SftpLedgerMeta>,
     /// How many times a folder was entered: with the path it says which visit an operation was for.
     nav_epoch: u64,
     conflicts: ConflictQueue<ConflictRequest>,
@@ -475,6 +509,14 @@ impl FilesView {
             Some(dir) => edit::EditManager::new(&dir),
             None => edit::EditManager::new_ephemeral(),
         };
+        let resume_key = if private || temporary {
+            random_key()
+        } else {
+            crate::app::services(cx)
+                .and_then(|s| s.sftp_resume_key())
+                .map(|k| k.to_vec())
+                .unwrap_or_else(random_key)
+        };
         let mut view = FilesView {
             host,
             link: Link::Connecting,
@@ -508,6 +550,7 @@ impl FilesView {
             batch_of: HashMap::new(),
             answers: BatchAnswers::default(),
             dests: HashMap::new(),
+            ledger_meta: HashMap::new(),
             nav_epoch: 0,
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
@@ -525,7 +568,7 @@ impl FilesView {
             attention: false,
             repaint_pending: false,
             last_dir: None,
-            resume_key: random_key(),
+            resume_key,
             status: None,
             refocus: false,
             want_select: None,
@@ -899,6 +942,156 @@ impl FilesView {
 
     pub fn unfinished_transfers(&self) -> usize {
         self.board.unfinished()
+    }
+
+    pub fn host_key(&self) -> Option<&str> {
+        self.pin_state.host_key()
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.link == Link::Up
+    }
+
+    pub fn live_transfer_snapshots(&self) -> Vec<LiveSftpSnapshot> {
+        let host_key = self.pin_state.host_key().unwrap_or("").to_string();
+        let online = self.link == Link::Up;
+        self.board
+            .rows
+            .iter()
+            .map(|r| {
+                let meta = self.ledger_meta.get(&r.id);
+                let ledger_id = meta
+                    .map(|m| m.ledger_id.clone())
+                    .unwrap_or_else(|| format!("sftp-live:{}", r.id.0));
+                LiveSftpSnapshot {
+                    transfer_id: r.id,
+                    ledger_id,
+                    host_key: host_key.clone(),
+                    host_label: self.host.clone(),
+                    name: r.name.clone(),
+                    direction: match r.direction {
+                        Direction::Download => nekoterm_store::TransferDirection::Download,
+                        Direction::Upload => nekoterm_store::TransferDirection::Upload,
+                    },
+                    state: r.state.clone(),
+                    online,
+                    bytes_done: r.bytes_done,
+                    bytes_total: r.bytes_total,
+                    rate: r.rate,
+                    eta: r.eta,
+                    error: r.error.clone(),
+                    local_path: meta.map(|m| m.local_path.clone()).unwrap_or_default(),
+                    remote_path: meta.map(|m| m.remote_path.clone()).unwrap_or_default(),
+                    created_at: meta.map(|m| m.created_at).unwrap_or(0),
+                }
+            })
+            .collect()
+    }
+
+    pub fn pause_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.pause(id, cx);
+    }
+
+    pub fn resume_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.resume(id, cx);
+    }
+
+    pub fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.cancel(id, cx);
+    }
+
+    pub fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.retry(id, cx);
+    }
+
+    pub fn clear_clean_finished_rows(&mut self, cx: &mut Context<Self>) {
+        for id in self.board.clear_finished() {
+            self.queue.forget(id);
+            self.batch_of.remove(&id);
+            self.dests.remove(&id);
+            self.ledger_meta.remove(&id);
+        }
+        cx.notify();
+    }
+
+    /// Resume or retry a persisted SFTP transfer ledger entry on this connected (or reconnecting)
+    /// non-private `FilesView`, seeding its verified [`ResumeCheckpoint`] when present.
+    pub fn resume_from_ledger(
+        &mut self,
+        entry: nekoterm_store::TransferLedgerEntry,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.private {
+            return Err("Cannot resume persisted transfers in a Private session.".into());
+        }
+        if entry.local_path.is_empty() || entry.remote_path.is_empty() {
+            return Err("Transfer paths are incomplete and cannot be resumed.".into());
+        }
+        let local = PathBuf::from(&entry.local_path);
+        let remote = RemotePath::new(entry.remote_path.as_bytes().to_vec());
+        let (direction, source, destination, dest_info) = match entry.direction {
+            nekoterm_store::TransferDirection::Download => {
+                if let Some(parent) = local.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.is_dir()
+                {
+                    return Err(format!(
+                        "Destination folder \"{}\" no longer exists.",
+                        parent.display()
+                    ));
+                }
+                (
+                    Direction::Download,
+                    Location::Remote(self.ep, remote),
+                    Location::Local(local.clone()),
+                    ops::DestInfo {
+                        at: ops::Where::Local(local),
+                        is_dir: false,
+                    },
+                )
+            }
+            nekoterm_store::TransferDirection::Upload => {
+                if !local.exists() {
+                    return Err(format!(
+                        "Source file \"{}\" no longer exists.",
+                        local.display()
+                    ));
+                }
+                let is_dir = local.is_dir();
+                (
+                    Direction::Upload,
+                    Location::Local(local),
+                    Location::Remote(self.ep, remote.clone()),
+                    ops::DestInfo {
+                        at: ops::Where::Remote(remote),
+                        is_dir,
+                    },
+                )
+            }
+        };
+        let checkpoint =
+            (!entry.partial_name.is_empty() && entry.done_bytes > 0).then(|| ResumeCheckpoint {
+                partial_name: entry.partial_name.as_bytes().to_vec(),
+                acked: entry.done_bytes,
+                local_id: entry.local_dev.zip(entry.local_ino),
+            });
+        let batch = self.new_batch();
+        let label = entry.name.clone();
+        self.enqueue_with_ledger(
+            batch,
+            direction,
+            label,
+            source,
+            destination,
+            dest_info,
+            Some((entry.id, entry.created_at)),
+            checkpoint,
+            cx,
+        )
     }
 
     fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
@@ -2864,10 +3057,55 @@ impl FilesView {
         dest: ops::DestInfo,
         cx: &mut Context<Self>,
     ) {
+        if let Err(msg) = self.enqueue_with_ledger(
+            batch,
+            direction,
+            label.clone(),
+            source,
+            destination,
+            dest,
+            None,
+            None,
+            cx,
+        ) {
+            self.toast(
+                ToastLevel::Warning,
+                format!("\"{label}\" was not queued: {msg}"),
+                cx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_with_ledger(
+        &mut self,
+        batch: u64,
+        direction: Direction,
+        label: String,
+        source: Location,
+        destination: Location,
+        dest: ops::DestInfo,
+        existing_ledger: Option<(String, i64)>,
+        checkpoint: Option<ResumeCheckpoint>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (local_path, remote_path) = match (&source, &destination) {
+            (Location::Remote(_, r), Location::Local(l)) => (
+                l.display().to_string(),
+                String::from_utf8_lossy(r.as_bytes()).into_owned(),
+            ),
+            (Location::Local(l), Location::Remote(_, r)) => (
+                l.display().to_string(),
+                String::from_utf8_lossy(r.as_bytes()).into_owned(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        let mut options = self.options();
+        options.resume_checkpoint = checkpoint;
         let spec = TransferSpec {
             source,
             destination,
-            options: self.options(),
+            options,
             priority: 0,
         };
         match self.queue.enqueue(spec) {
@@ -2878,15 +3116,106 @@ impl FilesView {
                 );
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
+                if !self.private && !crate::app::is_temporary(cx) {
+                    let (ledger_id, created_at) = existing_ledger.unwrap_or_else(|| {
+                        (
+                            format!("sftp:{}", nekoterm_store::util::new_id()),
+                            nekoterm_store::util::now_ms(),
+                        )
+                    });
+                    self.ledger_meta.insert(
+                        id,
+                        SftpLedgerMeta {
+                            ledger_id,
+                            local_path,
+                            remote_path,
+                            created_at,
+                            last_saved: None,
+                        },
+                    );
+                    self.persist_ledger_row(id, true, cx);
+                }
                 self.panel_open = true;
                 self.sync_transfers_event(cx);
+                Ok(())
             }
-            Err(e) => self.toast(
-                ToastLevel::Warning,
-                format!("\"{label}\" was not queued: {}", plain_error(&e)),
-                cx,
-            ),
+            Err(e) => Err(plain_error(&e)),
         }
+    }
+
+    fn persist_ledger_row(&mut self, id: TransferId, force: bool, cx: &mut Context<Self>) {
+        if self.private || crate::app::is_temporary(cx) {
+            return;
+        }
+        let Some(row) = self.board.row(id) else {
+            return;
+        };
+        let Some(meta) = self.ledger_meta.get_mut(&id) else {
+            return;
+        };
+        if !force
+            && meta
+                .last_saved
+                .is_some_and(|t| t.elapsed() < LEDGER_PROGRESS_INTERVAL)
+        {
+            return;
+        }
+        meta.last_saved = Some(Instant::now());
+        let status = match row.state {
+            RowState::Queued | RowState::Running | RowState::Retrying => {
+                nekoterm_store::TransferStatus::Active
+            }
+            RowState::Paused => nekoterm_store::TransferStatus::Paused,
+            RowState::Completed => nekoterm_store::TransferStatus::Completed,
+            RowState::Failed => nekoterm_store::TransferStatus::Failed,
+            RowState::Cancelled => nekoterm_store::TransferStatus::Cancelled,
+        };
+        let cp = if matches!(
+            status,
+            nekoterm_store::TransferStatus::Completed | nekoterm_store::TransferStatus::Cancelled
+        ) {
+            None
+        } else {
+            self.queue.checkpoint(id)
+        };
+        let (partial_name, done_bytes, local_dev, local_ino) = match cp {
+            Some(c) => (
+                String::from_utf8_lossy(&c.partial_name).into_owned(),
+                row.bytes_done.max(c.acked),
+                c.local_id.map(|(d, _)| d),
+                c.local_id.map(|(_, i)| i),
+            ),
+            None => (String::new(), row.bytes_done, None, None),
+        };
+        let entry = nekoterm_store::TransferLedgerEntry {
+            id: meta.ledger_id.clone(),
+            protocol: nekoterm_store::TransferProtocol::Sftp,
+            direction: match row.direction {
+                Direction::Download => nekoterm_store::TransferDirection::Download,
+                Direction::Upload => nekoterm_store::TransferDirection::Upload,
+            },
+            host_key: self.pin_state.host_key().unwrap_or("").to_string(),
+            host_label: self.host.clone(),
+            name: row.name.clone(),
+            local_path: meta.local_path.clone(),
+            remote_path: meta.remote_path.clone(),
+            total_bytes: row.bytes_total,
+            done_bytes,
+            status,
+            error_text: row.error.clone().unwrap_or_default(),
+            partial_name,
+            local_dev,
+            local_ino,
+            created_at: meta.created_at,
+            updated_at: nekoterm_store::util::now_ms(),
+        };
+        crate::app::with_store(
+            cx,
+            move |svc| {
+                let _ = svc.store().upsert_transfer(&entry);
+            },
+            |_, _, _| {},
+        );
     }
 
     fn download_selected(&mut self, cx: &mut Context<Self>) {
@@ -3249,6 +3578,11 @@ impl FilesView {
                 if let Some(d) = self.dests.remove(&id) {
                     self.dests.insert(new, d);
                 }
+                if let Some(mut m) = self.ledger_meta.remove(&id) {
+                    m.last_saved = None;
+                    self.ledger_meta.insert(new, m);
+                    self.persist_ledger_row(new, true, cx);
+                }
                 self.queue.forget(id);
                 self.sync_transfers_event(cx);
             }
@@ -3275,6 +3609,7 @@ impl FilesView {
             self.queue.forget(id);
             self.batch_of.remove(&id);
             self.dests.remove(&id);
+            self.ledger_meta.remove(&id);
             crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
         cx.notify();
@@ -3288,6 +3623,7 @@ impl FilesView {
             self.queue.forget(id);
             self.batch_of.remove(&id);
             self.dests.remove(&id);
+            self.ledger_meta.remove(&id);
             crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
         cx.notify();
@@ -3346,6 +3682,7 @@ impl FilesView {
             self.queue.forget(id);
             self.batch_of.remove(&id);
             self.dests.remove(&id);
+            self.ledger_meta.remove(&id);
         }
     }
 
@@ -3466,6 +3803,15 @@ impl FilesView {
             QueueEvent::State { state, .. } if state.is_terminal()
         ) || matches!(&ev, QueueEvent::CleanedUp { .. });
         if applied.changed {
+            match &ev {
+                QueueEvent::State { id, .. } | QueueEvent::Retrying { id, .. } => {
+                    self.persist_ledger_row(*id, true, cx);
+                }
+                QueueEvent::Progress { id, .. } => {
+                    self.persist_ledger_row(*id, false, cx);
+                }
+                _ => {}
+            }
             if may_finish_history {
                 self.prune_finished_history();
             }
@@ -3496,6 +3842,7 @@ impl FilesView {
             if let Some(r) = self.queue.result(id) {
                 self.board.add_report(id, &r);
             }
+            self.persist_ledger_row(id, true, cx);
         }
         if outcome.completed_uploads && self.listing.state != LoadState::Loading {
             self.refresh(cx);
