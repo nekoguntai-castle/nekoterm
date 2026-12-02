@@ -2338,6 +2338,10 @@ impl SshView {
         }
         let login = self.current_target();
         self.start.bookmark_id = Some(id);
+        let pin_key = self.current_pin_host_key();
+        if let Some((_, f)) = &self.files {
+            f.update(cx, |f, cx| f.set_pin_host_key(pin_key, cx));
+        }
         let quick = self
             .quick_secret
             .take()
@@ -2622,6 +2626,14 @@ impl SshView {
         host_key_for(&self.start, self.edited)
     }
 
+    fn current_pin_host_key(&self) -> Option<String> {
+        if self.start.private {
+            None
+        } else {
+            crate::files::pins::pin_host_key_for(&self.host_key())
+        }
+    }
+
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
@@ -2697,7 +2709,11 @@ impl SshView {
                 self.files = None;
                 self._files_sub = None;
             } else {
-                f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
+                let pin_key = self.current_pin_host_key();
+                f.update(cx, |f, cx| {
+                    f.set_pin_host_key(pin_key, cx);
+                    f.set_link(crate::files::Link::Connecting, cx);
+                });
             }
         }
         if let Some(mut p) = self.prompt.take() {
@@ -3729,7 +3745,8 @@ impl SshView {
             match made {
                 Ok(queue) => {
                     let private = self.start.private;
-                    let view = cx.new(|cx| FilesView::new(host, queue, private, cx));
+                    let pin_host_key = self.current_pin_host_key();
+                    let view = cx.new(|cx| FilesView::new(host, queue, private, pin_host_key, cx));
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
@@ -3752,8 +3769,12 @@ impl SshView {
                 }
             }
         }
+        let pin_key = self.current_pin_host_key();
         if let Some((_, f)) = &self.files {
-            f.update(cx, |f, cx| f.attach(sftp, cx));
+            f.update(cx, |f, cx| {
+                f.set_pin_host_key(pin_key, cx);
+                f.attach(sftp, cx);
+            });
         }
         if let Some(tx) = self.msg_tx.clone() {
             let c = conn.clone();

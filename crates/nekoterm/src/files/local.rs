@@ -761,7 +761,8 @@ impl LocalView {
                 cx.notify();
             }
             // The server side's commands (and local write commands when disabled at Drives).
-            A::Upload
+            A::TogglePinCurrent
+            | A::Upload
             | A::UploadFolder
             | A::Download
             | A::CompareSync

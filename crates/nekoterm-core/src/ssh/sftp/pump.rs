@@ -4,7 +4,7 @@
 use super::client::SftpFile;
 use super::error::SftpError;
 use super::progress::RateLimiter;
-use super::transfer::{Run, Signal, or_stop};
+use super::transfer::{Info, Run, Signal, TransferOptions, or_stop, remote_reader_info};
 use crate::ssh::Untrusted;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
@@ -12,9 +12,75 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Explicit wire-enqueue barrier shared between `FXP_READ` futures and the trailing `FXP_FSTAT`:
+/// `end_fstat` awaits `wait_clear()` so `FXP_FSTAT` #2 can never enter the session writer channel
+/// ahead of any previously queued `FXP_READ`, even under `FuturesUnordered` yielding, channel
+/// backpressure, or tight `max_inflight` limits.
+pub(crate) struct SendBarrier {
+    unsent: AtomicUsize,
+    notify: Notify,
+}
+
+impl SendBarrier {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            unsent: AtomicUsize::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    /// Register one request that has not yet been enqueued into the session writer channel.
+    pub(crate) fn track(self: &Arc<Self>) -> SendPermit {
+        self.unsent.fetch_add(1, Ordering::Relaxed);
+        SendPermit {
+            barrier: Some(self.clone()),
+        }
+    }
+
+    pub(crate) fn is_clear(&self) -> bool {
+        self.unsent.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) async fn wait_clear(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_clear() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// RAII guard for one unsent read request. Calling [`mark_sent`](Self::mark_sent) (or dropping the
+/// guard on error/cancel) decrements `unsent` once and wakes waiters when it reaches zero.
+pub(crate) struct SendPermit {
+    barrier: Option<Arc<SendBarrier>>,
+}
+
+impl SendPermit {
+    pub(crate) fn mark_sent(&mut self) {
+        if let Some(b) = self.barrier.take()
+            && b.unsent.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            b.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for SendPermit {
+    fn drop(&mut self) {
+        self.mark_sent();
+    }
+}
 
 pub(crate) enum Reader {
     Local(tokio::fs::File),
@@ -34,25 +100,64 @@ pub(crate) enum PumpEnd {
     Stopped(Signal),
 }
 
-/// Copy from `reader` to `writer` starting at `start`. On return (whatever the outcome)
-/// `written` is the length of the contiguous prefix of the destination known to be written
-/// (acknowledged). Resuming from `written` is always safe.
-pub(crate) async fn pump(
-    run: &Run,
-    reader: &Reader,
-    writer: &Writer,
-    start: u64,
-    size: Option<u64>,
-    written: &mut u64,
-) -> Result<PumpEnd, SftpError> {
-    let o = &*run.opts;
+/// Result or still-in-flight future for chunk 0 prefetched on the wire alongside open-time `fstat`.
+pub(crate) enum PrefetchState<'a> {
+    Ready(Result<Bytes, SftpError>),
+    Inflight(BoxFuture<'a, Result<Bytes, SftpError>>),
+}
+
+/// Chunk 0 prefetched on the wire alongside the open-time `fstat`.
+pub(crate) struct Prefetch<'a> {
+    pub want: u32,
+    pub state: PrefetchState<'a>,
+    /// Shared send barrier tracking whether the prefetched `READ(0)` has entered the writer channel.
+    pub barrier: Arc<SendBarrier>,
+}
+
+pub(crate) struct PumpConfig<'a> {
+    pub start: u64,
+    pub size: Option<u64>,
+    pub prefetched: Option<Prefetch<'a>>,
+    /// Pipeline a trailing `fstat` on a remote reader once the final read is queued (or EOF is
+    /// reached when the size is unknown).
+    pub pipeline_end_fstat: bool,
+}
+
+pub(crate) struct PumpOut {
+    /// Length of the contiguous prefix of the destination known to be written (acknowledged).
+    /// Resuming from `written` is always safe.
+    pub written: u64,
+    /// Trailing `fstat` result when `pipeline_end_fstat` was set and the remote reader issued it.
+    pub at_end: Option<Result<Option<Info>, SftpError>>,
+}
+
+/// Effective chunk size for `pump`, clamped by options and both endpoints' SFTP limits.
+pub(crate) fn chunk_size(o: &TransferOptions, reader: &Reader, dst_write_len: Option<u32>) -> u32 {
     let mut chunk = o.chunk_size.clamp(1024, 1 << 20);
     if let Reader::Remote(f) = reader {
         chunk = chunk.min(f_limits(f).0);
     }
-    if let Writer::Remote(f) = writer {
-        chunk = chunk.min(f_limits(f).1);
+    if let Some(wl) = dst_write_len {
+        chunk = chunk.min(wl);
     }
+    chunk
+}
+
+/// Copy from `reader` to `writer` starting at `cfg.start`. On return (whatever the outcome)
+/// `PumpOut::written` is the length of the contiguous prefix of the destination known to be
+/// written (acknowledged). Resuming from it is always safe.
+pub(crate) async fn pump<'a>(
+    run: &Run,
+    reader: &'a Reader,
+    writer: &Writer,
+    cfg: PumpConfig<'a>,
+) -> (Result<PumpEnd, SftpError>, PumpOut) {
+    let o = &*run.opts;
+    let dst_write_len = match writer {
+        Writer::Remote(f) => Some(f_limits(f).1),
+        Writer::Local { .. } => None,
+    };
+    let chunk = chunk_size(o, reader, dst_write_len);
     // Requests in flight: the bytes target divided by the request size, within the count cap.
     let by_bytes = (o.pipeline_bytes / u64::from(chunk)).max(1);
     let depth = usize::try_from(by_bytes)
@@ -60,17 +165,21 @@ pub(crate) async fn pump(
         .min(o.pipeline_depth)
         .clamp(1, 1024);
     let (tx, rx) = mpsc::channel::<(u64, Bytes)>((depth / 2).max(1));
-    let read_fut = read_loop(run, reader, start, size, chunk, depth, tx);
-    let write_fut = write_loop(run, writer, start, depth, rx, written);
+    let start = cfg.start;
+    let mut written = start;
+    let mut at_end = None;
+    let read_fut = read_loop(run, reader, cfg, chunk, depth, tx, &mut at_end);
+    let write_fut = write_loop(run, writer, start, depth, rx, &mut written);
     let (r, w) = tokio::join!(read_fut, write_fut);
     // The writer's error (a refusal, a full disk) is the root cause; the reader may merely
     // have found its channel closed.
-    match (r, w) {
+    let end = match (r, w) {
         (_, Err(e)) => Err(e),
         (Err(e), _) => Err(e),
         (Ok(PumpEnd::Stopped(s)), _) | (_, Ok(PumpEnd::Stopped(s))) => Ok(PumpEnd::Stopped(s)),
         (Ok(PumpEnd::Done), Ok(PumpEnd::Done)) => Ok(PumpEnd::Done),
-    }
+    };
+    (end, PumpOut { written, at_end })
 }
 
 fn f_limits(f: &SftpFile) -> (u32, u32) {
@@ -79,6 +188,14 @@ fn f_limits(f: &SftpFile) -> (u32, u32) {
 }
 
 type ReadFut<'a> = BoxFuture<'a, (u64, Result<Bytes, SftpError>)>;
+type EndFstatFut<'a> = BoxFuture<'a, Result<Option<Info>, SftpError>>;
+
+async fn poll_opt_fstat(opt: &mut Option<EndFstatFut<'_>>) -> Result<Option<Info>, SftpError> {
+    match opt.as_mut() {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
 
 /// A chunk slot may take this many replies before the size of the replies is looked at.
 const REPLY_GRACE: u32 = 64;
@@ -99,12 +216,18 @@ struct Slot {
 async fn read_loop<'a>(
     run: &Run,
     reader: &'a Reader,
-    start: u64,
-    size: Option<u64>,
+    cfg: PumpConfig<'a>,
     chunk: u32,
     depth: usize,
     tx: mpsc::Sender<(u64, Bytes)>,
+    at_end: &mut Option<Result<Option<Info>, SftpError>>,
 ) -> Result<PumpEnd, SftpError> {
+    let PumpConfig {
+        start,
+        size,
+        prefetched,
+        pipeline_end_fstat,
+    } = cfg;
     let ctl = &run.ctl;
     let limit = size.unwrap_or_else(|| start.saturating_add(run.opts.max_unknown_size));
     match reader {
@@ -162,27 +285,111 @@ async fn read_loop<'a>(
         Reader::Remote(file) => {
             let mut next_issue = start;
             let mut next_emit = start;
+            let mut tx = Some(tx);
             let mut inflight: FuturesUnordered<ReadFut<'a>> = FuturesUnordered::new();
             let mut slots: BTreeMap<u64, Slot> = BTreeMap::new();
             let mut done: BTreeMap<u64, Bytes> = BTreeMap::new();
             let mut eof_at: Option<u64> = None;
-            fn issue<'f>(
+            let mut saw_short_read = false;
+            let mut end_fstat: Option<EndFstatFut<'a>> = None;
+            let mut end_fstat_done: Option<Result<Option<Info>, SftpError>> = None;
+            let send_barrier = match (&prefetched, start) {
+                (Some(p), 0) => p.barrier.clone(),
+                _ => SendBarrier::new(),
+            };
+            fn issue_read<'f>(
                 inflight: &mut FuturesUnordered<ReadFut<'f>>,
+                barrier: &Arc<SendBarrier>,
                 file: &'f SftpFile,
                 slot_off: u64,
                 at: u64,
                 len: u32,
             ) {
-                inflight.push(Box::pin(
-                    async move { (slot_off, file.read_at(at, len).await) },
-                ));
+                let mut permit = barrier.track();
+                inflight.push(Box::pin(async move {
+                    let res = file
+                        .read_at_notifying(at, len, move || {
+                            permit.mark_sent();
+                        })
+                        .await;
+                    (slot_off, res)
+                }));
             }
+
+            // Seed slot 0 from the chunk prefetched on the wire alongside the open-time `fstat`.
+            if start == 0
+                && let Some(Prefetch { want, state, .. }) = prefetched
+            {
+                let want = u64::from(want).min(limit) as u32;
+                if want > 0 {
+                    next_issue = u64::from(want);
+                    match state {
+                        PrefetchState::Ready(res) => {
+                            let b = res?;
+                            if b.len() > want as usize {
+                                return Err(SftpError::Protocol(
+                                    "read: the server sent more than was asked".into(),
+                                ));
+                            }
+                            if b.is_empty() {
+                                eof_at = Some(0);
+                            } else {
+                                slots.insert(
+                                    0,
+                                    Slot {
+                                        want,
+                                        buf: Vec::new(),
+                                        replies: 0,
+                                    },
+                                );
+                                match push_slot_reply(&mut slots, 0, b)? {
+                                    SlotAction::Done(chunk_bytes) => {
+                                        done.insert(0, chunk_bytes);
+                                    }
+                                    SlotAction::More { at, rest } => {
+                                        saw_short_read = true;
+                                        issue_read(&mut inflight, &send_barrier, file, 0, at, rest);
+                                    }
+                                }
+                            }
+                        }
+                        PrefetchState::Inflight(fut) => {
+                            slots.insert(
+                                0,
+                                Slot {
+                                    want,
+                                    buf: Vec::new(),
+                                    replies: 0,
+                                },
+                            );
+                            inflight.push(Box::pin(async move {
+                                let res = fut.await.and_then(|b| {
+                                    if b.len() > want as usize {
+                                        Err(SftpError::Protocol(
+                                            "read: the server sent more than was asked".into(),
+                                        ))
+                                    } else {
+                                        Ok(b)
+                                    }
+                                });
+                                (0, res)
+                            }));
+                        }
+                    }
+                }
+            }
+
             loop {
                 loop {
                     // Emit what is complete and in order.
                     while let Some(b) = done.remove(&next_emit) {
                         let n = b.len() as u64;
-                        match or_stop(ctl, tx.send((next_emit, b))).await {
+                        let Some(sender) = tx.as_ref() else {
+                            return Err(SftpError::Protocol(
+                                "internal: data emitted after writer channel closed".into(),
+                            ));
+                        };
+                        match or_stop(ctl, sender.send((next_emit, b))).await {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => return Ok(PumpEnd::Done),
                             Err(s) => return Ok(PumpEnd::Stopped(s)),
@@ -202,7 +409,14 @@ async fn read_loop<'a>(
                                 replies: 0,
                             },
                         );
-                        issue(&mut inflight, file, next_issue, next_issue, len);
+                        issue_read(
+                            &mut inflight,
+                            &send_barrier,
+                            file,
+                            next_issue,
+                            next_issue,
+                            len,
+                        );
                         next_issue += u64::from(len);
                         issued = true;
                     }
@@ -210,40 +424,98 @@ async fn read_loop<'a>(
                         break;
                     }
                 }
-                if inflight.is_empty() {
+
+                // Drop `tx` once every emittable byte has been handed to `write_loop`, so its
+                // final flush overlaps with the trailing `fstat` round-trip.
+                let no_more_data = done.is_empty()
+                    && ((next_issue >= limit && slots.is_empty())
+                        || eof_at.is_some_and(|eof| {
+                            next_emit >= eof && slots.keys().next().is_none_or(|&off| off >= eof)
+                        }));
+                if no_more_data {
+                    tx = None;
+                }
+
+                // Pipeline the trailing `fstat` behind the final `FXP_READ` (or once EOF is
+                // reached for an unknown size, or after short-read follow-ups drain). Waiting on
+                // `send_barrier` guarantees `FXP_FSTAT` #2 only enters the session writer channel
+                // after every queued `FXP_READ` has done so.
+                let should_issue_fstat = pipeline_end_fstat
+                    && end_fstat.is_none()
+                    && end_fstat_done.is_none()
+                    && match size {
+                        Some(_) => {
+                            (!saw_short_read && next_issue >= limit)
+                                || (inflight.is_empty()
+                                    && slots.is_empty()
+                                    && (next_issue >= limit || eof_at.is_some()))
+                        }
+                        None => eof_at
+                            .is_some_and(|eof| slots.keys().next().is_none_or(|&off| off >= eof)),
+                    };
+                if should_issue_fstat {
+                    let barrier = send_barrier.clone();
+                    end_fstat = Some(Box::pin(async move {
+                        barrier.wait_clear().await;
+                        remote_reader_info(file).await
+                    }));
+                }
+
+                if inflight.is_empty() && end_fstat.is_none() {
                     break;
                 }
-                let next = match or_stop(ctl, inflight.next()).await {
-                    Ok(n) => n,
-                    Err(s) => return Ok(PumpEnd::Stopped(s)),
-                };
-                let Some((slot_off, res)) = next else { break };
-                let b = res?;
-                if b.is_empty() {
-                    let Some(slot) = slots.get_mut(&slot_off) else {
-                        return Err(SftpError::Protocol(
-                            "internal: reply for an unknown slot".into(),
-                        ));
-                    };
-                    // The end of the file, inside or at the start of this slot.
-                    let at = slot_off + slot.buf.len() as u64;
-                    eof_at = Some(eof_at.map_or(at, |e| e.min(at)));
-                    if let Some(s) = slots.remove(&slot_off)
-                        && !s.buf.is_empty()
-                    {
-                        done.insert(slot_off, Bytes::from(s.buf));
+
+                tokio::select! {
+                    biased;
+                    s = ctl.wait_stop() => return Ok(PumpEnd::Stopped(s)),
+                    Some((slot_off, res)) = inflight.next(), if !inflight.is_empty() => {
+                        let b = res?;
+                        if b.is_empty() {
+                            let Some(slot) = slots.get_mut(&slot_off) else {
+                                return Err(SftpError::Protocol(
+                                    "internal: reply for an unknown slot".into(),
+                                ));
+                            };
+                            // The end of the file, inside or at the start of this slot.
+                            let at = slot_off + slot.buf.len() as u64;
+                            eof_at = Some(eof_at.map_or(at, |e| e.min(at)));
+                            if let Some(eof) = eof_at {
+                                done.retain(|&off, _| off < eof);
+                            }
+                            if let Some(s) = slots.remove(&slot_off)
+                                && !s.buf.is_empty()
+                                && eof_at.is_none_or(|eof| slot_off < eof)
+                            {
+                                done.insert(slot_off, Bytes::from(s.buf));
+                            }
+                            continue;
+                        }
+                        if eof_at.is_some_and(|eof| slot_off >= eof) {
+                            slots.remove(&slot_off);
+                            continue;
+                        }
+                        match push_slot_reply(&mut slots, slot_off, b)? {
+                            SlotAction::Done(chunk_bytes) => {
+                                done.insert(slot_off, chunk_bytes);
+                            }
+                            SlotAction::More { at, rest } => {
+                                saw_short_read = true;
+                                // Drop any speculative end-time `fstat` immediately so we neither
+                                // trust a stale answer nor wait on a parked one; a fresh `fstat`
+                                // runs once all reads finish.
+                                end_fstat = None;
+                                end_fstat_done = None;
+                                issue_read(&mut inflight, &send_barrier, file, slot_off, at, rest);
+                            }
+                        }
                     }
-                    continue;
-                }
-                match push_slot_reply(&mut slots, slot_off, b)? {
-                    SlotAction::Done(chunk_bytes) => {
-                        done.insert(slot_off, chunk_bytes);
-                    }
-                    SlotAction::More { at, rest } => {
-                        issue(&mut inflight, file, slot_off, at, rest);
+                    res = poll_opt_fstat(&mut end_fstat), if end_fstat.is_some() => {
+                        end_fstat = None;
+                        end_fstat_done = Some(res);
                     }
                 }
             }
+            *at_end = end_fstat_done;
             match size {
                 Some(total) if next_emit < total => Err(SftpError::SizeMismatch {
                     path: file.path().display(),
