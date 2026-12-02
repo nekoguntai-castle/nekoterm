@@ -957,7 +957,7 @@ pub(crate) fn name_taken_by_other(
     Ok(existing.is_some_and(|id| Some(id.as_str()) != self_id))
 }
 
-pub(crate) fn copy_name(c: &Connection, name: &str) -> Result<String> {
+pub(crate) fn copy_name(c: &Connection, name: &str, self_id: Option<&str>) -> Result<String> {
     let base_clean = clean_name(name).unwrap_or_else(|_| "layout".into());
     for n in 1..10_000 {
         let suffix = if n == 1 {
@@ -968,7 +968,7 @@ pub(crate) fn copy_name(c: &Connection, name: &str) -> Result<String> {
         let room = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
         let base: String = base_clean.chars().take(room).collect();
         let cand = format!("{base}{suffix}");
-        if !name_taken_by_other(c, &cand, None)? {
+        if !name_taken_by_other(c, &cand, self_id)? {
             return Ok(cand);
         }
     }

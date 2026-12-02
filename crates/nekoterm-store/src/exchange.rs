@@ -1500,7 +1500,11 @@ fn apply(
 
 /// `name (copy)`, `name (copy 2)`, ...: the first one no profile has (names compare without
 /// regard to case), cut to fit the name limit.
-pub(crate) fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
+pub(crate) fn copy_profile_name(
+    tx: &Connection,
+    name: &str,
+    self_id: Option<&str>,
+) -> Result<String> {
     for n in 1..10_000 {
         let suffix = if n == 1 {
             " (copy)".to_string()
@@ -1510,7 +1514,7 @@ pub(crate) fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
         let room = crate::profiles::MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
         let base: String = name.chars().take(room).collect();
         let cand = format!("{base}{suffix}");
-        if crate::profiles::id_by_name(tx, &cand, None)?.is_none() {
+        if crate::profiles::id_by_name(tx, &cand, self_id)?.is_none() {
             return Ok(cand);
         }
     }
@@ -1593,13 +1597,13 @@ fn apply_profiles(
             }
             Action::Duplicated => {
                 if pr::id_by_name(tx, &name, None)?.is_some() {
-                    name = copy_profile_name(tx, &name)?;
+                    name = copy_profile_name(tx, &name, None)?;
                 }
             }
             _ => {
                 if let Some(other) = pr::id_by_name(tx, &name, None)? {
                     match opts.profile_name_clash {
-                        ProfileNameClash::KeepBoth => name = copy_profile_name(tx, &name)?,
+                        ProfileNameClash::KeepBoth => name = copy_profile_name(tx, &name, None)?,
                         ProfileNameClash::Replace => {
                             target = other;
                             action = Action::Updated;
@@ -1900,7 +1904,7 @@ fn apply_layouts(
                     l.id.clone()
                 };
                 let target_name = if layouts::name_taken_by_other(tx, &clean_name, None)? {
-                    layouts::copy_name(tx, &clean_name)?
+                    layouts::copy_name(tx, &clean_name, None)?
                 } else {
                     clean_name.clone()
                 };

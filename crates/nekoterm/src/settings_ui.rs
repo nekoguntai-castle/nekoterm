@@ -3886,6 +3886,7 @@ impl SettingsDialog {
                         &auto_state,
                         sync_auto_sync,
                         has_path,
+                        crate::sync_auto::env_blocks_auto_sync(),
                     )),
             );
         }

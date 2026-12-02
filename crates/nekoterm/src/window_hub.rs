@@ -25,7 +25,7 @@ use gpui::{
 use nekoterm_store::profiles::{Profile, ProfileChange};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme as StoreTheme};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -205,7 +205,8 @@ pub struct AppRuntime {
     pub quitting: bool,
     pub startup_custom_titlebar: bool,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
-    sync_dialog_windows: HashSet<WindowId>,
+    sync_dialog_windows: HashMap<WindowId, usize>,
+    manual_apply_in_flight: usize,
     sync_auto_poll_task: Option<Task<()>>,
     sync_auto_debounce_task: Option<Task<()>>,
     sync_auto_settle_task: Option<Task<()>>,
@@ -245,7 +246,8 @@ impl Default for AppRuntime {
             quitting: false,
             startup_custom_titlebar: true,
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
-            sync_dialog_windows: HashSet::new(),
+            sync_dialog_windows: HashMap::new(),
+            manual_apply_in_flight: 0,
             sync_auto_poll_task: None,
             sync_auto_debounce_task: None,
             sync_auto_settle_task: None,
@@ -495,15 +497,15 @@ pub fn prune_closed_windows(cx: &mut App) {
             .into_iter()
             .filter(|id| !live_ids.contains(id))
             .collect();
+        let mut sync_resumed = false;
         for id in &gone {
             rt.registry.unregister(*id);
             rt.windows.remove(id);
-            rt.sync_dialog_windows.remove(id);
+            if record_sync_dialog_window_gone(&mut rt.sync_dialog_windows, &mut rt.sync_auto, *id) {
+                sync_resumed = true;
+            }
         }
-        let was_paused = rt.sync_auto.paused_by_dialog;
-        let now_paused = !rt.sync_dialog_windows.is_empty();
-        rt.sync_auto.paused_by_dialog = now_paused;
-        let sync_resumed = was_paused && !now_paused;
+        let sync_resumed = sync_resumed && rt.manual_apply_in_flight == 0;
         (gone, sync_resumed)
     });
     let (gone, sync_resumed) = gone;
@@ -964,7 +966,12 @@ fn apply_reloaded(
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
             }
             schedule_auto_lock(cx);
-            if sync_path_changed {
+            if sync_path_changed
+                && cx.try_global::<AppRuntime>().is_some_and(|rt| {
+                    rt.sync_auto
+                        .should_reset_path_tracking(&crate::sync_ui::sync_path_of(&settings))
+                })
+            {
                 cx.update_global::<AppRuntime, _>(|rt, _| {
                     rt.sync_auto.reset_path_tracking();
                 });
@@ -2203,14 +2210,50 @@ fn stat_remote_file(
     Ok((md.len(), modified_ms))
 }
 
+fn record_sync_dialog_opened(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) {
+    *windows.entry(window_id).or_insert(0) += 1;
+    guard.paused_by_dialog = true;
+    guard.bump_generation();
+}
+
+fn record_sync_dialog_closed(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) -> bool {
+    if let Some(count) = windows.get_mut(&window_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            windows.remove(&window_id);
+        }
+    }
+    let now_paused = !windows.is_empty();
+    guard.paused_by_dialog = now_paused;
+    !now_paused
+}
+
+fn record_sync_dialog_window_gone(
+    windows: &mut HashMap<WindowId, usize>,
+    guard: &mut crate::sync_auto::AutoSyncGuard,
+    window_id: WindowId,
+) -> bool {
+    let was_paused = guard.paused_by_dialog;
+    windows.remove(&window_id);
+    let now_paused = !windows.is_empty();
+    guard.paused_by_dialog = now_paused;
+    was_paused && !now_paused
+}
+
 pub fn on_sync_dialog_opened(window_id: WindowId, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
     cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.sync_dialog_windows.insert(window_id);
-        rt.sync_auto.paused_by_dialog = true;
-        rt.sync_auto.bump_generation();
+        record_sync_dialog_opened(&mut rt.sync_dialog_windows, &mut rt.sync_auto, window_id);
         rt.sync_auto_poll_task = None;
         rt.sync_auto_debounce_task = None;
         rt.sync_auto_settle_task = None;
@@ -2222,17 +2265,46 @@ pub fn on_sync_dialog_closed(window_id: WindowId, cx: &mut App) {
         return;
     }
     let resumed = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.sync_dialog_windows.remove(&window_id);
-        let now_paused = !rt.sync_dialog_windows.is_empty();
-        rt.sync_auto.paused_by_dialog = now_paused;
-        !now_paused
+        record_sync_dialog_closed(&mut rt.sync_dialog_windows, &mut rt.sync_auto, window_id)
+            && rt.manual_apply_in_flight == 0
     });
     if resumed {
         sync_auto_reconcile(true, cx);
     }
 }
 
-pub fn on_manual_sync_completed(revision: u64, stamp: Option<RemoteStampPair>, cx: &mut App) {
+pub fn on_manual_sync_started(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.manual_apply_in_flight = rt.manual_apply_in_flight.saturating_add(1);
+        rt.sync_auto.bump_generation();
+        rt.sync_auto_poll_task = None;
+        rt.sync_auto_debounce_task = None;
+        rt.sync_auto_settle_task = None;
+    });
+}
+
+pub fn on_manual_sync_finished(cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let can_resume = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.manual_apply_in_flight = rt.manual_apply_in_flight.saturating_sub(1);
+        rt.manual_apply_in_flight == 0 && !rt.sync_auto.paused_by_dialog
+    });
+    if can_resume {
+        sync_auto_reconcile(false, cx);
+    }
+}
+
+pub fn on_manual_sync_completed(
+    path: &str,
+    revision: u64,
+    stamp: Option<RemoteStampPair>,
+    cx: &mut App,
+) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
@@ -2243,9 +2315,7 @@ pub fn on_manual_sync_completed(revision: u64, stamp: Option<RemoteStampPair>, c
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.sync_auto.bump_generation();
         rt.sync_auto.clear_notifications();
-        if let Some(st) = stamp {
-            rt.sync_auto.mark_remote_synced(st);
-        }
+        rt.sync_auto.mark_remote_synced_for_path(path, stamp);
     });
     if sync_auto_eligible_context(cx).is_some() {
         set_sync_auto_state(
@@ -2411,6 +2481,7 @@ fn ensure_sync_auto_poll_timer(cx: &mut App) {
                     rt.sync_auto.paused_by_dialog,
                     true,
                     rt.sync_auto.in_flight,
+                    rt.manual_apply_in_flight,
                 ) {
                     return None;
                 }
@@ -2582,6 +2653,7 @@ fn trigger_auto_sync_run(cx: &mut App) {
         rt.sync_auto.paused_by_dialog,
         unlocked,
         rt.sync_auto.in_flight,
+        rt.manual_apply_in_flight,
     ) {
         return;
     }
@@ -2599,10 +2671,11 @@ fn trigger_auto_sync_run(cx: &mut App) {
         nekoterm_store::crypto::KdfParams::default()
     };
 
+    let worker_path = path.clone();
     cx.spawn(async move |cx| {
         let out = cx
             .background_executor()
-            .spawn(async move { run_auto_sync_worker(&svc, &path, &state_dir, kdf) })
+            .spawn(async move { run_auto_sync_worker(&svc, &worker_path, &state_dir, kdf) })
             .await;
 
         let _ = cx.update(|cx| {
@@ -2612,10 +2685,21 @@ fn trigger_auto_sync_run(cx: &mut App) {
             if stale {
                 return;
             }
-            finish_auto_sync_run(out, cx);
+            finish_auto_sync_run(&path, out, cx);
         });
     })
     .detach();
+}
+
+fn classify_store_error(err: &nekoterm_store::Error) -> crate::sync_auto::AutoSyncAttention {
+    match err {
+        nekoterm_store::Error::VaultLocked
+        | nekoterm_store::Error::VaultNotInitialised
+        | nekoterm_store::Error::VaultChanged => crate::sync_auto::AutoSyncAttention::VaultLocked,
+        other => {
+            crate::sync_auto::AutoSyncAttention::Error(crate::app::describe_store_error(other))
+        }
+    }
 }
 
 fn run_auto_sync_worker(
@@ -2634,24 +2718,24 @@ fn run_auto_sync_worker(
     }
     let sec = match crate::sync_ui::open_secret_store(svc) {
         Ok(s) => s,
-        Err(e) => return AutoRunOutcome::Attention(AutoSyncAttention::Error(e.to_string())),
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
     };
     match sec.state() {
         Ok(BackendState::Ready) => {}
         Ok(BackendState::Locked | BackendState::NotInitialised) => {
             return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
         }
-        Err(e) => return AutoRunOutcome::Attention(AutoSyncAttention::Error(e.to_string())),
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
     }
     let pid = match svc.store().profile_id() {
         Ok(p) => p,
-        Err(e) => return AutoRunOutcome::Attention(AutoSyncAttention::Error(e.to_string())),
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
     };
     let key = sync_passphrase_key(&pid);
     let pass_secret = match sec.get(&key) {
         Ok(Some(s)) => s,
         Ok(None) => return AutoRunOutcome::Attention(AutoSyncAttention::NoRememberedPassphrase),
-        Err(e) => return AutoRunOutcome::Attention(AutoSyncAttention::Error(e.to_string())),
+        Err(e) => return AutoRunOutcome::Attention(classify_store_error(&e)),
     };
     if !svc.store().lock_token().is_current() {
         return AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked);
@@ -2719,16 +2803,13 @@ fn run_auto_sync_worker(
 
 fn map_auto_sync_error(err: nekoterm_store::sync::SyncError) -> AutoRunOutcome {
     use crate::sync_auto::AutoSyncAttention;
-    use nekoterm_store::Error;
     use nekoterm_store::sync::SyncError;
 
     match err {
         SyncError::RemoteNotFound => AutoRunOutcome::Attention(AutoSyncAttention::RemoteNotFound),
         SyncError::WrongPassphrase => AutoRunOutcome::Attention(AutoSyncAttention::WrongPassphrase),
         SyncError::Tampered => AutoRunOutcome::Attention(AutoSyncAttention::Tampered),
-        SyncError::Store(Error::VaultLocked) => {
-            AutoRunOutcome::Attention(AutoSyncAttention::VaultLocked)
-        }
+        SyncError::Store(ref e) => AutoRunOutcome::Attention(classify_store_error(e)),
         SyncError::RemoteChangedDuringReview | SyncError::LocalChangedDuringReview => {
             AutoRunOutcome::Retry
         }
@@ -2739,7 +2820,7 @@ fn map_auto_sync_error(err: nekoterm_store::sync::SyncError) -> AutoRunOutcome {
     }
 }
 
-fn finish_auto_sync_run(out: AutoRunOutcome, cx: &mut App) {
+fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
     let at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -2758,9 +2839,7 @@ fn finish_auto_sync_run(out: AutoRunOutcome, cx: &mut App) {
             cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
-                if let Some(st) = remote_stamp {
-                    rt.sync_auto.mark_remote_synced(st);
-                }
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
             set_sync_auto_state(
                 crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
@@ -2777,9 +2856,7 @@ fn finish_auto_sync_run(out: AutoRunOutcome, cx: &mut App) {
             cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
-                if let Some(st) = remote_stamp {
-                    rt.sync_auto.mark_remote_synced(st);
-                }
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
             set_sync_auto_state(
                 crate::sync_auto::AutoSyncState::Synced {
@@ -2797,9 +2874,7 @@ fn finish_auto_sync_run(out: AutoRunOutcome, cx: &mut App) {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = false;
-                if let Some(st) = remote_stamp {
-                    rt.sync_auto.mark_remote_synced(st);
-                }
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
                 rt.sync_auto.take_conflict_toast_needed(remote_revision)
             });
             set_sync_auto_state(
@@ -2957,6 +3032,67 @@ mod tests {
             clamp_window_size(size(px(1200.0), px(800.0))),
             size(px(1200.0), px(800.0))
         );
+    }
+
+    #[test]
+    fn map_auto_sync_error_maps_vault_lock_states_quietly_and_uses_friendly_store_errors() {
+        use crate::sync_auto::AutoSyncAttention;
+        use nekoterm_store::Error;
+        use nekoterm_store::sync::SyncError;
+
+        for e in [
+            Error::VaultLocked,
+            Error::VaultNotInitialised,
+            Error::VaultChanged,
+        ] {
+            match map_auto_sync_error(SyncError::Store(e)) {
+                AutoRunOutcome::Attention(reason) => {
+                    assert_eq!(reason, AutoSyncAttention::VaultLocked);
+                    assert!(!reason.should_toast());
+                }
+                _ => panic!("expected quiet VaultLocked attention"),
+            }
+        }
+
+        match map_auto_sync_error(SyncError::Store(Error::KeychainNotAnswering)) {
+            AutoRunOutcome::Attention(AutoSyncAttention::Error(msg)) => {
+                assert_eq!(
+                    msg,
+                    crate::app::describe_store_error(&Error::KeychainNotAnswering)
+                );
+            }
+            _ => panic!("expected friendly store error attention"),
+        }
+    }
+
+    #[test]
+    fn per_window_sync_dialog_refcount_tracks_stacked_dialogs_and_window_close() {
+        let mut windows = HashMap::new();
+        let mut guard = crate::sync_auto::AutoSyncGuard::default();
+        let w1 = WindowId::from(10);
+        let w2 = WindowId::from(20);
+
+        record_sync_dialog_opened(&mut windows, &mut guard, w1);
+        record_sync_dialog_opened(&mut windows, &mut guard, w1);
+        assert!(guard.paused_by_dialog);
+        assert_eq!(windows.get(&w1), Some(&2));
+
+        // First close on w1 still leaves one Sync dialog open there -> remains paused.
+        assert!(!record_sync_dialog_closed(&mut windows, &mut guard, w1));
+        assert!(guard.paused_by_dialog);
+        assert_eq!(windows.get(&w1), Some(&1));
+
+        // Opening in w2 and closing w1's second dialog still stays paused until w2 closes.
+        record_sync_dialog_opened(&mut windows, &mut guard, w2);
+        assert!(!record_sync_dialog_closed(&mut windows, &mut guard, w1));
+        assert!(guard.paused_by_dialog);
+        assert!(!windows.contains_key(&w1));
+
+        // Force-closing w2 drops its entire refcount and resumes auto-sync.
+        record_sync_dialog_opened(&mut windows, &mut guard, w2);
+        assert!(record_sync_dialog_window_gone(&mut windows, &mut guard, w2));
+        assert!(!guard.paused_by_dialog);
+        assert!(windows.is_empty());
     }
 }
 
