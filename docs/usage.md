@@ -153,12 +153,24 @@ case; off by default) and **.\*** (the query is a regular expression; off by def
 
 ## Closing a pane or tab
 
-With "confirm on close" on, closing a pane, a tab or the window asks "still has a running session" for an SSH, telnet or serial
-session that is up. A local shell closes without a question only when three things agree: shell integration says it waits at its
-prompt (the last prompt mark has no command started after it), the OS says the shell itself is in the terminal's foreground, and
-(Linux) no other process is alive in the shell's session, which is what a background job (`make &`) is. A shell without shell
-integration, a PowerShell cmdlet or loop, a batch file, a program started by the profile or by `exec`, a background job, or a
-system where the OS cannot say is asked about. A session that already ended closes without a question.
+With "Ask before closing tabs, panes or windows with running sessions" on (the default), closing a pane, a tab or the window
+asks "still has a running session" for an SSH, telnet or serial session that is up. A local shell asks only when there is
+evidence of work: the OS says another program is in the terminal's foreground, another process the shell started is alive (a
+background job such as `make &`; on Windows any program the shell started, a GUI program or a `Start-Job` worker included),
+shell integration says a command has started and its prompt has not come back, or the OS cannot say. An idle shell (bash, zsh, fish, sh, nu, PowerShell, cmd and the like), with or
+without shell integration, closes without a question; a pane whose program is something else (an editor, `wsl.exe`, `ssh` from a
+profile) keeps asking unless its shell integration says it is at a prompt. Not seen without shell integration: work a shell does inside its own
+process (a PowerShell cmdlet or loop, a `cmd` batch builtin, a shell function), which the OS shows as an idle shell. A
+session that already ended closes without a question.
+
+The question starts on its **Close** (or **Quit**, **Reconnect**) button, so Enter closes and Esc keeps everything; keys typed in
+the first half second after it appeared are ignored. While file transfers are running it starts on **Cancel** instead, since
+closing interrupts them. The same holds for the other questions about something you have just asked for: **Reconnect?**,
+**Send N lines to terminal?** and a multi-line or several-pane quick command (unless it was started by a key binding, or the
+command was imported and never reviewed) and **Install SSH public key**. On these, Enter or Space answers when you let go of
+the key, for the button that has the keyboard; a key that was already down when the question appeared, or held down, answers
+nothing. Questions about deleting, trusting or running something you did not write yourself (**Insert command into terminal?**
+for AI-written text included) start on Cancel.
 
 ## Right-click menu and the Files button
 

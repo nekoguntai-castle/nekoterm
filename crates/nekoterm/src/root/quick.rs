@@ -263,6 +263,10 @@ impl Root {
                     message: quick_run::question_message(&question),
                     confirm_label: "Run".into(),
                     danger: true,
+                    // The user's own command (multi-line, or to several panes): Enter runs it. A
+                    // review of one never reviewed (imported) keeps Cancel first, and so does a
+                    // question that came up without them (a shortcut run).
+                    starts_on_confirm: !question.review && !unattended,
                     unattended,
                     quiet_period: false,
                     alt: None,
@@ -490,6 +494,7 @@ impl Root {
             ),
             confirm_label: "Remove shortcut".into(),
             danger: false,
+            starts_on_confirm: false,
             // Started by a key: Tab does not move focus for a moment.
             unattended: true,
             quiet_period: false,
@@ -587,6 +592,7 @@ impl Root {
                     ),
                     confirm_label: "Run and allow".into(),
                     danger: true,
+                    starts_on_confirm: false,
                     unattended: true,
                     quiet_period: false,
                     alt: None,

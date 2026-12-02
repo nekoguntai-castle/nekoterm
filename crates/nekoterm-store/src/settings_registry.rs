@@ -867,11 +867,11 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Bool,
         DefaultValue::Bool(true),
         Some(Page::General),
-        "Ask before closing a window with open sessions",
+        "Ask before closing tabs, panes or windows with running sessions",
         "",
     )
     .portable()
-    .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
+    .keywords(&["quit", "exit", "warn", "confirmation", "close window", "close tab", "close pane"]),
     row(
         "ui.locale",
         Kind::Choice(LOCALES),

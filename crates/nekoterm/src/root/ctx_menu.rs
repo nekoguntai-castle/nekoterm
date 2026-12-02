@@ -258,6 +258,7 @@ impl Root {
             message: "The link opens in your web browser. It was written by a program or a server, so check the host and the address first.".into(),
             confirm_label: "Open".into(),
             danger: false,
+            starts_on_confirm: false,
             unattended: false,
             // The Enter that chose the menu entry must not answer this question.
             quiet_period: true,
@@ -308,6 +309,7 @@ impl Root {
             message: "Your web browser opens a search on duckduckgo.com with the text below. The search engine and anyone who can see your web traffic will see it. Do not search for passwords or other secrets.".into(),
             confirm_label: "Search".into(),
             danger: false,
+            starts_on_confirm: false,
             unattended: false,
             // The Enter that chose the menu entry must not answer this question.
             quiet_period: true,

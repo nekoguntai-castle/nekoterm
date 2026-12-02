@@ -537,6 +537,7 @@ impl AiPanel {
             ),
             confirm_label: "Run tool".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,

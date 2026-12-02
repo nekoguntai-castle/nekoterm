@@ -1066,10 +1066,10 @@ impl TerminalView {
         )
     }
 
-    /// Closing this local pane needs the "still has a running session" question unless every
-    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (on
-    /// Windows an answer up to 250 ms old, `win_foreground::CACHE_TTL`; elsewhere read now) and
-    /// the other programs the shell started.
+    /// Closing this local pane needs the "still has a running session" question unless the OS
+    /// says the shell is idle (`close_ask`): the shell in its own foreground (on Windows an answer
+    /// up to 250 ms old, `win_foreground::CACHE_TTL`; elsewhere read now), no other program it
+    /// started, and no command started according to the prompt marks.
     pub fn needs_close_question(&self) -> bool {
         use crate::close_ask::{Foreground, LocalLook, Prompt, Session, needs_question};
         let live = self.session_live();
@@ -1086,11 +1086,16 @@ impl TerminalView {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .prompt_state(),
                 others: nekoterm_core::platform::session_procs(pid).into(),
+                known_shell: self
+                    .local_launch
+                    .as_ref()
+                    .is_some_and(|l| crate::close_ask::is_known_shell(&(l.spec)(80, 24).exec)),
             },
             None => LocalLook {
                 foreground: Foreground::Unknown,
                 prompt: Prompt::Unknown,
                 others: crate::close_ask::Others::Unknown,
+                known_shell: false,
             },
         };
         needs_question(live, Session::Local(look))
