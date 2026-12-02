@@ -32,17 +32,21 @@ use super::partial::{
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
 use super::progress::Tracker;
 use super::pump::{
-    Prefetch, PumpConfig, PumpEnd, Reader, Writer, chunk_size as pump_chunk_size, pump,
+    Prefetch, PrefetchState, PumpConfig, PumpEnd, Reader, Writer, chunk_size as pump_chunk_size,
+    pump,
 };
 use super::wire::{Attrs, FileType, OpenFlags};
 use crate::ssh::Untrusted;
+use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -1105,6 +1109,56 @@ pub(crate) async fn remote_reader_info(f: &SftpFile) -> Result<Option<Info>, Sft
     }
 }
 
+/// Polls the open-time `fstat` ahead of the offset-0 `read_at` so both go on the wire in the
+/// same round-trip (`FXP_FSTAT` before `FXP_READ(0)`), and completes as soon as `fstat` finishes
+/// without waiting for `read_at(0)` to reply.
+struct FstatAndPrefetch<'a> {
+    fstat: BoxFuture<'a, Result<Option<Info>, SftpError>>,
+    read: Option<BoxFuture<'a, Result<Bytes, SftpError>>>,
+    read_ready: Option<Result<Bytes, SftpError>>,
+    read_polled: bool,
+}
+
+impl<'a> Future for FstatAndPrefetch<'a> {
+    type Output = (Result<Option<Info>, SftpError>, PrefetchState<'a>);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        match this.fstat.as_mut().poll(cx) {
+            Poll::Pending => {
+                if let Some(read) = this.read.as_mut() {
+                    this.read_polled = true;
+                    if let Poll::Ready(res) = read.as_mut().poll(cx) {
+                        this.read_ready = Some(res);
+                        this.read = None;
+                    }
+                }
+                Poll::Pending
+            }
+            Poll::Ready(fstat_res) => {
+                if let Some(res) = this.read_ready.take() {
+                    return Poll::Ready((fstat_res, PrefetchState::Ready(res)));
+                }
+                let Some(mut read) = this.read.take() else {
+                    return Poll::Ready((
+                        fstat_res,
+                        PrefetchState::Ready(Err(SftpError::Internal(
+                            "prefetch future polled after completion".into(),
+                        ))),
+                    ));
+                };
+                if fstat_res.is_ok()
+                    && this.read_polled
+                    && let Poll::Ready(res) = read.as_mut().poll(cx)
+                {
+                    return Poll::Ready((fstat_res, PrefetchState::Ready(res)));
+                }
+                Poll::Ready((fstat_res, PrefetchState::Inflight(read)))
+            }
+        }
+    }
+}
+
 /// What the open source handle says it is (`fstat`; a server that cannot say: `None`, the check is
 /// skipped there). A lost session is an error.
 async fn reader_info(r: &Reader) -> Result<Option<Info>, SftpError> {
@@ -1394,66 +1448,6 @@ async fn transfer_pass(
         }
     }
 
-    // 2. Open the source.
-    let reader = open_reader(src, follow_src).await?;
-    // What the open handle says the source is: the listing may be stale (the file was rewritten since).
-    // Not what the caller was told: plan again with the handle's facts. Looked at again at the end of the read.
-    // For a remote source with a known non-zero size, pipeline `fstat` with the first read at offset 0
-    // (using `futures_util::future::join` so `fstat` is polled and queued on the wire ahead of `read_at`).
-    let (at_open, prefetched) = match (&reader, size) {
-        (Reader::Remote(file), Some(total)) => {
-            let dst_write_len = match &final_dst {
-                Dest::Remote(c, _) => Some(c.limits().write_len),
-                Dest::Local { .. } => None,
-            };
-            let chunk = pump_chunk_size(o, &reader, dst_write_len);
-            let first_len = total.min(u64::from(chunk)) as u32;
-            let (info_res, read_res) =
-                futures_util::future::join(remote_reader_info(file), file.read_at(0, first_len))
-                    .await;
-            let at_open = match info_res {
-                Ok(i) => i,
-                Err(e) => {
-                    close_reader(&reader).await;
-                    return Err(e);
-                }
-            };
-            (
-                at_open,
-                Some(Prefetch {
-                    want: first_len,
-                    res: read_res,
-                }),
-            )
-        }
-        _ => {
-            let at_open = match reader_info(&reader).await {
-                Ok(i) => i,
-                Err(e) => {
-                    close_reader(&reader).await;
-                    return Err(e);
-                }
-            };
-            (at_open, None)
-        }
-    };
-    if let Some(h) = &at_open
-        && source_moved(src_info, h)
-    {
-        close_reader(&reader).await;
-        return Ok(Pass::Replan(replanned(src_info, h)));
-    }
-
-    // 3. Where does writing start, and under which name? Always a temporary file beside the final
-    // name; the final name is only ever written by the publishing rename.
-    let ident = identity(
-        &final_dst.name_bytes(),
-        &src_key,
-        src_info.size,
-        src_info.mtime,
-        &server,
-        &o.resume_key,
-    );
     // The temporary file this same file already has in the ledger (an earlier attempt, or a second
     // pass over it after a conflict found while publishing): its name, and the identity it was
     // created with. It is continued, or its finished copy published again, not copied again.
@@ -1473,6 +1467,88 @@ async fn transfer_pass(
         }
         _ => None,
     };
+
+    // 2. Open the source.
+    let reader = open_reader(src, follow_src).await?;
+    // What the open handle says the source is: the listing may be stale (the file was rewritten since).
+    // Not what the caller was told: plan again with the handle's facts. Looked at again at the end of the read.
+    // For a fresh remote download with a known non-zero size, pipeline `fstat` ahead of the offset-0
+    // read on the wire, returning as soon as `fstat` finishes so a slow or silenced `READ(0)` never
+    // starves later chunks, pause, or `source_moved` replanning. Skip prefetching when resuming.
+    let may_prefetch = reuse.as_ref().is_none_or(|(_, _, acked)| *acked == 0);
+    let (at_open, prefetched) = match (&reader, size) {
+        (Reader::Remote(file), Some(total)) if may_prefetch => {
+            let dst_write_len = match &final_dst {
+                Dest::Remote(c, _) => Some(c.limits().write_len),
+                Dest::Local { .. } => None,
+            };
+            let chunk = pump_chunk_size(o, &reader, dst_write_len);
+            let first_len = total.min(u64::from(chunk)) as u32;
+            let op = FstatAndPrefetch {
+                fstat: Box::pin(remote_reader_info(file)),
+                read: Some(Box::pin(file.read_at(0, first_len))),
+                read_ready: None,
+                read_polled: false,
+            };
+            let (info_res, state) = match or_stop(&run.ctl, op).await {
+                Ok(v) => v,
+                Err(sig) => {
+                    close_reader(&reader).await;
+                    return Ok(Pass::Done(stopped(sig)));
+                }
+            };
+            let at_open = match info_res {
+                Ok(i) => i,
+                Err(e) => {
+                    drop(state);
+                    close_reader(&reader).await;
+                    return Err(e);
+                }
+            };
+            (
+                at_open,
+                Some(Prefetch {
+                    want: first_len,
+                    state,
+                }),
+            )
+        }
+        _ => {
+            let info_res = match or_stop(&run.ctl, reader_info(&reader)).await {
+                Ok(r) => r,
+                Err(sig) => {
+                    close_reader(&reader).await;
+                    return Ok(Pass::Done(stopped(sig)));
+                }
+            };
+            let at_open = match info_res {
+                Ok(i) => i,
+                Err(e) => {
+                    close_reader(&reader).await;
+                    return Err(e);
+                }
+            };
+            (at_open, None)
+        }
+    };
+    if let Some(h) = &at_open
+        && source_moved(src_info, h)
+    {
+        drop(prefetched);
+        close_reader(&reader).await;
+        return Ok(Pass::Replan(replanned(src_info, h)));
+    }
+
+    // 3. Where does writing start, and under which name? Always a temporary file beside the final
+    // name; the final name is only ever written by the publishing rename.
+    let ident = identity(
+        &final_dst.name_bytes(),
+        &src_key,
+        src_info.size,
+        src_info.mtime,
+        &server,
+        &o.resume_key,
+    );
     // The name of the temporary file. The ledger's own file first (when it is still there and still ours);
     // otherwise the first name where nothing is: a file at a name the ledger does not record as ours (left
     // by an earlier run, planted, or somebody's after a failed exchange) is never removed or written
