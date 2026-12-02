@@ -138,6 +138,12 @@ impl DirInner {
         cvt_retry(|| unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) }).map(drop)
     }
 
+    pub(super) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let c = component(name)?;
+        cvt_retry(|| unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })
+            .map(drop)
+    }
+
     /// Rename that never replaces: `Ok(true)` done, `Ok(false)` something is at `to`.
     fn rename_noreplace(&self, a: &CString, b: &CString) -> io::Result<bool> {
         let fd = self.fd.as_raw_fd();
