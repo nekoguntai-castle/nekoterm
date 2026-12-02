@@ -31,7 +31,9 @@ use super::partial::{
 };
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
 use super::progress::Tracker;
-use super::pump::{PumpEnd, Reader, Writer, pump};
+use super::pump::{
+    Prefetch, PumpConfig, PumpEnd, Reader, Writer, chunk_size as pump_chunk_size, pump,
+};
 use super::wire::{Attrs, FileType, OpenFlags};
 use crate::ssh::Untrusted;
 use futures_util::future::{BoxFuture, FutureExt};
@@ -1093,6 +1095,16 @@ fn replanned(base: &Info, seen: &Info) -> Info {
     }
 }
 
+/// What an open remote handle says the file is (`fstat`; a server that cannot say: `None`, the
+/// check is skipped there). A lost session or transient error is propagated.
+pub(crate) async fn remote_reader_info(f: &SftpFile) -> Result<Option<Info>, SftpError> {
+    match f.fstat().await {
+        Ok(a) => Ok(Some(Info::from_attrs(&a))),
+        Err(e) if e.lost_session() || e.is_transient() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// What the open source handle says it is (`fstat`; a server that cannot say: `None`, the check is
 /// skipped there). A lost session is an error.
 async fn reader_info(r: &Reader) -> Result<Option<Info>, SftpError> {
@@ -1101,24 +1113,25 @@ async fn reader_info(r: &Reader) -> Result<Option<Info>, SftpError> {
             Ok(m) => Ok(Some(Info::from_meta(&m))),
             Err(_) => Ok(None),
         },
-        Reader::Remote(f) => match f.fstat().await {
-            Ok(a) => Ok(Some(Info::from_attrs(&a))),
-            Err(e) if e.lost_session() || e.is_transient() => Err(e),
-            Err(_) => Ok(None),
-        },
+        Reader::Remote(f) => remote_reader_info(f).await,
     }
 }
 
 /// The source at the end of a read, if it is not what it was at the start.
+/// Uses `at_end` (pipelined by `pump` on a remote reader) when present.
 async fn source_changed(
     reader: &Reader,
     at_open: &Option<Info>,
+    at_end: Option<Result<Option<Info>, SftpError>>,
 ) -> Result<Option<Info>, SftpError> {
     let Some(first) = at_open else {
         return Ok(None);
     };
-    Ok(reader_info(reader)
-        .await?
+    let now = match at_end {
+        Some(r) => r?,
+        None => reader_info(reader).await?,
+    };
+    Ok(now
         .filter(|now| source_moved(first, now))
         .map(|now| replanned(first, &now)))
 }
@@ -1385,11 +1398,43 @@ async fn transfer_pass(
     let reader = open_reader(src, follow_src).await?;
     // What the open handle says the source is: the listing may be stale (the file was rewritten since).
     // Not what the caller was told: plan again with the handle's facts. Looked at again at the end of the read.
-    let at_open = match reader_info(&reader).await {
-        Ok(i) => i,
-        Err(e) => {
-            close_reader(&reader).await;
-            return Err(e);
+    // For a remote source with a known non-zero size, pipeline `fstat` with the first read at offset 0
+    // (using `futures_util::future::join` so `fstat` is polled and queued on the wire ahead of `read_at`).
+    let (at_open, prefetched) = match (&reader, size) {
+        (Reader::Remote(file), Some(total)) => {
+            let dst_write_len = match &final_dst {
+                Dest::Remote(c, _) => Some(c.limits().write_len),
+                Dest::Local { .. } => None,
+            };
+            let chunk = pump_chunk_size(o, &reader, dst_write_len);
+            let first_len = total.min(u64::from(chunk)) as u32;
+            let (info_res, read_res) =
+                futures_util::future::join(remote_reader_info(file), file.read_at(0, first_len))
+                    .await;
+            let at_open = match info_res {
+                Ok(i) => i,
+                Err(e) => {
+                    close_reader(&reader).await;
+                    return Err(e);
+                }
+            };
+            (
+                at_open,
+                Some(Prefetch {
+                    want: first_len,
+                    res: read_res,
+                }),
+            )
+        }
+        _ => {
+            let at_open = match reader_info(&reader).await {
+                Ok(i) => i,
+                Err(e) => {
+                    close_reader(&reader).await;
+                    return Err(e);
+                }
+            };
+            (at_open, None)
         }
     };
     if let Some(h) = &at_open
@@ -1566,15 +1611,26 @@ async fn transfer_pass(
     if start > 0 {
         run.tracker.add_bytes(start);
     }
-    let mut bytes_written = start;
-    let res = pump(run, &reader, &writer, start, size, &mut bytes_written).await;
+    let (res, out) = pump(
+        run,
+        &reader,
+        &writer,
+        PumpConfig {
+            start,
+            size,
+            prefetched: if start == 0 { prefetched } else { None },
+            pipeline_end_fstat: at_open.is_some(),
+        },
+    )
+    .await;
+    let bytes_written = out.written;
     // Whatever the outcome (done, failed, a lost connection, a pause, a cancel): the contiguous end of what
     // was acknowledged. The file may be longer (pipelined writes leave what is beyond a failed one).
     run.temps.set_acked(dst, bytes_written);
 
     // A source that changed while it was read is a mixed or short copy: not published (see `source_changed`).
     let res = match res {
-        Ok(PumpEnd::Done) => match source_changed(&reader, &at_open).await {
+        Ok(PumpEnd::Done) => match source_changed(&reader, &at_open, out.at_end).await {
             Ok(None) => Ok(PumpEnd::Done),
             Ok(Some(i)) => {
                 close_writer(&writer).await;
@@ -1585,19 +1641,22 @@ async fn transfer_pass(
             Err(e) => Err(e),
         },
         // A source that got shorter is a source that changed.
-        Err(SftpError::SizeMismatch { .. })
-            if matches!(source_changed(&reader, &at_open).await, Ok(Some(_))) =>
-        {
-            let moved = source_changed(&reader, &at_open).await;
-            close_writer(&writer).await;
-            close_reader(&reader).await;
-            let _ = run.temps.remove_partial_of(dst).await;
-            if let Ok(Some(i)) = moved {
+        Err(SftpError::SizeMismatch {
+            path,
+            expected,
+            actual,
+        }) => {
+            if let Ok(Some(i)) = source_changed(&reader, &at_open, out.at_end).await {
+                close_writer(&writer).await;
+                close_reader(&reader).await;
+                let _ = run.temps.remove_partial_of(dst).await;
                 return Ok(Pass::Replan(i));
             }
-            return Err(SftpError::SourceChanged {
-                path: src.display(),
-            });
+            Err(SftpError::SizeMismatch {
+                path,
+                expected,
+                actual,
+            })
         }
         other => other,
     };
@@ -3037,8 +3096,18 @@ mod tests {
             file: tokio::fs::File::create(&shown).await.unwrap(),
             shown,
         };
-        let mut written = 0;
-        let r = pump(&run, &reader, &writer, 0, Some(5000), &mut written).await;
+        let (r, _) = pump(
+            &run,
+            &reader,
+            &writer,
+            PumpConfig {
+                start: 0,
+                size: Some(5000),
+                prefetched: None,
+                pipeline_end_fstat: false,
+            },
+        )
+        .await;
         assert!(
             matches!(r, Err(SftpError::SizeMismatch { .. })),
             "{:?}",
