@@ -223,6 +223,23 @@ CREATE INDEX layouts_updated ON layouts(updated_at);
 ",
         apply: None,
     },
+    Migration {
+        version: 11,
+        name: "pinned remote paths",
+        sql: "
+CREATE TABLE pinned_paths (
+    id         TEXT PRIMARY KEY,
+    host_key   TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    label      TEXT NOT NULL DEFAULT '',
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE(host_key, path)
+);
+CREATE INDEX idx_pinned_paths_host_key ON pinned_paths(host_key, position, created_at);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

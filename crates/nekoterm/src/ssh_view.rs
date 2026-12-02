@@ -3727,7 +3727,12 @@ impl SshView {
             match made {
                 Ok(queue) => {
                     let private = self.start.private;
-                    let view = cx.new(|cx| FilesView::new(host, queue, private, cx));
+                    let pin_host_key = if private {
+                        None
+                    } else {
+                        crate::files::pins::pin_host_key_for(&self.host_key())
+                    };
+                    let view = cx.new(|cx| FilesView::new(host, queue, private, pin_host_key, cx));
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
