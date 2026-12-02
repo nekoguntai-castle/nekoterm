@@ -14,8 +14,17 @@ Files and transfers
 - A Transfers view lists live and past transfers (SFTP, ZMODEM, XMODEM, YMODEM, trzsz) from all windows. Open it from the palette, the toolbar or the transfer counter in the status bar. An SFTP transfer that was cut off can resume after NekoTerm restarts.
 - Small SFTP downloads are faster: two round trips per file are gone.
 
-Paste
+Keys
+- Default keys now follow common terminal conventions. Ctrl+Shift+F finds in the terminal (was Ctrl+Shift+H), Ctrl+Shift+L searches bookmarks (was Ctrl+Shift+F), Ctrl+Shift+W closes the pane, or the tab when it has only one pane (was Ctrl+Shift+X), Ctrl+Shift+N opens a new window (was Ctrl+Alt+N), and Ctrl+Shift+G opens Quick Connect (was Ctrl+Shift+N).
+- Close tab has no default key outside macOS (use the × button, the tab menu or the palette), and snapping a floating pane to a half has none either (use the palette).
+- A key you set yourself stays yours. A key you removed is not given to a new action.
+- When a local shell has no shell integration, NekoTerm offers once to set it up.
+
+Questions and closing
+- A question about something you just asked for, such as closing, reconnecting or sending lines from a toolbar button, starts on its own button, so Enter answers it. Deletes, trust questions and AI-written commands still start on Cancel.
 - Enter in the multi-line paste question now pastes, also at a password prompt. Esc still cancels.
+- Closing a tab, pane or window no longer asks when its shell sits idle at the prompt. It still asks when a program is running there.
+- The setting is now called "Ask before closing tabs, panes or windows with running sessions".
 
 Windows
 - "Open in NekoTerm here" in the Explorer folder menu, and ssh://, telnet://, rdp:// and vnc:// links open in NekoTerm. Setup only claims a link type that no other program has. Both are per user and need no administrator rights. nekoterm --dir <folder> opens a shell in that folder.
