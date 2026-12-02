@@ -47,6 +47,7 @@ pub const AI_ENV_VAR: &str = "NEKOTERM_AI_API_KEY";
 
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 const MAX_CHAT_HISTORY: usize = 40;
+const PROMPT_PLACEHOLDER: &str = "Ask AI (Ctrl+Enter)...";
 
 #[derive(Clone, Debug, Default)]
 pub struct ActivePaneContext {
@@ -122,7 +123,7 @@ impl AiPanel {
         let prompt = cx.new(|cx| {
             TextField::new("ai-prompt", cx)
                 .multiline(3)
-                .placeholder("Ask the AI assistant (Ctrl+Enter to send)...")
+                .placeholder(PROMPT_PLACEHOLDER)
         });
         let mcp_args = cx.new(|cx| {
             TextField::new("ai-mcp-args", cx)
@@ -1197,6 +1198,20 @@ mod tests {
         assert!(ep.is_empty());
         assert!(model.is_empty());
         assert_eq!(ks, AiKeySource::None);
+    }
+
+    #[test]
+    fn prompt_placeholder_fits_narrow_ai_drawer() {
+        // `right_drawer_width` clamps down to 240 px on narrow viewports; subtract the 1 px left
+        // border, composer 2*10 px padding, and TextField 2*1 px border + 2*6 px padding = 205 px.
+        let min_inner_px = crate::root::right_drawer_width(400.0) - (1.0 + 20.0 + 2.0 + 12.0);
+        // Conservative proportional glyph advance at 13 px UI font (~7.5 px/char average).
+        let estimated_px = PROMPT_PLACEHOLDER.chars().count() as f32 * 7.5;
+        assert!(
+            estimated_px <= min_inner_px,
+            "placeholder {PROMPT_PLACEHOLDER:?} (~{estimated_px:.1} px) exceeds narrow drawer inner width {min_inner_px:.1} px"
+        );
+        assert!(PROMPT_PLACEHOLDER.contains("Ctrl+Enter"));
     }
 }
 
