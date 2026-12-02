@@ -1124,7 +1124,7 @@ struct FstatAndPrefetch<'a> {
     fstat: BoxFuture<'a, Result<Option<Info>, SftpError>>,
     fstat_sent: Arc<AtomicBool>,
     read: Option<BoxFuture<'a, Result<Bytes, SftpError>>>,
-    read_sent: Arc<AtomicBool>,
+    read_polled: bool,
     read_ready: Option<Result<Bytes, SftpError>>,
 }
 
@@ -1140,10 +1140,12 @@ impl<'a> Future for FstatAndPrefetch<'a> {
                 // contention. In the uncontended case both still enqueue on poll 1.
                 if this.fstat_sent.load(Ordering::Acquire)
                     && let Some(read) = this.read.as_mut()
-                    && let Poll::Ready(res) = read.as_mut().poll(cx)
                 {
-                    this.read_ready = Some(res);
-                    this.read = None;
+                    this.read_polled = true;
+                    if let Poll::Ready(res) = read.as_mut().poll(cx) {
+                        this.read_ready = Some(res);
+                        this.read = None;
+                    }
                 }
                 Poll::Pending
             }
@@ -1159,8 +1161,11 @@ impl<'a> Future for FstatAndPrefetch<'a> {
                         ))),
                     ));
                 };
+                // Polling `read` once here also lets it immediately consume a permit freed by
+                // `fstat` (e.g. under `max_inflight == 1`) and enqueue `FXP_READ(0)` before
+                // local destination setup runs.
                 if fstat_res.is_ok()
-                    && this.read_sent.load(Ordering::Acquire)
+                    && this.read_polled
                     && let Poll::Ready(res) = read.as_mut().poll(cx)
                 {
                     return Poll::Ready((fstat_res, PrefetchState::Ready(res)));
@@ -1484,22 +1489,20 @@ async fn transfer_pass(
     let reader = open_reader(src, follow_src).await?;
     // What the open handle says the source is: the listing may be stale (the file was rewritten since).
     // Not what the caller was told: plan again with the handle's facts. Looked at again at the end of the read.
-    // For a fresh remote download with a known non-zero size, pipeline `fstat` ahead of the offset-0
-    // read on the wire, returning as soon as `fstat` finishes so a slow or silenced `READ(0)` never
-    // starves later chunks, pause, or `source_moved` replanning. Skip prefetching when resuming.
-    let may_prefetch = reuse.as_ref().is_none_or(|(_, _, acked)| *acked == 0);
+    // For a fresh remote-to-local download with a known non-zero size, pipeline `fstat` ahead of
+    // the offset-0 read on the wire, returning as soon as `fstat` finishes so a slow or silenced
+    // `READ(0)` never starves later chunks, pause, or `source_moved` replanning. Restrict to
+    // `Dest::Local` so an in-flight prefetch waiter on `SftpClient`'s semaphore can never deadlock
+    // remote destination setup (`cand.lstat`/`open_writer`) on a same-session `max_inflight == 1`
+    // remote-to-remote copy. Skip prefetching when resuming.
+    let may_prefetch = matches!(&final_dst, Dest::Local { .. })
+        && reuse.as_ref().is_none_or(|(_, _, acked)| *acked == 0);
     let (at_open, prefetched) = match (&reader, size) {
         (Reader::Remote(file), Some(total)) if may_prefetch => {
-            let dst_write_len = match &final_dst {
-                Dest::Remote(c, _) => Some(c.limits().write_len),
-                Dest::Local { .. } => None,
-            };
-            let chunk = pump_chunk_size(o, &reader, dst_write_len);
+            let chunk = pump_chunk_size(o, &reader, None);
             let first_len = total.min(u64::from(chunk)) as u32;
             let fstat_sent = Arc::new(AtomicBool::new(false));
             let fstat_sent2 = fstat_sent.clone();
-            let read_sent = Arc::new(AtomicBool::new(false));
-            let read_sent2 = read_sent.clone();
             let read_barrier = SendBarrier::new();
             let mut read_permit = read_barrier.track();
             let op = FstatAndPrefetch {
@@ -1509,12 +1512,11 @@ async fn transfer_pass(
                 fstat_sent,
                 read: Some(Box::pin(async move {
                     file.read_at_notifying(0, first_len, move || {
-                        read_sent2.store(true, Ordering::Release);
                         read_permit.mark_sent();
                     })
                     .await
                 })),
-                read_sent,
+                read_polled: false,
                 read_ready: None,
             };
             let (info_res, state) = match or_stop(&run.ctl, op).await {

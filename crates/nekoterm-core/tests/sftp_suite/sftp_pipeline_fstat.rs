@@ -1158,3 +1158,133 @@ async fn end_fstat_never_overtakes_final_read_under_contention_or_deep_pipeline(
         }
     }
 }
+
+/// Regression: `max_inflight == 1` must never deadlock on either a same-session remote-to-remote
+/// copy (where Step 3/4 destination setup shares `SftpClient`'s semaphore) or a remote-to-local
+/// download (where `READ(0)` consumes the transferred permit immediately after `FSTAT` #1 and
+/// wire order remains `FSTAT #1 < READ(0)` and `last_read < FSTAT #2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_inflight_one_remote_to_remote_and_download_do_not_deadlock() {
+    // 1. Same-session Remote -> Remote with max_inflight = 1.
+    {
+        let mem = Mem::new();
+        let payload = pattern(80_000, 19);
+        mem.file("/src/r2r", payload.clone(), 0o644, 1_000);
+        mem.dir("/dst");
+
+        let (c, _srv) = serve_with(
+            &mem,
+            ServerCfg {
+                posix_rename: true,
+                ..ServerCfg::default()
+            },
+            pass_all,
+            SftpOptions {
+                max_inflight: 1,
+                ..SftpOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_transfer(
+                &Place::Remote(c.clone(), "/src/r2r".into()),
+                &Place::Remote(c, "/dst/r2r".into()),
+                dl_opts(),
+                ControlToken::new(),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("same-session remote-to-remote with max_inflight=1 must not deadlock")
+        .unwrap();
+
+        assert!(
+            matches!(
+                res,
+                TransferResult::File(FileOutcome::Completed { bytes: 80_000, .. })
+            ),
+            "{res:?}"
+        );
+        assert_eq!(mem.read("/dst/r2r").as_deref(), Some(payload.as_slice()));
+    }
+
+    // 2. Remote -> Local download with max_inflight = 1 (byte-exact + strict wire order).
+    {
+        let mem = Mem::new();
+        let payload = pattern(80_000, 23);
+        mem.file("/src/dl1", payload.clone(), 0o644, 1_000);
+
+        let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+
+        let (c, _srv) = serve_with(
+            &mem,
+            ServerCfg::default(),
+            move |r: &Req| {
+                if r.path.as_deref() == Some("/src/dl1") && matches!(r.ty, FSTAT | READ) {
+                    log2.lock().unwrap().push((r.ty, r.offset));
+                }
+                Hook::Pass
+            },
+            SftpOptions {
+                max_inflight: 1,
+                ..SftpOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dl1");
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_transfer(
+                &Place::Remote(c, "/src/dl1".into()),
+                &Place::Local(dst.clone()),
+                dl_opts(),
+                ControlToken::new(),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("remote-to-local download with max_inflight=1 must not deadlock")
+        .unwrap();
+
+        assert!(
+            matches!(
+                res,
+                TransferResult::File(FileOutcome::Completed { bytes: 80_000, .. })
+            ),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(count_partials(tmp.path()), 0);
+
+        // Chunks at 0, 32768, 65536 (last_off = 65536).
+        let seq = log.lock().unwrap();
+        let fstat1 = seq
+            .iter()
+            .position(|&(ty, _)| ty == FSTAT)
+            .expect("FSTAT #1");
+        let fstat2 = seq
+            .iter()
+            .rposition(|&(ty, _)| ty == FSTAT)
+            .expect("FSTAT #2");
+        let read0 = seq
+            .iter()
+            .position(|&(ty, off)| ty == READ && off == 0)
+            .expect("READ(0)");
+        let last_read = seq
+            .iter()
+            .rposition(|&(ty, off)| ty == READ && off == 65_536)
+            .expect("final READ");
+        assert!(fstat1 < read0, "FSTAT #1 must precede READ(0): {seq:?}");
+        assert!(
+            last_read < fstat2,
+            "final READ must precede FSTAT #2: {seq:?}"
+        );
+    }
+}
