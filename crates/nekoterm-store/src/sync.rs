@@ -37,6 +37,7 @@ use crate::exchange::{
 use crate::layouts::{self, LayoutNode, SavedLayout};
 use crate::lease::LockToken;
 use crate::model::{Bookmark, Group, JumpHost, Session};
+use crate::pinned_paths::{self, PinnedPath};
 use crate::profiles::{self, Profile};
 use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
 use crate::secrets::{
@@ -370,6 +371,8 @@ pub struct SyncBaseline {
     #[serde(default)]
     pub layouts: BTreeMap<String, String>,
     #[serde(default)]
+    pub pinned_paths: BTreeMap<String, String>,
+    #[serde(default)]
     pub settings: BTreeMap<String, String>,
 }
 
@@ -670,6 +673,28 @@ fn hash_layout(l: &SavedLayout) -> String {
     )
 }
 
+fn hash_pinned_path(p: &PinnedPath) -> String {
+    let norm_path = pinned_paths::normalize_path(&p.path).unwrap_or_else(|_| p.path.clone());
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        id: &'a str,
+        host_key: &'a str,
+        path: &'a str,
+        label: &'a str,
+        position: i64,
+    }
+    hash_canonical(
+        b"pinned-path-v1",
+        &Canon {
+            id: &p.id,
+            host_key: &p.host_key,
+            path: &norm_path,
+            label: &p.label,
+            position: p.position,
+        },
+    )
+}
+
 fn same_setting_json(a: &Value, b: &Value) -> bool {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x == y,
@@ -734,6 +759,9 @@ fn compute_baseline(doc: &ExportDoc) -> SyncBaseline {
     for l in &doc.layouts {
         b.layouts.insert(l.id.clone(), hash_layout(l));
     }
+    for p in &doc.pinned_paths {
+        b.pinned_paths.insert(p.id.clone(), hash_pinned_path(p));
+    }
     for (k, v) in normalized_exchanged_settings(&doc.settings) {
         b.settings.insert(k.clone(), hash_setting(&k, &v));
     }
@@ -752,6 +780,7 @@ pub enum SyncEntityKind {
     Theme,
     QuickCommand,
     Layout,
+    PinnedPath,
     Setting,
 }
 
@@ -764,6 +793,7 @@ impl SyncEntityKind {
             SyncEntityKind::Theme => "theme",
             SyncEntityKind::QuickCommand => "quick command",
             SyncEntityKind::Layout => "layout",
+            SyncEntityKind::PinnedPath => "pinned folder",
             SyncEntityKind::Setting => "setting",
         }
     }
@@ -825,6 +855,7 @@ impl SyncConflict {
                     | SyncEntityKind::QuickCommand
                     | SyncEntityKind::Theme
                     | SyncEntityKind::Layout
+                    | SyncEntityKind::PinnedPath
             )
     }
 }
@@ -1019,6 +1050,15 @@ fn summarize_layout(l: &SavedLayout) -> String {
     }
 }
 
+fn summarize_pinned_path(p: &PinnedPath) -> String {
+    let path = pinned_paths::sanitize_display(&p.path);
+    if p.label.is_empty() {
+        path
+    } else {
+        format!("{} ({path})", pinned_paths::sanitize_display(&p.label))
+    }
+}
+
 fn summarize_setting(key: &str, val: Option<&Value>) -> String {
     let Some(v) = val else {
         return "default (removed)".into();
@@ -1190,6 +1230,7 @@ fn export_doc_on(tx: &Connection) -> Result<ExportDoc> {
         profiles::strip_local_paths(&mut p.values);
     }
     doc.layouts = layouts::list_raw(tx)?;
+    doc.pinned_paths = pinned_paths::list_all_raw(tx)?;
     doc.settings = crate::settings::settings_map_on(tx)?;
     doc.settings.retain(|k, _| is_exchanged(k));
     Ok(doc)
@@ -1649,6 +1690,46 @@ pub fn prepare_sync(
         &mut diff,
     );
 
+    // Pinned remote paths
+    let lpin: HashMap<&str, &PinnedPath> = local_doc
+        .pinned_paths
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let rpin: HashMap<&str, &PinnedPath> = remote_doc
+        .as_ref()
+        .map(|d| d.pinned_paths.iter().map(|p| (p.id.as_str(), p)).collect())
+        .unwrap_or_default();
+    classify_kind(
+        SyncEntityKind::PinnedPath,
+        &base.pinned_paths,
+        &local_hashes.pinned_paths,
+        &remote_hashes.pinned_paths,
+        &|id, is_local| {
+            let p = if is_local {
+                lpin.get(id).or_else(|| rpin.get(id))
+            } else {
+                rpin.get(id).or_else(|| lpin.get(id))
+            };
+            p.map_or_else(
+                || id.to_string(),
+                |p| {
+                    if p.label.is_empty() {
+                        pinned_paths::sanitize_display(&p.path)
+                    } else {
+                        pinned_paths::sanitize_display(&p.label)
+                    }
+                },
+            )
+        },
+        &|id, is_local| {
+            let map = if is_local { &lpin } else { &rpin };
+            map.get(id)
+                .map_or_else(|| "deleted".to_string(), |p| summarize_pinned_path(p))
+        },
+        &mut diff,
+    );
+
     // Settings
     let ls = normalized_exchanged_settings(&local_doc.settings);
     let rs = remote_doc
@@ -1855,6 +1936,11 @@ struct MergedModel {
     layout_from_remote: HashSet<String>,
     layout_copy_ids: HashSet<String>,
 
+    pinned_paths: Vec<PinnedPath>,
+    deleted_pinned_path_ids: Vec<String>,
+    pinned_from_remote: HashSet<String>,
+    dry_run_pin_warnings: Vec<String>,
+
     settings: Map<String, Value>,
     deleted_setting_keys: Vec<String>,
     setting_from_remote: HashSet<String>,
@@ -1929,6 +2015,10 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
         deleted_layout_ids: Vec::new(),
         layout_from_remote: HashSet::new(),
         layout_copy_ids: HashSet::new(),
+        pinned_paths: Vec::new(),
+        deleted_pinned_path_ids: Vec::new(),
+        pinned_from_remote: HashSet::new(),
+        dry_run_pin_warnings: Vec::new(),
         settings: Map::new(),
         deleted_setting_keys: Vec::new(),
         setting_from_remote: HashSet::new(),
@@ -2368,6 +2458,85 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
         }
     }
 
+    // ---- Pinned remote paths (after bookmarks so CopyFromRemote bookmark ids remap and
+    //      any pin referencing a deleted/nonexistent bookmark is pruned).
+    let live_bm_ids: HashSet<&str> = m.bookmarks.iter().map(|b| b.id.as_str()).collect();
+    let pin_res = build_resolution_map(SyncEntityKind::PinnedPath, &plan.actions, &plan.conflicts);
+    let lpin: HashMap<&str, &PinnedPath> = plan
+        .local_doc
+        .pinned_paths
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let rpin: HashMap<&str, &PinnedPath> = remote
+        .map(|d| d.pinned_paths.iter().map(|p| (p.id.as_str(), p)).collect())
+        .unwrap_or_default();
+    let mut pin_ids = BTreeSet::new();
+    pin_ids.extend(lpin.keys().copied());
+    pin_ids.extend(rpin.keys().copied());
+    for id in pin_ids {
+        match pin_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
+            Resolution::KeepLocal => {
+                if let Some(p) = lpin.get(id) {
+                    if pinned_paths::bookmark_id_from_host_key(&p.host_key)
+                        .is_some_and(|bid| !live_bm_ids.contains(bid))
+                    {
+                        m.deleted_pinned_path_ids.push(p.id.clone());
+                        m.remote_needs_write = true;
+                        continue;
+                    }
+                    m.pinned_paths.push((*p).clone());
+                }
+            }
+            Resolution::TakeRemote => {
+                if let Some(p) = rpin.get(id) {
+                    if let Some(np) = sanitize_remote_pinned_path(p, &layout_bm_remap, warnings) {
+                        if pinned_paths::bookmark_id_from_host_key(&np.host_key)
+                            .is_some_and(|bid| !live_bm_ids.contains(bid))
+                        {
+                            if lpin.contains_key(id) {
+                                m.deleted_pinned_path_ids.push(np.id);
+                            }
+                            m.remote_needs_write = true;
+                            continue;
+                        }
+                        m.pinned_from_remote.insert(np.id.clone());
+                        m.pinned_paths.push(np);
+                    }
+                } else if lpin.contains_key(id) {
+                    m.deleted_pinned_path_ids.push(id.to_string());
+                }
+            }
+            Resolution::KeepBoth => {
+                if let Some(local_p) = lpin.get(id) {
+                    if pinned_paths::bookmark_id_from_host_key(&local_p.host_key)
+                        .is_some_and(|bid| !live_bm_ids.contains(bid))
+                    {
+                        m.deleted_pinned_path_ids.push(local_p.id.clone());
+                        m.remote_needs_write = true;
+                    } else {
+                        m.pinned_paths.push((*local_p).clone());
+                    }
+                }
+                if let Some(remote_p) = rpin.get(id) {
+                    if let Some(mut copy) =
+                        sanitize_remote_pinned_path(remote_p, &layout_bm_remap, warnings)
+                    {
+                        if pinned_paths::bookmark_id_from_host_key(&copy.host_key)
+                            .is_some_and(|bid| !live_bm_ids.contains(bid))
+                        {
+                            m.remote_needs_write = true;
+                        } else {
+                            copy.id = new_id();
+                            m.pinned_from_remote.insert(copy.id.clone());
+                            m.pinned_paths.push(copy);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Settings
     let s_res = build_resolution_map(SyncEntityKind::Setting, &plan.actions, &plan.conflicts);
     let ls = normalized_exchanged_settings(&plan.local_doc.settings);
@@ -2547,6 +2716,49 @@ fn sanitize_remote_layout(
         updated_at: l.updated_at,
         // Imported/synced layouts NEVER arrive pre-reviewed.
         reviewed: false,
+    })
+}
+
+fn sanitize_remote_pinned_path(
+    p: &PinnedPath,
+    bm_remap: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Option<PinnedPath> {
+    let shown = crate::util::shown_name(if p.label.is_empty() {
+        &p.path
+    } else {
+        &p.label
+    });
+    if !valid_id(&p.id) {
+        warnings.push(format!("pinned folder {shown:?} skipped: invalid id"));
+        return None;
+    }
+    let host_key = pinned_paths::remap_host_key(&p.host_key, bm_remap);
+    if let Err(e) = pinned_paths::validate_host_key(&host_key) {
+        warnings.push(format!("pinned folder {shown:?} skipped: {e}"));
+        return None;
+    }
+    let path = match pinned_paths::normalize_path(&p.path) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("pinned folder {shown:?} skipped: {e}"));
+            return None;
+        }
+    };
+    let label = match pinned_paths::validate_label(&p.label) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("pinned folder {shown:?} skipped: {e}"));
+            return None;
+        }
+    };
+    Some(PinnedPath {
+        id: p.id.clone(),
+        host_key,
+        path,
+        label,
+        position: p.position,
+        created_at: p.created_at,
     })
 }
 
@@ -2929,6 +3141,103 @@ fn apply_local_tx(
         }
     }
 
+    // 9c. Pinned remote paths (resolve UNIQUE(host_key, path) collisions cleanly so local SQLite
+    //     and remote `out_doc` converge identically).
+    if !m.deleted_pinned_path_ids.is_empty() {
+        let mut del = tx.prepare_cached("DELETE FROM pinned_paths WHERE id = ?1")?;
+        for pid in &m.deleted_pinned_path_ids {
+            del.execute([pid])?;
+        }
+    }
+    let mut pruned_pins: HashSet<String> = HashSet::new();
+    let mut keep_local_pins: HashSet<String> = HashSet::new();
+    for p in &mut m.pinned_paths {
+        if !m.pinned_from_remote.contains(&p.id) {
+            continue;
+        }
+        let existing_by_id = pinned_paths::get_raw(tx, &p.id)?;
+        let existing_by_pair = pinned_paths::get_by_host_and_path_raw(tx, &p.host_key, &p.path)?;
+        match (&existing_by_id, &existing_by_pair) {
+            (None, Some(_)) => {
+                // Another pin already holds this (host_key, path): deduplicate cleanly.
+                pruned_pins.insert(p.id.clone());
+                m.remote_needs_write = true;
+            }
+            (Some(_), Some(other)) if other.id != p.id => {
+                tx.prepare_cached("DELETE FROM pinned_paths WHERE id = ?1")?
+                    .execute([&p.id])?;
+                if !m.deleted_pinned_path_ids.contains(&p.id) {
+                    m.deleted_pinned_path_ids.push(p.id.clone());
+                }
+                pruned_pins.insert(p.id.clone());
+                m.remote_needs_write = true;
+            }
+            (Some(old), _) => {
+                if old.host_key != p.host_key
+                    && pinned_paths::count_for_host_raw(tx, &p.host_key)?
+                        >= pinned_paths::MAX_PINS_PER_HOST
+                {
+                    let msg = format!(
+                        "pinned folder {:?} skipped: limit reached",
+                        crate::util::shown_name(if p.label.is_empty() {
+                            &p.path
+                        } else {
+                            &p.label
+                        })
+                    );
+                    if dry_run {
+                        m.dry_run_pin_warnings.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                    *p = old.clone();
+                    keep_local_pins.insert(p.id.clone());
+                    m.remote_needs_write = true;
+                    continue;
+                }
+                pinned_paths::update_raw(tx, p)?;
+            }
+            (None, None) => {
+                if pinned_paths::count_for_host_raw(tx, &p.host_key)?
+                    >= pinned_paths::MAX_PINS_PER_HOST
+                    || pinned_paths::count_all_raw(tx)? >= pinned_paths::MAX_PINS_TOTAL
+                {
+                    let msg = format!(
+                        "pinned folder {:?} skipped: limit reached",
+                        crate::util::shown_name(if p.label.is_empty() {
+                            &p.path
+                        } else {
+                            &p.label
+                        })
+                    );
+                    if dry_run {
+                        m.dry_run_pin_warnings.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                    pruned_pins.insert(p.id.clone());
+                    m.remote_needs_write = true;
+                    continue;
+                }
+                if p.created_at <= 0 {
+                    p.created_at = now;
+                }
+                if p.position < 0 {
+                    p.position = pinned_paths::next_position_raw(tx, &p.host_key)?;
+                }
+                pinned_paths::insert_raw(tx, p)?;
+            }
+        }
+    }
+    if !pruned_pins.is_empty() {
+        m.pinned_paths.retain(|p| !pruned_pins.contains(&p.id));
+        m.pinned_from_remote.retain(|id| !pruned_pins.contains(id));
+    }
+    if !keep_local_pins.is_empty() {
+        m.pinned_from_remote
+            .retain(|id| !keep_local_pins.contains(id));
+    }
+
     // 10. Settings (ONLY exchanged portable settings!)
     for k in &m.deleted_setting_keys {
         if is_exchanged(k)
@@ -3205,6 +3514,7 @@ pub fn apply_sync(
         Ok(())
     })?;
     merged.names_resolved = true;
+    warnings.extend(merged.dry_run_pin_warnings.iter().cloned());
 
     // 3. Prepare encrypted remote payload if remote needs to be written.
     let now = now_ms();
@@ -3221,6 +3531,7 @@ pub fn apply_sync(
         out_doc.themes = merged.themes.clone();
         out_doc.quick_commands = merged.quick_commands.clone();
         out_doc.layouts = merged.layouts.clone();
+        out_doc.pinned_paths = merged.pinned_paths.clone();
         out_doc.settings = merged.settings.clone();
 
         if plan.include_secrets {
@@ -4473,6 +4784,10 @@ mod tests {
             deleted_layout_ids: vec![],
             layout_from_remote: HashSet::new(),
             layout_copy_ids: HashSet::new(),
+            pinned_paths: vec![],
+            deleted_pinned_path_ids: vec![],
+            pinned_from_remote: HashSet::new(),
+            dry_run_pin_warnings: vec![],
             settings: Map::new(),
             deleted_setting_keys: vec![],
             setting_from_remote: HashSet::new(),
@@ -5639,5 +5954,204 @@ mod tests {
         )
         .unwrap();
         assert!(!pc5.has_changes());
+    }
+
+    #[test]
+    fn pinned_path_remote_retarget_collision_deletes_locally_and_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_path = dir.path().join("pin-collide.nekosync");
+        let state_a = dir.path().join("state-a");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let hk = pinned_paths::host_key_for_target("alice", "srv.example", 22);
+        let p1 = store_a.add_pinned_path(&hk, "/a", "A").unwrap();
+        let p2 = store_a.add_pinned_path(&hk, "/b", "B").unwrap();
+
+        let opts_a = SyncOptions {
+            sync_path: &sync_path,
+            state_dir: &state_a,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        let plan0 = prepare_sync(&store_a, &opts_a).unwrap();
+        apply_sync(&store_a, &plan0, "pw", None, None).unwrap();
+
+        // Simulate remote updating p1's path from /a to /b (colliding with existing p2).
+        let (hdr, _) = inspect_sync_header(&sync_path).unwrap();
+        let env = parse_envelope(&std::fs::read(&sync_path).unwrap()).unwrap();
+        let mut doc = open_envelope(&env, "pw").unwrap();
+        for p in &mut doc.pinned_paths {
+            if p.id == p1.id {
+                p.path = "/b".into();
+                p.label = "MovedToB".into();
+            }
+        }
+        let next_env = seal_envelope(
+            &doc,
+            hdr.revision + 1,
+            1_700_000_300_000,
+            "dev-remote",
+            "pw",
+            WEAK,
+        )
+        .unwrap();
+        std::fs::write(&sync_path, serde_json::to_vec(&next_env).unwrap()).unwrap();
+
+        let plan1 = prepare_sync(&store_a, &opts_a).unwrap();
+        apply_sync(&store_a, &plan1, "pw", None, None).unwrap();
+
+        // p1 must be gone from BOTH local SQLite and remote .nekosync; only p2 remains.
+        let local_pins = store_a.list_pinned_paths(&hk).unwrap();
+        assert_eq!(local_pins.len(), 1);
+        assert_eq!(local_pins[0].id, p2.id);
+        assert_eq!(local_pins[0].path, "/b");
+
+        let env_after = parse_envelope(&std::fs::read(&sync_path).unwrap()).unwrap();
+        let remote_after = open_envelope(&env_after, "pw").unwrap();
+        assert_eq!(remote_after.pinned_paths.len(), 1);
+        assert_eq!(remote_after.pinned_paths[0].id, p2.id);
+
+        // Subsequent prepare_sync must report zero changes.
+        assert!(!prepare_sync(&store_a, &opts_a).unwrap().has_changes());
+    }
+
+    #[test]
+    fn pinned_path_limit_reached_preserves_warning_in_sync_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_path = dir.path().join("pin-cap.nekosync");
+        let state_a = dir.path().join("state-a");
+        let state_b = dir.path().join("state-b");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let hk = pinned_paths::host_key_for_target("alice", "cap.example", 22);
+
+        // Device B pushes 1 extra pin to remote.
+        store_b
+            .add_pinned_path(&hk, "/remote/extra", "Extra")
+            .unwrap();
+        let opts_b = SyncOptions {
+            sync_path: &sync_path,
+            state_dir: &state_b,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        let pb = prepare_sync(&store_b, &opts_b).unwrap();
+        apply_sync(&store_b, &pb, "pw", None, None).unwrap();
+
+        // Device A is already at MAX_PINS_PER_HOST locally.
+        for i in 0..pinned_paths::MAX_PINS_PER_HOST {
+            store_a
+                .add_pinned_path(&hk, &format!("/local/{i}"), "")
+                .unwrap();
+        }
+        let opts_a = SyncOptions {
+            sync_path: &sync_path,
+            state_dir: &state_a,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        let pa = prepare_sync(&store_a, &opts_a).unwrap();
+        let outcome = apply_sync(&store_a, &pa, "pw", None, None).unwrap();
+        assert_eq!(
+            store_a.list_pinned_paths(&hk).unwrap().len(),
+            pinned_paths::MAX_PINS_PER_HOST
+        );
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("limit reached")),
+            "expected limit reached warning in SyncOutcome.warnings, got: {:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
+    fn sync_prunes_remote_pin_for_locally_deleted_bookmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_path = dir.path().join("pin-orphan-bm.nekosync");
+        let state_a = dir.path().join("state-a");
+        let state_b = dir.path().join("state-b");
+
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+
+        // Create bookmark b1 on A and sync to B.
+        let mut bm = Bookmark::new(
+            "Web",
+            Session::Ssh(crate::model::SshSession {
+                host: "web.example".into(),
+                port: 22,
+                username: "alice".into(),
+                ..Default::default()
+            }),
+        );
+        bm.id = "b1".into();
+        store_a.create_bookmark(bm).unwrap();
+
+        let opts_a = SyncOptions {
+            sync_path: &sync_path,
+            state_dir: &state_a,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        let opts_b = SyncOptions {
+            sync_path: &sync_path,
+            state_dir: &state_b,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        let pa0 = prepare_sync(&store_a, &opts_a).unwrap();
+        apply_sync(&store_a, &pa0, "pw", None, None).unwrap();
+        let pb0 = prepare_sync(&store_b, &opts_b).unwrap();
+        apply_sync(&store_b, &pb0, "pw", None, None).unwrap();
+
+        // Device B adds a pin for bookmark:b1 and pushes; Device A deletes bookmark b1 locally.
+        let hk_b1 = pinned_paths::host_key_for_bookmark("b1");
+        store_b.add_pinned_path(&hk_b1, "/var/www", "WWW").unwrap();
+        let pb1 = prepare_sync(&store_b, &opts_b).unwrap();
+        apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
+
+        store_a.delete_bookmark("b1").unwrap();
+        let pa1 = prepare_sync(&store_a, &opts_a).unwrap();
+        apply_sync(&store_a, &pa1, "pw", None, None).unwrap();
+
+        // No orphan pin in A's SQLite or in the remote .nekosync bundle.
+        assert!(store_a.list_all_pinned_paths().unwrap().is_empty());
+        let env_after = parse_envelope(&std::fs::read(&sync_path).unwrap()).unwrap();
+        let remote_after = open_envelope(&env_after, "pw").unwrap();
+        assert!(remote_after.pinned_paths.is_empty());
+
+        // B pulls and converges cleanly with zero orphans.
+        let pb2 = prepare_sync(&store_b, &opts_b).unwrap();
+        apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
+        assert!(store_b.list_all_pinned_paths().unwrap().is_empty());
+        assert!(!prepare_sync(&store_a, &opts_a).unwrap().has_changes());
+        assert!(!prepare_sync(&store_b, &opts_b).unwrap().has_changes());
+    }
+
+    #[test]
+    fn summarize_pinned_path_neutralizes_bidi_overrides() {
+        let p = PinnedPath {
+            id: "p1".into(),
+            host_key: "host:alice@example.com:22".into(),
+            path: "/var/log/\u{202e}evil".into(),
+            label: "lbl\u{202e}x".into(),
+            position: 0,
+            created_at: 1,
+        };
+        let s = summarize_pinned_path(&p);
+        assert!(
+            !s.contains('\u{202e}'),
+            "summary leaked bidi override: {s:?}"
+        );
     }
 }

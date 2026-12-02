@@ -93,6 +93,8 @@ pub enum Error {
     QuickCommand(#[from] crate::quick_commands::QuickCommandError),
     #[error(transparent)]
     Layout(#[from] crate::layouts::LayoutError),
+    #[error(transparent)]
+    PinnedPath(#[from] crate::pinned_paths::PinnedPathError),
     #[error("no suitable data directory could be determined")]
     NoDataDir,
 }
