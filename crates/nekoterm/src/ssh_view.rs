@@ -2893,7 +2893,7 @@ impl SshView {
         }
         if let Some(old_term) = &self.term {
             old_term.update(cx, |v, cx| {
-                v.cancel_inband_for_close(cx);
+                let _ = v.cancel_inband_for_close(cx);
                 v.drop_gpu_images(window);
             });
         }

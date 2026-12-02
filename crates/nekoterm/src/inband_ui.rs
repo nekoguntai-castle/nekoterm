@@ -1135,6 +1135,30 @@ impl InbandUi {
     }
 }
 
+/// Persist a terminal `Cancelled` ledger entry for a closing/restarting terminal and return a
+/// bounded oneshot receiver that resolves only after SQLite has finished the upsert.
+pub(crate) fn persist_cancelled_inband_entry(
+    store: nekoterm_store::Store,
+    entry: nekoterm_store::TransferLedgerEntry,
+) -> futures::channel::oneshot::Receiver<bool> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let store_bg = store.clone();
+    let entry_bg = entry.clone();
+    let spawned = nekoterm_core::ssh::runtime::spawn(async move {
+        let ok = tokio::task::spawn_blocking(move || store_bg.upsert_transfer(&entry_bg).is_ok())
+            .await
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+    if spawned.is_err() {
+        let ok = store.upsert_transfer(&entry).is_ok();
+        let (tx2, rx2) = futures::channel::oneshot::channel();
+        let _ = tx2.send(ok);
+        return rx2;
+    }
+    rx
+}
+
 impl TerminalView {
     pub fn set_inband_ledger_context(
         &mut self,
@@ -1232,8 +1256,12 @@ impl TerminalView {
 
     /// Cancel any active in-band transfer because this terminal is closing, restarting, or
     /// reconnecting, and immediately persist `Cancelled` to `transfer_ledger` without waiting for
-    /// a post-drop `TransferEvent::Cancelled`.
-    pub fn cancel_inband_for_close(&mut self, cx: &mut Context<Self>) {
+    /// a post-drop `TransferEvent::Cancelled`. Returns a oneshot receiver that resolves once the
+    /// SQLite write completes (when a ledger row was active) so window/app shutdown can await it.
+    pub fn cancel_inband_for_close(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<bool>> {
         if let Some(t) = self.terminal() {
             t.shared.skip_pending_inband_asks();
         }
@@ -1246,18 +1274,16 @@ impl TerminalView {
             false
         };
         if let Some((store, entry)) = self.inband.take_cancelled_ledger_entry(&self.title) {
-            crate::app::bg(
-                cx,
-                move || {
-                    let _ = store.upsert_transfer(&entry);
-                },
-                |_, _, _| {},
-            );
+            let rx = persist_cancelled_inband_entry(store, entry);
             cx.emit(crate::view::ViewEvent::InbandTransferChanged);
             cx.notify();
-        } else if cancelled_driver {
-            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
-            cx.notify();
+            Some(rx)
+        } else {
+            if cancelled_driver {
+                cx.emit(crate::view::ViewEvent::InbandTransferChanged);
+                cx.notify();
+            }
+            None
         }
     }
 
@@ -3261,6 +3287,62 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Cancelled);
         assert_eq!(rows[0].write_seq, 3);
+    }
+
+    #[tokio::test]
+    async fn cancel_inband_persistence_receiver_resolves_after_sqlite_cancelled_write() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut ui = InbandUi {
+            private: false,
+            host_key: "host:alice@box:22".into(),
+            host_label: "box".into(),
+            active_ledger_id: Some("inband:quit-1".into()),
+            active_created_at: 100,
+            active_write_seq: 4,
+            active_protocol: Some(Protocol::Trzsz),
+            active_direction: Some(Direction::Upload),
+            active_bytes: 512,
+            active_total: Some(1024),
+            ledger_store: Some(store.clone()),
+            last_file_name: Some("pkg.tgz".into()),
+            last_local_path: Some("/tmp/pkg.tgz".into()),
+            ..InbandUi::default()
+        };
+        store
+            .upsert_transfer(&nekoterm_store::TransferLedgerEntry {
+                id: "inband:quit-1".into(),
+                protocol: nekoterm_store::TransferProtocol::Trzsz,
+                direction: nekoterm_store::TransferDirection::Upload,
+                host_key: "host:alice@box:22".into(),
+                host_label: "box".into(),
+                name: "pkg.tgz".into(),
+                local_path: "/tmp/pkg.tgz".into(),
+                remote_path: String::new(),
+                total_bytes: Some(1024),
+                done_bytes: 512,
+                checkpoint_acked: 0,
+                is_dir: false,
+                status: nekoterm_store::TransferStatus::Active,
+                error_text: String::new(),
+                partial_name: String::new(),
+                local_dev: None,
+                local_ino: None,
+                write_seq: 4,
+                created_at: 100,
+                updated_at: 150,
+            })
+            .unwrap();
+
+        let (s, entry) = ui
+            .take_cancelled_ledger_entry("Local")
+            .expect("cancelled entry");
+        let rx = persist_cancelled_inband_entry(s, entry);
+        let ok = rx.await.expect("receiver resolves");
+        assert!(ok);
+        let rows = store.list_transfers(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Cancelled);
+        assert_eq!(rows[0].write_seq, 5);
     }
 }
 

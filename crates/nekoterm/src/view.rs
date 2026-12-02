@@ -2284,7 +2284,7 @@ impl TerminalView {
         if !self.restartable {
             return;
         }
-        self.cancel_inband_for_close(cx);
+        let _ = self.cancel_inband_for_close(cx);
         self.inband.reset_for_restart();
         let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
