@@ -1053,7 +1053,8 @@ impl Root {
                 BarAction::Home,
                 cx,
             ));
-        if remote {
+        let panel_w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
+        if crate::files::pins::show_docked_pin_button(remote, panel_w) {
             let pin_tip = crate::files::pins::pin_button_tooltip(s.pin_private, s.pin, s.pinned);
             let mut pin_btn = self.bar_button(
                 "files-bar-pin",

@@ -1371,7 +1371,7 @@ fn apply(
     apply_layouts(tx, doc, strat, &final_id, report)?;
 
     // ---- pinned remote paths (after bookmarks so bookmark ids remap) --------
-    apply_pinned_paths(tx, doc, strat, &final_id, report)?;
+    apply_pinned_paths(tx, doc, strat, &plan.bookmark_ids, report)?;
 
     // ---- settings -----------------------------------------------------------
     if opts.include_settings {
@@ -2004,6 +2004,15 @@ fn apply_pinned_paths(
                 .push(format!("pinned folder {shown:?} skipped: {e}"));
             report.record("pinned folder", &p.id, &shown, Action::Invalid);
             continue;
+        }
+        if let Some(bid) = pinned_paths::bookmark_id_from_host_key(&host_key) {
+            if !pinned_paths::bookmark_exists_raw(tx, bid)? {
+                report.warnings.push(format!(
+                    "pinned folder {shown:?} skipped: referenced bookmark was not found"
+                ));
+                report.record("pinned folder", &p.id, &shown, Action::Invalid);
+                continue;
+            }
         }
         let path = match pinned_paths::normalize_path(&p.path) {
             Ok(v) => v,

@@ -110,12 +110,27 @@ pub fn validate_host_key(host_key: &str) -> std::result::Result<(), PinnedPathEr
         let Some((user, host_port)) = rest.rsplit_once('@') else {
             return Err(PinnedPathError::HostKeyInvalid);
         };
-        if user.contains(':') || host_port.is_empty() {
+        if user.is_empty() || user.contains(':') {
+            return Err(PinnedPathError::HostKeyInvalid);
+        }
+        let Some((host, port_str)) = host_port.rsplit_once(':') else {
+            return Err(PinnedPathError::HostKeyInvalid);
+        };
+        if host.is_empty() || port_str.is_empty() || port_str.parse::<u16>().is_err() {
             return Err(PinnedPathError::HostKeyInvalid);
         }
         return Ok(());
     }
     Err(PinnedPathError::HostKeyInvalid)
+}
+
+/// Sanitize a pinned path or label for display in sync summaries and reports, removing bidi/format
+/// characters (`is_unsafe_id_char`) and replacing control characters with spaces.
+pub(crate) fn sanitize_display(s: &str) -> String {
+    s.chars()
+        .filter(|c| !is_unsafe_id_char(*c) || c.is_control())
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Validate and normalize a remote path:
@@ -272,7 +287,20 @@ pub(crate) fn insert_raw(c: &Connection, pin: &PinnedPath) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn bookmark_exists_raw(c: &Connection, id: &str) -> Result<bool> {
+    let exists: i64 = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id = ?1)")?
+        .query_row([id], |r| r.get(0))?;
+    Ok(exists != 0)
+}
+
 pub(crate) fn update_raw(c: &Connection, pin: &PinnedPath) -> Result<()> {
+    let Some(old) = get_raw(c, &pin.id)? else {
+        return Err(Error::not_found("pinned path", &pin.id));
+    };
+    if old.host_key != pin.host_key && count_for_host_raw(c, &pin.host_key)? >= MAX_PINS_PER_HOST {
+        return Err(PinnedPathError::TooManyForHost.into());
+    }
     let n = c
         .prepare_cached(
             "UPDATE pinned_paths SET host_key = ?2, path = ?3, label = ?4, position = ?5 WHERE id = ?1",
@@ -538,6 +566,10 @@ mod tests {
             "bookmark:bad\nid",
             "host:",
             "host:no-at-sign:22",
+            "host:@example.com:22",
+            "host:alice@example.com",
+            "host:alice@example.com:99999",
+            "host:alice@:22",
             "host:alice:secret@example.com:22",
             "host:alice@example.com:22\0",
             "host:alice@exam ple.com:22",
@@ -841,5 +873,107 @@ mod tests {
             .unwrap();
         assert_eq!(a_final.label, "B-Final");
         let _ = pin_a;
+    }
+
+    #[test]
+    fn import_rejects_orphan_bookmark_pins_and_enforces_cap_on_overwrite_move() {
+        let dst = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+
+        // An invalid bookmark (empty host in SSH) whose pin must NOT be imported, plus a pin for
+        // a bookmark id that does not exist anywhere.
+        let mut bad_bm = ssh_bookmark("bm-bad", "Broken", "");
+        if let Session::Ssh(ref mut s) = bad_bm.session {
+            s.host = "".into();
+        }
+        doc.bookmarks.push(bad_bm);
+        doc.pinned_paths.push(PinnedPath {
+            id: "pin-bad-bm".into(),
+            host_key: host_key_for_bookmark("bm-bad"),
+            path: "/var/log".into(),
+            label: "BadBM".into(),
+            position: 0,
+            created_at: 100,
+        });
+        doc.pinned_paths.push(PinnedPath {
+            id: "pin-missing-bm".into(),
+            host_key: host_key_for_bookmark("nonexistent"),
+            path: "/etc".into(),
+            label: "Ghost".into(),
+            position: 0,
+            created_at: 100,
+        });
+
+        let rep = dst.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(rep.pinned_paths.created, 0);
+        assert_eq!(rep.pinned_paths.skipped, 2);
+        assert!(dst.list_all_pinned_paths().unwrap().is_empty());
+        assert!(
+            rep.warnings
+                .iter()
+                .filter(|w| w.contains("referenced bookmark was not found"))
+                .count()
+                == 2,
+            "expected orphan bookmark warnings, got: {:?}",
+            rep.warnings
+        );
+
+        // Overwrite moving an existing pin onto a host already at MAX_PINS_PER_HOST must enforce the cap.
+        let full_host = host_key_for_target("u", "full.example", 22);
+        let other_host = host_key_for_target("u", "other.example", 22);
+        for i in 0..MAX_PINS_PER_HOST {
+            dst.add_pinned_path(&full_host, &format!("/p/{i}"), "")
+                .unwrap();
+        }
+        let movable = dst
+            .add_pinned_path(&other_host, "/move-me", "Move")
+            .unwrap();
+
+        let mut move_doc = ExportDoc::empty();
+        move_doc.pinned_paths.push(PinnedPath {
+            id: movable.id.clone(),
+            host_key: full_host.clone(),
+            path: "/overflow-moved".into(),
+            label: "Moved".into(),
+            position: 0,
+            created_at: 200,
+        });
+        let move_rep = dst
+            .import(
+                &move_doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(move_rep.pinned_paths.updated, 0);
+        assert_eq!(
+            dst.list_pinned_paths(&full_host).unwrap().len(),
+            MAX_PINS_PER_HOST
+        );
+        assert_eq!(dst.list_pinned_paths(&other_host).unwrap().len(), 1);
+        assert!(
+            move_rep.warnings.iter().any(|w| w.contains("at most")),
+            "expected cap warning, got: {:?}",
+            move_rep.warnings
+        );
+    }
+
+    #[test]
+    fn shown_name_and_sanitize_display_neutralize_bidi_overrides() {
+        let hostile = "/var/log/\u{202e}txt.exe\nline2";
+        let s1 = crate::util::shown_name(hostile);
+        let s2 = sanitize_display(hostile);
+        assert!(!s1.contains('\u{202e}'), "shown_name leaked bidi: {s1:?}");
+        assert!(!s1.contains('\n'), "shown_name leaked newline: {s1:?}");
+        assert!(
+            !s2.contains('\u{202e}'),
+            "sanitize_display leaked bidi: {s2:?}"
+        );
+        assert!(
+            !s2.contains('\n'),
+            "sanitize_display leaked newline: {s2:?}"
+        );
     }
 }
