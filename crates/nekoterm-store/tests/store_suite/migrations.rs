@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 10);
+    assert_eq!(MIGRATIONS.len(), 11);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 10);
+    assert_eq!(migrations::latest_version(), 11);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 10);
-    assert_eq!(user_version(&path), 10);
+    assert_eq!(s.schema_version().unwrap(), 11);
+    assert_eq!(user_version(&path), 11);
     // Every table works.
     let v = s
         .vault()
@@ -173,6 +173,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "history_connections",
             "history_quick_connect",
             "layouts",
+            "pinned_paths",
             "profile_meta",
             "profiles",
             "quick_commands",
@@ -556,7 +557,7 @@ fn migration_10_adds_layouts_to_a_version_9_database() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 10);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
     assert!(s.list_layouts().unwrap().is_empty());
     let saved = s
@@ -569,4 +570,38 @@ fn migration_10_adds_layouts_to_a_version_9_database() {
     drop(s);
     let s = Store::open(&path).unwrap();
     assert_eq!(s.list_layouts().unwrap().len(), 1);
+}
+
+#[test]
+fn migration_11_adds_pinned_paths_to_a_version_10_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v10.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 10).unwrap();
+        assert_eq!(user_version(&path), 10);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'pinned_paths'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "the table is new in version 11");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '18.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
+    let key = nekoterm_store::pinned_paths::host_key_for_target("alice", "example.com", 22);
+    assert!(s.list_pinned_paths(&key).unwrap().is_empty());
+    let pin = s.add_pinned_path(&key, "/var/log", "Logs").unwrap();
+    assert_eq!(pin.path, "/var/log");
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.list_pinned_paths(&key).unwrap().len(), 1);
 }

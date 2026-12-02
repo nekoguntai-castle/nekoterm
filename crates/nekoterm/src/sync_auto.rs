@@ -328,7 +328,8 @@ pub fn store_event_triggers_sync(ev: &StoreEvent) -> bool {
         | StoreEvent::Profiles
         | StoreEvent::Themes
         | StoreEvent::QuickCommands
-        | StoreEvent::Layouts => true,
+        | StoreEvent::Layouts
+        | StoreEvent::PinnedPathsChanged => true,
         StoreEvent::Settings(keys) => keys.iter().any(|k| is_exchanged(k)),
     }
 }
@@ -487,6 +488,7 @@ mod tests {
         assert!(store_event_triggers_sync(&StoreEvent::Themes));
         assert!(store_event_triggers_sync(&StoreEvent::QuickCommands));
         assert!(store_event_triggers_sync(&StoreEvent::Layouts));
+        assert!(store_event_triggers_sync(&StoreEvent::PinnedPathsChanged));
 
         assert!(!store_event_triggers_sync(&StoreEvent::Settings(vec![])));
         assert!(!store_event_triggers_sync(&StoreEvent::Settings(vec![

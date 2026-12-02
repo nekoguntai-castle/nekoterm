@@ -1803,7 +1803,7 @@ impl SshView {
             reuse_lease: None,
         };
         let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
-        let files_view = cx.new(|cx| FilesView::new(host.into(), queue, false, cx));
+        let files_view = cx.new(|cx| FilesView::new(host.into(), queue, false, None, cx));
         let mut v = Self::new_files_for_test(start, files_view, cx);
         v.files = None;
         v.state = State::Connecting;
@@ -2406,6 +2406,10 @@ impl SshView {
         }
         let login = self.current_target();
         self.start.bookmark_id = Some(id);
+        let pin_key = self.current_pin_host_key();
+        if let Some((_, f)) = &self.files {
+            f.update(cx, |f, cx| f.set_pin_host_key(pin_key, cx));
+        }
         let quick = self
             .quick_secret
             .take()
@@ -2695,6 +2699,14 @@ impl SshView {
         host_key_for(&self.start, self.edited)
     }
 
+    fn current_pin_host_key(&self) -> Option<String> {
+        if self.start.private {
+            None
+        } else {
+            crate::files::pins::pin_host_key_for(&self.host_key())
+        }
+    }
+
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
@@ -2888,7 +2900,11 @@ impl SshView {
                 self.files = None;
                 self._files_sub = None;
             } else {
-                f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
+                let pin_key = self.current_pin_host_key();
+                f.update(cx, |f, cx| {
+                    f.set_pin_host_key(pin_key, cx);
+                    f.set_link(crate::files::Link::Connecting, cx);
+                });
             }
         }
         if dropped_pending > 0 || dropped_files_pending {
@@ -3946,7 +3962,8 @@ impl SshView {
             match made {
                 Ok(queue) => {
                     let private = self.start.private;
-                    let view = cx.new(|cx| FilesView::new(host, queue, private, cx));
+                    let pin_host_key = self.current_pin_host_key();
+                    let view = cx.new(|cx| FilesView::new(host, queue, private, pin_host_key, cx));
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
@@ -3967,11 +3984,13 @@ impl SshView {
                 }
             }
         }
+        let pin_key = self.current_pin_host_key();
         if let Some((files_dest, f)) = &self.files {
             let dest = files_dest.clone();
             let dropped = drop_mismatched_pending_uploads(&mut self.pending_drop_uploads, &dest);
             let queued = std::mem::take(&mut self.pending_drop_uploads);
             f.update(cx, |f, cx| {
+                f.set_pin_host_key(pin_key, cx);
                 f.attach(sftp, cx);
                 for item in queued {
                     let remote = item
@@ -7040,7 +7059,8 @@ mod forward_end_tests {
             reuse_lease: None,
         };
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let files_view = cx.new(|cx| FilesView::new("a.example".into(), queue, false, cx));
+            let files_view =
+                cx.new(|cx| FilesView::new("a.example".into(), queue, false, None, cx));
             SshView::new_files_for_test(start, files_view, cx)
         });
         let dest_a = Destination::new("a.example", 22, "ops");
