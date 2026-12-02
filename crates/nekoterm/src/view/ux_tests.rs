@@ -880,6 +880,7 @@ fn output_scroll_zoom_and_restart_clear_stale_hovered_link_and_state(cx: &mut Te
                     rows,
                 }),
                 post_input: None,
+                shell_kind: None,
             });
             v.restart(cx);
             assert!(v.hovered_link.is_none());
