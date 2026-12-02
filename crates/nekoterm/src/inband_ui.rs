@@ -1044,6 +1044,12 @@ pub struct InbandUi {
     pub host_label: String,
     pub active_ledger_id: Option<String>,
     pub active_created_at: i64,
+    pub active_write_seq: u64,
+    pub active_protocol: Option<Protocol>,
+    pub active_direction: Option<Direction>,
+    pub active_bytes: u64,
+    pub active_total: Option<u64>,
+    pub ledger_store: Option<nekoterm_store::Store>,
     pub last_ledger_save: Option<std::time::Instant>,
     pub last_file_name: Option<String>,
     pub last_local_path: Option<String>,
@@ -1060,10 +1066,72 @@ impl InbandUi {
         self.done_timer = None;
         self.cancel_picker();
         self.active_ledger_id = None;
+        self.active_write_seq = 0;
+        self.active_protocol = None;
+        self.active_direction = None;
+        self.active_bytes = 0;
+        self.active_total = None;
         self.last_ledger_save = None;
         self.last_file_name = None;
         self.last_local_path = None;
         self.state.phase = InbandPhase::Idle;
+    }
+
+    /// Build a terminal `Cancelled` ledger entry for an in-flight in-band transfer when its
+    /// terminal closes, restarts, or drops, clearing `active_ledger_id` so it is persisted once.
+    pub(crate) fn take_cancelled_ledger_entry(
+        &mut self,
+        fallback_title: &str,
+    ) -> Option<(nekoterm_store::Store, nekoterm_store::TransferLedgerEntry)> {
+        let id = self.active_ledger_id.take()?;
+        let store = self.ledger_store.clone()?;
+        let (protocol, direction, done_bytes, total_bytes) = match &self.state.phase {
+            InbandPhase::Transferring(t) => (t.protocol, t.direction, t.file_bytes, t.file_total),
+            _ => (
+                self.active_protocol.unwrap_or(Protocol::Zmodem),
+                self.active_direction.unwrap_or(Direction::Download),
+                self.active_bytes,
+                self.active_total,
+            ),
+        };
+        self.active_write_seq = self.active_write_seq.saturating_add(1);
+        let name = self
+            .last_file_name
+            .clone()
+            .unwrap_or_else(|| format!("{protocol} transfer"));
+        let local_path = self.last_local_path.clone().unwrap_or_default();
+        let host_label = if self.host_label.is_empty() {
+            if fallback_title.is_empty() {
+                "Local".to_string()
+            } else {
+                fallback_title.to_string()
+            }
+        } else {
+            self.host_label.clone()
+        };
+        let entry = nekoterm_store::TransferLedgerEntry {
+            id,
+            protocol: ledger_protocol(protocol),
+            direction: ledger_direction(direction),
+            host_key: self.host_key.clone(),
+            host_label,
+            name,
+            local_path,
+            remote_path: String::new(),
+            total_bytes,
+            done_bytes,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status: nekoterm_store::TransferStatus::Cancelled,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: self.active_write_seq,
+            created_at: self.active_created_at,
+            updated_at: nekoterm_store::util::now_ms(),
+        };
+        Some((store, entry))
     }
 }
 
@@ -1134,13 +1202,20 @@ impl TerminalView {
     ) {
         let now = nekoterm_store::util::now_ms();
         self.inband.active_created_at = now;
+        self.inband.active_write_seq = 0;
+        self.inband.active_protocol = Some(protocol);
+        self.inband.active_direction = Some(direction);
+        self.inband.active_bytes = 0;
+        self.inband.active_total = None;
         self.inband.last_file_name = initial_name;
         self.inband.last_local_path = local_path;
         self.inband.last_ledger_save = None;
         if self.inband.private || crate::app::is_temporary(cx) {
             self.inband.active_ledger_id = None;
+            self.inband.ledger_store = None;
             return;
         }
+        self.inband.ledger_store = crate::app::services(cx).map(|s| s.store().clone());
         let id = format!("inband:{}", nekoterm_store::util::new_id());
         self.inband.active_ledger_id = Some(id);
         self.persist_inband_ledger(
@@ -1153,6 +1228,37 @@ impl TerminalView {
             true,
             cx,
         );
+    }
+
+    /// Cancel any active in-band transfer because this terminal is closing, restarting, or
+    /// reconnecting, and immediately persist `Cancelled` to `transfer_ledger` without waiting for
+    /// a post-drop `TransferEvent::Cancelled`.
+    pub fn cancel_inband_for_close(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.terminal() {
+            t.shared.skip_pending_inband_asks();
+        }
+        let cancelled_driver = if let Some(id) = self.inband.state.begin_cancel()
+            && let Some(ctl) = self.inband_control()
+        {
+            ctl.cancel(id);
+            true
+        } else {
+            false
+        };
+        if let Some((store, entry)) = self.inband.take_cancelled_ledger_entry(&self.title) {
+            crate::app::bg(
+                cx,
+                move || {
+                    let _ = store.upsert_transfer(&entry);
+                },
+                |_, _, _| {},
+            );
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
+            cx.notify();
+        } else if cancelled_driver {
+            cx.emit(crate::view::ViewEvent::InbandTransferChanged);
+            cx.notify();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1182,6 +1288,14 @@ impl TerminalView {
             return;
         }
         self.inband.last_ledger_save = Some(std::time::Instant::now());
+        self.inband.active_protocol = Some(protocol);
+        self.inband.active_direction = Some(direction);
+        self.inband.active_bytes = done_bytes;
+        self.inband.active_total = total_bytes;
+        self.inband.active_write_seq = self.inband.active_write_seq.saturating_add(1);
+        if self.inband.ledger_store.is_none() {
+            self.inband.ledger_store = crate::app::services(cx).map(|s| s.store().clone());
+        }
         let name = self
             .inband
             .last_file_name
@@ -1209,11 +1323,14 @@ impl TerminalView {
             remote_path: String::new(),
             total_bytes,
             done_bytes,
+            checkpoint_acked: 0,
+            is_dir: false,
             status,
             error_text,
             partial_name: String::new(),
             local_dev: None,
             local_ino: None,
+            write_seq: self.inband.active_write_seq,
             created_at: self.inband.active_created_at,
             updated_at: now,
         };
@@ -3084,6 +3201,66 @@ mod tests {
             "DirSink::open took {:?} after Terminal drop",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn closing_terminal_with_active_inband_transfer_persists_cancelled() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut ui = InbandUi {
+            private: false,
+            host_key: "host:alice@box:22".into(),
+            host_label: "box".into(),
+            active_ledger_id: Some("inband:live-1".into()),
+            active_created_at: 100,
+            active_write_seq: 2,
+            active_protocol: Some(Protocol::Zmodem),
+            active_direction: Some(Direction::Download),
+            active_bytes: 2048,
+            active_total: Some(4096),
+            ledger_store: Some(store.clone()),
+            last_file_name: Some("dump.bin".into()),
+            last_local_path: Some("/tmp/dump.bin".into()),
+            ..InbandUi::default()
+        };
+        store
+            .upsert_transfer(&nekoterm_store::TransferLedgerEntry {
+                id: "inband:live-1".into(),
+                protocol: nekoterm_store::TransferProtocol::Zmodem,
+                direction: nekoterm_store::TransferDirection::Download,
+                host_key: "host:alice@box:22".into(),
+                host_label: "box".into(),
+                name: "dump.bin".into(),
+                local_path: "/tmp/dump.bin".into(),
+                remote_path: String::new(),
+                total_bytes: Some(4096),
+                done_bytes: 2048,
+                checkpoint_acked: 0,
+                is_dir: false,
+                status: nekoterm_store::TransferStatus::Active,
+                error_text: String::new(),
+                partial_name: String::new(),
+                local_dev: None,
+                local_ino: None,
+                write_seq: 2,
+                created_at: 100,
+                updated_at: 150,
+            })
+            .unwrap();
+
+        let (s, entry) = ui
+            .take_cancelled_ledger_entry("Local")
+            .expect("cancelled entry");
+        assert_eq!(entry.status, nekoterm_store::TransferStatus::Cancelled);
+        assert_eq!(entry.write_seq, 3);
+        assert!(entry.partial_name.is_empty());
+        // Calling again is a no-op (prevents double-write between close and Drop).
+        assert!(ui.take_cancelled_ledger_entry("Local").is_none());
+
+        s.upsert_transfer(&entry).unwrap();
+        let rows = store.list_transfers(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Cancelled);
+        assert_eq!(rows[0].write_seq, 3);
     }
 }
 

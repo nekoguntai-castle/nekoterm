@@ -2157,14 +2157,7 @@ impl TerminalView {
         if !self.restartable {
             return;
         }
-        if let Some(t) = self.lifecycle.terminal() {
-            t.shared.skip_pending_inband_asks();
-        }
-        if let Some(id) = self.inband.state.begin_cancel()
-            && let Some(ctl) = self.inband_control()
-        {
-            ctl.cancel(id);
-        }
+        self.cancel_inband_for_close(cx);
         self.inband.reset_for_restart();
         let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
         // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
@@ -3594,6 +3587,20 @@ impl Drop for TerminalView {
             && let Some(ctl) = self.inband_control()
         {
             ctl.cancel(id);
+        }
+        if let Some((store, entry)) = self.inband.take_cancelled_ledger_entry(&self.title) {
+            let store_bg = store.clone();
+            let entry_bg = entry.clone();
+            if nekoterm_core::ssh::runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store_bg.upsert_transfer(&entry_bg);
+                })
+                .await;
+            })
+            .is_err()
+            {
+                let _ = store.upsert_transfer(&entry);
+            }
         }
     }
 }

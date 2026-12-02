@@ -446,3 +446,277 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     }
     assert_eq!(mem.read("/up/upload.bin").unwrap(), data);
 }
+
+#[tokio::test]
+async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected_and_preserved() {
+    use crate::common::scripted_sftp::{LSTAT, OPEN, READ};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mem = Mem::new();
+    mem.dir("/up");
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("toctou.bin");
+    let data = pattern(192 * 1024, 73);
+    std::fs::write(&src, &data).unwrap();
+    let key = durable_key();
+
+    // 1. Start upload on queue 1 and pause partway so a real remote .nekopart exists.
+    let (c1, _h1) = serve(
+        &mem,
+        ServerCfg {
+            posix_rename: true,
+            ..ServerCfg::default()
+        },
+        |_| Hook::Pass,
+    )
+    .await;
+    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
+    let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
+    let events = q1.events();
+    let mut opts1 = base_opts(key.clone());
+    opts1.rate_limit = Some(64 * 1024);
+    let id1 = q1
+        .enqueue(TransferSpec {
+            source: Location::Local(src.clone()),
+            destination: Location::Remote(ep1, "/up/toctou.bin".into()),
+            options: opts1,
+            priority: 0,
+        })
+        .unwrap();
+
+    let mut paused = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(cp) = q1.checkpoint(id1)
+            && cp.acked >= 32 * 1024
+            && !paused
+        {
+            assert!(q1.pause(id1));
+            paused = true;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for upload pause");
+        if let Ok(ev) = tokio::time::timeout(Duration::from_millis(20), events.recv()).await
+            && let QueueEvent::State {
+                id,
+                state: TransferState::Paused,
+                ..
+            } = ev
+            && id == id1
+        {
+            break;
+        }
+    }
+    let cp = q1.checkpoint(id1).expect("paused upload has checkpoint");
+    assert!(cp.acked > 0);
+    drop(q1);
+
+    let partial_name = String::from_utf8(cp.partial_name.clone()).unwrap();
+    let partial_path = format!("/up/{partial_name}");
+    let mutated_bytes = b"mutated-between-tail-and-open".to_vec();
+
+    // 2. On queue 2, let `tail_matches` READ the original partial file, then right before
+    // `open_writer` lstats/opens it for WRITE, truncate/replace the remote `.nekopart` with
+    // `mutated_bytes` and a new mtime. `open_writer` must reject it via `remote_seen`, leave
+    // `mutated_bytes` untouched (never unlink or overwrite it), and complete under a `-1` temp.
+    let saw_tail_read = Arc::new(AtomicBool::new(false));
+    let mutated = Arc::new(AtomicBool::new(false));
+    let mem_hook = mem.clone();
+    let partial_hook = partial_path.clone();
+    let mutated_payload = mutated_bytes.clone();
+    let saw_r = saw_tail_read.clone();
+    let did_m = mutated.clone();
+
+    let (c2, _h2) = serve(
+        &mem,
+        ServerCfg {
+            posix_rename: true,
+            ..ServerCfg::default()
+        },
+        move |req| {
+            if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
+                saw_r.store(true, Ordering::SeqCst);
+            } else if saw_r.load(Ordering::SeqCst)
+                && !did_m.load(Ordering::SeqCst)
+                && req.path.as_deref() == Some(partial_hook.as_str())
+                && (req.ty == LSTAT || (req.ty == OPEN && (req.flags & 0x02) != 0))
+            {
+                did_m.store(true, Ordering::SeqCst);
+                mem_hook.file(&partial_hook, mutated_payload.clone(), 0o600, 999_999);
+            }
+            Hook::Pass
+        },
+    )
+    .await;
+
+    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
+    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let mut opts2 = base_opts(key.clone());
+    opts2.resume_checkpoint = Some(cp.clone());
+    let id2 = q2
+        .enqueue(TransferSpec {
+            source: Location::Local(src.clone()),
+            destination: Location::Remote(ep2, "/up/toctou.bin".into()),
+            options: opts2,
+            priority: 0,
+        })
+        .unwrap();
+
+    assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
+    assert!(saw_tail_read.load(Ordering::SeqCst));
+    assert!(mutated.load(Ordering::SeqCst));
+    match q2.result(id2) {
+        Some(TransferResult::File(FileOutcome::Completed {
+            bytes,
+            resumed_from,
+            ..
+        })) => {
+            assert_eq!(bytes, data.len() as u64);
+            assert_eq!(
+                resumed_from, 0,
+                "mutated remote partial must not be resumed"
+            );
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(mem.read("/up/toctou.bin").unwrap(), data);
+    assert_eq!(
+        mem.read(&partial_path).unwrap(),
+        mutated_bytes,
+        "mutated remote partial must remain untouched and never be unlinked"
+    );
+}
+
+#[tokio::test]
+async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unlinked() {
+    use crate::common::scripted_sftp::{LSTAT, OPEN, READ};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mem = Mem::new();
+    mem.dir("/up");
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("plant.bin");
+    let data = pattern(192 * 1024, 83);
+    std::fs::write(&src, &data).unwrap();
+    let key = durable_key();
+
+    let (c1, _h1) = serve(
+        &mem,
+        ServerCfg {
+            posix_rename: true,
+            ..ServerCfg::default()
+        },
+        |_| Hook::Pass,
+    )
+    .await;
+    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
+    let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
+    let events = q1.events();
+    let mut opts1 = base_opts(key.clone());
+    opts1.rate_limit = Some(64 * 1024);
+    let id1 = q1
+        .enqueue(TransferSpec {
+            source: Location::Local(src.clone()),
+            destination: Location::Remote(ep1, "/up/plant.bin".into()),
+            options: opts1,
+            priority: 0,
+        })
+        .unwrap();
+
+    let mut paused = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(cp) = q1.checkpoint(id1)
+            && cp.acked >= 32 * 1024
+            && !paused
+        {
+            assert!(q1.pause(id1));
+            paused = true;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for upload pause");
+        if let Ok(ev) = tokio::time::timeout(Duration::from_millis(20), events.recv()).await
+            && let QueueEvent::State {
+                id,
+                state: TransferState::Paused,
+                ..
+            } = ev
+            && id == id1
+        {
+            break;
+        }
+    }
+    let cp = q1.checkpoint(id1).expect("paused upload has checkpoint");
+    drop(q1);
+
+    let partial_name = String::from_utf8(cp.partial_name.clone()).unwrap();
+    let partial_path = format!("/up/{partial_name}");
+    let planted_bytes = b"foreign-file-planted-after-delete".to_vec();
+
+    // After `tail_matches` reads, delete the partial right before `open_writer`'s LSTAT (so
+    // `resumed == None` and `open_writer` falls through to `fresh_remote`), then plant a foreign
+    // file right before `fresh_remote`'s `OPEN(WRITE | CREATE | EXCL)`. With `owned = None`,
+    // `fresh_remote` must refuse to unlink it and finish under `-1`.
+    let saw_tail_read = Arc::new(AtomicBool::new(false));
+    let removed = Arc::new(AtomicBool::new(false));
+    let planted = Arc::new(AtomicBool::new(false));
+    let mem_hook = mem.clone();
+    let partial_hook = partial_path.clone();
+    let planted_payload = planted_bytes.clone();
+    let saw_r = saw_tail_read.clone();
+    let did_rm = removed.clone();
+    let did_pl = planted.clone();
+
+    let (c2, _h2) = serve(
+        &mem,
+        ServerCfg {
+            posix_rename: true,
+            ..ServerCfg::default()
+        },
+        move |req| {
+            if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
+                saw_r.store(true, Ordering::SeqCst);
+            } else if saw_r.load(Ordering::SeqCst)
+                && !did_rm.load(Ordering::SeqCst)
+                && req.ty == LSTAT
+                && req.path.as_deref() == Some(partial_hook.as_str())
+            {
+                did_rm.store(true, Ordering::SeqCst);
+                mem_hook.remove(&partial_hook);
+            } else if did_rm.load(Ordering::SeqCst)
+                && !did_pl.load(Ordering::SeqCst)
+                && req.ty == OPEN
+                && (req.flags & 0x20) != 0
+                && req.path.as_deref() == Some(partial_hook.as_str())
+            {
+                did_pl.store(true, Ordering::SeqCst);
+                mem_hook.file(&partial_hook, planted_payload.clone(), 0o600, 888_888);
+            }
+            Hook::Pass
+        },
+    )
+    .await;
+
+    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
+    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let mut opts2 = base_opts(key);
+    opts2.resume_checkpoint = Some(cp);
+    let id2 = q2
+        .enqueue(TransferSpec {
+            source: Location::Local(src),
+            destination: Location::Remote(ep2, "/up/plant.bin".into()),
+            options: opts2,
+            priority: 0,
+        })
+        .unwrap();
+
+    assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
+    assert!(removed.load(Ordering::SeqCst));
+    assert!(planted.load(Ordering::SeqCst));
+    assert_eq!(mem.read("/up/plant.bin").unwrap(), data);
+    assert_eq!(
+        mem.read(&partial_path).unwrap(),
+        planted_bytes,
+        "planted file must never be unlinked by fresh_remote on seeded fallback"
+    );
+}

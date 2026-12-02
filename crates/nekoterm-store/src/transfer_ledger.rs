@@ -163,11 +163,18 @@ pub struct TransferLedgerEntry {
     pub remote_path: String,
     pub total_bytes: Option<u64>,
     pub done_bytes: u64,
+    /// Contiguous acknowledged byte offset verified safe for SFTP partial resume (never inflated
+    /// by out-of-order pipelined progress, and always 0 for directory or terminal rows).
+    pub checkpoint_acked: u64,
+    /// True when the transfer represents a directory/tree rather than a single file.
+    pub is_dir: bool,
     pub status: TransferStatus,
     pub error_text: String,
     pub partial_name: String,
     pub local_dev: Option<u64>,
     pub local_ino: Option<u64>,
+    /// Monotonic sequence number used to reject out-of-order SQLite upserts.
+    pub write_seq: u64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -229,7 +236,7 @@ fn validate_entry(entry: &TransferLedgerEntry) -> Result<TransferLedgerEntry> {
     let host_key = validate_host_key_field(&entry.host_key)?;
     let local_path = validate_path_field(&entry.local_path, MAX_PATH_BYTES, "local_path")?;
     let remote_path = validate_path_field(&entry.remote_path, MAX_PATH_BYTES, "remote_path")?;
-    let partial_name =
+    let mut partial_name =
         validate_path_field(&entry.partial_name, MAX_PARTIAL_NAME_BYTES, "partial_name")?;
     let host_label = sanitize_display_field(&entry.host_label, MAX_HOST_LABEL_BYTES);
     let mut name = sanitize_display_field(&entry.name, MAX_NAME_BYTES);
@@ -237,6 +244,17 @@ fn validate_entry(entry: &TransferLedgerEntry) -> Result<TransferLedgerEntry> {
         name = "transfer".to_string();
     }
     let error_text = sanitize_display_field(&entry.error_text, MAX_ERROR_BYTES);
+    let clear_checkpoint = entry.is_dir
+        || matches!(
+            entry.status,
+            TransferStatus::Completed | TransferStatus::Cancelled
+        );
+    let (checkpoint_acked, local_dev, local_ino) = if clear_checkpoint {
+        partial_name.clear();
+        (0, None, None)
+    } else {
+        (entry.checkpoint_acked, entry.local_dev, entry.local_ino)
+    };
     let now = now_ms();
     let created_at = if entry.created_at > 0 {
         entry.created_at
@@ -259,11 +277,14 @@ fn validate_entry(entry: &TransferLedgerEntry) -> Result<TransferLedgerEntry> {
         remote_path,
         total_bytes: entry.total_bytes,
         done_bytes: entry.done_bytes,
+        checkpoint_acked,
+        is_dir: entry.is_dir,
         status: entry.status,
         error_text,
         partial_name,
-        local_dev: entry.local_dev,
-        local_ino: entry.local_ino,
+        local_dev,
+        local_ino,
+        write_seq: entry.write_seq,
         created_at,
         updated_at,
     })
@@ -289,13 +310,13 @@ fn encode_hex_16(bytes: &[u8; 16]) -> String {
 }
 
 const COLS: &str = "id, protocol, direction, host_key, host_label, name, local_path, remote_path, \
-                    total_bytes, done_bytes, status, error_text, partial_name, local_dev, local_ino, \
-                    created_at, updated_at";
+                    total_bytes, done_bytes, checkpoint_acked, is_dir, status, error_text, \
+                    partial_name, local_dev, local_ino, write_seq, created_at, updated_at";
 
 fn parse_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<TransferLedgerEntry>> {
     let proto_s: String = r.get(1)?;
     let dir_s: String = r.get(2)?;
-    let status_s: String = r.get(10)?;
+    let status_s: String = r.get(12)?;
     let (Some(protocol), Some(direction), Some(status)) = (
         TransferProtocol::from_db(&proto_s),
         TransferDirection::from_db(&dir_s),
@@ -305,8 +326,11 @@ fn parse_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<TransferLedgerEnt
     };
     let total_bytes: Option<i64> = r.get(8)?;
     let done_bytes: i64 = r.get(9)?;
-    let local_dev: Option<i64> = r.get(13)?;
-    let local_ino: Option<i64> = r.get(14)?;
+    let checkpoint_acked: i64 = r.get(10)?;
+    let is_dir: i64 = r.get(11)?;
+    let local_dev: Option<i64> = r.get(15)?;
+    let local_ino: Option<i64> = r.get(16)?;
+    let write_seq: i64 = r.get(17)?;
     Ok(Some(TransferLedgerEntry {
         id: r.get(0)?,
         protocol,
@@ -318,13 +342,16 @@ fn parse_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<TransferLedgerEnt
         remote_path: r.get(7)?,
         total_bytes: total_bytes.map(|v| v.max(0) as u64),
         done_bytes: done_bytes.max(0) as u64,
+        checkpoint_acked: checkpoint_acked.max(0) as u64,
+        is_dir: is_dir != 0,
         status,
-        error_text: r.get(11)?,
-        partial_name: r.get(12)?,
+        error_text: r.get(13)?,
+        partial_name: r.get(14)?,
         local_dev: local_dev.map(|v| v as u64),
         local_ino: local_ino.map(|v| v as u64),
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        write_seq: write_seq.max(0) as u64,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
     }))
 }
 
@@ -385,56 +412,75 @@ impl Store {
     }
 
     /// Insert or update a transfer ledger entry and prune oldest terminal rows beyond
-    /// [`MAX_LEDGER_ENTRIES`]. Emits [`StoreEvent::TransferLedgerChanged`] after commit.
+    /// [`MAX_LEDGER_ENTRIES`]. Rejects out-of-order writes whose `write_seq` is older than the
+    /// stored row (and never lets an equal-sequence `active`/`paused` write regress a terminal
+    /// row). Emits [`StoreEvent::TransferLedgerChanged`] after commit when a row changed.
     pub fn upsert_transfer(&self, entry: &TransferLedgerEntry) -> Result<()> {
         let e = validate_entry(entry)?;
-        self.with_tx(|tx| {
-            tx.prepare_cached(
-                "INSERT INTO transfer_ledger(
-                    id, protocol, direction, host_key, host_label, name, local_path, remote_path,
-                    total_bytes, done_bytes, status, error_text, partial_name, local_dev, local_ino,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                 ON CONFLICT(id) DO UPDATE SET
-                    protocol     = excluded.protocol,
-                    direction    = excluded.direction,
-                    host_key     = excluded.host_key,
-                    host_label   = excluded.host_label,
-                    name         = excluded.name,
-                    local_path   = excluded.local_path,
-                    remote_path  = excluded.remote_path,
-                    total_bytes  = excluded.total_bytes,
-                    done_bytes   = excluded.done_bytes,
-                    status       = excluded.status,
-                    error_text   = excluded.error_text,
-                    partial_name = excluded.partial_name,
-                    local_dev    = excluded.local_dev,
-                    local_ino    = excluded.local_ino,
-                    updated_at   = excluded.updated_at",
-            )?
-            .execute(params![
-                e.id,
-                e.protocol.as_str(),
-                e.direction.as_str(),
-                e.host_key,
-                e.host_label,
-                e.name,
-                e.local_path,
-                e.remote_path,
-                e.total_bytes.map(clamp_u64_to_i64),
-                clamp_u64_to_i64(e.done_bytes),
-                e.status.as_str(),
-                e.error_text,
-                e.partial_name,
-                e.local_dev.map(|v| v as i64),
-                e.local_ino.map(|v| v as i64),
-                e.created_at,
-                e.updated_at,
-            ])?;
+        let changed = self.with_tx(|tx| {
+            let n = tx
+                .prepare_cached(
+                    "INSERT INTO transfer_ledger(
+                        id, protocol, direction, host_key, host_label, name, local_path, remote_path,
+                        total_bytes, done_bytes, checkpoint_acked, is_dir, status, error_text,
+                        partial_name, local_dev, local_ino, write_seq, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                     ON CONFLICT(id) DO UPDATE SET
+                        protocol         = excluded.protocol,
+                        direction        = excluded.direction,
+                        host_key         = excluded.host_key,
+                        host_label       = excluded.host_label,
+                        name             = excluded.name,
+                        local_path       = excluded.local_path,
+                        remote_path      = excluded.remote_path,
+                        total_bytes      = excluded.total_bytes,
+                        done_bytes       = excluded.done_bytes,
+                        checkpoint_acked = excluded.checkpoint_acked,
+                        is_dir           = excluded.is_dir,
+                        status           = excluded.status,
+                        error_text       = excluded.error_text,
+                        partial_name     = excluded.partial_name,
+                        local_dev        = excluded.local_dev,
+                        local_ino        = excluded.local_ino,
+                        write_seq        = excluded.write_seq,
+                        updated_at       = excluded.updated_at
+                     WHERE excluded.write_seq > transfer_ledger.write_seq
+                        OR (
+                            excluded.write_seq = transfer_ledger.write_seq
+                            AND NOT (
+                                transfer_ledger.status IN ('completed', 'failed', 'cancelled')
+                                AND excluded.status IN ('active', 'paused')
+                            )
+                        )",
+                )?
+                .execute(params![
+                    e.id,
+                    e.protocol.as_str(),
+                    e.direction.as_str(),
+                    e.host_key,
+                    e.host_label,
+                    e.name,
+                    e.local_path,
+                    e.remote_path,
+                    e.total_bytes.map(clamp_u64_to_i64),
+                    clamp_u64_to_i64(e.done_bytes),
+                    clamp_u64_to_i64(e.checkpoint_acked),
+                    i64::from(e.is_dir),
+                    e.status.as_str(),
+                    e.error_text,
+                    e.partial_name,
+                    e.local_dev.map(|v| v as i64),
+                    e.local_ino.map(|v| v as i64),
+                    clamp_u64_to_i64(e.write_seq),
+                    e.created_at,
+                    e.updated_at,
+                ])?;
             prune_excess_terminal_raw(tx)?;
-            Ok(())
+            Ok(n > 0)
         })?;
-        self.notify_event(&StoreEvent::TransferLedgerChanged);
+        if changed {
+            self.notify_event(&StoreEvent::TransferLedgerChanged);
+        }
         Ok(())
     }
 
@@ -495,14 +541,14 @@ impl Store {
         Ok(())
     }
 
-    /// Delete all terminal transfer ledger rows (`completed`, `failed`, `cancelled`), preserving
-    /// `active`, `paused`, and `interrupted` rows.
+    /// Delete cleanly finished transfer ledger rows (`completed`, `cancelled`), preserving
+    /// `active`, `paused`, `interrupted`, and retryable `failed` rows.
     pub fn clear_finished_transfers(&self) -> Result<usize> {
         let deleted = self.with_tx(|tx| {
             let n = tx
                 .prepare_cached(
                     "DELETE FROM transfer_ledger
-                     WHERE status IN ('completed', 'failed', 'cancelled')",
+                     WHERE status IN ('completed', 'cancelled')",
                 )?
                 .execute([])?;
             Ok(n)
@@ -531,11 +577,14 @@ mod tests {
             remote_path: "/var/backups/archive.tar.gz".into(),
             total_bytes: Some(1_048_576),
             done_bytes: 524_288,
+            checkpoint_acked: 262_144,
+            is_dir: false,
             status,
             error_text: String::new(),
             partial_name: ".archive.tar.gz.0123456789abcdef.nekopart".into(),
             local_dev: Some(42),
             local_ino: Some(u64::MAX - 7),
+            write_seq: 1,
             created_at: ts,
             updated_at: ts,
         }
@@ -594,16 +643,24 @@ mod tests {
         // Second sweep is a no-op.
         assert_eq!(s.mark_interrupted_transfers().unwrap(), 0);
 
-        // Clear finished removes Completed, Failed, Cancelled while preserving Interrupted.
+        // Clear finished removes Completed and Cancelled while preserving Interrupted and Failed.
         let cleared = s.clear_finished_transfers().unwrap();
-        assert_eq!(cleared, 3);
+        assert_eq!(cleared, 2);
         let left = s.list_transfers(10).unwrap();
-        assert_eq!(left.len(), 2);
-        assert!(left.iter().all(|r| r.status == TransferStatus::Interrupted));
+        assert_eq!(left.len(), 3);
+        assert!(left
+            .iter()
+            .any(|r| r.id == "trzsz:4" && r.status == TransferStatus::Failed));
+        assert_eq!(
+            left.iter()
+                .filter(|r| r.status == TransferStatus::Interrupted)
+                .count(),
+            2
+        );
 
         // Remove single entry.
         s.remove_transfer("sftp:1").unwrap();
-        assert_eq!(s.list_transfers(10).unwrap().len(), 1);
+        assert_eq!(s.list_transfers(10).unwrap().len(), 2);
         // Removing missing id is idempotent.
         s.remove_transfer("missing").unwrap();
 
@@ -716,5 +773,105 @@ mod tests {
         let s2 = Store::open(&path).unwrap();
         let k2 = s2.sftp_resume_key().unwrap();
         assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn out_of_order_upserts_never_regress_terminal_status_and_explicit_resume_advances() {
+        let s = Store::open_in_memory().unwrap();
+
+        for terminal in [
+            TransferStatus::Completed,
+            TransferStatus::Cancelled,
+            TransferStatus::Failed,
+        ] {
+            let id = format!("sftp:race-{}", terminal.as_str());
+            let mut active = sample_entry(&id, TransferStatus::Active, 100);
+            active.write_seq = 1;
+            s.upsert_transfer(&active).unwrap();
+
+            // Terminal write arrives at seq 5 (clears partial_name for Completed/Cancelled).
+            let mut term = active.clone();
+            term.status = terminal;
+            term.write_seq = 5;
+            term.done_bytes = 1_048_576;
+            term.partial_name = String::new();
+            term.checkpoint_acked = 0;
+            term.updated_at = 500;
+            s.upsert_transfer(&term).unwrap();
+
+            // Delayed earlier Active progress write at seq 4 arrives AFTER terminal write.
+            let mut stale = active.clone();
+            stale.status = TransferStatus::Active;
+            stale.write_seq = 4;
+            stale.done_bytes = 700_000;
+            stale.partial_name = ".archive.tar.gz.0123456789abcdef.nekopart".into();
+            stale.checkpoint_acked = 500_000;
+            stale.updated_at = 400;
+            s.upsert_transfer(&stale).unwrap();
+
+            // Even an equal-seq Active write cannot regress a terminal row.
+            let mut same_seq = stale.clone();
+            same_seq.write_seq = 5;
+            s.upsert_transfer(&same_seq).unwrap();
+
+            let row = s
+                .list_transfers(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap();
+            assert_eq!(row.status, terminal);
+            assert_eq!(row.write_seq, 5);
+            assert!(row.partial_name.is_empty());
+            assert_eq!(row.checkpoint_acked, 0);
+
+            // An explicit resume/retry bumps write_seq = 6 and cleanly transitions to Active.
+            let mut resumed = active.clone();
+            resumed.status = TransferStatus::Active;
+            resumed.write_seq = 6;
+            resumed.updated_at = 600;
+            s.upsert_transfer(&resumed).unwrap();
+
+            let row2 = s
+                .list_transfers(10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap();
+            assert_eq!(row2.status, TransferStatus::Active);
+            assert_eq!(row2.write_seq, 6);
+        }
+    }
+
+    #[test]
+    fn is_dir_and_checkpoint_acked_round_trip_and_sanitize() {
+        let s = Store::open_in_memory().unwrap();
+
+        let mut file = sample_entry("sftp:file", TransferStatus::Active, 100);
+        file.done_bytes = 900_000;
+        file.checkpoint_acked = 262_144;
+        file.is_dir = false;
+        s.upsert_transfer(&file).unwrap();
+
+        let mut dir = sample_entry("sftp:dir", TransferStatus::Active, 200);
+        dir.is_dir = true;
+        dir.partial_name = ".ignored.0123456789abcdef.nekopart".into();
+        dir.checkpoint_acked = 123_456;
+        dir.local_dev = Some(1);
+        dir.local_ino = Some(2);
+        s.upsert_transfer(&dir).unwrap();
+
+        let rows = s.list_transfers(10).unwrap();
+        let got_file = rows.iter().find(|r| r.id == "sftp:file").unwrap();
+        assert!(!got_file.is_dir);
+        assert_eq!(got_file.done_bytes, 900_000);
+        assert_eq!(got_file.checkpoint_acked, 262_144);
+
+        let got_dir = rows.iter().find(|r| r.id == "sftp:dir").unwrap();
+        assert!(got_dir.is_dir);
+        assert!(got_dir.partial_name.is_empty());
+        assert_eq!(got_dir.checkpoint_acked, 0);
+        assert_eq!(got_dir.local_dev, None);
+        assert_eq!(got_dir.local_ino, None);
     }
 }

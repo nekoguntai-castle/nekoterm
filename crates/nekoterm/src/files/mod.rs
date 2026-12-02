@@ -97,8 +97,107 @@ struct SftpLedgerMeta {
     ledger_id: String,
     local_path: String,
     remote_path: String,
+    is_dir: bool,
+    write_seq: u64,
     created_at: i64,
     last_saved: Option<Instant>,
+}
+
+/// Compute `(done_bytes, partial_name, checkpoint_acked, local_dev, local_ino)` for a ledger
+/// upsert. Never inflates `checkpoint_acked` above `cp.acked` (pipelined out-of-order writes can
+/// advance `row_bytes_done` past contiguous acks) and never persists single-file checkpoint data
+/// for directory/tree transfers.
+pub(crate) fn checkpoint_fields_for_ledger(
+    is_dir: bool,
+    row_bytes_done: u64,
+    cp: Option<&ResumeCheckpoint>,
+) -> (u64, String, u64, Option<u64>, Option<u64>) {
+    if is_dir {
+        return (row_bytes_done, String::new(), 0, None, None);
+    }
+    match cp {
+        Some(c) => (
+            row_bytes_done,
+            String::from_utf8_lossy(&c.partial_name).into_owned(),
+            c.acked,
+            c.local_id.map(|(d, _)| d),
+            c.local_id.map(|(_, i)| i),
+        ),
+        None => (row_bytes_done, String::new(), 0, None, None),
+    }
+}
+
+pub(crate) fn resume_checkpoint_from_entry(
+    entry: &nekoterm_store::TransferLedgerEntry,
+    is_dir: bool,
+) -> Option<ResumeCheckpoint> {
+    (!is_dir && !entry.partial_name.is_empty() && entry.checkpoint_acked > 0).then(|| {
+        ResumeCheckpoint {
+            partial_name: entry.partial_name.as_bytes().to_vec(),
+            acked: entry.checkpoint_acked,
+            local_id: entry.local_dev.zip(entry.local_ino),
+        }
+    })
+}
+
+fn has_unfinished_ledger_id_in(
+    board: &Board,
+    ledger_meta: &HashMap<TransferId, SftpLedgerMeta>,
+    ledger_id: &str,
+) -> bool {
+    !ledger_id.is_empty()
+        && ledger_meta.iter().any(|(tid, meta)| {
+            meta.ledger_id == ledger_id && board.row(*tid).is_some_and(|r| !r.state.is_finished())
+        })
+}
+
+fn build_cancelled_ledger_entries(
+    private: bool,
+    host_key: &str,
+    host_label: &str,
+    board: &Board,
+    ledger_meta: &mut HashMap<TransferId, SftpLedgerMeta>,
+) -> Vec<nekoterm_store::TransferLedgerEntry> {
+    if private {
+        return Vec::new();
+    }
+    let now = nekoterm_store::util::now_ms();
+    let mut out = Vec::new();
+    for row in &board.rows {
+        if row.state.is_finished() {
+            continue;
+        }
+        let Some(mut meta) = ledger_meta.remove(&row.id) else {
+            continue;
+        };
+        meta.write_seq = meta.write_seq.saturating_add(1);
+        out.push(nekoterm_store::TransferLedgerEntry {
+            id: meta.ledger_id,
+            protocol: nekoterm_store::TransferProtocol::Sftp,
+            direction: match row.direction {
+                Direction::Download => nekoterm_store::TransferDirection::Download,
+                Direction::Upload => nekoterm_store::TransferDirection::Upload,
+            },
+            host_key: host_key.to_string(),
+            host_label: host_label.to_string(),
+            name: row.name.clone(),
+            local_path: meta.local_path,
+            remote_path: meta.remote_path,
+            total_bytes: row.bytes_total,
+            done_bytes: row.bytes_done,
+            checkpoint_acked: 0,
+            is_dir: meta.is_dir,
+            status: nekoterm_store::TransferStatus::Cancelled,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: meta.write_seq,
+            created_at: meta.created_at,
+            updated_at: now,
+        });
+    }
+    out
 }
 
 /// What the one toolbar of the docked Files view can do on a browser right now (a button for
@@ -367,6 +466,9 @@ pub struct FilesView {
     dests: HashMap<TransferId, ops::DestInfo>,
     /// Persistent ledger metadata per live SFTP transfer (empty for Private / temporary sessions).
     ledger_meta: HashMap<TransferId, SftpLedgerMeta>,
+    /// Cloned store handle for non-private/non-temporary sessions so `shutdown` / `Drop` can
+    /// persist `Cancelled` status for unfinished rows without needing a GPUI context.
+    ledger_store: Option<nekoterm_store::Store>,
     /// How many times a folder was entered: with the path it says which visit an operation was for.
     nav_epoch: u64,
     conflicts: ConflictQueue<ConflictRequest>,
@@ -517,6 +619,11 @@ impl FilesView {
                 .map(|k| k.to_vec())
                 .unwrap_or_else(random_key)
         };
+        let ledger_store = if private || temporary {
+            None
+        } else {
+            crate::app::services(cx).map(|s| s.store().clone())
+        };
         let mut view = FilesView {
             host,
             link: Link::Connecting,
@@ -551,6 +658,7 @@ impl FilesView {
             answers: BatchAnswers::default(),
             dests: HashMap::new(),
             ledger_meta: HashMap::new(),
+            ledger_store,
             nav_epoch: 0,
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
@@ -952,8 +1060,8 @@ impl FilesView {
         self.private
     }
 
-    pub fn is_online(&self) -> bool {
-        self.link == Link::Up
+    pub fn link_state(&self) -> &Link {
+        &self.link
     }
 
     pub fn live_transfer_snapshots(&self) -> Vec<LiveSftpSnapshot> {
@@ -1028,12 +1136,18 @@ impl FilesView {
         if self.private {
             return Err("Cannot resume persisted transfers in a Private session.".into());
         }
+        if self.has_unfinished_ledger_id(&entry.id) {
+            return Err(format!(
+                "\"{}\" is already in progress.",
+                crate::ui::display::display_text(&entry.name, 80)
+            ));
+        }
         if entry.local_path.is_empty() || entry.remote_path.is_empty() {
             return Err("Transfer paths are incomplete and cannot be resumed.".into());
         }
         let local = PathBuf::from(&entry.local_path);
         let remote = RemotePath::new(entry.remote_path.as_bytes().to_vec());
-        let (direction, source, destination, dest_info) = match entry.direction {
+        let (direction, source, destination, dest_info, is_dir) = match entry.direction {
             nekoterm_store::TransferDirection::Download => {
                 if let Some(parent) = local.parent()
                     && !parent.as_os_str().is_empty()
@@ -1044,14 +1158,16 @@ impl FilesView {
                         parent.display()
                     ));
                 }
+                let is_dir = entry.is_dir;
                 (
                     Direction::Download,
                     Location::Remote(self.ep, remote),
                     Location::Local(local.clone()),
                     ops::DestInfo {
                         at: ops::Where::Local(local),
-                        is_dir: false,
+                        is_dir,
                     },
+                    is_dir,
                 )
             }
             nekoterm_store::TransferDirection::Upload => {
@@ -1061,7 +1177,7 @@ impl FilesView {
                         local.display()
                     ));
                 }
-                let is_dir = local.is_dir();
+                let is_dir = entry.is_dir || local.is_dir();
                 (
                     Direction::Upload,
                     Location::Local(local),
@@ -1070,15 +1186,11 @@ impl FilesView {
                         at: ops::Where::Remote(remote),
                         is_dir,
                     },
+                    is_dir,
                 )
             }
         };
-        let checkpoint =
-            (!entry.partial_name.is_empty() && entry.done_bytes > 0).then(|| ResumeCheckpoint {
-                partial_name: entry.partial_name.as_bytes().to_vec(),
-                acked: entry.done_bytes,
-                local_id: entry.local_dev.zip(entry.local_ino),
-            });
+        let checkpoint = resume_checkpoint_from_entry(&entry, is_dir);
         let batch = self.new_batch();
         let label = entry.name.clone();
         self.enqueue_with_ledger(
@@ -1088,10 +1200,14 @@ impl FilesView {
             source,
             destination,
             dest_info,
-            Some((entry.id, entry.created_at)),
+            Some((entry.id, entry.created_at, entry.write_seq)),
             checkpoint,
             cx,
         )
+    }
+
+    fn has_unfinished_ledger_id(&self, ledger_id: &str) -> bool {
+        has_unfinished_ledger_id_in(&self.board, &self.ledger_meta, ledger_id)
     }
 
     fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
@@ -1160,6 +1276,19 @@ impl FilesView {
         }
     }
 
+    /// Build `Cancelled` ledger entries for all unfinished tracked SFTP transfers and remove them
+    /// from `ledger_meta` so `shutdown()` and `Drop` never double-write.
+    fn take_cancelled_ledger_entries(&mut self) -> Vec<nekoterm_store::TransferLedgerEntry> {
+        let host_key = self.pin_state.host_key().unwrap_or("").to_string();
+        build_cancelled_ledger_entries(
+            self.private,
+            &host_key,
+            &self.host,
+            &self.board,
+            &mut self.ledger_meta,
+        )
+    }
+
     /// Cancel every transfer and edit session and wait (at most `bound`) for cancelled edit
     /// uploads and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
@@ -1167,6 +1296,8 @@ impl FilesView {
         self.edit_watch = None;
         self.edit_poll_busy = false;
         self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        let cancelled_ledger = self.take_cancelled_ledger_entries();
+        let ledger_store = self.ledger_store.clone();
         let stop = self.edits.stop_all();
         // A failed transfer's partial files belong to its ledger: continuing it and cancelling
         // that (as the shutdown does with everything unfinished) is how the engine removes them.
@@ -1179,8 +1310,20 @@ impl FilesView {
         let old_dir_async = stop.old_session_dir.clone();
         let root_async = stop.edit_tmp_root.clone();
         let handles = stop.upload_handles;
+        let cancelled_async = cancelled_ledger.clone();
+        let store_async = ledger_store.clone();
         let spawned = runtime::spawn(async move {
             let deadline = tokio::time::Instant::now() + bound;
+            if let Some(store) = store_async
+                && !cancelled_async.is_empty()
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for entry in &cancelled_async {
+                        let _ = store.upsert_transfer(entry);
+                    }
+                })
+                .await;
+            }
             let edit_ok = if handles.is_empty() {
                 true
             } else {
@@ -1201,6 +1344,11 @@ impl FilesView {
         });
         if spawned.is_err() {
             // No runtime: nothing async is running either.
+            if let Some(store) = ledger_store {
+                for entry in &cancelled_ledger {
+                    let _ = store.upsert_transfer(entry);
+                }
+            }
             if let Some(dir) = stop.old_session_dir {
                 edit::cleanup_session_dir(&dir, &stop.edit_tmp_root);
             }
@@ -3085,10 +3233,11 @@ impl FilesView {
         source: Location,
         destination: Location,
         dest: ops::DestInfo,
-        existing_ledger: Option<(String, i64)>,
+        existing_ledger: Option<(String, i64, u64)>,
         checkpoint: Option<ResumeCheckpoint>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let is_dir = dest.is_dir;
         let (local_path, remote_path) = match (&source, &destination) {
             (Location::Remote(_, r), Location::Local(l)) => (
                 l.display().to_string(),
@@ -3117,10 +3266,14 @@ impl FilesView {
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
                 if !self.private && !crate::app::is_temporary(cx) {
-                    let (ledger_id, created_at) = existing_ledger.unwrap_or_else(|| {
+                    if self.ledger_store.is_none() {
+                        self.ledger_store = crate::app::services(cx).map(|s| s.store().clone());
+                    }
+                    let (ledger_id, created_at, write_seq) = existing_ledger.unwrap_or_else(|| {
                         (
                             format!("sftp:{}", nekoterm_store::util::new_id()),
                             nekoterm_store::util::now_ms(),
+                            0,
                         )
                     });
                     self.ledger_meta.insert(
@@ -3129,6 +3282,8 @@ impl FilesView {
                             ledger_id,
                             local_path,
                             remote_path,
+                            is_dir,
+                            write_seq,
                             created_at,
                             last_saved: None,
                         },
@@ -3161,6 +3316,7 @@ impl FilesView {
             return;
         }
         meta.last_saved = Some(Instant::now());
+        meta.write_seq = meta.write_seq.saturating_add(1);
         let status = match row.state {
             RowState::Queued | RowState::Running | RowState::Retrying => {
                 nekoterm_store::TransferStatus::Active
@@ -3170,23 +3326,18 @@ impl FilesView {
             RowState::Failed => nekoterm_store::TransferStatus::Failed,
             RowState::Cancelled => nekoterm_store::TransferStatus::Cancelled,
         };
-        let cp = if matches!(
-            status,
-            nekoterm_store::TransferStatus::Completed | nekoterm_store::TransferStatus::Cancelled
-        ) {
+        let cp = if meta.is_dir
+            || matches!(
+                status,
+                nekoterm_store::TransferStatus::Completed
+                    | nekoterm_store::TransferStatus::Cancelled
+            ) {
             None
         } else {
             self.queue.checkpoint(id)
         };
-        let (partial_name, done_bytes, local_dev, local_ino) = match cp {
-            Some(c) => (
-                String::from_utf8_lossy(&c.partial_name).into_owned(),
-                row.bytes_done.max(c.acked),
-                c.local_id.map(|(d, _)| d),
-                c.local_id.map(|(_, i)| i),
-            ),
-            None => (String::new(), row.bytes_done, None, None),
-        };
+        let (done_bytes, partial_name, checkpoint_acked, local_dev, local_ino) =
+            checkpoint_fields_for_ledger(meta.is_dir, row.bytes_done, cp.as_ref());
         let entry = nekoterm_store::TransferLedgerEntry {
             id: meta.ledger_id.clone(),
             protocol: nekoterm_store::TransferProtocol::Sftp,
@@ -3201,11 +3352,14 @@ impl FilesView {
             remote_path: meta.remote_path.clone(),
             total_bytes: row.bytes_total,
             done_bytes,
+            checkpoint_acked,
+            is_dir: meta.is_dir,
             status,
             error_text: row.error.clone().unwrap_or_default(),
             partial_name,
             local_dev,
             local_ino,
+            write_seq: meta.write_seq,
             created_at: meta.created_at,
             updated_at: nekoterm_store::util::now_ms(),
         };
@@ -5117,6 +5271,12 @@ impl Drop for FilesView {
         self.edit_watch = None;
         self.edit_poll_busy = false;
         self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        let cancelled_ledger = if self.shutting_down {
+            Vec::new()
+        } else {
+            self.take_cancelled_ledger_entries()
+        };
+        let ledger_store = self.ledger_store.clone();
         let stop = self.edits.stop_all();
         // The pane is gone. Transfers and edit uploads that are still running are cancelled and
         // cleaned up with a bound; nothing blocks the UI thread here.
@@ -5126,7 +5286,8 @@ impl Drop for FilesView {
                 || !failed.is_empty()
                 || self.board.rows.iter().any(|r| r.cleaning)
                 || !stop.upload_handles.is_empty()
-                || stop.old_session_dir.is_some());
+                || stop.old_session_dir.is_some()
+                || (!cancelled_ledger.is_empty() && ledger_store.is_some()));
         if need_async {
             for id in failed {
                 let _ = self.queue.requeue(id);
@@ -5135,7 +5296,19 @@ impl Drop for FilesView {
             let slot = self.slot.clone();
             let old_dir = stop.old_session_dir.clone();
             let root = stop.edit_tmp_root.clone();
+            let cancelled_async = cancelled_ledger.clone();
+            let store_async = ledger_store.clone();
             if runtime::spawn(async move {
+                if let Some(store) = store_async
+                    && !cancelled_async.is_empty()
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for entry in &cancelled_async {
+                            let _ = store.upsert_transfer(entry);
+                        }
+                    })
+                    .await;
+                }
                 if !stop.upload_handles.is_empty() {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(10),
@@ -5154,6 +5327,11 @@ impl Drop for FilesView {
             })
             .is_err()
             {
+                if let Some(store) = ledger_store {
+                    for entry in &cancelled_ledger {
+                        let _ = store.upsert_transfer(entry);
+                    }
+                }
                 if let Some(dir) = stop.old_session_dir {
                     edit::cleanup_session_dir(&dir, &stop.edit_tmp_root);
                 }
@@ -5209,6 +5387,143 @@ mod tests {
         assert!(p.client().now_or_never().is_none(), "pending, not an error");
         slot.close();
         assert!(p.client().await.is_err());
+    }
+
+    #[test]
+    fn checkpoint_fields_never_inflate_acked_and_clear_for_dirs() {
+        let cp = ResumeCheckpoint {
+            partial_name: b".big.bin.0123456789abcdef.nekopart".to_vec(),
+            acked: 65_536,
+            local_id: Some((11, 22)),
+        };
+        // Pipelined writes can report row.bytes_done > cp.acked; checkpoint_acked stays at cp.acked.
+        let (done, partial, ck_acked, dev, ino) =
+            checkpoint_fields_for_ledger(false, 262_144, Some(&cp));
+        assert_eq!(done, 262_144);
+        assert_eq!(partial, ".big.bin.0123456789abcdef.nekopart");
+        assert_eq!(ck_acked, 65_536);
+        assert_eq!(dev, Some(11));
+        assert_eq!(ino, Some(22));
+
+        // Directory transfers never persist single-file checkpoint data.
+        let (dir_done, dir_partial, dir_acked, dir_dev, dir_ino) =
+            checkpoint_fields_for_ledger(true, 262_144, Some(&cp));
+        assert_eq!(dir_done, 262_144);
+        assert!(dir_partial.is_empty());
+        assert_eq!(dir_acked, 0);
+        assert_eq!(dir_dev, None);
+        assert_eq!(dir_ino, None);
+
+        // Resuming uses checkpoint_acked (not done_bytes) and never seeds a checkpoint for dirs.
+        let entry = nekoterm_store::TransferLedgerEntry {
+            id: "sftp:ck".into(),
+            protocol: nekoterm_store::TransferProtocol::Sftp,
+            direction: nekoterm_store::TransferDirection::Download,
+            host_key: "host:a@b:22".into(),
+            host_label: "b".into(),
+            name: "big.bin".into(),
+            local_path: "/tmp/big.bin".into(),
+            remote_path: "/srv/big.bin".into(),
+            total_bytes: Some(1_000_000),
+            done_bytes: 262_144,
+            checkpoint_acked: 65_536,
+            is_dir: false,
+            status: nekoterm_store::TransferStatus::Interrupted,
+            error_text: String::new(),
+            partial_name: ".big.bin.0123456789abcdef.nekopart".into(),
+            local_dev: Some(11),
+            local_ino: Some(22),
+            write_seq: 3,
+            created_at: 10,
+            updated_at: 20,
+        };
+        let seeded = resume_checkpoint_from_entry(&entry, false).expect("file checkpoint");
+        assert_eq!(seeded.acked, 65_536);
+        assert!(resume_checkpoint_from_entry(&entry, true).is_none());
+    }
+
+    #[test]
+    fn duplicate_resume_is_rejected_and_close_persists_cancelled() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut board = Board::default();
+        let tid = TransferId(7);
+        board.add(Row::new(tid, 1, "archive.tar".into(), Direction::Download));
+        let mut ledger_meta = HashMap::new();
+        ledger_meta.insert(
+            tid,
+            SftpLedgerMeta {
+                ledger_id: "sftp:dup".into(),
+                local_path: "/tmp/archive.tar".into(),
+                remote_path: "/srv/archive.tar".into(),
+                is_dir: false,
+                write_seq: 2,
+                created_at: 100,
+                last_saved: None,
+            },
+        );
+        // Seed Active row with write_seq = 2 in SQLite.
+        store
+            .upsert_transfer(&nekoterm_store::TransferLedgerEntry {
+                id: "sftp:dup".into(),
+                protocol: nekoterm_store::TransferProtocol::Sftp,
+                direction: nekoterm_store::TransferDirection::Download,
+                host_key: "host:a@b:22".into(),
+                host_label: "b".into(),
+                name: "archive.tar".into(),
+                local_path: "/tmp/archive.tar".into(),
+                remote_path: "/srv/archive.tar".into(),
+                total_bytes: Some(1024),
+                done_bytes: 512,
+                checkpoint_acked: 512,
+                is_dir: false,
+                status: nekoterm_store::TransferStatus::Active,
+                error_text: String::new(),
+                partial_name: ".archive.tar.0123456789abcdef.nekopart".into(),
+                local_dev: Some(1),
+                local_ino: Some(2),
+                write_seq: 2,
+                created_at: 100,
+                updated_at: 200,
+            })
+            .unwrap();
+
+        // Duplicate resume for same ledger_id is detected while unfinished.
+        assert!(has_unfinished_ledger_id_in(
+            &board,
+            &ledger_meta,
+            "sftp:dup"
+        ));
+        assert!(!has_unfinished_ledger_id_in(
+            &board,
+            &ledger_meta,
+            "sftp:other"
+        ));
+
+        // Closing builds Cancelled entries with write_seq = 3 and empty partial_name.
+        let cancelled =
+            build_cancelled_ledger_entries(false, "host:a@b:22", "b", &board, &mut ledger_meta);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            cancelled[0].status,
+            nekoterm_store::TransferStatus::Cancelled
+        );
+        assert_eq!(cancelled[0].write_seq, 3);
+        assert!(cancelled[0].partial_name.is_empty());
+        assert_eq!(cancelled[0].checkpoint_acked, 0);
+        // Second call (e.g. Drop after shutdown) produces nothing.
+        assert!(
+            build_cancelled_ledger_entries(false, "host:a@b:22", "b", &board, &mut ledger_meta)
+                .is_empty()
+        );
+
+        for entry in &cancelled {
+            store.upsert_transfer(entry).unwrap();
+        }
+        let stored = store.list_transfers(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, nekoterm_store::TransferStatus::Cancelled);
+        assert!(stored[0].partial_name.is_empty());
+        assert_eq!(stored[0].write_seq, 3);
     }
 }
 

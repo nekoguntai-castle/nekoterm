@@ -918,10 +918,14 @@ impl TempFiles {
         }
     }
 
-    /// Active partial-file checkpoint, if this transfer currently holds a `.nekopart` file.
-    /// Returns `None` once the file is published or cleaned up.
+    /// Active partial-file checkpoint, if this transfer currently holds a single-file `.nekopart`
+    /// entry. Returns `None` for multi-file/tree transfers or once the file is published or cleaned
+    /// up.
     pub fn checkpoint(&self) -> Option<ResumeCheckpoint> {
         let g = self.lock();
+        if g.files.len() != 1 || !g.done.is_empty() {
+            return None;
+        }
         g.files.values().find_map(|s| match s {
             FileState::Temp {
                 temp,

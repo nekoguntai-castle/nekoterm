@@ -253,15 +253,18 @@ CREATE TABLE transfer_ledger (
     name          TEXT NOT NULL,
     local_path    TEXT NOT NULL DEFAULT '',
     remote_path   TEXT NOT NULL DEFAULT '',
-    total_bytes   INTEGER,
-    done_bytes    INTEGER NOT NULL DEFAULT 0,
-    status        TEXT NOT NULL,
-    error_text    TEXT NOT NULL DEFAULT '',
-    partial_name  TEXT NOT NULL DEFAULT '',
-    local_dev     INTEGER,
-    local_ino     INTEGER,
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    total_bytes      INTEGER,
+    done_bytes       INTEGER NOT NULL DEFAULT 0,
+    checkpoint_acked INTEGER NOT NULL DEFAULT 0,
+    is_dir           INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL,
+    error_text       TEXT NOT NULL DEFAULT '',
+    partial_name     TEXT NOT NULL DEFAULT '',
+    local_dev        INTEGER,
+    local_ino        INTEGER,
+    write_seq        INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
 );
 CREATE INDEX idx_transfer_ledger_updated ON transfer_ledger(updated_at DESC);
 ",

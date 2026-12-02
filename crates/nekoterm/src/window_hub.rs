@@ -1857,6 +1857,39 @@ pub fn eligible_panes_across_windows_with_local(
     out
 }
 
+/// Total unfinished SFTP + in-band transfers across all open windows.
+/// When `local` is `Some((win, count))`, uses `count` directly for `win` without re-reading its `Root`.
+pub fn active_transfers_across_windows_with_local(
+    local: Option<(WindowId, usize)>,
+    cx: &App,
+) -> usize {
+    let mut total = 0usize;
+    for (id, _, root) in live_windows(cx) {
+        if let Some((local_id, local_count)) = local
+            && id == local_id
+        {
+            total += local_count;
+        } else if let Some(r) = root.upgrade() {
+            total += r.read(cx).unified_active_transfers_public(cx);
+        }
+    }
+    total
+}
+
+/// Collect live SFTP and in-band transfer rows across all open windows so a Transfers modal open
+/// in any window sees live controls for transfers running in every window.
+pub fn collect_live_transfers_across_windows(
+    cx: &App,
+) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+    let mut out = Vec::new();
+    for (_, _, root) in live_windows(cx) {
+        if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).collect_live_transfers(cx));
+        }
+    }
+    out
+}
+
 /// Stop any per-window `Scope::Tab` broadcast across every window except `excluding`.
 pub fn stop_all_tab_broadcasts(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
