@@ -26,8 +26,75 @@ pub(super) struct Dock {
 
 /// A confirmed terminal drag-and-drop upload waiting for a host's docked SFTP browser to open.
 pub(super) struct PendingDropUpload {
+    pub expected_dest: nekoterm_store::Destination,
     pub target_dir: Option<String>,
     pub paths: Vec<std::path::PathBuf>,
+}
+
+/// Pure TOCTOU check run when the user answers `DropUploadDialog`, before touching any Files view,
+/// docked browser, or terminal session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropTargetCheck {
+    Ok,
+    Closed,
+    Disconnected,
+    TargetChanged,
+}
+
+fn check_drop_target_valid<H: PartialEq, D: PartialEq>(
+    pane_exists: bool,
+    ssh_dead: bool,
+    current_host: Option<&H>,
+    confirmed_host: &H,
+    current_dest: Option<&D>,
+    confirmed_dest: &D,
+) -> DropTargetCheck {
+    if !pane_exists {
+        return DropTargetCheck::Closed;
+    }
+    if ssh_dead {
+        return DropTargetCheck::Disconnected;
+    }
+    match (current_host, current_dest) {
+        (Some(h), Some(d)) if h == confirmed_host && d == confirmed_dest => DropTargetCheck::Ok,
+        _ => DropTargetCheck::TargetChanged,
+    }
+}
+
+/// Count dropped local paths that have a file name (excluding bare roots like `/` or `C:\`).
+fn uploadable_drop_count(paths: &[std::path::PathBuf]) -> usize {
+    paths.iter().filter(|p| p.file_name().is_some()).count()
+}
+
+/// Warning text when `TerminalView::paste_text` refuses a drop-paste (e.g. active in-band
+/// transfer or ended session).
+fn drop_paste_failure_warning(pasted: bool) -> Option<&'static str> {
+    if pasted {
+        None
+    } else {
+        Some("Could not paste dropped path(s) while the session is busy or ended.")
+    }
+}
+
+/// Pure helper pruning orphaned host-keyed queues when no SSH pane remains for those hosts.
+fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
+    pending: &mut std::collections::HashMap<K, Vec<V>>,
+    opening: &mut std::collections::HashMap<K, std::time::Instant>,
+    present: &[K],
+) -> usize {
+    let orphaned: Vec<K> = pending
+        .keys()
+        .filter(|h| !present.contains(h))
+        .cloned()
+        .collect();
+    let mut dropped = 0;
+    for h in orphaned {
+        if let Some(items) = pending.remove(&h) {
+            dropped += items.len();
+        }
+        opening.remove(&h);
+    }
+    dropped
 }
 
 const DRAG_LEFT: u64 = 7001;
@@ -187,11 +254,11 @@ impl Root {
         // started before the panel's last write landed is older than the panel's own state and
         // is dropped (it put an old Show mode back); a newer one (an import) applies.
         let stored = PanelState::from_settings(s, f);
-        let current = self
-            .panel_loaded
-            .then_some((self.panel, self.panel_saved_mode));
+        let current =
+            self.panel_loaded
+                .then_some((self.panel, self.panel_saved_mode, self.panel_saved_side));
         let read = read_gen.unwrap_or(u64::MAX);
-        if let Some((state, saved)) = left_panel::on_reload(
+        if let Some((state, saved_mode, saved_side)) = left_panel::on_reload(
             current,
             stored,
             read,
@@ -199,20 +266,22 @@ impl Root {
             self.panel_pending_writes,
         ) {
             self.panel = state;
-            self.panel_saved_mode = saved;
+            self.panel_saved_mode = saved_mode;
+            self.panel_saved_side = saved_side;
             self.panel_loaded = true;
         }
         self.ensure_local(window, cx);
     }
 
-    /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`): a
-    /// shortcut that shows the bookmark list for now never becomes the saved choice. One atomic
-    /// transaction for all keys; while writes are in flight, reloads cannot overwrite the panel
-    /// state, and once the write lands `panel_written_gen` marks earlier reads as older than it
-    /// (see `load_panel`).
+    /// Write the panel state. The view mode and Files side are the ones the user chose
+    /// (`panel_saved_mode`, `panel_saved_side`): transient reveals never become the saved choice.
+    /// One atomic transaction for all keys; while writes are in flight, reloads cannot overwrite
+    /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
+    /// than it (see `load_panel`).
     fn save_panel(&mut self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.mode = self.panel_saved_mode;
+        kept.side = self.panel_saved_side;
         let values = kept.to_settings();
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
@@ -338,6 +407,9 @@ impl Root {
         if !mode.shows_quick_commands() && self.quick_drawer_opened_sidebar {
             self.quick_drawer_opened_sidebar = false;
             self.set_sidebar_visible(true, window, cx);
+        } else if !mode.shows_files() && self.files_reveal_opened_sidebar {
+            self.files_reveal_opened_sidebar = false;
+            self.set_sidebar_visible(true, window, cx);
         } else if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
         }
@@ -379,11 +451,11 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let was_in_dock = self.dock_has_focus(window, cx);
-        if self.panel.side != side {
-            self.panel.side = side;
-            if save {
-                self.save_panel(cx);
-            }
+        let changed = self.panel_saved_side != side;
+        self.panel.side = side;
+        self.panel_saved_side = side;
+        if save && changed {
+            self.save_panel(cx);
         }
         self.ensure_local(window, cx);
         if side.shows_remote() {
@@ -515,6 +587,22 @@ impl Root {
         let ssh_entity = v.clone();
         self.dock_opening.remove(&host);
         let queued = self.pending_drop_uploads.remove(&host).unwrap_or_default();
+        // If every SSH pane for this host closed while the dock was opening, do not install an
+        // orphaned docked browser and drop any queued uploads with a warning.
+        let host_still_open = self.ws.panes().any(|(_, p)| match &p.view {
+            Pane::Ssh(pane_ssh) => pane_ssh.read(cx).host_key() == host,
+            _ => false,
+        });
+        if !host_still_open {
+            if !queued.is_empty() {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The SSH pane closed before the queued upload could start.".into(),
+                    cx,
+                );
+            }
+            return false;
+        }
         // A second opening that finished after the first one is dropped, not put in its place:
         // the first may be showing a prompt the user is answering.
         if let Some(existing_idx) = self.dock_at(&host) {
@@ -524,7 +612,12 @@ impl Root {
                 let existing_ssh = existing_ssh.clone();
                 existing_ssh.update(cx, |s, cx| {
                     for item in queued {
-                        s.queue_drop_upload(item.target_dir, item.paths, cx);
+                        let _ = s.queue_drop_upload(
+                            item.expected_dest,
+                            item.target_dir,
+                            item.paths,
+                            cx,
+                        );
                     }
                 });
             }
@@ -550,7 +643,8 @@ impl Root {
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
-                    s.queue_drop_upload(item.target_dir, item.paths, cx);
+                    let _ =
+                        s.queue_drop_upload(item.expected_dest, item.target_dir, item.paths, cx);
                 }
             });
         }
@@ -560,17 +654,20 @@ impl Root {
 
     // ------------------------------------------------------------ terminal file drop (SSH)
 
-    /// Reveal the remote Files view in the left panel transiently without altering saved mode
-    /// preferences or stealing keyboard focus from the active terminal.
-    fn reveal_dock_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.panel.mode.shows_files() {
-            self.panel.mode = PanelMode::Both;
-        }
-        if !self.panel.side.shows_remote() {
-            self.panel.side = FilesSide::Both;
-        }
-        if !self.sidebar_visible {
-            self.set_sidebar_visible(true, window, cx);
+    /// Reveal the remote Files view in the left panel transiently without altering saved mode,
+    /// side, or sidebar visibility preferences and without stealing keyboard focus from the active
+    /// terminal.
+    pub(super) fn reveal_dock_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (next_panel, prefer_bookmarks, opened_sidebar) = left_panel::reveal_dock_files_state(
+            self.panel,
+            self.sidebar_visible,
+            self.files_reveal_opened_sidebar,
+        );
+        self.panel = next_panel;
+        self.prefer_bookmarks = prefer_bookmarks;
+        if opened_sidebar != self.files_reveal_opened_sidebar {
+            self.files_reveal_opened_sidebar = opened_sidebar;
+            self.apply_sidebar_shown(window, cx);
         }
         self.ensure_local(window, cx);
         cx.notify();
@@ -652,6 +749,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
         if paths.is_empty() {
             return;
         }
@@ -661,13 +761,13 @@ impl Root {
         let Pane::Ssh(v) = &ps.view else {
             return;
         };
-        {
+        let (confirmed_host, confirmed_dest) = {
             let ssh = v.read(cx);
             if ssh.is_files() || ssh.is_failed_or_ended() || ssh.has_prompt() {
                 return;
             }
-        }
-        let host_key = v.read(cx).host_key();
+            (ssh.host_key(), ssh.current_destination())
+        };
         let host_label = {
             let stable = ps.stable_label(cx);
             if stable.trim().is_empty() {
@@ -676,7 +776,7 @@ impl Root {
                 stable
             }
         };
-        let open_files_cwd = self.open_files_cwd_for_host(pane_id, &host_key, cx);
+        let open_files_cwd = self.open_files_cwd_for_host(pane_id, &confirmed_host, cx);
         let initial_dir = crate::drop_escape::resolve_drop_remote_dir(
             reported_cwd.as_deref(),
             open_files_cwd.as_deref(),
@@ -686,6 +786,8 @@ impl Root {
 
         let this_upload = cx.entity();
         let upload_paths = paths.clone();
+        let upload_host = confirmed_host.clone();
+        let upload_dest = confirmed_dest.clone();
         let this_paste = cx.entity();
         let paste_paths = paths;
 
@@ -696,21 +798,38 @@ impl Root {
             initial_dir,
             on_upload: std::rc::Rc::new(move |target_dir, window, cx| {
                 this_upload.update(cx, |r, cx| {
-                    r.start_ssh_drop_upload(pane_id, target_dir, upload_paths.clone(), window, cx)
+                    r.start_ssh_drop_upload(
+                        pane_id,
+                        upload_host.clone(),
+                        upload_dest.clone(),
+                        target_dir,
+                        upload_paths.clone(),
+                        window,
+                        cx,
+                    )
                 })
             }),
             on_paste: std::rc::Rc::new(move |_window, cx| {
                 this_paste.update(cx, |r, cx| {
-                    r.paste_ssh_drop_paths(pane_id, paste_paths.clone(), cx)
+                    r.paste_ssh_drop_paths(
+                        pane_id,
+                        confirmed_host.clone(),
+                        confirmed_dest.clone(),
+                        paste_paths.clone(),
+                        cx,
+                    )
                 })
             }),
         };
         self.open_dialog(DialogKind::DropUpload(spec), window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_ssh_drop_upload(
         &mut self,
         pane_id: PaneId,
+        confirmed_host: files_toggle::HostKey,
+        confirmed_dest: nekoterm_store::Destination,
         target_dir: Option<String>,
         paths: Vec<std::path::PathBuf>,
         window: &mut Window,
@@ -719,25 +838,71 @@ impl Root {
         if paths.is_empty() {
             return;
         }
-        let Some(ps) = self.ws.pane(pane_id) else {
+        let uploadable = uploadable_drop_count(&paths);
+        if uploadable == 0 {
             self.toast(
                 ToastLevel::Warning,
-                "The SSH pane closed before upload started.".into(),
+                "Dropped path has no file name, so nothing was uploaded.".into(),
                 cx,
             );
             return;
+        }
+        let target_state = self.ws.pane(pane_id).and_then(|ps| match &ps.view {
+            Pane::Ssh(v) => {
+                let ssh = v.read(cx);
+                Some((
+                    ssh.is_failed_or_ended(),
+                    ssh.host_key(),
+                    ssh.current_destination(),
+                ))
+            }
+            _ => None,
+        });
+        let check = match &target_state {
+            None => DropTargetCheck::Closed,
+            Some((dead, cur_host, cur_dest)) => check_drop_target_valid(
+                true,
+                *dead,
+                Some(cur_host),
+                &confirmed_host,
+                Some(cur_dest),
+                &confirmed_dest,
+            ),
         };
-        let Pane::Ssh(ssh_view) = &ps.view else {
-            return;
-        };
-        let host = ssh_view.read(cx).host_key();
-        let ssh_dead = ssh_view.read(cx).is_failed_or_ended();
+        match check {
+            DropTargetCheck::Ok => {}
+            DropTargetCheck::Closed => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The SSH pane closed before upload started.".into(),
+                    cx,
+                );
+                return;
+            }
+            DropTargetCheck::Disconnected => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The SSH session disconnected before upload started.".into(),
+                    cx,
+                );
+                return;
+            }
+            DropTargetCheck::TargetChanged => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The SSH pane target changed before upload started; upload was cancelled."
+                        .into(),
+                    cx,
+                );
+                return;
+            }
+        }
+        let host = confirmed_host;
 
-        let count = paths.len();
-        let items = if count == 1 {
+        let items = if uploadable == 1 {
             "1 item".to_string()
         } else {
-            format!("{count} items")
+            format!("{uploadable} items")
         };
         let dest_label = match target_dir.as_deref() {
             Some(d) if !d.is_empty() => crate::ui::display::display_text(d, 80),
@@ -748,44 +913,66 @@ impl Root {
         // Reuse an already live/connecting Files view for this host if present.
         if let Some((files_ssh, is_docked)) = self.find_live_files_ssh_for_host(pane_id, &host, cx)
         {
-            if is_docked {
-                self.reveal_dock_files(window, cx);
+            let queued = files_ssh.update(cx, |s, cx| {
+                s.queue_drop_upload(confirmed_dest, target_dir, paths, cx)
+            });
+            if queued {
+                if is_docked {
+                    self.reveal_dock_files(window, cx);
+                }
+                self.toast(ToastLevel::Info, toast_msg, cx);
             }
-            files_ssh.update(cx, |s, cx| s.queue_drop_upload(target_dir, paths, cx));
-            self.toast(ToastLevel::Info, toast_msg, cx);
             return;
         }
 
-        // If a disconnected docked browser exists for this host, reconnect it and queue the upload.
+        // If a disconnected docked browser exists for this host, queue BEFORE reconnecting so
+        // synchronous reconnects see the queued upload immediately, and cancel if synchronous
+        // reconnect fails leaving the view failed/ended.
         if let Some(i) = self.dock_at(&host) {
             let dock_id = self.docks[i].id;
-            let dock_ssh = self.dock_view(dock_id);
+            let Some(dock_ssh) = self.dock_view(dock_id) else {
+                return;
+            };
+            let is_bookmark = dock_ssh.read(cx).bookmark_id().is_some();
+            let queued = dock_ssh.update(cx, |s, cx| {
+                s.queue_drop_upload_for_reconnect(confirmed_dest, target_dir, paths, cx)
+            });
+            if !queued {
+                return;
+            }
             self.reveal_dock_files(window, cx);
             self.reconnect_dock(dock_id, false, window, cx);
-            if let Some(v) = dock_ssh {
-                v.update(cx, |s, _| {
-                    s.queue_drop_upload_for_reconnect(target_dir, paths)
-                });
+            if !is_bookmark && dock_ssh.read(cx).is_failed_or_ended() {
+                dock_ssh.update(cx, |s, cx| s.cancel_pending_drop_uploads(cx));
+                return;
+            }
+            if is_bookmark && !dock_ssh.read(cx).has_pending_drop_uploads() {
+                return;
             }
             self.toast(ToastLevel::Info, toast_msg, cx);
-            return;
-        }
-
-        if ssh_dead {
-            self.toast(
-                ToastLevel::Warning,
-                "The SSH session disconnected before upload started.".into(),
-                cx,
-            );
             return;
         }
 
         // Otherwise open a docked Files browser for this host (reusing the active SSH lease when
         // possible) and hand off the upload as soon as the dock is installed.
+        if self.pending_drop_uploads.get(&host).map_or(0, Vec::len)
+            >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS
+        {
+            self.toast(
+                ToastLevel::Warning,
+                "Too many uploads are already queued for this host.".into(),
+                cx,
+            );
+            return;
+        }
         self.pending_drop_uploads
             .entry(host.clone())
             .or_default()
-            .push(PendingDropUpload { target_dir, paths });
+            .push(PendingDropUpload {
+                expected_dest: confirmed_dest,
+                target_dir,
+                paths,
+            });
         self.reveal_dock_files(window, cx);
         self.open_dock_for_pane(pane_id, window, cx);
         // Only announce uploading if the dock opened or is actively opening (not cancelled sync).
@@ -797,16 +984,69 @@ impl Root {
     fn paste_ssh_drop_paths(
         &mut self,
         pane_id: PaneId,
+        confirmed_host: files_toggle::HostKey,
+        confirmed_dest: nekoterm_store::Destination,
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(term) = self.ws.pane(pane_id).and_then(|p| p.view.terminal(cx)) else {
-            self.toast(
-                ToastLevel::Warning,
-                "The SSH pane is no longer running; nothing was pasted.".into(),
-                cx,
-            );
-            return;
+        let target_state = self.ws.pane(pane_id).and_then(|ps| match &ps.view {
+            Pane::Ssh(v) => {
+                let ssh = v.read(cx);
+                Some((
+                    ssh.is_failed_or_ended(),
+                    ssh.host_key(),
+                    ssh.current_destination(),
+                    ssh.terminal_view(),
+                ))
+            }
+            _ => None,
+        });
+        let term = match target_state {
+            None => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The SSH pane is no longer running; nothing was pasted.".into(),
+                    cx,
+                );
+                return;
+            }
+            Some((dead, cur_host, cur_dest, term_opt)) => {
+                match check_drop_target_valid(
+                    true,
+                    dead,
+                    Some(&cur_host),
+                    &confirmed_host,
+                    Some(&cur_dest),
+                    &confirmed_dest,
+                ) {
+                    DropTargetCheck::Ok => {}
+                    DropTargetCheck::Closed | DropTargetCheck::Disconnected => {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "The SSH session is not running; nothing was pasted.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    DropTargetCheck::TargetChanged => {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "The SSH pane target changed; nothing was pasted.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                let Some(term) = term_opt else {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "The SSH session is not running; nothing was pasted.".into(),
+                        cx,
+                    );
+                    return;
+                };
+                term
+            }
         };
         if !term.read(cx).session_live() {
             self.toast(
@@ -835,9 +1075,10 @@ impl Root {
             );
             return;
         };
-        term.update(cx, |v, cx| {
-            v.paste_text(&formatted, cx);
-        });
+        let pasted = term.update(cx, |v, cx| v.paste_text(&formatted, cx));
+        if let Some(msg) = drop_paste_failure_warning(pasted) {
+            self.toast(ToastLevel::Warning, msg.into(), cx);
+        }
     }
 
     /// A browser leaves the panel: its transfers are cancelled and the clean-up of partial files
@@ -2447,6 +2688,31 @@ pub(super) fn host_is_private(h: &files_toggle::HostKey) -> bool {
 }
 
 impl Root {
+    /// Drop queued terminal-drop uploads (and `dock_opening` slots) whose host no longer has any
+    /// SSH pane in this window.
+    pub(super) fn prune_orphaned_pending_drop_uploads(&mut self, cx: &mut Context<Self>) {
+        let present: Vec<files_toggle::HostKey> = self
+            .ws
+            .panes()
+            .filter_map(|(_, p)| match &p.view {
+                Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                _ => None,
+            })
+            .collect();
+        let dropped = prune_orphaned_hosts(
+            &mut self.pending_drop_uploads,
+            &mut self.dock_opening,
+            &present,
+        );
+        if dropped > 0 {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH pane closed before the queued upload could start.".into(),
+                cx,
+            );
+        }
+    }
+
     /// After a tab or pane closed: a docked browser whose host has no pane left goes too
     /// (`left_panel::dock_fate`): at once, or after a question while transfers run. A private
     /// browser always goes with its private tab.
@@ -2459,6 +2725,18 @@ impl Root {
                 _ => None,
             })
             .collect();
+        let dropped = prune_orphaned_hosts(
+            &mut self.pending_drop_uploads,
+            &mut self.dock_opening,
+            &present,
+        );
+        if dropped > 0 {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH pane closed before the queued upload could start.".into(),
+                cx,
+            );
+        }
         let verdicts: Vec<(files_toggle::HostKey, left_panel::DockFate)> = self
             .docks
             .iter()
@@ -2616,5 +2894,89 @@ impl Root {
         if let Some(id) = target {
             self.focus_pane(id, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_upload_left_tests {
+    use super::*;
+    use nekoterm_store::Destination;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    #[test]
+    fn check_drop_target_valid_detects_closed_disconnected_and_retargeted_panes() {
+        let host_a = files_toggle::HostKey::Bookmark("bm-a".into());
+        let host_b = files_toggle::HostKey::Bookmark("bm-b".into());
+        let dest_a = Destination::new("a.example", 22, "ops");
+        let dest_b = Destination::new("b.example", 22, "ops");
+
+        assert_eq!(
+            check_drop_target_valid(true, false, Some(&host_a), &host_a, Some(&dest_a), &dest_a),
+            DropTargetCheck::Ok
+        );
+        assert_eq!(
+            check_drop_target_valid(false, false, Some(&host_a), &host_a, Some(&dest_a), &dest_a),
+            DropTargetCheck::Closed
+        );
+        assert_eq!(
+            check_drop_target_valid(true, true, Some(&host_a), &host_a, Some(&dest_a), &dest_a),
+            DropTargetCheck::Disconnected
+        );
+        assert_eq!(
+            check_drop_target_valid(true, false, Some(&host_b), &host_a, Some(&dest_a), &dest_a),
+            DropTargetCheck::TargetChanged
+        );
+        assert_eq!(
+            check_drop_target_valid(true, false, Some(&host_a), &host_a, Some(&dest_b), &dest_a),
+            DropTargetCheck::TargetChanged
+        );
+    }
+
+    #[test]
+    fn prune_orphaned_hosts_drops_queues_when_no_ssh_pane_remains() {
+        let host_a = files_toggle::HostKey::Bookmark("bm-a".into());
+        let host_b = files_toggle::HostKey::Bookmark("bm-b".into());
+        let mut pending: HashMap<files_toggle::HostKey, Vec<u32>> = HashMap::new();
+        pending.insert(host_a.clone(), vec![1, 2]);
+        pending.insert(host_b.clone(), vec![3]);
+        let mut opening: HashMap<files_toggle::HostKey, Instant> = HashMap::new();
+        opening.insert(host_a.clone(), Instant::now());
+        opening.insert(host_b.clone(), Instant::now());
+
+        // Host A still has a pane; Host B closed.
+        let dropped =
+            prune_orphaned_hosts(&mut pending, &mut opening, std::slice::from_ref(&host_a));
+        assert_eq!(dropped, 1);
+        assert!(pending.contains_key(&host_a));
+        assert!(!pending.contains_key(&host_b));
+        assert!(opening.contains_key(&host_a));
+        assert!(!opening.contains_key(&host_b));
+
+        // All panes closed/detached: Host A's queued uploads are pruned too.
+        let dropped2 = prune_orphaned_hosts(&mut pending, &mut opening, &[]);
+        assert_eq!(dropped2, 2);
+        assert!(pending.is_empty());
+        assert!(opening.is_empty());
+    }
+
+    #[test]
+    fn paste_failure_warning_and_uploadable_drop_count() {
+        assert_eq!(drop_paste_failure_warning(true), None);
+        assert!(drop_paste_failure_warning(false).is_some());
+
+        assert_eq!(uploadable_drop_count(&[std::path::PathBuf::from("/")]), 0);
+        #[cfg(windows)]
+        assert_eq!(
+            uploadable_drop_count(&[std::path::PathBuf::from(r"C:\")]),
+            0
+        );
+        assert_eq!(
+            uploadable_drop_count(&[
+                std::path::PathBuf::from("/"),
+                std::path::PathBuf::from("/tmp/file.txt"),
+            ]),
+            1
+        );
     }
 }

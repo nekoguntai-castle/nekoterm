@@ -452,11 +452,12 @@ pub enum ViewEvent {
     /// broadcast typing is on.
     Typed(Typed),
     /// The user asked to paste this text (Ctrl+Shift+V, Shift+Insert); `hidden` as for
-    /// [`Typed`]. The host answers with [`TerminalView::paste_text`] for this view and, under
-    /// broadcast typing, for the others.
+    /// [`Typed`]. The host answers with [`TerminalView::paste_text`] for this view and, when
+    /// `broadcast` is true under broadcast typing, for the others.
     PasteRequested {
         text: String,
         hidden: bool,
+        broadcast: bool,
     },
     /// A right click that opens the terminal menu (the host draws it and runs the answer).
     ContextMenu(crate::term_menu::MenuRequest),
@@ -1136,6 +1137,9 @@ impl TerminalView {
         if std::mem::take(&mut self.external_drag_hover) {
             cx.notify();
         }
+        if !crate::ui::focus::terminal_accepts_click(cx) {
+            return;
+        }
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
         if dropped.is_empty() {
             return;
@@ -1169,9 +1173,11 @@ impl TerminalView {
                 };
                 match crate::drop_escape::format_paths_for_shell(&dropped, kind) {
                     Some(formatted) => {
+                        // Dropping onto a pane is spatially targeted to this pane only.
                         cx.emit(ViewEvent::PasteRequested {
                             text: formatted,
                             hidden: false,
+                            broadcast: false,
                         });
                     }
                     None => {
@@ -2296,6 +2302,7 @@ impl TerminalView {
         self.scrollbar_recent = false;
         self.scrollbar_recent_task = None;
         self.hovered_link = None;
+        self.external_drag_hover = false;
         self.bell_gen = self.bell_gen.wrapping_add(1);
         self.bell_at = None;
         self.bell_task = None;
@@ -2867,7 +2874,11 @@ impl TerminalView {
         };
         // The host decides who receives it (this pane, or all panes of a broadcast).
         let hidden = self.input_hidden();
-        cx.emit(ViewEvent::PasteRequested { text, hidden });
+        cx.emit(ViewEvent::PasteRequested {
+            text,
+            hidden,
+            broadcast: true,
+        });
     }
 
     /// Send one mouse report to the application. Returns whether anything was sent.
@@ -3592,7 +3603,12 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             );
-        let can_drop_external = self.session_live() && !self.inband_blocks_input();
+        let can_drop_external = self.session_live()
+            && !self.inband_blocks_input()
+            && crate::ui::focus::terminal_accepts_click(cx);
+        if !can_drop_external {
+            self.external_drag_hover = false;
+        }
         if can_drop_external {
             let p = crate::ui::palette::current(cx);
             let accent = crate::ui::palette::hsla(p.accent);
@@ -3600,7 +3616,8 @@ impl Render for TerminalView {
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
                 .on_drag_move::<ExternalPaths>(cx.listener(
                     |v, ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
-                        let inside = ev.bounds.contains(&ev.event.position);
+                        let inside = crate::ui::focus::terminal_accepts_click(cx)
+                            && ev.bounds.contains(&ev.event.position);
                         if v.external_drag_hover != inside {
                             v.external_drag_hover = inside;
                             cx.notify();

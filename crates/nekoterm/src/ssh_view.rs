@@ -618,6 +618,7 @@ pub enum SshEvent {
     PasteRequested {
         text: String,
         hidden: bool,
+        broadcast: bool,
     },
     /// Clean exit: close the pane (and its tab when it was the last).
     Close,
@@ -801,6 +802,26 @@ impl Drop for LiveConn {
     }
 }
 
+/// A confirmed terminal-drop upload queued on a Files-mode `SshView`, bound to the exact
+/// destination the user confirmed so a bookmark retarget can never upload to another host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSshDropUpload {
+    expected_dest: Destination,
+    target_dir: Option<String>,
+    paths: Vec<PathBuf>,
+}
+
+/// Remove queued uploads whose confirmed destination no longer matches `target`, returning how
+/// many entries were dropped.
+fn drop_mismatched_pending_uploads(
+    pending: &mut Vec<PendingSshDropUpload>,
+    target: &Destination,
+) -> usize {
+    let before = pending.len();
+    pending.retain(|u| u.expected_dest == *target);
+    before - pending.len()
+}
+
 pub struct SshView {
     /// The size of the pane this view sits in (set by the root whenever the layout changes). A
     /// session that starts or restarts begins with it, never with another pane's size.
@@ -858,7 +879,7 @@ pub struct SshView {
     /// the same destination and is dropped if the pane retargets to a different destination.
     files: Option<(Destination, Entity<crate::files::FilesView>)>,
     /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
-    pending_drop_uploads: Vec<(Option<String>, Vec<PathBuf>)>,
+    pending_drop_uploads: Vec<PendingSshDropUpload>,
     _files_sub: Option<Subscription>,
     /// Waits for the connection under the browser to be lost.
     _watch: Option<AbortOnDrop>,
@@ -1721,6 +1742,7 @@ impl SshView {
             quick_secret: None,
             files_mode: true,
             files: Some((dest, files_view)),
+            pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
             msg_tx: None,
@@ -2622,6 +2644,11 @@ impl SshView {
         self.files_mode
     }
 
+    /// Current canonical SSH connection destination (`user@host:port`).
+    pub fn current_destination(&self) -> Destination {
+        self.current_target()
+    }
+
     fn current_target(&self) -> Destination {
         let t = &self.start.opts.target;
         Destination::new(&t.host, t.port, &t.user)
@@ -2637,6 +2664,22 @@ impl SshView {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
 
+    /// True if any terminal-drop uploads are still queued on this view waiting for SFTP attach.
+    pub fn has_pending_drop_uploads(&self) -> bool {
+        !self.pending_drop_uploads.is_empty()
+    }
+
+    /// Close decision for this SSH view's SFTP file browser and any drop uploads still queued
+    /// while the SFTP connection is coming up.
+    pub fn close_decision(&self, cx: &App) -> crate::files::board::CloseDecision {
+        let base = self
+            .files
+            .as_ref()
+            .map(|(_, f)| f.read(cx).close_decision())
+            .unwrap_or(crate::files::board::CloseDecision::Close);
+        base.with_extra_queued(self.pending_drop_uploads.len())
+    }
+
     /// The latest unmodified working directory reported by the SSH terminal (untrusted OSC 7 / 9;9).
     pub fn terminal_reported_cwd(&self, cx: &App) -> Option<String> {
         self.term.as_ref()?.read(cx).reported_cwd()
@@ -2644,40 +2687,85 @@ impl SshView {
 
     /// Queue confirmed terminal-drop file upload(s) on this Files-mode view. Starts immediately if
     /// SFTP is already attached, or queues until `attach_files` runs.
+    ///
+    /// Refuses the upload (with a notice) if this view's target no longer matches `expected_dest`
+    /// or if the per-view queue cap is reached.
     pub fn queue_drop_upload(
         &mut self,
+        expected_dest: Destination,
         target_dir: Option<String>,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.files_mode || paths.is_empty() {
-            return;
+            return false;
         }
-        if let Some((_, f)) = &self.files {
+        if self.current_target() != expected_dest {
+            cx.emit(SshEvent::Notice(
+                "Upload cancelled: the connection target changed before upload started.".into(),
+            ));
+            return false;
+        }
+        if let Some((files_dest, f)) = &self.files {
+            if *files_dest != expected_dest {
+                cx.emit(SshEvent::Notice(
+                    "Upload cancelled: the connection target changed before upload started.".into(),
+                ));
+                return false;
+            }
             let remote = target_dir.map(nekoterm_core::ssh::sftp::RemotePath::from);
-            f.update(cx, |f, cx| f.queue_or_upload_paths(remote, paths, cx));
-            return;
+            return f.update(cx, |f, cx| f.queue_or_upload_paths(remote, paths, cx));
         }
         if matches!(self.state, State::Connecting | State::Authenticating) {
-            self.pending_drop_uploads.push((target_dir, paths));
-            return;
+            if self.pending_drop_uploads.len() >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+                cx.emit(SshEvent::Notice(
+                    "Too many uploads are already queued for this connection.".into(),
+                ));
+                return false;
+            }
+            self.pending_drop_uploads.push(PendingSshDropUpload {
+                expected_dest,
+                target_dir,
+                paths,
+            });
+            return true;
         }
         cx.emit(SshEvent::Notice(
             "The file transfer connection is down; nothing was uploaded.".into(),
         ));
+        false
     }
 
-    /// Queue confirmed terminal-drop upload(s) on a Files-mode view whose reconnect was just
-    /// requested (including an async bookmark reconnect).
+    /// Queue confirmed terminal-drop upload(s) on a Files-mode view whose reconnect is about to
+    /// be requested (including an async bookmark reconnect).
     pub fn queue_drop_upload_for_reconnect(
         &mut self,
+        expected_dest: Destination,
         target_dir: Option<String>,
         paths: Vec<PathBuf>,
-    ) {
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.files_mode || paths.is_empty() {
-            return;
+            return false;
         }
-        self.pending_drop_uploads.push((target_dir, paths));
+        if self.current_target() != expected_dest {
+            cx.emit(SshEvent::Notice(
+                "Upload cancelled: the connection target changed before upload started.".into(),
+            ));
+            return false;
+        }
+        if self.pending_drop_uploads.len() >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+            cx.emit(SshEvent::Notice(
+                "Too many uploads are already queued for this connection.".into(),
+            ));
+            return false;
+        }
+        self.pending_drop_uploads.push(PendingSshDropUpload {
+            expected_dest,
+            target_dir,
+            paths,
+        });
+        true
     }
 
     /// Drop any uploads waiting for this Files-mode view to connect, notifying the user once.
@@ -2754,15 +2842,24 @@ impl SshView {
         self.metrics_unsupported = false;
         self._metrics = None;
         let target = self.current_target();
+        let dropped_pending =
+            drop_mismatched_pending_uploads(&mut self.pending_drop_uploads, &target);
+        let mut dropped_files_pending = false;
         if let Some((files_dest, f)) = &self.files {
             if *files_dest != target {
                 // Target changed (e.g. "Edit and retry" or bookmark retarget): drop the old
                 // browser so its Slot and TransferQueue can never upload to or delete on the new host.
+                dropped_files_pending = f.read(cx).has_pending_uploads();
                 self.files = None;
                 self._files_sub = None;
             } else {
                 f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
             }
+        }
+        if dropped_pending > 0 || dropped_files_pending {
+            cx.emit(SshEvent::Notice(
+                "Queued upload was cancelled because the connection target changed.".into(),
+            ));
         }
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
@@ -3402,9 +3499,14 @@ impl SshView {
             ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
             ViewEvent::OpenLink(u) => cx.emit(SshEvent::OpenLink(u.clone())),
             ViewEvent::Bell => cx.emit(SshEvent::Bell),
-            ViewEvent::PasteRequested { text, hidden } => cx.emit(SshEvent::PasteRequested {
+            ViewEvent::PasteRequested {
+                text,
+                hidden,
+                broadcast,
+            } => cx.emit(SshEvent::PasteRequested {
                 text: text.clone(),
                 hidden: *hidden,
+                broadcast: *broadcast,
             }),
             ViewEvent::Notice(n) => {
                 crate::ui::display::push_notice(&mut this.notices, n);
@@ -3830,15 +3932,24 @@ impl SshView {
                 }
             }
         }
-        if let Some((_, f)) = &self.files {
+        if let Some((files_dest, f)) = &self.files {
+            let dest = files_dest.clone();
+            let dropped = drop_mismatched_pending_uploads(&mut self.pending_drop_uploads, &dest);
             let queued = std::mem::take(&mut self.pending_drop_uploads);
             f.update(cx, |f, cx| {
                 f.attach(sftp, cx);
-                for (target_dir, paths) in queued {
-                    let remote = target_dir.map(nekoterm_core::ssh::sftp::RemotePath::from);
-                    f.queue_or_upload_paths(remote, paths, cx);
+                for item in queued {
+                    let remote = item
+                        .target_dir
+                        .map(nekoterm_core::ssh::sftp::RemotePath::from);
+                    f.queue_or_upload_paths(remote, item.paths, cx);
                 }
             });
+            if dropped > 0 {
+                cx.emit(SshEvent::Notice(
+                    "Queued upload was cancelled because the connection target changed.".into(),
+                ));
+            }
         }
         if let Some(tx) = self.msg_tx.clone() {
             let c = conn.clone();
@@ -6867,5 +6978,110 @@ mod forward_end_tests {
             assert!(v.forwards_backend().is_none());
             assert_eq!(v.state, State::Ended(SessionEnd::Exited(1)));
         });
+    }
+
+    #[gpui::test]
+    fn files_drop_upload_rejects_mismatched_dest_and_cancel_clears_queue(cx: &mut TestAppContext) {
+        let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
+        let mut opts = ConnectOptions::default();
+        opts.target.host = "a.example".into();
+        opts.target.port = 22;
+        opts.target.user = "ops".into();
+        let start = SshStart {
+            label: "a.example".into(),
+            post_login: None,
+            bookmark_id: None,
+            opts,
+            x11: crate::x11::Plan::QUICK,
+            agent_forwarding: crate::agent_fwd::Plan::QUICK,
+            destination: None,
+            files: true,
+            private: false,
+            notices: Vec::new(),
+            pending_history: None,
+            typed_user: false,
+            degraded_secrets: false,
+            force_new_connection: false,
+            reuse_lease: None,
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let files_view = cx.new(|cx| FilesView::new("a.example".into(), queue, false, cx));
+            SshView::new_files_for_test(start, files_view, cx)
+        });
+        let dest_a = Destination::new("a.example", 22, "ops");
+        let dest_b = Destination::new("b.example", 22, "ops");
+
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                // Wrong destination is refused immediately.
+                assert!(!v.queue_drop_upload_for_reconnect(
+                    dest_b,
+                    Some("/tmp".into()),
+                    vec![PathBuf::from("/local/a.txt")],
+                    cx,
+                ));
+                assert!(!v.has_pending_drop_uploads());
+
+                // Matching destination queues and surfaces in close_decision.
+                assert!(v.queue_drop_upload_for_reconnect(
+                    dest_a,
+                    Some("/tmp".into()),
+                    vec![PathBuf::from("/local/a.txt")],
+                    cx,
+                ));
+                assert!(v.has_pending_drop_uploads());
+                assert!(matches!(
+                    v.close_decision(cx),
+                    crate::files::board::CloseDecision::Ask { queued: 1, .. }
+                ));
+
+                // Cancelling clears pending_drop_uploads and restores CloseDecision::Close.
+                v.cancel_pending_drop_uploads(cx);
+                assert!(!v.has_pending_drop_uploads());
+                assert_eq!(
+                    v.close_decision(cx),
+                    crate::files::board::CloseDecision::Close
+                );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod drop_upload_queue_tests {
+    use super::*;
+
+    #[test]
+    fn drop_mismatched_pending_uploads_filters_retargeted_destinations() {
+        let dest_a = Destination::new("alpha.example", 22, "alice");
+        let dest_b = Destination::new("beta.example", 22, "alice");
+        let dest_a_port = Destination::new("alpha.example", 2222, "alice");
+        let mut pending = vec![
+            PendingSshDropUpload {
+                expected_dest: dest_a.clone(),
+                target_dir: Some("/srv".into()),
+                paths: vec![PathBuf::from("/local/one.txt")],
+            },
+            PendingSshDropUpload {
+                expected_dest: dest_b.clone(),
+                target_dir: None,
+                paths: vec![PathBuf::from("/local/two.txt")],
+            },
+            PendingSshDropUpload {
+                expected_dest: dest_a_port,
+                target_dir: Some("/tmp".into()),
+                paths: vec![PathBuf::from("/local/three.txt")],
+            },
+        ];
+
+        let dropped = drop_mismatched_pending_uploads(&mut pending, &dest_a);
+        assert_eq!(dropped, 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].expected_dest, dest_a);
+
+        // Retargeting to another host drops the remaining entry too.
+        let dropped2 = drop_mismatched_pending_uploads(&mut pending, &dest_b);
+        assert_eq!(dropped2, 1);
+        assert!(pending.is_empty());
     }
 }
