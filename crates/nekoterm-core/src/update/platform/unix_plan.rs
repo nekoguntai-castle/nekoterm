@@ -48,6 +48,24 @@ if touch "$log" 2>/dev/null; then
 fi
 printf '\n=== NekoTerm macOS update started pid=%s ===\n' "$pid"
 
+mnt=""
+new_app=""
+old_app=""
+moved_old=0
+cleanup() {
+  if [ "$moved_old" -eq 1 ] && [ ! -e "$app" ] && [ -e "$old_app" ]; then
+    mv "$old_app" "$app" || true
+  fi
+  if [ -n "$mnt" ]; then
+    hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+    rmdir "$mnt" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$new_app" ]; then
+    rm -rf "$new_app" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   if [ "$i" -ge 120 ]; then
@@ -64,12 +82,6 @@ parent=$(dirname "$app")
 base=$(basename "$app")
 new_app="${parent}/.${base}.new.${$}"
 old_app="${parent}/.${base}.old.${$}"
-cleanup() {
-  hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
-  rmdir "$mnt" >/dev/null 2>&1 || true
-  rm -rf "$new_app" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT HUP INT TERM
 
 if ! hdiutil attach -nobrowse -readonly -noverify -noautoopen -mountpoint "$mnt" "$dmg"; then
   echo "hdiutil attach failed"
@@ -87,26 +99,31 @@ if [ ! -f "$src_bin" ] || [ -L "$src_bin" ] || [ ! -x "$src_bin" ]; then
   exit 1
 fi
 
-rm -rf "$new_app"
+rm -rf "$new_app" || exit 1
 if ! ditto "$src_app" "$new_app"; then
   echo "ditto staging failed"
   exit 1
 fi
 
-rm -rf "$old_app"
+rm -rf "$old_app" || exit 1
 if ! mv "$app" "$old_app"; then
   echo "failed to move existing app aside"
   exit 1
 fi
+moved_old=1
 if ! mv "$new_app" "$app"; then
   echo "failed to move new app into place; rolling back"
-  mv "$old_app" "$app" || true
+  if mv "$old_app" "$app"; then
+    moved_old=0
+  fi
   exit 1
 fi
+moved_old=0
 
 rm -rf "$old_app" || true
 hdiutil detach "$mnt" -quiet || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
 rmdir "$mnt" >/dev/null 2>&1 || true
+mnt=""
 rm -f "$dmg" || true
 echo "relaunching $app"
 open -n "$app"
@@ -138,6 +155,54 @@ if touch "$log" 2>/dev/null; then
 fi
 printf '\n=== NekoTerm Linux update started pid=%s ===\n' "$pid"
 
+cur_bin="${install_dir}/nekoterm"
+old_bin="${install_dir}/nekoterm.old.${pid}"
+new_bin="${staged}/nekoterm"
+cur_manifest="${install_dir}/install-manifest.txt"
+old_manifest="${install_dir}/install-manifest.txt.old.${pid}"
+new_manifest="${staged}/install-manifest.txt"
+cur_readme="${install_dir}/README.txt"
+old_readme="${install_dir}/README.txt.old.${pid}"
+new_readme="${staged}/README.txt"
+cur_assets="${install_dir}/assets"
+old_assets="${install_dir}/.assets.old.${pid}"
+new_assets="${staged}/assets"
+cur_licenses="${install_dir}/licenses"
+old_licenses="${install_dir}/.licenses.old.${pid}"
+new_licenses="${staged}/licenses"
+
+need_rollback=0
+
+rollback() {
+  echo "update failed; rolling back"
+  if [ -e "$old_bin" ]; then
+    mv -f "$old_bin" "$cur_bin" || true
+  fi
+  if [ -e "$old_manifest" ]; then
+    mv -f "$old_manifest" "$cur_manifest" || true
+  fi
+  if [ -e "$old_readme" ]; then
+    mv -f "$old_readme" "$cur_readme" || true
+  fi
+  if [ -e "$old_assets" ]; then
+    rm -rf "$cur_assets" 2>/dev/null || true
+    mv -f "$old_assets" "$cur_assets" || true
+  fi
+  if [ -e "$old_licenses" ]; then
+    rm -rf "$cur_licenses" 2>/dev/null || true
+    mv -f "$old_licenses" "$cur_licenses" || true
+  fi
+  need_rollback=0
+}
+
+cleanup() {
+  if [ "$need_rollback" -eq 1 ]; then
+    rollback
+  fi
+  rm -rf "$staged" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT HUP INT TERM
+
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   if [ "$i" -ge 120 ]; then
@@ -148,91 +213,48 @@ while kill -0 "$pid" 2>/dev/null; do
   sleep 0.5
 done
 
-cur_bin="${install_dir}/nekoterm"
-old_bin="${install_dir}/nekoterm.old.${pid}"
-new_bin="${staged}/nekoterm"
-cur_manifest="${install_dir}/install-manifest.txt"
-old_manifest="${install_dir}/install-manifest.txt.old.${pid}"
-new_manifest="${staged}/install-manifest.txt"
-
-cleanup() {
-  rm -rf "$staged" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT HUP INT TERM
-
 if [ ! -f "$new_bin" ] || [ ! -f "$new_manifest" ]; then
   echo "staged update is incomplete"
   exit 1
 fi
 
-rollback() {
-  echo "update failed; rolling back"
-  if [ -e "$old_bin" ]; then
-    mv -f "$old_bin" "$cur_bin" || true
-  fi
-  if [ -e "$old_manifest" ]; then
-    mv -f "$old_manifest" "$cur_manifest" || true
-  fi
-}
+rm -f "$old_bin" "$old_manifest" "$old_readme" || exit 1
+rm -rf "$old_assets" || exit 1
+rm -rf "$old_licenses" || exit 1
 
-rm -f "$old_bin" "$old_manifest"
+need_rollback=1
 if [ -e "$cur_bin" ]; then
-  if ! mv "$cur_bin" "$old_bin"; then
-    echo "failed to back up current binary"
-    exit 1
-  fi
+  mv "$cur_bin" "$old_bin" || { rollback; exit 1; }
 fi
 if [ -e "$cur_manifest" ]; then
-  if ! mv "$cur_manifest" "$old_manifest"; then
-    echo "failed to back up current manifest"
-    rollback
-    exit 1
-  fi
+  mv "$cur_manifest" "$old_manifest" || { rollback; exit 1; }
+fi
+if [ -f "$new_readme" ] && [ -e "$cur_readme" ]; then
+  mv "$cur_readme" "$old_readme" || { rollback; exit 1; }
+fi
+if [ -d "$new_assets" ] && [ -e "$cur_assets" ]; then
+  mv "$cur_assets" "$old_assets" || { rollback; exit 1; }
+fi
+if [ -d "$new_licenses" ] && [ -e "$cur_licenses" ]; then
+  mv "$cur_licenses" "$old_licenses" || { rollback; exit 1; }
 fi
 
-if ! mv "$new_bin" "$cur_bin"; then
-  echo "failed to install new binary"
-  rollback
-  exit 1
+mv "$new_bin" "$cur_bin" || { rollback; exit 1; }
+mv "$new_manifest" "$cur_manifest" || { rollback; exit 1; }
+if [ -f "$new_readme" ]; then
+  mv "$new_readme" "$cur_readme" || { rollback; exit 1; }
 fi
-if ! mv "$new_manifest" "$cur_manifest"; then
-  echo "failed to install new manifest"
-  rollback
-  exit 1
+if [ -d "$new_assets" ]; then
+  mv "$new_assets" "$cur_assets" || { rollback; exit 1; }
 fi
-
-if [ -f "${staged}/README.txt" ]; then
-  mv -f "${staged}/README.txt" "${install_dir}/README.txt" || {
-    echo "failed to update README.txt"
-    rollback
-    exit 1
-  }
+if [ -d "$new_licenses" ]; then
+  mv "$new_licenses" "$cur_licenses" || { rollback; exit 1; }
 fi
 
-for sub in assets licenses; do
-  if [ -d "${staged}/${sub}" ]; then
-    old_sub="${install_dir}/.${sub}.old.${pid}"
-    rm -rf "$old_sub"
-    if [ -e "${install_dir}/${sub}" ]; then
-      mv "${install_dir}/${sub}" "$old_sub" || {
-        echo "failed to move old ${sub}"
-        rollback
-        exit 1
-      }
-    fi
-    if ! mv "${staged}/${sub}" "${install_dir}/${sub}"; then
-      echo "failed to install new ${sub}"
-      if [ -e "$old_sub" ]; then
-        mv "$old_sub" "${install_dir}/${sub}" || true
-      fi
-      rollback
-      exit 1
-    fi
-    rm -rf "$old_sub" || true
-  fi
-done
+need_rollback=0
 
-rm -f "$old_bin" "$old_manifest" || true
+rm -f "$old_bin" "$old_manifest" "$old_readme" || true
+rm -rf "$old_assets" "$old_licenses" || true
 rm -rf "$staged" || true
 rm -f "$tarball" || true
 
@@ -241,6 +263,7 @@ nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
 "#;
 
 /// Clean POSIX absolute path check that works identically in Windows and Unix unit tests.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn is_posix_clean_abs(p: &Path) -> bool {
     let bytes = p.as_os_str().as_encoded_bytes();
     if !bytes.starts_with(b"/") || bytes.starts_with(b"//") || bytes.contains(&0) {
@@ -260,6 +283,7 @@ fn is_posix_clean_abs(p: &Path) -> bool {
     has_normal
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn posix_normal_components(p: &Path) -> Option<Vec<&str>> {
     if !is_posix_clean_abs(p) {
         return None;
@@ -413,529 +437,555 @@ pub(crate) fn linux_updater_args(
 
 // ------------------------------------------------------------------ bounded Linux .tar.gz reader
 
-const MAX_TAR_ENTRIES: usize = 512;
-const MAX_TAR_COMPONENTS: usize = 16;
-const MAX_PAX_BYTES: u64 = 16 * 1024;
-const MAX_GNU_LONGNAME_BYTES: u64 = 4096;
-
-struct BoundedReader<R> {
-    inner: R,
-    read: u64,
-    limit: u64,
-}
-
-impl<R: Read> BoundedReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self {
-            inner,
-            read: 0,
-            limit,
-        }
-    }
-}
-
-impl<R: Read> Read for BoundedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.limit.saturating_sub(self.read);
-        let max_read = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        if max_read == 0 && !buf.is_empty() {
-            // Probe 1 byte to distinguish exact limit from overflow.
-            let mut probe = [0u8; 1];
-            let n = self.inner.read(&mut probe)?;
-            if n > 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "update archive exceeds decompressed size limit",
-                ));
-            }
-            return Ok(0);
-        }
-        let n = self.inner.read(&mut buf[..max_read])?;
-        self.read += n as u64;
-        Ok(n)
-    }
-}
-
-/// Removes `staged_dir` on drop unless disarmed.
-struct StagedCleanup<'a> {
-    dir: &'a Path,
-    active: bool,
-}
-
-impl Drop for StagedCleanup<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = remove_path_no_follow(self.dir);
-        }
-    }
-}
-
-fn remove_path_no_follow(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn invalid_data(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    let mut got = 0;
-    while got < buf.len() {
-        match r.read(&mut buf[got..]) {
-            Ok(0) => {
-                if got == 0 {
-                    return Ok(false);
-                }
-                return Err(invalid_data("truncated tar header"));
-            }
-            Ok(n) => got += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
-fn parse_octal(field: &[u8]) -> io::Result<u64> {
-    let s = std::str::from_utf8(field)
-        .map_err(|_| invalid_data("non-UTF-8 octal field in tar header"))?;
-    let trimmed = s.trim_matches(|c: char| c == '\0' || c == ' ');
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(trimmed, 8).map_err(|_| invalid_data("invalid octal field in tar header"))
-}
-
-fn parse_tar_size(field: &[u8]) -> io::Result<u64> {
-    if field.first() == Some(&0x80) {
-        let mut val = 0u64;
-        for &b in &field[1..] {
-            val = val
-                .checked_shl(8)
-                .ok_or_else(|| invalid_data("tar entry size overflow"))?
-                | u64::from(b);
-        }
-        return Ok(val);
-    }
-    if field.first().is_some_and(|&b| b & 0x80 != 0) {
-        return Err(invalid_data("unsupported tar entry size encoding"));
-    }
-    parse_octal(field)
-}
-
-fn verify_tar_checksum(hdr: &[u8; 512]) -> io::Result<()> {
-    let expected = parse_octal(&hdr[148..156])?;
-    let mut sum = 0u64;
-    for (i, &b) in hdr.iter().enumerate() {
-        let v = if (148..156).contains(&i) { b' ' } else { b };
-        sum += u64::from(v);
-    }
-    if sum != expected {
-        return Err(invalid_data("invalid tar header checksum"));
-    }
-    Ok(())
-}
-
-fn cstr_field(bytes: &[u8]) -> io::Result<&str> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).map_err(|_| invalid_data("non-UTF-8 path in tar header"))
-}
-
-fn header_path(hdr: &[u8; 512]) -> io::Result<String> {
-    let name = cstr_field(&hdr[0..100])?;
-    if &hdr[257..263] == b"ustar\0" {
-        let prefix = cstr_field(&hdr[345..500])?;
-        if !prefix.is_empty() {
-            return Ok(format!("{prefix}/{name}"));
-        }
-    }
-    Ok(name.to_string())
-}
-
-fn read_padded_bytes<R: Read>(r: &mut R, size: u64, max: u64) -> io::Result<Vec<u8>> {
-    if size > max {
-        return Err(invalid_data("metadata entry in tar archive is too large"));
-    }
-    let len = usize::try_from(size).map_err(|_| invalid_data("tar metadata size overflow"))?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    let pad = usize::try_from((512 - (size % 512)) % 512).unwrap_or(0);
-    if pad > 0 {
-        let mut discard = [0u8; 512];
-        r.read_exact(&mut discard[..pad])?;
-    }
-    Ok(buf)
-}
-
-fn parse_pax_records(
-    data: &[u8],
-    allow_overrides: bool,
-    pax_path: &mut Option<String>,
-    pax_size: &mut Option<u64>,
-) -> io::Result<()> {
-    let mut off = 0usize;
-    while off < data.len() {
-        let rest = &data[off..];
-        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
-            return Err(invalid_data("malformed PAX header record"));
-        };
-        let len_str = std::str::from_utf8(&rest[..sp])
-            .map_err(|_| invalid_data("non-UTF-8 PAX record length"))?;
-        let rec_len: usize = len_str
-            .parse()
-            .map_err(|_| invalid_data("invalid PAX record length"))?;
-        if rec_len < sp + 3 || off + rec_len > data.len() {
-            return Err(invalid_data("invalid PAX record bounds"));
-        }
-        let rec = &data[off..off + rec_len];
-        if rec.last() != Some(&b'\n') {
-            return Err(invalid_data("PAX record missing newline"));
-        }
-        let kv = &rec[sp + 1..rec.len() - 1];
-        let Some(eq) = kv.iter().position(|&b| b == b'=') else {
-            return Err(invalid_data("PAX record missing '='"));
-        };
-        let key = std::str::from_utf8(&kv[..eq]).map_err(|_| invalid_data("non-UTF-8 PAX key"))?;
-        let val =
-            std::str::from_utf8(&kv[eq + 1..]).map_err(|_| invalid_data("non-UTF-8 PAX value"))?;
-        if val.contains('\0') {
-            return Err(invalid_data("NUL byte in PAX value"));
-        }
-        match key {
-            "linkpath" => return Err(invalid_data("links are not permitted in update archive")),
-            "path" => {
-                if !allow_overrides {
-                    return Err(invalid_data("global PAX header may not set path"));
-                }
-                *pax_path = Some(val.to_string());
-            }
-            "size" => {
-                if !allow_overrides {
-                    return Err(invalid_data("global PAX header may not set size"));
-                }
-                let sz = val
-                    .parse::<u64>()
-                    .map_err(|_| invalid_data("invalid PAX size"))?;
-                *pax_size = Some(sz);
-            }
-            _ => {}
-        }
-        off += rec_len;
-    }
-    Ok(())
-}
-
-fn is_valid_linux_pkg_dir_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name.starts_with("nekoterm-")
-        && name.contains("-linux-")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-fn parse_tar_entry_path(raw: &str, is_dir: bool) -> io::Result<(String, Vec<String>)> {
-    if raw.contains('\0') || raw.contains('\\') || raw.chars().any(char::is_control) {
-        return Err(invalid_data("unsafe characters in tar entry path"));
-    }
-    if raw.starts_with('/') {
-        return Err(invalid_data("absolute path in tar archive is forbidden"));
-    }
-    if !is_dir && raw.ends_with('/') {
-        return Err(invalid_data("regular tar entry path ends with '/'"));
-    }
-    let stripped = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
-    if stripped.is_empty() {
-        return Err(invalid_data("empty path in tar archive"));
-    }
-    let parts: Vec<&str> = stripped.split('/').collect();
-    if parts.len() > MAX_TAR_COMPONENTS {
-        return Err(invalid_data("tar entry path is nested too deeply"));
-    }
-    for comp in &parts {
-        if comp.is_empty() || *comp == "." || *comp == ".." {
-            return Err(invalid_data(
-                "path traversal or empty component in tar archive",
-            ));
-        }
-    }
-    let top = parts[0];
-    if !is_valid_linux_pkg_dir_name(top) {
-        return Err(invalid_data(
-            "unexpected top-level directory name in Linux update archive",
-        ));
-    }
-    let rest: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
-    if !is_dir && rest.is_empty() {
-        return Err(invalid_data("top-level entry must be a directory"));
-    }
-    Ok((top.to_string(), rest))
-}
-
-fn ensure_real_dirs(root: &Path, dirs: &[String]) -> io::Result<PathBuf> {
-    let mut cur = root.to_path_buf();
-    for seg in dirs {
-        cur.push(seg);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(invalid_data(
-                    "existing non-directory conflicts with tar directory path",
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(cur)
-}
-
-/// Extract and validate a verified Linux update `.tar.gz` into `staged_dir` (e.g.
-/// `<install_dir>/.nekoterm-update-<pid>`).
-///
-/// Enforces:
-/// - `tarball_path` is a regular file (not symlink) within `MAX_DOWNLOAD_BYTES`.
-/// - Bounded decompression (`MAX_DOWNLOAD_BYTES`), no symlinks/hardlinks/devices/FIFOs, no
-///   absolute or `..` traversal paths, single `nekoterm-<version>-linux-<arch>/` root directory.
-/// - Sets `0755` on `nekoterm` and `0644` on all other regular files.
-/// - Verifies `nekoterm` starts with ELF magic `\x7fELF` and `install-manifest.txt` starts with
-///   `NekoTerm-linux-install-manifest 1`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn extract_linux_update_tarball(
-    tarball_path: &Path,
-    staged_dir: &Path,
-) -> io::Result<()> {
-    let tmeta = std::fs::symlink_metadata(tarball_path)?;
-    if !tmeta.file_type().is_file() {
-        return Err(invalid_data("update archive is not a regular file"));
+mod tar_extract {
+    use super::*;
+
+    const MAX_TAR_ENTRIES: usize = 512;
+    const MAX_TAR_COMPONENTS: usize = 16;
+    const MAX_PAX_BYTES: u64 = 16 * 1024;
+    const MAX_GNU_LONGNAME_BYTES: u64 = 4096;
+
+    pub(super) struct BoundedReader<R> {
+        inner: R,
+        read: u64,
+        limit: u64,
     }
-    if tmeta.len() == 0 || tmeta.len() > MAX_DOWNLOAD_BYTES {
-        return Err(invalid_data("update archive size is out of bounds"));
-    }
 
-    remove_path_no_follow(staged_dir)?;
-    std::fs::create_dir(staged_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staged_dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let mut guard = StagedCleanup {
-        dir: staged_dir,
-        active: true,
-    };
-
-    let file = File::open(tarball_path)?;
-    let gz = GzDecoder::new(BufReader::new(file));
-    let mut stream = BoundedReader::new(gz, MAX_DOWNLOAD_BYTES);
-
-    let mut expected_top_dir: Option<String> = None;
-    let mut seen_files: HashSet<String> = HashSet::new();
-    let mut entries = 0usize;
-    let mut total_extracted = 0u64;
-    let mut pax_path: Option<String> = None;
-    let mut pax_size: Option<u64> = None;
-    let mut gnu_longname: Option<String> = None;
-    let mut copy_buf = vec![0u8; 64 * 1024];
-
-    let mut hdr = [0u8; 512];
-    loop {
-        if !read_exact_or_eof(&mut stream, &mut hdr)? {
-            break;
-        }
-        if hdr.iter().all(|&b| b == 0) {
-            if pax_path.is_some() || pax_size.is_some() || gnu_longname.is_some() {
-                return Err(invalid_data(
-                    "dangling extended header before end of archive",
-                ));
+    impl<R: Read> BoundedReader<R> {
+        pub(super) fn new(inner: R, limit: u64) -> Self {
+            Self {
+                inner,
+                read: 0,
+                limit,
             }
-            // Drain any remaining zero padding blocks; reject non-zero trailing garbage.
-            while read_exact_or_eof(&mut stream, &mut hdr)? {
-                if !hdr.iter().all(|&b| b == 0) {
-                    return Err(invalid_data(
-                        "unexpected non-zero block after end of archive",
+        }
+    }
+
+    impl<R: Read> Read for BoundedReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.limit.saturating_sub(self.read);
+            let max_read = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            if max_read == 0 && !buf.is_empty() {
+                // Probe 1 byte to distinguish exact limit from overflow.
+                let mut probe = [0u8; 1];
+                let n = self.inner.read(&mut probe)?;
+                if n > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "update archive exceeds decompressed size limit",
                     ));
                 }
+                return Ok(0);
             }
-            break;
+            let n = self.inner.read(&mut buf[..max_read])?;
+            self.read += n as u64;
+            Ok(n)
         }
-        verify_tar_checksum(&hdr)?;
-        let raw_size = parse_tar_size(&hdr[124..136])?;
-        let typeflag = hdr[156];
+    }
 
-        match typeflag {
-            b'x' => {
-                let data = read_padded_bytes(&mut stream, raw_size, MAX_PAX_BYTES)?;
-                parse_pax_records(&data, true, &mut pax_path, &mut pax_size)?;
-                continue;
+    /// Removes `staged_dir` on drop unless disarmed.
+    struct StagedCleanup<'a> {
+        dir: &'a Path,
+        active: bool,
+    }
+
+    impl Drop for StagedCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = remove_path_no_follow(self.dir);
             }
-            b'g' => {
-                let data = read_padded_bytes(&mut stream, raw_size, MAX_PAX_BYTES)?;
-                let mut unused_p = None;
-                let mut unused_s = None;
-                parse_pax_records(&data, false, &mut unused_p, &mut unused_s)?;
-                continue;
+        }
+    }
+
+    fn remove_path_no_follow(path: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn invalid_data(msg: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
+
+    fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+        let mut got = 0;
+        while got < buf.len() {
+            match r.read(&mut buf[got..]) {
+                Ok(0) => {
+                    if got == 0 {
+                        return Ok(false);
+                    }
+                    return Err(invalid_data("truncated tar header"));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            b'L' => {
-                let data = read_padded_bytes(&mut stream, raw_size, MAX_GNU_LONGNAME_BYTES)?;
-                let trimmed = match data.iter().position(|&b| b == 0) {
-                    Some(pos) => &data[..pos],
-                    None => &data[..],
-                };
-                let s = std::str::from_utf8(trimmed)
-                    .map_err(|_| invalid_data("non-UTF-8 GNU longname in tar archive"))?;
-                gnu_longname = Some(s.to_string());
-                continue;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn parse_octal(field: &[u8]) -> io::Result<u64> {
+        let s = std::str::from_utf8(field)
+            .map_err(|_| invalid_data("non-UTF-8 octal field in tar header"))?;
+        let trimmed = s.trim_matches(|c: char| c == '\0' || c == ' ');
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        if !trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(invalid_data("invalid octal field in tar header"));
+        }
+        u64::from_str_radix(trimmed, 8)
+            .map_err(|_| invalid_data("invalid octal field in tar header"))
+    }
+
+    pub(super) fn parse_tar_size(field: &[u8]) -> io::Result<u64> {
+        if field.first() == Some(&0x80) {
+            let mut val = 0u64;
+            for &b in &field[1..] {
+                val = val
+                    .checked_mul(256)
+                    .and_then(|v| v.checked_add(u64::from(b)))
+                    .ok_or_else(|| invalid_data("tar entry size overflow"))?;
             }
-            b'0' | b'\0' | b'5' => {}
-            _ => {
+            return Ok(val);
+        }
+        if field.first().is_some_and(|&b| b & 0x80 != 0) {
+            return Err(invalid_data("unsupported tar entry size encoding"));
+        }
+        parse_octal(field)
+    }
+
+    fn verify_tar_checksum(hdr: &[u8; 512]) -> io::Result<()> {
+        let expected = parse_octal(&hdr[148..156])?;
+        let mut sum = 0u64;
+        for (i, &b) in hdr.iter().enumerate() {
+            let v = if (148..156).contains(&i) { b' ' } else { b };
+            sum += u64::from(v);
+        }
+        if sum != expected {
+            return Err(invalid_data("invalid tar header checksum"));
+        }
+        Ok(())
+    }
+
+    fn cstr_field(bytes: &[u8]) -> io::Result<&str> {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        std::str::from_utf8(&bytes[..end]).map_err(|_| invalid_data("non-UTF-8 path in tar header"))
+    }
+
+    fn header_path(hdr: &[u8; 512]) -> io::Result<String> {
+        let name = cstr_field(&hdr[0..100])?;
+        if &hdr[257..263] == b"ustar\0" {
+            let prefix = cstr_field(&hdr[345..500])?;
+            if !prefix.is_empty() {
+                return Ok(format!("{prefix}/{name}"));
+            }
+        }
+        Ok(name.to_string())
+    }
+
+    fn read_padded_bytes<R: Read>(r: &mut R, size: u64, max: u64) -> io::Result<Vec<u8>> {
+        if size > max {
+            return Err(invalid_data("metadata entry in tar archive is too large"));
+        }
+        let len = usize::try_from(size).map_err(|_| invalid_data("tar metadata size overflow"))?;
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+        let pad = usize::try_from((512 - (size % 512)) % 512).unwrap_or(0);
+        if pad > 0 {
+            let mut discard = [0u8; 512];
+            r.read_exact(&mut discard[..pad])?;
+        }
+        Ok(buf)
+    }
+
+    fn parse_pax_records(
+        data: &[u8],
+        allow_overrides: bool,
+        pax_path: &mut Option<String>,
+        pax_size: &mut Option<u64>,
+    ) -> io::Result<()> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let rest = &data[off..];
+            let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+                return Err(invalid_data("malformed PAX header record"));
+            };
+            let len_str = std::str::from_utf8(&rest[..sp])
+                .map_err(|_| invalid_data("non-UTF-8 PAX record length"))?;
+            let rec_len: usize = len_str
+                .parse()
+                .map_err(|_| invalid_data("invalid PAX record length"))?;
+            if rec_len < sp + 3 || off + rec_len > data.len() {
+                return Err(invalid_data("invalid PAX record bounds"));
+            }
+            let rec = &data[off..off + rec_len];
+            if rec.last() != Some(&b'\n') {
+                return Err(invalid_data("PAX record missing newline"));
+            }
+            let kv = &rec[sp + 1..rec.len() - 1];
+            let Some(eq) = kv.iter().position(|&b| b == b'=') else {
+                return Err(invalid_data("PAX record missing '='"));
+            };
+            let key =
+                std::str::from_utf8(&kv[..eq]).map_err(|_| invalid_data("non-UTF-8 PAX key"))?;
+            let val = std::str::from_utf8(&kv[eq + 1..])
+                .map_err(|_| invalid_data("non-UTF-8 PAX value"))?;
+            if val.contains('\0') {
+                return Err(invalid_data("NUL byte in PAX value"));
+            }
+            match key {
+                "linkpath" => {
+                    return Err(invalid_data("links are not permitted in update archive"));
+                }
+                "path" => {
+                    if !allow_overrides {
+                        return Err(invalid_data("global PAX header may not set path"));
+                    }
+                    *pax_path = Some(val.to_string());
+                }
+                "size" => {
+                    if !allow_overrides {
+                        return Err(invalid_data("global PAX header may not set size"));
+                    }
+                    let sz = val
+                        .parse::<u64>()
+                        .map_err(|_| invalid_data("invalid PAX size"))?;
+                    *pax_size = Some(sz);
+                }
+                _ => {}
+            }
+            off += rec_len;
+        }
+        Ok(())
+    }
+
+    fn is_valid_linux_pkg_dir_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name.starts_with("nekoterm-")
+            && name.contains("-linux-")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }
+
+    fn parse_tar_entry_path(raw: &str, is_dir: bool) -> io::Result<(String, Vec<String>)> {
+        if raw.contains('\0') || raw.contains('\\') || raw.chars().any(char::is_control) {
+            return Err(invalid_data("unsafe characters in tar entry path"));
+        }
+        if raw.starts_with('/') {
+            return Err(invalid_data("absolute path in tar archive is forbidden"));
+        }
+        if !is_dir && raw.ends_with('/') {
+            return Err(invalid_data("regular tar entry path ends with '/'"));
+        }
+        let stripped = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
+        if stripped.is_empty() {
+            return Err(invalid_data("empty path in tar archive"));
+        }
+        let parts: Vec<&str> = stripped.split('/').collect();
+        if parts.len() > MAX_TAR_COMPONENTS {
+            return Err(invalid_data("tar entry path is nested too deeply"));
+        }
+        for comp in &parts {
+            if comp.is_empty() || *comp == "." || *comp == ".." {
                 return Err(invalid_data(
-                    "unsupported or unsafe entry type in update archive",
+                    "path traversal or empty component in tar archive",
                 ));
             }
         }
-
-        entries += 1;
-        if entries > MAX_TAR_ENTRIES {
-            return Err(invalid_data("too many entries in update archive"));
-        }
-
-        let is_dir = typeflag == b'5';
-        let raw_path = match (pax_path.take(), gnu_longname.take()) {
-            (Some(p), _) => p,
-            (None, Some(p)) => p,
-            (None, None) => header_path(&hdr)?,
-        };
-        let entry_size = pax_size.take().unwrap_or(raw_size);
-        if is_dir && entry_size != 0 {
+        let top = parts[0];
+        if !is_valid_linux_pkg_dir_name(top) {
             return Err(invalid_data(
-                "directory entry in tar archive has non-zero size",
+                "unexpected top-level directory name in Linux update archive",
             ));
         }
-        total_extracted = total_extracted
-            .checked_add(entry_size)
-            .ok_or_else(|| invalid_data("tar archive extracted size overflow"))?;
-        if total_extracted > MAX_DOWNLOAD_BYTES {
-            return Err(invalid_data("update archive extracted bytes exceed limit"));
+        let rest: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+        if !is_dir && rest.is_empty() {
+            return Err(invalid_data("top-level entry must be a directory"));
         }
+        Ok((top.to_string(), rest))
+    }
 
-        let (top_dir, rel_parts) = parse_tar_entry_path(&raw_path, is_dir)?;
-        match &expected_top_dir {
-            Some(existing) if *existing != top_dir => {
-                return Err(invalid_data(
-                    "update archive contains multiple top-level directories",
-                ));
-            }
-            None => expected_top_dir = Some(top_dir),
-            Some(_) => {}
-        }
-
-        if is_dir {
-            if !rel_parts.is_empty() {
-                let _ = ensure_real_dirs(staged_dir, &rel_parts)?;
-            }
-            continue;
-        }
-
-        let rel_key = rel_parts.join("/");
-        if !seen_files.insert(rel_key.clone()) {
-            return Err(invalid_data("duplicate file entry in update archive"));
-        }
-
-        let parent_dir = ensure_real_dirs(staged_dir, &rel_parts[..rel_parts.len() - 1])?;
-        let dest = parent_dir.join(&rel_parts[rel_parts.len() - 1]);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+    fn create_dir_mode(path: &Path, _mode: u32) -> io::Result<()> {
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mode = if rel_key == "nekoterm" { 0o755 } else { 0o644 };
-            opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut out = opts.open(&dest)?;
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = builder;
+            b.mode(_mode);
+            b
+        };
+        builder.create(path)
+    }
 
-        let mut remaining = entry_size;
+    fn ensure_real_dirs(root: &Path, dirs: &[String]) -> io::Result<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for seg in dirs {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(invalid_data(
+                        "existing non-directory conflicts with tar directory path",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    create_dir_mode(&cur, 0o755)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cur)
+    }
+
+    pub(super) fn copy_exact_streaming<R: Read, W: Write>(
+        stream: &mut R,
+        out: &mut W,
+        mut remaining: u64,
+        copy_buf: &mut [u8],
+    ) -> io::Result<()> {
         while remaining > 0 {
             let want = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
                 .min(copy_buf.len());
-            let n = stream.read(&mut copy_buf[..want])?;
-            if n == 0 {
-                return Err(invalid_data("truncated file data in update archive"));
-            }
+            let n = match stream.read(&mut copy_buf[..want]) {
+                Ok(0) => return Err(invalid_data("truncated file data in update archive")),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             out.write_all(&copy_buf[..n])?;
             remaining -= n as u64;
         }
-        out.flush()?;
-        drop(out);
+        Ok(())
+    }
 
-        let pad = usize::try_from((512 - (entry_size % 512)) % 512).unwrap_or(0);
-        if pad > 0 {
-            let mut discard = [0u8; 512];
-            stream
-                .read_exact(&mut discard[..pad])
-                .map_err(|_| invalid_data("truncated tar block padding"))?;
+    /// Extract and validate a verified Linux update `.tar.gz` into `staged_dir` (e.g.
+    /// `<install_dir>/.nekoterm-update-<pid>`).
+    ///
+    /// Enforces:
+    /// - `tarball_path` is a regular file (not symlink) within `MAX_DOWNLOAD_BYTES`.
+    /// - Bounded decompression (`MAX_DOWNLOAD_BYTES`), no symlinks/hardlinks/devices/FIFOs, no
+    ///   absolute or `..` traversal paths, single `nekoterm-<version>-linux-<arch>/` root directory.
+    /// - Sets `0755` on `nekoterm` and `0644` on all other regular files.
+    /// - Verifies `nekoterm` starts with ELF magic `\x7fELF` and `install-manifest.txt` starts with
+    ///   `NekoTerm-linux-install-manifest 1`.
+    pub(crate) fn extract_linux_update_tarball(
+        tarball_path: &Path,
+        staged_dir: &Path,
+    ) -> io::Result<()> {
+        let tmeta = std::fs::symlink_metadata(tarball_path)?;
+        if !tmeta.file_type().is_file() {
+            return Err(invalid_data("update archive is not a regular file"));
         }
-    }
+        if tmeta.len() == 0 || tmeta.len() > MAX_DOWNLOAD_BYTES {
+            return Err(invalid_data("update archive size is out of bounds"));
+        }
 
-    if pax_path.is_some() || pax_size.is_some() || gnu_longname.is_some() {
-        return Err(invalid_data("dangling extended header at end of archive"));
-    }
+        remove_path_no_follow(staged_dir)?;
+        create_dir_mode(staged_dir, 0o700)?;
+        let mut guard = StagedCleanup {
+            dir: staged_dir,
+            active: true,
+        };
 
-    // Verify required payload files: ELF `nekoterm` binary + `install-manifest.txt`.
-    let bin_path = staged_dir.join("nekoterm");
-    let bin_meta = std::fs::symlink_metadata(&bin_path)
-        .map_err(|_| invalid_data("update archive is missing nekoterm binary"))?;
-    if !bin_meta.file_type().is_file() || bin_meta.len() < 4 {
-        return Err(invalid_data("extracted nekoterm is not a valid executable"));
-    }
-    let mut magic = [0u8; 4];
-    File::open(&bin_path)?.read_exact(&mut magic)?;
-    if magic != *b"\x7fELF" {
-        return Err(invalid_data(
-            "extracted nekoterm binary is not a valid ELF executable",
-        ));
-    }
+        let file = File::open(tarball_path)?;
+        let gz = GzDecoder::new(BufReader::new(file));
+        let mut stream = BoundedReader::new(gz, MAX_DOWNLOAD_BYTES);
 
-    let manifest_path = staged_dir.join("install-manifest.txt");
-    let man_meta = std::fs::symlink_metadata(&manifest_path)
-        .map_err(|_| invalid_data("update archive is missing install-manifest.txt"))?;
-    if !man_meta.file_type().is_file() || man_meta.len() > 256 * 1024 {
-        return Err(invalid_data(
-            "invalid install-manifest.txt in update archive",
-        ));
-    }
-    let manifest_text = std::fs::read_to_string(&manifest_path)
-        .map_err(|_| invalid_data("install-manifest.txt is not valid UTF-8"))?;
-    let first_line = manifest_text
-        .lines()
-        .next()
-        .map(|l| l.trim_end_matches('\r'))
-        .unwrap_or("");
-    if first_line != LINUX_MANIFEST_HEADER {
-        return Err(invalid_data(
-            "install-manifest.txt in update archive has an unexpected header",
-        ));
-    }
+        let mut expected_top_dir: Option<String> = None;
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut entries = 0usize;
+        let mut total_extracted = 0u64;
+        let mut pax_path: Option<String> = None;
+        let mut pax_size: Option<u64> = None;
+        let mut gnu_longname: Option<String> = None;
+        let mut copy_buf = vec![0u8; 64 * 1024];
 
-    guard.active = false;
-    Ok(())
+        let mut hdr = [0u8; 512];
+        loop {
+            if !read_exact_or_eof(&mut stream, &mut hdr)? {
+                break;
+            }
+            if hdr.iter().all(|&b| b == 0) {
+                if pax_path.is_some() || pax_size.is_some() || gnu_longname.is_some() {
+                    return Err(invalid_data(
+                        "dangling extended header before end of archive",
+                    ));
+                }
+                // Drain any remaining zero padding blocks; reject non-zero trailing garbage.
+                while read_exact_or_eof(&mut stream, &mut hdr)? {
+                    if !hdr.iter().all(|&b| b == 0) {
+                        return Err(invalid_data(
+                            "unexpected non-zero block after end of archive",
+                        ));
+                    }
+                }
+                break;
+            }
+            verify_tar_checksum(&hdr)?;
+            let raw_size = parse_tar_size(&hdr[124..136])?;
+            let typeflag = hdr[156];
+
+            match typeflag {
+                b'x' => {
+                    let data = read_padded_bytes(&mut stream, raw_size, MAX_PAX_BYTES)?;
+                    parse_pax_records(&data, true, &mut pax_path, &mut pax_size)?;
+                    continue;
+                }
+                b'g' => {
+                    let data = read_padded_bytes(&mut stream, raw_size, MAX_PAX_BYTES)?;
+                    let mut unused_p = None;
+                    let mut unused_s = None;
+                    parse_pax_records(&data, false, &mut unused_p, &mut unused_s)?;
+                    continue;
+                }
+                b'L' => {
+                    let data = read_padded_bytes(&mut stream, raw_size, MAX_GNU_LONGNAME_BYTES)?;
+                    let trimmed = match data.iter().position(|&b| b == 0) {
+                        Some(pos) => &data[..pos],
+                        None => &data[..],
+                    };
+                    let s = std::str::from_utf8(trimmed)
+                        .map_err(|_| invalid_data("non-UTF-8 GNU longname in tar archive"))?;
+                    gnu_longname = Some(s.to_string());
+                    continue;
+                }
+                b'0' | b'\0' | b'5' => {}
+                _ => {
+                    return Err(invalid_data(
+                        "unsupported or unsafe entry type in update archive",
+                    ));
+                }
+            }
+
+            entries += 1;
+            if entries > MAX_TAR_ENTRIES {
+                return Err(invalid_data("too many entries in update archive"));
+            }
+
+            let is_dir = typeflag == b'5';
+            let raw_path = match (pax_path.take(), gnu_longname.take()) {
+                (Some(p), _) => p,
+                (None, Some(p)) => p,
+                (None, None) => header_path(&hdr)?,
+            };
+            let entry_size = pax_size.take().unwrap_or(raw_size);
+            if is_dir && entry_size != 0 {
+                return Err(invalid_data(
+                    "directory entry in tar archive has non-zero size",
+                ));
+            }
+            total_extracted = total_extracted
+                .checked_add(entry_size)
+                .ok_or_else(|| invalid_data("tar archive extracted size overflow"))?;
+            if total_extracted > MAX_DOWNLOAD_BYTES {
+                return Err(invalid_data("update archive extracted bytes exceed limit"));
+            }
+
+            let (top_dir, rel_parts) = parse_tar_entry_path(&raw_path, is_dir)?;
+            match &expected_top_dir {
+                Some(existing) if *existing != top_dir => {
+                    return Err(invalid_data(
+                        "update archive contains multiple top-level directories",
+                    ));
+                }
+                None => expected_top_dir = Some(top_dir),
+                Some(_) => {}
+            }
+
+            if is_dir {
+                if !rel_parts.is_empty() {
+                    let _ = ensure_real_dirs(staged_dir, &rel_parts)?;
+                }
+                continue;
+            }
+
+            let rel_key = rel_parts.join("/");
+            if !seen_files.insert(rel_key.clone()) {
+                return Err(invalid_data("duplicate file entry in update archive"));
+            }
+
+            let parent_dir = ensure_real_dirs(staged_dir, &rel_parts[..rel_parts.len() - 1])?;
+            let dest = parent_dir.join(&rel_parts[rel_parts.len() - 1]);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mode = if rel_key == "nekoterm" { 0o755 } else { 0o644 };
+                opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut out = opts.open(&dest)?;
+            copy_exact_streaming(&mut stream, &mut out, entry_size, &mut copy_buf)?;
+            out.flush()?;
+            drop(out);
+
+            let pad = usize::try_from((512 - (entry_size % 512)) % 512).unwrap_or(0);
+            if pad > 0 {
+                let mut discard = [0u8; 512];
+                stream
+                    .read_exact(&mut discard[..pad])
+                    .map_err(|_| invalid_data("truncated tar block padding"))?;
+            }
+        }
+
+        if pax_path.is_some() || pax_size.is_some() || gnu_longname.is_some() {
+            return Err(invalid_data("dangling extended header at end of archive"));
+        }
+
+        // Verify required payload files: ELF `nekoterm` binary + `install-manifest.txt`.
+        let bin_path = staged_dir.join("nekoterm");
+        let bin_meta = std::fs::symlink_metadata(&bin_path)
+            .map_err(|_| invalid_data("update archive is missing nekoterm binary"))?;
+        if !bin_meta.file_type().is_file() || bin_meta.len() < 4 {
+            return Err(invalid_data("extracted nekoterm is not a valid executable"));
+        }
+        let mut magic = [0u8; 4];
+        File::open(&bin_path)?.read_exact(&mut magic)?;
+        if magic != *b"\x7fELF" {
+            return Err(invalid_data(
+                "extracted nekoterm binary is not a valid ELF executable",
+            ));
+        }
+
+        let manifest_path = staged_dir.join("install-manifest.txt");
+        let man_meta = std::fs::symlink_metadata(&manifest_path)
+            .map_err(|_| invalid_data("update archive is missing install-manifest.txt"))?;
+        if !man_meta.file_type().is_file() || man_meta.len() > 256 * 1024 {
+            return Err(invalid_data(
+                "invalid install-manifest.txt in update archive",
+            ));
+        }
+        let manifest_text = std::fs::read_to_string(&manifest_path)
+            .map_err(|_| invalid_data("install-manifest.txt is not valid UTF-8"))?;
+        let first_line = manifest_text
+            .lines()
+            .next()
+            .map(|l| l.trim_end_matches('\r'))
+            .unwrap_or("");
+        if first_line != LINUX_MANIFEST_HEADER {
+            return Err(invalid_data(
+                "install-manifest.txt in update archive has an unexpected header",
+            ));
+        }
+
+        guard.active = false;
+        Ok(())
+    }
 }
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+pub(crate) use tar_extract::extract_linux_update_tarball;
 
 #[cfg(test)]
 mod tests {
@@ -1459,13 +1509,125 @@ mod tests {
     #[test]
     fn bounded_reader_enforces_exact_byte_cap() {
         let data = b"12345";
-        let mut ok = BoundedReader::new(&data[..], 5);
+        let mut ok = tar_extract::BoundedReader::new(&data[..], 5);
         let mut out = Vec::new();
         assert_eq!(ok.read_to_end(&mut out).unwrap(), 5);
 
-        let mut over = BoundedReader::new(&data[..], 4);
+        let mut over = tar_extract::BoundedReader::new(&data[..], 4);
         let mut out2 = Vec::new();
         let err = over.read_to_end(&mut out2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn parse_tar_size_rejects_gnu_base256_overflow_and_parse_octal_rejects_plus() {
+        // 12-byte GNU base-256 value >= 2^64 (2^80) must return InvalidData instead of shifting off bits.
+        let overflow = [0x80, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let err = tar_extract::parse_tar_size(&overflow).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let exact_u64_max = [
+            0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(
+            tar_extract::parse_tar_size(&exact_u64_max).unwrap(),
+            u64::MAX
+        );
+
+        let just_over = [0x80, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            tar_extract::parse_tar_size(&just_over).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Leading '+' or '-' or non-octal digits must be rejected strictly.
+        for bad in [&b"+12\0"[..], b"-12\0", b"089\0", b"0x10\0"] {
+            assert_eq!(
+                tar_extract::parse_octal(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(tar_extract::parse_octal(b"0000755\0").unwrap(), 0o755);
+    }
+
+    #[test]
+    fn copy_exact_streaming_retries_on_eintr() {
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupts: usize,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                let avail = &self.data[self.pos..];
+                let n = avail.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut r = FlakyReader {
+            data: b"hello-eintr-world",
+            pos: 0,
+            interrupts: 3,
+        };
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 64];
+        tar_extract::copy_exact_streaming(&mut r, &mut out, 17, &mut scratch).unwrap();
+        assert_eq!(out, b"hello-eintr-world");
+    }
+
+    #[test]
+    fn static_updater_scripts_register_traps_early_and_cover_full_rollback() {
+        // Linux script: trap must precede the wait loop so timeout (exit 4) cleans up $staged.
+        let trap_pos = STATIC_LINUX_SCRIPT
+            .find("trap cleanup EXIT HUP INT TERM")
+            .unwrap();
+        let wait_pos = STATIC_LINUX_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
+        assert!(trap_pos < wait_pos);
+
+        // Linux rollback covers binary, manifest, README, assets, licenses, and runs inside cleanup on signal.
+        for needle in [
+            "need_rollback=1",
+            "need_rollback=0",
+            "if [ \"$need_rollback\" -eq 1 ]; then",
+            "mv -f \"$old_bin\" \"$cur_bin\"",
+            "mv -f \"$old_manifest\" \"$cur_manifest\"",
+            "mv -f \"$old_readme\" \"$cur_readme\"",
+            "mv -f \"$old_assets\" \"$cur_assets\"",
+            "mv -f \"$old_licenses\" \"$cur_licenses\"",
+            "rm -f \"$old_bin\" \"$old_manifest\" \"$old_readme\" || exit 1",
+            "rm -rf \"$old_assets\" || exit 1",
+            "rm -rf \"$old_licenses\" || exit 1",
+        ] {
+            assert!(
+                STATIC_LINUX_SCRIPT.contains(needle),
+                "missing in STATIC_LINUX_SCRIPT: {needle}"
+            );
+        }
+
+        // macOS script: trap precedes wait loop, cleanup restores $old_app when moved_old=1, rm -rf checked.
+        let mac_trap = STATIC_MACOS_SCRIPT
+            .find("trap cleanup EXIT HUP INT TERM")
+            .unwrap();
+        let mac_wait = STATIC_MACOS_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
+        assert!(mac_trap < mac_wait);
+        for needle in [
+            "moved_old=0",
+            "moved_old=1",
+            "if [ \"$moved_old\" -eq 1 ] && [ ! -e \"$app\" ] && [ -e \"$old_app\" ]; then",
+            "rm -rf \"$new_app\" || exit 1",
+            "rm -rf \"$old_app\" || exit 1",
+        ] {
+            assert!(
+                STATIC_MACOS_SCRIPT.contains(needle),
+                "missing in STATIC_MACOS_SCRIPT: {needle}"
+            );
+        }
     }
 }

@@ -30,11 +30,16 @@ VERIFY_TAR=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --arch)            ARCH=$2; shift 2 ;;
-    --bin)             BIN=$2; shift 2 ;;
-    --out-dir)         OUT_DIR=$2; shift 2 ;;
-    --version)         VERSION=$2; shift 2 ;;
-    --notices)         NOTICES=$2; shift 2 ;;
+    --arch|--bin|--out-dir|--version|--notices)
+      [ "$#" -ge 2 ] || { echo "package.sh: $1 requires a value" >&2; exit 2; }
+      case "$1" in
+        --arch)    ARCH=$2 ;;
+        --bin)     BIN=$2 ;;
+        --out-dir) OUT_DIR=$2 ;;
+        --version) VERSION=$2 ;;
+        --notices) NOTICES=$2 ;;
+      esac
+      shift 2 ;;
     --skip-notices)    SKIP_NOTICES=1; shift ;;
     --allow-unchecked) ALLOW_UNCHECKED=1; shift ;;
     --verify-tar)      VERIFY_TAR=1; shift ;;
