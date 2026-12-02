@@ -129,15 +129,31 @@ mod tests {
     fn a_correct_signature_for_this_file_and_version_passes() {
         let kp = KeyPair::generate_unencrypted_keypair().unwrap();
         let data = b"installer bytes";
-        let sig = sign(&kp, data, "file:Setup-1.2.3-x64.exe version:1.2.3");
-        let r = verify_reader(
-            &cfg_for(&kp),
-            &mut &data[..],
-            &sig,
-            "Setup-1.2.3-x64.exe",
-            &v(1, 2, 3),
-        );
-        assert_eq!(r, Ok(()));
+        for (name, ver, comment) in [
+            (
+                "NekoTerm-Setup-1.2.3-x64.exe",
+                v(1, 2, 3),
+                "file:NekoTerm-Setup-1.2.3-x64.exe version:1.2.3",
+            ),
+            (
+                "NekoTerm-1.2.3-macos-arm64.dmg",
+                v(1, 2, 3),
+                "file:NekoTerm-1.2.3-macos-arm64.dmg version:1.2.3",
+            ),
+            (
+                "NekoTerm-1.2.3-rc.4-linux-x64.tar.gz",
+                Version {
+                    rc: Some(4),
+                    ..v(1, 2, 3)
+                },
+                "file:NekoTerm-1.2.3-rc.4-linux-x64.tar.gz version:1.2.3-rc.4",
+            ),
+        ] {
+            assert_eq!(expected_trusted_comment(name, &ver), comment);
+            let sig = sign(&kp, data, comment);
+            let r = verify_reader(&cfg_for(&kp), &mut &data[..], &sig, name, &ver);
+            assert_eq!(r, Ok(()), "{name}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ Back to [building.md](building.md).
 ## Release assets
 
 When a `v<X.Y.Z>` or `v<X.Y.Z-rc.N>` tag is pushed on GitHub, `.github/workflows/release.yml`
-builds Windows (`arm64`, `x64`) and macOS (`arm64`, `x64`) together, verifies every build job's
+builds Windows (`arm64`, `x64`), macOS (`arm64`, `x64`), and Linux (`x64`, `arm64`) together, verifies every build job's
 SHA-256 manifest, signs every asset with the project's minisign release key (key id
 `EA8BA53E8E3CAB99`, trusted comment `file:<name> version:<version>`), and publishes all assets
 under the same GitHub release.

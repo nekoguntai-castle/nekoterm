@@ -32,6 +32,14 @@ sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbc
 missing in our environment and break the link step; the others are the usual
 gpui requirements. A Vulkan driver is required at run time.)
 
+```bash
+# Package NekoTerm-<version>-linux-<arch>.tar.gz (x64 or arm64) and verify contents:
+scripts/linux/package.sh --arch x64 --bin target/release/nekoterm --out-dir dist --verify-tar
+
+# Fast self-test of ELF/version checks and tarball packaging:
+scripts/linux/test-packaging.sh
+```
+
 ### Windows
 
 Windows on ARM64 (`aarch64-pc-windows-msvc`) is the first non-Linux platform to ship; x64 is built the same way. The code

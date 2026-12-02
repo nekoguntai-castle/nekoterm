@@ -88,8 +88,10 @@ while IFS= read -r f || [ -n "$f" ]; do
     | .github/* \
     | scripts/windows/* \
     | scripts/macos/* \
+    | scripts/linux/* \
     | scripts/ci/conpty-nupkg.sha256 | scripts/ci/minisign.sha256 \
     | packaging/macos/* \
+    | packaging/linux/* \
     | packaging/windows/README.txt \
     | packaging/windows/licenses/ConPTY-* \
     | packaging/windows/licenses/spdx/* \
