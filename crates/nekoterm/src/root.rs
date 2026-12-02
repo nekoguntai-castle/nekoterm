@@ -5117,15 +5117,23 @@ impl Root {
     }
 
     pub(crate) fn transfer_close_decisions(&self, cx: &gpui::App) -> Vec<board::CloseDecision> {
-        self.ws
+        let mut out: Vec<board::CloseDecision> = self
+            .ws
             .panes()
             .map(|(id, _)| id)
             .chain(self.docks.iter().map(|d| d.id))
-            .filter_map(|id| {
-                self.files_of_id(id, cx)
-                    .map(|f| f.read(cx).close_decision())
+            .filter_map(|id| match self.pane_any(id) {
+                Some(PaneState {
+                    view: Pane::Ssh(v), ..
+                }) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
             })
-            .collect()
+            .collect();
+        let queued: usize = self.pending_drop_uploads.values().map(Vec::len).sum();
+        if queued > 0 {
+            out.push(board::CloseDecision::Close.with_extra_queued(queued));
+        }
+        out
     }
 
     pub(crate) fn restore_records_public(
@@ -5301,10 +5309,16 @@ impl Root {
         if self.ws.tabs.len() > 1 {
             return false;
         }
+        if self.pending_drop_uploads.values().any(|v| !v.is_empty()) {
+            return true;
+        }
         let decisions: Vec<_> = self
             .docks
             .iter()
-            .filter_map(|d| d.state.view.files(cx).map(|f| f.read(cx).close_decision()))
+            .filter_map(|d| match &d.state.view {
+                Pane::Ssh(v) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
+            })
             .collect();
         !matches!(
             board::CloseDecision::merge(decisions),
@@ -5635,12 +5649,29 @@ impl Root {
     /// sessions, and to the partly copied files of failed ones, as sentences (None when there is
     /// nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
-        let all = panes.iter().filter_map(|id| match self.pane_any(*id) {
-            Some(PaneState {
-                view: Pane::Ssh(v), ..
-            }) => Some(v.read(cx).close_decision(cx)),
-            _ => None,
-        });
+        let mut all: Vec<board::CloseDecision> = panes
+            .iter()
+            .filter_map(|id| match self.pane_any(*id) {
+                Some(PaneState {
+                    view: Pane::Ssh(v), ..
+                }) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
+            })
+            .collect();
+        let remaining_hosts: Vec<files_toggle::HostKey> = self
+            .ws
+            .panes()
+            .filter(|(id, _)| !panes.contains(id))
+            .filter_map(|(_, p)| match &p.view {
+                Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                _ => None,
+            })
+            .collect();
+        let orphaned_queued =
+            queued_uploads_without_remaining_host(&self.pending_drop_uploads, &remaining_hosts);
+        if orphaned_queued > 0 {
+            all.push(board::CloseDecision::Close.with_extra_queued(orphaned_queued));
+        }
         let sftp_note = match board::CloseDecision::merge(all) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
@@ -12966,6 +12997,18 @@ pub(crate) fn ai_insert_warning_message(is_private: bool, cmd: &str, clean: &str
     )
 }
 
+/// Count queued drop uploads whose host has no remaining SSH pane outside a set of closing panes.
+fn queued_uploads_without_remaining_host<K: PartialEq, V>(
+    pending: &HashMap<K, Vec<V>>,
+    remaining_hosts: &[K],
+) -> usize {
+    pending
+        .iter()
+        .filter(|(host, items)| !items.is_empty() && !remaining_hosts.contains(host))
+        .map(|(_, items)| items.len())
+        .sum()
+}
+
 /// Build the final paste target list for a paste originating in `src`.
 ///
 /// When `broadcast` is `false` (for example a spatially targeted OS file drop onto one pane),
@@ -12993,6 +13036,32 @@ mod tests {
         assert_eq!(
             super::paste_targets_for(src, true, siblings),
             vec![src, sib1, sib2]
+        );
+    }
+
+    #[test]
+    fn close_decision_counts_orphaned_pending_drop_uploads_only() {
+        let host_a = super::files_toggle::HostKey::Bookmark("bm-a".into());
+        let host_b = super::files_toggle::HostKey::Bookmark("bm-b".into());
+        let mut pending: std::collections::HashMap<super::files_toggle::HostKey, Vec<u8>> =
+            std::collections::HashMap::new();
+        pending.insert(host_a.clone(), vec![1]);
+        pending.insert(host_b.clone(), vec![2, 3]);
+
+        // Host A still has an open SSH pane outside the closing set; only Host B's 2 count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, std::slice::from_ref(&host_a)),
+            2
+        );
+        // No remaining SSH panes: all 3 queued uploads count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, &[]),
+            3
+        );
+        // Both hosts still have SSH panes elsewhere: 0 count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, &[host_a, host_b]),
+            0
         );
     }
 
@@ -15335,6 +15404,117 @@ mod gpui_tests {
                     !r.prefer_bookmarks,
                     "Files must not be folded in short windows"
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pending_drop_uploads_surface_in_close_decisions_and_last_tab_check(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let host = files_toggle::HostKey::Target {
+            user: "ops".into(),
+            host: "web.example".into(),
+            port: 22,
+            private: false,
+        };
+        let dest = nekoterm_store::Destination::new("web.example", 22, "ops");
+
+        cx.update(|_window, app| {
+            root.update(app, |r, cx| {
+                // Baseline: nothing queued -> Close / false / None.
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Close
+                );
+                assert!(!r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(r.transfers_note(&[], cx).is_none());
+
+                // 1) A PendingDropUpload queued in Root::pending_drop_uploads blocks silent close
+                //    in quit/window-close decisions, last-tab transfer check, and transfers_note.
+                r.pending_drop_uploads
+                    .entry(host.clone())
+                    .or_default()
+                    .push(left::PendingDropUpload {
+                        expected_dest: dest.clone(),
+                        target_dir: Some("/tmp".into()),
+                        paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                    });
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Ask {
+                        running: 0,
+                        queued: 1,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                assert!(r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(
+                    r.transfers_note(&[], cx)
+                        .is_some_and(|s| s.contains("1 waiting"))
+                );
+
+                // Clear Root::pending_drop_uploads and attach a connecting dock whose FilesView
+                // has not attached yet (`files: None`) with a queued PendingSshDropUpload.
+                r.pending_drop_uploads.clear();
+                let dock_ssh = cx.new(move |cx| {
+                    let mut v = SshView::new_connecting_files_for_test("web.example", "ops", cx);
+                    assert!(v.queue_drop_upload_for_reconnect(
+                        dest,
+                        Some("/tmp".into()),
+                        vec![std::path::PathBuf::from("/local/file2.txt")],
+                        cx,
+                    ));
+                    v
+                });
+                let dock_id = PaneId::alloc();
+                r.docks.push(left::Dock {
+                    id: dock_id,
+                    host,
+                    state: PaneState {
+                        view: Pane::Ssh(dock_ssh.clone()),
+                        title: "web.example".into(),
+                        osc: String::new(),
+                        bookmark_id: None,
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "web.example".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        _sub: None,
+                    },
+                });
+                assert!(dock_ssh.read(cx).files_view().is_none());
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Ask {
+                        running: 0,
+                        queued: 1,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                assert!(r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(
+                    r.transfers_note(&[dock_id], cx)
+                        .is_some_and(|s| s.contains("1 waiting"))
+                );
+
+                // Cancelling the queued upload restores clean close decisions.
+                dock_ssh.update(cx, |v, cx| v.cancel_pending_drop_uploads(cx));
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Close
+                );
+                assert!(!r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(r.transfers_note(&[dock_id], cx).is_none());
             });
         });
     }

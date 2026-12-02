@@ -1776,6 +1776,41 @@ impl SshView {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn new_connecting_files_for_test(
+        host: &str,
+        user: &str,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let mut opts = ConnectOptions::default();
+        opts.target.host = host.into();
+        opts.target.port = 22;
+        opts.target.user = user.into();
+        let start = SshStart {
+            label: host.into(),
+            post_login: None,
+            bookmark_id: None,
+            opts,
+            x11: crate::x11::Plan::QUICK,
+            agent_forwarding: crate::agent_fwd::Plan::QUICK,
+            destination: None,
+            files: true,
+            private: false,
+            notices: Vec::new(),
+            pending_history: None,
+            typed_user: false,
+            degraded_secrets: false,
+            force_new_connection: false,
+            reuse_lease: None,
+        };
+        let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
+        let files_view = cx.new(|cx| FilesView::new(host.into(), queue, false, cx));
+        let mut v = Self::new_files_for_test(start, files_view, cx);
+        v.files = None;
+        v.state = State::Connecting;
+        v
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn new_with_prompt_for_test(
         host: &str,
         window: &mut Window,
