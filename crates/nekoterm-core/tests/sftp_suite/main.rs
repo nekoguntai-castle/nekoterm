@@ -5,6 +5,7 @@
 mod common;
 
 mod sftp_hostile;
+mod sftp_pipeline_fstat;
 #[cfg(all(feature = "ssh", unix))]
 mod sftp_random;
 #[cfg(all(feature = "ssh", unix))]
