@@ -195,6 +195,9 @@ impl Dir {
     pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         self.inner.remove_file(name)
     }
+    pub(crate) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        self.inner.remove_dir(name)
+    }
     /// Publish `from` as `to`. Without `replace` nothing at `to` is ever replaced (the OS's
     /// no-replace rename where there is one); with `replace` only a file that still looks exactly
     /// like that one is (on Linux the check is made on the very file that was displaced).

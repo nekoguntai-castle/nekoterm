@@ -345,12 +345,14 @@ pub fn plain_io(e: &std::io::Error) -> String {
     }
 }
 
-fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
+pub fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
         NotFound => "That item no longer exists.".into(),
         PermissionDenied => format!("Permission denied while trying to {verb}."),
         AlreadyExists => "An item with that name already exists.".into(),
+        DirectoryNotEmpty => "That folder is not empty.".into(),
+        InvalidInput => "Refused to follow a symbolic link or invalid path.".into(),
         _ => format!("Could not {verb}."),
     }
 }
@@ -664,6 +666,11 @@ impl LocalView {
         self.nav.shown()
     }
 
+    /// The current local folder path (`None` when showing the Windows Drives root).
+    pub fn cwd_path(&self) -> Option<PathBuf> {
+        self.cwd().dir().map(Path::to_path_buf)
+    }
+
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         vec![
             self.focus.clone(),
@@ -758,6 +765,7 @@ impl LocalView {
             | A::Upload
             | A::UploadFolder
             | A::Download
+            | A::CompareSync
             | A::NewFolder
             | A::Rename
             | A::Delete => {}

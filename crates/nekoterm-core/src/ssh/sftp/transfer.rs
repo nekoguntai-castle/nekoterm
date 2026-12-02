@@ -149,7 +149,15 @@ pub struct TransferOptions {
     pub lenient_attributes: bool,
     /// Names a *remote* source server picks for files that go to a *remote* destination.
     pub remote_to_remote_names: RemoteNames,
+    /// Policy for symbolic links encountered inside walked directory trees.
     pub symlinks: SymlinkPolicy,
+    /// Whether `run_transfer` follows a symbolic link named directly as the top-level source.
+    ///
+    /// Defaults to `true` (matching single-file/folder downloads where the user explicitly
+    /// picked a link while `symlinks: SymlinkPolicy::Skip` still skips nested links inside a
+    /// walked tree). Set to `false` (for example in directory sync) to skip symlinks even at
+    /// the top-level target.
+    pub follow_top_level_symlink: bool,
     /// Bytes at the end of our own temporary file compared with the source before it is continued (0: size only).
     pub resume_check_bytes: usize,
     /// Bandwidth limit in bytes per second.
@@ -200,6 +208,7 @@ impl Default for TransferOptions {
             lenient_attributes: false,
             remote_to_remote_names: RemoteNames::Sanitize,
             symlinks: SymlinkPolicy::Skip,
+            follow_top_level_symlink: true,
             resume_check_bytes: 64 * 1024,
             rate_limit: None,
             progress_interval: Duration::from_millis(100),
@@ -225,6 +234,7 @@ impl std::fmt::Debug for TransferOptions {
             .field("chunk_size", &self.chunk_size)
             .field("conflict", &self.conflict)
             .field("symlinks", &self.symlinks)
+            .field("follow_top_level_symlink", &self.follow_top_level_symlink)
             .finish_non_exhaustive()
     }
 }
@@ -579,7 +589,15 @@ impl Info {
     }
     pub(crate) fn from_meta(m: &std::fs::Metadata) -> Info {
         let ft = m.file_type();
-        let kind = if ft.is_symlink() {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        let kind = if ft.is_symlink() || is_reparse {
             FileType::Symlink
         } else if ft.is_dir() {
             FileType::Dir
