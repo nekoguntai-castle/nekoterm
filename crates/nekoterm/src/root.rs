@@ -892,6 +892,9 @@ pub struct Root {
     /// sidebar changed size (the estimate from `content_size` stands in then). Written by the
     /// area's own prepaint, which also asks for the panes to be resized when it changed.
     measured: Rc<Cell<Option<Rect>>>,
+    /// Actual rendered height of the global toolbar (including wrapped rows in Customize Mode).
+    /// `None` while hidden or before the first paint (`TOOLBAR_HEIGHT` is used as the estimate).
+    measured_toolbar_height: Rc<Cell<Option<f32>>>,
     /// The pane question the window's dialog showed at the last draw (`pane_question`, rc.5 #2):
     /// the pane, the question and how the dialog named the pane. Compared with what the window
     /// shows now to say why a dialog closed by itself.
@@ -1445,6 +1448,7 @@ impl Root {
             sidebar_menu_seen: false,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
+            measured_toolbar_height: Rc::new(Cell::new(None)),
             asked_in_window: None,
             modals: Vec::new(),
             layers_seen: 0,
