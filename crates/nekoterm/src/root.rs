@@ -8268,9 +8268,24 @@ impl Root {
         self.open_dialog(DialogKind::Transfers, window, cx);
     }
 
+    pub(crate) fn collect_all_live_transfers(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+        let local = self.collect_live_transfers(cx);
+        crate::window_hub::collect_live_transfers_across_windows_with_local(
+            Some((self.window_id, local)),
+            cx,
+        )
+    }
+
     pub(crate) fn refresh_transfers_from_other_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(d) = self.transfers_dialog.as_ref().and_then(|w| w.upgrade()) {
-            d.update(cx, |d, cx| d.refresh_live(cx));
+        if let Some(d_weak) = self.transfers_dialog.clone() {
+            cx.defer(move |cx| {
+                if let Some(d) = d_weak.upgrade() {
+                    d.update(cx, |d, cx| d.refresh_live(cx));
+                }
+            });
         }
         if crate::status_bar::enabled(&self.settings) || self.widgets_panel_visible {
             cx.notify();

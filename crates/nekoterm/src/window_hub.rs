@@ -1879,16 +1879,44 @@ pub fn active_transfers_across_windows_with_local(
     cx: &App,
 ) -> usize {
     let mut total = 0usize;
+    let mut saw_local = false;
     for (id, _, root) in live_windows(cx) {
         if let Some((local_id, local_count)) = local
             && id == local_id
         {
             total += local_count;
+            saw_local = true;
         } else if let Some(r) = root.upgrade() {
             total += r.read(cx).unified_active_transfers_public(cx);
         }
     }
+    if !saw_local && let Some((_, local_count)) = local {
+        total += local_count;
+    }
     total
+}
+
+/// Collect live SFTP and in-band transfer rows across all open windows.
+/// When `local` is `Some((win, rows))`, uses `rows` directly for `win` without re-reading its `Root`.
+pub fn collect_live_transfers_across_windows_with_local(
+    local: Option<(WindowId, Vec<crate::transfers_view::UnifiedTransferRow>)>,
+    cx: &App,
+) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+    let mut out = Vec::new();
+    let mut local = local;
+    for (id, _, root) in live_windows(cx) {
+        if local.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            if let Some((_, rows)) = local.take() {
+                out.extend(rows);
+            }
+        } else if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).collect_live_transfers(cx));
+        }
+    }
+    if let Some((_, rows)) = local {
+        out.extend(rows);
+    }
+    out
 }
 
 /// Collect live SFTP and in-band transfer rows across all open windows so a Transfers modal open
@@ -1896,13 +1924,7 @@ pub fn active_transfers_across_windows_with_local(
 pub fn collect_live_transfers_across_windows(
     cx: &App,
 ) -> Vec<crate::transfers_view::UnifiedTransferRow> {
-    let mut out = Vec::new();
-    for (_, _, root) in live_windows(cx) {
-        if let Some(r) = root.upgrade() {
-            out.extend(r.read(cx).collect_live_transfers(cx));
-        }
-    }
-    out
+    collect_live_transfers_across_windows_with_local(None, cx)
 }
 
 /// Stop any per-window `Scope::Tab` broadcast across every window except `excluding`.

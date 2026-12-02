@@ -452,7 +452,12 @@ impl Drop for TransfersDialog {
 }
 
 impl TransfersDialog {
-    pub fn new(root: WeakEntity<Root>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        root: WeakEntity<Root>,
+        initial_live: Vec<UnifiedTransferRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let mut dialog = Self {
@@ -472,9 +477,16 @@ impl TransfersDialog {
             _live_tick: None,
         };
         dialog.subscribe_store(cx);
-        dialog.refresh_live(cx);
+        dialog.set_live_rows(initial_live, cx);
         dialog.reload_persisted(cx);
         dialog
+    }
+
+    pub fn set_live_rows(&mut self, rows: Vec<UnifiedTransferRow>, cx: &mut Context<Self>) {
+        self.live_rows = rows;
+        self.recompute();
+        self.sync_live_ticker(cx);
+        cx.notify();
     }
 
     fn subscribe_store(&mut self, cx: &mut Context<Self>) {

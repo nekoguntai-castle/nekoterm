@@ -214,8 +214,11 @@ pub fn open(
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
         DialogKind::Transfers => {
+            let initial_live = root.collect_all_live_transfers(cx);
             let weak = cx.weak_entity();
-            let d = cx.new(|cx| crate::transfers_view::TransfersDialog::new(weak, window, cx));
+            let d = cx.new(|cx| {
+                crate::transfers_view::TransfersDialog::new(weak, initial_live, window, cx)
+            });
             root.set_transfers_dialog(d.downgrade());
             root.push_modal(d, ModalRole::Transfers, prev, window, cx);
         }
