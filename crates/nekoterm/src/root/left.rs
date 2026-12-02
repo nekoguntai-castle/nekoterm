@@ -1594,7 +1594,7 @@ impl Root {
                 "New folder (F7)",
             )
         };
-        div()
+        let mut bar = div()
             .id("files-toolbar")
             .debug_selector(|| "files-toolbar".to_string())
             .h(px(left_panel::metrics::TOOLBAR))
@@ -1633,33 +1633,52 @@ impl Root {
                 s.home,
                 BarAction::Home,
                 cx,
-            ))
-            .child(self.bar_button(
-                "files-bar-upload",
-                icons::UPLOAD,
-                up_tip,
-                s.upload,
-                BarAction::Upload,
+            ));
+        let panel_w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
+        if crate::files::pins::show_docked_pin_button(remote, panel_w) {
+            let pin_tip = crate::files::pins::pin_button_tooltip(s.pin_private, s.pin, s.pinned);
+            let mut pin_btn = self.bar_button(
+                "files-bar-pin",
+                icons::PIN,
+                pin_tip,
+                s.pin,
+                BarAction::TogglePinCurrent,
                 cx,
-            ))
-            .child(self.bar_button(
-                "files-bar-download",
-                icons::DOWNLOAD,
-                dl_tip,
-                s.download,
-                BarAction::Download,
-                cx,
-            ))
-            .child(self.bar_button(
-                "files-bar-mkdir",
-                icons::NEW_FOLDER,
-                mk_tip,
-                s.new_folder,
-                BarAction::NewFolder,
-                cx,
-            ))
-            .child(more)
-            .into_any_element()
+            );
+            if s.pinned && s.pin {
+                pin_btn = pin_btn
+                    .bg(hsla(p.selected))
+                    .border_1()
+                    .border_color(hsla(p.accent));
+            }
+            bar = bar.child(pin_btn);
+        }
+        bar.child(self.bar_button(
+            "files-bar-upload",
+            icons::UPLOAD,
+            up_tip,
+            s.upload,
+            BarAction::Upload,
+            cx,
+        ))
+        .child(self.bar_button(
+            "files-bar-download",
+            icons::DOWNLOAD,
+            dl_tip,
+            s.download,
+            BarAction::Download,
+            cx,
+        ))
+        .child(self.bar_button(
+            "files-bar-mkdir",
+            icons::NEW_FOLDER,
+            mk_tip,
+            s.new_folder,
+            BarAction::NewFolder,
+            cx,
+        ))
+        .child(more)
+        .into_any_element()
     }
 
     /// The toolbar's "..." menu: the commands that do not need a button of their own.
@@ -1678,6 +1697,28 @@ impl Root {
         let mut items = Vec::new();
         if side == Which::Remote {
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
+            let pin_label = if s.pin_private {
+                "Pinned folders disabled (Private)"
+            } else if s.pinned {
+                "Unpin this folder"
+            } else {
+                "Pin this folder"
+            };
+            items.push(MenuItem::new("bar-pin", pin_label).enabled(s.pin));
+            if !s.pin_private
+                && let Some((_, f)) = self.shown_remote(cx)
+            {
+                let pins = f.read(cx).pinned_paths().to_vec();
+                for (i, pin) in pins.iter().take(12).enumerate() {
+                    let text = format!("Pinned: {}", crate::files::pins::display_label(pin));
+                    let mut item =
+                        MenuItem::new(format!("bar-jump-pin:{}", pin.id), text).enabled(s.refresh);
+                    if i == 0 {
+                        item = item.separator();
+                    }
+                    items.push(item);
+                }
+            }
         } else if cfg!(windows) {
             items.push(MenuItem::new("bar-drives", "Drives").enabled(s.drives));
         }
@@ -1766,8 +1807,15 @@ impl Root {
     }
 
     fn bar_menu_chosen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pin_id) = id.strip_prefix("bar-jump-pin:") {
+            if let Some((_, f)) = self.shown_remote(cx) {
+                f.update(cx, |v, cx| v.jump_to_pin(pin_id, cx));
+            }
+            return;
+        }
         let a = match id {
             "bar-upload-folder" => BarAction::UploadFolder,
+            "bar-pin" => BarAction::TogglePinCurrent,
             "bar-rename" => BarAction::Rename,
             "bar-delete" => BarAction::Delete,
             "bar-drives" => BarAction::Drives,
