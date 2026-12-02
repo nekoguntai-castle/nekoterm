@@ -135,6 +135,10 @@ pub fn open(
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::DropUpload(spec) => {
+            let d = cx.new(|cx| crate::drop_upload_dialog::DropUploadDialog::new(spec, window, cx));
+            root.push_modal(d, ModalRole::General, prev, window, cx);
+        }
         DialogKind::QuickPrompt(spec) => {
             let d =
                 cx.new(|cx| crate::quick_prompt::QuickCommandPromptDialog::new(spec, window, cx));
