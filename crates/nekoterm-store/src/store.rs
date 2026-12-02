@@ -23,6 +23,7 @@ pub enum StoreEvent {
     QuickCommands,
     Layouts,
     PinnedPathsChanged,
+    TransferLedgerChanged,
     Settings(Vec<String>),
 }
 

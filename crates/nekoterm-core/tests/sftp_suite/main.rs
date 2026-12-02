@@ -8,6 +8,7 @@ mod sftp_hostile;
 mod sftp_pipeline_fstat;
 #[cfg(all(feature = "ssh", unix))]
 mod sftp_random;
+mod sftp_resume_checkpoint;
 #[cfg(all(feature = "ssh", unix))]
 mod sftp_review;
 #[cfg(all(feature = "ssh", unix))]
