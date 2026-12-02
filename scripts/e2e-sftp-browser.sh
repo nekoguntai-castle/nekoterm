@@ -270,7 +270,7 @@ check "failed upload: Clear removed the partial file on the server" '[ "$(grep -
 #          partial file (the app waits for that, at most 5 seconds)
 k ctrl+u 1.0
 $XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
-k ctrl+shift+x 1.0
+k ctrl+shift+w 1.0
 shot s29-close-pane-asks
 k Tab 0.4
 k Return 4.0

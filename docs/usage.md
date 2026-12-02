@@ -8,24 +8,25 @@ Back to the [README](../README.md). Links and command-line forms are in
 
 | key | action |
 | --- | --- |
-| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
-| Ctrl+Shift+N (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
+| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (the tab, when it has one pane; a whole tab: its × button, its right-click menu or the palette) |
+| Ctrl+Shift+N | new window |
+| Ctrl+Shift+G (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it; a paste of two or more lines asks first, see "Pasting several lines") |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
-| Ctrl+Shift+H | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
+| Ctrl+Shift+F | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | files for the active SSH pane's host: with the Files view showing in the left panel it opens and focuses that view (again inside it: back to the terminal); otherwise it opens the Files pane (SFTP), the same as the **Files** button in the tab bar (next to the gear). See "The left panel" below |
 | Ctrl+Shift+R | reconnect this tab (SSH, telnet, serial) |
-| Ctrl+Shift+F6 | new bookmark group (Find in terminal is Ctrl+Shift+H) |
+| Ctrl+Shift+F6 | new bookmark group |
 | Ctrl+Shift+D / Ctrl+Shift+S | split the pane right / down: on an SSH, telnet or serial pane this opens another session to the same host (a Private pane, a local pane and a Files pane get a local shell); "Split pane ... with a local shell" in the palette always opens a shell |
 | Ctrl+Shift+F3 / Ctrl+Shift+F4 / Ctrl+Shift+F5 | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
 | palette, tab right-click menu, double click on a tab | **Rename tab** (an empty name restores the automatic one) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
-| Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
+| Ctrl+Shift+E / Ctrl+Shift+L | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
 | Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar). A dim line at its bottom names the key that opens it and that Esc closes it (only "Esc closes" when no key opens it; the line is left out when the window is too short for it and a few rows) |
@@ -57,7 +58,7 @@ Turn it off with **Show activity on background tabs** in Settings, General (on b
 
 ## Quick connect
 
-You do not need a bookmark to connect. Ctrl+Shift+N, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"
+You do not need a bookmark to connect. Ctrl+Shift+G, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"
 button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, serial)" open the quick-connect bar under the tab
 strip. The first row takes an address; the second row has the fields:
 
@@ -134,8 +135,8 @@ Remote is the server of the active SSH tab: the same browser as the Files pane (
 **Ctrl+Shift+Y** (the action "Open files for this host"): with the keyboard in the docked Files view it gives the keyboard back to the terminal; with a Files pane for this host in the tab it works that pane as before; with the Files view showing in the left panel and an SSH pane active it opens (if needed) and focuses the docked view; in every other case it opens the Files pane in a split as before. So the key behaves as it always did until you put the Files view on screen. The **Files** button on a pane and **Open files** in a bookmark's menu always use the pane.
 ## Find in the terminal
 
-Ctrl+Shift+H (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
-pane. (Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and its programs, so neither is used.) A
+Ctrl+Shift+F (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
+pane. (Plain Ctrl+F belongs to the shell and its programs, so it is never taken.) A
 selection of one line becomes the query (at most 1,000 characters; the search starts when typing pauses). The bar has a text field, the match count ("3 of 17"), Prev and Next, **Aa** (match
 case; off by default) and **.\*** (the query is a regular expression; off by default, the text is then searched literally), and Close.
 
@@ -190,7 +191,7 @@ nekoterm ssh [-p port] [-l user] [-i identity-file] [user@]host[:port]
 nekoterm ssh <alias-from-~/.ssh/config>
 ```
 
-opens an SSH tab (the quick-connect bar, Ctrl+Shift+N, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
+opens an SSH tab (the quick-connect bar, Ctrl+Shift+G, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
 ServerAliveInterval, Include, Match, ... see the [core README](../crates/nekoterm-core/README.md) for the exact list). Auth for a typed address is tried in OpenSSH's order: ssh-agent,
 key files, keyboard-interactive, password. A bookmark left at its default methods tries ssh-agent, key files, password, then keyboard-interactive, so a saved password is used before the server's own prompt. The same holds for a saved bookmark used as a jump host. A `PreferredAuthentications` line for the host in `~/.ssh/config` wins over that, other lines that switch a method off (`PasswordAuthentication no`, ...) still apply, and a bookmark whose methods were changed keeps its own order.
 
@@ -294,7 +295,7 @@ If a newer version is known, a small arrow icon appears in the tab bar next to t
 
 ## After an update
 
-The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+W). A fresh install shows nothing.
 
 If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
 

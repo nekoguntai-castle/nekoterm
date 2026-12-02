@@ -77,7 +77,7 @@ behaviour of the window itself.
   local pane or a Files pane: a local shell with the default profile; on a Private pane: a local shell and a toast saying why, because
   nothing about a Private connection was saved to open again), the same three always with a local shell ("with a local shell"), close pane, focus pane (left, right, up,
   down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
-  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+W close pane (the tab with it when it is the only pane), Ctrl+Shift+Z zoom, Alt+Shift+arrows
   focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
   would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
@@ -180,8 +180,8 @@ behaviour of the window itself.
 ## Find in the terminal, reconnect history, close questions
 
 * **Find bar** (`find.rs` the pure model, `view/find_ui.rs` the bar and its keys, `view.rs` the highlight painting). The action
-  `find_in_terminal` (Ctrl+Shift+H, palette, right-click menu "Find in terminal") opens a bar in the pane's terminal view, so it works for
-  local, SSH, telnet and serial panes alike. Ctrl+Shift+F is the bookmark search and plain Ctrl+F is never taken. The search runs over the
+  `find_in_terminal` (Ctrl+Shift+F, palette, right-click menu "Find in terminal") opens a bar in the pane's terminal view, so it works for
+  local, SSH, telnet and serial panes alike. Plain Ctrl+F is never taken. The search runs over the
   whole emulator grid, scrollback included, with `alacritty_terminal`'s `RegexIter`; the query is escaped unless the regex switch is on, and
   the case rule is written into the pattern (the emulator's own default is smart case). Matches are kept in stable rows
   (`Grid::scrolled_lines() + line`), so they stay put while output scrolls, and the current match survives a new search of the same query.
@@ -251,7 +251,7 @@ single keyboard owner from state.
   actions were dropped after rc.4 as redundant: a stored or imported binding that names one binds the plain split in the same
   direction, with no problem reported, and is written back as stored until the plain split's key is changed in Settings.
 * **Default keys added in rc.4** (through `NEW_DEFAULTS`, so a chord the user already bound to something else stays theirs
-  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G, which stays free; Find in terminal is Ctrl+Shift+H), broadcast to this tab Ctrl+Shift+F3, to all tabs
+  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6, broadcast to this tab Ctrl+Shift+F3, to all tabs
   Ctrl+Shift+F4, stop broadcast Ctrl+Shift+F5. They are function keys on purpose: Ctrl+Alt+Shift+letter is what AltGr+Shift+letter produces on some layouts.
 * **Review follow-ups (rc.4).**
   * A local tab shows the running program's own title after its stable label, in dimmer text and cut short with an ellipsis

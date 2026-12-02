@@ -4,6 +4,7 @@ Back to the [README](../../README.md).
 
 What a shell tells the terminal about itself, through escape sequences programs already send. **Nothing is injected into your
 shell**: it is off until you add a few lines to your shell's start-up file, and NekoTerm never edits that file.
+A local shell that sends no prompt marks gets a one-time hint (a toast with **Set up**, which opens "Show shell integration setup") within about 30 seconds of becoming the active pane (two checks 10 seconds apart must find it without marks); it is shown once, never again (`ui.shell_integration_hint_shown`), and never in a temporary profile.
 
 * **Working directory per pane.** **Terminal output never chooses a directory NekoTerm acts on.** What a program prints (OSC 7
   `file://host/path`, OSC 9;9 a plain path) is only ever *shown*; where a new tab or split starts comes only from the operating system.

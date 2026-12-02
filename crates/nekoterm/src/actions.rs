@@ -342,7 +342,10 @@ pub struct KindInfo {
 #[cfg(not(target_os = "macos"))]
 mod os_defaults {
     pub const NEW_TAB: &[&str] = &["ctrl-shift-t"];
-    pub const CLOSE_TAB: &[&str] = &["ctrl-shift-w"];
+    /// No default: Ctrl+Shift+W closes the focused pane (and the tab with it when it is the tab's
+    /// only pane), the common terminal convention. The tab's close button, its menu and the
+    /// palette still close a whole tab.
+    pub const CLOSE_TAB: &[&str] = &[];
     pub const SETTINGS: &[&str] = &["ctrl-,"];
     pub const COMMAND_PALETTE: &[&str] = &["ctrl-shift-p"];
     pub const FONT_INCREASE: &[&str] = &["ctrl-=", "ctrl-shift-=", "ctrl-+"];
@@ -351,7 +354,8 @@ mod os_defaults {
     /// Ctrl+Shift+Q on Linux and Windows (plain Ctrl+Q is the terminal's XON / quoted-insert key,
     /// which the shell and its programs need).
     pub const QUIT: &[&str] = &["ctrl-shift-q"];
-    pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-h"];
+    /// Ctrl+Shift+F, the common terminal convention (the bookmark search has no default key).
+    pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-f"];
     /// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
     /// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
     pub const SWITCH_TAB: [&[&str]; 9] = [
@@ -370,7 +374,7 @@ mod os_defaults {
 #[cfg(target_os = "macos")]
 mod os_defaults {
     pub const NEW_TAB: &[&str] = &["cmd-t", "ctrl-shift-t"];
-    pub const CLOSE_TAB: &[&str] = &["cmd-w", "ctrl-shift-w"];
+    pub const CLOSE_TAB: &[&str] = &["cmd-w"];
     pub const SETTINGS: &[&str] = &["cmd-,", "ctrl-,"];
     pub const COMMAND_PALETTE: &[&str] = &["cmd-shift-p", "ctrl-shift-p"];
     pub const FONT_INCREASE: &[&str] = &[
@@ -384,7 +388,7 @@ mod os_defaults {
     pub const FONT_DECREASE: &[&str] = &["cmd--", "ctrl--"];
     pub const FONT_RESET: &[&str] = &["cmd-0", "ctrl-0"];
     pub const QUIT: &[&str] = &["cmd-q"];
-    pub const FIND_IN_TERMINAL: &[&str] = &["cmd-f", "ctrl-shift-h"];
+    pub const FIND_IN_TERMINAL: &[&str] = &["cmd-f", "ctrl-shift-f"];
     pub const SWITCH_TAB: [&[&str]; 9] = [
         &["cmd-1", "ctrl-alt-1"],
         &["cmd-2", "ctrl-alt-2"],
@@ -474,7 +478,8 @@ pub const KINDS: &[KindInfo] = &[
     plain(
         "quick_connect",
         "Quick connect (SSH, telnet, serial, RDP, VNC)",
-        &["ctrl-shift-n"],
+        // Ctrl+Shift+G ("go"): Ctrl+Shift+N is New window, the common convention.
+        &["ctrl-shift-g"],
     ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
     plain(
@@ -487,7 +492,8 @@ pub const KINDS: &[KindInfo] = &[
         "Focus the bookmark list",
         &["ctrl-shift-e"],
     ),
-    plain("focus_search", "Search bookmarks", &["ctrl-shift-f"]),
+    // Ctrl+Shift+L ("look up"): Ctrl+Shift+F is Find in terminal, the common convention.
+    plain("focus_search", "Search bookmarks", &["ctrl-shift-l"]),
     plain("new_bookmark", "New bookmark", &["ctrl-shift-o"]),
     plain("new_group", "New group", &["ctrl-shift-f6"]),
     plain("settings", "Settings", os_defaults::SETTINGS),
@@ -663,11 +669,13 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
-    // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
+    // Ctrl+Shift+Y: Ctrl+Shift+F is Find in terminal, and the other free Ctrl+Shift letters
     // are kept for tests, the shell or the platform; no terminal program uses this one.
     plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
     plain("port_forwards", "Port forwards", &[]),
-    plain("close_pane", "Close pane", &["ctrl-shift-x"]),
+    // Ctrl+Shift+W, the common terminal convention: the focused pane, and the tab with it when
+    // it is the tab's only pane.
+    plain("close_pane", "Close pane", &["ctrl-shift-w"]),
     plain("detach_pane", "Detach pane to new tab", &[]),
     KindInfo {
         id: "focus_pane",
@@ -858,25 +866,25 @@ pub const KINDS: &[KindInfo] = &[
                 id: "snap_left_half",
                 title: "Snap pane to left half",
                 args: &[("zone", "left_half")],
-                defaults: &["ctrl-alt-left"],
+                defaults: &[],
             },
             Preset {
                 id: "snap_right_half",
                 title: "Snap pane to right half",
                 args: &[("zone", "right_half")],
-                defaults: &["ctrl-alt-right"],
+                defaults: &[],
             },
             Preset {
                 id: "snap_top_half",
                 title: "Snap pane to top half",
                 args: &[("zone", "top_half")],
-                defaults: &["ctrl-alt-up"],
+                defaults: &[],
             },
             Preset {
                 id: "snap_bottom_half",
                 title: "Snap pane to bottom half",
                 args: &[("zone", "bottom_half")],
-                defaults: &["ctrl-alt-down"],
+                defaults: &[],
             },
             Preset {
                 id: "snap_top_left",
@@ -983,8 +991,8 @@ pub const KINDS: &[KindInfo] = &[
         "Copy the output of the last command",
         &[],
     ),
-    // Ctrl+Shift+H: Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and
-    // its programs (readline, editors), so the terminal never takes it. Ctrl+Shift+H was free.
+    // Ctrl+Shift+F, the common terminal convention. Plain Ctrl+F belongs to the shell and
+    // its programs (readline, editors), so the terminal never takes it.
     // On macOS Cmd+F is free and standard.
     plain(
         "find_in_terminal",
@@ -1056,7 +1064,8 @@ pub const KINDS: &[KindInfo] = &[
     plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
     plain("toggle_widgets", "Toggle widgets drawer", &[]),
     plain("manage_mcp_servers", "Manage MCP servers", &[]),
-    plain("new_window", "New window", &["ctrl-alt-n"]),
+    // Ctrl+Shift+N, the common convention (Ctrl+Alt+N is AltGr+N on many keyboard layouts).
+    plain("new_window", "New window", &["ctrl-shift-n"]),
     plain("move_tab_to_new_window", "Move tab to new window", &[]),
     plain(
         "inband_send_file",
@@ -2351,31 +2360,13 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     // Floating panes & edge snapping: added with Wave 4 so user bindings on these chords win.
     (Action::ToggleFloatPane, "ctrl-shift-f7"),
     (Action::ToggleQuickCommands, "ctrl-shift-f8"),
-    (
-        Action::SnapPane {
-            zone: crate::ui::floating::SnapZone::LeftHalf,
-        },
-        "ctrl-alt-left",
-    ),
-    (
-        Action::SnapPane {
-            zone: crate::ui::floating::SnapZone::RightHalf,
-        },
-        "ctrl-alt-right",
-    ),
-    (
-        Action::SnapPane {
-            zone: crate::ui::floating::SnapZone::TopHalf,
-        },
-        "ctrl-alt-up",
-    ),
-    (
-        Action::SnapPane {
-            zone: crate::ui::floating::SnapZone::BottomHalf,
-        },
-        "ctrl-alt-down",
-    ),
-    (Action::NewWindow, "ctrl-alt-n"),
+    // The new-user pass (the owner, 2026-12-02): keys moved to the common terminal conventions.
+    // A user's own binding on one of these chords keeps it.
+    (Action::FindInTerminal, "ctrl-shift-f"),
+    (Action::ClosePane, "ctrl-shift-w"),
+    (Action::NewWindow, "ctrl-shift-n"),
+    (Action::QuickConnect, "ctrl-shift-g"),
+    (Action::FocusSearch, "ctrl-shift-l"),
     #[cfg(target_os = "macos")]
     (Action::SwitchToTab { index: 1 }, "cmd-1"),
     #[cfg(target_os = "macos")]
@@ -3155,7 +3146,7 @@ mod tests {
             ("new_tab", "ctrl-shift-j"),
             ("next_tab", "alt-n"),
             ("font_increase", "alt-i"),
-            ("close_tab", ""),
+            ("close_pane", ""),
             ("quit", "ctrl-alt-q"),
         ] {
             o.insert(k.to_string(), v.to_string());
@@ -3178,7 +3169,7 @@ mod tests {
                 change: FontChange::Increase
             })
         );
-        assert!(k.chords(&Action::CloseTab).is_empty());
+        assert!(k.chords(&Action::ClosePane).is_empty());
         assert_eq!(k.overrides(), o, "written back exactly as stored");
     }
 
@@ -3606,11 +3597,11 @@ mod tests {
         let (new_tab, new_group, settings) = (Action::NewTab, Action::NewGroup, Action::Settings);
         assert_eq!(
             k.rebind(&new_tab, "ctrl-shift-w"),
-            Err(BindError::Conflict(Action::CloseTab))
+            Err(BindError::Conflict(Action::ClosePane))
         );
         assert_eq!(
             k.rebind(&new_tab, "ctrl-shift-w").unwrap_err().to_string(),
-            "already used by \"Close tab\""
+            "already used by \"Close pane\""
         );
         assert_eq!(k.rebind(&new_tab, "t"), Err(BindError::NeedsModifier));
         assert_eq!(
@@ -3653,20 +3644,20 @@ mod tests {
         assert!(k.overrides().is_empty());
         k.rebind_confirmed(&Action::Settings, "alt-s")
             .expect("rebind");
-        k.unbind(&Action::CloseTab).expect("unbind");
+        k.unbind(&Action::ClosePane).expect("unbind");
         let o = k.overrides();
         assert_eq!(o.len(), 2);
         assert_eq!(o.get("settings").map(String::as_str), Some("alt-s"));
-        assert_eq!(o.get("close_tab").map(String::as_str), Some(""));
+        assert_eq!(o.get("close_pane").map(String::as_str), Some(""));
         let k2 = Keymap::from_overrides(&o);
         assert_eq!(
             k2.lookup(&Chord::from_key("s", false, true, false)),
             Some(Action::Settings)
         );
-        assert!(k2.chords(&Action::CloseTab).is_empty());
+        assert!(k2.chords(&Action::ClosePane).is_empty());
         let mut k3 = k2.clone();
         k3.reset(&Action::Settings);
-        k3.reset(&Action::CloseTab);
+        k3.reset(&Action::ClosePane);
         assert!(k3.overrides().is_empty());
     }
 
@@ -3839,12 +3830,15 @@ mod tests {
 
     #[test]
     fn a_garbage_chord_on_a_listed_id_is_a_problem_not_a_silent_unbind() {
-        let o = map(&[("new_tab", "garbage value"), ("close_tab", "")]);
+        let o = map(&[("new_tab", "garbage value"), ("close_pane", "")]);
         let k = Keymap::from_overrides(&o);
         assert_eq!(k.problems().len(), 1, "{:?}", k.problems());
         assert_eq!(k.problems()[0].key, "new_tab");
         assert_eq!(k.lookup(&chord("ctrl-shift-t")), Some(Action::NewTab));
-        assert!(k.chords(&Action::CloseTab).is_empty(), "\"\" still unbinds");
+        assert!(
+            k.chords(&Action::ClosePane).is_empty(),
+            "\"\" still unbinds"
+        );
         assert_eq!(k.overrides(), o, "kept verbatim until the row is changed");
     }
 
@@ -5043,35 +5037,45 @@ mod tests {
         assert!(!evil.title().contains('\u{202E}'));
     }
 
+    /// The new-user pass (the owner, 2026-12-02): keys that moved away from an action leave it
+    /// unbound, and the snap actions have no default keys (they stay in the palette).
     #[test]
-    fn floating_and_snap_defaults_are_in_new_defaults_and_non_altgr() {
+    fn keys_moved_by_the_new_user_pass_leave_their_old_chords_free() {
         use crate::ui::floating::SnapZone;
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        for old in [
+            "ctrl-shift-h",
+            "ctrl-shift-x",
+            "ctrl-alt-n",
+            "ctrl-alt-left",
+            "ctrl-alt-right",
+            "ctrl-alt-up",
+            "ctrl-alt-down",
+        ] {
+            assert_eq!(k.lookup(&chord(old)), None, "{old} is unbound");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(k.chords(&Action::CloseTab).is_empty());
+        for zone in [
+            SnapZone::LeftHalf,
+            SnapZone::RightHalf,
+            SnapZone::TopHalf,
+            SnapZone::BottomHalf,
+        ] {
+            assert!(k.chords(&Action::SnapPane { zone }).is_empty());
+        }
+    }
+
+    #[test]
+    fn later_default_keys_are_in_new_defaults_and_non_altgr() {
         let expected = [
             (Action::ToggleFloatPane, "ctrl-shift-f7"),
-            (
-                Action::SnapPane {
-                    zone: SnapZone::LeftHalf,
-                },
-                "ctrl-alt-left",
-            ),
-            (
-                Action::SnapPane {
-                    zone: SnapZone::RightHalf,
-                },
-                "ctrl-alt-right",
-            ),
-            (
-                Action::SnapPane {
-                    zone: SnapZone::TopHalf,
-                },
-                "ctrl-alt-up",
-            ),
-            (
-                Action::SnapPane {
-                    zone: SnapZone::BottomHalf,
-                },
-                "ctrl-alt-down",
-            ),
+            // The new-user pass: keys moved to the common terminal conventions.
+            (Action::FindInTerminal, "ctrl-shift-f"),
+            (Action::ClosePane, "ctrl-shift-w"),
+            (Action::NewWindow, "ctrl-shift-n"),
+            (Action::QuickConnect, "ctrl-shift-g"),
+            (Action::FocusSearch, "ctrl-shift-l"),
         ];
         let k = Keymap::from_overrides(&BTreeMap::new());
         assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());

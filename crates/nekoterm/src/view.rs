@@ -1045,6 +1045,17 @@ impl TerminalView {
             .map_or(0, |t| t.term.lock().grid().display_offset())
     }
 
+    /// Has the program sent a shell-integration prompt mark in this session (`shell_hint`)?
+    pub fn shell_integration_seen(&self) -> bool {
+        self.lifecycle.terminal().is_some_and(|t| {
+            t.shared
+                .shell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .integration_seen()
+        })
+    }
+
     /// The session is attached and has not ended (the exit flag is set before the lifecycle moves
     /// to `Ended`).
     pub fn session_live(&self) -> bool {

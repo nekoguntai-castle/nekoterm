@@ -188,7 +188,7 @@ palette "stop broadcast typing" 0.8
 
 # --- 4. a pane at an SSH password prompt refuses
 # The "Typed" bookmark has no saved password: it asks for one, and so does a reconnect.
-key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
 key y 3.5
 $XI type "$PASSWORD"; key Return 4.0
 $XI type "echo SSH-READY-\$((6*7))"; key Return 1.5
