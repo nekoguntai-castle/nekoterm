@@ -24,6 +24,12 @@ pub(super) struct Dock {
     pub state: PaneState,
 }
 
+/// A confirmed terminal drag-and-drop upload waiting for a host's docked SFTP browser to open.
+pub(super) struct PendingDropUpload {
+    pub target_dir: Option<String>,
+    pub paths: Vec<std::path::PathBuf>,
+}
+
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
 
@@ -411,9 +417,42 @@ impl Root {
 
     // ------------------------------------------------------------ the remote browser
 
+    /// Release an in-flight `dock_opening` slot and drop any queued terminal-drop uploads waiting
+    /// on that connection, notifying the user once.
+    pub(super) fn cancel_dock_opening(
+        &mut self,
+        host: &files_toggle::HostKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_opening.remove(host);
+        if let Some(pending) = self.pending_drop_uploads.remove(host)
+            && !pending.is_empty()
+        {
+            self.toast(
+                ToastLevel::Warning,
+                "Could not open the file transfer connection; queued upload was cancelled.".into(),
+                cx,
+            );
+        }
+    }
+
     /// Open the docked browser for the active SSH pane's host, unless there is one already.
     pub(super) fn open_dock_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, ps)) = self.ws.active_pane() else {
+        let Some((id, _)) = self.ws.active_pane() else {
+            return;
+        };
+        self.open_dock_for_pane(id, window, cx);
+    }
+
+    /// Open the docked browser for SSH pane `pane_id`'s host, unless one already exists or is
+    /// currently opening.
+    pub(super) fn open_dock_for_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane(pane_id) else {
             return;
         };
         let Pane::Ssh(v) = &ps.view else {
@@ -448,7 +487,7 @@ impl Root {
                     )
                     .is_none()
                 {
-                    self.dock_opening.remove(&host);
+                    self.cancel_dock_opening(&host, cx);
                 }
             }
         }
@@ -473,10 +512,22 @@ impl Root {
             return false;
         };
         let host = v.read(cx).host_key();
+        let ssh_entity = v.clone();
         self.dock_opening.remove(&host);
+        let queued = self.pending_drop_uploads.remove(&host).unwrap_or_default();
         // A second opening that finished after the first one is dropped, not put in its place:
         // the first may be showing a prompt the user is answering.
-        if self.dock_at(&host).is_some() {
+        if let Some(existing_idx) = self.dock_at(&host) {
+            if !queued.is_empty()
+                && let Pane::Ssh(existing_ssh) = &self.docks[existing_idx].state.view
+            {
+                let existing_ssh = existing_ssh.clone();
+                existing_ssh.update(cx, |s, cx| {
+                    for item in queued {
+                        s.queue_drop_upload(item.target_dir, item.paths, cx);
+                    }
+                });
+            }
             return false;
         }
         let private = host_is_private(&host);
@@ -496,8 +547,297 @@ impl Root {
             _sub: Some(sub),
         };
         self.docks.push(Dock { id, host, state });
+        if !queued.is_empty() {
+            ssh_entity.update(cx, |s, cx| {
+                for item in queued {
+                    s.queue_drop_upload(item.target_dir, item.paths, cx);
+                }
+            });
+        }
         cx.notify();
         true
+    }
+
+    // ------------------------------------------------------------ terminal file drop (SSH)
+
+    /// Reveal the remote Files view in the left panel transiently without altering saved mode
+    /// preferences or stealing keyboard focus from the active terminal.
+    fn reveal_dock_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panel.mode.shows_files() {
+            self.panel.mode = PanelMode::Both;
+        }
+        if !self.panel.side.shows_remote() {
+            self.panel.side = FilesSide::Both;
+        }
+        if !self.sidebar_visible {
+            self.set_sidebar_visible(true, window, cx);
+        }
+        self.ensure_local(window, cx);
+        cx.notify();
+    }
+
+    /// Find an existing non-dead Files-mode `SshView` for `host` (either in a tab pane or docked),
+    /// preferring one whose SFTP session is already connected. Returns `(view, is_docked)`.
+    fn find_live_files_ssh_for_host(
+        &self,
+        pane_id: PaneId,
+        host: &files_toggle::HostKey,
+        cx: &gpui::App,
+    ) -> Option<(Entity<SshView>, bool)> {
+        let mut fallback: Option<(Entity<SshView>, bool)> = None;
+        let consider = |v: &Entity<SshView>,
+                        is_docked: bool,
+                        fallback: &mut Option<(Entity<SshView>, bool)>|
+         -> Option<(Entity<SshView>, bool)> {
+            let ssh = v.read(cx);
+            if !ssh.is_files() || &ssh.host_key() != host || ssh.is_failed_or_ended() {
+                return None;
+            }
+            if ssh.files_view().is_some_and(|f| f.read(cx).is_connected()) {
+                return Some((v.clone(), is_docked));
+            }
+            if fallback.is_none() {
+                *fallback = Some((v.clone(), is_docked));
+            }
+            None
+        };
+
+        // 1. Files panes in the same tab as the drop target.
+        if let Some(tab) = self.ws.tab_index_of(pane_id) {
+            for (_, ps) in self.ws.panes_of(tab) {
+                if let Pane::Ssh(v) = &ps.view
+                    && let Some(found) = consider(v, false, &mut fallback)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        // 2. Docked browser for this host.
+        if let Some(i) = self.dock_at(host)
+            && let Pane::Ssh(v) = &self.docks[i].state.view
+            && let Some(found) = consider(v, true, &mut fallback)
+        {
+            return Some(found);
+        }
+        // 3. Files panes in any other tab.
+        for (_, ps) in self.ws.panes() {
+            if let Pane::Ssh(v) = &ps.view
+                && let Some(found) = consider(v, false, &mut fallback)
+            {
+                return Some(found);
+            }
+        }
+        fallback
+    }
+
+    /// Current remote folder of any open `FilesView` for `host`, if known.
+    fn open_files_cwd_for_host(
+        &self,
+        pane_id: PaneId,
+        host: &files_toggle::HostKey,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let (ssh, _) = self.find_live_files_ssh_for_host(pane_id, host, cx)?;
+        let files = ssh.read(cx).files_view()?;
+        files.read(cx).cwd_str().map(str::to_string)
+    }
+
+    /// Handle OS file(s) dropped onto a running SSH terminal pane: always open the confirmation
+    /// dialog so untrusted OSC 7 CWD text is verified before uploading (or offer pasting paths).
+    pub(super) fn ssh_external_drop(
+        &mut self,
+        pane_id: PaneId,
+        paths: Vec<std::path::PathBuf>,
+        reported_cwd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(ps) = self.ws.pane(pane_id) else {
+            return;
+        };
+        let Pane::Ssh(v) = &ps.view else {
+            return;
+        };
+        {
+            let ssh = v.read(cx);
+            if ssh.is_files() || ssh.is_failed_or_ended() || ssh.has_prompt() {
+                return;
+            }
+        }
+        let host_key = v.read(cx).host_key();
+        let host_label = {
+            let stable = ps.stable_label(cx);
+            if stable.trim().is_empty() {
+                v.read(cx).target_display()
+            } else {
+                stable
+            }
+        };
+        let open_files_cwd = self.open_files_cwd_for_host(pane_id, &host_key, cx);
+        let initial_dir = crate::drop_escape::resolve_drop_remote_dir(
+            reported_cwd.as_deref(),
+            open_files_cwd.as_deref(),
+        );
+        let summary = crate::drop_escape::drop_summary_label(&paths);
+        let folder_count = paths.iter().filter(|p| p.is_dir()).count();
+
+        let this_upload = cx.entity();
+        let upload_paths = paths.clone();
+        let this_paste = cx.entity();
+        let paste_paths = paths;
+
+        let spec = crate::drop_upload_dialog::DropUploadSpec {
+            host_label,
+            summary,
+            folder_count,
+            initial_dir,
+            on_upload: std::rc::Rc::new(move |target_dir, window, cx| {
+                this_upload.update(cx, |r, cx| {
+                    r.start_ssh_drop_upload(pane_id, target_dir, upload_paths.clone(), window, cx)
+                })
+            }),
+            on_paste: std::rc::Rc::new(move |_window, cx| {
+                this_paste.update(cx, |r, cx| {
+                    r.paste_ssh_drop_paths(pane_id, paste_paths.clone(), cx)
+                })
+            }),
+        };
+        self.open_dialog(DialogKind::DropUpload(spec), window, cx);
+    }
+
+    fn start_ssh_drop_upload(
+        &mut self,
+        pane_id: PaneId,
+        target_dir: Option<String>,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(ps) = self.ws.pane(pane_id) else {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH pane closed before upload started.".into(),
+                cx,
+            );
+            return;
+        };
+        let Pane::Ssh(ssh_view) = &ps.view else {
+            return;
+        };
+        let host = ssh_view.read(cx).host_key();
+        let ssh_dead = ssh_view.read(cx).is_failed_or_ended();
+
+        let count = paths.len();
+        let items = if count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{count} items")
+        };
+        let dest_label = match target_dir.as_deref() {
+            Some(d) if !d.is_empty() => crate::ui::display::display_text(d, 80),
+            _ => "remote home".to_string(),
+        };
+        let toast_msg = format!("Uploading {items} to {dest_label}");
+
+        // Reuse an already live/connecting Files view for this host if present.
+        if let Some((files_ssh, is_docked)) = self.find_live_files_ssh_for_host(pane_id, &host, cx)
+        {
+            if is_docked {
+                self.reveal_dock_files(window, cx);
+            }
+            files_ssh.update(cx, |s, cx| s.queue_drop_upload(target_dir, paths, cx));
+            self.toast(ToastLevel::Info, toast_msg, cx);
+            return;
+        }
+
+        // If a disconnected docked browser exists for this host, reconnect it and queue the upload.
+        if let Some(i) = self.dock_at(&host) {
+            let dock_id = self.docks[i].id;
+            let dock_ssh = self.dock_view(dock_id);
+            self.reveal_dock_files(window, cx);
+            self.reconnect_dock(dock_id, false, window, cx);
+            if let Some(v) = dock_ssh {
+                v.update(cx, |s, _| {
+                    s.queue_drop_upload_for_reconnect(target_dir, paths)
+                });
+            }
+            self.toast(ToastLevel::Info, toast_msg, cx);
+            return;
+        }
+
+        if ssh_dead {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH session disconnected before upload started.".into(),
+                cx,
+            );
+            return;
+        }
+
+        // Otherwise open a docked Files browser for this host (reusing the active SSH lease when
+        // possible) and hand off the upload as soon as the dock is installed.
+        self.pending_drop_uploads
+            .entry(host.clone())
+            .or_default()
+            .push(PendingDropUpload { target_dir, paths });
+        self.reveal_dock_files(window, cx);
+        self.open_dock_for_pane(pane_id, window, cx);
+        // Only announce uploading if the dock opened or is actively opening (not cancelled sync).
+        if self.dock_at(&host).is_some() || self.dock_opening.contains_key(&host) {
+            self.toast(ToastLevel::Info, toast_msg, cx);
+        }
+    }
+
+    fn paste_ssh_drop_paths(
+        &mut self,
+        pane_id: PaneId,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(term) = self.ws.pane(pane_id).and_then(|p| p.view.terminal(cx)) else {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH pane is no longer running; nothing was pasted.".into(),
+                cx,
+            );
+            return;
+        };
+        if !term.read(cx).session_live() {
+            self.toast(
+                ToastLevel::Warning,
+                "The SSH session is not running; nothing was pasted.".into(),
+                cx,
+            );
+            return;
+        }
+        if term.read(cx).input_hidden() {
+            self.toast(
+                ToastLevel::Warning,
+                "Did not paste dropped path(s) into a password prompt.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(formatted) = crate::drop_escape::format_paths_for_shell(
+            &paths,
+            nekoterm_core::shell::ShellKind::Posix,
+        ) else {
+            self.toast(
+                ToastLevel::Warning,
+                "Could not paste dropped path(s): unsupported characters.".into(),
+                cx,
+            );
+            return;
+        };
+        term.update(cx, |v, cx| {
+            v.paste_text(&formatted, cx);
+        });
     }
 
     /// A browser leaves the panel: its transfers are cancelled and the clean-up of partial files

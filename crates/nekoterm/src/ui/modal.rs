@@ -327,6 +327,20 @@ mod tests {
             then: Rc::new(|_, _, _| {}),
         })));
 
+        assert!(!backdrop_dismisses(&DialogKind::DropUpload(
+            crate::drop_upload_dialog::DropUploadSpec {
+                host_label: "web-01".into(),
+                summary: "report.pdf".into(),
+                folder_count: 0,
+                initial_dir: crate::drop_escape::DropTargetDir {
+                    path: "/tmp".into(),
+                    source: crate::drop_escape::DropDirSource::ReportedCwd,
+                },
+                on_upload: Rc::new(|_, _, _| {}),
+                on_paste: Rc::new(|_, _| {}),
+            }
+        )));
+
         let (tx, _rx) = futures::channel::oneshot::channel::<Answer>();
         assert!(!backdrop_dismisses(&DialogKind::X11Trust(
             crate::app::X11TrustSpec {

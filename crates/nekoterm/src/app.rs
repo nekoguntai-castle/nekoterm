@@ -377,6 +377,8 @@ pub enum DialogKind {
     PortForwards(PortForwardsSpec),
     /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
     Paste(crate::paste_dialog::PasteSpec),
+    /// Confirmation before uploading local file(s) dropped onto an SSH terminal pane.
+    DropUpload(crate::drop_upload_dialog::DropUploadSpec),
     /// Prompt for `{{placeholder}}` variables of a quick command (`quick_prompt.rs`).
     QuickPrompt(crate::quick_prompt::QuickPromptSpec),
     Prompt(PromptSpec),

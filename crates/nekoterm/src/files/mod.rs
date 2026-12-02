@@ -287,6 +287,12 @@ pub fn files_title(host: &str, cwd: &[u8]) -> String {
     }
 }
 
+struct PendingUpload {
+    /// Confirmed remote directory, or `None` to upload into the SFTP home directory once resolved.
+    into: Option<RemotePath>,
+    paths: Vec<PathBuf>,
+}
+
 pub struct FilesView {
     host: String,
     link: Link,
@@ -365,6 +371,8 @@ pub struct FilesView {
     list_h: Rc<std::cell::Cell<f32>>,
     /// Docked: closes this browser (the × on its path line).
     dock_close: Option<rows::CrumbFn>,
+    /// Confirmed terminal-drop uploads waiting for SFTP connect or remote home resolution.
+    pending_uploads: Vec<PendingUpload>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -518,6 +526,7 @@ impl FilesView {
             marked: false,
             list_h: Rc::new(std::cell::Cell::new(0.0)),
             dock_close: None,
+            pending_uploads: Vec::new(),
         }
     }
 
@@ -543,6 +552,7 @@ impl FilesView {
             let p = self.cwd.clone();
             self.start_list(p, true, cx);
         }
+        self.flush_pending_uploads(cx);
         cx.notify();
     }
 
@@ -551,6 +561,14 @@ impl FilesView {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
+            if matches!(link, Link::Down(_)) && !self.pending_uploads.is_empty() {
+                self.pending_uploads.clear();
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection ended before the queued upload could start.".into(),
+                    cx,
+                );
+            }
             if self.editing_path {
                 self.editing_path = false;
                 self.reset_path_text(cx);
@@ -586,6 +604,100 @@ impl FilesView {
 
     pub fn title(&self) -> String {
         files_title(&self.host, self.cwd.as_bytes())
+    }
+
+    /// Current remote directory as UTF-8, if known and non-empty.
+    pub fn cwd_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.cwd.as_bytes())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True while an SFTP session is attached and active.
+    pub fn is_connected(&self) -> bool {
+        self.link == Link::Up
+    }
+
+    /// Start uploading `paths` into `into` (or remote home when `None`), queueing until SFTP
+    /// attaches or home resolves if the connection is still coming up.
+    pub fn queue_or_upload_paths(
+        &mut self,
+        into: Option<RemotePath>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let target = into.filter(|p| !p.is_empty());
+        match &self.link {
+            Link::Up => match target {
+                Some(dir) => self.upload_paths(dir, paths, cx),
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, paths, cx);
+                    } else {
+                        self.pending_uploads
+                            .push(PendingUpload { into: None, paths });
+                        self.ensure_home_lookup();
+                    }
+                }
+            },
+            Link::Connecting => {
+                self.pending_uploads.push(PendingUpload {
+                    into: target,
+                    paths,
+                });
+            }
+            Link::Down(_) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection is down, so nothing was uploaded.".into(),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn ensure_home_lookup(&mut self) {
+        if self.home_task.is_some() || self.home.is_some() {
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            return;
+        };
+        let epoch = self.attach_epoch;
+        let tx = self.tx.clone();
+        self.home_task = runtime::spawn(async move {
+            let r = client.home().await;
+            let _ = tx.unbounded_send(Msg::Home(epoch, r));
+        })
+        .ok()
+        .map(AbortOnDrop);
+    }
+
+    fn flush_pending_uploads(&mut self, cx: &mut Context<Self>) {
+        if self.link != Link::Up || self.pending_uploads.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_uploads);
+        let mut waiting_home = Vec::new();
+        for item in pending {
+            match item.into {
+                Some(dir) => self.upload_paths(dir, item.paths, cx),
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, item.paths, cx);
+                    } else {
+                        waiting_home.push(item);
+                    }
+                }
+            }
+        }
+        if !waiting_home.is_empty() {
+            self.pending_uploads = waiting_home;
+            self.ensure_home_lookup();
+        }
     }
 
     /// Docked in the left panel (`Some(server name)`): the compact layout, with `close` behind a
@@ -828,9 +940,20 @@ impl FilesView {
                 if self.cwd.is_empty() && self.pending_cwd.is_none() {
                     self.start_list(h, false, cx);
                 }
+                self.flush_pending_uploads(cx);
             }
             Msg::Home(_, Err(e)) => {
                 self.home_task = None;
+                let before = self.pending_uploads.len();
+                self.pending_uploads.retain(|item| item.into.is_some());
+                if self.pending_uploads.len() < before {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Could not resolve the remote home folder; queued upload was cancelled."
+                            .into(),
+                        cx,
+                    );
+                }
                 self.say(
                     format!("Could not find the home folder: {}", plain_error(&e)),
                     true,

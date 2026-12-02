@@ -20,7 +20,9 @@ use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::badge;
-use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
+use crate::view::{
+    DropTargetKind, TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for,
+};
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
@@ -670,6 +672,11 @@ pub enum SshEvent {
     ScrollChanged,
     /// Unfinished transfer count changed in the embedded file browser.
     TransfersChanged,
+    /// Local OS file(s) were dropped onto the running SSH terminal pane.
+    ExternalDrop {
+        paths: Vec<PathBuf>,
+        reported_cwd: Option<String>,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -850,6 +857,8 @@ pub struct SshView {
     /// The file browser and the exact destination it was created for; stays through reconnects to
     /// the same destination and is dropped if the pane retargets to a different destination.
     files: Option<(Destination, Entity<crate::files::FilesView>)>,
+    /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
+    pending_drop_uploads: Vec<(Option<String>, Vec<PathBuf>)>,
     _files_sub: Option<Subscription>,
     /// Waits for the connection under the browser to be lost.
     _watch: Option<AbortOnDrop>,
@@ -1415,6 +1424,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
             msg_tx: None,
@@ -1503,6 +1513,7 @@ impl SshView {
             quick_secret: None,
             files_mode,
             files: None,
+            pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
             msg_tx: None,
@@ -1582,6 +1593,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
             msg_tx: Some(tx),
@@ -1799,6 +1811,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
             msg_tx: None,
@@ -2624,6 +2637,59 @@ impl SshView {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
 
+    /// The latest unmodified working directory reported by the SSH terminal (untrusted OSC 7 / 9;9).
+    pub fn terminal_reported_cwd(&self, cx: &App) -> Option<String> {
+        self.term.as_ref()?.read(cx).reported_cwd()
+    }
+
+    /// Queue confirmed terminal-drop file upload(s) on this Files-mode view. Starts immediately if
+    /// SFTP is already attached, or queues until `attach_files` runs.
+    pub fn queue_drop_upload(
+        &mut self,
+        target_dir: Option<String>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files_mode || paths.is_empty() {
+            return;
+        }
+        if let Some((_, f)) = &self.files {
+            let remote = target_dir.map(nekoterm_core::ssh::sftp::RemotePath::from);
+            f.update(cx, |f, cx| f.queue_or_upload_paths(remote, paths, cx));
+            return;
+        }
+        if matches!(self.state, State::Connecting | State::Authenticating) {
+            self.pending_drop_uploads.push((target_dir, paths));
+            return;
+        }
+        cx.emit(SshEvent::Notice(
+            "The file transfer connection is down; nothing was uploaded.".into(),
+        ));
+    }
+
+    /// Queue confirmed terminal-drop upload(s) on a Files-mode view whose reconnect was just
+    /// requested (including an async bookmark reconnect).
+    pub fn queue_drop_upload_for_reconnect(
+        &mut self,
+        target_dir: Option<String>,
+        paths: Vec<PathBuf>,
+    ) {
+        if !self.files_mode || paths.is_empty() {
+            return;
+        }
+        self.pending_drop_uploads.push((target_dir, paths));
+    }
+
+    /// Drop any uploads waiting for this Files-mode view to connect, notifying the user once.
+    pub fn cancel_pending_drop_uploads(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_drop_uploads.is_empty() {
+            self.pending_drop_uploads.clear();
+            cx.emit(SshEvent::Notice(
+                "Connection ended before the queued upload could start.".into(),
+            ));
+        }
+    }
+
     /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
     pub fn start_for_files(&self) -> SshStart {
         let mut s = start_for_files_of(&self.start, self.edited, self.independent);
@@ -3122,7 +3188,10 @@ impl SshView {
         });
         match spawned {
             Ok(h) => self._connect = Some(AbortOnDrop(h)),
-            Err(e) => self.state = State::Failed(Reason::Other(e.to_string())),
+            Err(e) => {
+                self.state = State::Failed(Reason::Other(e.to_string()));
+                self.cancel_pending_drop_uploads(cx);
+            }
         }
         self._pump = Some(cx.spawn(async move |this, cx| {
             while let Some(m) = rx.next().await {
@@ -3321,9 +3390,11 @@ impl SshView {
         );
         let carry = self.kept.take();
         let view = cx.new(|cx| {
-            TerminalView::from_connected_with(
+            let mut v = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
-            )
+            );
+            v.set_drop_target(DropTargetKind::SshRemote);
+            v
         });
         self._term_sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
@@ -3347,6 +3418,16 @@ impl SshView {
                 body: body.clone(),
             }),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::ExternalDrop(paths) => {
+                if matches!(this.state, State::Running) && !this.files_mode && this.prompt.is_none()
+                {
+                    let reported_cwd = this.terminal_reported_cwd(cx);
+                    cx.emit(SshEvent::ExternalDrop {
+                        paths: paths.clone(),
+                        reported_cwd,
+                    });
+                }
+            }
         }));
         self.term = Some(view);
         self.state = State::Running;
@@ -3701,6 +3782,7 @@ impl SshView {
 
     /// The browser inside learns that its connection is gone (or never came).
     fn files_down(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.cancel_pending_drop_uploads(cx);
         if let Some((_, f)) = &self.files {
             let why = why.to_string();
             f.update(cx, |f, cx| f.set_link(crate::files::Link::Down(why), cx));
@@ -3743,12 +3825,20 @@ impl SshView {
                     self.state = State::Failed(Reason::Other(format!(
                         "the file browser could not start: {e}"
                     )));
+                    self.cancel_pending_drop_uploads(cx);
                     return false;
                 }
             }
         }
         if let Some((_, f)) = &self.files {
-            f.update(cx, |f, cx| f.attach(sftp, cx));
+            let queued = std::mem::take(&mut self.pending_drop_uploads);
+            f.update(cx, |f, cx| {
+                f.attach(sftp, cx);
+                for (target_dir, paths) in queued {
+                    let remote = target_dir.map(nekoterm_core::ssh::sftp::RemotePath::from);
+                    f.queue_or_upload_paths(remote, paths, cx);
+                }
+            });
         }
         if let Some(tx) = self.msg_tx.clone() {
             let c = conn.clone();
