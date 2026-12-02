@@ -5,7 +5,7 @@ use super::partial::TempFiles;
 use super::progress::{ProgressSnapshot, Tracker};
 use super::transfer::{
     ControlToken, Dest, FileControl, FileEvent, FileOutcome, Place, Run, Signal, SkipReason,
-    SymlinkPolicy, TransferOptions, transfer_file,
+    TransferOptions, transfer_file,
 };
 use super::tree::{TreeReport, transfer_tree};
 use super::wire::{FileType, StatusCode};
@@ -153,7 +153,7 @@ async fn run_body(
     // An "apply to all" answer is about the attempt it was given in (see `TempFiles::clear_sticky`).
     run.temps.clear_sticky();
 
-    let follow_src = run.opts.symlinks != SymlinkPolicy::Skip;
+    let follow_src = run.opts.follow_top_level_symlink;
     let info = match if follow_src {
         src.stat().await?
     } else {

@@ -377,7 +377,6 @@ pub fn diff_maps(
         for &k in &keys {
             // Record the path itself and every ancestor prefix so a colliding parent directory
             // (`Dir` vs `dir`) also protects all descendants below it.
-            let mut end = 0usize;
             for (i, b) in k.bytes().enumerate() {
                 if b == b'/' {
                     let prefix = &k[..i];
@@ -385,10 +384,8 @@ pub fn diff_maps(
                         .entry(folded_rel_path(prefix, opts.local_rules))
                         .or_default()
                         .insert(prefix);
-                    end = i + 1;
                 }
             }
-            let _ = end;
             by_folded
                 .entry(folded_rel_path(k, opts.local_rules))
                 .or_default()
@@ -636,6 +633,7 @@ pub fn build_transfer_specs(
     overwrite_opts.conflict = ConflictPolicy::Overwrite;
     overwrite_opts.resolver = None;
     overwrite_opts.symlinks = SymlinkPolicy::Skip;
+    overwrite_opts.follow_top_level_symlink = false;
 
     for action in actions {
         match action.op {
@@ -1790,6 +1788,8 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].options.conflict, ConflictPolicy::Overwrite);
         assert_eq!(specs[0].options.symlinks, SymlinkPolicy::Skip);
+        assert!(!specs[0].options.follow_top_level_symlink);
+        assert!(!specs[1].options.follow_top_level_symlink);
         assert_eq!(
             specs[0].source,
             Location::Remote(ep, RemotePath::from("/srv/root/down.txt"))
@@ -2045,7 +2045,7 @@ mod tests {
 
         let dst = tmp.path().join("dest");
         let opts = TransferOptions {
-            symlinks: SymlinkPolicy::Skip,
+            follow_top_level_symlink: false,
             ..TransferOptions::default()
         };
         let res = run_transfer(
@@ -2062,5 +2062,78 @@ mod tests {
             super::super::engine::TransferResult::File(FileOutcome::Skipped(SkipReason::Symlink))
         );
         assert!(!dst.exists(), "skipped symlink must not create destination");
+    }
+
+    #[tokio::test]
+    async fn default_transfer_options_follow_top_level_symlink_but_skip_nested_symlinks() {
+        use super::super::engine::{TransferResult, run_transfer};
+        use super::super::transfer::{ControlToken, Place};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target_dir");
+        let outside = tmp.path().join("outside_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(target.join("plain.txt"), b"hello").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"nope").unwrap();
+
+        let top_link = tmp.path().join("top_link");
+        let nested_link = target.join("nested_link");
+
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&target, &top_link).unwrap();
+            std::os::unix::fs::symlink(&outside, &nested_link).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let linked = {
+            let mk_j = |link: &Path, dst: &Path| {
+                std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &dst.to_string_lossy(),
+                    ])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+                    || std::os::windows::fs::symlink_dir(dst, link).is_ok()
+            };
+            mk_j(&top_link, &target) && mk_j(&nested_link, &outside)
+        };
+        if !linked {
+            eprintln!("skipped: process lacks privilege to create test symlink/junction");
+            return;
+        }
+
+        let dst = tmp.path().join("copied");
+        let opts = TransferOptions {
+            symlinks: SymlinkPolicy::Skip,
+            follow_top_level_symlink: true,
+            ..TransferOptions::default()
+        };
+        let res = run_transfer(
+            &Place::Local(top_link),
+            &Place::Local(dst.clone()),
+            opts,
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        match res {
+            TransferResult::Tree { report, .. } => {
+                assert_eq!(report.files_completed, 1);
+                assert_eq!(report.files_skipped, 1);
+            }
+            other => panic!("expected tree transfer following top-level link, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dst.join("plain.txt")).unwrap(), b"hello");
+        assert!(
+            !dst.join("nested_link").exists(),
+            "nested symlink inside followed top-level directory must be skipped"
+        );
     }
 }

@@ -52,9 +52,9 @@ use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     CancellationToken, ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest,
     EndpointId, FileType, LocalNameRules, Location, PlannedAction, QueueEvent, RemotePath,
-    SftpClient, SftpError, StatusCode, SymlinkPolicy, SyncOp, TransferId, TransferOptions,
-    TransferQueue, TransferSpec, TransferState, build_mkdir_targets, build_transfer_specs,
-    local_mkdir_rel, local_remove_rel, sanitize_component,
+    SftpClient, SftpError, StatusCode, SyncOp, TransferId, TransferOptions, TransferQueue,
+    TransferSpec, TransferState, build_mkdir_targets, build_transfer_specs, local_mkdir_rel,
+    local_remove_rel, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2472,7 +2472,11 @@ impl FilesView {
                             "refused to delete symbolic link".into(),
                         );
                     }
-                    Ok(a) if a.is_dir() => match client.remove_dir(&rp).await {
+                    Ok(a) if a.is_dir() => match tokio::select! {
+                        biased;
+                        () = cancel_task.cancelled() => break,
+                        r = client.remove_dir(&rp) => r,
+                    } {
                         Ok(()) => removed += 1,
                         Err(SftpError::Status {
                             code: StatusCode::NO_SUCH_FILE,
@@ -2480,7 +2484,11 @@ impl FilesView {
                         }) => {}
                         Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
                     },
-                    Ok(_) => match client.remove_file(&rp).await {
+                    Ok(_) => match tokio::select! {
+                        biased;
+                        () = cancel_task.cancelled() => break,
+                        r = client.remove_file(&rp) => r,
+                    } {
                         Ok(()) => removed += 1,
                         Err(SftpError::Status {
                             code: StatusCode::NO_SUCH_FILE,
@@ -3308,15 +3316,10 @@ impl FilesView {
             at: ops::Where::Local(local.clone()),
             is_dir: kind == FileType::Dir,
         };
-        let mut options = self.options();
-        if kind == FileType::Symlink {
-            // The user explicitly clicked Download on a remote symlink entry.
-            options.symlinks = SymlinkPolicy::Follow;
-        }
         let spec = TransferSpec {
             source: Location::Remote(self.ep, from.join(&raw)),
             destination: Location::Local(local),
-            options,
+            options: self.options(),
             priority: 0,
         };
         self.enqueue_spec(batch, Direction::Download, label, spec, info, cx);
@@ -3802,10 +3805,26 @@ impl FilesView {
         for id in outcome.still_cleaning {
             self.ask_cleaned(id);
         }
+        let mut local_changed_dirs: Vec<PathBuf> = Vec::new();
         for id in outcome.newly_terminal {
             if let Some(r) = self.queue.result(id) {
                 self.board.add_report(id, &r);
             }
+            if self.board.row(id).is_some_and(|r| {
+                r.direction == Direction::Download && r.state == RowState::Completed
+            }) && let Some(ops::DestInfo {
+                at: ops::Where::Local(p),
+                ..
+            }) = self.dests.get(&id)
+            {
+                let dir = p.parent().unwrap_or(p).to_path_buf();
+                if !local_changed_dirs.contains(&dir) {
+                    local_changed_dirs.push(dir);
+                }
+            }
+        }
+        for dir in local_changed_dirs {
+            cx.emit(FilesEvent::LocalChanged(dir));
         }
         if outcome.completed_uploads && self.listing.state != LoadState::Loading {
             self.refresh(cx);
