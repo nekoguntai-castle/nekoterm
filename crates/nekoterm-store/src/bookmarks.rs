@@ -429,6 +429,7 @@ impl Store {
             insert_raw(tx, &b)?;
             Ok(())
         })?;
+        self.notify_event(&crate::store::StoreEvent::Bookmarks);
         Ok(b)
     }
 
@@ -498,6 +499,7 @@ impl Store {
             }
             Ok(dropped)
         })?;
+        self.notify_event(&crate::store::StoreEvent::Bookmarks);
         Ok((b, dropped))
     }
 
@@ -508,6 +510,7 @@ impl Store {
         if r.deleted.is_empty() {
             return Err(Error::not_found("bookmark", id));
         }
+        self.notify_event(&crate::store::StoreEvent::Bookmarks);
         Ok(r)
     }
 
@@ -682,13 +685,20 @@ impl Store {
             }
             Ok(())
         })?;
+        if !items.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
         Ok(items)
     }
 
     /// Ids that existed are deleted; the report says which, plus secrets to purge
     /// from a keychain and jump references left dangling.
     pub fn bulk_delete(&self, ids: &[String]) -> Result<DeleteBookmarksReport> {
-        self.with_tx(|tx| delete_raw(tx, ids))
+        let r = self.with_tx(|tx| delete_raw(tx, ids))?;
+        if !r.deleted.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(r)
     }
 
     /// Move many bookmarks into `group` (appended in the given order).
@@ -708,7 +718,11 @@ impl Store {
                 update_raw_with_stored(tx, &b, Some(&b.overrides))?;
             }
             Ok(())
-        })
+        })?;
+        if !ids.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(())
     }
 
     /// Apply `f` to each listed bookmark in one transaction (e.g. add a tag to many).
@@ -725,7 +739,7 @@ impl Store {
         mut f: impl FnMut(&mut Bookmark),
     ) -> Result<Vec<crate::secrets::SecretKey>> {
         crate::secrets::warm_resolver();
-        self.with_tx(|tx| {
+        let dropped = self.with_tx(|tx| {
             let mut all_dropped = Vec::new();
             for id in ids {
                 let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
@@ -746,7 +760,11 @@ impl Store {
                 all_dropped.extend(dropped);
             }
             Ok(all_dropped)
-        })
+        })?;
+        if !ids.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(dropped)
     }
 
     /// Persist a new manual order for the bookmarks of one group. Ids not
@@ -767,7 +785,9 @@ impl Store {
                 set_bookmark_order(tx, id, i as i64)?;
             }
             Ok(())
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        Ok(())
     }
 
     // ---- groups ------------------------------------------------------------
@@ -777,7 +797,7 @@ impl Store {
             return Err(Error::Invalid("group name is empty".into()));
         }
         let now = now_ms();
-        self.with_tx(|tx| {
+        let g = self.with_tx(|tx| {
             if let Some(p) = parent {
                 if !group_exists(tx, p)? {
                     return Err(Error::not_found("group", p));
@@ -795,7 +815,9 @@ impl Store {
             };
             insert_group_raw(tx, &g)?;
             Ok(g)
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        Ok(g)
     }
 
     pub fn get_group(&self, id: &str) -> Result<Group> {
@@ -829,6 +851,7 @@ impl Store {
         if n == 0 {
             return Err(Error::not_found("group", id));
         }
+        self.notify_event(&crate::store::StoreEvent::Groups);
         Ok(())
     }
 
@@ -842,6 +865,7 @@ impl Store {
         if n == 0 {
             return Err(Error::not_found("group", id));
         }
+        self.notify_event(&crate::store::StoreEvent::Groups);
         Ok(())
     }
 
@@ -864,7 +888,9 @@ impl Store {
             crate::env_label::set_extra(&mut g.extra, label);
             g.updated_at = now_ms();
             update_group_raw(tx, &g)
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        Ok(())
     }
 
     /// Move a group under `new_parent` (`None` = top level) at `position`
@@ -921,7 +947,9 @@ impl Store {
                 }
             }
             Ok(())
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        Ok(())
     }
 
     /// Persist a manual order for the child groups of `parent`. Unlisted
@@ -942,7 +970,9 @@ impl Store {
                 upd.execute(params![id, i as i64])?;
             }
             Ok(())
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        Ok(())
     }
 
     /// Delete a group. See [`DeleteMode`]. With the vault backend, secrets of
@@ -950,7 +980,7 @@ impl Store {
     /// keychain, call `SecretStore::delete_owner` for each id in
     /// `deleted_bookmarks`.
     pub fn delete_group(&self, id: &str, mode: DeleteMode) -> Result<DeleteReport> {
-        self.with_tx(|tx| {
+        let report = self.with_tx(|tx| {
             let g = optional(
                 tx.prepare_cached(concat!("SELECT ", group_cols!(), " FROM groups WHERE id = ?1"))?
                     .query_row([id], row_group),
@@ -1035,7 +1065,12 @@ impl Store {
                 upd.execute(params![s, i as i64])?;
             }
             Ok(report)
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        if !report.deleted_bookmarks.is_empty() || !report.moved_bookmarks.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(report)
     }
 
     /// How many bookmarks, folders and profiles name the environment label `id` (the question
@@ -1112,7 +1147,7 @@ impl Store {
     /// to the top level (one per cycle), and bookmarks pointing at a missing
     /// group are moved to the top level. Returns what changed. A no-op on healthy data.
     pub fn repair_groups(&self) -> Result<RepairReport> {
-        self.with_tx(|tx| {
+        let report = self.with_tx(|tx| {
             let groups = {
                 let mut st =
                     tx.prepare_cached(concat!("SELECT ", group_cols!(), " FROM groups"))?;
@@ -1139,7 +1174,14 @@ impl Store {
                 }
             }
             Ok(RepairReport { groups_moved_to_top: detach, bookmarks_moved_to_top: orphans })
-        })
+        })?;
+        if !report.groups_moved_to_top.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Groups);
+        }
+        if !report.bookmarks_moved_to_top.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(report)
     }
 }
 

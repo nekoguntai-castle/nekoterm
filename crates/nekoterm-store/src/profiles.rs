@@ -754,6 +754,7 @@ impl Store {
             default_cleared: false,
             bookmarks_cleared: 0,
         });
+        self.notify_event(&crate::store::StoreEvent::Profiles);
         Ok(p)
     }
 
@@ -780,6 +781,7 @@ impl Store {
                 default_cleared: false,
                 bookmarks_cleared: 0,
             });
+            self.notify_event(&crate::store::StoreEvent::Profiles);
         }
         Ok(p)
     }
@@ -840,6 +842,7 @@ impl Store {
                 default_cleared: false,
                 bookmarks_cleared: 0,
             });
+            self.notify_event(&crate::store::StoreEvent::Profiles);
         }
         Ok(p)
     }
@@ -932,6 +935,10 @@ impl Store {
             default_cleared: report.default_cleared,
             bookmarks_cleared: report.bookmarks_cleared,
         });
+        self.notify_event(&crate::store::StoreEvent::Profiles);
+        if report.bookmarks_cleared > 0 {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
         Ok(report)
     }
 

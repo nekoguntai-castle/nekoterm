@@ -552,7 +552,7 @@ impl LayoutNode {
             return;
         }
         let sum: f32 = flat.iter().map(|c| c.ratio).sum();
-        if sum.is_finite() && sum > 0.0 {
+        if sum.is_finite() && sum > 0.0 && (sum - 1.0).abs() > 1e-5 {
             for c in flat.iter_mut() {
                 c.ratio /= sum;
             }
@@ -957,7 +957,7 @@ pub(crate) fn name_taken_by_other(
     Ok(existing.is_some_and(|id| Some(id.as_str()) != self_id))
 }
 
-pub(crate) fn copy_name(c: &Connection, name: &str) -> Result<String> {
+pub(crate) fn copy_name(c: &Connection, name: &str, self_id: Option<&str>) -> Result<String> {
     let base_clean = clean_name(name).unwrap_or_else(|_| "layout".into());
     for n in 1..10_000 {
         let suffix = if n == 1 {
@@ -968,7 +968,7 @@ pub(crate) fn copy_name(c: &Connection, name: &str) -> Result<String> {
         let room = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
         let base: String = base_clean.chars().take(room).collect();
         let cand = format!("{base}{suffix}");
-        if !name_taken_by_other(c, &cand, None)? {
+        if !name_taken_by_other(c, &cand, self_id)? {
             return Ok(cand);
         }
     }
@@ -1064,7 +1064,7 @@ impl Store {
     pub fn create_layout(&self, name: &str, tree: LayoutNode) -> Result<SavedLayout> {
         let clean = clean_name(name)?;
         let (tree, json) = prepare_tree(tree)?;
-        self.with_tx(|tx| {
+        let layout = self.with_tx(|tx| {
             if name_taken_by_other(tx, &clean, None)? {
                 return Err(LayoutError::NameTaken.into());
             }
@@ -1077,7 +1077,9 @@ impl Store {
             };
             insert_raw(tx, &layout, &json, true)?;
             Ok(layout)
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Layouts);
+        Ok(layout)
     }
 
     pub fn update_layout(
@@ -1089,7 +1091,7 @@ impl Store {
     ) -> Result<SavedLayout> {
         let clean = clean_name(name)?;
         let (tree, json) = prepare_tree(tree)?;
-        self.with_tx(|tx| {
+        let layout = self.with_tx(|tx| {
             let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("layout", id))?;
             if name_taken_by_other(tx, &clean, Some(id))? {
                 return Err(LayoutError::NameTaken.into());
@@ -1106,11 +1108,18 @@ impl Store {
                 updated_at,
                 reviewed,
             })
-        })
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Layouts);
+        Ok(layout)
     }
 
     pub fn delete_layout(&self, id: &str) -> Result<bool> {
-        self.with_tx(|tx| Ok(tx.execute("DELETE FROM layouts WHERE id = ?1", [id])? > 0))
+        let deleted =
+            self.with_tx(|tx| Ok(tx.execute("DELETE FROM layouts WHERE id = ?1", [id])? > 0))?;
+        if deleted {
+            self.notify_event(&crate::store::StoreEvent::Layouts);
+        }
+        Ok(deleted)
     }
 
     /// Mark an imported layout as reviewed when its normalized tree still matches `shown_fp`.

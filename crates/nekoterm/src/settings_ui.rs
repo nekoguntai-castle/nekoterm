@@ -1309,6 +1309,11 @@ impl SettingsDialog {
                 this.sync_mcp_servers_from_global(cx);
             },
         ));
+        subs.push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(
+            |_this: &mut SettingsDialog, cx| {
+                cx.notify();
+            },
+        ));
         // The root ended the preview by itself (another tab came to the front): the theme shown
         // as chosen goes with it.
         subs.push(cx.observe_global::<crate::app::PreviewDropped>(
@@ -1498,6 +1503,23 @@ impl SettingsDialog {
                         .insert(crate::sync_ui::SYNC_AUTO_CHECK_KEY.to_string(), true.into());
                 } else {
                     self.s.extra.remove(crate::sync_ui::SYNC_AUTO_CHECK_KEY);
+                }
+                changed = true;
+            }
+        }
+        if !self
+            .pending
+            .contains_key(crate::sync_ui::SYNC_AUTO_SYNC_KEY)
+        {
+            let fresh_auto_sync = crate::sync_ui::sync_auto_sync_of(&crate::app::settings(cx));
+            let cur_auto_sync = crate::sync_ui::sync_auto_sync_of(&self.s);
+            if fresh_auto_sync != cur_auto_sync {
+                if fresh_auto_sync {
+                    self.s
+                        .extra
+                        .insert(crate::sync_ui::SYNC_AUTO_SYNC_KEY.to_string(), true.into());
+                } else {
+                    self.s.extra.remove(crate::sync_ui::SYNC_AUTO_SYNC_KEY);
                 }
                 changed = true;
             }
@@ -3648,7 +3670,17 @@ impl SettingsDialog {
     fn render_sync_section(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let sync_disabled = crate::sync_ui::is_sync_disabled(cx);
         let sync_auto = crate::sync_ui::sync_auto_check_of(&self.s);
+        let sync_auto_sync = crate::sync_ui::sync_auto_sync_of(&self.s);
         let has_path = !crate::sync_ui::sync_path_of(&self.s).is_empty();
+        let auto_state = cx
+            .try_global::<crate::sync_auto::SyncAutoGlobal>()
+            .map(|g| g.state.clone())
+            .unwrap_or_default();
+        let auto_badge = if sync_disabled {
+            None
+        } else {
+            crate::sync_auto::status_badge(&auto_state, sync_auto_sync, has_path)
+        };
         let has_state = self
             .sync_status
             .as_ref()
@@ -3709,6 +3741,39 @@ impl SettingsDialog {
                 p,
                 cx.listener(|this, _e, _w, cx| this.disconnect_sync(cx)),
             ));
+        if let Some(badge) = auto_badge {
+            let (bg, fg) = match badge.kind {
+                crate::sync_auto::SyncBadgeKind::Syncing => {
+                    (p.accent, crate::ui::palette::text_on(p.accent))
+                }
+                crate::sync_auto::SyncBadgeKind::Synced => (p.hover, p.text),
+                crate::sync_auto::SyncBadgeKind::Conflict => {
+                    (p.danger, crate::ui::palette::text_on(p.danger))
+                }
+                crate::sync_auto::SyncBadgeKind::Attention => {
+                    (p.warn, crate::ui::palette::text_on(p.warn))
+                }
+            };
+            actions_row = actions_row.child(
+                div()
+                    .id("settings-sync-status-badge")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(hsla(bg))
+                    .text_size(px(11.0))
+                    .text_color(hsla(fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        if crate::sync_ui::is_sync_disabled(cx) {
+                            return;
+                        }
+                        this.flush(cx);
+                        cx.emit(AppRequest::Open(DialogKind::Sync));
+                    }))
+                    .child(badge.label),
+            );
+        }
         actions_row = actions_row.child(
             div()
                 .text_size(px(12.0))
@@ -3716,7 +3781,7 @@ impl SettingsDialog {
                 .child(status_line),
         );
 
-        div()
+        let mut sec = div()
             .flex()
             .flex_col()
             .child(section_title("Sync", p))
@@ -3763,7 +3828,69 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(actions_row)
+            .child(self.check_row(
+                crate::sync_ui::SYNC_AUTO_SYNC_KEY,
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .gap(px(2.0))
+                    .child(checkbox(
+                        "settings-sync-auto-sync",
+                        "Automatically sync when files or settings change",
+                        sync_auto_sync,
+                        !sync_disabled,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if crate::sync_ui::is_sync_disabled(cx) {
+                                return;
+                            }
+                            let on = !sync_auto_sync;
+                            this.queue(
+                                crate::sync_ui::SYNC_AUTO_SYNC_KEY,
+                                move |s| {
+                                    if on {
+                                        s.extra.insert(
+                                            crate::sync_ui::SYNC_AUTO_SYNC_KEY.to_string(),
+                                            true.into(),
+                                        );
+                                    } else {
+                                        s.extra.remove(crate::sync_ui::SYNC_AUTO_SYNC_KEY);
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .pl(px(22.0))
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(
+                                "Requires a remembered passphrase and unlocked secrets; pauses to review conflicts.",
+                            ),
+                    ),
+                p,
+                cx,
+            ))
+            .child(actions_row);
+        if sync_auto_sync && !sync_disabled {
+            sec = sec.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::sync_auto::format_auto_sync_status(
+                        &auto_state,
+                        sync_auto_sync,
+                        has_path,
+                        crate::sync_auto::env_blocks_auto_sync(),
+                    )),
+            );
+        }
+        sec
     }
 
     fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {

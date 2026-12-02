@@ -95,7 +95,8 @@ pub fn open(
         }
         DialogKind::Sync => {
             let d = cx.new(|cx| crate::sync_ui::SyncDialog::new(window, cx));
-            root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            root.push_modal(d.clone(), ModalRole::Sync, prev, window, cx);
+            crate::window_hub::on_sync_dialog_opened(window.window_handle().window_id(), cx);
             let d2 = d.clone();
             root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
                 d.update(cx, |d, cx| d.vault_unlocked(cx))
