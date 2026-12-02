@@ -15632,11 +15632,7 @@ mod cmd_f_routing_tests {
                         ..Modifiers::none()
                     }
                 },
-                key: if cfg!(target_os = "macos") {
-                    "f".into()
-                } else {
-                    "h".into()
-                },
+                key: "f".into(),
                 key_char: None,
             },
             is_held: false,
