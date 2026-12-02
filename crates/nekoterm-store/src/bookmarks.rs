@@ -328,7 +328,15 @@ pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Option<Bookmark>> {
 /// Bookmarks that used a deleted one as a jump host are *not* rewritten; they are
 /// reported as dangling.
 pub(crate) fn delete_raw(conn: &Connection, ids: &[String]) -> Result<DeleteBookmarksReport> {
+    Ok(delete_raw_with_pins(conn, ids)?.0)
+}
+
+fn delete_raw_with_pins(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<(DeleteBookmarksReport, usize)> {
     let mut report = DeleteBookmarksReport::default();
+    let mut deleted_pins = 0usize;
     for id in ids {
         let Some(b) = get_raw(conn, id)? else {
             continue;
@@ -341,6 +349,7 @@ pub(crate) fn delete_raw(conn: &Connection, ids: &[String]) -> Result<DeleteBook
             conn.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1")?
                 .execute([id])?;
             crate::binding::forget_owner(conn, id)?;
+            deleted_pins += crate::pinned_paths::delete_for_bookmark_raw(conn, id)?;
             report
                 .secret_keys
                 .extend(crate::secrets::secret_keys_for_bookmark(&b));
@@ -350,7 +359,7 @@ pub(crate) fn delete_raw(conn: &Connection, ids: &[String]) -> Result<DeleteBook
     if !report.deleted.is_empty() {
         report.dangling = dangling_on(conn, Some(&report.deleted))?;
     }
-    Ok(report)
+    Ok((report, deleted_pins))
 }
 
 enum DanglingFilter<'a> {
@@ -506,11 +515,14 @@ impl Store {
     /// Delete a bookmark. The report lists secrets to purge from a keychain and
     /// bookmarks left with a dangling jump reference.
     pub fn delete_bookmark(&self, id: &str) -> Result<DeleteBookmarksReport> {
-        let r = self.with_tx(|tx| delete_raw(tx, &[id.to_string()]))?;
+        let (r, deleted_pins) = self.with_tx(|tx| delete_raw_with_pins(tx, &[id.to_string()]))?;
         if r.deleted.is_empty() {
             return Err(Error::not_found("bookmark", id));
         }
         self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        if deleted_pins > 0 {
+            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
+        }
         Ok(r)
     }
 
@@ -694,9 +706,12 @@ impl Store {
     /// Ids that existed are deleted; the report says which, plus secrets to purge
     /// from a keychain and jump references left dangling.
     pub fn bulk_delete(&self, ids: &[String]) -> Result<DeleteBookmarksReport> {
-        let r = self.with_tx(|tx| delete_raw(tx, ids))?;
+        let (r, deleted_pins) = self.with_tx(|tx| delete_raw_with_pins(tx, ids))?;
         if !r.deleted.is_empty() {
             self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        if deleted_pins > 0 {
+            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
         }
         Ok(r)
     }
@@ -980,13 +995,14 @@ impl Store {
     /// keychain, call `SecretStore::delete_owner` for each id in
     /// `deleted_bookmarks`.
     pub fn delete_group(&self, id: &str, mode: DeleteMode) -> Result<DeleteReport> {
-        let report = self.with_tx(|tx| {
+        let (report, deleted_pins) = self.with_tx(|tx| {
             let g = optional(
                 tx.prepare_cached(concat!("SELECT ", group_cols!(), " FROM groups WHERE id = ?1"))?
                     .query_row([id], row_group),
             )?
             .ok_or_else(|| Error::not_found("group", id))?;
             let mut report = DeleteReport::default();
+            let mut deleted_pins = 0usize;
             match mode {
                 DeleteMode::Reparent => {
                     let parent = g.parent_id.as_deref();
@@ -1040,7 +1056,8 @@ impl Store {
                             }
                         }
                     }
-                    let r = delete_raw(tx, &all_ids)?;
+                    let (r, pins) = delete_raw_with_pins(tx, &all_ids)?;
+                    deleted_pins = pins;
                     report.deleted_bookmarks = r.deleted;
                     report.secret_keys = r.secret_keys;
                     report.dangling = r.dangling;
@@ -1064,11 +1081,14 @@ impl Store {
             for (i, s) in sibs.iter().enumerate() {
                 upd.execute(params![s, i as i64])?;
             }
-            Ok(report)
+            Ok((report, deleted_pins))
         })?;
         self.notify_event(&crate::store::StoreEvent::Groups);
         if !report.deleted_bookmarks.is_empty() || !report.moved_bookmarks.is_empty() {
             self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        if deleted_pins > 0 {
+            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
         }
         Ok(report)
     }
