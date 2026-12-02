@@ -5,6 +5,29 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.7
+
+Files and transfers
+- Pin remote folders per host (for example /var/log or a deploy folder) and jump to them from a row of chips in the Files view and the left-panel Files browser. Private sessions never save pins.
+- Compare a local folder with a remote one and sync only the files you pick, with five presets (upload changes, download changes, two-way newest, mirror to remote, mirror to local). Deletes are off unless you turn them on and confirm.
+- Drop files from Explorer onto a terminal pane: a local shell gets the paths pasted, safely quoted for that shell; an SSH pane asks whether to upload them to a folder you can edit, or paste the paths.
+- A Transfers view lists live and past transfers (SFTP, ZMODEM, XMODEM, YMODEM, trzsz) from all windows. Open it from the palette, the toolbar or the transfer counter in the status bar. An SFTP transfer that was cut off can resume after NekoTerm restarts.
+- Small SFTP downloads are faster: two round trips per file are gone.
+
+Paste
+- Enter in the multi-line paste question now pastes, also at a password prompt. Esc still cancels.
+
+Windows
+- "Open in NekoTerm here" in the Explorer folder menu, and ssh://, telnet://, rdp:// and vnc:// links open in NekoTerm. Setup only claims a link type that no other program has. Both are per user and need no administrator rights. nekoterm --dir <folder> opens a shell in that folder.
+- The window cannot be made smaller than 640 x 480.
+
+Settings and sync
+- Settings shows a live terminal preview of your font, cursor, colours, opacity and background while you change them.
+- Saved layouts are part of encrypted sync. Optional automatic sync (off by default) syncs a watched folder by itself when there are no conflicts, and asks you when there are.
+
+Fixes
+- Customize Toolbar wraps onto more rows instead of cutting off buttons, the AI assistant prompt fits a narrow panel, and the sidebar tip names RDP and VNC too.
+
 ## 0.1.0-rc.6
 
 Window, tabs and layouts
