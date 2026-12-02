@@ -12,6 +12,7 @@ param(
     [Parameter(Mandatory)][string]$Minisign,
     [string[]]$Arches = @('arm64', 'x64'),
     [string[]]$MacOsArches = @(),
+    [string[]]$LinuxArches = @(),
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [string]$PubKeyFile = ''
 )
@@ -31,7 +32,7 @@ if ($pub.Length -ne 42 -or [Text.Encoding]::ASCII.GetString($pub, 0, 2) -ne 'Ed'
 $pubId = Get-KeyId $pub 2
 if ($pubId -ne $KeyId) { throw "packaging/minisign.pub has key id $pubId, expected $KeyId" }
 
-$assets = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches)
+$assets = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
 $want = @($assets) + @($assets | ForEach-Object { "$_.minisig" })
 $have = @(Get-ChildItem -LiteralPath $Dir -File | ForEach-Object Name)
 $extra = @($have | Where-Object { $want -cnotcontains $_ })

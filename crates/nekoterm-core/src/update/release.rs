@@ -55,17 +55,22 @@ impl Target {
         Target { os, arch }
     }
 
-    /// The exact file name of the installer of `version` for this system, or `None` where there
-    /// is no installer (Linux, macOS: the notice points to the releases page instead). The Windows
-    /// names are those `scripts/windows/release.ps1` writes: `NekoTerm-Setup-<version>-<arch>.exe`
-    /// with `<arch>` `arm64` or `x64`.
+    /// The exact file name of the installer/package of `version` for this system, or `None` when
+    /// this OS or CPU architecture has no release asset (`Os::Other` or `Arch::Other`).
+    ///
+    /// * Windows: `NekoTerm-Setup-<version>-<arch>.exe` (`arm64` / `x64`)
+    /// * macOS: `NekoTerm-<version>-macos-<arch>.dmg` (`arm64` / `x64`)
+    /// * Linux: `NekoTerm-<version>-linux-<arch>.tar.gz` (`x64` / `arm64`)
     pub fn installer_name(&self, version: &Version) -> Option<String> {
-        let arch = match (self.os, self.arch) {
-            (Os::Windows, Arch::Arm64) => "arm64",
-            (Os::Windows, Arch::X64) => "x64",
-            _ => return None,
-        };
-        Some(format!("NekoTerm-Setup-{version}-{arch}.exe"))
+        match (self.os, self.arch) {
+            (Os::Windows, Arch::Arm64) => Some(format!("NekoTerm-Setup-{version}-arm64.exe")),
+            (Os::Windows, Arch::X64) => Some(format!("NekoTerm-Setup-{version}-x64.exe")),
+            (Os::MacOs, Arch::Arm64) => Some(format!("NekoTerm-{version}-macos-arm64.dmg")),
+            (Os::MacOs, Arch::X64) => Some(format!("NekoTerm-{version}-macos-x64.dmg")),
+            (Os::Linux, Arch::X64) => Some(format!("NekoTerm-{version}-linux-x64.tar.gz")),
+            (Os::Linux, Arch::Arm64) => Some(format!("NekoTerm-{version}-linux-arm64.tar.gz")),
+            _ => None,
+        }
     }
 }
 
@@ -304,6 +309,20 @@ mod tests {
         }
     }
 
+    fn mac(arch: Arch) -> Target {
+        Target {
+            os: Os::MacOs,
+            arch,
+        }
+    }
+
+    fn linux(arch: Arch) -> Target {
+        Target {
+            os: Os::Linux,
+            arch,
+        }
+    }
+
     fn cfg() -> Config {
         Config::production()
     }
@@ -338,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_names_are_the_ones_release_ps1_writes() {
+    fn installer_names_match_all_supported_desktop_platforms() {
         assert_eq!(
             win(Arch::Arm64).installer_name(&v(1, 2, 3)).as_deref(),
             Some("NekoTerm-Setup-1.2.3-arm64.exe")
@@ -347,11 +366,77 @@ mod tests {
             win(Arch::X64).installer_name(&v(1, 2, 3)).as_deref(),
             Some("NekoTerm-Setup-1.2.3-x64.exe")
         );
-        let lin = Target {
-            os: Os::Linux,
-            arch: Arch::X64,
+        assert_eq!(
+            mac(Arch::Arm64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-1.2.3-macos-arm64.dmg")
+        );
+        assert_eq!(
+            mac(Arch::X64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-1.2.3-macos-x64.dmg")
+        );
+        assert_eq!(
+            linux(Arch::X64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-1.2.3-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            linux(Arch::Arm64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-1.2.3-linux-arm64.tar.gz")
+        );
+        assert_eq!(
+            Target {
+                os: Os::Other,
+                arch: Arch::X64,
+            }
+            .installer_name(&v(1, 2, 3)),
+            None
+        );
+        assert_eq!(
+            Target {
+                os: Os::Linux,
+                arch: Arch::Other,
+            }
+            .installer_name(&v(1, 2, 3)),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_and_linux_releases_select_their_signed_assets() {
+        let tag = "v0.2.0";
+        let assets = [
+            asset("NekoTerm-0.2.0-macos-arm64.dmg", 2000, tag),
+            asset("NekoTerm-0.2.0-macos-arm64.dmg.minisig", 300, tag),
+            asset("NekoTerm-0.2.0-linux-x64.tar.gz", 3000, tag),
+            asset("NekoTerm-0.2.0-linux-x64.tar.gz.minisig", 300, tag),
+        ]
+        .join(",");
+        let j = release(tag, false, false, &assets);
+
+        let CheckOutcome::Available(m) = parse(&j, v(0, 1, 0), mac(Arch::Arm64)).unwrap() else {
+            panic!("macos not offered");
         };
-        assert_eq!(lin.installer_name(&v(1, 2, 3)), None);
+        let mi = m.installer.unwrap();
+        assert_eq!(mi.name, "NekoTerm-0.2.0-macos-arm64.dmg");
+        assert_eq!(
+            mi.signature_url,
+            "https://github.com/nekoguntai-castle/nekoterm/releases/download/v0.2.0/NekoTerm-0.2.0-macos-arm64.dmg.minisig"
+        );
+
+        let CheckOutcome::Available(l) = parse(&j, v(0, 1, 0), linux(Arch::X64)).unwrap() else {
+            panic!("linux not offered");
+        };
+        let li = l.installer.unwrap();
+        assert_eq!(li.name, "NekoTerm-0.2.0-linux-x64.tar.gz");
+        assert_eq!(
+            li.signature_url,
+            "https://github.com/nekoguntai-castle/nekoterm/releases/download/v0.2.0/NekoTerm-0.2.0-linux-x64.tar.gz.minisig"
+        );
+
+        // Unlisted architecture gets offer without installer.
+        let CheckOutcome::Available(la) = parse(&j, v(0, 1, 0), linux(Arch::Arm64)).unwrap() else {
+            panic!("linux arm64 not offered");
+        };
+        assert!(la.installer.is_none());
     }
 
     #[test]
@@ -630,6 +715,14 @@ mod tests {
         assert_eq!(
             win(Arch::Arm64).installer_name(&x).as_deref(),
             Some("NekoTerm-Setup-1.2.3-rc.4-arm64.exe")
+        );
+        assert_eq!(
+            mac(Arch::X64).installer_name(&x).as_deref(),
+            Some("NekoTerm-1.2.3-rc.4-macos-x64.dmg")
+        );
+        assert_eq!(
+            linux(Arch::Arm64).installer_name(&x).as_deref(),
+            Some("NekoTerm-1.2.3-rc.4-linux-arm64.tar.gz")
         );
         assert_eq!(x.tag(), "v1.2.3-rc.4");
     }
