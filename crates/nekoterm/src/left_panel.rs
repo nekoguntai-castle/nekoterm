@@ -113,6 +113,28 @@ pub mod metrics {
     pub const BOOKMARKS_MIN: f32 = 96.0;
     /// The least width of one list when the two are side by side.
     pub const MIN_LIST_W: f32 = 170.0;
+    /// Minimum horizontal space reserved for the side label in the docked Files toolbar before
+    /// showing the optional Compare & Sync icon button directly on the bar (always in `...`).
+    pub const MIN_TOOLBAR_LABEL_W: f32 = 48.0;
+    const TOOLBAR_STRIPE_AND_PAD: f32 = 3.0 + 6.0 + 4.0;
+    const TOOLBAR_BTN_W: f32 = 24.0;
+    const TOOLBAR_GAP: f32 = 1.0;
+    const TOOLBAR_BASE_BUTTONS: usize = 7;
+
+    /// Total fixed pixel width of the docked Files toolbar chrome (excluding the flexible label).
+    pub fn toolbar_fixed_width(show_compare_button: bool) -> f32 {
+        let buttons = TOOLBAR_BASE_BUTTONS + usize::from(show_compare_button);
+        // Stripe + label + N buttons => N + 1 inter-item gaps.
+        TOOLBAR_STRIPE_AND_PAD
+            + (buttons as f32) * TOOLBAR_BTN_W
+            + ((buttons + 1) as f32) * TOOLBAR_GAP
+    }
+
+    /// True when `panel_width` is wide enough to show the Compare & Sync button directly on the
+    /// docked Files toolbar while keeping at least [`MIN_TOOLBAR_LABEL_W`] for the label.
+    pub fn toolbar_shows_compare(panel_width: f32) -> bool {
+        panel_width.is_finite() && panel_width >= toolbar_fixed_width(true) + MIN_TOOLBAR_LABEL_W
+    }
 
     /// The least height of one browser: path, header, four rows and the count line.
     pub fn side_min() -> f32 {
@@ -542,32 +564,55 @@ impl PanelState {
 /// * The first read takes the stored state.
 /// * A read that started before the panel's last write landed (`read_gen <= written_gen`) is
 ///   older than the panel's own state: it changes nothing (it would put an old Show mode back).
-/// * A newer read is a real change (an import, another window): it applies, except that a mode
-///   shown for now (the bookmark list added for a shortcut: `current.mode != saved_mode`) stays
+/// * A newer read is a real change (an import, another window): it applies, except that a mode or
+///   side shown for now (`current.mode != saved_mode` or `current.side != saved_side`) stays
 ///   while the stored choice is the same one.
 ///
-/// `current`: the panel's state and the mode the user chose, None before the first read.
+/// `current`: the panel's state and the mode/side the user chose, None before the first read.
 /// `pending_writes`: number of panel saves currently in flight; while any write is pending,
 /// reloads cannot overwrite the user's in-flight panel choice.
-/// Returns the new state and chosen mode, or None to keep the panel as it is.
+/// Returns the new state and chosen mode/side, or None to keep the panel as it is.
 pub fn on_reload(
-    current: Option<(PanelState, PanelMode)>,
+    current: Option<(PanelState, PanelMode, FilesSide)>,
     stored: PanelState,
     read_gen: u64,
     written_gen: u64,
     pending_writes: u64,
-) -> Option<(PanelState, PanelMode)> {
+) -> Option<(PanelState, PanelMode, FilesSide)> {
     match current {
-        None => Some((stored, stored.mode)),
+        None => Some((stored, stored.mode, stored.side)),
         Some(_) if pending_writes > 0 || read_gen <= written_gen => None,
-        Some((cur, saved)) => {
+        Some((cur, saved_mode, saved_side)) => {
             let mut s = stored;
-            if cur.mode != saved && stored.mode == saved {
+            if cur.mode != saved_mode && stored.mode == saved_mode {
                 s.mode = cur.mode;
             }
-            Some((s, stored.mode))
+            if cur.side != saved_side && stored.side == saved_side {
+                s.side = cur.side;
+            }
+            Some((s, stored.mode, stored.side))
         }
     }
+}
+
+/// Transiently reveal the remote Files view in the left panel without mutating saved preferences.
+///
+/// Returns `(next_panel, prefer_bookmarks, files_reveal_opened_sidebar)`.
+pub fn reveal_dock_files_state(
+    mut panel: PanelState,
+    sidebar_visible: bool,
+    mut files_reveal_opened_sidebar: bool,
+) -> (PanelState, bool, bool) {
+    if !panel.mode.shows_files() {
+        panel.mode = PanelMode::Both;
+    }
+    if !panel.side.shows_remote() {
+        panel.side = FilesSide::Both;
+    }
+    if !sidebar_visible {
+        files_reveal_opened_sidebar = true;
+    }
+    (panel, false, files_reveal_opened_sidebar)
 }
 
 /// Which side the toolbar acts on, after a look at where the keyboard is. A click sets the side
@@ -1108,25 +1153,47 @@ mod tests {
             mode: PanelMode::Both,
             ..PanelState::default()
         };
-        let (first, saved) = on_reload(None, stored, 1, 0, 0).expect("the first read applies");
-        assert_eq!((first.mode, saved), (PanelMode::Both, PanelMode::Both));
+        let (first, saved_mode, saved_side) =
+            on_reload(None, stored, 1, 0, 0).expect("the first read applies");
+        assert_eq!(
+            (first.mode, saved_mode, saved_side),
+            (PanelMode::Both, PanelMode::Both, FilesSide::Remote)
+        );
         let clicked = PanelState {
             mode: PanelMode::Files,
             ..first
         };
         // The click was written when read 5 was the latest started: reads up to 5 are stale.
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 5, 5, 0),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                5,
+                5,
+                0
+            ),
             None
         );
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 3, 5, 0),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                3,
+                5,
+                0
+            ),
             None
         );
         // While a write is in flight (`pending_writes > 0`), even a newer read cannot overwrite
         // the panel's local state before the write commits and latches `written_gen`.
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 6, 0, 1),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                6,
+                0,
+                1
+            ),
             None
         );
         // A read that started after the write is a real change and applies.
@@ -1134,27 +1201,57 @@ mod tests {
             side: FilesSide::Local,
             ..stored
         };
-        let (s, saved) =
-            on_reload(Some((clicked, PanelMode::Files)), imported, 6, 5, 0).expect("applies");
+        let (s, saved_mode, saved_side) = on_reload(
+            Some((clicked, PanelMode::Files, FilesSide::Remote)),
+            imported,
+            6,
+            5,
+            0,
+        )
+        .expect("applies");
         assert_eq!(
-            (s.mode, s.side, saved),
-            (PanelMode::Both, FilesSide::Local, PanelMode::Both)
+            (s.mode, s.side, saved_mode, saved_side),
+            (
+                PanelMode::Both,
+                FilesSide::Local,
+                PanelMode::Both,
+                FilesSide::Local
+            )
         );
     }
 
     #[test]
-    fn a_mode_shown_for_now_survives_a_reload_of_the_same_choice() {
+    fn a_mode_or_side_shown_for_now_survives_a_reload_of_the_same_choice() {
         let stored = PanelState {
-            mode: PanelMode::Files,
+            mode: PanelMode::Bookmarks,
+            side: FilesSide::Local,
             ..PanelState::default()
         };
-        let now = PanelState {
-            mode: PanelMode::Both,
-            ..stored
-        };
-        let (s, saved) =
-            on_reload(Some((now, PanelMode::Files)), stored, 9, 1, 0).expect("applies");
-        assert_eq!((s.mode, saved), (PanelMode::Both, PanelMode::Files));
+        let (now, prefer_bookmarks, opened_sidebar) = reveal_dock_files_state(stored, false, false);
+        assert_eq!(now.mode, PanelMode::Both);
+        assert_eq!(now.side, FilesSide::Both);
+        assert!(!prefer_bookmarks);
+        assert!(opened_sidebar);
+
+        // Reloading the same stored settings preserves the transient reveal without clobbering
+        // saved mode or saved side.
+        let (reloaded, saved_mode, saved_side) = on_reload(
+            Some((now, PanelMode::Bookmarks, FilesSide::Local)),
+            stored,
+            9,
+            1,
+            0,
+        )
+        .expect("applies");
+        assert_eq!(reloaded.mode, PanelMode::Both);
+        assert_eq!(reloaded.side, FilesSide::Both);
+        assert_eq!(saved_mode, PanelMode::Bookmarks);
+        assert_eq!(saved_side, FilesSide::Local);
+
+        // In a short window, prefer_bookmarks = false ensures Files is shown (not folded to Bar).
+        let mut short = input((800.0, 360.0), now.mode, now.side);
+        short.prefer_bookmarks = prefer_bookmarks;
+        assert!(plan(&short).files.is_shown());
     }
 
     /// Review finding: the panel set the acting side from wherever the keyboard was on every
@@ -1411,5 +1508,25 @@ mod sidebar_tests {
         assert!(!n.failed(&"b".to_string()));
         assert_eq!(n.shown(), "a");
         assert!(n.arrived(&"c".to_string()));
+    }
+
+    #[test]
+    fn docked_files_toolbar_hides_compare_icon_at_min_sidebar_width_and_leaves_label_room() {
+        const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+        assert!(
+            !metrics::toolbar_shows_compare(MIN_SIDEBAR_WIDTH),
+            "at 180px the extra compare icon must stay in the ... menu to avoid overflow"
+        );
+        assert!(
+            !metrics::toolbar_shows_compare(f32::NAN),
+            "non-finite width hides optional button"
+        );
+        let threshold = metrics::toolbar_fixed_width(true) + metrics::MIN_TOOLBAR_LABEL_W;
+        assert!(!metrics::toolbar_shows_compare(threshold - 1.0));
+        assert!(metrics::toolbar_shows_compare(threshold));
+        assert!(
+            threshold - metrics::toolbar_fixed_width(true) >= metrics::MIN_TOOLBAR_LABEL_W,
+            "when shown, the label keeps at least MIN_TOOLBAR_LABEL_W"
+        );
     }
 }

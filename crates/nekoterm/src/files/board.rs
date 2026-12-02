@@ -809,6 +809,39 @@ impl CloseDecision {
         }
     }
 
+    /// Add queued operations that have not reached the transfer board yet (such as terminal-drop
+    /// uploads waiting for SFTP connect or remote home resolution).
+    pub fn with_extra_queued(self, extra: usize) -> CloseDecision {
+        if extra == 0 {
+            return self;
+        }
+        match self {
+            CloseDecision::Close => CloseDecision::Ask {
+                running: 0,
+                queued: extra,
+                paused: 0,
+                failed: 0,
+                edits: 0,
+                places: Vec::new(),
+            },
+            CloseDecision::Ask {
+                running,
+                queued,
+                paused,
+                failed,
+                edits,
+                places,
+            } => CloseDecision::Ask {
+                running,
+                queued: queued + extra,
+                paused,
+                failed,
+                edits,
+                places,
+            },
+        }
+    }
+
     /// The sentences of the confirmation. `bound_secs` is how long the app waits for the clean-up.
     pub fn describe(&self, bound_secs: u64) -> String {
         let CloseDecision::Ask {
@@ -1711,6 +1744,48 @@ mod tests {
         assert_eq!(
             b.clear_finished(),
             vec![TransferId(1), TransferId(4), TransferId(5)]
+        );
+    }
+
+    #[test]
+    fn close_decision_with_extra_queued_asks_when_pending_uploads_exist() {
+        assert_eq!(
+            CloseDecision::Close.with_extra_queued(0),
+            CloseDecision::Close
+        );
+        let ask = CloseDecision::Close.with_extra_queued(2);
+        assert_eq!(
+            ask,
+            CloseDecision::Ask {
+                running: 0,
+                queued: 2,
+                paused: 0,
+                failed: 0,
+                edits: 0,
+                places: Vec::new(),
+            }
+        );
+        assert!(ask.describe(5).contains("2 waiting"));
+
+        let combined = CloseDecision::Ask {
+            running: 1,
+            queued: 1,
+            paused: 0,
+            failed: 0,
+            edits: 0,
+            places: vec!["/srv".into()],
+        }
+        .with_extra_queued(3);
+        assert_eq!(
+            combined,
+            CloseDecision::Ask {
+                running: 1,
+                queued: 4,
+                paused: 0,
+                failed: 0,
+                edits: 0,
+                places: vec!["/srv".into()],
+            }
         );
     }
 }

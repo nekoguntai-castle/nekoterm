@@ -957,6 +957,9 @@ pub struct Root {
     /// True when `ToggleQuickCommands` revealed an otherwise-hidden sidebar so toggling it off
     /// hides the sidebar symmetrically without overwriting `SIDEBAR_VISIBLE`.
     quick_drawer_opened_sidebar: bool,
+    /// True when a transient Files dock reveal (e.g. SSH terminal file drop) opened an
+    /// otherwise-hidden sidebar without overwriting `SIDEBAR_VISIBLE` or `sidebar_pref`.
+    files_reveal_opened_sidebar: bool,
     sidebar_visible: bool,
     /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
     sidebar_pref: bool,
@@ -973,8 +976,12 @@ pub struct Root {
     docks: Vec<left::Dock>,
     /// Hosts whose docked browser is being opened (a connect, a question), and since when.
     dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
+    pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
     /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
     panel_saved_mode: crate::left_panel::PanelMode,
+    /// The Files side the user chose (what is saved); `panel.side` may show more for now.
+    panel_saved_side: crate::left_panel::FilesSide,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
     /// Where the panel body (under the Show switch) and the browsers' area last painted:
@@ -1550,6 +1557,7 @@ impl Root {
             quick_drawer: quick_drawer.clone(),
             quick_drawer_prev_mode: crate::left_panel::PanelMode::Bookmarks,
             quick_drawer_opened_sidebar: false,
+            files_reveal_opened_sidebar: false,
             sidebar_visible: true,
             sidebar_pref: true,
             sidebar_forced: false,
@@ -1561,7 +1569,9 @@ impl Root {
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
+            pending_drop_uploads: HashMap::new(),
             panel_saved_mode: Default::default(),
+            panel_saved_side: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
@@ -2283,9 +2293,11 @@ impl Root {
                     ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     ViewEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     ViewEvent::Bell => {}
-                    ViewEvent::PasteRequested { text, hidden } => {
-                        this.paste_in(id, text.clone(), *hidden, window, cx)
-                    }
+                    ViewEvent::PasteRequested {
+                        text,
+                        hidden,
+                        broadcast,
+                    } => this.paste_in(id, text.clone(), *hidden, *broadcast, window, cx),
                     // A local pane has no notice bar: NekoTerm's own messages about it are toasts.
                     ViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
                     // A clean exit (status 0) or a close we asked for closes the pane (and its tab
@@ -2305,6 +2317,7 @@ impl Root {
                     ViewEvent::InbandTransferChanged => {
                         this.notify_transfers_changed(cx);
                     }
+                    ViewEvent::ExternalDrop(_) => {}
                 })
             }
             Pane::Ssh(view) => {
@@ -2318,9 +2331,11 @@ impl Root {
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     SshEvent::Bell => {}
-                    SshEvent::PasteRequested { text, hidden } => {
-                        this.paste_in(id, text.clone(), *hidden, window, cx)
-                    }
+                    SshEvent::PasteRequested {
+                        text,
+                        hidden,
+                        broadcast,
+                    } => this.paste_in(id, text.clone(), *hidden, *broadcast, window, cx),
                     SshEvent::Close => {
                         this.pane_closes_itself(id);
                         this.close_pane(id, window, cx)
@@ -2411,6 +2426,15 @@ impl Root {
                     SshEvent::TransfersChanged => {
                         this.notify_transfers_changed(cx);
                     }
+                    SshEvent::ExternalDrop {
+                        paths,
+                        reported_cwd,
+                    } => {
+                        this.ssh_external_drop(id, paths.clone(), reported_cwd.clone(), window, cx)
+                    }
+                    SshEvent::FilesLocalChanged(p) => {
+                        this.refresh_local_if_affected(p, cx);
+                    }
                 })
             }
             Pane::Stream(view) => {
@@ -2421,9 +2445,11 @@ impl Root {
                     StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     StreamEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     StreamEvent::Bell => {}
-                    StreamEvent::PasteRequested { text, hidden } => {
-                        this.paste_in(id, text.clone(), *hidden, window, cx)
-                    }
+                    StreamEvent::PasteRequested {
+                        text,
+                        hidden,
+                        broadcast,
+                    } => this.paste_in(id, text.clone(), *hidden, *broadcast, window, cx),
                     StreamEvent::Close => {
                         this.pane_closes_itself(id);
                         this.close_pane(id, window, cx)
@@ -3445,13 +3471,15 @@ impl Root {
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
         let local = crate::shell_picker::local_session_for(profile);
-        self.new_local_with(
+        self.new_local_at_with_kind(
             Some(local),
+            Some(profile.kind),
             None,
             Layers::default(),
             None,
             None,
             start_dir,
+            Placement::NewTab,
             window,
             cx,
         );
@@ -3503,6 +3531,7 @@ impl Root {
         id: PaneId,
         size: gpui::Size<gpui::Pixels>,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
+        shell_kind: Option<nekoterm_core::shell::ShellKind>,
         bookmark_id: Option<String>,
         ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
@@ -3523,6 +3552,22 @@ impl Root {
             .unwrap_or_else(|| shell_name(&self.settings));
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
+        let resolved_shell_kind = shell_kind.unwrap_or_else(|| {
+            let explicit = ls
+                .as_ref()
+                .and_then(|l| l.shell.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    app_settings
+                        .default_shell
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            match explicit {
+                Some(prog) => crate::drop_escape::infer_shell_kind(prog),
+                None => nekoterm_core::shell::default_profile().kind,
+            }
+        });
         let has_own_dir = ls
             .as_ref()
             .and_then(|l| l.start_directory.as_deref())
@@ -3539,6 +3584,7 @@ impl Root {
                 spec
             }),
             post_input: post,
+            shell_kind: Some(resolved_shell_kind),
         };
         self.build_local_launch_entry(
             id,
@@ -3581,6 +3627,7 @@ impl Root {
                 rows: r,
             }),
             post_input: None,
+            shell_kind: Some(nekoterm_core::shell::ShellKind::Posix),
         };
         self.open_local_launch_at(
             title,
@@ -3692,12 +3739,41 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.new_local_at_with_kind(
+            local,
+            None,
+            bookmark_id,
+            ov,
+            log_overrides,
+            prefetched,
+            start_dir,
+            at,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_local_at_with_kind(
+        &mut self,
+        local: Option<(nekoterm_store::model::LocalSession, String)>,
+        shell_kind: Option<nekoterm_core::shell::ShellKind>,
+        bookmark_id: Option<String>,
+        ov: Layers,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
+        start_dir: Option<std::path::PathBuf>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
         let size = self.plan_placement(id, at, window, cx)?;
         let state = self.build_local_entry(
             id,
             size,
             local,
+            shell_kind,
             bookmark_id,
             ov,
             log_overrides,
@@ -4705,20 +4781,31 @@ impl Root {
         cx.notify();
     }
 
+    fn cancel_pane_drop_uploads(&self, id: PaneId, cx: &mut Context<Self>) {
+        if let Some(PaneState {
+            view: Pane::Ssh(v), ..
+        }) = self.pane_any(id)
+        {
+            let v = v.clone();
+            v.update(cx, |v, cx| v.cancel_pending_drop_uploads(cx));
+        }
+    }
+
     /// A reconnect answer found no pane of the bookmark's kind to restart. When the pane is still
     /// there it is of another kind (the bookmark was changed while the request waited): say so.
     /// A pane that was closed meanwhile needs no message.
     fn reconnect_dropped(&mut self, bookmark_id: &str, dest: &Dest, cx: &mut Context<Self>) {
         self.pending_ledger_resumes.clear_bookmark(bookmark_id);
-        if let Dest::Pane { id, .. } = dest
-            && self.pane_any(*id).is_some()
-        {
-            self.toast(
-                ToastLevel::Info,
-                "The bookmark was changed to another type, so this tab was not reconnected. Open it again from the sidebar."
-                    .into(),
-                cx,
-            );
+        if let Dest::Pane { id, .. } = dest {
+            self.cancel_pane_drop_uploads(*id, cx);
+            if self.pane_any(*id).is_some() {
+                self.toast(
+                    ToastLevel::Info,
+                    "The bookmark was changed to another type, so this tab was not reconnected. Open it again from the sidebar."
+                        .into(),
+                    cx,
+                );
+            }
         }
     }
 
@@ -5187,15 +5274,23 @@ impl Root {
     }
 
     pub(crate) fn transfer_close_decisions(&self, cx: &gpui::App) -> Vec<board::CloseDecision> {
-        self.ws
+        let mut out: Vec<board::CloseDecision> = self
+            .ws
             .panes()
             .map(|(id, _)| id)
             .chain(self.docks.iter().map(|d| d.id))
-            .filter_map(|id| {
-                self.files_of_id(id, cx)
-                    .map(|f| f.read(cx).close_decision())
+            .filter_map(|id| match self.pane_any(id) {
+                Some(PaneState {
+                    view: Pane::Ssh(v), ..
+                }) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
             })
-            .collect()
+            .collect();
+        let queued: usize = self.pending_drop_uploads.values().map(Vec::len).sum();
+        if queued > 0 {
+            out.push(board::CloseDecision::Close.with_extra_queued(queued));
+        }
+        out
     }
 
     pub(crate) fn restore_records_public(
@@ -5371,10 +5466,16 @@ impl Root {
         if self.ws.tabs.len() > 1 {
             return false;
         }
+        if self.pending_drop_uploads.values().any(|v| !v.is_empty()) {
+            return true;
+        }
         let decisions: Vec<_> = self
             .docks
             .iter()
-            .filter_map(|d| d.state.view.files(cx).map(|f| f.read(cx).close_decision()))
+            .filter_map(|d| match &d.state.view {
+                Pane::Ssh(v) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
+            })
             .collect();
         !matches!(
             board::CloseDecision::merge(decisions),
@@ -5503,6 +5604,8 @@ impl Root {
                 self.refresh_palette(window, cx);
             }
             self.select(self.ws.active, window, cx);
+        } else {
+            self.prune_orphaned_pending_drop_uploads(cx);
         }
         cx.notify();
         Some(((detached, quick_saves, moved_x11), pending_toast))
@@ -5703,10 +5806,29 @@ impl Root {
     /// sessions, and to the partly copied files of failed ones, as sentences (None when there is
     /// nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
-        let all = panes.iter().filter_map(|id| {
-            self.files_of_id(*id, cx)
-                .map(|f| f.read(cx).close_decision())
-        });
+        let mut all: Vec<board::CloseDecision> = panes
+            .iter()
+            .filter_map(|id| match self.pane_any(*id) {
+                Some(PaneState {
+                    view: Pane::Ssh(v), ..
+                }) => Some(v.read(cx).close_decision(cx)),
+                _ => None,
+            })
+            .collect();
+        let remaining_hosts: Vec<files_toggle::HostKey> = self
+            .ws
+            .panes()
+            .filter(|(id, _)| !panes.contains(id))
+            .filter_map(|(_, p)| match &p.view {
+                Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                _ => None,
+            })
+            .collect();
+        let orphaned_queued =
+            queued_uploads_without_remaining_host(&self.pending_drop_uploads, &remaining_hosts);
+        if orphaned_queued > 0 {
+            all.push(board::CloseDecision::Close.with_extra_queued(orphaned_queued));
+        }
         let sftp_note = match board::CloseDecision::merge(all) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
@@ -7171,10 +7293,10 @@ impl Root {
                     self.tell_offer(pane, OfferResult::UnlockCancelled, cx);
                 }
                 Dest::Files(Placement::Dock) => {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(p.bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(p.bookmark_id), cx);
                 }
                 Dest::Pane { id: pane, .. } => {
+                    self.cancel_pane_drop_uploads(pane, cx);
                     self.abort_auto_reconnect(pane, cx);
                 }
                 _ => {}
@@ -9199,32 +9321,40 @@ impl Root {
     /// to every receiver (each applies its own bracketed-paste mode), after one question when it
     /// has a line break and several panes get it, and before a paste of two or more lines into one
     /// pane unless the setting is off (`paste_confirm::plan`). A secret goes only where the receiver's own gate
-    /// says hidden, as typed input does.
+    /// says hidden, as typed input does. When `broadcast` is false (e.g. a spatially targeted OS
+    /// file drop onto a single pane), broadcast siblings are never included.
     fn paste_in(
         &mut self,
         src: PaneId,
         text: String,
         hidden: bool,
+        broadcast: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.broadcast_reconcile(true, cx);
-        let targets = if self.ws.active_pane_id() == Some(src) {
-            self.broadcast_targets(cx)
+        let receivers = if broadcast {
+            self.broadcast_reconcile(true, cx);
+            let targets = if self.ws.active_pane_id() == Some(src) {
+                self.broadcast_targets(cx)
+            } else {
+                Vec::new()
+            };
+            if targets.len() >= 2 && targets.contains(&src) {
+                // Who leaves the broadcast goes by echo off only; the prompt text is a hint for the
+                // question below, not a reason to drop panes.
+                let echo_off = self
+                    .ws
+                    .pane(src)
+                    .and_then(|p| p.view.terminal(cx))
+                    .is_some_and(|t| t.read(cx).input_echo_off());
+                self.broadcast_receivers(src, echo_off, &targets, cx)
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
-        let mut go = vec![src];
-        if targets.len() >= 2 && targets.contains(&src) {
-            // Who leaves the broadcast goes by echo off only; the prompt text is a hint for the
-            // question below, not a reason to drop panes.
-            let echo_off = self
-                .ws
-                .pane(src)
-                .and_then(|p| p.view.terminal(cx))
-                .is_some_and(|t| t.read(cx).input_echo_off());
-            go.extend(self.broadcast_receivers(src, echo_off, &targets, cx));
-        }
+        let go = paste_targets_for(src, broadcast, receivers);
         let setting_on = crate::paste_confirm::enabled(&self.settings);
         let crate::paste_confirm::Plan::Ask { preview } =
             crate::paste_confirm::plan(&text, hidden, setting_on, go.len())
@@ -9818,12 +9948,14 @@ impl Root {
     fn desired_sidebar_shown(&self, width: f32) -> bool {
         crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
             || self.quick_drawer_opened_sidebar
+            || self.files_reveal_opened_sidebar
     }
     /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
     /// choice is remembered; a narrow window hides the panel by itself (`left_panel::sidebar_shown`).
     fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
         self.quick_drawer_opened_sidebar = false;
+        self.files_reveal_opened_sidebar = false;
         let width = f32::from(window.viewport_size().width);
         if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width) != v {
             let (pref, forced) =
@@ -10383,6 +10515,32 @@ impl Root {
                                 if let Some(t) = root.dock_opening.remove(&old_host) {
                                     root.dock_opening.entry(new_host.clone()).or_insert(t);
                                 }
+                                if let Some(mut queued) =
+                                    root.pending_drop_uploads.remove(&old_host)
+                                {
+                                    let truncated = {
+                                        let dst = root
+                                            .pending_drop_uploads
+                                            .entry(new_host.clone())
+                                            .or_default();
+                                        let room = crate::drop_escape::MAX_PENDING_DROP_UPLOADS
+                                            .saturating_sub(dst.len());
+                                        let overflow = queued.len() > room;
+                                        if overflow {
+                                            queued.truncate(room);
+                                        }
+                                        dst.append(&mut queued);
+                                        overflow
+                                    };
+                                    if truncated {
+                                        root.toast(
+                                            ToastLevel::Warning,
+                                            "Some queued uploads were dropped: upload queue is full."
+                                                .into(),
+                                            cx,
+                                        );
+                                    }
+                                }
                                 if root.dock_at(&new_host).is_none()
                                     && let Some(di) = root.dock_at(&old_host)
                                 {
@@ -10536,10 +10694,10 @@ impl Root {
     ) {
         let Some(svc) = app::services(cx) else {
             if matches!(dest, Dest::Files(Placement::Dock)) {
-                self.dock_opening
-                    .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
             if let Dest::Pane { id, .. } = dest {
+                self.cancel_pane_drop_uploads(id, cx);
                 self.abort_auto_reconnect(id, cx);
             }
             self.toast(
@@ -10666,6 +10824,7 @@ impl Root {
                     if let Prepared::Stream(plan) = r {
                         plan.release_password();
                     }
+                    self.cancel_pane_drop_uploads(tab_id, cx);
                     self.abort_auto_reconnect(tab_id, cx);
                     return;
                 }
@@ -10698,17 +10857,19 @@ impl Root {
                     }),
                 };
                 // The dialog is modal: the banner's wait for the root ends now, so Cancel gives the
-                // banner back at once.
-                if let Dest::Pane { id, .. } = &dest
-                    && let Some(ps) = self.pane_any(*id)
-                {
-                    match &ps.view {
-                        Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
-                        Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
-                        Pane::RemoteDesktop(v) => {
-                            v.update(cx, |v, cx| v.reconnect_question_open(cx))
+                // banner back at once. Also cancel any pending drop uploads queued before the
+                // bookmark change so cancelling the dialog cannot leak them or target a changed host.
+                if let Dest::Pane { id, .. } = &dest {
+                    self.cancel_pane_drop_uploads(*id, cx);
+                    if let Some(ps) = self.pane_any(*id) {
+                        match &ps.view {
+                            Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                            Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                            Pane::RemoteDesktop(v) => {
+                                v.update(cx, |v, cx| v.reconnect_question_open(cx))
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -10725,8 +10886,7 @@ impl Root {
         {
             self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
             if matches!(dest, Dest::Files(Placement::Dock)) {
-                self.dock_opening
-                    .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
             match r {
                 Prepared::Stream(plan) => plan.release_password(),
@@ -10899,8 +11059,10 @@ impl Root {
                             self.note_opened_fingerprint(id, fingerprint);
                             self.close_replaced(&dest, Some(id), window, cx);
                         } else if matches!(dest, Dest::Files(Placement::Dock)) {
-                            self.dock_opening
-                                .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                            self.cancel_dock_opening(
+                                &files_toggle::HostKey::Bookmark(bookmark_id),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -11024,6 +11186,12 @@ impl Root {
             }
             Prepared::Local { bookmark, .. } => {
                 self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
+                if let Dest::Pane { id, .. } = &dest {
+                    self.cancel_pane_drop_uploads(*id, cx);
+                    self.abort_auto_reconnect(*id, cx);
+                    self.reconnect_dropped(&bookmark_id, &dest, cx);
+                    return;
+                }
                 if let nekoterm_store::Session::Local(l) = &bookmark.session
                     && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
@@ -11073,8 +11241,11 @@ impl Root {
             Prepared::BookmarkNotFound(msg) => {
                 self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if matches!(dest, Dest::Files(Placement::Dock)) {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
+                }
+                if let Dest::Pane { id, .. } = dest {
+                    self.cancel_pane_drop_uploads(id, cx);
+                    self.abort_auto_reconnect(id, cx);
                 }
                 if let Dest::ReplaceInPlace(old) = dest
                     && let Some(PaneState {
@@ -11091,10 +11262,10 @@ impl Root {
             Prepared::Failed(msg) => {
                 self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if matches!(dest, Dest::Files(Placement::Dock)) {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
                 }
                 if let Dest::Pane { id, .. } = dest {
+                    self.cancel_pane_drop_uploads(id, cx);
                     self.abort_auto_reconnect(id, cx);
                 }
                 if let Dest::ReplaceInPlace(old) = dest
@@ -13394,6 +13565,30 @@ pub(crate) fn ai_insert_warning_message(is_private: bool, cmd: &str, clean: &str
     )
 }
 
+/// Count queued drop uploads whose host has no remaining SSH pane outside a set of closing panes.
+fn queued_uploads_without_remaining_host<K: PartialEq, V>(
+    pending: &HashMap<K, Vec<V>>,
+    remaining_hosts: &[K],
+) -> usize {
+    pending
+        .iter()
+        .filter(|(host, items)| !items.is_empty() && !remaining_hosts.contains(host))
+        .map(|(_, items)| items.len())
+        .sum()
+}
+
+/// Build the final paste target list for a paste originating in `src`.
+///
+/// When `broadcast` is `false` (for example a spatially targeted OS file drop onto one pane),
+/// broadcast sibling panes are never included.
+fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Vec<PaneId> {
+    let mut go = vec![src];
+    if broadcast {
+        go.extend(receivers);
+    }
+    go
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -13470,6 +13665,48 @@ mod tests {
         pending.clear_all_bookmarks();
         assert!(!pending.contains_entry_id("sftp:4"));
         assert!(pending.contains_entry_id("sftp:5"));
+    }
+
+    #[test]
+    fn drop_paste_targets_never_include_broadcast_siblings() {
+        let src = super::PaneId::alloc();
+        let sib1 = super::PaneId::alloc();
+        let sib2 = super::PaneId::alloc();
+        let siblings = vec![sib1, sib2];
+        assert_eq!(
+            super::paste_targets_for(src, false, siblings.clone()),
+            vec![src]
+        );
+        assert_eq!(
+            super::paste_targets_for(src, true, siblings),
+            vec![src, sib1, sib2]
+        );
+    }
+
+    #[test]
+    fn close_decision_counts_orphaned_pending_drop_uploads_only() {
+        let host_a = super::files_toggle::HostKey::Bookmark("bm-a".into());
+        let host_b = super::files_toggle::HostKey::Bookmark("bm-b".into());
+        let mut pending: std::collections::HashMap<super::files_toggle::HostKey, Vec<u8>> =
+            std::collections::HashMap::new();
+        pending.insert(host_a.clone(), vec![1]);
+        pending.insert(host_b.clone(), vec![2, 3]);
+
+        // Host A still has an open SSH pane outside the closing set; only Host B's 2 count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, std::slice::from_ref(&host_a)),
+            2
+        );
+        // No remaining SSH panes: all 3 queued uploads count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, &[]),
+            3
+        );
+        // Both hosts still have SSH panes elsewhere: 0 count.
+        assert_eq!(
+            super::queued_uploads_without_remaining_host(&pending, &[host_a, host_b]),
+            0
+        );
     }
 
     #[test]
@@ -15725,6 +15962,17 @@ mod gpui_tests {
         let settings = DialogKind::Settings(SettingsSection::General);
         let settings_quick_new = DialogKind::SettingsQuickNew;
         let transfers = DialogKind::Transfers;
+        let drop_upload = DialogKind::DropUpload(crate::drop_upload_dialog::DropUploadSpec {
+            host_label: "web-01".into(),
+            summary: "notes.txt".into(),
+            folder_count: 0,
+            initial_dir: crate::drop_escape::DropTargetDir {
+                path: "/tmp".into(),
+                source: crate::drop_escape::DropDirSource::ReportedCwd,
+            },
+            on_upload: Rc::new(|_, _, _| {}),
+            on_paste: Rc::new(|_, _| {}),
+        });
 
         for (label, expected, kind) in [
             (
@@ -15758,6 +16006,11 @@ mod gpui_tests {
                 crate::ui::modal::backdrop_dismisses(&transfers),
                 transfers,
             ),
+            (
+                "drop-upload",
+                crate::ui::modal::backdrop_dismisses(&drop_upload),
+                drop_upload,
+            ),
         ] {
             cx.update(|window, app| {
                 root.update(app, |r, cx| {
@@ -15774,6 +16027,147 @@ mod gpui_tests {
             });
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn reveal_dock_files_preserves_saved_preferences(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.sidebar_pref = false;
+                r.sidebar_visible = false;
+                r.panel.mode = crate::left_panel::PanelMode::Bookmarks;
+                r.panel_saved_mode = crate::left_panel::PanelMode::Bookmarks;
+                r.panel.side = crate::left_panel::FilesSide::Local;
+                r.panel_saved_side = crate::left_panel::FilesSide::Local;
+                r.prefer_bookmarks = true;
+
+                r.reveal_dock_files(window, cx);
+
+                assert!(r.sidebar_visible);
+                assert!(r.files_reveal_opened_sidebar);
+                assert!(!r.sidebar_pref, "saved sidebar_pref must stay false");
+                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::Both);
+                assert_eq!(r.panel_saved_mode, crate::left_panel::PanelMode::Bookmarks);
+                assert_eq!(r.panel.side, crate::left_panel::FilesSide::Both);
+                assert_eq!(r.panel_saved_side, crate::left_panel::FilesSide::Local);
+                assert!(
+                    !r.prefer_bookmarks,
+                    "Files must not be folded in short windows"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pending_drop_uploads_surface_in_close_decisions_and_last_tab_check(cx: &mut TestAppContext) {
+        let (root, cx) = open_test_root(cx);
+        let host = files_toggle::HostKey::Target {
+            user: "ops".into(),
+            host: "web.example".into(),
+            port: 22,
+            private: false,
+        };
+        let dest = nekoterm_store::Destination::new("web.example", 22, "ops");
+
+        cx.update(|_window, app| {
+            root.update(app, |r, cx| {
+                // Baseline: nothing queued -> Close / false / None.
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Close
+                );
+                assert!(!r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(r.transfers_note(&[], cx).is_none());
+
+                // 1) A PendingDropUpload queued in Root::pending_drop_uploads blocks silent close
+                //    in quit/window-close decisions, last-tab transfer check, and transfers_note.
+                r.pending_drop_uploads
+                    .entry(host.clone())
+                    .or_default()
+                    .push(left::PendingDropUpload {
+                        expected_dest: dest.clone(),
+                        target_dir: Some("/tmp".into()),
+                        paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                    });
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Ask {
+                        running: 0,
+                        queued: 1,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                assert!(r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(
+                    r.transfers_note(&[], cx)
+                        .is_some_and(|s| s.contains("1 waiting"))
+                );
+
+                // Clear Root::pending_drop_uploads and attach a connecting dock whose FilesView
+                // has not attached yet (`files: None`) with a queued PendingSshDropUpload.
+                r.pending_drop_uploads.clear();
+                let dock_ssh = cx.new(move |cx| {
+                    let mut v = SshView::new_connecting_files_for_test("web.example", "ops", cx);
+                    assert!(v.queue_drop_upload_for_reconnect(
+                        dest,
+                        Some("/tmp".into()),
+                        vec![std::path::PathBuf::from("/local/file2.txt")],
+                        cx,
+                    ));
+                    v
+                });
+                let dock_id = PaneId::alloc();
+                r.docks.push(left::Dock {
+                    id: dock_id,
+                    host,
+                    state: PaneState {
+                        view: Pane::Ssh(dock_ssh.clone()),
+                        title: "web.example".into(),
+                        osc: String::new(),
+                        bookmark_id: None,
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "web.example".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        _sub: None,
+                    },
+                });
+                assert!(dock_ssh.read(cx).files_view().is_none());
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Ask {
+                        running: 0,
+                        queued: 1,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                assert!(r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(
+                    r.transfers_note(&[dock_id], cx)
+                        .is_some_and(|s| s.contains("1 waiting"))
+                );
+
+                // Cancelling the queued upload restores clean close decisions.
+                dock_ssh.update(cx, |v, cx| v.cancel_pending_drop_uploads(cx));
+                assert_eq!(
+                    board::CloseDecision::merge(r.transfer_close_decisions(cx)),
+                    board::CloseDecision::Close
+                );
+                assert!(!r.has_active_docked_transfers_on_last_tab(cx));
+                assert!(r.transfers_note(&[dock_id], cx).is_none());
+            });
+        });
     }
 
     #[gpui::test]

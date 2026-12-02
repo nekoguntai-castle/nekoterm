@@ -11,6 +11,7 @@
 
 pub mod board;
 pub mod chmod;
+pub mod compare;
 pub mod dest;
 pub mod dialogs;
 pub mod drag;
@@ -50,9 +51,11 @@ use model::{
 };
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
-    ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
-    LocalNameRules, Location, QueueEvent, RemotePath, ResumeCheckpoint, SftpClient, SftpError,
-    TransferId, TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
+    CancellationToken, ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest,
+    EndpointId, FileType, LocalNameRules, Location, PlannedAction, QueueEvent, RemotePath,
+    ResumeCheckpoint, SftpClient, SftpError, StatusCode, SyncOp, TransferId, TransferOptions,
+    TransferQueue, TransferSpec, TransferState, build_mkdir_targets, build_transfer_specs,
+    local_mkdir_rel, local_remove_rel, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -245,6 +248,8 @@ pub enum BarAction {
     EditPath,
     /// Ctrl+F: the filter box opens.
     Filter,
+    /// Compare & sync the local folder with the remote folder.
+    CompareSync,
 }
 
 /// A global the root keeps up to date: some dialog is open. A conflict question waits for it.
@@ -268,6 +273,8 @@ pub enum FilesEvent {
     Menu(menu::MenuRequest),
     /// Unfinished transfer count (`unfinished_transfers()`) changed.
     TransfersChanged,
+    /// A local folder was modified by downloads or Compare & Sync operations.
+    LocalChanged(PathBuf),
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -402,6 +409,33 @@ enum Msg {
         snapshot_path: PathBuf,
         result: Result<edit::EditUploadOutcome, SftpError>,
     },
+    SyncOpsDone {
+        id: u64,
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        pending_specs: Vec<TransferSpec>,
+        removed: usize,
+        mkdirs: usize,
+        failed: usize,
+        first_error: Option<String>,
+        cancelled: bool,
+        touched_local: bool,
+    },
+}
+
+struct SyncOpsRun {
+    id: u64,
+    cancel: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for SyncOpsRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
 }
 
 struct DeleteRun {
@@ -424,6 +458,12 @@ pub fn files_title(host: &str, cwd: &[u8]) -> String {
     } else {
         format!("Files \u{2014} {host}:{path}")
     }
+}
+
+struct PendingUpload {
+    /// Confirmed remote directory, or `None` to upload into the SFTP home directory once resolved.
+    into: Option<RemotePath>,
+    paths: Vec<PathBuf>,
 }
 
 pub struct FilesView {
@@ -474,6 +514,7 @@ pub struct FilesView {
     conflicts: ConflictQueue<ConflictRequest>,
     conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
     chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
+    compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     conflict_retry: bool,
     private: bool,
@@ -484,6 +525,8 @@ pub struct FilesView {
     properties_seq: u64,
     delete: Option<DeleteRun>,
     delete_seq: u64,
+    sync_ops: Option<SyncOpsRun>,
+    sync_ops_seq: u64,
     attention: bool,
     repaint_pending: bool,
     last_dir: Option<PathBuf>,
@@ -509,6 +552,8 @@ pub struct FilesView {
     list_h: Rc<std::cell::Cell<f32>>,
     /// Docked: closes this browser (the × on its path line).
     dock_close: Option<rows::CrumbFn>,
+    /// Confirmed terminal-drop uploads waiting for SFTP connect or remote home resolution.
+    pending_uploads: Vec<PendingUpload>,
     /// Canonical host key, cached pinned folders, and monotonic load epoch.
     pin_state: pins::PinState,
     /// Store event subscription cleaned up in `Drop`.
@@ -663,6 +708,7 @@ impl FilesView {
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
             chmod_dialog: None,
+            compare_dialog: None,
             edit_conflict_dialogs: HashMap::new(),
             conflict_retry: false,
             private,
@@ -673,6 +719,8 @@ impl FilesView {
             properties_seq: 0,
             delete: None,
             delete_seq: 0,
+            sync_ops: None,
+            sync_ops_seq: 0,
             attention: false,
             repaint_pending: false,
             last_dir: None,
@@ -687,6 +735,7 @@ impl FilesView {
             marked: false,
             list_h: Rc::new(std::cell::Cell::new(0.0)),
             dock_close: None,
+            pending_uploads: Vec::new(),
             pin_state: pins::PinState::new(private, pin_host_key),
             pins_sub: None,
             _pins_events_task: None,
@@ -708,16 +757,23 @@ impl FilesView {
         self.status = None;
         if self.cwd.is_empty() {
             let tx = self.tx.clone();
-            self.home_task = runtime::spawn(async move {
+            match runtime::spawn(async move {
                 let r = client.home().await;
                 let _ = tx.unbounded_send(Msg::Home(epoch, r));
-            })
-            .ok()
-            .map(AbortOnDrop);
+            }) {
+                Ok(h) => self.home_task = Some(AbortOnDrop(h)),
+                Err(_) => {
+                    self.drain_home_waiting_uploads(
+                        "Could not start the remote home lookup; queued upload was cancelled.",
+                        cx,
+                    );
+                }
+            }
         } else {
             let p = self.cwd.clone();
             self.start_list(p, true, cx);
         }
+        self.flush_pending_uploads(cx);
         cx.notify();
     }
 
@@ -726,12 +782,22 @@ impl FilesView {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
+            if matches!(link, Link::Down(_)) && !self.pending_uploads.is_empty() {
+                self.pending_uploads.clear();
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection ended before the queued upload could start.".into(),
+                    cx,
+                );
+            }
             if self.editing_path {
                 self.editing_path = false;
                 self.reset_path_text(cx);
             }
             self.slot.set(None);
             self.close_chmod_dialog(cx);
+            self.close_compare_dialog(cx);
+            self.sync_ops = None;
             self.close_all_edit_conflict_dialogs(cx);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
@@ -761,6 +827,150 @@ impl FilesView {
 
     pub fn title(&self) -> String {
         files_title(&self.host, self.cwd.as_bytes())
+    }
+
+    /// Current remote directory as UTF-8, if known and non-empty.
+    pub fn cwd_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.cwd.as_bytes())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True while an SFTP session is attached and active.
+    pub fn is_connected(&self) -> bool {
+        self.link == Link::Up
+    }
+
+    /// True if any terminal-drop uploads are still waiting for SFTP connect or home resolution.
+    pub fn has_pending_uploads(&self) -> bool {
+        !self.pending_uploads.is_empty()
+    }
+
+    /// Start uploading `paths` into `into` (or remote home when `None`), queueing until SFTP
+    /// attaches or home resolves if the connection is still coming up.
+    ///
+    /// Returns `true` if the upload was started or queued, or `false` if rejected (e.g. down,
+    /// empty, queue full, or home lookup failed to spawn).
+    pub fn queue_or_upload_paths(
+        &mut self,
+        into: Option<RemotePath>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let target = into.filter(|p| !p.is_empty());
+        match &self.link {
+            Link::Up => match target {
+                Some(dir) => {
+                    self.upload_paths(dir, paths, cx);
+                    true
+                }
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, paths, cx);
+                        true
+                    } else if self.pending_uploads.len()
+                        >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS
+                    {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "Too many uploads are already queued for this connection.".into(),
+                            cx,
+                        );
+                        false
+                    } else {
+                        self.pending_uploads
+                            .push(PendingUpload { into: None, paths });
+                        self.ensure_home_lookup(cx);
+                        !self.pending_uploads.is_empty()
+                    }
+                }
+            },
+            Link::Connecting => {
+                if self.pending_uploads.len() >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Too many uploads are already queued for this connection.".into(),
+                        cx,
+                    );
+                    return false;
+                }
+                self.pending_uploads.push(PendingUpload {
+                    into: target,
+                    paths,
+                });
+                true
+            }
+            Link::Down(_) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection is down, so nothing was uploaded.".into(),
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
+    fn drain_home_waiting_uploads(&mut self, msg: &str, cx: &mut Context<Self>) {
+        let before = self.pending_uploads.len();
+        self.pending_uploads.retain(|item| item.into.is_some());
+        if self.pending_uploads.len() < before {
+            self.toast(ToastLevel::Warning, msg.into(), cx);
+        }
+    }
+
+    fn ensure_home_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.home_task.is_some() || self.home.is_some() {
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.drain_home_waiting_uploads(
+                "Could not resolve the remote home folder; queued upload was cancelled.",
+                cx,
+            );
+            return;
+        };
+        let epoch = self.attach_epoch;
+        let tx = self.tx.clone();
+        match runtime::spawn(async move {
+            let r = client.home().await;
+            let _ = tx.unbounded_send(Msg::Home(epoch, r));
+        }) {
+            Ok(h) => self.home_task = Some(AbortOnDrop(h)),
+            Err(_) => {
+                self.drain_home_waiting_uploads(
+                    "Could not start the remote home lookup; queued upload was cancelled.",
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn flush_pending_uploads(&mut self, cx: &mut Context<Self>) {
+        if self.link != Link::Up || self.pending_uploads.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_uploads);
+        let mut waiting_home = Vec::new();
+        for item in pending {
+            match item.into {
+                Some(dir) => self.upload_paths(dir, item.paths, cx),
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, item.paths, cx);
+                    } else {
+                        waiting_home.push(item);
+                    }
+                }
+            }
+        }
+        if !waiting_home.is_empty() {
+            self.pending_uploads = waiting_home;
+            self.ensure_home_lookup(cx);
+        }
     }
 
     /// Docked in the left panel (`Some(server name)`): the compact layout, with `close` behind a
@@ -848,6 +1058,7 @@ impl FilesView {
                 });
                 cx.notify();
             }
+            BarAction::CompareSync if self.can_compare() => self.open_compare_picker(cx),
             _ => {}
         }
     }
@@ -1227,15 +1438,25 @@ impl FilesView {
         if let Some((d, _)) = &self.chmod_dialog {
             ids.push(d.entity_id());
         }
+        if let Some((d, _)) = &self.compare_dialog {
+            ids.push(d.entity_id());
+        }
         for (d, _) in self.edit_conflict_dialogs.values() {
             ids.push(d.entity_id());
         }
         ids
     }
 
+    /// True when connected and showing a resolved remote folder that can be compared.
+    pub fn can_compare(&self) -> bool {
+        self.link == Link::Up && !self.cwd.is_empty()
+    }
+
     pub fn close_decision(&self) -> CloseDecision {
         let base = close_decision(&self.board.rows);
         let active_edits = self.edits.sessions().len() + self.edits.pending_count();
+        let pending_uploads = self.pending_uploads.len();
+        let sync_ops_running = usize::from(self.sync_ops.is_some());
         let in_flight: Vec<RemotePath> = self
             .edits
             .sessions()
@@ -1243,37 +1464,8 @@ impl FilesView {
             .filter(|s| s.in_flight)
             .map(|s| s.remote_path.clone())
             .collect();
-        if active_edits == 0 && in_flight.is_empty() {
-            return base;
-        }
-        let (mut running, queued, paused, failed, mut places) = match base {
-            CloseDecision::Close => (0, 0, 0, 0, Vec::new()),
-            CloseDecision::Ask {
-                running,
-                queued,
-                paused,
-                failed,
-                places,
-                ..
-            } => (running, queued, paused, failed, places),
-        };
-        running += in_flight.len();
-        for rp in in_flight {
-            if let Some(parent) = rp.parent() {
-                let place = path_text(parent.as_bytes());
-                if !place.is_empty() && !places.contains(&place) {
-                    places.push(place);
-                }
-            }
-        }
-        CloseDecision::Ask {
-            running,
-            queued,
-            paused,
-            failed,
-            edits: active_edits,
-            places,
-        }
+        combine_close_decision(base, active_edits, in_flight, sync_ops_running)
+            .with_extra_queued(pending_uploads)
     }
 
     /// Build `Cancelled` ledger entries for all unfinished tracked SFTP transfers and remove them
@@ -1289,8 +1481,8 @@ impl FilesView {
         )
     }
 
-    /// Cancel every transfer and edit session and wait (at most `bound`) for cancelled edit
-    /// uploads and the engine to remove partial/temporary files before closing `self.slot`.
+    /// Cancel every transfer, sync-ops task, and edit session and wait (at most `bound`) for
+    /// cancelled work and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
         self.shutting_down = true;
         self.edit_watch = None;
@@ -1298,6 +1490,10 @@ impl FilesView {
         self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
         let cancelled_ledger = self.take_cancelled_ledger_entries();
         let ledger_store = self.ledger_store.clone();
+        let sync_handle = self.sync_ops.take().and_then(|mut s| {
+            s.cancel.cancel();
+            s.handle.take()
+        });
         let stop = self.edits.stop_all();
         // A failed transfer's partial files belong to its ledger: continuing it and cancelling
         // that (as the shutdown does with everything unfinished) is how the engine removes them.
@@ -1309,7 +1505,10 @@ impl FilesView {
         let slot = self.slot.clone();
         let old_dir_async = stop.old_session_dir.clone();
         let root_async = stop.edit_tmp_root.clone();
-        let handles = stop.upload_handles;
+        let mut handles = stop.upload_handles;
+        if let Some(h) = sync_handle {
+            handles.push(h);
+        }
         let cancelled_async = cancelled_ledger.clone();
         let store_async = ledger_store.clone();
         let spawned = runtime::spawn(async move {
@@ -1387,9 +1586,14 @@ impl FilesView {
                 if self.cwd.is_empty() && self.pending_cwd.is_none() {
                     self.start_list(h, false, cx);
                 }
+                self.flush_pending_uploads(cx);
             }
             Msg::Home(_, Err(e)) => {
                 self.home_task = None;
+                self.drain_home_waiting_uploads(
+                    "Could not resolve the remote home folder; queued upload was cancelled.",
+                    cx,
+                );
                 self.say(
                     format!("Could not find the home folder: {}", plain_error(&e)),
                     true,
@@ -1755,6 +1959,68 @@ impl FilesView {
                         );
                     }
                 }
+            }
+            Msg::SyncOpsDone {
+                id,
+                local_root,
+                remote_root,
+                pending_specs,
+                removed,
+                mkdirs,
+                failed,
+                first_error,
+                cancelled,
+                touched_local,
+            } => {
+                if self.sync_ops.as_ref().map(|s| s.id) != Some(id) {
+                    return;
+                }
+                self.sync_ops = None;
+                let had_transfers = !pending_specs.is_empty();
+                if !cancelled && self.link == Link::Up && had_transfers {
+                    self.enqueue_compare_specs(&local_root, pending_specs, cx);
+                }
+                if touched_local {
+                    cx.emit(FilesEvent::LocalChanged(local_root));
+                }
+                if cancelled {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Directory sync cancelled ({removed} deleted, {mkdirs} folder{} created).",
+                            plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                } else if failed > 0 {
+                    let detail = first_error
+                        .as_deref()
+                        .map(|e| format!(" First problem: {e}"))
+                        .unwrap_or_default();
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!(
+                            "Sync completed with {failed} error{} ({removed} deleted, {mkdirs} folder{} created).{detail}",
+                            plural(failed as u64),
+                            plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                } else if !had_transfers && (removed > 0 || mkdirs > 0) {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Sync complete: {removed} item{} deleted, {mkdirs} folder{} created.",
+                            plural(removed as u64),
+                            plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                }
+                if remote_root == self.cwd && self.listing.state != LoadState::Loading {
+                    self.refresh(cx);
+                }
+                cx.notify();
             }
         }
     }
@@ -2631,6 +2897,419 @@ impl FilesView {
         }
     }
 
+    /// Ask for a local folder and launch the Compare & Sync dialog against the remote folder shown
+    /// when the button was clicked (captured before opening the picker).
+    pub fn open_compare_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.can_compare() {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let remote_root = self.cwd.clone();
+        self.pick_folder(
+            "Compare with local folder",
+            "Folder on this computer to compare with:",
+            Box::new(move |v, mut dirs, cx| {
+                if let Some(dir) = dirs.pop() {
+                    v.open_compare_pair(dir, remote_root, cx);
+                }
+            }),
+            cx,
+        );
+    }
+
+    /// Launch the Compare & Sync dialog pairing `local_root` with the current remote folder.
+    pub fn open_compare_with(&mut self, local_root: PathBuf, cx: &mut Context<Self>) {
+        let remote_root = self.cwd.clone();
+        self.open_compare_pair(local_root, remote_root, cx);
+    }
+
+    fn open_compare_pair(
+        &mut self,
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        cx: &mut Context<Self>,
+    ) {
+        if self.link != Link::Up || remote_root.is_empty() {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        if !local_root.is_dir() {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "\"{}\" is not a folder.",
+                    safe_text(local_root.to_string_lossy().as_bytes())
+                ),
+                cx,
+            );
+            return;
+        }
+        self.last_dir = Some(local_root.clone());
+        self.close_compare_dialog(cx);
+        let dialog = cx.new(|cx| compare::CompareDialog::new(local_root, remote_root, client, cx));
+        let sub = cx.subscribe(&dialog, move |this, d, ev: &compare::CompareEvent, cx| {
+            let eid = d.entity_id();
+            this.compare_dialog = None;
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+            if let compare::CompareEvent::Apply {
+                local_root,
+                remote_root,
+                actions,
+            } = ev
+            {
+                this.apply_compare_sync(
+                    local_root.clone(),
+                    remote_root.clone(),
+                    actions.clone(),
+                    cx,
+                );
+            }
+            this.focus_list_soon(cx);
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.compare_dialog = Some((dialog, sub));
+    }
+
+    fn close_compare_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.compare_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn enqueue_compare_specs(
+        &mut self,
+        local_root: &std::path::Path,
+        specs: Vec<TransferSpec>,
+        cx: &mut Context<Self>,
+    ) {
+        if specs.is_empty() {
+            return;
+        }
+        let batch = self.new_batch();
+        for spec in specs {
+            let (direction, label, dest) = match (&spec.source, &spec.destination) {
+                (Location::Local(src), Location::Remote(_, dst)) => {
+                    let lbl = src
+                        .strip_prefix(local_root)
+                        .ok()
+                        .map(|p| safe_text(p.to_string_lossy().as_bytes()))
+                        .unwrap_or_else(|| safe_text(dst.as_bytes()));
+                    (
+                        Direction::Upload,
+                        lbl,
+                        ops::DestInfo {
+                            at: ops::Where::Remote(dst.clone()),
+                            is_dir: false,
+                        },
+                    )
+                }
+                (Location::Remote(_, src), Location::Local(dst)) => {
+                    let lbl = dst
+                        .strip_prefix(local_root)
+                        .ok()
+                        .map(|p| safe_text(p.to_string_lossy().as_bytes()))
+                        .unwrap_or_else(|| safe_text(src.as_bytes()));
+                    (
+                        Direction::Download,
+                        lbl,
+                        ops::DestInfo {
+                            at: ops::Where::Local(dst.clone()),
+                            is_dir: false,
+                        },
+                    )
+                }
+                _ => continue,
+            };
+            self.enqueue_spec(batch, direction, label, spec, dest, cx);
+        }
+        self.panel_open = true;
+    }
+
+    fn apply_compare_sync(
+        &mut self,
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        actions: Vec<PlannedAction>,
+        cx: &mut Context<Self>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        if self.link != Link::Up {
+            self.toast(
+                ToastLevel::Warning,
+                "The connection is down, so sync was not started.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.sync_ops.is_some() {
+            self.toast(
+                ToastLevel::Warning,
+                "A directory sync is already finishing its folder or delete operations. Wait for it to finish before starting another.".into(),
+                cx,
+            );
+            return;
+        }
+        let base_opts = self.options();
+        let (specs, remote_deletes, _local_delete_paths) =
+            build_transfer_specs(&actions, &local_root, &remote_root, self.ep, &base_opts);
+        let (remote_mkdirs, _local_mkdir_paths) =
+            build_mkdir_targets(&actions, &local_root, &remote_root);
+
+        // Collect validated relative paths for `localfs::Dir`-rooted local mkdirs (shallowest-first)
+        // and local deletes (deepest-first) so symlinks/junctions below `local_root` are never followed.
+        let mut local_mkdir_rels: Vec<(usize, String)> = actions
+            .iter()
+            .filter(|a| a.is_dir && a.op == SyncOp::Download)
+            .map(|a| (a.rel_path.matches('/').count(), a.rel_path.clone()))
+            .collect();
+        local_mkdir_rels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let local_mkdir_rels: Vec<String> = local_mkdir_rels.into_iter().map(|(_, p)| p).collect();
+
+        let mut local_delete_rels: Vec<(usize, bool, String)> = actions
+            .iter()
+            .filter(|a| a.op == SyncOp::DeleteLocal)
+            .map(|a| {
+                (
+                    a.rel_path.matches('/').count(),
+                    a.is_dir,
+                    a.rel_path.clone(),
+                )
+            })
+            .collect();
+        local_delete_rels.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let local_delete_rels: Vec<String> =
+            local_delete_rels.into_iter().map(|(_, _, p)| p).collect();
+
+        let has_side_ops = !remote_mkdirs.is_empty()
+            || !local_mkdir_rels.is_empty()
+            || !remote_deletes.is_empty()
+            || !local_delete_rels.is_empty();
+
+        if !has_side_ops {
+            self.enqueue_compare_specs(&local_root, specs, cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(client) = self.slot.get() else {
+            self.toast(
+                ToastLevel::Warning,
+                "Not connected: sync was not started.".into(),
+                cx,
+            );
+            return;
+        };
+
+        // Run folder creation and deletes BEFORE enqueuing file transfers so mkdirs/deletes never
+        // race with transfers, and track the task so disconnect/close/shutdown cancel it cleanly.
+        self.sync_ops_seq = self.sync_ops_seq.wrapping_add(1);
+        let id = self.sync_ops_seq;
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let tx = self.tx.clone();
+        let rr = remote_root.clone();
+        let lr = local_root.clone();
+
+        let spawned = runtime::spawn(async move {
+            let mut removed = 0usize;
+            let mut mkdirs = 0usize;
+            let mut failed = 0usize;
+            let mut first_error: Option<String> = None;
+            let mut touched_local = false;
+            let mut record_err = |who: String, msg: String| {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("{who}: {msg}"));
+                }
+            };
+
+            // 1. Create checked local folders via `localfs::Dir` (shallowest-first).
+            if !local_mkdir_rels.is_empty() && !cancel_task.is_cancelled() {
+                let root = lr.clone();
+                let cancel_blocking = cancel_task.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut made = 0usize;
+                    let mut errs: Vec<(String, String)> = Vec::new();
+                    for rel in local_mkdir_rels {
+                        if cancel_blocking.is_cancelled() {
+                            break;
+                        }
+                        match local_mkdir_rel(&root, &rel) {
+                            Ok(()) => made += 1,
+                            Err(e) => errs.push((
+                                safe_text(rel.as_bytes()),
+                                local::plain_io_op(&e, "create the folder"),
+                            )),
+                        }
+                    }
+                    (made, errs)
+                })
+                .await;
+                match res {
+                    Ok((m, errs)) => {
+                        mkdirs += m;
+                        if m > 0 {
+                            touched_local = true;
+                        }
+                        for (w, e) in errs {
+                            record_err(w, e);
+                        }
+                    }
+                    Err(e) => record_err("local folders".into(), e.to_string()),
+                }
+            }
+
+            // 2. Create checked remote folders (shallowest-first).
+            for rp in remote_mkdirs {
+                if cancel_task.is_cancelled() {
+                    break;
+                }
+                match tokio::select! {
+                    biased;
+                    () = cancel_task.cancelled() => break,
+                    r = client.mkdir_all(&rp, None) => r,
+                } {
+                    Ok(()) => mkdirs += 1,
+                    Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                }
+            }
+
+            // 3. Delete checked remote items (deepest-first, never following symlinks,
+            //    non-recursive rmdir so unchecked children are never wiped).
+            for rp in remote_deletes {
+                if cancel_task.is_cancelled() {
+                    break;
+                }
+                let stat = tokio::select! {
+                    biased;
+                    () = cancel_task.cancelled() => break,
+                    r = client.lstat(&rp) => r,
+                };
+                match stat {
+                    Ok(a) if a.is_symlink() => {
+                        record_err(
+                            safe_text(rp.as_bytes()),
+                            "refused to delete symbolic link".into(),
+                        );
+                    }
+                    Ok(a) if a.is_dir() => match tokio::select! {
+                        biased;
+                        () = cancel_task.cancelled() => break,
+                        r = client.remove_dir(&rp) => r,
+                    } {
+                        Ok(()) => removed += 1,
+                        Err(SftpError::Status {
+                            code: StatusCode::NO_SUCH_FILE,
+                            ..
+                        }) => {}
+                        Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                    },
+                    Ok(_) => match tokio::select! {
+                        biased;
+                        () = cancel_task.cancelled() => break,
+                        r = client.remove_file(&rp) => r,
+                    } {
+                        Ok(()) => removed += 1,
+                        Err(SftpError::Status {
+                            code: StatusCode::NO_SUCH_FILE,
+                            ..
+                        }) => {}
+                        Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                    },
+                    Err(SftpError::Status {
+                        code: StatusCode::NO_SUCH_FILE,
+                        ..
+                    }) => {}
+                    Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                }
+            }
+
+            // 4. Delete checked local items via `localfs::Dir` (deepest-first, refusing symlinks
+            //    and Windows junctions, non-recursive remove_dir).
+            if !local_delete_rels.is_empty() && !cancel_task.is_cancelled() {
+                let root = lr.clone();
+                let cancel_blocking = cancel_task.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut del = 0usize;
+                    let mut errs: Vec<(String, String)> = Vec::new();
+                    for rel in local_delete_rels {
+                        if cancel_blocking.is_cancelled() {
+                            break;
+                        }
+                        match local_remove_rel(&root, &rel) {
+                            Ok(true) => del += 1,
+                            Ok(false) => {}
+                            Err(e) => errs.push((
+                                safe_text(rel.as_bytes()),
+                                local::plain_io_op(&e, "remove"),
+                            )),
+                        }
+                    }
+                    (del, errs)
+                })
+                .await;
+                match res {
+                    Ok((d, errs)) => {
+                        removed += d;
+                        if d > 0 {
+                            touched_local = true;
+                        }
+                        for (w, e) in errs {
+                            record_err(w, e);
+                        }
+                    }
+                    Err(e) => record_err("local deletes".into(), e.to_string()),
+                }
+            }
+
+            let cancelled = cancel_task.is_cancelled();
+            let _ = tx.unbounded_send(Msg::SyncOpsDone {
+                id,
+                local_root: lr,
+                remote_root: rr,
+                pending_specs: if cancelled { Vec::new() } else { specs },
+                removed,
+                mkdirs,
+                failed,
+                first_error,
+                cancelled,
+                touched_local,
+            });
+        });
+
+        match spawned {
+            Ok(handle) => {
+                self.sync_ops = Some(SyncOpsRun {
+                    id,
+                    cancel,
+                    handle: Some(handle),
+                });
+            }
+            Err(_) => {
+                self.toast(
+                    ToastLevel::Error,
+                    "Could not start directory sync operations.".into(),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
     fn apply_chmod(&mut self, folder: OpFolder, raw: Vec<u8>, mode: u32, cx: &mut Context<Self>) {
         let path = folder.dir.join(&raw);
         self.run_op(folder, "Permissions", Some(raw), cx, move |c| async move {
@@ -3237,8 +3916,50 @@ impl FilesView {
         checkpoint: Option<ResumeCheckpoint>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let mut options = self.options();
+        options.resume_checkpoint = checkpoint;
+        let spec = TransferSpec {
+            source,
+            destination,
+            options,
+            priority: 0,
+        };
+        self.enqueue_spec_with_ledger(batch, direction, label, spec, dest, existing_ledger, cx)
+    }
+
+    fn enqueue_spec(
+        &mut self,
+        batch: u64,
+        direction: Direction,
+        label: String,
+        spec: TransferSpec,
+        dest: ops::DestInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(msg) =
+            self.enqueue_spec_with_ledger(batch, direction, label.clone(), spec, dest, None, cx)
+        {
+            self.toast(
+                ToastLevel::Warning,
+                format!("\"{label}\" was not queued: {msg}"),
+                cx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_spec_with_ledger(
+        &mut self,
+        batch: u64,
+        direction: Direction,
+        label: String,
+        spec: TransferSpec,
+        dest: ops::DestInfo,
+        existing_ledger: Option<(String, i64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let is_dir = dest.is_dir;
-        let (local_path, remote_path) = match (&source, &destination) {
+        let (local_path, remote_path) = match (&spec.source, &spec.destination) {
             (Location::Remote(_, r), Location::Local(l)) => (
                 l.display().to_string(),
                 String::from_utf8_lossy(r.as_bytes()).into_owned(),
@@ -3248,14 +3969,6 @@ impl FilesView {
                 String::from_utf8_lossy(r.as_bytes()).into_owned(),
             ),
             _ => (String::new(), String::new()),
-        };
-        let mut options = self.options();
-        options.resume_checkpoint = checkpoint;
-        let spec = TransferSpec {
-            source,
-            destination,
-            options,
-            priority: 0,
         };
         match self.queue.enqueue(spec) {
             Ok(id) => {
@@ -3501,15 +4214,13 @@ impl FilesView {
             at: ops::Where::Local(local.clone()),
             is_dir: kind == FileType::Dir,
         };
-        self.enqueue(
-            batch,
-            Direction::Download,
-            label,
-            Location::Remote(self.ep, from.join(&raw)),
-            Location::Local(local),
-            info,
-            cx,
-        );
+        let spec = TransferSpec {
+            source: Location::Remote(self.ep, from.join(&raw)),
+            destination: Location::Local(local),
+            options: self.options(),
+            priority: 0,
+        };
+        self.enqueue_spec(batch, Direction::Download, label, spec, info, cx);
     }
 
     fn upload_paths(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -3935,6 +4646,23 @@ impl FilesView {
                 state: TransferState::Completed,
                 ..
             } = &ev
+                && self
+                    .board
+                    .row(*id)
+                    .is_some_and(|r| r.direction == Direction::Download)
+                && let Some(ops::DestInfo {
+                    at: ops::Where::Local(p),
+                    ..
+                }) = self.dests.get(id)
+            {
+                let dir = p.parent().unwrap_or(p).to_path_buf();
+                cx.emit(FilesEvent::LocalChanged(dir));
+            }
+            if let QueueEvent::State {
+                id,
+                state: TransferState::Completed,
+                ..
+            } = &ev
                 && let Some(r) = self.board.row(*id)
             {
                 crate::stats::trace(&format!(
@@ -3992,11 +4720,27 @@ impl FilesView {
         for id in outcome.still_cleaning {
             self.ask_cleaned(id);
         }
+        let mut local_changed_dirs: Vec<PathBuf> = Vec::new();
         for id in outcome.newly_terminal {
             if let Some(r) = self.queue.result(id) {
                 self.board.add_report(id, &r);
             }
             self.persist_ledger_row(id, true, cx);
+            if self.board.row(id).is_some_and(|r| {
+                r.direction == Direction::Download && r.state == RowState::Completed
+            }) && let Some(ops::DestInfo {
+                at: ops::Where::Local(p),
+                ..
+            }) = self.dests.get(&id)
+            {
+                let dir = p.parent().unwrap_or(p).to_path_buf();
+                if !local_changed_dirs.contains(&dir) {
+                    local_changed_dirs.push(dir);
+                }
+            }
+        }
+        for dir in local_changed_dirs {
+            cx.emit(FilesEvent::LocalChanged(dir));
         }
         if outcome.completed_uploads && self.listing.state != LoadState::Loading {
             self.refresh(cx);
@@ -5037,6 +5781,13 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.copy_path(cx)),
             ))
+            .child(self.small_button(
+                "files-compare",
+                "Compare",
+                self.can_compare(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.open_compare_picker(cx)),
+            ))
             .child(rows::hidden_toggle(
                 "files-hidden",
                 self.listing.show_hidden(),
@@ -5263,8 +6014,48 @@ impl Render for FilesView {
     }
 }
 
+fn combine_close_decision(
+    base: CloseDecision,
+    active_edits: usize,
+    in_flight: Vec<RemotePath>,
+    sync_ops_running: usize,
+) -> CloseDecision {
+    if active_edits == 0 && in_flight.is_empty() && sync_ops_running == 0 {
+        return base;
+    }
+    let (mut running, queued, paused, failed, mut places) = match base {
+        CloseDecision::Close => (0, 0, 0, 0, Vec::new()),
+        CloseDecision::Ask {
+            running,
+            queued,
+            paused,
+            failed,
+            places,
+            ..
+        } => (running, queued, paused, failed, places),
+    };
+    running += in_flight.len() + sync_ops_running;
+    for rp in in_flight {
+        if let Some(parent) = rp.parent() {
+            let place = path_text(parent.as_bytes());
+            if !place.is_empty() && !places.contains(&place) {
+                places.push(place);
+            }
+        }
+    }
+    CloseDecision::Ask {
+        running,
+        queued,
+        paused,
+        failed,
+        edits: active_edits,
+        places,
+    }
+}
+
 impl Drop for FilesView {
     fn drop(&mut self) {
+        self.sync_ops = None;
         if let Some((store, id)) = self.pins_sub.take() {
             store.unsubscribe_events(id);
         }
@@ -5525,6 +6316,42 @@ mod tests {
         assert!(stored[0].partial_name.is_empty());
         assert_eq!(stored[0].write_seq, 3);
     }
+
+    #[test]
+    fn close_decision_asks_while_sync_ops_are_active() {
+        assert_eq!(
+            combine_close_decision(CloseDecision::Close, 0, Vec::new(), 0),
+            CloseDecision::Close
+        );
+        assert_eq!(
+            combine_close_decision(CloseDecision::Close, 0, Vec::new(), 1),
+            CloseDecision::Ask {
+                running: 1,
+                queued: 0,
+                paused: 0,
+                failed: 0,
+                edits: 0,
+                places: Vec::new(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_ops_run_drop_cancels_token_and_aborts_handle() {
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let handle = tokio::spawn(async move {
+            c2.cancelled().await;
+        });
+        let run = SyncOpsRun {
+            id: 1,
+            cancel: cancel.clone(),
+            handle: Some(handle),
+        };
+        assert!(!cancel.is_cancelled());
+        drop(run);
+        assert!(cancel.is_cancelled());
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -5661,6 +6488,53 @@ mod focus_tests {
         );
     }
 
+    #[gpui::test]
+    fn sync_ops_lifecycle_blocks_close_and_cancels_on_disconnect_and_shutdown(
+        cx: &mut TestAppContext,
+    ) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+
+                let cancel1 = CancellationToken::new();
+                v.sync_ops = Some(SyncOpsRun {
+                    id: 1,
+                    cancel: cancel1.clone(),
+                    handle: None,
+                });
+                assert!(matches!(
+                    v.close_decision(),
+                    CloseDecision::Ask { running: 1, .. }
+                ));
+
+                // Disconnect cancels the active sync-ops task and clears state.
+                v.set_link(Link::Down("lost".into()), cx);
+                assert!(cancel1.is_cancelled());
+                assert!(v.sync_ops.is_none());
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+
+                // Shutdown also cancels an active sync-ops task and clears state.
+                let cancel2 = CancellationToken::new();
+                v.sync_ops = Some(SyncOpsRun {
+                    id: 2,
+                    cancel: cancel2.clone(),
+                    handle: None,
+                });
+                assert!(matches!(
+                    v.close_decision(),
+                    CloseDecision::Ask { running: 1, .. }
+                ));
+                let _rx = v.shutdown(Duration::from_millis(50));
+                assert!(cancel2.is_cancelled());
+                assert!(v.sync_ops.is_none());
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+            });
+        });
+    }
+
     struct FilesKeyHost {
         view: Entity<FilesView>,
         propagated: Rc<std::cell::Cell<usize>>,
@@ -5699,8 +6573,10 @@ mod focus_tests {
                 FilesEvent::App(_) => events_in.borrow_mut().push("app".into()),
                 FilesEvent::Leave => events_in.borrow_mut().push("leave".into()),
                 FilesEvent::Menu(_) => events_in.borrow_mut().push("menu".into()),
-                FilesEvent::TitleChanged | FilesEvent::Attention | FilesEvent::TransfersChanged => {
-                }
+                FilesEvent::TitleChanged
+                | FilesEvent::Attention
+                | FilesEvent::TransfersChanged
+                | FilesEvent::LocalChanged(_) => {}
             })
             .detach();
             view.update(cx, |v, _cx| {
@@ -6047,6 +6923,48 @@ mod focus_tests {
                 assert!(v.editing_path);
                 v.set_link(Link::Connecting, cx);
                 assert!(!v.editing_path, "disconnect must exit editing_path");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pending_drop_uploads_block_silent_close_and_enforce_queue_cap(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+                // Queue up to the cap while connecting.
+                for i in 0..crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+                    let ok = v.queue_or_upload_paths(
+                        Some(RemotePath::from("/tmp")),
+                        vec![PathBuf::from(format!("/local/f{i}.txt"))],
+                        cx,
+                    );
+                    assert!(ok, "batch {i} should queue");
+                }
+                // One more exceeds the cap and is refused.
+                assert!(!v.queue_or_upload_paths(
+                    Some(RemotePath::from("/tmp")),
+                    vec![PathBuf::from("/local/overflow.txt")],
+                    cx,
+                ));
+                assert_eq!(
+                    v.close_decision(),
+                    CloseDecision::Ask {
+                        running: 0,
+                        queued: crate::drop_escape::MAX_PENDING_DROP_UPLOADS,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                // Disconnect clears pending uploads so close_decision returns to Close.
+                v.set_link(Link::Down("lost".into()), cx);
+                assert!(!v.has_pending_uploads());
+                assert_eq!(v.close_decision(), CloseDecision::Close);
             });
         });
     }
