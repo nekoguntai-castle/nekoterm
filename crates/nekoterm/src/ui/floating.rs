@@ -336,7 +336,7 @@ impl SnapZone {
         }
     }
 
-    /// Map a directional shortcut (`Ctrl+Alt+Left/Right/Up/Down`) to its half snap zone.
+    /// Map a direction to its half snap zone.
     pub fn from_dir(dir: Dir) -> Self {
         match dir {
             Dir::Left => SnapZone::LeftHalf,

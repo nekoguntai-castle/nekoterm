@@ -1103,6 +1103,8 @@ pub struct Root {
     startup_restored: bool,
     session_save_gen: u64,
     sync_check_task: Option<Task<()>>,
+    /// The one-time shell integration hint's checks (`shell_hint`); ends once it is shown.
+    shell_hint_task: Option<Task<()>>,
     sync_noticed: Option<(u64, [u8; 32])>,
     sync_check_gen: u64,
     /// Shared update controller (`AppRuntime`).
@@ -1636,6 +1638,7 @@ impl Root {
             transfers_dialog: None,
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
+            shell_hint_task: None,
             sync_noticed: None,
             sync_check_gen: 0,
             closing_window: false,
@@ -1676,6 +1679,11 @@ impl Root {
                     if label == crate::sync_auto::OPEN_SYNC_ACTION =>
                 {
                     this.open_dialog(DialogKind::Sync, window, cx);
+                }
+                crate::ui::toast::ToastEvent::Action { label, .. }
+                    if label == crate::shell_hint::ACTION =>
+                {
+                    this.open_dialog(DialogKind::ShellSetup, window, cx);
                 }
                 _ => {}
             },
@@ -1790,7 +1798,92 @@ impl Root {
                     }
                 }
             }));
+        root.shell_hint_task = Some(Self::start_shell_hint(cx));
         root
+    }
+
+    /// The checks of the one-time shell integration hint (`shell_hint`): the first one a while
+    /// after the window opened, then every `POLL` until the hint was shown (here or in another
+    /// window) or can never be.
+    fn start_shell_hint(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut candidate = None;
+            cx.background_executor()
+                .timer(crate::shell_hint::FIRST_CHECK)
+                .await;
+            loop {
+                let go_on = this
+                    .update(cx, |root, cx| root.shell_hint_check(&mut candidate, cx))
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(crate::shell_hint::POLL)
+                    .await;
+            }
+        })
+    }
+
+    /// One check of the shell integration hint; false when no more checks are needed.
+    fn shell_hint_check(&mut self, candidate: &mut Option<PaneId>, cx: &mut Context<Self>) -> bool {
+        use crate::shell_hint::{Look, Step};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// Shown by a window of this process (the settings write may not have landed yet).
+        static SHOWN_HERE: AtomicBool = AtomicBool::new(false);
+        let active = self.ws.active_pane().map(|(id, p)| match &p.view {
+            Pane::Local(v) => {
+                let v = v.read(cx);
+                Look {
+                    id,
+                    local: true,
+                    live: v.session_live(),
+                    marks: v.shell_integration_seen(),
+                }
+            }
+            _ => Look {
+                id,
+                local: false,
+                live: false,
+                marks: false,
+            },
+        });
+        let already = crate::shell_hint::shown(&self.settings) || SHOWN_HERE.load(Ordering::SeqCst);
+        match crate::shell_hint::step(already, self.temporary, *candidate, active) {
+            Step::Stop => false,
+            Step::Wait { candidate: c } => {
+                *candidate = c;
+                true
+            }
+            Step::Show => {
+                if SHOWN_HERE.swap(true, Ordering::SeqCst) {
+                    return false;
+                }
+                self.toast_with_action_public(
+                    ToastLevel::Info,
+                    crate::shell_hint::TEXT.into(),
+                    crate::shell_hint::ACTION.into(),
+                    cx,
+                );
+                app::with_store(
+                    cx,
+                    |s| {
+                        s.store()
+                            .update_settings(crate::shell_hint::mark_shown)
+                            .is_ok()
+                    },
+                    |r, done, cx| {
+                        if done == Some(true) {
+                            crate::shell_hint::mark_shown(std::sync::Arc::make_mut(
+                                &mut r.settings,
+                            ));
+                            crate::window_hub::update_settings_optimistic(r.settings.clone(), cx);
+                        }
+                    },
+                );
+                false
+            }
+        }
     }
 
     /// Construct a `Root` backed by an in-memory store without touching disk, the OS keychain,

@@ -309,6 +309,12 @@ impl ShellState {
         self.marks.event(kind, exit, pos);
     }
 
+    /// Has the program sent a shell-integration prompt mark (OSC 133) in this session? (For the
+    /// one-time setup hint, `shell_hint`.)
+    pub fn integration_seen(&self) -> bool {
+        self.command_seen || !self.marks.records().is_empty()
+    }
+
     /// What the prompt marks say about the shell right now, for the close question (`close_ask`):
     /// at its prompt when the last mark is a prompt (A or B) with no command started after it;
     /// busy once a command started (C) or ended (D) and no new prompt followed; unknown without
