@@ -111,13 +111,18 @@ pub fn pick_profile<'a>(
 /// Compiled trigger matcher for `s`, cached by raw `ui.triggers` JSON so repeated
 /// `term_settings()` calls reuse the same `Arc<TriggerMatcher>` pointer when rules haven't changed.
 pub fn compiled_triggers(s: &AppSettings) -> Arc<nekoterm_store::triggers::TriggerMatcher> {
+    static EMPTY: OnceLock<Arc<nekoterm_store::triggers::TriggerMatcher>> = OnceLock::new();
     static CACHE: OnceLock<
         Mutex<(
             Option<serde_json::Value>,
             Arc<nekoterm_store::triggers::TriggerMatcher>,
         )>,
     > = OnceLock::new();
-    let raw = s.extra.get(crate::app::ui_keys::TRIGGERS);
+    let Some(raw) = s.extra.get(crate::app::ui_keys::TRIGGERS) else {
+        return EMPTY
+            .get_or_init(|| Arc::new(nekoterm_store::triggers::TriggerMatcher::default()))
+            .clone();
+    };
     let cache = CACHE.get_or_init(|| {
         Mutex::new((
             None,
@@ -127,12 +132,12 @@ pub fn compiled_triggers(s: &AppSettings) -> Arc<nekoterm_store::triggers::Trigg
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.0.as_ref() == raw {
+    if guard.0.as_ref() == Some(raw) {
         return guard.1.clone();
     }
-    let rules = nekoterm_store::triggers::load_rules(raw);
+    let rules = nekoterm_store::triggers::load_rules(Some(raw));
     let compiled = Arc::new(nekoterm_store::triggers::TriggerMatcher::compile(&rules));
-    guard.0 = raw.cloned();
+    guard.0 = Some(raw.clone());
     guard.1 = compiled.clone();
     compiled
 }
