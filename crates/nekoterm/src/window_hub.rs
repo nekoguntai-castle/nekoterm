@@ -3532,6 +3532,8 @@ mod gpui_tests {
         cx: &mut TestAppContext,
     ) {
         let _store = setup_runtime(cx);
+        // The test shell sits idle at its prompt, which closes without a question.
+        crate::close_ask::ASK_FOR_EVERY_LIVE_SESSION.with(|a| a.set(true));
         let w1 = open_win(cx);
 
         // Action::Quit through Root must open the Quit confirmation dialog on w1.
