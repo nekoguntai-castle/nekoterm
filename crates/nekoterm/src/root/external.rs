@@ -1,14 +1,14 @@
-//! What the window does with requests that arrive from outside: a link (`ssh://`, `telnet://`),
-//! `--bookmark` and `--connect`, whether from this process's own command line or handed over by
-//! a later launch.
+//! What the window does with requests that arrive from outside: a link (`ssh://`, `telnet://`,
+//! `rdp://`, `vnc://`), `--bookmark`, `--connect` and `--dir`, whether from this process's own
+//! command line or handed over by a later launch.
 //!
 //! * A **link never connects by itself.** It asks first, showing the exact destination in ASCII,
 //!   with Cancel as the default; yes goes through the ordinary quick-connect path (host-key
 //!   prompt, password prompt), and a saved bookmark that matches host, port and user exactly is
 //!   offered as a second choice that goes through the ordinary bookmark path (unlock, binding
 //!   checks).
-//! * `--bookmark` and `--connect` are the user's own act at a terminal: no extra question, but
-//!   every ordinary prompt still applies.
+//! * `--bookmark`, `--connect` and `--dir` are the user's own act at a terminal (or Explorer): no
+//!   extra question, but every ordinary prompt still applies.
 //! * Requests wait in a bounded queue and are handled in order, one question at a time. They are
 //!   held until the store is open (start-up) and are never dropped without a toast.
 //!
@@ -171,9 +171,40 @@ impl ExternalQueue {
         self.asking = false;
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && !self.asking
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.waiting.len()
+    }
+}
+
+/// Pure result of checking a `--dir` request at open time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirTarget {
+    Open(std::path::PathBuf),
+    Invalid(&'static str),
+    NotFound(String),
+}
+
+/// Re-check a `--dir` path from CLI or hand-over and verify it points to an existing directory.
+pub(crate) fn resolve_dir_target(raw: &str) -> DirTarget {
+    let dir = match deep_link::check_dir_path(raw) {
+        Ok(d) => d,
+        Err(e) => return DirTarget::Invalid(e),
+    };
+    let path = std::path::PathBuf::from(&dir);
+    if path.is_dir() {
+        DirTarget::Open(path)
+    } else {
+        let shown = crate::ui::display::display_text(&dir, 200);
+        DirTarget::NotFound(if shown.is_empty() {
+            "that folder".into()
+        } else {
+            shown
+        })
     }
 }
 
@@ -377,6 +408,9 @@ impl Root {
             );
             return;
         }
+        if !matches!(o, Open::Dir(_)) {
+            self.only_dir_initial = false;
+        }
         if !self.external.push(o) {
             self.toast(
                 ToastLevel::Warning,
@@ -404,6 +438,7 @@ impl Root {
                 Open::Url(text) => self.start_link(text, window, cx),
                 Open::Connect(text) => self.open_connect(text, window, cx),
                 Open::Bookmark(name) => self.open_named_bookmark(name, window, cx),
+                Open::Dir(path) => self.open_dir(path, window, cx),
             }
         }
     }
@@ -644,6 +679,39 @@ impl Root {
         );
     }
 
+    /// `--dir <path>`: open a local shell in the given folder (no confirmation dialog).
+    fn open_dir(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        match resolve_dir_target(&raw) {
+            DirTarget::Open(path) => {
+                self.new_local_with(
+                    None,
+                    None,
+                    Layers::default(),
+                    None,
+                    None,
+                    Some(path),
+                    window,
+                    cx,
+                );
+                self.sync_focus(window, cx);
+            }
+            DirTarget::Invalid(e) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("A folder request was refused: {e}."),
+                    cx,
+                );
+            }
+            DirTarget::NotFound(shown) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("Folder not found: \"{shown}\"."),
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Requests from a later launch (`single_instance`).
     pub(super) fn queue_handoff_opens(
         &mut self,
@@ -684,6 +752,9 @@ impl Root {
             } else {
                 queue_dropped += 1;
             }
+        }
+        if queued > 0 {
+            self.only_dir_initial = false;
         }
         if queue_dropped > 0 {
             self.toast(
@@ -736,9 +807,56 @@ mod tests {
         for i in 0..3 {
             assert!(q.push(Open::Bookmark(format!("b{i}"))));
         }
+        assert!(q.push(Open::Dir("/tmp/a".into())));
+        assert!(q.push(Open::Dir("/tmp/b".into())));
         for i in 0..3 {
             assert_eq!(q.next(true), Some(Open::Bookmark(format!("b{i}"))));
         }
+        assert_eq!(q.next(true), Some(Open::Dir("/tmp/a".into())));
+        assert_eq!(q.next(true), Some(Open::Dir("/tmp/b".into())));
+        assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn resolve_dir_target_checks_existence_and_sanitizes_warnings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let raw_dir = tmp.path().to_string_lossy().to_string();
+        assert_eq!(
+            resolve_dir_target(&raw_dir),
+            DirTarget::Open(tmp.path().to_path_buf())
+        );
+
+        let with_dot = format!("{raw_dir}{sep}.", sep = std::path::MAIN_SEPARATOR);
+        assert_eq!(
+            resolve_dir_target(&with_dot),
+            DirTarget::Open(tmp.path().to_path_buf())
+        );
+
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"hi").expect("file");
+        assert!(matches!(
+            resolve_dir_target(&file.to_string_lossy()),
+            DirTarget::NotFound(_)
+        ));
+
+        let missing = tmp.path().join("does-not-exist-\u{202E}evil");
+        match resolve_dir_target(&missing.to_string_lossy()) {
+            DirTarget::NotFound(shown) => {
+                assert!(!shown.contains('\u{202E}'), "{shown:?}");
+                assert!(shown.contains("does-not-exist-"), "{shown:?}");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+
+        assert!(matches!(
+            resolve_dir_target("bad\0dir"),
+            DirTarget::Invalid(_)
+        ));
+        assert!(matches!(resolve_dir_target("   "), DirTarget::Invalid(_)));
+        assert_eq!(
+            resolve_dir_target("\u{202E}\u{200B}"),
+            DirTarget::NotFound("that folder".into())
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
+mod os_reg;
 mod payload;
 mod plain;
 mod running;

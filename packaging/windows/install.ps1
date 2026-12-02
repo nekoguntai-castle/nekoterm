@@ -23,7 +23,8 @@
 .PARAMETER InstallDir      Default: %LOCALAPPDATA%\Programs\NekoTerm. A relative path is taken from the current PowerShell location.
 .PARAMETER StartMenuDir    Folder for the shortcut. Default: <APPDATA>\Microsoft\Windows\Start Menu\Programs
 .PARAMETER NoShortcut      Do not create the Start Menu shortcut.
-.PARAMETER NoRegistry      Do not write the HKCU uninstall entry (no Apps & features row).
+.PARAMETER NoRegistry      Do not write the HKCU uninstall entry or OS integration registry keys.
+.PARAMETER NoOsIntegration Do not register URL protocol handlers or the Explorer context menu.
 .PARAMETER AllowElevated   Run even when elevated.
 .PARAMETER DryRun          Print what would be done; change nothing.
 #>
@@ -33,6 +34,7 @@ param(
     [string]$StartMenuDir,
     [switch]$NoShortcut,
     [switch]$NoRegistry,
+    [switch]$NoOsIntegration,
     [switch]$AllowElevated,
     [switch]$DryRun
 )
@@ -43,6 +45,48 @@ function Fail([string]$m) { Write-Host "NekoTerm install: $m" -ForegroundColor R
 function Say([string]$m) { if ($DryRun) { Write-Host "[dry-run] $m" } else { Write-Host $m } }
 
 $ManifestName = 'install-manifest.txt'
+
+function Get-CommandExePath([string]$Cmd) {
+    if (-not $Cmd) { return $null }
+    $t = $Cmd.TrimStart()
+    if ($t.StartsWith('"')) {
+        $end = $t.IndexOf('"', 1)
+        if ($end -gt 1) { return $t.Substring(1, $end - 1) }
+        return $null
+    }
+    $parts = $t -split '\s+', 2
+    if ($parts.Count -gt 0 -and $parts[0]) { return $parts[0] }
+    return $null
+}
+
+function Test-CommandIsNekoTerm([string]$Cmd) {
+    $exe = Get-CommandExePath $Cmd
+    if (-not $exe) { return $false }
+    return ([System.IO.Path]::GetFileName($exe) -ieq 'nekoterm.exe')
+}
+
+function Test-HkcuKey([string]$Subkey) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Subkey, $false)
+    if ($null -ne $k) { $k.Close(); return $true }
+    return $false
+}
+
+function Get-HkcuDefault([string]$Subkey) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Subkey, $false)
+    if ($null -eq $k) { return $null }
+    try { return $k.GetValue('') } finally { $k.Close() }
+}
+
+function Set-HkcuStrings([string]$Subkey, [hashtable]$Values) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($Subkey)
+    try {
+        foreach ($name in $Values.Keys) {
+            $k.SetValue($name, [string]$Values[$name], [Microsoft.Win32.RegistryValueKind]::String)
+        }
+    } finally {
+        $k.Close()
+    }
+}
 
 function Get-NativeArch {
     $a = $null
@@ -191,13 +235,25 @@ foreach ($d in ($olds + $news)) {
 # swap would delete somebody's files.
 $upgrade = $false
 $oldRels = @{}
+$oldOsIntegration = $false
+$oldOwnedSchemes = @()
+$validOsSchemes = @('ssh', 'telnet', 'rdp', 'vnc')
 if (Test-Path -LiteralPath $InstallDir) {
     $dirItem = Get-Item -LiteralPath $InstallDir -Force
     if (-not $dirItem.PSIsContainer) { Fail "$InstallDir is a file." }
     if (Test-Reparse $dirItem) { Fail "$InstallDir is a junction or symbolic link; refusing to replace it." }
     $mf = Join-Path $InstallDir $ManifestName
     if (Test-Path -LiteralPath $mf -PathType Leaf) {
-        foreach ($l in (Get-Content -LiteralPath $mf)) { if ($l -like 'file=*') { $oldRels[$l.Substring(5).ToLowerInvariant()] = $true } }
+        foreach ($l in (Get-Content -LiteralPath $mf)) {
+            if ($l -like 'file=*') { $oldRels[$l.Substring(5).ToLowerInvariant()] = $true }
+            elseif ($l -eq 'os_integration=1') { $oldOsIntegration = $true }
+            elseif ($l -like 'scheme=*') {
+                $sc = $l.Substring(7).Trim()
+                if (($validOsSchemes -contains $sc) -and ($oldOwnedSchemes -notcontains $sc)) {
+                    $oldOwnedSchemes += $sc
+                }
+            }
+        }
         $oldRels[$ManifestName] = $true
     } else {
         foreach ($l in ($payload + 'uninstall.ps1', 'version.txt', 'arch.txt', 'README.txt', 'licenses\NekoTerm-LICENSE.txt', 'licenses\ConPTY-MIT-LICENSE.txt')) { $oldRels[$l.ToLowerInvariant()] = $true }
@@ -226,6 +282,37 @@ if ($upgrade) {
     }
 }
 
+$osSchemes = @(
+    @{ Name = 'ssh';    ProgId = 'NekoTerm.URL.ssh';    Desc = 'URL:SSH Protocol' },
+    @{ Name = 'telnet'; ProgId = 'NekoTerm.URL.telnet'; Desc = 'URL:Telnet Protocol' },
+    @{ Name = 'rdp';    ProgId = 'NekoTerm.URL.rdp';    Desc = 'URL:RDP Protocol' },
+    @{ Name = 'vnc';    ProgId = 'NekoTerm.URL.vnc';    Desc = 'URL:VNC Protocol' }
+)
+$manageOs = (-not $NoRegistry) -and (-not $NoOsIntegration)
+$ownedSchemes = @()
+if ($manageOs) {
+    foreach ($sc in $osSchemes) {
+        $exists = Test-HkcuKey "Software\Classes\$($sc.Name)"
+        $existingCmd = [string](Get-HkcuDefault "Software\Classes\$($sc.Name)\shell\open\command")
+        if (-not $exists -or (Test-CommandIsNekoTerm $existingCmd)) {
+            $ownedSchemes += $sc.Name
+        }
+    }
+}
+$manifestOsIntegration = if ($manageOs) { $true } else { $oldOsIntegration }
+$manifestSchemes = if ($manageOs) { $ownedSchemes } else { $oldOwnedSchemes }
+
+function Format-ManifestLines([string[]]$Schemes, [bool]$IncludeOs) {
+    $out = @('NekoTerm-install-manifest 1', "version=$version", "arch=$pkgArch")
+    foreach ($r in $rels) { $out += "file=$r" }
+    $out += "file=$ManifestName"
+    if ($IncludeOs) {
+        $out += 'os_integration=1'
+        foreach ($sc in $Schemes) { $out += "scheme=$sc" }
+    }
+    return $out
+}
+
 $sizeKb = 0
 if (-not $DryRun) {
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -248,9 +335,7 @@ if (-not $DryRun) {
             if ($h1 -ne $h2) { throw "copy of $r does not match the package (SHA-256 differs)" }
             $bytes += (Get-Item -LiteralPath $to).Length
         }
-        $lines = @('NekoTerm-install-manifest 1', "version=$version", "arch=$pkgArch")
-        foreach ($r in $rels) { $lines += "file=$r" }
-        $lines += "file=$ManifestName"
+        $lines = Format-ManifestLines $manifestSchemes $manifestOsIntegration
         [System.IO.File]::WriteAllLines((Join-Path $stage $ManifestName), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
         $sizeKb = [int][math]::Ceiling(($bytes + 1024) / 1024)
 
@@ -319,6 +404,70 @@ if (-not $NoRegistry) {
         New-ItemProperty -Path $key -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
         New-ItemProperty -Path $key -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
         New-ItemProperty -Path $key -Name EstimatedSize -Value $sizeKb -PropertyType DWord -Force | Out-Null
+    }
+    if (-not $NoOsIntegration) {
+        $iconVal = "`"$exePath`",0"
+        $urlCmd = "`"$exePath`" -- `"%1`""
+        Say '  registry HKCU:\Software\Classes\NekoTerm.URL.* + Capabilities + Explorer context menu'
+        if (-not $DryRun) {
+            $succeededSchemes = @()
+            foreach ($sc in $osSchemes) {
+                $pBase = "Software\Classes\$($sc.ProgId)"
+                try {
+                    Set-HkcuStrings $pBase @{ '' = $sc.Desc; 'URL Protocol' = '' }
+                    Set-HkcuStrings "$pBase\DefaultIcon" @{ '' = $iconVal }
+                    Set-HkcuStrings "$pBase\shell\open\command" @{ '' = $urlCmd }
+                } catch {
+                    Write-Warning "OS integration ($($sc.ProgId)): $($_.Exception.Message)"
+                }
+                if ($ownedSchemes -contains $sc.Name) {
+                    $sBase = "Software\Classes\$($sc.Name)"
+                    try {
+                        Set-HkcuStrings $sBase @{ '' = $sc.Desc; 'URL Protocol' = '' }
+                        Set-HkcuStrings "$sBase\DefaultIcon" @{ '' = $iconVal }
+                        Set-HkcuStrings "$sBase\shell\open\command" @{ '' = $urlCmd }
+                        $succeededSchemes += $sc.Name
+                    } catch {
+                        Write-Warning "OS integration ($($sc.Name)): $($_.Exception.Message)"
+                    }
+                }
+            }
+            try {
+                Set-HkcuStrings 'Software\NekoTerm\Capabilities' @{
+                    ApplicationName        = 'NekoTerm'
+                    ApplicationDescription = 'Native terminal and remote-access client'
+                }
+                $assocs = @{}
+                foreach ($sc in $osSchemes) { $assocs[$sc.Name] = $sc.ProgId }
+                Set-HkcuStrings 'Software\NekoTerm\Capabilities\URLAssociations' $assocs
+                Set-HkcuStrings 'Software\RegisteredApplications' @{ NekoTerm = 'Software\NekoTerm\Capabilities' }
+
+                Set-HkcuStrings 'Software\Classes\Directory\Background\shell\NekoTerm' @{
+                    ''   = 'Open in NekoTerm here'
+                    Icon = $iconVal
+                }
+                Set-HkcuStrings 'Software\Classes\Directory\Background\shell\NekoTerm\command' @{
+                    '' = "`"$exePath`" --dir `"%V\.`""
+                }
+                Set-HkcuStrings 'Software\Classes\Directory\shell\NekoTerm' @{
+                    ''   = 'Open in NekoTerm here'
+                    Icon = $iconVal
+                }
+                Set-HkcuStrings 'Software\Classes\Directory\shell\NekoTerm\command' @{
+                    '' = "`"$exePath`" --dir `"%1\.`""
+                }
+            } catch {
+                Write-Warning "OS integration: $($_.Exception.Message)"
+            }
+            if (($succeededSchemes -join ',') -ne ($ownedSchemes -join ',')) {
+                try {
+                    $reconciledLines = Format-ManifestLines $succeededSchemes $true
+                    [System.IO.File]::WriteAllLines((Join-Path $InstallDir $ManifestName), [string[]]$reconciledLines, (New-Object System.Text.UTF8Encoding($false)))
+                } catch {
+                    Write-Warning "could not update $ManifestName after partial OS integration failure: $($_.Exception.Message)"
+                }
+            }
+        }
     }
 }
 
