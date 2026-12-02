@@ -380,7 +380,24 @@ pub fn render_toolbar(
         row = row.overflow_hidden();
     }
 
-    if !is_edit {
+    if let Some(edit) = &hooks.edit {
+        // Fallback drop target on the bar itself so dropping on empty space at the right of a
+        // wrapped row (even when a Spacer on an earlier row kept `toolbar-drop-tail` compact)
+        // still lands at slot `len`. Children call `stop_propagation` on drop and overwrite
+        // `on_drag_hover` during Capture phase when hovered.
+        let bar_hover = edit.on_drag_hover.clone();
+        let bar_drop = edit.on_drop_slot.clone();
+        row = row
+            .on_drag_move::<ToolbarDrag>(move |ev: &DragMoveEvent<ToolbarDrag>, window, cx| {
+                if ev.bounds.contains(&ev.event.position) {
+                    bar_hover(Some(len), window, cx);
+                }
+            })
+            .on_drop::<ToolbarDrag>(move |d, window, cx| {
+                bar_drop(d.clone(), len, window, cx);
+                cx.stop_propagation();
+            });
+    } else {
         let on_ctx = hooks.on_context_menu.clone();
         row = row.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             on_ctx(ev.position, window, cx);
@@ -416,7 +433,10 @@ pub fn render_toolbar(
                     hover(Some(len), window, cx);
                 }
             })
-            .on_drop::<ToolbarDrag>(move |d, window, cx| drop_slot(d.clone(), len, window, cx));
+            .on_drop::<ToolbarDrag>(move |d, window, cx| {
+                drop_slot(d.clone(), len, window, cx);
+                cx.stop_propagation();
+            });
         if len == 0 {
             tail = tail.child(
                 div()
@@ -444,6 +464,12 @@ impl DivWhen for Stateful<Div> {
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if cond { f(self) } else { self }
     }
+}
+
+/// Minimum width for a `ToolbarItemKind::Spacer`: wide enough in Customize Mode for its
+/// `"Spacer"` label not to clip against its border, compact in normal mode.
+pub(crate) fn spacer_min_width(is_edit: bool) -> f32 {
+    if is_edit { 48.0 } else { 16.0 }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,13 +511,15 @@ fn render_item(
                 .id(("tb-spacer", index))
                 .relative()
                 .flex_1()
-                .min_w(px(16.0))
+                .min_w(px(spacer_min_width(is_edit)))
                 .h(px(24.0))
                 .flex()
                 .items_center()
                 .justify_center();
             if is_edit {
                 sp = sp
+                    .px_1()
+                    .overflow_hidden()
                     .rounded_sm()
                     .border_1()
                     .border_color(hsla(if is_selected { p.accent } else { p.border }))
@@ -629,6 +657,7 @@ fn render_item(
     };
 
     if let Some(edit) = &hooks.edit {
+        box_el = box_el.debug_selector(move || format!("tb-item-{index}"));
         box_el = attach_edit_behaviors(box_el, index, len, item, is_selected, p, edit);
     }
 
@@ -898,6 +927,7 @@ fn attach_edit_behaviors(
         })
         .on_drop::<ToolbarDrag>(move |d, window, cx| {
             dropped(d.clone(), index, window, cx);
+            cx.stop_propagation();
         });
 
     if edit.drag_slot == Some(index) {
@@ -1072,6 +1102,12 @@ mod tests {
         assert!(edit.pad_y > 0.0);
     }
 
+    #[test]
+    fn spacer_min_width_keeps_edit_label_readable() {
+        assert_eq!(spacer_min_width(false), 16.0);
+        assert_eq!(spacer_min_width(true), 48.0);
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn toolbar_renders_at_expected_height_with_live_widgets_and_edit_mode(
@@ -1132,6 +1168,10 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
+        let normal_bar = vcx
+            .debug_bounds("global-toolbar")
+            .expect("normal global-toolbar bounds");
+        assert_eq!(normal_bar.size.height, px(TOOLBAR_HEIGHT));
 
         // Now switch to edit mode with drag_slot == len (> 0): only the item indicator renders,
         // NOT a duplicate tail indicator.
@@ -1183,6 +1223,18 @@ mod tests {
             narrow_tail.right() <= narrow_bar.right(),
             "narrow trailing drop zone clipped: tail={narrow_tail:?}, bar={narrow_bar:?}"
         );
+        if let Some(spacer_ix) = cfg
+            .items
+            .iter()
+            .position(|i| matches!(i.kind, ToolbarItemKind::Spacer))
+        {
+            let name: &'static str = Box::leak(format!("tb-item-{spacer_ix}").into_boxed_str());
+            let sp_bounds = vcx.debug_bounds(name).expect("spacer item bounds");
+            assert!(
+                sp_bounds.size.width >= px(48.0),
+                "spacer pill clipped in edit mode: {sp_bounds:?}"
+            );
+        }
 
         // In a fresh empty toolbar window with drag_slot == Some(0), only the tail indicator renders.
         let empty_cfg = ToolbarConfig {
@@ -1202,5 +1254,128 @@ mod tests {
         vcx2.run_until_parked();
         assert!(vcx2.debug_bounds("tb-drop-indicator-tail").is_some());
         assert!(vcx2.debug_bounds("tb-drop-indicator-item").is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn wrapped_edit_toolbar_accepts_trailing_and_item_drops(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext, point, size};
+        use std::cell::{Cell, RefCell};
+
+        struct DragHost {
+            cfg: ToolbarConfig,
+            live: ToolbarLiveState,
+            hover: Rc<Cell<Option<usize>>>,
+            drops: Rc<RefCell<Vec<(String, usize)>>>,
+        }
+
+        impl Render for DragHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+                let km = Keymap::from_overrides(&BTreeMap::new());
+                let hover = self.hover.clone();
+                let drops = self.drops.clone();
+                let this = cx.entity();
+                let this_drop = cx.entity();
+                let hooks = ToolbarHooks {
+                    on_action: Rc::new(|_, _, _, _| {}),
+                    on_widget_click: Rc::new(|_, _, _| {}),
+                    on_open_menu: Rc::new(|_, _, _, _| {}),
+                    on_context_menu: Rc::new(|_, _, _| {}),
+                    edit: Some(ToolbarEditHooks {
+                        selected_id: None,
+                        drag_slot: self.hover.get(),
+                        on_select: Rc::new(|_, _, _| {}),
+                        on_remove: Rc::new(|_, _, _| {}),
+                        on_drag_hover: Rc::new(move |slot, _, cx| {
+                            if hover.get() != slot {
+                                hover.set(slot);
+                                this.update(cx, |_, cx| cx.notify());
+                            }
+                        }),
+                        on_drop_slot: Rc::new(move |drag, slot, _, cx| {
+                            let id = match drag.source {
+                                ToolbarDragSource::BarItem(id) => id,
+                                ToolbarDragSource::Catalog(it) => it.id,
+                            };
+                            drops.borrow_mut().push((id, slot));
+                            this_drop.update(cx, |_, cx| cx.notify());
+                        }),
+                    }),
+                };
+                div()
+                    .size_full()
+                    .child(render_toolbar(&self.cfg, &self.live, &km, &p, &hooks))
+            }
+        }
+
+        let cfg = ToolbarConfig {
+            position: nekoterm_store::toolbar::ToolbarPosition::Top,
+            ..Default::default()
+        };
+        assert!(
+            cfg.items
+                .iter()
+                .any(|i| matches!(i.kind, ToolbarItemKind::Spacer))
+        );
+        let len = cfg.items.len();
+        let first_id = cfg.items[0].id.clone();
+        let hover = Rc::new(Cell::new(None));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let hover_chk = hover.clone();
+        let drops_chk = drops.clone();
+
+        let (_view, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| DragHost {
+            cfg,
+            live: ToolbarLiveState::default(),
+            hover,
+            drops,
+        });
+        vcx.simulate_resize(size(px(640.0), px(240.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let bar = vcx
+            .debug_bounds("global-toolbar")
+            .expect("wrapped toolbar bounds");
+        assert!(bar.size.height > px(TOOLBAR_HEIGHT));
+        let item0 = vcx.debug_bounds("tb-item-0").expect("tb-item-0 bounds");
+        let item1 = vcx.debug_bounds("tb-item-1").expect("tb-item-1 bounds");
+
+        // 1. Drag item 0 to empty space on the right of the wrapped final row -> slot `len`.
+        let empty_right_final_row = point(bar.right() - px(8.0), bar.bottom() - px(8.0));
+        vcx.simulate_mouse_down(item0.center(), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(item0.center().x + px(12.0), item0.center().y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(empty_right_final_row, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(hover_chk.get(), Some(len));
+        vcx.simulate_mouse_up(empty_right_final_row, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            drops_chk.borrow().as_slice(),
+            &[(first_id.clone(), len)],
+            "empty right space of wrapped final row must accept drop at slot len"
+        );
+
+        // 2. Drag item 0 onto item 1 -> item handler takes precedence over bar fallback.
+        drops_chk.borrow_mut().clear();
+        let on_item1 = point(item1.left() + px(4.0), item1.center().y);
+        vcx.simulate_mouse_down(item0.center(), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(item0.center().x + px(12.0), item0.center().y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(on_item1, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(hover_chk.get(), Some(1));
+        vcx.simulate_mouse_up(on_item1, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(drops_chk.borrow().as_slice(), &[(first_id, 1)]);
     }
 }
