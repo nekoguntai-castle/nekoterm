@@ -1,7 +1,7 @@
 //! The question before a multi-line paste (`paste_confirm.rs` decides when): the whole text in a
 //! read-only, scrollable, monospace preview, Paste and Cancel, and a "Don't ask again" box.
 //! Built like `confirm::ConfirmDialog`, except that focus starts on Paste and Enter pastes (the
-//! owner's choice; a pane asking for a password still starts on Cancel). Keys typed before the
+//! owner's choice, also when the pane asks for a password). Keys typed before the
 //! dialog could be seen are ignored. The text is untrusted: it is drawn as plain
 //! text with its control characters turned into marks, never interpreted.
 //!
@@ -51,21 +51,18 @@ enum EnterAnswer {
     Cancel,
 }
 
-fn enter_answer(at: EnterAt, password: bool) -> EnterAnswer {
+fn enter_answer(at: EnterAt) -> EnterAnswer {
     match at {
-        EnterAt::PasteButton => EnterAnswer::Paste,
         EnterAt::CancelButton => EnterAnswer::Cancel,
-        // A pane asking for a password: the first line would answer it and the rest would run, so
-        // Enter keeps its cautious answer there.
-        EnterAt::Elsewhere if password => EnterAnswer::Cancel,
-        EnterAt::Elsewhere => EnterAnswer::Paste,
+        EnterAt::PasteButton | EnterAt::Elsewhere => EnterAnswer::Paste,
     }
 }
 
-/// Does focus start on Paste (else on Cancel)? The owner's choice: Enter pastes, except into a
-/// pane asking for a password.
-fn starts_on_paste(password: bool) -> bool {
-    !password
+/// Does focus start on Paste (else on Cancel)? The owner's choice: always, a pane asking for a
+/// password included (the same keyboard flow everywhere; the dialog warns that only the first
+/// line would answer the prompt).
+fn starts_on_paste() -> bool {
+    true
 }
 
 /// Enter (or the keypad's) with no modifier.
@@ -181,8 +178,8 @@ impl PasteDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let confirm_focus = cx.focus_handle().tab_stop(true);
         // Focus starts on Paste, so Enter pastes (keys typed before the dialog could be seen are
-        // still ignored). A pane asking for a password starts on Cancel.
-        if starts_on_paste(spec.password) {
+        // still ignored).
+        if starts_on_paste() {
             window.focus(&confirm_focus);
         } else {
             window.focus(&cancel_focus);
@@ -223,7 +220,7 @@ impl PasteDialog {
         } else {
             EnterAt::Elsewhere
         };
-        enter_answer(at, self.spec.password)
+        enter_answer(at)
     }
 
     /// A button "click" made by a key within the grace period: the key was typed before the dialog
@@ -400,16 +397,10 @@ mod tests {
     #[test]
     fn enter_pastes_by_default() {
         // The owner (2026-12-02): pressing Enter on the question should paste, not cancel.
-        assert!(starts_on_paste(false));
-        assert_eq!(enter_answer(EnterAt::Elsewhere, false), EnterAnswer::Paste);
-        assert_eq!(
-            enter_answer(EnterAt::PasteButton, false),
-            EnterAnswer::Paste
-        );
-        assert_eq!(
-            enter_answer(EnterAt::CancelButton, false),
-            EnterAnswer::Cancel
-        );
+        assert!(starts_on_paste());
+        assert_eq!(enter_answer(EnterAt::Elsewhere), EnterAnswer::Paste);
+        assert_eq!(enter_answer(EnterAt::PasteButton), EnterAnswer::Paste);
+        assert_eq!(enter_answer(EnterAt::CancelButton), EnterAnswer::Cancel);
     }
 
     #[test]
@@ -426,12 +417,9 @@ mod tests {
     fn enter_pastes_at_a_password_prompt_too() {
         // The owner (2026-12-02): the same keyboard flow everywhere; the dialog's warning says
         // that only the first line would answer the prompt.
-        assert!(starts_on_paste(true));
-        assert_eq!(enter_answer(EnterAt::Elsewhere, true), EnterAnswer::Paste);
-        assert_eq!(
-            enter_answer(EnterAt::CancelButton, true),
-            EnterAnswer::Cancel
-        );
-        assert_eq!(enter_answer(EnterAt::PasteButton, true), EnterAnswer::Paste);
+        assert!(starts_on_paste());
+        assert_eq!(enter_answer(EnterAt::Elsewhere), EnterAnswer::Paste);
+        assert_eq!(enter_answer(EnterAt::CancelButton), EnterAnswer::Cancel);
+        assert_eq!(enter_answer(EnterAt::PasteButton), EnterAnswer::Paste);
     }
 }
