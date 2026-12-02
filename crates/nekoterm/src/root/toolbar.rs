@@ -143,7 +143,7 @@ impl Root {
         &self,
         bar: gpui::Stateful<gpui::Div>,
         cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::Div {
         let measured = self.measured_toolbar_height.clone();
         let measure_this = cx.entity();
         let measure = gpui::canvas(
@@ -164,14 +164,21 @@ impl Root {
         )
         .absolute()
         .size_full();
-        bar.relative().child(measure)
+        // Wrap in a borderless container so `.size_full()` measures the toolbar's full border-box
+        // height (34.0 px in normal mode, not 33.0 px minus `.border_b_1()`).
+        div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .child(bar)
+            .child(measure)
     }
 
     pub(super) fn render_global_toolbar(
         &self,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<gpui::Div> {
         if let Some((ed, _)) = &self.toolbar_editor {
             let ed_ref = ed.read(cx);
             let cfg = ed_ref.config().clone();
