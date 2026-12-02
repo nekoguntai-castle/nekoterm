@@ -18,7 +18,7 @@ All **[read]** in `crates/nekoterm`.
 
 | Area | Today |
 |---|---|
-| Windows | One OS window, opened in `main.rs` with default `WindowOptions` (opaque, system title bar, 1000×640). The window's `Root` view also owns the store lifecycle, services and globals. |
+| Windows | One OS window, opened in `main.rs` / `window_hub.rs` (`open_new_window` and tear-off windows) at 1000×640 with a 640×480 minimum window size (`window_hub::MIN_WINDOW_WIDTH` / `MIN_WINDOW_HEIGHT`). App-global state (store, services, snapshots) lives in `AppRuntime`. |
 | Tabs | `Root { ws: Workspace<PaneState> }` (`ui/panes.rs`): tabs with a layout tree, plus one map of pane id to session state. Each tab has exactly one pane for now (`Local`, `Ssh` or `Stream`). Tab strip in `ui/tabs.rs`. |
 | Splits | None for terminals. `ui/split.rs` is a single resizable splitter between sidebar and content. "Split panes" is in the tracker's build order, not started. |
 | Focus | One derived keyboard owner (`ui/focus.rs`). Places are sidebar, terminal, dialogs, not individual panes. |
@@ -371,7 +371,7 @@ Under the decisions in section 8. One branch and PR per item unless noted; share
 | 5 | Settings registry skeleton (`SettingInfo` table), existing settings migrated into it without changing the UI; `AppSettings` stays the storage format | open | Cross-platform | Yes | — | D4 |
 | 6 | Split panes in a tab: n-ary tiled tree, split / close / focus / resize / zoom, pane headers, drag to rearrange, arrange commands, in-window only. The tracker's "Split panes" | open | Cross-platform | Yes | 1, `feat/telnet-serial-ui` merged | D1 |
 | 7 | Broadcast input with a visible indicator. The tracker's "Batch input" | open | Cross-platform | Yes | 6 | — |
-| 8 | Settings redesign: registry-driven pages, search, reset, scopes, preview terminal; settings stay in the store with an "Open settings as JSON" view validated against the registry. **First slice (search, reset, revert) merged; second slice (JSON view) in review on `feat/settings-json-v2`** | open | Cross-platform | Yes | 5 | D4 |
+| 8 | Settings redesign: registry-driven pages, search, reset, scopes, preview terminal; settings stay in the store with an "Open settings as JSON" view validated against the registry. **Search, reset, revert, JSON view, and the live preview terminal (`settings_ui/preview.rs`, wired into Terminal and Themes) are built.** | open | Cross-platform | Yes | 5 | D4 |
 | 9 | Named profiles: store migration in `nekoterm-store`, one resolver for Defaults → Profile → Connection, `TerminalOverrides` folded in. Per-bookmark logging overrides stay a separate optional block. Shape agreed with the Linux session before the migration. **Proposed shape for that agreement: `docs/profiles-proposal.md`** | open | Cross-platform | Yes (store) | 8 | D7 |
 | 10 | Custom title bar holding the tab strip; system title bar as a setting. On Windows, keep Snap Layouts via `WindowControlArea::Max` and verify it on the Windows ARM64 test machine | open | Cross-platform, with a Windows check | Yes | 4, 8 | D6 |
 | 11 | Appearance: opacity, UI chrome opacity, unfocused appearance, background images, minimum contrast; gpui `Blurred` as a setting. Default stays opaque | open | Cross-platform | Yes | 8, 9 | D9 |
