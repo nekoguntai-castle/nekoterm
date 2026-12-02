@@ -50,6 +50,23 @@ function Test-Reparse($Item) {
     return ($lt -eq 'Junction' -or $lt -eq 'SymbolicLink')
 }
 function Resolve-Full([string]$p) { [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)).TrimEnd('\') }
+function Get-CommandExePath([string]$Cmd) {
+    if (-not $Cmd) { return $null }
+    $t = $Cmd.TrimStart()
+    if ($t.StartsWith('"')) {
+        $end = $t.IndexOf('"', 1)
+        if ($end -gt 1) { return $t.Substring(1, $end - 1) }
+        return $null
+    }
+    $parts = $t -split '\s+', 2
+    if ($parts.Count -gt 0 -and $parts[0]) { return $parts[0] }
+    return $null
+}
+function Get-HkcuDefault([string]$Subkey) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Subkey, $false)
+    if ($null -eq $k) { return $null }
+    try { return $k.GetValue('') } finally { $k.Close() }
+}
 
 # A process that has just exited (or a virus scanner) can hold a file for a moment, more so under emulation:
 # a locked file is tried again for a few seconds before the uninstall gives up.
@@ -146,7 +163,21 @@ try {
 
     # Read and validate the manifest before deleting anything.
     $listed = @()
+    $hasOsIntegration = $false
+    $ownedSchemes = @()
+    $validSchemes = @('ssh', 'telnet', 'rdp', 'vnc')
     foreach ($l in (Get-Content -LiteralPath $mf)) {
+        if ($l -eq 'os_integration=1') {
+            $hasOsIntegration = $true
+            continue
+        }
+        if ($l -like 'scheme=*') {
+            $sc = $l.Substring(7).Trim()
+            if (($validSchemes -contains $sc) -and ($ownedSchemes -notcontains $sc)) {
+                $ownedSchemes += $sc
+            }
+            continue
+        }
         if ($l -notlike 'file=*') { continue }
         $r = $l.Substring(5).Trim()
         $parts = $r -split '[\\/]'
@@ -231,6 +262,7 @@ try {
 
     if (-not $NoRegistry) {
         $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NekoTerm'
+        $ownsReg = $true
         if (Test-Path -LiteralPath $key) {
             $loc = $null
             try { $loc = (Get-ItemProperty -LiteralPath $key -Name InstallLocation -ErrorAction Stop).InstallLocation } catch { }
@@ -238,7 +270,39 @@ try {
                 Say "  remove registry $key"
                 if (-not $DryRun) { Remove-Item -LiteralPath $key -Recurse -Force }
             } else {
+                $ownsReg = $false
                 Say "  kept registry $key (its InstallLocation is $loc, not $InstallDir)"
+            }
+        }
+        if ($ownsReg -and $hasOsIntegration) {
+            Say '  remove OS integration registry entries (URL protocols + Explorer context menu)'
+            if (-not $DryRun) {
+                $cu = [Microsoft.Win32.Registry]::CurrentUser
+                foreach ($sc in $validSchemes) {
+                    $cu.DeleteSubKeyTree("Software\Classes\NekoTerm.URL.$sc", $false)
+                }
+                $cu.DeleteSubKeyTree('Software\NekoTerm\Capabilities', $false)
+                $nk = $cu.OpenSubKey('Software\NekoTerm', $false)
+                if ($null -ne $nk) {
+                    $empty = ($nk.SubKeyCount -eq 0 -and $nk.ValueCount -eq 0)
+                    $nk.Close()
+                    if ($empty) { $cu.DeleteSubKey('Software\NekoTerm', $false) }
+                }
+                $ra = $cu.OpenSubKey('Software\RegisteredApplications', $true)
+                if ($null -ne $ra) {
+                    try { $ra.DeleteValue('NekoTerm', $false) } finally { $ra.Close() }
+                }
+                $cu.DeleteSubKeyTree('Software\Classes\Directory\Background\shell\NekoTerm', $false)
+                $cu.DeleteSubKeyTree('Software\Classes\Directory\shell\NekoTerm', $false)
+                foreach ($sc in $ownedSchemes) {
+                    $cmd = [string](Get-HkcuDefault "Software\Classes\$sc\shell\open\command")
+                    $cmdExe = Get-CommandExePath $cmd
+                    if ($cmdExe -and ($cmdExe.TrimEnd('\') -ieq $exePath)) {
+                        $cu.DeleteSubKeyTree("Software\Classes\$sc", $false)
+                    } else {
+                        Say "  kept HKCU:\Software\Classes\$sc (now points elsewhere or has no command)"
+                    }
+                }
             }
         }
     }

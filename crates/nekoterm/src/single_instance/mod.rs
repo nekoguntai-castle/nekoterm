@@ -107,7 +107,7 @@ const OLDEST_WIRE_VERSION: u32 = 1;
 
 /// The version a launch sends: 1 (byte for byte what an older NekoTerm sent, `open` left out)
 /// when it has nothing to open, so a plain start still reaches an older running instance after
-/// an upgrade; 2 when it carries links, `--bookmark` or `--connect`.
+/// an upgrade; 2 when it carries links, `--bookmark`, `--connect`, `--dir` or `--new-window`.
 fn wire_version_for(request: &Request) -> u32 {
     if request.open.is_empty() && !request.new_window {
         OLDEST_WIRE_VERSION
@@ -118,12 +118,13 @@ fn wire_version_for(request: &Request) -> u32 {
 
 /// What a launch tells its user when the running instance refuses a request with something to
 /// open: only an older version answers a plain "not accepted" to a well-formed version 2 request.
-const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links or --bookmark / --connect requests. Close it and start NekoTerm again. Nothing was opened.";
+const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links, --bookmark, --connect, --dir or --new-window requests. Close it and start NekoTerm again. Nothing was opened.";
 
 /// The answer to a request, as far as retrying is concerned: `Some(message)` when it will never
 /// be accepted (so waiting longer is pointless).
 fn final_refusal(answer: &str, request: &Request) -> Option<&'static str> {
-    (answer.trim() == "not accepted" && !request.open.is_empty()).then_some(OLDER_INSTANCE)
+    (answer.trim() == "not accepted" && (!request.open.is_empty() || request.new_window))
+        .then_some(OLDER_INSTANCE)
 }
 /// At most this many links, bookmarks and `--connect` targets in one request; more is a dropped request.
 pub const MAX_OPEN_PER_REQUEST: usize = 4;
@@ -746,6 +747,7 @@ mod tests {
                 Open::Url("ssh://tester@127.0.0.1:2222".into()),
                 Open::Bookmark("My server".into()),
                 Open::Connect("u@h".into()),
+                Open::Dir(r"C:\Users\demo".into()),
             ],
             ..Default::default()
         };
@@ -805,6 +807,18 @@ mod tests {
         assert!(
             with_new_win.starts_with(r#"{"v":2,"#) && with_new_win.contains(r#""new_window":true"#)
         );
+        // `--dir` uses version 2 too (with or without `--new-window`).
+        let with_dir = encoded(Request {
+            open: vec![crate::deep_link::Open::Dir("/tmp".into())],
+            new_window: true,
+            ..Default::default()
+        });
+        assert!(
+            with_dir.starts_with(r#"{"v":2,"#)
+                && with_dir.contains(r#""kind":"dir""#)
+                && with_dir.contains(r#""new_window":true"#),
+            "{with_dir}"
+        );
     }
 
     #[test]
@@ -814,13 +828,28 @@ mod tests {
             open: vec![crate::deep_link::Open::Url("ssh://h".into())],
             ..Default::default()
         };
+        let open_dir = Request {
+            open: vec![crate::deep_link::Open::Dir("/tmp".into())],
+            ..Default::default()
+        };
+        let new_win = Request {
+            new_window: true,
+            ..Default::default()
+        };
         assert!(final_refusal("not accepted\n", &open).is_some());
+        assert!(final_refusal("not accepted\n", &open_dir).is_some());
+        assert!(final_refusal("not accepted\n", &new_win).is_some());
         assert!(final_refusal("not accepted", &plain).is_none());
         // Other refusals keep their own text and the ordinary retry.
         assert!(final_refusal("not accepted: the request is over its limits", &open).is_none());
         assert!(final_refusal("bad request", &open).is_none());
         let why = final_refusal("not accepted", &open).expect("refused");
-        assert!(why.contains("older version") && why.contains("Close it and start"));
+        assert!(
+            why.contains("older version")
+                && why.contains("Close it and start")
+                && why.contains("--dir")
+                && why.contains("--new-window")
+        );
     }
 
     #[test]
@@ -852,6 +881,10 @@ mod tests {
                 .join(",")
         );
         let long = format!(r#"[{{"kind":"url","text":"ssh://{}"}}]"#, "a".repeat(600));
+        let long_dir = format!(
+            r#"[{{"kind":"dir","text":"{}"}}]"#,
+            "a".repeat(crate::deep_link::MAX_DIR_LEN + 1)
+        );
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("not json", b"hello there".to_vec()),
             ("empty object", b"{}".to_vec()),
@@ -881,6 +914,7 @@ mod tests {
             ("open not a list", wire_json(2, &real_token, r#""ssh://h""#)),
             ("too many items", wire_json(2, &real_token, &many)),
             ("over-long item", wire_json(2, &real_token, &long)),
+            ("over-long dir", wire_json(2, &real_token, &long_dir)),
             ("oversized line", vec![b'a'; 200 * 1024]),
             (
                 "deeply nested",

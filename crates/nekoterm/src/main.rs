@@ -210,7 +210,7 @@ fn main() -> std::process::ExitCode {
                 open,
                 new_window: nw,
             }) => {
-                opens.extend(open);
+                opens.extend(open.map(resolve_open_dir));
                 new_window = nw;
             }
             Err(e) => {
@@ -440,5 +440,42 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
+    }
+}
+
+/// Resolve a relative `--dir` against this process's working directory before putting it into
+/// `initial` or `single_instance::Request` (a running instance may have another cwd).
+fn resolve_open_dir(open: deep_link::Open) -> deep_link::Open {
+    match open {
+        deep_link::Open::Dir(raw) => {
+            let resolved = std::path::absolute(&raw)
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .map(|s| deep_link::normalize_dir_path(&s))
+                .unwrap_or(raw);
+            deep_link::Open::Dir(resolved)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod main_dir_tests {
+    use super::resolve_open_dir;
+    use crate::deep_link::Open;
+
+    #[test]
+    fn relative_dir_resolves_against_current_dir_and_normalizes_trailing_dot() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let Open::Dir(got) = resolve_open_dir(Open::Dir(".".into())) else {
+            panic!("expected Open::Dir");
+        };
+        assert_eq!(std::path::Path::new(&got), cwd.as_path());
+        assert!(std::path::Path::new(&got).is_absolute());
+
+        let Open::Dir(sub) = resolve_open_dir(Open::Dir("sub/.".into())) else {
+            panic!("expected Open::Dir");
+        };
+        assert_eq!(std::path::Path::new(&sub), cwd.join("sub").as_path());
     }
 }

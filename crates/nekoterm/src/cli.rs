@@ -1,11 +1,11 @@
 //! The command line of the launcher forms: `nekoterm [URL]`, `--bookmark`, `--connect`,
-//! `--help`, `--version`, and `--` to end options. A pure parser: it opens nothing and prints
-//! nothing; `main` acts on the result.
+//! `--dir`, `--help`, `--version`, and `--` to end options. A pure parser: it opens nothing and
+//! prints nothing; `main` acts on the result.
 //!
 //! Nothing here can carry a password, a key passphrase, a command to run on the remote host or a
-//! ProxyCommand: the only values are a link, a bookmark name and a `user@host[:port]`, all held
-//! to the strict forms of [`crate::deep_link`]. Error messages are one line and never repeat the
-//! argument they refuse (it may hold a password someone typed by mistake).
+//! ProxyCommand: the only values are a link, a bookmark name, a `user@host[:port]` and a local
+//! directory path, all held to the strict forms of [`crate::deep_link`]. Error messages are one
+//! line and never repeat the argument they refuse (it may hold a password someone typed by mistake).
 //!
 //! The older forms (`nekoterm ssh ...`, `telnet`, `serial`, `--selftest`) are handled by `main`
 //! before this parser is used.
@@ -47,7 +47,7 @@ impl fmt::Display for CliError {
             CliError::MissingValue(o) => write!(f, "{o} needs a value"),
             CliError::OnlyOne => write!(
                 f,
-                "give one thing to open: a link, --bookmark or --connect (see --help)"
+                "give one thing to open: a link, --bookmark, --connect or --dir (see --help)"
             ),
             CliError::Refused(why) => write!(f, "{why}"),
         }
@@ -58,6 +58,7 @@ pub const HELP: &str = "\
 usage: nekoterm [--new-window] [URL]
        nekoterm [--new-window] --bookmark <name-or-id>
        nekoterm [--new-window] --connect <user@host[:port]>
+       nekoterm [--new-window] --dir <path>
        nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
        nekoterm telnet <host[:port]>
        nekoterm serial <port> [baud]
@@ -70,6 +71,7 @@ usage: nekoterm [--new-window] [URL]
   --new-window         open a new NekoTerm window instead of reusing an existing one
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
+  --dir <path>         open a local shell in the given folder
   --mcp                run a read-only stdio MCP server (no GUI, zero secrets)
   --                   end of options
   -h, --help           show this help and exit
@@ -194,6 +196,18 @@ where
                 deep_link::parse_connect(&v).map_err(|e| refuse(format!("--connect: {e}")))?;
                 set(Open::Connect(v), &mut open, mcp)?;
             }
+            "--dir" => {
+                let v = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .map(|s| s.as_ref().to_string())
+                        .ok_or(CliError::MissingValue("--dir"))?,
+                };
+                let dir =
+                    deep_link::check_dir_path(&v).map_err(|e| refuse(format!("--dir: {e}")))?;
+                set(Open::Dir(dir), &mut open, mcp)?;
+            }
             _ => {
                 // An option that was not understood might be a password typed into the wrong
                 // place (`--password=...`): it is never echoed unless it is a plain `--name`.
@@ -274,6 +288,18 @@ mod tests {
             p(&["--connect=h"]),
             Ok(run(Some(Open::Connect("h".into())), false))
         );
+        assert_eq!(
+            p(&["--dir", r"C:\Users\demo"]),
+            Ok(run(Some(Open::Dir(r"C:\Users\demo".into())), false))
+        );
+        assert_eq!(
+            p(&[r"--dir=C:\."]),
+            Ok(run(Some(Open::Dir(r"C:\".into())), false))
+        );
+        assert_eq!(
+            p(&["--new-window", "--dir", "/tmp/work/."]),
+            Ok(run(Some(Open::Dir("/tmp/work".into())), true))
+        );
         // `--` ends options: what follows is a link even if it looked like an option.
         assert_eq!(
             p(&["--", "ssh://h"]),
@@ -300,10 +326,22 @@ mod tests {
             CliError::MissingValue("--bookmark")
         );
         assert_eq!(refused(&["--connect"]), CliError::MissingValue("--connect"));
+        assert_eq!(refused(&["--dir"]), CliError::MissingValue("--dir"));
         assert_eq!(
             refused(&["--bookmark", "a", "--connect", "h"]),
             CliError::OnlyOne
         );
+        assert_eq!(refused(&["--dir", "/tmp", "ssh://a"]), CliError::OnlyOne);
+        assert_eq!(
+            refused(&["--bookmark", "a", "--dir", "/tmp"]),
+            CliError::OnlyOne
+        );
+        assert_eq!(
+            refused(&["--connect", "h", "--dir", "/tmp"]),
+            CliError::OnlyOne
+        );
+        assert_eq!(refused(&["--dir", "/tmp", "--mcp"]), CliError::OnlyOne);
+        assert_eq!(refused(&["--mcp", "--dir", "/tmp"]), CliError::OnlyOne);
         assert_eq!(refused(&["ssh://a", "ssh://b"]), CliError::OnlyOne);
         assert_eq!(refused(&["--connect", "h", "ssh://a"]), CliError::OnlyOne);
         assert_eq!(refused(&["--mcp", "ssh://a"]), CliError::OnlyOne);
@@ -375,6 +413,18 @@ mod tests {
             e.to_string()
                 .contains("passwords in links are not accepted")
         );
+        for bad in ["", "  ", "a\nb", "a\0b", "a\x7fb"] {
+            assert!(
+                matches!(refused(&["--dir", bad]), CliError::Refused(_)),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            refused(&["--dir", &"x".repeat(4097)]),
+            CliError::Refused(_)
+        ));
+        let e = refused(&["--dir", "secret\0path"]);
+        assert!(!e.to_string().contains("secret"), "{e}");
     }
 
     #[test]
@@ -382,6 +432,7 @@ mod tests {
         assert!(
             HELP.contains("--bookmark")
                 && HELP.contains("--connect")
+                && HELP.contains("--dir")
                 && HELP.contains("--version")
                 && HELP.contains("--new-window")
         );
