@@ -12,9 +12,75 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Explicit wire-enqueue barrier shared between `FXP_READ` futures and the trailing `FXP_FSTAT`:
+/// `end_fstat` awaits `wait_clear()` so `FXP_FSTAT` #2 can never enter the session writer channel
+/// ahead of any previously queued `FXP_READ`, even under `FuturesUnordered` yielding, channel
+/// backpressure, or tight `max_inflight` limits.
+pub(crate) struct SendBarrier {
+    unsent: AtomicUsize,
+    notify: Notify,
+}
+
+impl SendBarrier {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            unsent: AtomicUsize::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    /// Register one request that has not yet been enqueued into the session writer channel.
+    pub(crate) fn track(self: &Arc<Self>) -> SendPermit {
+        self.unsent.fetch_add(1, Ordering::Relaxed);
+        SendPermit {
+            barrier: Some(self.clone()),
+        }
+    }
+
+    pub(crate) fn is_clear(&self) -> bool {
+        self.unsent.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) async fn wait_clear(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_clear() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// RAII guard for one unsent read request. Calling [`mark_sent`](Self::mark_sent) (or dropping the
+/// guard on error/cancel) decrements `unsent` once and wakes waiters when it reaches zero.
+pub(crate) struct SendPermit {
+    barrier: Option<Arc<SendBarrier>>,
+}
+
+impl SendPermit {
+    pub(crate) fn mark_sent(&mut self) {
+        if let Some(b) = self.barrier.take()
+            && b.unsent.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            b.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for SendPermit {
+    fn drop(&mut self) {
+        self.mark_sent();
+    }
+}
 
 pub(crate) enum Reader {
     Local(tokio::fs::File),
@@ -44,6 +110,8 @@ pub(crate) enum PrefetchState<'a> {
 pub(crate) struct Prefetch<'a> {
     pub want: u32,
     pub state: PrefetchState<'a>,
+    /// Shared send barrier tracking whether the prefetched `READ(0)` has entered the writer channel.
+    pub barrier: Arc<SendBarrier>,
 }
 
 pub(crate) struct PumpConfig<'a> {
@@ -225,21 +293,32 @@ async fn read_loop<'a>(
             let mut saw_short_read = false;
             let mut end_fstat: Option<EndFstatFut<'a>> = None;
             let mut end_fstat_done: Option<Result<Option<Info>, SftpError>> = None;
+            let send_barrier = match (&prefetched, start) {
+                (Some(p), 0) => p.barrier.clone(),
+                _ => SendBarrier::new(),
+            };
             fn issue_read<'f>(
                 inflight: &mut FuturesUnordered<ReadFut<'f>>,
+                barrier: &Arc<SendBarrier>,
                 file: &'f SftpFile,
                 slot_off: u64,
                 at: u64,
                 len: u32,
             ) {
-                inflight.push(Box::pin(
-                    async move { (slot_off, file.read_at(at, len).await) },
-                ));
+                let mut permit = barrier.track();
+                inflight.push(Box::pin(async move {
+                    let res = file
+                        .read_at_notifying(at, len, move || {
+                            permit.mark_sent();
+                        })
+                        .await;
+                    (slot_off, res)
+                }));
             }
 
             // Seed slot 0 from the chunk prefetched on the wire alongside the open-time `fstat`.
             if start == 0
-                && let Some(Prefetch { want, state }) = prefetched
+                && let Some(Prefetch { want, state, .. }) = prefetched
             {
                 let want = u64::from(want).min(limit) as u32;
                 if want > 0 {
@@ -269,7 +348,7 @@ async fn read_loop<'a>(
                                     }
                                     SlotAction::More { at, rest } => {
                                         saw_short_read = true;
-                                        issue_read(&mut inflight, file, 0, at, rest);
+                                        issue_read(&mut inflight, &send_barrier, file, 0, at, rest);
                                     }
                                 }
                             }
@@ -330,7 +409,14 @@ async fn read_loop<'a>(
                                 replies: 0,
                             },
                         );
-                        issue_read(&mut inflight, file, next_issue, next_issue, len);
+                        issue_read(
+                            &mut inflight,
+                            &send_barrier,
+                            file,
+                            next_issue,
+                            next_issue,
+                            len,
+                        );
                         next_issue += u64::from(len);
                         issued = true;
                     }
@@ -350,8 +436,10 @@ async fn read_loop<'a>(
                     tx = None;
                 }
 
-                // Pipeline the trailing `fstat` right behind the final `FXP_READ` (or once EOF
-                // is reached for an unknown size, or after short-read follow-ups drain).
+                // Pipeline the trailing `fstat` behind the final `FXP_READ` (or once EOF is
+                // reached for an unknown size, or after short-read follow-ups drain). Waiting on
+                // `send_barrier` guarantees `FXP_FSTAT` #2 only enters the session writer channel
+                // after every queued `FXP_READ` has done so.
                 let should_issue_fstat = pipeline_end_fstat
                     && end_fstat.is_none()
                     && end_fstat_done.is_none()
@@ -366,15 +454,17 @@ async fn read_loop<'a>(
                             .is_some_and(|eof| slots.keys().next().is_none_or(|&off| off >= eof)),
                     };
                 if should_issue_fstat {
-                    end_fstat = Some(Box::pin(remote_reader_info(file)));
+                    let barrier = send_barrier.clone();
+                    end_fstat = Some(Box::pin(async move {
+                        barrier.wait_clear().await;
+                        remote_reader_info(file).await
+                    }));
                 }
 
                 if inflight.is_empty() && end_fstat.is_none() {
                     break;
                 }
 
-                // Biased polling guarantees newly pushed reads in `inflight` are polled and queued
-                // on the wire ahead of `end_fstat`.
                 tokio::select! {
                     biased;
                     s = ctl.wait_stop() => return Ok(PumpEnd::Stopped(s)),
@@ -389,6 +479,9 @@ async fn read_loop<'a>(
                             // The end of the file, inside or at the start of this slot.
                             let at = slot_off + slot.buf.len() as u64;
                             eof_at = Some(eof_at.map_or(at, |e| e.min(at)));
+                            if let Some(eof) = eof_at {
+                                done.retain(|&off, _| off < eof);
+                            }
                             if let Some(s) = slots.remove(&slot_off)
                                 && !s.buf.is_empty()
                                 && eof_at.is_none_or(|eof| slot_off < eof)
@@ -412,7 +505,7 @@ async fn read_loop<'a>(
                                 // runs once all reads finish.
                                 end_fstat = None;
                                 end_fstat_done = None;
-                                issue_read(&mut inflight, file, slot_off, at, rest);
+                                issue_read(&mut inflight, &send_barrier, file, slot_off, at, rest);
                             }
                         }
                     }
