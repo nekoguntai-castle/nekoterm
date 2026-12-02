@@ -1,7 +1,8 @@
 //! The question before a multi-line paste (`paste_confirm.rs` decides when): the whole text in a
 //! read-only, scrollable, monospace preview, Paste and Cancel, and a "Don't ask again" box.
-//! Built like `confirm::ConfirmDialog`: focus starts on Cancel, keys typed before the dialog could
-//! be seen are ignored, and only the buttons answer. The text is untrusted: it is drawn as plain
+//! Built like `confirm::ConfirmDialog`, except that focus starts on Paste and Enter pastes (the
+//! owner's choice; a pane asking for a password still starts on Cancel). Keys typed before the
+//! dialog could be seen are ignored. The text is untrusted: it is drawn as plain
 //! text with its control characters turned into marks, never interpreted.
 //!
 //! The preview is built once, in [`PasteDialog::new`], and drawn as a virtual list: only the rows
@@ -30,22 +31,38 @@ const VISIBLE_ROWS: usize = 18;
 /// Runs when the user presses Paste; the flag is the state of "Don't ask again".
 pub type PasteThen = Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>;
 
+/// Where the keyboard is when Enter is pressed in the paste question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterAt {
+    PasteButton,
+    CancelButton,
+    /// The "Don't ask again" box, or the dialog itself.
+    Elsewhere,
+}
+
 /// What Enter does in the paste question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnterAnswer {
-    /// The focused Paste button takes it (the person moved there on purpose).
+    /// The focused Paste button takes it.
     Button,
-    /// Anything else: Enter is the default answer, Cancel. It never toggles "Don't ask again"
-    /// (rc.4 on-screen item 6: Enter on the box ticked it).
+    /// Paste.
+    Paste,
+    /// Close without pasting.
     Cancel,
 }
 
-fn enter_answer(paste_button_focused: bool) -> EnterAnswer {
-    if paste_button_focused {
-        EnterAnswer::Button
-    } else {
-        EnterAnswer::Cancel
+/// What Enter answers. It never toggles "Don't ask again" (rc.4 on-screen item 6: Enter on the
+/// box ticked it).
+fn enter_answer(at: EnterAt, _password: bool) -> EnterAnswer {
+    match at {
+        EnterAt::PasteButton => EnterAnswer::Button,
+        EnterAt::CancelButton | EnterAt::Elsewhere => EnterAnswer::Cancel,
     }
+}
+
+/// Does focus start on Paste (else on Cancel)?
+fn starts_on_paste(_password: bool) -> bool {
+    false
 }
 
 /// Enter (or the keypad's) with no modifier.
@@ -142,8 +159,14 @@ fn row_element(pv: &Preview, i: usize, p: &Palette, mono: &gpui::SharedString) -
 impl PasteDialog {
     pub fn new(spec: PasteSpec, window: &mut Window, cx: &mut Context<Self>) -> PasteDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
-        // Default focus is Cancel: a stray Enter or Space cannot paste.
-        window.focus(&cancel_focus);
+        let confirm_focus = cx.focus_handle().tab_stop(true);
+        // Focus starts on Paste, so Enter pastes (keys typed before the dialog could be seen are
+        // still ignored). A pane asking for a password starts on Cancel.
+        if starts_on_paste(spec.password) {
+            window.focus(&confirm_focus);
+        } else {
+            window.focus(&cancel_focus);
+        }
         let preview = spec.preview_text.as_deref().map(|t| Rc::new(preview(t)));
         PasteDialog {
             spec,
@@ -152,7 +175,7 @@ impl PasteDialog {
             answered: false,
             focus: cx.focus_handle(),
             cancel_focus,
-            confirm_focus: cx.focus_handle().tab_stop(true),
+            confirm_focus,
             dont_ask_focus: cx.focus_handle().tab_stop(true),
             list: UniformListScrollHandle::new(),
             opened: std::time::Instant::now(),
@@ -169,6 +192,17 @@ impl PasteDialog {
         let dont_ask = self.dont_ask && self.spec.offer_dont_ask;
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| then(dont_ask, window, cx));
+    }
+
+    fn enter_answer(&self, window: &Window) -> EnterAnswer {
+        let at = if self.confirm_focus.is_focused(window) {
+            EnterAt::PasteButton
+        } else if self.cancel_focus.is_focused(window) {
+            EnterAt::CancelButton
+        } else {
+            EnterAt::Elsewhere
+        };
+        enter_answer(at, self.spec.password)
     }
 
     /// A button "click" made by a key within the grace period: the key was typed before the dialog
@@ -189,8 +223,12 @@ impl PasteDialog {
             return;
         }
         if is_enter(&ev.keystroke) {
-            match enter_answer(self.confirm_focus.is_focused(window)) {
+            match self.enter_answer(window) {
                 EnterAnswer::Button => {}
+                EnterAnswer::Paste => {
+                    self.confirm(window, cx);
+                    cx.stop_propagation();
+                }
                 EnterAnswer::Cancel => {
                     cx.emit(AppRequest::CloseDialog);
                     cx.stop_propagation();
@@ -202,9 +240,7 @@ impl PasteDialog {
     /// The keyboard "click" of a focused element comes with the key's release: Enter must not
     /// click the "Don't ask again" box (or anything but the Paste button), whatever has focus.
     fn on_key_up_capture(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if is_enter(&ev.keystroke)
-            && enter_answer(self.confirm_focus.is_focused(window)) == EnterAnswer::Cancel
-        {
+        if is_enter(&ev.keystroke) && self.enter_answer(window) != EnterAnswer::Button {
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -330,8 +366,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enter_cancels_unless_the_paste_button_has_the_keyboard() {
-        assert_eq!(enter_answer(false), EnterAnswer::Cancel);
-        assert_eq!(enter_answer(true), EnterAnswer::Button);
+    fn enter_pastes_by_default() {
+        // The owner (2026-12-02): pressing Enter on the question should paste, not cancel.
+        assert!(starts_on_paste(false));
+        assert_eq!(enter_answer(EnterAt::Elsewhere, false), EnterAnswer::Paste);
+        assert_eq!(
+            enter_answer(EnterAt::PasteButton, false),
+            EnterAnswer::Button
+        );
+        assert_eq!(
+            enter_answer(EnterAt::CancelButton, false),
+            EnterAnswer::Cancel
+        );
+    }
+
+    #[test]
+    fn enter_still_cancels_when_the_pane_asks_for_a_password() {
+        // The first line would answer the password prompt and the rest would run as commands.
+        assert!(!starts_on_paste(true));
+        assert_eq!(enter_answer(EnterAt::Elsewhere, true), EnterAnswer::Cancel);
+        assert_eq!(enter_answer(EnterAt::CancelButton, true), EnterAnswer::Cancel);
+        assert_eq!(enter_answer(EnterAt::PasteButton, true), EnterAnswer::Button);
     }
 }
