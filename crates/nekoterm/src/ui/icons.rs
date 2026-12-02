@@ -436,6 +436,17 @@ pub const QUICK_CMD: &[Seg] = &[
 /// Close pane: small X.
 pub const PANE_CLOSE: &[Seg] = &[((3.5, 3.5), (12.5, 12.5)), ((12.5, 3.5), (3.5, 12.5))];
 
+/// Pushpin: pin or unpin a remote folder.
+pub const PIN: &[Seg] = &[
+    ((5.5, 2.5), (10.5, 2.5)),
+    ((6.5, 2.5), (6.0, 7.5)),
+    ((9.5, 2.5), (10.0, 7.5)),
+    ((3.5, 8.5), (12.5, 8.5)),
+    ((6.0, 7.5), (3.5, 8.5)),
+    ((10.0, 7.5), (12.5, 8.5)),
+    ((8.0, 8.5), (8.0, 14.0)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     icon_sized(segs, color, SIZE)
@@ -505,6 +516,7 @@ mod tests {
             ("lock", LOCK),
             ("sidebar", SIDEBAR),
             ("grip", GRIP),
+            ("pin", PIN),
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {

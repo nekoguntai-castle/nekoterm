@@ -992,7 +992,7 @@ impl SyncDialog {
 
         col = col
             .child(div().text_color(hsla(p.text_dim)).child(
-                "Sync bookmarks, groups, profiles, themes, quick commands, layouts, and portable settings through an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or Git.",
+                "Sync bookmarks, groups, profiles, themes, quick commands, layouts, pinned folders, and portable settings through an encrypted .nekosync file in OneDrive, iCloud Drive, Dropbox, Syncthing, or Git.",
             ));
         if self.temporary {
             col = col.child(message("Sync is disabled in temporary sessions.", p.warn));

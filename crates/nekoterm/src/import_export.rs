@@ -142,6 +142,7 @@ pub fn summarize(r: &ImportReport) -> Vec<String> {
         ("Themes", r.themes),
         ("Quick commands", r.quick_commands),
         ("Layouts", r.layouts),
+        ("Pinned folders", r.pinned_paths),
         ("Settings", r.settings),
     ] {
         if c.created + c.updated + c.skipped + c.duplicated == 0 {
@@ -188,6 +189,7 @@ pub fn toast_text(r: &ImportReport) -> String {
     // Only the ones that really ask before their first run.
     let quick = r.quick_unreviewed;
     let layouts_new = r.layouts.created + r.layouts.updated + r.layouts.duplicated;
+    let pins_new = r.pinned_paths.created + r.pinned_paths.updated + r.pinned_paths.duplicated;
     let profiles = r.profiles.created + r.profiles.updated + r.profiles.duplicated;
     format!(
         "Imported {} bookmark(s), {} group(s), {} theme(s){}{}{}{}{}",
@@ -217,12 +219,16 @@ pub fn toast_text(r: &ImportReport) -> String {
         } else {
             String::new()
         },
+        if pins_new > 0 {
+            format!(", {pins_new} pinned folder(s)")
+        } else {
+            String::new()
+        },
         if r.warnings.is_empty() {
             String::new()
         } else {
             format!(" ({} warning(s))", r.warnings.len())
-        },
-        ""
+        }
     )
 }
 
