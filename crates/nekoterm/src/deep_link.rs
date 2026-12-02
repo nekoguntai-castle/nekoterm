@@ -462,7 +462,7 @@ pub fn normalize_dir_path(raw: &str) -> String {
             }
         }
         if prefix.len() == 7
-            && is_verbatim_drive_prefix(&prefix[..6])
+            && prefix.get(..6).is_some_and(is_verbatim_drive_prefix)
             && matches!(prefix.as_bytes()[6], b'\\' | b'/')
         {
             return prefix.to_string();
@@ -878,6 +878,8 @@ mod tests {
             check_dir_path(r"C:\Users\my folder").as_deref(),
             Ok(r"C:\Users\my folder")
         );
+        assert_eq!(check_dir_path(r"aaaa中\.").as_deref(), Ok(r"aaaa中"));
+        assert_eq!(check_dir_path("éé中/.").as_deref(), Ok("éé中"));
     }
 
     #[test]
