@@ -5,6 +5,38 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.7
+
+Files and transfers
+- Pin remote folders per host (for example /var/log or a deploy folder) and jump to them from a row of chips in the Files view and the left-panel Files browser. Private sessions never save pins.
+- Compare a local folder with a remote one and sync only the files you pick, with five presets (upload changes, download changes, two-way newest, mirror to remote, mirror to local). Deletes are off unless you turn them on and confirm.
+- Drop files from Explorer onto a terminal pane: a local shell gets the paths pasted, safely quoted for that shell; an SSH pane asks whether to upload them to a folder you can edit, or paste the paths.
+- A Transfers view lists live and past transfers (SFTP, ZMODEM, XMODEM, YMODEM, trzsz) from all windows. Open it from the palette, the toolbar or the transfer counter in the status bar. An SFTP transfer that was cut off can resume after NekoTerm restarts.
+- Small SFTP downloads are faster: two round trips per file are gone.
+
+Keys
+- Default keys now follow common terminal conventions, so Ctrl+Shift+F, Ctrl+Shift+W and Ctrl+Shift+N now do something different. Ctrl+Shift+F finds in the terminal (was Ctrl+Shift+H), Ctrl+Shift+L searches bookmarks (was Ctrl+Shift+F), Ctrl+Shift+W closes the pane, or the tab when it has only one pane (was Ctrl+Shift+X), Ctrl+Shift+N opens a new window (was Ctrl+Alt+N), and Ctrl+Shift+G opens Quick Connect (was Ctrl+Shift+N).
+- Close tab has no default key outside macOS (use the × button, the tab menu or the palette), and snapping a floating pane to a half has none either (was Ctrl+Alt+arrows; use the palette).
+- A key you set yourself stays yours. A key you removed is not given to a new action.
+- When a local shell has no shell integration, NekoTerm offers once to set it up.
+
+Questions and closing
+- A question about something you just asked for, such as closing, reconnecting or sending lines from a toolbar button, starts on its own button, so Enter answers it. Deletes, trust questions and AI-written commands still start on Cancel.
+- Enter in the multi-line paste question now pastes, also at a password prompt. Esc still cancels.
+- Closing a tab, pane or window no longer asks when its shell sits idle at the prompt. It still asks when a program is running there.
+- The setting is now called "Ask before closing tabs, panes or windows with running sessions".
+
+Windows
+- "Open in NekoTerm here" in the Explorer folder menu, and ssh://, telnet://, rdp:// and vnc:// links open in NekoTerm. Setup only claims a link type that no other program has. Both are per user and need no administrator rights. nekoterm --dir <folder> opens a shell in that folder.
+- The window cannot be made smaller than 640 x 480.
+
+Settings and sync
+- Settings shows a live terminal preview of your font, cursor, colours, opacity and background while you change them.
+- Saved layouts are part of encrypted sync. Optional automatic sync (off by default) syncs a watched folder by itself when there are no conflicts, and asks you when there are.
+
+Fixes
+- Customize Toolbar wraps onto more rows instead of cutting off buttons, the AI assistant prompt fits a narrow panel, and the sidebar tip names RDP and VNC too.
+
 ## 0.1.0-rc.6
 
 Window, tabs and layouts
