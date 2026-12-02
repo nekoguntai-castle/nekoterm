@@ -423,10 +423,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_still_cancels_when_the_pane_asks_for_a_password() {
-        // The first line would answer the password prompt and the rest would run as commands.
-        assert!(!starts_on_paste(true));
-        assert_eq!(enter_answer(EnterAt::Elsewhere, true), EnterAnswer::Cancel);
+    fn enter_pastes_at_a_password_prompt_too() {
+        // The owner (2026-12-02): the same keyboard flow everywhere; the dialog's warning says
+        // that only the first line would answer the prompt.
+        assert!(starts_on_paste(true));
+        assert_eq!(enter_answer(EnterAt::Elsewhere, true), EnterAnswer::Paste);
         assert_eq!(
             enter_answer(EnterAt::CancelButton, true),
             EnterAnswer::Cancel
