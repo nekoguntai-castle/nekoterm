@@ -679,6 +679,15 @@ impl SftpClient {
         op: &'static str,
         build: impl FnOnce(u32) -> Vec<u8>,
     ) -> Result<Reply, SftpError> {
+        self.request_inner(op, build, None::<fn()>).await
+    }
+
+    async fn request_inner(
+        &self,
+        op: &'static str,
+        build: impl FnOnce(u32) -> Vec<u8>,
+        on_sent: Option<impl FnOnce()>,
+    ) -> Result<Reply, SftpError> {
         let class = RequestClass::of(op);
         let sh = self.sh();
         if let Some(e) = sh.failure() {
@@ -730,6 +739,9 @@ impl SftpClient {
         }
         // From here the reply (or the session failure) removes the slot, even if we are dropped.
         guard.armed = false;
+        if let Some(f) = on_sent {
+            f();
+        }
         match rx.await {
             Ok(r) => r,
             Err(_) => Err(sh.failure().unwrap_or(SftpError::SessionClosed)),
@@ -771,6 +783,27 @@ impl SftpClient {
         extra: impl FnOnce(&mut Wr),
     ) -> Result<Reply, SftpError> {
         self.handle_request_with_cap(op, ty, handle, 0, extra).await
+    }
+
+    async fn handle_request_notifying(
+        &self,
+        op: &'static str,
+        ty: u8,
+        handle: &[u8],
+        extra: impl FnOnce(&mut Wr),
+        on_sent: impl FnOnce(),
+    ) -> Result<Reply, SftpError> {
+        self.request_inner(
+            op,
+            |id| {
+                let mut w = Wr::new(ty, handle.len() + 32);
+                w.u32(id).string(handle);
+                extra(&mut w);
+                w.finish()
+            },
+            Some(on_sent),
+        )
+        .await
     }
 
     async fn handle_request_with_cap(
@@ -1514,12 +1547,29 @@ impl SftpFile {
     /// Read up to `len` bytes at `offset`. An empty result is the end of the file. The server
     /// may return fewer bytes than asked without being at the end; it never returns more.
     pub async fn read_at(&self, offset: u64, len: u32) -> Result<Bytes, SftpError> {
+        self.read_at_notifying(offset, len, || {}).await
+    }
+
+    /// Like [`read_at`](Self::read_at), invoking `on_sent` immediately after the request frame is
+    /// enqueued to the session writer channel.
+    pub(crate) async fn read_at_notifying(
+        &self,
+        offset: u64,
+        len: u32,
+        on_sent: impl FnOnce(),
+    ) -> Result<Bytes, SftpError> {
         let len = len.min(self.client.limits().read_len).max(1);
         let r = self
             .client
-            .handle_request("read", FXP_READ, &self.handle, |w| {
-                w.u64(offset).u32(len);
-            })
+            .handle_request_notifying(
+                "read",
+                FXP_READ,
+                &self.handle,
+                |w| {
+                    w.u64(offset).u32(len);
+                },
+                on_sent,
+            )
             .await?;
         match r {
             Reply::Data(d) if d.is_empty() => {
@@ -1567,9 +1617,15 @@ impl SftpFile {
     }
 
     pub async fn fstat(&self) -> Result<Attrs, SftpError> {
+        self.fstat_notifying(|| {}).await
+    }
+
+    /// Like [`fstat`](Self::fstat), invoking `on_sent` immediately after the request frame is
+    /// enqueued to the session writer channel.
+    pub(crate) async fn fstat_notifying(&self, on_sent: impl FnOnce()) -> Result<Attrs, SftpError> {
         let r = self
             .client
-            .handle_request("fstat", FXP_FSTAT, &self.handle, |_| {})
+            .handle_request_notifying("fstat", FXP_FSTAT, &self.handle, |_| {}, on_sent)
             .await?;
         SftpClient::want_attrs("fstat", Some(&self.path), r)
     }
