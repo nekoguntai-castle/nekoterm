@@ -572,7 +572,15 @@ impl Info {
     }
     pub(crate) fn from_meta(m: &std::fs::Metadata) -> Info {
         let ft = m.file_type();
-        let kind = if ft.is_symlink() {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        let kind = if ft.is_symlink() || is_reparse {
             FileType::Symlink
         } else if ft.is_dir() {
             FileType::Dir

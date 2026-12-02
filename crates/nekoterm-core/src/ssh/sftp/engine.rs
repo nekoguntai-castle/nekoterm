@@ -4,8 +4,8 @@ use super::error::SftpError;
 use super::partial::TempFiles;
 use super::progress::{ProgressSnapshot, Tracker};
 use super::transfer::{
-    ControlToken, Dest, FileControl, FileEvent, FileOutcome, Place, Run, Signal, TransferOptions,
-    transfer_file,
+    ControlToken, Dest, FileControl, FileEvent, FileOutcome, Place, Run, Signal, SkipReason,
+    SymlinkPolicy, TransferOptions, transfer_file,
 };
 use super::tree::{TreeReport, transfer_tree};
 use super::wire::{FileType, StatusCode};
@@ -153,7 +153,12 @@ async fn run_body(
     // An "apply to all" answer is about the attempt it was given in (see `TempFiles::clear_sticky`).
     run.temps.clear_sticky();
 
-    let info = match src.stat().await? {
+    let follow_src = run.opts.symlinks != SymlinkPolicy::Skip;
+    let info = match if follow_src {
+        src.stat().await?
+    } else {
+        src.lstat().await?
+    } {
         Some(i) => i,
         None => {
             return Err(match src {
@@ -175,6 +180,19 @@ async fn run_body(
             });
         }
     };
+    if info.kind == FileType::Symlink && !follow_src {
+        tracker.counters.add_files_total(1);
+        tracker.totals_final();
+        tracker.file_done();
+        run.emit(FileEvent::Skipped {
+            path: src.display(),
+            reason: SkipReason::Symlink,
+        });
+        tracker.flush();
+        return Ok(TransferResult::File(FileOutcome::Skipped(
+            SkipReason::Symlink,
+        )));
+    }
     ensure_distinct(src, dst, info.kind == FileType::Dir).await?;
     let result = match info.kind {
         FileType::File => {
@@ -187,7 +205,7 @@ async fn run_body(
             run.emit(FileEvent::Started {
                 path: src.display(),
             });
-            let out = match transfer_file(&run, src, &d, &info, None, true).await {
+            let out = match transfer_file(&run, src, &d, &info, None, follow_src).await {
                 Ok(o) => o,
                 Err(e) => {
                     run.emit(FileEvent::Failed {

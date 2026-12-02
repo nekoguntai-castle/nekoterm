@@ -26,9 +26,20 @@ fn plain(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_point_attr(file_attributes: u32) -> bool {
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn is_reparse_or_symlink(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_type().is_symlink() || is_reparse_point_attr(m.file_attributes())
+}
+
 fn refuse_symlink(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
+        Ok(m) if is_reparse_or_symlink(&m) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to follow a symbolic link",
         )),
@@ -68,7 +79,7 @@ impl DirInner {
     pub(super) fn open_child(&self, name: &OsStr) -> io::Result<DirInner> {
         let p = self.at(name)?;
         let m = std::fs::symlink_metadata(&p)?;
-        if !m.is_dir() || m.file_type().is_symlink() {
+        if !m.is_dir() || is_reparse_or_symlink(&m) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a plain directory",
@@ -83,7 +94,7 @@ impl DirInner {
         match std::fs::symlink_metadata(self.at(name)?) {
             Ok(m) => {
                 let ft = m.file_type();
-                let kind = if ft.is_symlink() {
+                let kind = if is_reparse_or_symlink(&m) {
                     Kind::Symlink
                 } else if ft.is_dir() {
                     Kind::Dir
@@ -145,6 +156,11 @@ impl DirInner {
             }
             other => other,
         })
+    }
+    pub(super) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let p = self.at(name)?;
+        refuse_symlink(&p)?;
+        retrying(|| std::fs::remove_dir(&p))
     }
     /// Publish `from` as `to`.
     ///
@@ -376,4 +392,19 @@ fn replace_file(to: &Path, from: &Path) -> io::Result<()> {
 
 pub(super) fn refused_a_link(_e: &io::Error) -> bool {
     false
+}
+
+#[cfg(test)]
+mod reparse_tests {
+    use super::*;
+
+    #[test]
+    fn reparse_point_attribute_bit_is_detected() {
+        // FILE_ATTRIBUTE_DIRECTORY (0x10) alone is a plain directory.
+        assert!(!is_reparse_point_attr(0x0010));
+        // FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT (NTFS junction / symlink dir).
+        assert!(is_reparse_point_attr(0x0010 | FILE_ATTRIBUTE_REPARSE_POINT));
+        // FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT (symlink file / reparse file).
+        assert!(is_reparse_point_attr(0x0020 | FILE_ATTRIBUTE_REPARSE_POINT));
+    }
 }
