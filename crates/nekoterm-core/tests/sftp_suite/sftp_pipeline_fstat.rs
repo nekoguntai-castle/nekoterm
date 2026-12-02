@@ -1043,3 +1043,118 @@ async fn parked_stale_speculative_end_fstat_does_not_block_after_short_read() {
     assert_eq!(std::fs::read(&dst).unwrap(), payload);
     assert_eq!(count_partials(tmp.path()), 0);
 }
+
+/// Regression: under tight `max_inflight` (`2`) AND when queued reads exceed the session writer
+/// channel capacity (`depth = 128 > 64` for a 3 MiB file on a 32 KiB chunk server), the explicit
+/// wire-enqueue barrier guarantees `FXP_FSTAT` #1 precedes `READ(0)`, `FXP_FSTAT` #2 strictly
+/// follows the final `FXP_READ`, and a mutation on the final read is caught and replanned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_fstat_never_overtakes_final_read_under_contention_or_deep_pipeline() {
+    for &(label, file_size, max_inflight) in &[
+        ("tight_max_inflight_2", 256 * 1024usize, 2usize),
+        ("deep_pipeline_3mib", 3 * 1024 * 1024usize, 128usize),
+    ] {
+        let last_off = (file_size - 32_768) as u64;
+        let old = vec![b'A'; file_size];
+        let new = vec![b'B'; file_size];
+
+        let mem = Mem::new();
+        mem.file("/src/bar", old.clone(), 0o644, 1_000);
+
+        let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        let mutated = Arc::new(AtomicBool::new(false));
+        let m2 = mem.clone();
+        let new2 = new.clone();
+
+        let (c, _srv) = serve_with(
+            &mem,
+            ServerCfg::default(),
+            move |r: &Req| {
+                if r.path.as_deref() == Some("/src/bar") {
+                    if matches!(r.ty, FSTAT | READ) {
+                        log2.lock().unwrap().push((r.ty, r.offset));
+                    }
+                    // Mutate on the very last read of pass 1; if FSTAT #2 overtook this read
+                    // on the wire, it would miss the change and publish a mixed A/B copy.
+                    if r.ty == READ && r.offset == last_off && !mutated.swap(true, Ordering::SeqCst)
+                    {
+                        m2.file("/src/bar", new2.clone(), 0o644, 1_001);
+                    }
+                }
+                Hook::Pass
+            },
+            SftpOptions {
+                max_inflight,
+                ..SftpOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("bar");
+        let res = run_transfer(
+            &Place::Remote(c, "/src/bar".into()),
+            &Place::Local(dst.clone()),
+            dl_opts(),
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(
+                res,
+                TransferResult::File(FileOutcome::Completed { bytes, .. }) if bytes == file_size as u64
+            ),
+            "{label}: {res:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            new,
+            "{label}: FSTAT #2 overtook the final read and missed the mutation"
+        );
+        assert_eq!(count_partials(tmp.path()), 0, "{label}: leftover temp");
+
+        // Verify exact wire ordering on both passes: FSTAT #1 < READ(0) and final READ < FSTAT #2.
+        let seq = log.lock().unwrap();
+        let fstat_positions: Vec<usize> = seq
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(ty, _))| (ty == FSTAT).then_some(i))
+            .collect();
+        assert_eq!(
+            fstat_positions.len(),
+            4,
+            "{label}: expected 2 FSTATs per pass (4 total), got {fstat_positions:?}"
+        );
+        let read0_positions: Vec<usize> = seq
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(ty, off))| (ty == READ && off == 0).then_some(i))
+            .collect();
+        let last_read_positions: Vec<usize> = seq
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(ty, off))| (ty == READ && off == last_off).then_some(i))
+            .collect();
+        assert_eq!(read0_positions.len(), 2, "{label}: expected 2 READ(0)s");
+        assert_eq!(
+            last_read_positions.len(),
+            2,
+            "{label}: expected 2 final READs"
+        );
+        for pass in 0..2 {
+            assert!(
+                fstat_positions[pass * 2] < read0_positions[pass],
+                "{label} pass {pass}: FSTAT #1 must precede READ(0)"
+            );
+            assert!(
+                last_read_positions[pass] < fstat_positions[pass * 2 + 1],
+                "{label} pass {pass}: final READ must precede FSTAT #2"
+            );
+        }
+    }
+}

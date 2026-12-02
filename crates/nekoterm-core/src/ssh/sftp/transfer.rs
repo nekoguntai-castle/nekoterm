@@ -32,8 +32,8 @@ use super::partial::{
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
 use super::progress::Tracker;
 use super::pump::{
-    Prefetch, PrefetchState, PumpConfig, PumpEnd, Reader, Writer, chunk_size as pump_chunk_size,
-    pump,
+    Prefetch, PrefetchState, PumpConfig, PumpEnd, Reader, SendBarrier, Writer,
+    chunk_size as pump_chunk_size, pump,
 };
 use super::wire::{Attrs, FileType, OpenFlags};
 use crate::ssh::Untrusted;
@@ -45,6 +45,7 @@ use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -1102,7 +1103,14 @@ fn replanned(base: &Info, seen: &Info) -> Info {
 /// What an open remote handle says the file is (`fstat`; a server that cannot say: `None`, the
 /// check is skipped there). A lost session or transient error is propagated.
 pub(crate) async fn remote_reader_info(f: &SftpFile) -> Result<Option<Info>, SftpError> {
-    match f.fstat().await {
+    remote_reader_info_notifying(f, || {}).await
+}
+
+async fn remote_reader_info_notifying(
+    f: &SftpFile,
+    on_sent: impl FnOnce(),
+) -> Result<Option<Info>, SftpError> {
+    match f.fstat_notifying(on_sent).await {
         Ok(a) => Ok(Some(Info::from_attrs(&a))),
         Err(e) if e.lost_session() || e.is_transient() => Err(e),
         Err(_) => Ok(None),
@@ -1110,13 +1118,14 @@ pub(crate) async fn remote_reader_info(f: &SftpFile) -> Result<Option<Info>, Sft
 }
 
 /// Polls the open-time `fstat` ahead of the offset-0 `read_at` so both go on the wire in the
-/// same round-trip (`FXP_FSTAT` before `FXP_READ(0)`), and completes as soon as `fstat` finishes
-/// without waiting for `read_at(0)` to reply.
+/// same round-trip (`FXP_FSTAT` strictly before `FXP_READ(0)` even under session contention),
+/// and completes as soon as `fstat` finishes without waiting for `read_at(0)` to reply.
 struct FstatAndPrefetch<'a> {
     fstat: BoxFuture<'a, Result<Option<Info>, SftpError>>,
+    fstat_sent: Arc<AtomicBool>,
     read: Option<BoxFuture<'a, Result<Bytes, SftpError>>>,
+    read_sent: Arc<AtomicBool>,
     read_ready: Option<Result<Bytes, SftpError>>,
-    read_polled: bool,
 }
 
 impl<'a> Future for FstatAndPrefetch<'a> {
@@ -1126,12 +1135,15 @@ impl<'a> Future for FstatAndPrefetch<'a> {
         let this = self.as_mut().get_mut();
         match this.fstat.as_mut().poll(cx) {
             Poll::Pending => {
-                if let Some(read) = this.read.as_mut() {
-                    this.read_polled = true;
-                    if let Poll::Ready(res) = read.as_mut().poll(cx) {
-                        this.read_ready = Some(res);
-                        this.read = None;
-                    }
+                // Only poll `read_at(0)` once `FXP_FSTAT` has entered the session writer channel,
+                // preventing `READ(0)` from overtaking `FSTAT` #1 under semaphore or channel
+                // contention. In the uncontended case both still enqueue on poll 1.
+                if this.fstat_sent.load(Ordering::Acquire)
+                    && let Some(read) = this.read.as_mut()
+                    && let Poll::Ready(res) = read.as_mut().poll(cx)
+                {
+                    this.read_ready = Some(res);
+                    this.read = None;
                 }
                 Poll::Pending
             }
@@ -1148,7 +1160,7 @@ impl<'a> Future for FstatAndPrefetch<'a> {
                     ));
                 };
                 if fstat_res.is_ok()
-                    && this.read_polled
+                    && this.read_sent.load(Ordering::Acquire)
                     && let Poll::Ready(res) = read.as_mut().poll(cx)
                 {
                     return Poll::Ready((fstat_res, PrefetchState::Ready(res)));
@@ -1484,11 +1496,26 @@ async fn transfer_pass(
             };
             let chunk = pump_chunk_size(o, &reader, dst_write_len);
             let first_len = total.min(u64::from(chunk)) as u32;
+            let fstat_sent = Arc::new(AtomicBool::new(false));
+            let fstat_sent2 = fstat_sent.clone();
+            let read_sent = Arc::new(AtomicBool::new(false));
+            let read_sent2 = read_sent.clone();
+            let read_barrier = SendBarrier::new();
+            let mut read_permit = read_barrier.track();
             let op = FstatAndPrefetch {
-                fstat: Box::pin(remote_reader_info(file)),
-                read: Some(Box::pin(file.read_at(0, first_len))),
+                fstat: Box::pin(remote_reader_info_notifying(file, move || {
+                    fstat_sent2.store(true, Ordering::Release);
+                })),
+                fstat_sent,
+                read: Some(Box::pin(async move {
+                    file.read_at_notifying(0, first_len, move || {
+                        read_sent2.store(true, Ordering::Release);
+                        read_permit.mark_sent();
+                    })
+                    .await
+                })),
+                read_sent,
                 read_ready: None,
-                read_polled: false,
             };
             let (info_res, state) = match or_stop(&run.ctl, op).await {
                 Ok(v) => v,
@@ -1510,6 +1537,7 @@ async fn transfer_pass(
                 Some(Prefetch {
                     want: first_len,
                     state,
+                    barrier: read_barrier,
                 }),
             )
         }
