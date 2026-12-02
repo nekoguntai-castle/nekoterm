@@ -40,34 +40,52 @@ enum EnterAt {
     Elsewhere,
 }
 
-/// What Enter does in the paste question.
+/// What Enter does in the paste question. Enter answers on its press, and its release never
+/// "clicks" anything: a release whose press came before the dialog could be seen cannot paste, the
+/// keypad's Enter works like the main one, and Enter never toggles "Don't ask again" (rc.4
+/// on-screen item 6: Enter on the box ticked it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnterAnswer {
-    /// The focused Paste button takes it.
-    Button,
-    /// Paste.
     Paste,
     /// Close without pasting.
     Cancel,
 }
 
-/// What Enter answers. It never toggles "Don't ask again" (rc.4 on-screen item 6: Enter on the
-/// box ticked it).
-fn enter_answer(at: EnterAt, _password: bool) -> EnterAnswer {
+fn enter_answer(at: EnterAt, password: bool) -> EnterAnswer {
     match at {
-        EnterAt::PasteButton => EnterAnswer::Button,
-        EnterAt::CancelButton | EnterAt::Elsewhere => EnterAnswer::Cancel,
+        EnterAt::PasteButton => EnterAnswer::Paste,
+        EnterAt::CancelButton => EnterAnswer::Cancel,
+        // A pane asking for a password: the first line would answer it and the rest would run, so
+        // Enter keeps its cautious answer there.
+        EnterAt::Elsewhere if password => EnterAnswer::Cancel,
+        EnterAt::Elsewhere => EnterAnswer::Paste,
     }
 }
 
-/// Does focus start on Paste (else on Cancel)?
-fn starts_on_paste(_password: bool) -> bool {
-    false
+/// Does focus start on Paste (else on Cancel)? The owner's choice: Enter pastes, except into a
+/// pane asking for a password.
+fn starts_on_paste(password: bool) -> bool {
+    !password
 }
 
 /// Enter (or the keypad's) with no modifier.
 fn is_enter(k: &gpui::Keystroke) -> bool {
     matches!(k.key.as_str(), "enter" | "numpadenter") && !k.modifiers.modified()
+}
+
+/// Space with no modifier.
+fn is_space(k: &gpui::Keystroke) -> bool {
+    k.key == "space" && !k.modifiers.modified()
+}
+
+/// May this key release "click" the focused element? Enter never: it answered on its press
+/// ([`EnterAnswer`]). Space only when the dialog saw its press after the grace period: a Space
+/// pressed before the dialog could be seen must not press the focused Paste button on release.
+fn release_clicks(enter: bool, space: bool, space_pressed_here: bool) -> bool {
+    if enter {
+        return false;
+    }
+    !space || space_pressed_here
 }
 
 /// What the dialog shows and does.
@@ -90,6 +108,8 @@ pub struct PasteDialog {
     preview: Option<Rc<Preview>>,
     dont_ask: bool,
     answered: bool,
+    /// The dialog saw a Space press after the grace period, not yet released.
+    space_pressed: bool,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
@@ -173,6 +193,7 @@ impl PasteDialog {
             preview,
             dont_ask: false,
             answered: false,
+            space_pressed: false,
             focus: cx.focus_handle(),
             cancel_focus,
             confirm_focus,
@@ -222,9 +243,16 @@ impl PasteDialog {
             cx.stop_propagation();
             return;
         }
+        // Auto-repeat of a key held since before the dialog (or since an answer) answers nothing.
+        if ev.is_held && (is_enter(&ev.keystroke) || is_space(&ev.keystroke)) {
+            cx.stop_propagation();
+            return;
+        }
+        if is_space(&ev.keystroke) {
+            self.space_pressed = true;
+        }
         if is_enter(&ev.keystroke) {
             match self.enter_answer(window) {
-                EnterAnswer::Button => {}
                 EnterAnswer::Paste => {
                     self.confirm(window, cx);
                     cx.stop_propagation();
@@ -237,12 +265,16 @@ impl PasteDialog {
         }
     }
 
-    /// The keyboard "click" of a focused element comes with the key's release: Enter must not
-    /// click the "Don't ask again" box (or anything but the Paste button), whatever has focus.
+    /// The keyboard "click" of a focused element comes with the key's release; see
+    /// [`release_clicks`].
     fn on_key_up_capture(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if is_enter(&ev.keystroke) && self.enter_answer(window) != EnterAnswer::Button {
+        let space = is_space(&ev.keystroke);
+        if !release_clicks(is_enter(&ev.keystroke), space, self.space_pressed) {
             window.prevent_default();
             cx.stop_propagation();
+        }
+        if space {
+            self.space_pressed = false;
         }
     }
 
@@ -372,7 +404,7 @@ mod tests {
         assert_eq!(enter_answer(EnterAt::Elsewhere, false), EnterAnswer::Paste);
         assert_eq!(
             enter_answer(EnterAt::PasteButton, false),
-            EnterAnswer::Button
+            EnterAnswer::Paste
         );
         assert_eq!(
             enter_answer(EnterAt::CancelButton, false),
@@ -381,11 +413,24 @@ mod tests {
     }
 
     #[test]
+    fn a_key_released_after_the_grace_period_clicks_only_if_its_press_was_seen() {
+        // Enter answers on its press, never on its release.
+        assert!(!release_clicks(true, false, false));
+        assert!(!release_clicks(true, false, true));
+        // Space pressed before the dialog could be seen (its press swallowed) must not paste.
+        assert!(!release_clicks(false, true, false));
+        assert!(release_clicks(false, true, true));
+    }
+
+    #[test]
     fn enter_still_cancels_when_the_pane_asks_for_a_password() {
         // The first line would answer the password prompt and the rest would run as commands.
         assert!(!starts_on_paste(true));
         assert_eq!(enter_answer(EnterAt::Elsewhere, true), EnterAnswer::Cancel);
-        assert_eq!(enter_answer(EnterAt::CancelButton, true), EnterAnswer::Cancel);
-        assert_eq!(enter_answer(EnterAt::PasteButton, true), EnterAnswer::Button);
+        assert_eq!(
+            enter_answer(EnterAt::CancelButton, true),
+            EnterAnswer::Cancel
+        );
+        assert_eq!(enter_answer(EnterAt::PasteButton, true), EnterAnswer::Paste);
     }
 }
