@@ -8217,7 +8217,7 @@ impl Root {
             message,
             confirm_label: "Insert (no Enter)".into(),
             danger: true,
-            starts_on_confirm: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
