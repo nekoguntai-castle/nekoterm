@@ -38,15 +38,28 @@ fn load_toolbar_picker_lists(store: &Store) -> (Vec<(String, String)>, Vec<(Stri
     (bms, qcs)
 }
 
+/// Resolve the effective toolbar height from visibility and the last measured height.
+pub(crate) fn resolved_toolbar_height(visible: bool, measured: Option<f32>) -> f32 {
+    if !visible {
+        0.0
+    } else {
+        measured
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(TOOLBAR_HEIGHT)
+    }
+}
+
 impl Root {
     pub(super) fn toolbar_config(&self) -> ToolbarConfig {
         toolbar::load_from_settings(&self.settings)
     }
 
+    pub(super) fn toolbar_visible(&self) -> bool {
+        self.toolbar_editor.is_some() || self.toolbar_config().position == ToolbarPosition::Top
+    }
+
     pub(super) fn toolbar_height(&self) -> f32 {
-        let visible =
-            self.toolbar_editor.is_some() || self.toolbar_config().position == ToolbarPosition::Top;
-        if visible { TOOLBAR_HEIGHT } else { 0.0 }
+        resolved_toolbar_height(self.toolbar_visible(), self.measured_toolbar_height.get())
     }
 
     /// Refresh the sets of existing bookmark and quick-command IDs used to mark missing targets
@@ -126,11 +139,46 @@ impl Root {
         }
     }
 
+    fn attach_toolbar_height_measure(
+        &self,
+        bar: gpui::Stateful<gpui::Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let measured = self.measured_toolbar_height.clone();
+        let measure_this = cx.entity();
+        let measure = gpui::canvas(
+            move |bounds, window, cx| {
+                let h = f32::from(bounds.size.height);
+                if h > 0.0 && measured.get().is_none_or(|prev| (prev - h).abs() > 0.25) {
+                    measured.set(Some(h));
+                    let this = measure_this.clone();
+                    window.defer(cx, move |window, cx| {
+                        this.update(cx, |r, cx| {
+                            r.apply_sizes(window, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        // Wrap in a borderless container so `.size_full()` measures the toolbar's full border-box
+        // height (34.0 px in normal mode, not 33.0 px minus `.border_b_1()`).
+        div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .child(bar)
+            .child(measure)
+    }
+
     pub(super) fn render_global_toolbar(
         &self,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<gpui::Div> {
         if let Some((ed, _)) = &self.toolbar_editor {
             let ed_ref = ed.read(cx);
             let cfg = ed_ref.config().clone();
@@ -142,11 +190,13 @@ impl Root {
                 on_context_menu: Rc::new(|_, _, _| {}),
                 edit: Some(ed_ref.edit_hooks(ed.clone(), cx)),
             };
-            return Some(render_toolbar(&cfg, &live, &self.keymap, p, &hooks));
+            let bar = render_toolbar(&cfg, &live, &self.keymap, p, &hooks);
+            return Some(self.attach_toolbar_height_measure(bar, cx));
         }
 
         let cfg = self.toolbar_config();
         if cfg.position != ToolbarPosition::Top {
+            self.measured_toolbar_height.set(None);
             return None;
         }
         let live = self.toolbar_live_state(cx);
@@ -170,7 +220,8 @@ impl Root {
             }),
             edit: None,
         };
-        Some(render_toolbar(&cfg, &live, &self.keymap, p, &hooks))
+        let bar = render_toolbar(&cfg, &live, &self.keymap, p, &hooks);
+        Some(self.attach_toolbar_height_measure(bar, cx))
     }
 
     pub(super) fn update_toolbar_config(
@@ -1305,5 +1356,68 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn toolbar_height_tracks_wrapped_edit_mode_and_resets_when_hidden(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, cx) = test_root(cx);
+        cx.simulate_resize(size(px(640.0), px(640.0)));
+        cx.run_until_parked();
+
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_height(), 0.0);
+        });
+
+        let win = cx.window_handle();
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                r.run_action(Action::CustomizeToolbar, window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+
+        root.read_with(cx, |r, _| {
+            assert!(
+                r.toolbar_height() > TOOLBAR_HEIGHT,
+                "expected wrapped customize toolbar_height() > {TOOLBAR_HEIGHT}, got {}",
+                r.toolbar_height()
+            );
+        });
+
+        let ed = root.read_with(cx, |r, _| r.toolbar_editor.as_ref().map(|(e, _)| e.clone()));
+        let ed = ed.expect("toolbar editor open");
+        ed.update(cx, |e, cx| e.emit_cancel(cx));
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_height(), 0.0);
+            assert_eq!(r.measured_toolbar_height.get(), None);
+        });
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_toolbar_height_uses_measured_when_visible_and_zero_when_hidden() {
+        assert_eq!(resolved_toolbar_height(false, None), 0.0);
+        assert_eq!(resolved_toolbar_height(false, Some(64.0)), 0.0);
+        assert_eq!(resolved_toolbar_height(true, None), TOOLBAR_HEIGHT);
+        assert_eq!(resolved_toolbar_height(true, Some(0.0)), TOOLBAR_HEIGHT);
+        assert_eq!(resolved_toolbar_height(true, Some(-5.0)), TOOLBAR_HEIGHT);
+        assert_eq!(
+            resolved_toolbar_height(true, Some(f32::NAN)),
+            TOOLBAR_HEIGHT
+        );
+        assert_eq!(resolved_toolbar_height(true, Some(64.0)), 64.0);
     }
 }

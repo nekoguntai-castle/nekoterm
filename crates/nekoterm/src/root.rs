@@ -892,6 +892,9 @@ pub struct Root {
     /// sidebar changed size (the estimate from `content_size` stands in then). Written by the
     /// area's own prepaint, which also asks for the panes to be resized when it changed.
     measured: Rc<Cell<Option<Rect>>>,
+    /// Actual rendered height of the global toolbar (including wrapped rows in Customize Mode).
+    /// `None` while hidden or before the first paint (`TOOLBAR_HEIGHT` is used as the estimate).
+    measured_toolbar_height: Rc<Cell<Option<f32>>>,
     /// The pane question the window's dialog showed at the last draw (`pane_question`, rc.5 #2):
     /// the pane, the question and how the dialog named the pane. Compared with what the window
     /// shows now to say why a dialog closed by itself.
@@ -1445,6 +1448,7 @@ impl Root {
             sidebar_menu_seen: false,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
+            measured_toolbar_height: Rc::new(Cell::new(None)),
             asked_in_window: None,
             modals: Vec::new(),
             layers_seen: 0,
@@ -12533,38 +12537,43 @@ impl Render for Root {
         if let Some(bar) = self.render_global_toolbar(&p, cx) {
             root = root.child(bar);
         }
+        let mut workspace_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col();
         if let Some(b) = temp_banner {
-            root = root.child(b);
+            workspace_area = workspace_area.child(b);
         }
         // The update notice: a thin strip like the banner above, empty unless there is one.
-        root = root.child(self.update.clone());
+        workspace_area = workspace_area.child(self.update.clone());
         if let Some((q, _)) = &self.quick {
-            root = root.child(q.clone());
+            workspace_area = workspace_area.child(q.clone());
         }
         if let Some(bar) = self.broadcast_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
         if let Some(bar) = self.quick_save_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
-        root = root.child(body);
+        workspace_area = workspace_area.child(body);
         if let Some(bar) = self.build_status_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
         if let Some((ed, _)) = &self.toolbar_editor {
-            root = root.child(
+            workspace_area = workspace_area.child(
                 div()
                     .id("toolbar-editor-layer")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height()))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
+                    .inset_0()
                     .flex()
                     .flex_col()
                     .child(ed.clone()),
             );
         }
+        root = root.child(workspace_area);
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
