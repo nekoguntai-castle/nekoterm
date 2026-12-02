@@ -12,8 +12,8 @@
 #   2. Stop (palette): the bar goes; typing reaches the active pane only.
 #   3. An arrow key reaches a pane in application-cursor mode as ESC O A and a pane in normal mode
 #      as ESC [ A (each pane encodes with its own modes); Ctrl+C ends the program in all of them.
-#   4. A multi-line paste asks first (preview dialog, Cancel focused): Enter cancels, Paste sends it to
-#      the active pane only; "Don't ask again" turns the question off (a later paste goes straight
+#   4. A multi-line paste asks first (preview dialog, Paste focused): Enter on Cancel cancels, Enter
+#      sends it to the active pane only; "Don't ask again" turns the question off (a later paste goes straight
 #      through); with broadcast one
 #      question names the panes, Cancel pastes nothing, Paste goes to all, each by its own
 #      bracketed-paste mode.
@@ -29,7 +29,8 @@
 #      still on and a pane made after it began does not join; showing another tab ends it.
 #   9. A secret typed in a no-echo pane (`read -s`) is not broadcast to panes at a plain prompt: they
 #      leave, and their shell history never saw it.
-#  10. A multi-line paste into a no-echo pane asks (counts and a hint, never the text); Cancel pastes nothing.
+#  10. A multi-line paste into a no-echo pane asks (counts and a hint, never the text, Paste focused);
+#      Cancel pastes nothing.
 # Needs the SSH fixture. The shots must be looked at by eye.
 set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
@@ -146,22 +147,22 @@ key alt+shift+Down 0.5
 run "stty -icanon -echo -icrnl; cat -v > \"\$O/pf.\$(tty | tr / _)\"" 0.5
 python3 "$ROOT/scripts/xclip.py" 120 $'L1\nL2' & CLIP=$!
 sleep 1.0
-# Without broadcast a paste of two lines into one pane asks first (Cancel is focused).
+# Without broadcast a paste of two lines into one pane asks first (Paste is focused; Shift+Tab is Cancel).
 key ctrl+shift+v 1.0
 shot b04a-paste-asks-one-pane
 check "a multi-line paste into one pane asks first: nothing has reached any pane" '[ ! -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
-key Return 0.8
-check "Enter on the focused Cancel button cancelled: still nothing pasted" '[ ! -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
+key shift+Tab 0.4; key Return 0.8
+check "Enter on the Cancel button (Shift+Tab from Paste) cancelled: still nothing pasted" '[ ! -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
 key ctrl+shift+v 1.0
-key Tab 0.4; key Return 1.0
-check "Paste (Tab to it, Enter) sent it to the active pane only" '[ -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
+key Return 1.0
+check "Enter (Paste focused) sent it to the active pane only" '[ -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
 palette "broadcast typing to this"
 key ctrl+shift+v 1.0
 shot b05-paste-asks
 key Escape 0.8
 check "Cancel pasted nothing more ($(wc -c < "$(fileof pf 3)") bytes in pane 3, none in 1 and 2)" '[ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ] && [ "$(wc -c < "$(fileof pf 3)")" -lt 20 ]'
 key ctrl+shift+v 1.0
-key Tab 0.4; key Return 1.0
+key Return 1.0
 shot b06-paste-done
 check "one answer pasted into all three, pane 1 (normal mode) exactly: $(cat "$(fileof pf 1)")" '[ "$(cat "$(fileof pf 1)")" = "L1^ML2" ]'
 check "pane 2 (bracketed paste on) got the bracket, with the line break sent as one CR as in normal mode, exactly: $(cat "$(fileof pf 2)")" '[ "$(cat "$(fileof pf 2)")" = "^[[200~L1^ML2^[[201~" ]'
@@ -179,16 +180,17 @@ kill "$CLIP" 2>/dev/null
 key ctrl+c 0.8
 run "stty sane" 0.4
 palette "stop broadcast typing"
-# "Don't ask again" (Shift+Tab to the box, Space, then Tab Tab to Paste): this paste goes through, the next
+# "Don't ask again" (Shift+Tab twice to the box, Space, then Enter, which pastes from the box and never
+# toggles it): this paste goes through, the next
 # multi-line paste goes straight through with no dialog.
 kill "$CLIP" 2>/dev/null
 python3 "$ROOT/scripts/xclip.py" 120 $'D1\nD2' & CLIP=$!
 sleep 1.0
 run "stty -icanon -echo -icrnl; cat -v > \"\$O/pg.\$(tty | tr / _)\"" 0.5
 key ctrl+shift+v 1.0
-key shift+Tab 0.4; key space 0.4
+key shift+Tab 0.4; key shift+Tab 0.4; key space 0.4
 shot b06c-dont-ask-ticked
-key Tab 0.4; key Tab 0.4; key Return 1.0
+key Return 1.0
 check "with the box ticked the first paste still went through: $(cat "$(fileof pg 3)" 2>/dev/null)" '[ "$(cat "$(fileof pg 3)")" = "D1^MD2" ]'
 key ctrl+shift+v 1.2
 check "after Don't ask again a multi-line paste goes straight through, no dialog: $(cat "$(fileof pg 3)" 2>/dev/null)" '[ "$(cat "$(fileof pg 3)")" = "D1^MD2D1^MD2" ]'
@@ -339,8 +341,8 @@ sleep 1.0
 run "read -s S; echo got-\$S > \"\$O/hp.out\"" 0.6
 key ctrl+shift+v 1.0
 shot b26-paste-into-password-pane
-key Return 0.8
-check "Cancel on the password-pane question pasted nothing: nothing answered the prompt yet" '[ ! -e "$OUT/hp.out" ]'
+key shift+Tab 0.4; key Return 0.8
+check "Cancel (Shift+Tab from Paste) on the password-pane question pasted nothing: nothing answered the prompt yet" '[ ! -e "$OUT/hp.out" ]'
 $XI type "ONLY"; key Return 1.0
 check "only what was typed answered the prompt, none of the pasted text ($(cat "$OUT/hp.out" 2>/dev/null))" '[ "$(cat "$OUT/hp.out")" = "got-ONLY" ]'
 kill "$CLIP" 2>/dev/null
