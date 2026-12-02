@@ -11,6 +11,7 @@
 
 pub mod board;
 pub mod chmod;
+pub mod compare;
 pub mod dest;
 pub mod dialogs;
 pub mod drag;
@@ -50,8 +51,9 @@ use model::{
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
-    LocalNameRules, Location, QueueEvent, RemotePath, SftpClient, SftpError, TransferId,
-    TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
+    LocalNameRules, Location, PlannedAction, QueueEvent, RemotePath, SftpClient, SftpError,
+    StatusCode, TransferId, TransferOptions, TransferQueue, TransferSpec, TransferState,
+    build_mkdir_targets, build_transfer_specs, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -106,6 +108,8 @@ pub enum BarAction {
     EditPath,
     /// Ctrl+F: the filter box opens.
     Filter,
+    /// Compare & sync the local folder with the remote folder.
+    CompareSync,
 }
 
 /// A global the root keeps up to date: some dialog is open. A conflict question waits for it.
@@ -263,6 +267,14 @@ enum Msg {
         snapshot_path: PathBuf,
         result: Result<edit::EditUploadOutcome, SftpError>,
     },
+    SyncOpsDone {
+        remote_root: RemotePath,
+        removed: usize,
+        mkdirs: usize,
+        failed: usize,
+        first_error: Option<String>,
+        had_transfers: bool,
+    },
 }
 
 struct DeleteRun {
@@ -330,6 +342,7 @@ pub struct FilesView {
     conflicts: ConflictQueue<ConflictRequest>,
     conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
     chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
+    compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     conflict_retry: bool,
     private: bool,
@@ -494,6 +507,7 @@ impl FilesView {
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
             chmod_dialog: None,
+            compare_dialog: None,
             edit_conflict_dialogs: HashMap::new(),
             conflict_retry: false,
             private,
@@ -557,6 +571,7 @@ impl FilesView {
             }
             self.slot.set(None);
             self.close_chmod_dialog(cx);
+            self.close_compare_dialog(cx);
             self.close_all_edit_conflict_dialogs(cx);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
@@ -662,6 +677,7 @@ impl FilesView {
                 });
                 cx.notify();
             }
+            BarAction::CompareSync if self.can_compare() => self.open_compare_picker(cx),
             _ => {}
         }
     }
@@ -700,10 +716,18 @@ impl FilesView {
         if let Some((d, _)) = &self.chmod_dialog {
             ids.push(d.entity_id());
         }
+        if let Some((d, _)) = &self.compare_dialog {
+            ids.push(d.entity_id());
+        }
         for (d, _) in self.edit_conflict_dialogs.values() {
             ids.push(d.entity_id());
         }
         ids
+    }
+
+    /// True when connected and showing a resolved remote folder that can be compared.
+    pub fn can_compare(&self) -> bool {
+        self.link == Link::Up && !self.cwd.is_empty()
     }
 
     pub fn close_decision(&self) -> CloseDecision {
@@ -1196,6 +1220,44 @@ impl FilesView {
                         );
                     }
                 }
+            }
+            Msg::SyncOpsDone {
+                remote_root,
+                removed,
+                mkdirs,
+                failed,
+                first_error,
+                had_transfers,
+            } => {
+                if failed > 0 {
+                    let detail = first_error
+                        .as_deref()
+                        .map(|e| format!(" First problem: {e}"))
+                        .unwrap_or_default();
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!(
+                            "Sync completed with {failed} error{} ({removed} deleted, {mkdirs} folder{} created).{detail}",
+                            plural(failed as u64),
+                            plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                } else if !had_transfers && (removed > 0 || mkdirs > 0) {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Sync complete: {removed} item{} deleted, {mkdirs} folder{} created.",
+                            plural(removed as u64),
+                            plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                }
+                if remote_root == self.cwd && self.listing.state != LoadState::Loading {
+                    self.refresh(cx);
+                }
+                cx.notify();
             }
         }
     }
@@ -2072,6 +2134,312 @@ impl FilesView {
         }
     }
 
+    /// Ask for a local folder and launch the Compare & Sync dialog against the current remote folder.
+    pub fn open_compare_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.can_compare() {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        self.pick_folder(
+            "Compare with local folder",
+            "Folder on this computer to compare with:",
+            Box::new(|v, mut dirs, cx| {
+                if let Some(dir) = dirs.pop() {
+                    v.open_compare_with(dir, cx);
+                }
+            }),
+            cx,
+        );
+    }
+
+    /// Launch the Compare & Sync dialog pairing `local_root` with the current remote folder.
+    pub fn open_compare_with(&mut self, local_root: PathBuf, cx: &mut Context<Self>) {
+        if !self.can_compare() {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        if !local_root.is_dir() {
+            self.toast(
+                ToastLevel::Warning,
+                format!("\"{}\" is not a folder.", local_root.display()),
+                cx,
+            );
+            return;
+        }
+        self.last_dir = Some(local_root.clone());
+        self.close_compare_dialog(cx);
+        let remote_root = self.cwd.clone();
+        let dialog = cx.new(|cx| compare::CompareDialog::new(local_root, remote_root, client, cx));
+        let sub = cx.subscribe(&dialog, move |this, d, ev: &compare::CompareEvent, cx| {
+            let eid = d.entity_id();
+            this.compare_dialog = None;
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+            if let compare::CompareEvent::Apply {
+                local_root,
+                remote_root,
+                actions,
+            } = ev
+            {
+                this.apply_compare_sync(
+                    local_root.clone(),
+                    remote_root.clone(),
+                    actions.clone(),
+                    cx,
+                );
+            }
+            this.focus_list_soon(cx);
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.compare_dialog = Some((dialog, sub));
+    }
+
+    fn close_compare_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.compare_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn apply_compare_sync(
+        &mut self,
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        actions: Vec<PlannedAction>,
+        cx: &mut Context<Self>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        if self.link != Link::Up {
+            self.toast(
+                ToastLevel::Warning,
+                "The connection is down, so sync was not started.".into(),
+                cx,
+            );
+            return;
+        }
+        let base_opts = self.options();
+        let (specs, remote_deletes, local_deletes) =
+            build_transfer_specs(&actions, &local_root, &remote_root, self.ep, &base_opts);
+        let (remote_mkdirs, local_mkdirs) =
+            build_mkdir_targets(&actions, &local_root, &remote_root);
+
+        let had_transfers = !specs.is_empty();
+        if had_transfers {
+            let batch = self.new_batch();
+            for spec in specs {
+                let (direction, label, dest) = match (&spec.source, &spec.destination) {
+                    (Location::Local(src), Location::Remote(_, dst)) => {
+                        let lbl = src
+                            .strip_prefix(&local_root)
+                            .ok()
+                            .map(|p| safe_text(p.to_string_lossy().as_bytes()))
+                            .unwrap_or_else(|| safe_text(dst.as_bytes()));
+                        (
+                            Direction::Upload,
+                            lbl,
+                            ops::DestInfo {
+                                at: ops::Where::Remote(dst.clone()),
+                                is_dir: false,
+                            },
+                        )
+                    }
+                    (Location::Remote(_, src), Location::Local(dst)) => {
+                        let lbl = dst
+                            .strip_prefix(&local_root)
+                            .ok()
+                            .map(|p| safe_text(p.to_string_lossy().as_bytes()))
+                            .unwrap_or_else(|| safe_text(src.as_bytes()));
+                        (
+                            Direction::Download,
+                            lbl,
+                            ops::DestInfo {
+                                at: ops::Where::Local(dst.clone()),
+                                is_dir: false,
+                            },
+                        )
+                    }
+                    _ => continue,
+                };
+                self.enqueue_spec(batch, direction, label, spec, dest, cx);
+            }
+            self.panel_open = true;
+        }
+
+        let has_side_ops = !remote_mkdirs.is_empty()
+            || !local_mkdirs.is_empty()
+            || !remote_deletes.is_empty()
+            || !local_deletes.is_empty();
+        if has_side_ops {
+            let Some(client) = self.slot.get() else {
+                self.toast(
+                    ToastLevel::Warning,
+                    "Not connected: folder changes and deletes were not run.".into(),
+                    cx,
+                );
+                return;
+            };
+            let tx = self.tx.clone();
+            let rr = remote_root.clone();
+            let _ = runtime::spawn(async move {
+                let mut removed = 0usize;
+                let mut mkdirs = 0usize;
+                let mut failed = 0usize;
+                let mut first_error: Option<String> = None;
+                let mut record_err = |who: String, msg: String| {
+                    failed += 1;
+                    if first_error.is_none() {
+                        first_error = Some(format!("{who}: {msg}"));
+                    }
+                };
+
+                // 1. Create checked local folders (shallowest-first).
+                if !local_mkdirs.is_empty() {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut made = 0usize;
+                        let mut errs: Vec<(String, String)> = Vec::new();
+                        for p in local_mkdirs {
+                            match std::fs::create_dir_all(&p) {
+                                Ok(()) => made += 1,
+                                Err(e) => errs.push((
+                                    safe_text(p.to_string_lossy().as_bytes()),
+                                    local::plain_io(&e),
+                                )),
+                            }
+                        }
+                        (made, errs)
+                    })
+                    .await;
+                    match res {
+                        Ok((m, errs)) => {
+                            mkdirs += m;
+                            for (w, e) in errs {
+                                record_err(w, e);
+                            }
+                        }
+                        Err(e) => record_err("local folders".into(), e.to_string()),
+                    }
+                }
+
+                // 2. Create checked remote folders (shallowest-first).
+                for rp in remote_mkdirs {
+                    match client.mkdir_all(&rp, None).await {
+                        Ok(()) => mkdirs += 1,
+                        Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                    }
+                }
+
+                // 3. Delete checked remote items (deepest-first, never following symlinks,
+                //    non-recursive rmdir so unchecked children are never wiped).
+                for rp in remote_deletes {
+                    match client.lstat(&rp).await {
+                        Ok(a) if a.is_symlink() => {
+                            record_err(
+                                safe_text(rp.as_bytes()),
+                                "refused to delete symbolic link".into(),
+                            );
+                        }
+                        Ok(a) if a.is_dir() => match client.remove_dir(&rp).await {
+                            Ok(()) => removed += 1,
+                            Err(SftpError::Status {
+                                code: StatusCode::NO_SUCH_FILE,
+                                ..
+                            }) => {}
+                            Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                        },
+                        Ok(_) => match client.remove_file(&rp).await {
+                            Ok(()) => removed += 1,
+                            Err(SftpError::Status {
+                                code: StatusCode::NO_SUCH_FILE,
+                                ..
+                            }) => {}
+                            Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                        },
+                        Err(SftpError::Status {
+                            code: StatusCode::NO_SUCH_FILE,
+                            ..
+                        }) => {}
+                        Err(e) => record_err(safe_text(rp.as_bytes()), plain_error(&e)),
+                    }
+                }
+
+                // 4. Delete checked local items (deepest-first, never following symlinks,
+                //    non-recursive remove_dir so unchecked children are never wiped).
+                if !local_deletes.is_empty() {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut del = 0usize;
+                        let mut errs: Vec<(String, String)> = Vec::new();
+                        for p in local_deletes {
+                            let meta = match std::fs::symlink_metadata(&p) {
+                                Ok(m) => m,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => {
+                                    errs.push((
+                                        safe_text(p.to_string_lossy().as_bytes()),
+                                        local::plain_io(&e),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            match local::local_file_type(&meta) {
+                                FileType::Symlink => {
+                                    errs.push((
+                                        safe_text(p.to_string_lossy().as_bytes()),
+                                        "refused to delete symbolic link".into(),
+                                    ));
+                                }
+                                FileType::Dir => match std::fs::remove_dir(&p) {
+                                    Ok(()) => del += 1,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => errs.push((
+                                        safe_text(p.to_string_lossy().as_bytes()),
+                                        local::plain_io(&e),
+                                    )),
+                                },
+                                _ => match std::fs::remove_file(&p) {
+                                    Ok(()) => del += 1,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => errs.push((
+                                        safe_text(p.to_string_lossy().as_bytes()),
+                                        local::plain_io(&e),
+                                    )),
+                                },
+                            }
+                        }
+                        (del, errs)
+                    })
+                    .await;
+                    match res {
+                        Ok((d, errs)) => {
+                            removed += d;
+                            for (w, e) in errs {
+                                record_err(w, e);
+                            }
+                        }
+                        Err(e) => record_err("local deletes".into(), e.to_string()),
+                    }
+                }
+
+                let _ = tx.unbounded_send(Msg::SyncOpsDone {
+                    remote_root: rr,
+                    removed,
+                    mkdirs,
+                    failed,
+                    first_error,
+                    had_transfers,
+                });
+            });
+        }
+        cx.notify();
+    }
+
     fn apply_chmod(&mut self, folder: OpFolder, raw: Vec<u8>, mode: u32, cx: &mut Context<Self>) {
         let path = folder.dir.join(&raw);
         self.run_op(folder, "Permissions", Some(raw), cx, move |c| async move {
@@ -2652,6 +3020,18 @@ impl FilesView {
             options: self.options(),
             priority: 0,
         };
+        self.enqueue_spec(batch, direction, label, spec, dest, cx);
+    }
+
+    fn enqueue_spec(
+        &mut self,
+        batch: u64,
+        direction: Direction,
+        label: String,
+        spec: TransferSpec,
+        dest: ops::DestInfo,
+        cx: &mut Context<Self>,
+    ) {
         match self.queue.enqueue(spec) {
             Ok(id) => {
                 self.board.add(
@@ -4266,6 +4646,13 @@ impl Render for FilesView {
                 true,
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.copy_path(cx)),
+            ))
+            .child(self.small_button(
+                "files-compare",
+                "Compare",
+                self.can_compare(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.open_compare_picker(cx)),
             ))
             .child(rows::hidden_toggle(
                 "files-hidden",

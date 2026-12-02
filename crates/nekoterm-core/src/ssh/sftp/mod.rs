@@ -16,6 +16,7 @@
 //! ends the session with a typed [`SftpError`].
 
 mod client;
+mod compare;
 mod engine;
 mod error;
 mod fsops;
@@ -32,6 +33,11 @@ mod wire;
 pub use client::{
     DirEntry, DirReader, Extensions, Limits, LinkTarget, SftpClient, SftpFile, SftpOptions,
     VfsStat, mask_permission_bits,
+};
+pub use compare::{
+    CancellationToken, CompareOptions, CompareResult, DiffEntry, DiffStatus, EntryMeta,
+    PlannedAction, ScannedEntry, SyncDirection, SyncOp, build_mkdir_targets, build_transfer_specs,
+    compare_dirs, diff_maps, plan_sync, validate_rel_path,
 };
 pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_transfer_with};
 pub use error::SftpError;

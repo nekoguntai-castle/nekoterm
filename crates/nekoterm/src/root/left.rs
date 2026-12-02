@@ -856,7 +856,43 @@ impl Root {
 
     /// A command of the toolbar, on the side it acts on.
     pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        if a == BarAction::CompareSync {
+            self.open_dock_compare(cx);
+            return;
+        }
         self.bar_act_on(self.acting_side(), a, window, cx);
+    }
+
+    fn dock_compare_state(
+        &self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        cx: &gpui::App,
+    ) -> (bool, &'static str) {
+        let remote_ok = shown_remote.is_some_and(|(_, f)| f.read(cx).can_compare());
+        let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
+        match (remote_ok, local_dir.is_some(), self.local.is_some()) {
+            (true, true, _) => (true, "Compare & sync local and remote folders"),
+            (true, false, true) => (
+                false,
+                "Compare & sync: open a local folder first (cannot compare Drives root)",
+            ),
+            (true, false, false) => (false, "Compare & sync: show the local browser first"),
+            (false, _, _) => (false, "Compare & sync: connect to a remote folder first"),
+        }
+    }
+
+    fn open_dock_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(local_dir) = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path()) else {
+            return;
+        };
+        let Some((_, remote)) = self.shown_remote(cx) else {
+            return;
+        };
+        if !remote.read(cx).can_compare() {
+            return;
+        }
+        remote.update(cx, |v, cx| v.open_compare_with(local_dir, cx));
+        cx.notify();
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
@@ -1077,6 +1113,17 @@ impl Root {
                 BarAction::NewFolder,
                 cx,
             ))
+            .child({
+                let (cmp_ok, cmp_tip) = self.dock_compare_state(shown_remote, cx);
+                self.bar_button(
+                    "files-bar-compare",
+                    icons::COMPARE_SYNC,
+                    cmp_tip,
+                    cmp_ok,
+                    BarAction::CompareSync,
+                    cx,
+                )
+            })
             .child(more)
             .into_any_element()
     }
@@ -1111,6 +1158,9 @@ impl Root {
                 .enabled(s.delete)
                 .danger(),
         );
+        let sr = self.shown_remote(cx);
+        let (cmp_ok, _) = self.dock_compare_state(sr.as_ref(), cx);
+        items.push(MenuItem::new("bar-compare", "Compare & sync...").enabled(cmp_ok));
         items.push(
             MenuItem::new("bar-copy-path", "Copy path")
                 .enabled(s.copy_path)
@@ -1191,6 +1241,7 @@ impl Root {
             "bar-delete" => BarAction::Delete,
             "bar-drives" => BarAction::Drives,
             "bar-copy-path" => BarAction::CopyPath,
+            "bar-compare" => BarAction::CompareSync,
             "bar-hidden" => BarAction::ToggleHidden,
             "bar-filter" => BarAction::Filter,
             "bar-path" => BarAction::EditPath,

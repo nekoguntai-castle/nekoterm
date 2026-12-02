@@ -142,6 +142,18 @@ pub const NEW_FOLDER: &[Seg] = &[
     ((5.75, 9.25), (10.25, 9.25)),
 ];
 
+/// Compare & sync: two opposing horizontal arrows.
+pub const COMPARE_SYNC: &[Seg] = &[
+    // top arrow pointing right
+    ((2.5, 5.5), (13.5, 5.5)),
+    ((13.5, 5.5), (10.5, 2.5)),
+    ((13.5, 5.5), (10.5, 8.5)),
+    // bottom arrow pointing left
+    ((13.5, 10.5), (2.5, 10.5)),
+    ((2.5, 10.5), (5.5, 7.5)),
+    ((2.5, 10.5), (5.5, 13.5)),
+];
+
 /// The terminal bell (the activity mark of a tab whose program rang it): a dome, its rim, the
 /// clapper under it and the loop on top.
 pub const BELL: &[Seg] = &[
@@ -477,6 +489,7 @@ mod tests {
             ("upload", UPLOAD),
             ("download", DOWNLOAD),
             ("new folder", NEW_FOLDER),
+            ("compare sync", COMPARE_SYNC),
             ("more", MORE),
             ("quick_cmd", QUICK_CMD),
             ("new window", NEW_WINDOW),
