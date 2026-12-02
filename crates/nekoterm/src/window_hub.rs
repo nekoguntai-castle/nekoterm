@@ -34,6 +34,33 @@ use std::time::{Duration, Instant};
 /// windows stay visibly distinct.
 const CASCADE_OFFSET: f32 = 28.0;
 
+/// Minimum OS window size in logical pixels (`Settings` and modals are held to this floor).
+pub const MIN_WINDOW_WIDTH: f32 = 640.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+
+/// Minimum window size passed to [`WindowOptions::window_min_size`].
+pub fn min_window_size() -> gpui::Size<gpui::Pixels> {
+    size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))
+}
+
+/// Clamp an initial or cascaded window size so it never falls below the minimum window size.
+pub fn clamp_window_size(s: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
+    let w = f32::from(s.width);
+    let h = f32::from(s.height);
+    size(
+        px(if w.is_finite() {
+            w.max(MIN_WINDOW_WIDTH)
+        } else {
+            MIN_WINDOW_WIDTH
+        }),
+        px(if h.is_finite() {
+            h.max(MIN_WINDOW_HEIGHT)
+        } else {
+            MIN_WINDOW_HEIGHT
+        }),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
     pub id: WindowId,
@@ -483,7 +510,7 @@ pub fn add_cleanups(cleanups: Vec<futures::channel::oneshot::Receiver<bool>>, cx
 /// Open a brand-new OS window running `Root`.
 pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHandle<Root>> {
     ensure_runtime(cx);
-    let mut bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+    let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
     if let Some(active) = active_window_handle(cx) {
         let _ = active.update(cx, |_, window, _| {
             let b = window.bounds();
@@ -492,7 +519,7 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
                     b.origin.x + px(CASCADE_OFFSET),
                     b.origin.y + px(CASCADE_OFFSET),
                 ),
-                b.size,
+                clamp_window_size(b.size),
             );
         });
     }
@@ -501,6 +528,7 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(min_window_size()),
             titlebar: Some(crate::ui::titlebar::titlebar_options(os, custom_titlebar)),
             window_decorations: crate::ui::titlebar::window_decorations(os, custom_titlebar),
             ..Default::default()
@@ -1485,7 +1513,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
         return false;
     };
 
-    let mut bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+    let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
     let _ = src_handle.update(cx, |_, window, _| {
         let b = window.bounds();
         bounds = Bounds::new(
@@ -1493,7 +1521,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
                 b.origin.x + px(CASCADE_OFFSET),
                 b.origin.y + px(CASCADE_OFFSET),
             ),
-            b.size,
+            clamp_window_size(b.size),
         );
     });
 
@@ -1508,6 +1536,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(min_window_size()),
             titlebar: Some(crate::ui::titlebar::titlebar_options(os, custom_titlebar)),
             window_decorations: crate::ui::titlebar::window_decorations(os, custom_titlebar),
             ..Default::default()
@@ -2034,6 +2063,47 @@ mod tests {
         reg.unregister(w2);
         assert_eq!(reg.count(), 0);
         assert_eq!(reg.active(), None);
+    }
+
+    #[test]
+    fn min_window_size_matches_constants() {
+        assert_eq!(MIN_WINDOW_WIDTH, 640.0);
+        assert_eq!(MIN_WINDOW_HEIGHT, 480.0);
+        let min = min_window_size();
+        assert_eq!(f32::from(min.width), 640.0);
+        assert_eq!(f32::from(min.height), 480.0);
+    }
+
+    #[test]
+    fn clamp_window_size_enforces_minimum_and_preserves_larger() {
+        assert_eq!(
+            clamp_window_size(size(px(320.0), px(200.0))),
+            min_window_size()
+        );
+        assert_eq!(
+            clamp_window_size(size(px(-100.0), px(0.0))),
+            min_window_size()
+        );
+        assert_eq!(
+            clamp_window_size(size(px(f32::NAN), px(f32::INFINITY))),
+            min_window_size()
+        );
+        assert_eq!(
+            clamp_window_size(size(px(640.0), px(480.0))),
+            size(px(640.0), px(480.0))
+        );
+        assert_eq!(
+            clamp_window_size(size(px(820.0), px(300.0))),
+            size(px(820.0), px(480.0))
+        );
+        assert_eq!(
+            clamp_window_size(size(px(500.0), px(720.0))),
+            size(px(640.0), px(720.0))
+        );
+        assert_eq!(
+            clamp_window_size(size(px(1200.0), px(800.0))),
+            size(px(1200.0), px(800.0))
+        );
     }
 }
 

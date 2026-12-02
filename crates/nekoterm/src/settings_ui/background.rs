@@ -89,7 +89,16 @@ pub fn look_of(s: &AppSettings) -> Look {
 }
 
 /// The bar-and-stripes colours of the preview tiles (a pretend desktop behind a pretend window).
-const STRIPES: [u32; 4] = [0x2563eb, 0x16a34a, 0xea580c, 0xa855f7];
+pub(super) const STRIPES: [u32; 4] = [0x2563eb, 0x16a34a, 0xea580c, 0xa855f7];
+
+/// Desktop-stripes backdrop layer reused by the Look swatches and the live preview terminal.
+pub(super) fn desktop_stripes() -> Div {
+    let mut desktop = div().absolute().inset_0().flex().flex_row();
+    for c in STRIPES {
+        desktop = desktop.child(div().flex_1().h_full().bg(gpui::rgb(c)));
+    }
+    desktop
+}
 
 fn with_alpha(c: Color, a: f32) -> gpui::Hsla {
     let mut h = hsla(c);
@@ -100,10 +109,7 @@ fn with_alpha(c: Color, a: f32) -> gpui::Hsla {
 /// A small picture of what a look does, drawn live with the current theme's colours: a desktop of
 /// coloured stripes with a window of text lines over it.
 fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
-    let mut desktop = div().absolute().inset_0().flex().flex_row();
-    for c in STRIPES {
-        desktop = desktop.child(div().flex_1().h_full().bg(gpui::rgb(c)));
-    }
+    let desktop = desktop_stripes();
     // How much of the window's own colour covers the desktop, and with what tint.
     let (cover, tint, has_desktop) = match preset {
         Preset::Solid | Preset::Custom => (1.0, bg, false),
