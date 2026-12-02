@@ -43,6 +43,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -77,7 +78,7 @@ stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/nu
 # --- A: a password in the quick-connect address
 start_app
 shot a00-start
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "bob:hunter2@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 2.0
 shot a01-quick-userpass-refused
@@ -139,7 +140,7 @@ stop_app
 # --- D: a typed password that works is offered in a notice bar; the next command still reaches the shell
 docker exec "$BASTION_CONTAINER" sh -c "rm -f /home/*/f4-ok" >/dev/null 2>&1
 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5
+key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5
 shot d16-typed-bookmark-password-prompt
 $XI type "$PASSWORD"; key Return 0.0
 sleep 1.2
@@ -179,7 +180,7 @@ NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWO
 rm -f "$OUT/known_hosts"
 K0=$(accepted)
 start_app
-key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4; key Return 2.5
+key ctrl+shift+l 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4; key Return 2.5
 shot k70-alias-unlock
 $XI type "$MASTER"; key Return 4.0
 shot k71-alias-host-key-prompt
@@ -209,7 +210,7 @@ Host *
 CFG
 L0=$(accepted)
 start_app
-key ctrl+shift+f 0.5; $XI type "Legacy"; sleep 0.8; key Down 0.4; key Return 2.5
+key ctrl+shift+l 0.5; $XI type "Legacy"; sleep 0.8; key Down 0.4; key Return 2.5
 $XI type "$MASTER"; key Return 4.0
 shot l80-legacy-host-key-or-password-prompt
 sleep 1.0
@@ -232,7 +233,7 @@ shot m90-unlocked-manager
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_NEWMASTER="another long passphrase 42" cargo test -q --release -p nekoterm-seed rekey_vault -- --ignored >"$OUT/rekey.log" 2>&1 || { cat "$OUT/rekey.log"; FAIL=1; }
 M0=$(accepted)
 key Escape 1.0
-key ctrl+shift+f 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 3.0
+key ctrl+shift+l 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 3.0
 shot m91-after-the-vault-was-re-keyed-elsewhere
 check "M: nothing logged in with the saved password while the key was stale" '[ "$(accepted)" = "$M0" ]'
 $XI type "another long passphrase 42"; key Return 5.0

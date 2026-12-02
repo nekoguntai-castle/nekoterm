@@ -6,7 +6,7 @@
 # Drives `nekoterm ssh fixture` with synthetic keyboard input: unknown-host-key
 # prompt, password prompt (masked), a command, a killed server session
 # ("disconnected, press Enter to reconnect"), reconnect, quick connect with
-# Ctrl+Shift+N, and a clean `exit`. Screenshots land in the output directory and
+# Ctrl+Shift+G, and a clean `exit`. Screenshots land in the output directory and
 # must be looked at by eye; the script itself asserts known_hosts content and the
 # app's exit status. Uses a private ssh_config / known_hosts (env overrides) and
 # no agent, so nothing under the real ~/.ssh is read or written by the fixture
@@ -42,6 +42,7 @@ Host *
   ServerAliveInterval 5
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.
@@ -85,7 +86,7 @@ $XI type 'secret-pw'; $XI key Return; sleep 3
 $XI type 'echo RECONNECTED-$((7*6))'; $XI key Return; sleep 1
 shot 6-reconnected
 # Quick connect to a second host spec.
-$XI key ctrl+shift+n; sleep 0.7
+$XI key ctrl+shift+g; sleep 0.7
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 shot 7-quick-connect
 $XI key Return; sleep 2.5
@@ -97,7 +98,7 @@ $XI key ctrl+shift+w; sleep 1
 # ..." after the host key (already trusted here) and before the password. The typed name logs in; look at
 # 8b-user-name-question and 8c-password-after-user-name.
 UN0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password for tester' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
-$XI key ctrl+shift+n; sleep 0.7
+$XI key ctrl+shift+g; sleep 0.7
 $XI type "127.0.0.1:$PORT_MODERN"; sleep 0.5
 $XI key Return; sleep 2.5
 shot 8b-user-name-question
@@ -112,7 +113,7 @@ $XI type 'exit'; $XI key Return; sleep 1.5
 # unlike NekoTerm's own blue password dialog (2-password-prompt, 13-cancel-prompt).
 sshd_log() { docker exec "$1" sh -c "grep -c 'Accepted keyboard-interactive' /tmp/sshd_2204.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 KBD0=$(sshd_log "$BASTION_CONTAINER"); MP0=$(sshd_log "$MP_CONTAINER")
-$XI key ctrl+shift+n; sleep 0.7; $XI type "kbd"; $XI key Return; sleep 2.5
+$XI key ctrl+shift+g; sleep 0.7; $XI type "kbd"; $XI key Return; sleep 2.5
 sleep 1.5; $XI key y; sleep 2.5
 shot 9-kbd-server-prompt
 $XI type 'secret-pw'; sleep 0.3; shot 9b-kbd-typed-masked; $XI key Return; sleep 3
@@ -122,7 +123,7 @@ check "keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $BAS
 $XI key ctrl+shift+w; sleep 0.8
 $XI key Tab; sleep 0.3; $XI key Return; sleep 0.8   # a live session asks before its tab closes
 # Two rounds (password, then a verification code).
-$XI key ctrl+shift+n; sleep 0.7; $XI type "kbdmulti"; $XI key Return; sleep 2.5
+$XI key ctrl+shift+g; sleep 0.7; $XI type "kbdmulti"; $XI key Return; sleep 2.5
 sleep 1.5; $XI key y; sleep 2.5
 $XI type 'secret-pw'; $XI key Return; sleep 2.5
 shot 11-kbd-second-round
@@ -134,10 +135,10 @@ $XI key ctrl+shift+w; sleep 0.8
 $XI key Tab; sleep 0.3; $XI key Return; sleep 0.8
 # Cancelling a prompt: Esc on NekoTerm's password dialog ends the attempt, sends nothing, and the tab offers a retry.
 PW0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
-$XI key ctrl+shift+n; sleep 0.7; $XI type "fixture"; $XI key Return; sleep 2.5
+$XI key ctrl+shift+g; sleep 0.7; $XI type "fixture"; $XI key Return; sleep 2.5
 shot 13-cancel-prompt
-# While the prompt is up, Ctrl+Shift+N must not open the quick-connect bar and typing goes to the prompt.
-$XI key ctrl+shift+n; sleep 0.5; $XI type 'abc'; sleep 0.4
+# While the prompt is up, Ctrl+Shift+G must not open the quick-connect bar and typing goes to the prompt.
+$XI key ctrl+shift+g; sleep 0.5; $XI type 'abc'; sleep 0.4
 shot 13b-prompt-owns-the-keyboard
 $XI key Escape; sleep 1.5
 shot 14-prompt-cancelled

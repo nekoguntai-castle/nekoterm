@@ -140,6 +140,9 @@ pub struct ShellState {
     /// reports commands, so a prompt with no C after it means the shell waits. Without PSReadLine
     /// the PowerShell snippet never sends C, and its prompts alone are no such evidence.
     command_seen: bool,
+    /// Any mark arrived at least once in this session. Sticky: the records themselves go when
+    /// the screen is reset or their lines leave the history.
+    mark_seen: bool,
 }
 
 fn alt_screen<T>(term: &Term<T>) -> bool {
@@ -283,6 +286,7 @@ impl ShellState {
 
     /// A mark arrived and the emulator has handled everything before it: record it at the cursor.
     pub fn mark<T>(&mut self, term: &Term<T>, kind: MarkKind, exit: Option<i32>) {
+        self.mark_seen = true;
         if kind == MarkKind::OutputStart {
             self.command_seen = true;
         }
@@ -307,6 +311,12 @@ impl ShellState {
             }
         }
         self.marks.event(kind, exit, pos);
+    }
+
+    /// Has the program sent a shell-integration prompt mark (OSC 133) in this session? (For the
+    /// one-time setup hint, `shell_hint`.)
+    pub fn integration_seen(&self) -> bool {
+        self.mark_seen
     }
 
     /// What the prompt marks say about the shell right now, for the close question (`close_ask`):

@@ -36,6 +36,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 rm -rf "$OUT"; mkdir -p "$OUT"
 DATA="$OUT/data"
 export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SSH_CONFIG="$OUT/none" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 # The throwaway profile must never reach the real OS keychain (the secret-service probe can also block a
 # connect for as long as that service does). No session bus: the app falls back to its own vault.

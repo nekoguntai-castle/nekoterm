@@ -1,4 +1,4 @@
-//! The quick-connect bar (Ctrl+Shift+N, the sidebar's "Quick connect" button, the palette).
+//! The quick-connect bar (Ctrl+Shift+G, the sidebar's "Quick connect" button, the palette).
 //!
 //! It is the bar the app always had, extended rather than replaced: one row to type an address
 //! (host, alias, `user@host:port`, `telnet://...`, `serial:...`) and a second row with the

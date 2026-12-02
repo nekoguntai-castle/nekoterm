@@ -328,9 +328,13 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             "Export recording (.cast)...",
         ));
         let (label, key) = if several {
-            ("Close pane", &st.keys.close_pane)
+            ("Close pane", st.keys.close_pane.as_ref())
         } else {
-            ("Close tab", &st.keys.close_tab)
+            // One pane: Close pane closes the tab, so its key (else Close tab's) is the one to show.
+            (
+                "Close tab",
+                st.keys.close_pane.as_ref().or(st.keys.close_tab.as_ref()),
+            )
         };
         let mut c = MenuItem::new("close_pane", label).separator();
         if let Some(k) = key {
@@ -886,9 +890,9 @@ mod tests {
             zoomed,
             keys: PaneKeys {
                 zoom: Some("Ctrl+Shift+Z".into()),
-                close_pane: Some("Ctrl+Shift+X".into()),
-                close_tab: Some("Ctrl+Shift+W".into()),
-                find: Some("Ctrl+Shift+H".into()),
+                close_pane: Some("Ctrl+Shift+W".into()),
+                close_tab: None,
+                find: Some("Ctrl+Shift+F".into()),
                 ..PaneKeys::default()
             },
             ..st(None, None, false)
@@ -928,7 +932,13 @@ mod tests {
         assert_eq!(one.shortcut.as_deref(), Some("Ctrl+Shift+W"));
         let many = entry(&multi(2, false), "close_pane").expect("close");
         assert_eq!(many.label, "Close pane");
-        assert_eq!(many.shortcut.as_deref(), Some("Ctrl+Shift+X"));
+        assert_eq!(many.shortcut.as_deref(), Some("Ctrl+Shift+W"));
+        // Close pane unbound, Close tab bound: the one-pane entry shows Close tab's key.
+        let mut s = multi(1, false);
+        s.keys.close_pane = None;
+        s.keys.close_tab = Some("Ctrl+Alt+W".into());
+        let one = entry(&s, "close_pane").expect("close");
+        assert_eq!(one.shortcut.as_deref(), Some("Ctrl+Alt+W"));
         // Last in the menu, whatever else is there.
         let mut s = multi(2, false);
         s.ssh = true;
