@@ -180,6 +180,7 @@ pub fn backdrop_dismisses(kind: &crate::app::DialogKind) -> bool {
     matches!(
         kind,
         crate::app::DialogKind::Settings(_)
+            | crate::app::DialogKind::SettingsQuickNew
             | crate::app::DialogKind::ShellSetup
             | crate::app::DialogKind::ReportProblem
             | crate::app::DialogKind::Shortcuts
@@ -291,6 +292,7 @@ mod tests {
         assert!(backdrop_dismisses(&DialogKind::Settings(
             SettingsSection::General
         )));
+        assert!(backdrop_dismisses(&DialogKind::SettingsQuickNew));
         assert!(backdrop_dismisses(&DialogKind::About));
         assert!(backdrop_dismisses(&DialogKind::Shortcuts));
         assert!(backdrop_dismisses(&DialogKind::ReportProblem));

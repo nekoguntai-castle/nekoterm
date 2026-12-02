@@ -72,6 +72,7 @@ pub fn open(
                 d.open_quick_new(window, cx);
                 d
             });
+            settings_dismiss = Some(d.clone());
             root.push_modal(d, ModalRole::Settings, prev, window, cx);
         }
         DialogKind::SecretsManager => {
@@ -237,6 +238,8 @@ mod tests {
             true,
             false
         ));
+        assert!(!can_open(&DialogKind::SettingsQuickNew, false, false));
+        assert!(can_open(&DialogKind::SettingsQuickNew, true, false));
         assert!(!can_open(&DialogKind::SecretsManager, false, false));
         assert!(!can_open(&DialogKind::ImportExport, false, false));
         assert!(!can_open(&DialogKind::Sync, false, false));
