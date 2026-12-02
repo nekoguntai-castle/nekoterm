@@ -542,32 +542,55 @@ impl PanelState {
 /// * The first read takes the stored state.
 /// * A read that started before the panel's last write landed (`read_gen <= written_gen`) is
 ///   older than the panel's own state: it changes nothing (it would put an old Show mode back).
-/// * A newer read is a real change (an import, another window): it applies, except that a mode
-///   shown for now (the bookmark list added for a shortcut: `current.mode != saved_mode`) stays
+/// * A newer read is a real change (an import, another window): it applies, except that a mode or
+///   side shown for now (`current.mode != saved_mode` or `current.side != saved_side`) stays
 ///   while the stored choice is the same one.
 ///
-/// `current`: the panel's state and the mode the user chose, None before the first read.
+/// `current`: the panel's state and the mode/side the user chose, None before the first read.
 /// `pending_writes`: number of panel saves currently in flight; while any write is pending,
 /// reloads cannot overwrite the user's in-flight panel choice.
-/// Returns the new state and chosen mode, or None to keep the panel as it is.
+/// Returns the new state and chosen mode/side, or None to keep the panel as it is.
 pub fn on_reload(
-    current: Option<(PanelState, PanelMode)>,
+    current: Option<(PanelState, PanelMode, FilesSide)>,
     stored: PanelState,
     read_gen: u64,
     written_gen: u64,
     pending_writes: u64,
-) -> Option<(PanelState, PanelMode)> {
+) -> Option<(PanelState, PanelMode, FilesSide)> {
     match current {
-        None => Some((stored, stored.mode)),
+        None => Some((stored, stored.mode, stored.side)),
         Some(_) if pending_writes > 0 || read_gen <= written_gen => None,
-        Some((cur, saved)) => {
+        Some((cur, saved_mode, saved_side)) => {
             let mut s = stored;
-            if cur.mode != saved && stored.mode == saved {
+            if cur.mode != saved_mode && stored.mode == saved_mode {
                 s.mode = cur.mode;
             }
-            Some((s, stored.mode))
+            if cur.side != saved_side && stored.side == saved_side {
+                s.side = cur.side;
+            }
+            Some((s, stored.mode, stored.side))
         }
     }
+}
+
+/// Transiently reveal the remote Files view in the left panel without mutating saved preferences.
+///
+/// Returns `(next_panel, prefer_bookmarks, files_reveal_opened_sidebar)`.
+pub fn reveal_dock_files_state(
+    mut panel: PanelState,
+    sidebar_visible: bool,
+    mut files_reveal_opened_sidebar: bool,
+) -> (PanelState, bool, bool) {
+    if !panel.mode.shows_files() {
+        panel.mode = PanelMode::Both;
+    }
+    if !panel.side.shows_remote() {
+        panel.side = FilesSide::Both;
+    }
+    if !sidebar_visible {
+        files_reveal_opened_sidebar = true;
+    }
+    (panel, false, files_reveal_opened_sidebar)
 }
 
 /// Which side the toolbar acts on, after a look at where the keyboard is. A click sets the side
@@ -1108,25 +1131,47 @@ mod tests {
             mode: PanelMode::Both,
             ..PanelState::default()
         };
-        let (first, saved) = on_reload(None, stored, 1, 0, 0).expect("the first read applies");
-        assert_eq!((first.mode, saved), (PanelMode::Both, PanelMode::Both));
+        let (first, saved_mode, saved_side) =
+            on_reload(None, stored, 1, 0, 0).expect("the first read applies");
+        assert_eq!(
+            (first.mode, saved_mode, saved_side),
+            (PanelMode::Both, PanelMode::Both, FilesSide::Remote)
+        );
         let clicked = PanelState {
             mode: PanelMode::Files,
             ..first
         };
         // The click was written when read 5 was the latest started: reads up to 5 are stale.
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 5, 5, 0),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                5,
+                5,
+                0
+            ),
             None
         );
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 3, 5, 0),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                3,
+                5,
+                0
+            ),
             None
         );
         // While a write is in flight (`pending_writes > 0`), even a newer read cannot overwrite
         // the panel's local state before the write commits and latches `written_gen`.
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 6, 0, 1),
+            on_reload(
+                Some((clicked, PanelMode::Files, saved_side)),
+                stored,
+                6,
+                0,
+                1
+            ),
             None
         );
         // A read that started after the write is a real change and applies.
@@ -1134,27 +1179,57 @@ mod tests {
             side: FilesSide::Local,
             ..stored
         };
-        let (s, saved) =
-            on_reload(Some((clicked, PanelMode::Files)), imported, 6, 5, 0).expect("applies");
+        let (s, saved_mode, saved_side) = on_reload(
+            Some((clicked, PanelMode::Files, FilesSide::Remote)),
+            imported,
+            6,
+            5,
+            0,
+        )
+        .expect("applies");
         assert_eq!(
-            (s.mode, s.side, saved),
-            (PanelMode::Both, FilesSide::Local, PanelMode::Both)
+            (s.mode, s.side, saved_mode, saved_side),
+            (
+                PanelMode::Both,
+                FilesSide::Local,
+                PanelMode::Both,
+                FilesSide::Local
+            )
         );
     }
 
     #[test]
-    fn a_mode_shown_for_now_survives_a_reload_of_the_same_choice() {
+    fn a_mode_or_side_shown_for_now_survives_a_reload_of_the_same_choice() {
         let stored = PanelState {
-            mode: PanelMode::Files,
+            mode: PanelMode::Bookmarks,
+            side: FilesSide::Local,
             ..PanelState::default()
         };
-        let now = PanelState {
-            mode: PanelMode::Both,
-            ..stored
-        };
-        let (s, saved) =
-            on_reload(Some((now, PanelMode::Files)), stored, 9, 1, 0).expect("applies");
-        assert_eq!((s.mode, saved), (PanelMode::Both, PanelMode::Files));
+        let (now, prefer_bookmarks, opened_sidebar) = reveal_dock_files_state(stored, false, false);
+        assert_eq!(now.mode, PanelMode::Both);
+        assert_eq!(now.side, FilesSide::Both);
+        assert!(!prefer_bookmarks);
+        assert!(opened_sidebar);
+
+        // Reloading the same stored settings preserves the transient reveal without clobbering
+        // saved mode or saved side.
+        let (reloaded, saved_mode, saved_side) = on_reload(
+            Some((now, PanelMode::Bookmarks, FilesSide::Local)),
+            stored,
+            9,
+            1,
+            0,
+        )
+        .expect("applies");
+        assert_eq!(reloaded.mode, PanelMode::Both);
+        assert_eq!(reloaded.side, FilesSide::Both);
+        assert_eq!(saved_mode, PanelMode::Bookmarks);
+        assert_eq!(saved_side, FilesSide::Local);
+
+        // In a short window, prefer_bookmarks = false ensures Files is shown (not folded to Bar).
+        let mut short = input((800.0, 360.0), now.mode, now.side);
+        short.prefer_bookmarks = prefer_bookmarks;
+        assert!(plan(&short).files.is_shown());
     }
 
     /// Review finding: the panel set the acting side from wherever the keyboard was on every

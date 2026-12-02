@@ -44,9 +44,16 @@ pub fn dialog_title(host_label: &str) -> String {
     format!("Upload to {host}?")
 }
 
-/// Pure hint explaining where the pre-filled Remote folder came from, plus whether it should be
-/// highlighted as an untrusted warning.
-pub fn source_hint(source: DropDirSource) -> (&'static str, bool) {
+/// Pure hint explaining where the Remote folder came from, plus whether it should be highlighted
+/// as an untrusted warning. Once the user edits the field, the warning updates to reflect a
+/// user-entered path.
+pub fn source_hint(source: DropDirSource, edited: bool) -> (&'static str, bool) {
+    if edited {
+        return (
+            "User-entered path (leave empty or '~' to use SFTP home).",
+            false,
+        );
+    }
     match source {
         DropDirSource::ReportedCwd => (
             "Reported by remote shell (untrusted \u{2014} verify before uploading).",
@@ -82,6 +89,7 @@ pub enum DropUploadAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DropUploadState {
     pub dir_input: String,
+    pub edited: bool,
     pub error: Option<&'static str>,
     pub answered: bool,
 }
@@ -90,13 +98,18 @@ impl DropUploadState {
     pub fn new(initial: &DropTargetDir) -> Self {
         Self {
             dir_input: initial.path.clone(),
+            edited: false,
             error: None,
             answered: false,
         }
     }
 
     pub fn set_input(&mut self, text: impl Into<String>) {
-        self.dir_input = text.into();
+        let next = text.into();
+        if next != self.dir_input {
+            self.edited = true;
+            self.dir_input = next;
+        }
         self.error = None;
     }
 
@@ -215,7 +228,7 @@ impl Render for DropUploadDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
-        let (hint_text, is_warning) = source_hint(self.spec.initial_dir.source);
+        let (hint_text, is_warning) = source_hint(self.spec.initial_dir.source, self.state.edited);
         let hint_color = if is_warning { p.warn } else { p.text_dim };
         let summary_line = files_summary_line(&self.spec.summary, self.spec.folder_count);
 
@@ -333,15 +346,19 @@ mod tests {
     }
 
     #[test]
-    fn source_hint_marks_reported_cwd_as_untrusted_warning() {
-        let (msg, warn) = source_hint(DropDirSource::ReportedCwd);
+    fn source_hint_marks_reported_cwd_as_untrusted_warning_until_edited() {
+        let (msg, warn) = source_hint(DropDirSource::ReportedCwd, false);
         assert!(warn);
         assert!(msg.to_lowercase().contains("untrusted"));
 
-        let (_, warn_files) = source_hint(DropDirSource::FilesPaneCwd);
+        let (edited_msg, edited_warn) = source_hint(DropDirSource::ReportedCwd, true);
+        assert!(!edited_warn);
+        assert!(!edited_msg.to_lowercase().contains("untrusted"));
+
+        let (_, warn_files) = source_hint(DropDirSource::FilesPaneCwd, false);
         assert!(!warn_files);
 
-        let (_, warn_home) = source_hint(DropDirSource::RemoteHome);
+        let (_, warn_home) = source_hint(DropDirSource::RemoteHome, false);
         assert!(!warn_home);
     }
 
@@ -362,9 +379,15 @@ mod tests {
             source: DropDirSource::ReportedCwd,
         };
         let mut st = DropUploadState::new(&initial);
+        assert!(!st.edited);
+
+        // Setting the exact same value does not mark the field edited.
+        st.set_input("/var/tmp");
+        assert!(!st.edited);
 
         // Relative path is rejected with inline error and stays open for correction.
         st.set_input("relative/dir");
+        assert!(st.edited);
         assert_eq!(st.try_upload(), None);
         assert!(st.error.is_some());
         assert!(!st.answered);

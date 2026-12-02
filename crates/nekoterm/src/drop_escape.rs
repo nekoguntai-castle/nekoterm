@@ -4,10 +4,12 @@
 //!
 //! # Security invariants
 //! - Dropped filenames never emit NUL (`\0`) or raw CR/LF bytes into a terminal: POSIX/WSL encode
-//!   control characters via ANSI-C `$'...'` quoting without literal newlines; PowerShell and Cmd
-//!   refuse control characters (`None`).
-//! - Untrusted remote CWD reports (OSC 7 / 9;9) are strictly validated and only ever used as an
-//!   editable, user-confirmed suggestion in the SSH upload dialog, never acted upon silently.
+//!   control characters via ANSI-C `$'...'` quoting without literal newlines; PowerShell refuses
+//!   control characters (`None`), and Cmd refuses control characters as well as `"`, `%`, and `!`
+//!   so `cmd.exe` cannot expand environment variables or break out of quotes.
+//! - Untrusted remote CWD reports (OSC 7 / 9;9) are strictly validated (rejecting `..` segments
+//!   and control/invisible/bidi characters) and only ever used as an editable, user-confirmed
+//!   suggestion in the SSH upload dialog, never acted upon silently.
 
 use crate::ui::display::display_text;
 use nekoterm_core::shell::ShellKind;
@@ -15,6 +17,9 @@ use std::path::{Path, PathBuf};
 
 /// Maximum byte length accepted for a remote directory path.
 pub const MAX_REMOTE_DIR_BYTES: usize = 4096;
+
+/// Maximum number of queued terminal-drop upload batches kept per host/view while connecting.
+pub const MAX_PENDING_DROP_UPLOADS: usize = 16;
 
 /// Where the pre-filled remote directory in the SSH upload confirmation dialog came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,11 +119,11 @@ fn escape_posix(s: &str) -> Option<String> {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                '\x1b' => out.push_str("\\e"),
+                '\x1b' => out.push_str("\\033"),
                 c if c.is_control() => {
                     let code = c as u32;
                     if code <= 0x7f {
-                        out.push_str(&format!("\\x{code:02x}"));
+                        out.push_str(&format!("\\{code:03o}"));
                     } else {
                         out.push_str(&format!("\\u{code:04x}"));
                     }
@@ -168,42 +173,42 @@ fn escape_powershell(s: &str) -> Option<String> {
 }
 
 fn escape_cmd(s: &str) -> Option<String> {
-    if s.is_empty() || s.contains('\0') || s.chars().any(char::is_control) {
+    // Fail closed on NUL, control characters, quotes, and cmd.exe variable-expansion sigils
+    // (`%VAR%` and delayed-expansion `!VAR!`), which cmd.exe expands even inside double quotes.
+    if s.is_empty()
+        || s.contains('\0')
+        || s.chars().any(char::is_control)
+        || s.contains(['"', '%', '!'])
+    {
         return None;
     }
     let needs_quote = s.bytes().any(|b| {
         b.is_ascii_whitespace()
             || matches!(
                 b,
-                b'&' | b'|'
-                    | b'<'
-                    | b'>'
-                    | b'^'
-                    | b'('
-                    | b')'
-                    | b'%'
-                    | b'!'
-                    | b';'
-                    | b'"'
-                    | b','
-                    | b'='
-                    | b'\''
+                b'&' | b'|' | b'<' | b'>' | b'^' | b'(' | b')' | b';' | b',' | b'=' | b'\''
             )
     });
     if !needs_quote {
         return Some(s.to_string());
     }
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        if c == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(c);
+    if s.ends_with('\\') {
+        let trimmed = s.trim_end_matches('\\');
+        if !trimmed.trim().is_empty() && !trimmed.ends_with(':') {
+            return Some(format!("\"{trimmed}\""));
         }
+        // Preserve degenerate trailing backslashes without letting `\"` escape the closing quote.
+        let trailing = s.len() - trimmed.len();
+        let mut out = String::with_capacity(s.len() + trailing + 2);
+        out.push('"');
+        out.push_str(s);
+        for _ in 0..trailing {
+            out.push('\\');
+        }
+        out.push('"');
+        return Some(out);
     }
-    out.push('"');
-    Some(out)
+    Some(format!("\"{s}\""))
 }
 
 /// Convert a Windows path (drive letter `C:\...`, extended `\\?\C:\...`, or WSL UNC
@@ -268,7 +273,8 @@ fn normalize_remote_abs_dir(raw: &str) -> Option<String> {
         || raw.len() > MAX_REMOTE_DIR_BYTES
         || !raw.starts_with('/')
         || raw.contains('\0')
-        || raw.chars().any(char::is_control)
+        || raw.chars().any(crate::quick_review::is_invisible)
+        || raw.split('/').any(|s| s == "..")
     {
         return None;
     }
@@ -311,22 +317,26 @@ pub fn resolve_drop_remote_dir(
 /// Returns:
 /// - `Ok(None)` when empty or `"~"` (upload into the remote SFTP home folder),
 /// - `Ok(Some(normalized))` for a valid absolute remote path,
-/// - `Err(reason)` if the path is relative, too long, or contains control / NUL characters.
+/// - `Err(reason)` if the path is relative, too long, contains `..` segments, or contains control
+///   / NUL / invisible / bidi characters.
 pub fn validate_upload_target_dir(raw: &str) -> Result<Option<String>, &'static str> {
+    if raw.contains('\0') || raw.chars().any(crate::quick_review::is_invisible) {
+        return Err("Remote folder path cannot contain control or invisible characters.");
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "~" {
         return Ok(None);
     }
-    if raw.len() > MAX_REMOTE_DIR_BYTES {
+    if trimmed.len() > MAX_REMOTE_DIR_BYTES {
         return Err("Remote folder path is too long (maximum 4096 bytes).");
     }
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
-        return Err("Remote folder path cannot contain control characters.");
-    }
-    if !raw.starts_with('/') {
+    if !trimmed.starts_with('/') {
         return Err("Remote folder must start with '/' (or leave empty for remote home).");
     }
-    let norm = raw.trim_end_matches('/');
+    if trimmed.split('/').any(|s| s == "..") {
+        return Err("Remote folder path cannot contain '..' segments.");
+    }
+    let norm = trimmed.trim_end_matches('/');
     Ok(Some(if norm.is_empty() {
         "/".to_string()
     } else {
@@ -419,13 +429,22 @@ mod tests {
             escape_path_for_shell(Path::new("/tmp/$HOME/$(id);rm"), ShellKind::Posix),
             Some("'/tmp/$HOME/$(id);rm'".into())
         );
-        // Newlines, CR and ESC are encoded with ANSI-C $'...' without literal control chars.
+        // Newlines, CR and ESC are encoded with ANSI-C $'...' without literal control chars,
+        // using 3-digit octal so following hex digits are never greedily consumed.
         let nl = escape_path_for_shell(Path::new("/tmp/a\nb\rc\x1bd'e\\f"), ShellKind::Posix)
             .expect("posix ansi-c");
-        assert_eq!(nl, r"$'/tmp/a\nb\rc\ed\'e\\f'");
+        assert_eq!(nl, r"$'/tmp/a\nb\rc\033d\'e\\f'");
         assert!(!nl.contains('\n'));
         assert!(!nl.contains('\r'));
         assert!(!nl.contains('\x1b'));
+        assert_eq!(
+            escape_path_for_shell(Path::new("/tmp/a\x01bc"), ShellKind::Posix),
+            Some(r"$'/tmp/a\001bc'".into())
+        );
+        assert_eq!(
+            escape_path_for_shell(Path::new("/tmp/a\x1bbc"), ShellKind::Posix),
+            Some(r"$'/tmp/a\033bc'".into())
+        );
         // NUL and empty are rejected.
         assert_eq!(
             escape_path_for_shell(Path::new("a\0b"), ShellKind::Posix),
@@ -458,22 +477,45 @@ mod tests {
     }
 
     #[test]
-    fn cmd_escaping_quotes_spaces_and_metachars_and_rejects_controls() {
+    fn cmd_escaping_quotes_spaces_and_metachars_and_fails_closed_on_expansion_or_quotes() {
         assert_eq!(
             escape_path_for_shell(Path::new(r"C:\Users\dev\file.txt"), ShellKind::Cmd),
             Some(r"C:\Users\dev\file.txt".into())
+        );
+        // Bare drive root has no spaces or metachars and stays unquoted.
+        assert_eq!(
+            escape_path_for_shell(Path::new(r"C:\"), ShellKind::Cmd),
+            Some(r"C:\".into())
         );
         assert_eq!(
             escape_path_for_shell(Path::new(r"C:\My Folder\file.txt"), ShellKind::Cmd),
             Some(r#""C:\My Folder\file.txt""#.into())
         );
+        // Trailing backslash on a quoted non-root path is stripped so `\"` never escapes `"`.
         assert_eq!(
-            escape_path_for_shell(Path::new(r"C:\a&b|c<d>e^f(g)%h!i;j"), ShellKind::Cmd),
-            Some(r#""C:\a&b|c<d>e^f(g)%h!i;j""#.into())
+            escape_path_for_shell(Path::new(r"C:\My Folder\"), ShellKind::Cmd),
+            Some(r#""C:\My Folder""#.into())
+        );
+        assert_eq!(
+            escape_path_for_shell(Path::new(r"C:\a&b|c<d>e^f(g);h,i=j'k"), ShellKind::Cmd),
+            Some(r#""C:\a&b|c<d>e^f(g);h,i=j'k""#.into())
+        );
+        // Fail closed on `%`, `!`, and `"` so cmd.exe can never expand variables or break quotes.
+        assert_eq!(
+            escape_path_for_shell(Path::new(r"%TEMP%"), ShellKind::Cmd),
+            None
+        );
+        assert_eq!(
+            escape_path_for_shell(Path::new(r"%CMDCMDLINE%&calc"), ShellKind::Cmd),
+            None
+        );
+        assert_eq!(
+            escape_path_for_shell(Path::new(r"!PATH!"), ShellKind::Cmd),
+            None
         );
         assert_eq!(
             escape_path_for_shell(Path::new(r#"C:\a"b&calc"#), ShellKind::Cmd),
-            Some(r#""C:\a""b&calc""#.into())
+            None
         );
         assert_eq!(
             escape_path_for_shell(Path::new("a\nb"), ShellKind::Cmd),
@@ -606,6 +648,49 @@ mod tests {
                 source: DropDirSource::RemoteHome,
             }
         );
+        // Leading space, `..` traversal, and bidi/invisible chars are rejected -> fallback.
+        assert_eq!(
+            resolve_drop_remote_dir(Some(" /tmp/a "), Some("/srv/files")),
+            DropTargetDir {
+                path: "/srv/files".into(),
+                source: DropDirSource::FilesPaneCwd,
+            }
+        );
+        assert_eq!(
+            resolve_drop_remote_dir(Some("/tmp/a   "), None),
+            DropTargetDir {
+                path: "/tmp/a   ".into(),
+                source: DropDirSource::ReportedCwd,
+            }
+        );
+        assert_eq!(
+            resolve_drop_remote_dir(Some("/home/u/../../etc"), Some("/srv/files")),
+            DropTargetDir {
+                path: "/srv/files".into(),
+                source: DropDirSource::FilesPaneCwd,
+            }
+        );
+        assert_eq!(
+            resolve_drop_remote_dir(Some("/tmp/safe\u{202E}evil"), Some("/srv/files")),
+            DropTargetDir {
+                path: "/srv/files".into(),
+                source: DropDirSource::FilesPaneCwd,
+            }
+        );
+        assert_eq!(
+            resolve_drop_remote_dir(None, Some("/home/u/../../etc")),
+            DropTargetDir {
+                path: String::new(),
+                source: DropDirSource::RemoteHome,
+            }
+        );
+        assert_eq!(
+            resolve_drop_remote_dir(None, Some("/tmp/safe\u{202E}evil")),
+            DropTargetDir {
+                path: String::new(),
+                source: DropDirSource::RemoteHome,
+            }
+        );
         // Fallback to RemoteHome when both are missing or invalid.
         assert_eq!(
             resolve_drop_remote_dir(None, None),
@@ -626,7 +711,17 @@ mod tests {
             validate_upload_target_dir("/var/www/html/"),
             Ok(Some("/var/www/html".into()))
         );
+        assert_eq!(
+            validate_upload_target_dir(" /tmp/a "),
+            Ok(Some("/tmp/a".into()))
+        );
+        assert_eq!(
+            validate_upload_target_dir("/tmp/a   "),
+            Ok(Some("/tmp/a".into()))
+        );
         assert!(validate_upload_target_dir("relative/dir").is_err());
+        assert!(validate_upload_target_dir("/home/u/../../etc").is_err());
+        assert!(validate_upload_target_dir("/tmp/safe\u{202E}evil").is_err());
         assert!(validate_upload_target_dir("/bad\0path").is_err());
         assert!(validate_upload_target_dir("/bad\npath").is_err());
         let too_long = format!("/{}", "a".repeat(MAX_REMOTE_DIR_BYTES));
