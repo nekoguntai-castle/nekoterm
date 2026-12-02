@@ -215,7 +215,7 @@ palette "stop broadcast typing"
 # --- 6. a pane at an SSH password prompt: excluded. The prompt is made last (the server drops the
 # logged-in "Typed" pane's connection and Enter reconnects: it asks for the password again) and is
 # answered quickly: the server drops a login that waits 30 s.
-key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 palette "right with a local shell" 1.5
 ident 5

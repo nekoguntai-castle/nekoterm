@@ -1761,6 +1761,14 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.shell_integration_hint_shown",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        None,
+        "Shell integration hint shown",
+        "The one-time hint that points at the shell integration setup was shown. Absent means not yet",
+    ),
+    row(
         "ui.trusted_x11_hosts",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),

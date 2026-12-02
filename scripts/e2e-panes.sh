@@ -222,7 +222,7 @@ check "...and the keyboard is in pane 2 (hits $(hitsof 2))" '[ "$(hitsof 2)" = 2
 # --- 6. close the middle pane (pane 2, the top right one): with a job running it asks, and the
 # question starts on Close, so Enter confirms
 run "sleep 600 &" 0.5
-key ctrl+shift+x 1.0
+key ctrl+shift+w 1.0
 shot p10-close-pane-asks
 key Return 1.2
 shot p11-pane-closed
@@ -249,7 +249,7 @@ key ctrl+shift+t 1.5
 ident 6
 shot p14-second-tab
 key ctrl+shift+Tab 0.8
-key ctrl+shift+w 1.0
+key ctrl+shift+p 0.8; $XI type "close tab"; sleep 0.4; key Return 1.0   # Close tab has no default key (Ctrl+Shift+W closes the pane)
 shot p15-close-tab-asks
 key Return 1.5
 shot p16-tab-closed
@@ -288,7 +288,7 @@ check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 
 # --- 9b. a quick-connect pane: a plain split shares the address connection; a Private pane's
 # plain split is a local shell (and a toast says why: look at the shot)
-key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+key ctrl+shift+g 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 key Return 2.5; $XI type "$PASSWORD"; key Return 4.0
 shot p22c-quick-pane
 QC=$(connections)
@@ -297,7 +297,7 @@ key ctrl+shift+s 3.0
 shot p22d-quick-split-is-the-same-address
 run "echo QUICKSPLIT-\$((6*7)) > /tmp/e2e-quicksplit" 1.5
 check "a plain split of a quick-connect pane shared the connection to the same address ($QC == $(connections), $QA == $(accepted))" '[ "$(connections)" = "$QC" ] && [ "$(accepted)" = "$QA" ] && docker exec "$BASTION_CONTAINER" grep -q "QUICKSPLIT-42" /tmp/e2e-quicksplit'
-key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+key ctrl+shift+g 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
 $XI click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)); sleep 0.4      # the "Private (save nothing)" box
 shot p22e-private-checked
 $XI click $((WX+949)) $((WY+87)); sleep 2.5      # Connect (the click on the box moved the keyboard off the field: Enter would not do)
@@ -309,7 +309,7 @@ run "echo PRIVLOCAL > \"\$O/privlocal\"" 1.0
 check "a plain split of a Private pane opened a local shell, not a connection ($PC -> $(connections))" '[ -s "$OUT/privlocal" ] && [ "$(connections)" = "$PC" ]'
 
 # --- 10. a prompt that arrives in a pane hidden by a zoom: the zoom must not hide it
-key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
+key ctrl+shift+l 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
 $XI type "$PASSWORD"; key Return 4.0
 run "echo TYPED-\$((6*7))" 1.0
 palette "down with a local shell" 1.5      # a local shell below, active (a plain split of an SSH pane is SSH)

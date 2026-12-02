@@ -5940,7 +5940,7 @@ mod tests {
         };
         assert_eq!(
             km.validate(&Action::NewTab, &c.to_string_canonical()),
-            Err(BindError::Conflict(Action::CloseTab))
+            Err(BindError::Conflict(Action::ClosePane))
         );
         let Capture::Chord(c) = chord_from_keystroke("c", true, false, false, false) else {
             panic!("chord")
