@@ -47,7 +47,7 @@ start_app
 shot a00-start
 
 # --- A: quick connect, typed login
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "telnet://127.0.0.1:$TELNET_PORT"; sleep 0.3
 key Return 2.0
 shot a01-quick-telnet-connected
@@ -150,7 +150,7 @@ wait_for "$OUT/plain.out" READY 10 || { echo "plain server did not start"; exit 
 PP=$(cat "$OUT/plain/port"); PRX="$OUT/plain/rx.log"
 rm -f "$LOGS"/telnet_*127.0.0.1*.log
 start_app
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "telnet://127.0.0.1:$PP"; sleep 0.3
 key Return 2.0
 shot g17-plain-connected

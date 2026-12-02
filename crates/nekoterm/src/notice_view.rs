@@ -267,7 +267,7 @@ impl Render for NoticeView {
                     );
                 }
                 col = col.child(div().text_color(hsla(p.text_dim)).child(
-                    "Close this tab with Ctrl+Shift+X when you are done. It is not shown again.",
+                    "Close this tab with Ctrl+Shift+W when you are done. It is not shown again.",
                 ));
             }
             NoticeKind::Reconnect(r) => {
@@ -296,7 +296,7 @@ impl Render for NoticeView {
                         .child(
                             div()
                                 .text_color(hsla(p.text_dim))
-                                .child("or press Enter. Ctrl+Shift+X closes this tab."),
+                                .child("or press Enter. Ctrl+Shift+W closes this tab."),
                         ),
                 );
             }

@@ -44,6 +44,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 NEWMASTER="another long passphrase 42"
@@ -104,11 +105,11 @@ key Escape 0.8
 shot 15-settings-closed
 
 # --- 3. quick connect: history suggestions and "Save as bookmark"
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; key Return 2.0
 shot 16-quick-connect-started
 key ctrl+shift+w 1.0
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 shot 17-quick-connect-suggestions
 $XI type "tes"; sleep 0.5
 shot 18-suggestions-filtered
@@ -129,7 +130,7 @@ sshd_logins() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted passwo
 PRIV_TEXT="tester@localhost:$PORT_MODERN"
 KH0=$(md5sum "$OUT/known_hosts" 2>/dev/null | cut -d' ' -f1)
 L0=$(sshd_logins)
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "$PRIV_TEXT"; sleep 0.3
 key shift+Tab 0.2; key shift+Tab 0.3
 key space 0.4
@@ -148,7 +149,7 @@ check "3: known_hosts is byte for byte what it was (the key was trusted for the 
 # "Close this tab?" first, and that question would take the keys meant for the next quick connect.)
 $XI type "exit"; key Return 1.2
 # The same address without Private is recorded (and so listed under Recent in the sidebar).
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "$PRIV_TEXT"; key Return 2.5
 shot 21e-recent-connections-listed
 check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
@@ -187,7 +188,7 @@ stop_app
 
 # --- 5. a startup port forward that cannot bind is reported inside the tab
 start_app
-key ctrl+shift+f 0.5; $XI type "Forward"; sleep 0.6; key Down 0.4; key Return 1.5
+key ctrl+shift+l 0.5; $XI type "Forward"; sleep 0.6; key Down 0.4; key Return 1.5
 shot 32-forward-bookmark-unlock
 $XI type "$NEWMASTER"; key Return 0.4; until_ok '[ "$(connections)" -ge 1 ]' 12; sleep 1.4
 shot 33-forward-host-key
@@ -228,7 +229,7 @@ NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWO
   cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 P0=$(accepted)
 start_app
-key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4
+key ctrl+shift+l 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4
 key shift+F10 0.8; key Down 0.3; key Down 0.3; key Return 1.8
 shot 43-editor-of-an-alias-bookmark-from-ssh-config
 key Escape 1.2

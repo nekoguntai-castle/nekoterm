@@ -35,6 +35,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -81,7 +82,7 @@ PY
 # password was decrypted into the attempt before the lock; answering afterwards must not use it.
 reseed; rm -f "$OUT/known_hosts"
 start_app
-key ctrl+shift+f 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 2.5
+key ctrl+shift+l 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 2.5
 $XI type "$MASTER"; key Return 4.0
 shot e20-host-key-prompt-saved-password-decrypted
 EA0=$(accepted)
@@ -105,7 +106,7 @@ key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
 $XI type "$MASTER"; key Return 5.0
 key Escape 1.0
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot f30-offer-bar
 python3 -I - "$DATA/nekoterm.db" <<'PY'
@@ -136,7 +137,7 @@ stop_app
 reseed
 # Host key is already in $OUT/known_hosts from scenario E, so Typed goes straight to the password prompt.
 NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot g40-offer-with-the-vault-locked
 $XI click $((WX+850)) $((WY+612)); sleep 2.0
@@ -152,7 +153,7 @@ stop_app
 # --- H: cancelling that unlock leaves the offer in place (and the countdown, when it runs out, removes it).
 reseed
 NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 $XI click $((WX+850)) $((WY+612)); sleep 2.0
 key Escape 1.5
@@ -170,7 +171,7 @@ key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
 $XI type "$MASTER"; key Return 5.0
 key Escape 1.0
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
+key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot i60-offer-bar-vault-unlocked
 python3 -I - "$DATA/nekoterm.db" <<'PY' &

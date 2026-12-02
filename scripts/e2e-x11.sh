@@ -47,6 +47,7 @@ Host *
   ForwardX11Trusted yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK XAUTHORITY
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -92,7 +93,7 @@ start_app() {
 }
 stop_app() { kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "$POKER" 2>/dev/null; sleep 0.15; }
 # Open a bookmark from the sidebar by name.
-pick() { key ctrl+shift+f 0.4; $XI type "$1"; sleep 0.6; key Down 0.4; key Return "${2:-3.0}"; }
+pick() { key ctrl+shift+l 0.4; $XI type "$1"; sleep 0.6; key Down 0.4; key Return "${2:-3.0}"; }
 # In the remote shell: write the X facts of this session to /tmp/<tag>.* on the remote side.
 facts() {
   run "xdpyinfo >/tmp/$1.info 2>/dev/null; echo \$? >/tmp/$1.rc; grep -c XTEST /tmp/$1.info >/tmp/$1.xtest; echo \${DISPLAY:-none} >/tmp/$1.disp" 3.0

@@ -112,7 +112,7 @@ NekoTerm keeps one setting row, `last_run_version` (machine-local, no control in
 - It is the same, or newer (a downgrade): nothing opens.
 - A stored value that does not parse counts as missing. A development build whose version does not parse never opens the tab. A temporary profile and a store that did not open neither read nor write it.
 
-The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+X (Close pane) or Ctrl+Shift+W (Close tab).
+The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+W.
 
 ### Reopened tabs (only after an update installed from inside the app)
 
