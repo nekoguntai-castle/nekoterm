@@ -8,7 +8,7 @@ use nekoterm_store::Theme;
 use nekoterm_store::profiles::{Profile, Values, resolve};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::theme::DEFAULT_DARK_ID;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 72.0;
@@ -110,31 +110,31 @@ pub fn pick_profile<'a>(
 
 /// Compiled trigger matcher for `s`, cached by raw `ui.triggers` JSON so repeated
 /// `term_settings()` calls reuse the same `Arc<TriggerMatcher>` pointer when rules haven't changed.
+///
+/// The cache is per thread: the app calls this on the UI thread only, and a process-wide single
+/// entry let parallel unit tests with other triggers evict it between two calls of one test
+/// (`term_settings_reuses_trigger_matcher_arc_when_triggers_unchanged` failed now and then).
 pub fn compiled_triggers(s: &AppSettings) -> Arc<nekoterm_store::triggers::TriggerMatcher> {
-    static CACHE: OnceLock<
-        Mutex<(
-            Option<serde_json::Value>,
-            Arc<nekoterm_store::triggers::TriggerMatcher>,
-        )>,
-    > = OnceLock::new();
-    let raw = s.extra.get(crate::app::ui_keys::TRIGGERS);
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new((
-            None,
-            Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
-        ))
-    });
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.0.as_ref() == raw {
-        return guard.1.clone();
+    type Entry = (
+        Option<serde_json::Value>,
+        Arc<nekoterm_store::triggers::TriggerMatcher>,
+    );
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<Entry>> = const { std::cell::RefCell::new(None) };
     }
-    let rules = nekoterm_store::triggers::load_rules(raw);
-    let compiled = Arc::new(nekoterm_store::triggers::TriggerMatcher::compile(&rules));
-    guard.0 = raw.cloned();
-    guard.1 = compiled.clone();
-    compiled
+    let raw = s.extra.get(crate::app::ui_keys::TRIGGERS);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((key, matcher)) = cache.as_ref()
+            && key.as_ref() == raw
+        {
+            return matcher.clone();
+        }
+        let rules = nekoterm_store::triggers::load_rules(raw);
+        let compiled = Arc::new(nekoterm_store::triggers::TriggerMatcher::compile(&rules));
+        *cache = Some((raw.cloned(), compiled.clone()));
+        compiled
+    })
 }
 
 /// Live terminal settings for one tab: the app settings with the tab's profile and the bookmark's
@@ -460,6 +460,38 @@ mod tests {
     fn a_tab_with_its_own_theme_is_told_apart_from_the_saved_one() {
         assert_eq!(tab_theme_override("a", "a"), None);
         assert_eq!(tab_theme_override("a", "b").as_deref(), Some("b"));
+    }
+
+    /// Another thread with other triggers (a parallel test) must not evict this thread's matcher:
+    /// with one process-wide entry the reuse test above failed now and then in CI.
+    #[test]
+    fn another_thread_with_other_triggers_does_not_evict_the_cached_matcher() {
+        let with = |pattern: &str| {
+            let mut s = AppSettings::default();
+            s.extra.insert(
+                crate::app::ui_keys::TRIGGERS.into(),
+                serde_json::json!([{
+                    "id": "t-1",
+                    "name": "T",
+                    "enabled": true,
+                    "pattern": pattern,
+                    "is_regex": false,
+                    "case_sensitive": true,
+                    "notify": true,
+                    "bell": false
+                }]),
+            );
+            s
+        };
+        let a = with("ALPHA");
+        let first = compiled_triggers(&a);
+        let b = with("BETA");
+        std::thread::spawn(move || {
+            compiled_triggers(&b);
+        })
+        .join()
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &compiled_triggers(&a)));
     }
 
     #[test]
