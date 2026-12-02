@@ -2701,7 +2701,18 @@ impl SshView {
         host_key_for(&self.start, self.edited)
     }
 
-    fn current_pin_host_key(&self) -> Option<String> {
+    pub(crate) fn files_destination(&self) -> Option<Destination> {
+        self.files
+            .as_ref()
+            .map(|(d, _)| d.clone())
+            .or_else(|| self.files_mode.then(|| self.current_target()))
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.start.private
+    }
+
+    pub(crate) fn current_pin_host_key(&self) -> Option<String> {
         if self.start.private {
             None
         } else {
@@ -2881,7 +2892,10 @@ impl SshView {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
-            old_term.update(cx, |v, _| v.drop_gpu_images(window));
+            old_term.update(cx, |v, cx| {
+                let _ = v.cancel_inband_for_close(cx);
+                v.drop_gpu_images(window);
+            });
         }
         self.term = None;
         self._term_sub = None;
@@ -3540,11 +3554,19 @@ impl SshView {
         );
         let carry = self.kept.take();
         let view = cx.new(|cx| {
-            let mut v = TerminalView::from_connected_with(
+            let mut tv = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
             );
-            v.set_drop_target(DropTargetKind::SshRemote);
-            v
+            let private = self.start.private;
+            let host_key = if private {
+                String::new()
+            } else {
+                self.current_pin_host_key().unwrap_or_default()
+            };
+            let host_label = self.start.label.clone();
+            tv.set_inband_ledger_context(private, host_key, host_label);
+            tv.set_drop_target(DropTargetKind::SshRemote);
+            tv
         });
         self._term_sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
@@ -3573,6 +3595,7 @@ impl SshView {
                 body: body.clone(),
             }),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             ViewEvent::ExternalDrop(paths) => {
                 if matches!(this.state, State::Running) && !this.files_mode && this.prompt.is_none()
                 {

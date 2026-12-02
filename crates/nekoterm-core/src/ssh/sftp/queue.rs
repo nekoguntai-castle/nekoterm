@@ -41,7 +41,7 @@
 use super::client::SftpClient;
 use super::engine::{TransferHooks, TransferResult, run_transfer_with};
 use super::error::SftpError;
-use super::partial::TempFiles;
+use super::partial::{ResumeCheckpoint, TempFiles};
 use super::path::RemotePath;
 use super::progress::ProgressSnapshot;
 use super::transfer::{
@@ -1232,6 +1232,14 @@ impl TransferQueue {
             .entries
             .get(&id)
             .and_then(|e| e.result.clone())
+    }
+
+    /// Active partial-file checkpoint for `id` (partial filename, contiguous acknowledged bytes,
+    /// and optional local file identity), for persisting cross-restart resume state. Returns `None`
+    /// once the transfer has published or cleaned up its partial file.
+    pub fn checkpoint(&self, id: TransferId) -> Option<ResumeCheckpoint> {
+        let temps = lock(&self.sh.inner).entries.get(&id)?.temps.clone();
+        temps.checkpoint()
     }
 
     /// Wait for the terminal state. `None` for an unknown id.

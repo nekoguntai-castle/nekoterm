@@ -27,6 +27,9 @@ pub struct Services {
     secret_generation: Arc<AtomicU64>,
     /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
     trust_key: Arc<crate::binding_trust::TrustKey>,
+    /// Durable per-profile SFTP resume key (`profile_meta['sftp_resume_key']`), `None` for
+    /// temporary/ephemeral profiles.
+    sftp_resume_key: Option<[u8; 16]>,
     /// Shared pool of live SSH connections for multiplexing split panes and SFTP views.
     ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
 }
@@ -59,6 +62,7 @@ impl Services {
             secret: Arc::new(Mutex::new(None)),
             secret_generation: Arc::new(AtomicU64::new(0)),
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+            sftp_resume_key: None,
             ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
         }
     }
@@ -67,6 +71,17 @@ impl Services {
     pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
         self.trust_key = key;
         self
+    }
+
+    /// Attach the durable per-profile SFTP resume key loaded off-thread at startup.
+    pub fn with_sftp_resume_key(mut self, key: Option<[u8; 16]>) -> Services {
+        self.sftp_resume_key = key;
+        self
+    }
+
+    /// Durable per-profile SFTP resume key (`None` in temporary profiles or before load).
+    pub fn sftp_resume_key(&self) -> Option<[u8; 16]> {
+        self.sftp_resume_key
     }
 
     /// Shared SSH connection pool across windows/tabs in this profile.
@@ -400,6 +415,8 @@ pub enum DialogKind {
     Containers,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
+    /// Unified transfer ledger and live SFTP + in-band transfer manager.
+    Transfers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

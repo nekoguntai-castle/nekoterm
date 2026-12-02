@@ -291,6 +291,8 @@ pub enum Action {
     InbandSendFile,
     /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
     InbandReceiveFile,
+    /// Open or close the unified Transfers view (SFTP + in-band transfer ledger).
+    ToggleTransfers,
 }
 
 /// What an argument may hold.
@@ -1066,6 +1068,7 @@ pub const KINDS: &[KindInfo] = &[
         "Receive file (XMODEM / YMODEM)\u{2026}",
         &[],
     ),
+    plain("toggle_transfers", "Transfers", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1483,6 +1486,7 @@ impl Action {
             Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
             Action::InbandSendFile => ("inband_send_file", vec![]),
             Action::InbandReceiveFile => ("inband_receive_file", vec![]),
+            Action::ToggleTransfers => ("toggle_transfers", vec![]),
         }
     }
 
@@ -1913,6 +1917,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "manage_mcp_servers" => Action::ManageMcpServers,
         "inband_send_file" => Action::InbandSendFile,
         "inband_receive_file" => Action::InbandReceiveFile,
+        "toggle_transfers" => Action::ToggleTransfers,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -4080,9 +4085,10 @@ mod tests {
                 Action::ManageMcpServers => 79,
                 Action::InbandSendFile => 80,
                 Action::InbandReceiveFile => 81,
+                Action::ToggleTransfers => 82,
             }
         }
-        const VARIANTS: usize = 82;
+        const VARIANTS: usize = 83;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4447,7 +4453,8 @@ mod tests {
                 | Action::ManageMcpServers
                 | Action::SaveLayout
                 | Action::InbandSendFile
-                | Action::InbandReceiveFile => false,
+                | Action::InbandReceiveFile
+                | Action::ToggleTransfers => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

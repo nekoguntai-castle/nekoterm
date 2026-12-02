@@ -95,6 +95,8 @@ pub enum StreamEvent {
     },
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
+    /// Active in-band transfer state changed in the embedded terminal.
+    TransfersChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,7 +571,10 @@ impl StreamView {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
-            old_term.update(cx, |v, _| v.drop_gpu_images(window));
+            old_term.update(cx, |v, cx| {
+                let _ = v.cancel_inband_for_close(cx);
+                v.drop_gpu_images(window);
+            });
         }
         self.term = None;
         self._sub = None;
@@ -636,9 +641,13 @@ impl StreamView {
         );
         let carry = self.kept.take();
         let view = cx.new(|cx| {
-            TerminalView::from_connected_with(
+            let mut tv = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
-            )
+            );
+            let private = self.plan.private;
+            let host_label = self.plan.label.clone();
+            tv.set_inband_ledger_context(private, String::new(), host_label);
+            tv
         });
         self._sub = Some(
             cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
@@ -665,6 +674,7 @@ impl StreamView {
                     body: body.clone(),
                 }),
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
+                ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
                 ViewEvent::ExternalDrop(_) => {}
             }),
         );
