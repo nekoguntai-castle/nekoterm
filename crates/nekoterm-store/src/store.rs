@@ -10,6 +10,20 @@ use crate::migrations;
 use crate::settings::SettingsChange;
 
 pub(crate) type Listener = Arc<dyn Fn(&SettingsChange) + Send + Sync>;
+pub(crate) type EventListener = Arc<dyn Fn(&StoreEvent) + Send + Sync>;
+
+/// Change events emitted after local store mutations (never during `sync::apply_sync` pulls,
+/// and never for machine-local usage counters like `touch_bookmark`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreEvent {
+    Bookmarks,
+    Groups,
+    Profiles,
+    Themes,
+    QuickCommands,
+    Layouts,
+    Settings(Vec<String>),
+}
 
 pub(crate) struct Inner {
     pub(crate) conn: Mutex<Connection>,
@@ -17,6 +31,7 @@ pub(crate) struct Inner {
     pub(crate) listeners: Mutex<Vec<(u64, Listener)>>,
     pub(crate) next_listener: Mutex<u64>,
     pub(crate) profile_listeners: Mutex<Vec<(u64, crate::profiles::ProfileListener)>>,
+    pub(crate) event_listeners: Mutex<Vec<(u64, EventListener)>>,
     /// Derived vault key while unlocked; shared by every `Vault` handle.
     pub(crate) vault_key: Mutex<Option<crate::vault::CachedKey>>,
     /// Lock generation and the holders to wipe when it advances (see `lease.rs`).
@@ -123,6 +138,7 @@ impl Store {
                 listeners: Mutex::new(Vec::new()),
                 next_listener: Mutex::new(1),
                 profile_listeners: Mutex::new(Vec::new()),
+                event_listeners: Mutex::new(Vec::new()),
                 vault_key: Mutex::new(None),
                 lock_state: Arc::default(),
             }),
@@ -287,6 +303,49 @@ impl Store {
             themes,
             profiles,
         })
+    }
+
+    /// Subscribe to local store mutation events (`StoreEvent`), invoked after commit and outside
+    /// the database lock.
+    pub fn subscribe_events(
+        &self,
+        cb: impl Fn(&StoreEvent) + Send + Sync + 'static,
+    ) -> crate::settings::SubscriptionId {
+        let mut next = self
+            .inner
+            .next_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = *next;
+        *next += 1;
+        self.inner
+            .event_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(cb)));
+        crate::settings::SubscriptionId(id)
+    }
+
+    pub fn unsubscribe_events(&self, id: crate::settings::SubscriptionId) {
+        self.inner
+            .event_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(i, _)| *i != id.0);
+    }
+
+    pub(crate) fn notify_event(&self, event: &StoreEvent) {
+        let snapshot: Vec<_> = self
+            .inner
+            .event_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect();
+        for l in snapshot {
+            l(event);
+        }
     }
 }
 

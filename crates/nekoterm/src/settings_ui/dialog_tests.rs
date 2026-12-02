@@ -118,11 +118,16 @@ fn sync_resync_updates_both_sync_path_and_sync_auto_check(cx: &mut TestAppContex
         crate::sync_ui::SYNC_AUTO_CHECK_KEY.to_string(),
         serde_json::json!(true),
     );
+    updated.extra.insert(
+        crate::sync_ui::SYNC_AUTO_SYNC_KEY.to_string(),
+        serde_json::json!(true),
+    );
     cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(updated))));
     redraw(cx);
     dialog.read_with(cx, |d, app| {
         assert_eq!(crate::sync_ui::sync_path_of(&d.s), "/tmp/remote.nekosync");
         assert!(crate::sync_ui::sync_auto_check_of(&d.s));
+        assert!(crate::sync_ui::sync_auto_sync_of(&d.s));
         assert_eq!(d.sync_path.read(app).text(), "/tmp/remote.nekosync");
     });
 }

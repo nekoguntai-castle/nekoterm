@@ -1059,6 +1059,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["sync", "auto", "check", "update", "cloud"]),
     row(
+        "ui.sync_auto_sync",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::General),
+        "Automatically sync when files or settings change",
+        "Watches the sync folder and pushes local changes automatically. Requires a remembered passphrase and unlocked secrets; pauses and asks to review on any conflict. Stays on this computer",
+    )
+    .keywords(&["sync", "auto", "automatic", "watch", "folder", "cloud"]),
+    row(
         "ui.ai_provider",
         Kind::Choice(AI_PROVIDERS),
         DefaultValue::Absent(&DefaultValue::Text("disabled")),

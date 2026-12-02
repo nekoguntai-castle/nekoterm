@@ -4,10 +4,14 @@
 //! scrollback offset (`↑N`), logging indicator (`REC`), broadcast scope badge, and active SFTP
 //! transfer count.
 
+use crate::sync_auto::{SyncBadgeKind, SyncStatusBadge};
 use crate::ui::broadcast;
 use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla, text_on};
-use gpui::{InteractiveElement, ParentElement, Stateful, Styled, div, px};
+use gpui::{
+    ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, px,
+};
 use nekoterm_store::settings::AppSettings;
 
 /// Stored setting key under `AppSettings::extra`.
@@ -38,6 +42,7 @@ pub struct StatusBarInput {
     pub logging: bool,
     pub broadcast: Option<broadcast::Scope>,
     pub active_transfers: usize,
+    pub sync_indicator: Option<SyncStatusBadge>,
 }
 
 /// Sanitized, display-ready fields for the status bar.
@@ -50,6 +55,7 @@ pub struct StatusBarModel {
     pub logging: Option<&'static str>,
     pub broadcast: Option<&'static str>,
     pub transfers: Option<String>,
+    pub sync_indicator: Option<SyncStatusBadge>,
 }
 
 impl StatusBarModel {
@@ -67,6 +73,11 @@ impl StatusBarModel {
         });
         let transfers = (input.active_transfers > 0)
             .then(|| format!("SFTP: {} active", input.active_transfers));
+        let sync_indicator = input.sync_indicator.map(|mut badge| {
+            badge.label = display_text(badge.label.trim(), 48);
+            badge.tooltip = display_text(badge.tooltip.trim(), 160);
+            badge
+        });
         Self {
             protocol,
             destination,
@@ -75,12 +86,20 @@ impl StatusBarModel {
             logging,
             broadcast,
             transfers,
+            sync_indicator,
         }
     }
 }
 
-/// Render the 22 px bottom status bar.
-pub fn render_status_bar(model: &StatusBarModel, p: &Palette) -> Stateful<gpui::Div> {
+/// Render the 22 px bottom status bar with an optional click handler for the sync indicator.
+pub fn render_status_bar<F>(
+    model: &StatusBarModel,
+    p: &Palette,
+    mut on_sync_click: Option<F>,
+) -> Stateful<gpui::Div>
+where
+    F: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+{
     let mut left = div()
         .flex()
         .flex_row()
@@ -162,6 +181,29 @@ pub fn render_status_bar(model: &StatusBarModel, p: &Palette) -> Stateful<gpui::
                 .child(tr.clone()),
         );
     }
+    if let Some(sync) = &model.sync_indicator {
+        let (bg, fg) = match sync.kind {
+            SyncBadgeKind::Syncing => (p.accent, text_on(p.accent)),
+            SyncBadgeKind::Synced => (p.hover, p.text_dim),
+            SyncBadgeKind::Conflict => (p.danger, text_on(p.danger)),
+            SyncBadgeKind::Attention => (p.warn, text_on(p.warn)),
+        };
+        let mut badge = div()
+            .id(ElementId::Name(SharedString::from("sb-sync-status")))
+            .debug_selector(|| "sb-sync-status".to_string())
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .bg(hsla(bg))
+            .text_size(px(10.0))
+            .text_color(hsla(fg))
+            .cursor_pointer()
+            .child(sync.label.clone());
+        if let Some(cb) = on_sync_click.take() {
+            badge = badge.on_click(move |_ev, window, cx| cb(window, cx));
+        }
+        right = right.child(badge);
+    }
     if let Some(sb) = &model.scrollback {
         right = right.child(
             div()
@@ -225,6 +267,11 @@ mod tests {
             logging: true,
             broadcast: Some(broadcast::Scope::Tab),
             active_transfers: 2,
+            sync_indicator: Some(SyncStatusBadge {
+                kind: SyncBadgeKind::Conflict,
+                label: "Sync conflict (1)\x1b\u{202e}".into(),
+                tooltip: "Open Sync".into(),
+            }),
         });
         assert_eq!(m.protocol, "SSH");
         assert!(!m.destination.contains('\n') && !m.destination.contains('\x1b'));
@@ -233,6 +280,10 @@ mod tests {
         assert_eq!(m.logging, Some("REC"));
         assert_eq!(m.broadcast, Some("BROADCAST TAB"));
         assert_eq!(m.transfers.as_deref(), Some("SFTP: 2 active"));
+        assert_eq!(
+            m.sync_indicator.as_ref().map(|b| b.label.as_str()),
+            Some("Sync conflict (1)")
+        );
     }
 
     #[test]
@@ -245,11 +296,13 @@ mod tests {
             logging: false,
             broadcast: Some(broadcast::Scope::All),
             active_transfers: 0,
+            sync_indicator: None,
         });
         assert_eq!(m.dimensions, None);
         assert_eq!(m.scrollback, None);
         assert_eq!(m.logging, None);
         assert_eq!(m.broadcast, Some("BROADCAST ALL"));
         assert_eq!(m.transfers, None);
+        assert_eq!(m.sync_indicator, None);
     }
 }
