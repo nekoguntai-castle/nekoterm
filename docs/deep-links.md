@@ -26,9 +26,9 @@ Per user, no administrator rights needed. Both `crates/nekoterm-setup` (`src/os_
   - `HKCU\Software\RegisteredApplications` value `NekoTerm` = `"Software\NekoTerm\Capabilities"`
 - **Direct scheme keys** (`HKCU\Software\Classes\<scheme>`): written ONLY when `<scheme>` does not already exist or its `shell\open\command` already points to `nekoterm.exe` (never clobbering another user-configured handler such as PuTTY, Windows Terminal, or `mstsc.exe`). Claimed schemes are recorded as `scheme=<scheme>` lines in `install-manifest.txt` (`os_integration=1`); uninstall deletes only direct scheme keys owned by NekoTerm that still point to this install's executable, while always removing `NekoTerm.URL.*`, `Software\NekoTerm\Capabilities`, `RegisteredApplications\NekoTerm`, and the Explorer entries.
 - **Windows Explorer "Open in NekoTerm here"**:
-  - `HKCU\Software\Classes\Directory\Background\shell\NekoTerm` (`(Default)` = `"Open in NekoTerm here"`, `Icon` = `"\"<exe>\",0"`) with `command` = `"\"<exe>\" --dir \"%V.\""`
-  - `HKCU\Software\Classes\Directory\shell\NekoTerm` (`(Default)` = `"Open in NekoTerm here"`, `Icon` = `"\"<exe>\",0"`) with `command` = `"\"<exe>\" --dir \"%1.\""`
-  - Passing `"%V."` / `"%1."` avoids the Windows Explorer trailing-backslash quote escape bug on drive roots (`C:\.`); `nekoterm` normalizes trailing `/.` and `\.` components in `deep_link::check_dir_path`.
+  - `HKCU\Software\Classes\Directory\Background\shell\NekoTerm` (`(Default)` = `"Open in NekoTerm here"`, `Icon` = `"\"<exe>\",0"`) with `command` = `"\"<exe>\" --dir \"%V\\.\""`
+  - `HKCU\Software\Classes\Directory\shell\NekoTerm` (`(Default)` = `"Open in NekoTerm here"`, `Icon` = `"\"<exe>\",0"`) with `command` = `"\"<exe>\" --dir \"%1\\.\""`
+  - Passing `"%V\\."` / `"%1\\."` avoids the Windows Explorer trailing-backslash quote escape bug on drive roots (`C:\\.`) while keeping normal folder paths clean (`C:\My Folder\.`); `nekoterm` normalizes trailing `/.` and `\.` components in `deep_link::check_dir_path`.
 - **Isolation**: `nekoterm-setup` skips global HKCU OS integration when `/regkey=<name>` is non-default or `/no-os-integration` is passed; `install.ps1` skips it under `-NoRegistry` or `-NoOsIntegration`.
 
 The release executable is a GUI-subsystem program: `--help` and `--version` print nothing to a console unless the

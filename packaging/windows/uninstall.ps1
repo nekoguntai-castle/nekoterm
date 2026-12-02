@@ -297,10 +297,10 @@ try {
                 foreach ($sc in $ownedSchemes) {
                     $cmd = [string](Get-HkcuDefault "Software\Classes\$sc\shell\open\command")
                     $cmdExe = Get-CommandExePath $cmd
-                    if (-not $cmd -or ($cmdExe -and ($cmdExe.TrimEnd('\') -ieq $exePath))) {
+                    if ($cmdExe -and ($cmdExe.TrimEnd('\') -ieq $exePath)) {
                         $cu.DeleteSubKeyTree("Software\Classes\$sc", $false)
                     } else {
-                        Say "  kept HKCU:\Software\Classes\$sc (now points elsewhere)"
+                        Say "  kept HKCU:\Software\Classes\$sc (now points elsewhere or has no command)"
                     }
                 }
             }

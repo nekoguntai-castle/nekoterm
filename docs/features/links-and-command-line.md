@@ -34,8 +34,8 @@ NekoTerm window instead of reusing an existing one when handing over to a runnin
   `--bookmark`, `--connect`, and `--dir` do not (any program of the same user can already reach the same data folder).
 * **`--dir <path>`** opens a local shell tab in the given folder (respecting the configured default shell and profile).
   Relative paths are resolved against the caller's working directory before hand-over so a running instance in another
-  directory still opens the intended folder, and trailing `/.` / `\.` components (such as Windows Explorer's `"%V."` on
-  drive roots like `C:\.`) are normalized. Empty/whitespace-only paths, paths over 4096 bytes, and paths with NUL or
+  directory still opens the intended folder, and trailing `/.` / `\.` components (such as Windows Explorer's `"%V\\."` on
+  drive roots like `C:\\.`) are normalized. Empty/whitespace-only paths, paths over 4096 bytes, and paths with NUL or
   control characters are refused without echoing the rejected path. If the folder does not exist or is not a directory at
   open time, a warning toast is shown (and on cold start, if it was the only initial tab, NekoTerm still opens a normal
   default local tab rather than an empty window).

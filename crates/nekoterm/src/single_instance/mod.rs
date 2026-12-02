@@ -107,7 +107,7 @@ const OLDEST_WIRE_VERSION: u32 = 1;
 
 /// The version a launch sends: 1 (byte for byte what an older NekoTerm sent, `open` left out)
 /// when it has nothing to open, so a plain start still reaches an older running instance after
-/// an upgrade; 2 when it carries links, `--bookmark` or `--connect`.
+/// an upgrade; 2 when it carries links, `--bookmark`, `--connect`, `--dir` or `--new-window`.
 fn wire_version_for(request: &Request) -> u32 {
     if request.open.is_empty() && !request.new_window {
         OLDEST_WIRE_VERSION
@@ -118,12 +118,13 @@ fn wire_version_for(request: &Request) -> u32 {
 
 /// What a launch tells its user when the running instance refuses a request with something to
 /// open: only an older version answers a plain "not accepted" to a well-formed version 2 request.
-const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links or --bookmark / --connect requests. Close it and start NekoTerm again. Nothing was opened.";
+const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links, --bookmark, --connect, --dir or --new-window requests. Close it and start NekoTerm again. Nothing was opened.";
 
 /// The answer to a request, as far as retrying is concerned: `Some(message)` when it will never
 /// be accepted (so waiting longer is pointless).
 fn final_refusal(answer: &str, request: &Request) -> Option<&'static str> {
-    (answer.trim() == "not accepted" && !request.open.is_empty()).then_some(OLDER_INSTANCE)
+    (answer.trim() == "not accepted" && (!request.open.is_empty() || request.new_window))
+        .then_some(OLDER_INSTANCE)
 }
 /// At most this many links, bookmarks and `--connect` targets in one request; more is a dropped request.
 pub const MAX_OPEN_PER_REQUEST: usize = 4;
@@ -827,13 +828,28 @@ mod tests {
             open: vec![crate::deep_link::Open::Url("ssh://h".into())],
             ..Default::default()
         };
+        let open_dir = Request {
+            open: vec![crate::deep_link::Open::Dir("/tmp".into())],
+            ..Default::default()
+        };
+        let new_win = Request {
+            new_window: true,
+            ..Default::default()
+        };
         assert!(final_refusal("not accepted\n", &open).is_some());
+        assert!(final_refusal("not accepted\n", &open_dir).is_some());
+        assert!(final_refusal("not accepted\n", &new_win).is_some());
         assert!(final_refusal("not accepted", &plain).is_none());
         // Other refusals keep their own text and the ordinary retry.
         assert!(final_refusal("not accepted: the request is over its limits", &open).is_none());
         assert!(final_refusal("bad request", &open).is_none());
         let why = final_refusal("not accepted", &open).expect("refused");
-        assert!(why.contains("older version") && why.contains("Close it and start"));
+        assert!(
+            why.contains("older version")
+                && why.contains("Close it and start")
+                && why.contains("--dir")
+                && why.contains("--new-window")
+        );
     }
 
     #[test]
