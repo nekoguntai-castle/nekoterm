@@ -26,8 +26,8 @@ use super::client::{SftpClient, SftpFile};
 use super::error::SftpError;
 use super::localfs;
 use super::partial::{
-    Decision, FileState, Recorded, Stamp, TempFiles, identity, is_partial_name, owned,
-    stamp_matches, temp_name,
+    Decision, FileState, Recorded, ResumeCheckpoint, Stamp, TempFiles, identity, is_partial_name,
+    owned, partial_matches_identity, stamp_matches, temp_name,
 };
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
 use super::progress::Tracker;
@@ -177,6 +177,11 @@ pub struct TransferOptions {
     /// ours) but cannot prevent: the GUI layer should keep one random key per installation and
     /// pass it here. Changing the key abandons partial files made under the old one.
     pub resume_key: Vec<u8>,
+    /// Optional persisted checkpoint from an earlier interrupted run of this transfer. Verified
+    /// against `identity(...)` (including `resume_key`), regular non-symlink status, local file
+    /// identity, size bound (`<= acked` and `<= source size`), and tail bytes before resuming;
+    /// falls back cleanly to a fresh temporary file without touching foreign files on any mismatch.
+    pub resume_checkpoint: Option<ResumeCheckpoint>,
     /// Stop a transfer attempt that would move more than this many bytes (announced sizes of
     /// the files it is about to copy are added up front, bytes actually moved are checked as
     /// they go, so a server that lies about sizes is stopped too). Default `None`: no limit
@@ -212,6 +217,7 @@ impl Default for TransferOptions {
             name_rules: LocalNameRules::native(),
             fsync: false,
             resume_key: Vec::new(),
+            resume_checkpoint: None,
             max_total_bytes: None,
         }
     }
@@ -1495,8 +1501,11 @@ async fn transfer_pass(
     // `Dest::Local` so an in-flight prefetch waiter on `SftpClient`'s semaphore can never deadlock
     // remote destination setup (`cand.lstat`/`open_writer`) on a same-session `max_inflight == 1`
     // remote-to-remote copy. Skip prefetching when resuming.
+    let has_seeded_checkpoint =
+        reuse.is_none() && o.resume_checkpoint.as_ref().is_some_and(|cp| cp.acked > 0);
     let may_prefetch = matches!(&final_dst, Dest::Local { .. })
-        && reuse.as_ref().is_none_or(|(_, _, acked)| *acked == 0);
+        && reuse.as_ref().is_none_or(|(_, _, acked)| *acked == 0)
+        && !has_seeded_checkpoint;
     let (at_open, prefetched) = match (&reader, size) {
         (Reader::Remote(file), Some(total)) if may_prefetch => {
             let chunk = pump_chunk_size(o, &reader, None);
@@ -1579,84 +1588,142 @@ async fn transfer_pass(
         &server,
         &o.resume_key,
     );
+    // Cross-restart resume: when the in-memory ledger has no temporary file for `dst` yet,
+    // validate an optional persisted `ResumeCheckpoint` against `ident` (which binds source path,
+    // size, mtime, server identity, destination name, and durable `resume_key`), regular
+    // non-symlink status, local file identity, size <= acked & <= total, and tail integrity.
+    // A mismatch never modifies or deletes the existing file; we fall through to a fresh name.
+    struct SeededTemp {
+        cand: Dest,
+        info: Info,
+        id: Option<(u64, u64)>,
+        start: u64,
+        expect: Option<(u64, u64)>,
+    }
+    let mut seeded: Option<SeededTemp> = None;
+    if reuse.is_none()
+        && let Some(cp) = &o.resume_checkpoint
+        && cp.acked > 0
+        && partial_matches_identity(
+            &cp.partial_name,
+            &final_dst.name_bytes(),
+            &ident,
+            MAX_TEMP_NAMES,
+        )
+        && (cp.local_id.is_some() || matches!(final_dst, Dest::Remote(..)))
+    {
+        let cand = final_dst.sibling(&cp.partial_name);
+        if !run.temps.is_not_ours(&cand)
+            && let Some(i) = cand.lstat().await?
+            && owned(&cand, cp.local_id, &i)
+            && let Some(total) = size
+            && let Some(actual) = i.size
+            && actual > 0
+            && actual <= cp.acked
+            && actual <= total
+            && tail_matches(src, &cand, actual, o.resume_check_bytes).await?
+        {
+            if let Some(ns) = names {
+                ns.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reserve(&lossy(&cp.partial_name), rules);
+            }
+            let expect = if matches!(cand, Dest::Local { .. }) {
+                cp.local_id
+            } else {
+                None
+            };
+            seeded = Some(SeededTemp {
+                cand,
+                info: i,
+                id: cp.local_id,
+                start: actual,
+                expect,
+            });
+        }
+    }
     // The name of the temporary file. The ledger's own file first (when it is still there and still ours);
     // otherwise the first name where nothing is: a file at a name the ledger does not record as ours (left
     // by an earlier run, planted, or somebody's after a failed exchange) is never removed or written
     // through, the next `-N` name is used.
     let mut reuse_name = reuse.as_ref().map(|(n, _, _)| n.clone());
     let mut bump = 0u32;
-    let (temp, at_temp, start, expect_id) = loop {
-        let (t, reused) = match reuse_name.take() {
-            Some(n) => (n, true),
-            None => {
-                if bump > MAX_TEMP_NAMES {
-                    return Err(SftpError::Conflict {
-                        path: dst.display(),
-                    });
+    let (temp, at_temp, start, expect_id) = if let Some(s) = seeded {
+        (s.cand, Some((s.info, s.id)), s.start, s.expect)
+    } else {
+        loop {
+            let (t, reused) = match reuse_name.take() {
+                Some(n) => (n, true),
+                None => {
+                    if bump > MAX_TEMP_NAMES {
+                        return Err(SftpError::Conflict {
+                            path: dst.display(),
+                        });
+                    }
+                    bump += 1;
+                    (temp_name(&final_dst.name_bytes(), &ident, bump - 1), false)
                 }
-                bump += 1;
-                (temp_name(&final_dst.name_bytes(), &ident, bump - 1), false)
-            }
-        };
-        let cand = final_dst.sibling(&t);
-        if run.temps.is_not_ours(&cand) {
-            continue;
-        }
-        if let Some(ns) = names {
-            // (Taken already by the first pass: fine; free in an attempt with a fresh name set: reserved.)
-            let free = ns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .reserve(&lossy(&t), rules);
-            if !free && !reused {
+            };
+            let cand = final_dst.sibling(&t);
+            if run.temps.is_not_ours(&cand) {
                 continue;
             }
-        }
-        match cand.lstat().await? {
-            None => break (cand, None, 0, None),
-            Some(i) => match run.temps.owns_temp(&cand) {
-                // The ledger knows the name, and the file is what it wrote so far (a regular file, with the identity
-                // recorded where there is one, and, for a remote file, not longer than the source: somebody who
-                // extended it made it theirs).
-                Some(id)
-                    if owned(&cand, id, &i)
-                        && !(matches!(cand, Dest::Remote(..))
-                            && matches!((i.size, size), (Some(have), Some(total)) if have > total)) =>
-                {
-                    let mut start = 0u64;
-                    let mut expect_id: Option<(u64, u64)> = None;
-                    if reused
-                        && let Some((_, rid, acked)) = &reuse
-                        && let Some(total) = size
-                        // A local file is continued only if its identity was recorded (a remote one has none).
-                        && (rid.is_some() || matches!(cand, Dest::Remote(..)))
-                        // The file's size is the highest offset written; what was acknowledged is what the ledger
-                        // recorded (every write below it succeeded): the resume starts at the smaller of the two.
-                        && let Some(have) = i.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)
-                    {
-                        if tail_matches(src, &cand, have, o.resume_check_bytes).await? {
-                            start = have;
-                            expect_id = *rid;
-                        } else if matches!(cand, Dest::Remote(..)) {
-                            // The bytes at the name are not the ones we wrote: it is somebody's now, and left as it
-                            // is. (A local file with the recorded identity is ours whatever it holds: it is started
-                            // again, the old file replaced.)
-                            run.temps.disown_temp(dst, &cand);
-                            continue;
-                        }
-                    }
-                    break (cand, Some((i, id)), start, expect_id);
-                }
-                // Recorded as ours, but not what we wrote (another kind of file, another identity, longer than the
-                // source): never removed or continued, by this attempt or by any later one; the copy starts under
-                // the next name. (Marked and dropped from the ledger, so that nothing supersedes or sweeps it.)
-                Some(_) => {
-                    run.temps.disown_temp(dst, &cand);
+            if let Some(ns) = names {
+                // (Taken already by the first pass: fine; free in an attempt with a fresh name set: reserved.)
+                let free = ns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reserve(&lossy(&t), rules);
+                if !free && !reused {
                     continue;
                 }
-                // Not recorded: not ours, left alone.
-                None => continue,
-            },
+            }
+            match cand.lstat().await? {
+                None => break (cand, None, 0, None),
+                Some(i) => match run.temps.owns_temp(&cand) {
+                    // The ledger knows the name, and the file is what it wrote so far (a regular file, with the identity
+                    // recorded where there is one, and, for a remote file, not longer than the source: somebody who
+                    // extended it made it theirs).
+                    Some(id)
+                        if owned(&cand, id, &i)
+                            && !(matches!(cand, Dest::Remote(..))
+                                && matches!((i.size, size), (Some(have), Some(total)) if have > total)) =>
+                    {
+                        let mut start = 0u64;
+                        let mut expect_id: Option<(u64, u64)> = None;
+                        if reused
+                            && let Some((_, rid, acked)) = &reuse
+                            && let Some(total) = size
+                            // A local file is continued only if its identity was recorded (a remote one has none).
+                            && (rid.is_some() || matches!(cand, Dest::Remote(..)))
+                            // The file's size is the highest offset written; what was acknowledged is what the ledger
+                            // recorded (every write below it succeeded): the resume starts at the smaller of the two.
+                            && let Some(have) = i.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)
+                        {
+                            if tail_matches(src, &cand, have, o.resume_check_bytes).await? {
+                                start = have;
+                                expect_id = *rid;
+                            } else if matches!(cand, Dest::Remote(..)) {
+                                // The bytes at the name are not the ones we wrote: it is somebody's now, and left as it
+                                // is. (A local file with the recorded identity is ours whatever it holds: it is started
+                                // again, the old file replaced.)
+                                run.temps.disown_temp(dst, &cand);
+                                continue;
+                            }
+                        }
+                        break (cand, Some((i, id)), start, expect_id);
+                    }
+                    // Recorded as ours, but not what we wrote (another kind of file, another identity, longer than the
+                    // source): never removed or continued, by this attempt or by any later one; the copy starts under
+                    // the next name. (Marked and dropped from the ledger, so that nothing supersedes or sweeps it.)
+                    Some(_) => {
+                        run.temps.disown_temp(dst, &cand);
+                        continue;
+                    }
+                    // Not recorded: not ours, left alone.
+                    None => continue,
+                },
+            }
         }
     };
     // What may be removed at the temporary name to start it again: only the file the ledger records as ours.
@@ -1726,6 +1793,7 @@ async fn transfer_pass(
             size,
             prefetched: if start == 0 { prefetched } else { None },
             pipeline_end_fstat: at_open.is_some(),
+            live_acked: run.temps.live_acked_handle(dst),
         },
     )
     .await;

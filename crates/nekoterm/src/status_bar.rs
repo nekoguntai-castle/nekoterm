@@ -1,8 +1,8 @@
 //! Optional compact bottom status bar (`ui.status_bar`, default `false`).
 //!
 //! Displays the active pane's protocol and destination (sanitized), terminal `cols×rows`,
-//! scrollback offset (`↑N`), logging indicator (`REC`), broadcast scope badge, and active SFTP
-//! transfer count.
+//! scrollback offset (`↑N`), logging indicator (`REC`), broadcast scope badge, and active
+//! transfer count (SFTP + in-band).
 
 use crate::sync_auto::{SyncBadgeKind, SyncStatusBadge};
 use crate::ui::broadcast;
@@ -72,7 +72,7 @@ impl StatusBarModel {
             broadcast::Scope::All => "BROADCAST ALL",
         });
         let transfers = (input.active_transfers > 0)
-            .then(|| format!("SFTP: {} active", input.active_transfers));
+            .then(|| format!("Transfers: {} active", input.active_transfers));
         let sync_indicator = input.sync_indicator.map(|mut badge| {
             badge.label = display_text(badge.label.trim(), 48);
             badge.tooltip = display_text(badge.tooltip.trim(), 160);
@@ -91,13 +91,15 @@ impl StatusBarModel {
     }
 }
 
-/// Render the 22 px bottom status bar with an optional click handler for the sync indicator.
-pub fn render_status_bar<F>(
+/// Render the 22 px bottom status bar with optional click handlers for transfers and sync badges.
+pub fn render_status_bar<T, F>(
     model: &StatusBarModel,
     p: &Palette,
+    mut on_transfers_click: Option<T>,
     mut on_sync_click: Option<F>,
 ) -> Stateful<gpui::Div>
 where
+    T: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     F: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 {
     let mut left = div()
@@ -170,16 +172,21 @@ where
         );
     }
     if let Some(tr) = &model.transfers {
-        right = right.child(
-            div()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(3.0))
-                .bg(hsla(p.hover))
-                .text_size(px(10.0))
-                .text_color(hsla(p.text))
-                .child(tr.clone()),
-        );
+        let mut badge = div()
+            .id(ElementId::Name(SharedString::from("sb-transfers")))
+            .debug_selector(|| "sb-transfers".to_string())
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .bg(hsla(p.hover))
+            .text_size(px(10.0))
+            .text_color(hsla(p.text))
+            .cursor_pointer()
+            .child(tr.clone());
+        if let Some(cb) = on_transfers_click.take() {
+            badge = badge.on_click(move |_ev, window, cx| cb(window, cx));
+        }
+        right = right.child(badge);
     }
     if let Some(sync) = &model.sync_indicator {
         let (bg, fg) = match sync.kind {
@@ -279,7 +286,7 @@ mod tests {
         assert_eq!(m.scrollback.as_deref(), Some("\u{2191}18"));
         assert_eq!(m.logging, Some("REC"));
         assert_eq!(m.broadcast, Some("BROADCAST TAB"));
-        assert_eq!(m.transfers.as_deref(), Some("SFTP: 2 active"));
+        assert_eq!(m.transfers.as_deref(), Some("Transfers: 2 active"));
         assert_eq!(
             m.sync_indicator.as_ref().map(|b| b.label.as_str()),
             Some("Sync conflict (1)")

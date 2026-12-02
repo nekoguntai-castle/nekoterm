@@ -133,12 +133,32 @@ use super::wire::FileType;
 use crate::ssh::Untrusted;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Suffix of the temporary name a file is written under before it is renamed into place.
 pub const PARTIAL_SUFFIX: &str = ".nekopart";
+
+/// Persisted checkpoint for resuming a single-file SFTP transfer across app restarts.
+///
+/// Supplying this in [`TransferOptions::resume_checkpoint`](super::TransferOptions::resume_checkpoint)
+/// does not bypass any ownership check: `transfer_pass` still verifies that `partial_name`
+/// matches `identity(...)` (including the profile's durable `resume_key`), that the file is a
+/// regular non-symlink owned by us, that `local_id` matches the local file identity (when local),
+/// that the file size does not exceed `acked` or the source size, and that the tail bytes match
+/// the source before continuing. Any mismatch leaves the existing file untouched and falls back
+/// to a fresh temporary file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeCheckpoint {
+    /// Exact temporary filename (`.name.<16-hex>[-N].nekopart`).
+    pub partial_name: Vec<u8>,
+    /// Contiguous acknowledged bytes written before interruption.
+    pub acked: u64,
+    /// Local file identity (`(dev, ino)` on Unix; `(volume_serial, file_id)` on Windows) recorded
+    /// when the partial file was created; `None` for remote destinations.
+    pub local_id: Option<(u64, u64)>,
+}
 
 const MAX_LIST: usize = 100;
 
@@ -337,6 +357,37 @@ pub(crate) fn temp_name(final_name: &[u8], id: &str, bump: u32) -> Vec<u8> {
     v
 }
 
+/// True when `partial_name` is an exact temporary filename produced by [`temp_name`] for
+/// `(final_name, ident, bump)` with `bump <= max_bump`.
+pub(crate) fn partial_matches_identity(
+    partial_name: &[u8],
+    final_name: &[u8],
+    ident: &str,
+    max_bump: u32,
+) -> bool {
+    if !is_partial_name(partial_name) {
+        return false;
+    }
+    let Some(stem_and_id) = partial_name.strip_suffix(PARTIAL_SUFFIX.as_bytes()) else {
+        return false;
+    };
+    let bump = match stem_and_id.iter().rposition(|b| *b == b'-') {
+        Some(i)
+            if i + 1 < stem_and_id.len() && stem_and_id[i + 1..].iter().all(u8::is_ascii_digit) =>
+        {
+            let Ok(s) = std::str::from_utf8(&stem_and_id[i + 1..]) else {
+                return false;
+            };
+            match s.parse::<u32>() {
+                Ok(n) if n >= 1 && n <= max_bump => n,
+                _ => return false,
+            }
+        }
+        _ => 0,
+    };
+    partial_name == temp_name(final_name, ident, bump)
+}
+
 /// What a file looked like at the moment something was decided or recorded about it. Compared
 /// again at use: a file that no longer matches is another file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,6 +456,9 @@ pub(crate) enum FileState {
         /// leave holes above it after a failed write or a lost connection). A resume starts at the
         /// smaller of this and the file's size, and only because the ledger has this record.
         acked: u64,
+        /// Live contiguous acknowledged byte offset updated atomically while `pump` is running
+        /// so periodic ledger checkpoints reflect real progress even before pause/stop.
+        live_acked: Arc<AtomicU64>,
         /// The largest size this engine itself writes to the name (the source's size, or the limit for a
         /// source of unknown size). A **remote** file is removed only while it is no larger than this: a
         /// larger file at the name is somebody else's. Unknown: nothing is removed.
@@ -817,6 +871,7 @@ impl TempFiles {
                 id,
                 publishing,
                 acked: 0,
+                live_acked: Arc::new(AtomicU64::new(0)),
                 bound,
             },
         );
@@ -846,9 +901,45 @@ impl TempFiles {
 
     /// The contiguous acknowledged end of the temporary file of `dst` (see `FileState::Temp::acked`).
     pub(crate) fn set_acked(&self, dst: &Dest, end: u64) {
-        if let Some(FileState::Temp { acked, .. }) = self.lock().files.get_mut(&key_of(dst)) {
+        if let Some(FileState::Temp {
+            acked, live_acked, ..
+        }) = self.lock().files.get_mut(&key_of(dst))
+        {
             *acked = end;
+            live_acked.store(end, Ordering::Relaxed);
         }
+    }
+
+    /// Live atomic handle for the contiguous acknowledged offset of `dst`, updated by `pump`.
+    pub(crate) fn live_acked_handle(&self, dst: &Dest) -> Option<Arc<AtomicU64>> {
+        match self.lock().files.get(&key_of(dst)) {
+            Some(FileState::Temp { live_acked, .. }) => Some(live_acked.clone()),
+            _ => None,
+        }
+    }
+
+    /// Active partial-file checkpoint, if this transfer currently holds a `.nekopart` file.
+    /// Returns `None` once the file is published or cleaned up.
+    pub fn checkpoint(&self) -> Option<ResumeCheckpoint> {
+        let g = self.lock();
+        g.files.values().find_map(|s| match s {
+            FileState::Temp {
+                temp,
+                id,
+                acked,
+                live_acked,
+                ..
+            } => {
+                let partial_name = temp.name_bytes();
+                let live = live_acked.load(Ordering::Relaxed);
+                is_partial_name(&partial_name).then(|| ResumeCheckpoint {
+                    partial_name,
+                    acked: (*acked).max(live),
+                    local_id: *id,
+                })
+            }
+            _ => None,
+        })
     }
 
     /// Does the ledger (an entry, or a superseded one) record `name` as a temporary file of ours? The

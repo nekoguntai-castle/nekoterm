@@ -2624,7 +2624,11 @@ impl SshView {
         host_key_for(&self.start, self.edited)
     }
 
-    fn current_pin_host_key(&self) -> Option<String> {
+    pub(crate) fn is_private(&self) -> bool {
+        self.start.private
+    }
+
+    pub(crate) fn current_pin_host_key(&self) -> Option<String> {
         if self.start.private {
             None
         } else {
@@ -3337,9 +3341,18 @@ impl SshView {
         );
         let carry = self.kept.take();
         let view = cx.new(|cx| {
-            TerminalView::from_connected_with(
+            let mut tv = TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,
-            )
+            );
+            let private = self.start.private;
+            let host_key = if private {
+                String::new()
+            } else {
+                self.current_pin_host_key().unwrap_or_default()
+            };
+            let host_label = self.start.label.clone();
+            tv.set_inband_ledger_context(private, host_key, host_label);
+            tv
         });
         self._term_sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
@@ -3363,6 +3376,7 @@ impl SshView {
                 body: body.clone(),
             }),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
+            ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
         }));
         self.term = Some(view);
         self.state = State::Running;

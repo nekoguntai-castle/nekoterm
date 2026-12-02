@@ -240,6 +240,33 @@ CREATE INDEX idx_pinned_paths_host_key ON pinned_paths(host_key, position, creat
 ",
         apply: None,
     },
+    Migration {
+        version: 12,
+        name: "transfer ledger",
+        sql: "
+CREATE TABLE transfer_ledger (
+    id            TEXT PRIMARY KEY,
+    protocol      TEXT NOT NULL,
+    direction     TEXT NOT NULL,
+    host_key      TEXT NOT NULL DEFAULT '',
+    host_label    TEXT NOT NULL DEFAULT '',
+    name          TEXT NOT NULL,
+    local_path    TEXT NOT NULL DEFAULT '',
+    remote_path   TEXT NOT NULL DEFAULT '',
+    total_bytes   INTEGER,
+    done_bytes    INTEGER NOT NULL DEFAULT 0,
+    status        TEXT NOT NULL,
+    error_text    TEXT NOT NULL DEFAULT '',
+    partial_name  TEXT NOT NULL DEFAULT '',
+    local_dev     INTEGER,
+    local_ino     INTEGER,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX idx_transfer_ledger_updated ON transfer_ledger(updated_at DESC);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

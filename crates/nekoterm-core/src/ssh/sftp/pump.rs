@@ -121,6 +121,9 @@ pub(crate) struct PumpConfig<'a> {
     /// Pipeline a trailing `fstat` on a remote reader once the final read is queued (or EOF is
     /// reached when the size is unknown).
     pub pipeline_end_fstat: bool,
+    /// Optional atomic updated on every contiguous acknowledged write so periodic checkpoints
+    /// observe real progress before the pump returns.
+    pub live_acked: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 pub(crate) struct PumpOut {
@@ -166,10 +169,11 @@ pub(crate) async fn pump<'a>(
         .clamp(1, 1024);
     let (tx, rx) = mpsc::channel::<(u64, Bytes)>((depth / 2).max(1));
     let start = cfg.start;
+    let live_acked = cfg.live_acked.clone();
     let mut written = start;
     let mut at_end = None;
     let read_fut = read_loop(run, reader, cfg, chunk, depth, tx, &mut at_end);
-    let write_fut = write_loop(run, writer, start, depth, rx, &mut written);
+    let write_fut = write_loop(run, writer, start, depth, rx, &mut written, live_acked);
     let (r, w) = tokio::join!(read_fut, write_fut);
     // The writer's error (a refusal, a full disk) is the root cause; the reader may merely
     // have found its channel closed.
@@ -227,6 +231,7 @@ async fn read_loop<'a>(
         size,
         prefetched,
         pipeline_end_fstat,
+        live_acked: _,
     } = cfg;
     let ctl = &run.ctl;
     let limit = size.unwrap_or_else(|| start.saturating_add(run.opts.max_unknown_size));
@@ -540,6 +545,7 @@ async fn write_loop(
     depth: usize,
     mut rx: mpsc::Receiver<(u64, Bytes)>,
     written: &mut u64,
+    live_acked: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<PumpEnd, SftpError> {
     let ctl = &run.ctl;
     let mut limiter = run
@@ -581,6 +587,9 @@ async fn write_loop(
                     .map_err(|e| SftpError::local("write", shown, &e))?;
                 expect += data.len() as u64;
                 *written = expect;
+                if let Some(a) = &live_acked {
+                    a.store(expect, Ordering::Relaxed);
+                }
                 run.tracker.add_bytes(data.len() as u64);
                 if run.over_cap() {
                     return Err(SftpError::Limit(
@@ -608,6 +617,9 @@ async fn write_loop(
                             acked += n;
                             while let Some(l) = ahead.remove(&acked) {
                                 acked += l;
+                            }
+                            if let Some(a) = &live_acked {
+                                a.store(acked, Ordering::Relaxed);
                             }
                         } else {
                             ahead.insert(off, n);

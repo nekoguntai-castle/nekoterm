@@ -136,6 +136,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::Reconnect
         | Action::ReconnectFresh
         | Action::OpenFiles
+        | Action::ToggleTransfers
         | Action::FilesArrangement
         | Action::PortForwards
         | Action::InbandSendFile

@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 11);
+    assert_eq!(MIGRATIONS.len(), 12);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 11);
+    assert_eq!(migrations::latest_version(), 12);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 11);
-    assert_eq!(user_version(&path), 11);
+    assert_eq!(s.schema_version().unwrap(), 12);
+    assert_eq!(user_version(&path), 12);
     // Every table works.
     let v = s
         .vault()
@@ -180,6 +180,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "secret_bindings",
             "settings",
             "themes",
+            "transfer_ledger",
             "vault_meta",
             "vault_secrets"
         ]
@@ -604,4 +605,61 @@ fn migration_11_adds_pinned_paths_to_a_version_10_database() {
     drop(s);
     let s = Store::open(&path).unwrap();
     assert_eq!(s.list_pinned_paths(&key).unwrap().len(), 1);
+}
+
+#[test]
+fn migration_12_adds_transfer_ledger_to_a_version_11_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v11.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 11).unwrap();
+        assert_eq!(user_version(&path), 11);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'transfer_ledger'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "the table is new in version 12");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '18.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(s.settings().unwrap().font_size, 18.0, "old data kept");
+    assert!(s.list_transfers(10).unwrap().is_empty());
+    let entry = nekoterm_store::TransferLedgerEntry {
+        id: "sftp:mig12".into(),
+        protocol: nekoterm_store::TransferProtocol::Sftp,
+        direction: nekoterm_store::TransferDirection::Download,
+        host_key: "host:alice@example.com:22".into(),
+        host_label: "example.com".into(),
+        name: "release.tar.gz".into(),
+        local_path: "/tmp/release.tar.gz".into(),
+        remote_path: "/srv/release.tar.gz".into(),
+        total_bytes: Some(4096),
+        done_bytes: 1024,
+        status: nekoterm_store::TransferStatus::Active,
+        error_text: String::new(),
+        partial_name: ".release.tar.gz.0123456789abcdef.nekopart".into(),
+        local_dev: Some(1),
+        local_ino: Some(2),
+        created_at: 1000,
+        updated_at: 1000,
+    };
+    s.upsert_transfer(&entry).unwrap();
+    let key1 = s.sftp_resume_key().unwrap();
+    drop(s);
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.sftp_resume_key().unwrap(), key1);
+    assert_eq!(s.mark_interrupted_transfers().unwrap(), 1);
+    let rows = s.list_transfers(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Interrupted);
 }
