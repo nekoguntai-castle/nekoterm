@@ -652,3 +652,65 @@ fn leaving_keybindings_clears_capture_and_non_keybindings_on_key_ignores_capture
         );
     });
 }
+
+#[gpui::test]
+fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let closed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let closed2 = closed.clone();
+    let _sub = cx.update(|_, app| {
+        app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
+            if matches!(ev, AppRequest::CloseDialog) {
+                closed2.set(closed2.get() + 1);
+            }
+        })
+    });
+
+    let mut custom = nekoterm_store::theme::builtin_themes().remove(0);
+    custom.id = "custom:test-leave".into();
+    let make_dirty_draft = || {
+        let mut draft = crate::theme_edit::Draft::open(&custom).expect("open custom draft");
+        draft
+            .set_hex(crate::theme_edit::Slot::Foreground, "#112233")
+            .expect("valid colour");
+        assert!(draft.is_dirty());
+        draft
+    };
+
+    dialog.update(cx, |d, cx| {
+        d.te.draft = Some(make_dirty_draft());
+        d.close_from_backdrop(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        0,
+        "dirty theme draft on Themes must block backdrop dismiss"
+    );
+
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::General, cx);
+        assert!(d.te.draft.is_none());
+        d.close_from_backdrop(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        1,
+        "leaving Themes via switch_section must clear dirty draft and allow backdrop dismiss"
+    );
+
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::Themes, cx);
+        d.te.draft = Some(make_dirty_draft());
+        d.go_to(SettingsSection::Terminal, cx);
+        assert!(d.te.draft.is_none());
+        d.close_from_backdrop(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        2,
+        "leaving Themes via go_to must clear dirty draft and allow backdrop dismiss"
+    );
+}

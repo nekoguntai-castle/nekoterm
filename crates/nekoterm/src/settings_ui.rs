@@ -7,6 +7,7 @@ mod background;
 mod env_labels;
 mod json_view;
 mod logging;
+mod preview;
 mod profiles;
 mod quick_commands;
 mod search;
@@ -1987,12 +1988,19 @@ impl SettingsDialog {
         }
     }
 
-    /// Show another page. A theme that was only previewed does not come along.
+    /// Discard per-section transient edits (key capture, theme preview, unsaved theme draft)
+    /// when leaving the active page.
+    fn leave_section(&mut self, cx: &mut Context<Self>) {
+        self.bg.wanted = Default::default();
+        self.clear_key_edit();
+        self.revert_theme_pick(cx);
+        self.te.clear_draft();
+    }
+
+    /// Show another page. A theme that was only previewed or edited without saving does not come along.
     fn go_to(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
-            self.bg.wanted = Default::default();
-            self.clear_key_edit();
-            self.revert_theme_pick(cx);
+            self.leave_section(cx);
         }
         self.section = section;
     }
@@ -2151,9 +2159,7 @@ impl SettingsDialog {
         self.bg.wanted = Default::default();
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
-            // A theme that was only previewed does not come along.
-            self.clear_key_edit();
-            self.revert_theme_pick(cx);
+            self.leave_section(cx);
         }
         if scroll_resets(self.section, sec) {
             self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -3983,14 +3989,14 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
-        let current_theme = {
-            let themes = crate::app::themes(cx);
-            themes
-                .iter()
-                .find(|t| t.id == self.s.theme_id)
-                .map(|t| format!("{} ({})", t.name, theme_pick::appearance_word(is_light(t))))
-                .unwrap_or_else(|| self.s.theme_id.clone())
-        };
+        let themes = crate::app::themes(cx);
+        let active_theme = preview::resolve_preview_theme(&themes, &self.s.theme_id, None);
+        let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
+        let current_theme = themes
+            .iter()
+            .find(|t| t.id == self.s.theme_id)
+            .map(|t| format!("{} ({})", t.name, theme_pick::appearance_word(is_light(t))))
+            .unwrap_or_else(|| self.s.theme_id.clone());
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -4065,6 +4071,11 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .pb(px(8.0))
+                    .child(preview::render_terminal_preview(&preview_spec, p)),
+            )
             .child(section_title(t(locale, Msg::FontSection), p))
             .child(self.setting_row(
                 "font_family",
@@ -4541,7 +4552,7 @@ impl SettingsDialog {
         if let Some(t) = cur {
             let m = theme_preview_model(&t);
             let builtin = t.is_builtin();
-            let mut strip = div().flex().flex_row().gap(px(2.0));
+            let mut strip = div().flex().flex_row().flex_wrap().gap(px(2.0));
             strip = strip.child(
                 div()
                     .size(px(18.0))
@@ -4567,41 +4578,8 @@ impl SettingsDialog {
                         .border_color(hsla(p.border)),
                 );
             }
-            let a = |i: usize| hsla(m.ansi[i]);
-            let sample = div()
-                .p(px(10.0))
-                .rounded(px(4.0))
-                .bg(hsla(m.background))
-                .text_color(hsla(m.foreground))
-                .text_size(px(13.0))
-                .font_family("monospace")
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(div().text_color(a(2)).child("user@host"))
-                        .child(div().text_color(a(4)).child("~/src"))
-                        .child("$ ls --color"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(div().text_color(a(4)).child("docs"))
-                        .child(div().text_color(a(2)).child("run.sh"))
-                        .child(div().text_color(a(1)).child("error.log"))
-                        .child(div().text_color(a(3)).child("notes.txt")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(div().text_color(a(5)).child("magenta"))
-                        .child(div().text_color(a(6)).child("cyan"))
-                        .child("plain text"),
-                );
+            let preview_spec = preview::PreviewSpec::from_settings(&self.s, &t, &self.fonts);
+            let sample = preview::render_terminal_preview_compact(&preview_spec, p);
             right = right
                 .child(div().text_size(px(14.0)).child(t.name.clone()))
                 .child(strip)
