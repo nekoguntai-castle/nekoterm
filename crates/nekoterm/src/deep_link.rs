@@ -382,10 +382,14 @@ pub enum Open {
     Bookmark(String),
     /// `user@host[:port]` over SSH (typed by the user on the command line).
     Connect(String),
+    /// A local directory (`--dir <path>`).
+    Dir(String),
 }
 
 /// The longest bookmark name accepted from the command line.
 pub const MAX_BOOKMARK_NAME: usize = 200;
+/// The longest directory path accepted from `--dir` or hand-over, in bytes.
+pub const MAX_DIR_LEN: usize = 4096;
 
 impl Open {
     /// Bounds a hand-over must meet; the receiver parses the text itself when it handles the item.
@@ -393,8 +397,66 @@ impl Open {
         match self {
             Open::Url(t) | Open::Connect(t) => t.len() <= MAX_LINK_LEN,
             Open::Bookmark(n) => n.len() <= MAX_BOOKMARK_NAME,
+            Open::Dir(d) => d.len() <= MAX_DIR_LEN,
         }
     }
+}
+
+/// Strip trailing `/.` or `\.` components (such as Windows Explorer's `"%V."` on a drive root
+/// `C:\.`) without breaking root paths like `/` or `C:\`.
+pub fn normalize_dir_path(raw: &str) -> String {
+    let mut s = raw;
+    loop {
+        if s == "/." {
+            return "/".to_string();
+        }
+        if s == "\\." {
+            return "\\".to_string();
+        }
+        if s.len() == 4 {
+            let b = s.as_bytes();
+            if b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/')
+                && b[3] == b'.'
+            {
+                return s[..3].to_string();
+            }
+        }
+        if let Some(prefix) = s.strip_suffix("/.").or_else(|| s.strip_suffix("\\.")) {
+            if prefix.is_empty() {
+                break;
+            }
+            if prefix.len() == 3 {
+                let b = prefix.as_bytes();
+                if b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+                    return prefix.to_string();
+                }
+            }
+            if prefix == "/" {
+                return "/".to_string();
+            }
+            s = prefix;
+            continue;
+        }
+        break;
+    }
+    s.to_string()
+}
+
+/// A local directory path from `--dir`: non-empty, bounded, no NUL or control characters,
+/// with trailing `/.` / `\.` components normalized. Error messages never repeat the input.
+pub fn check_dir_path(raw: &str) -> Result<String, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("the directory path is empty");
+    }
+    if raw.len() > MAX_DIR_LEN {
+        return Err("the directory path is too long");
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) || raw.chars().any(char::is_control) {
+        return Err("the directory path has control characters");
+    }
+    Ok(normalize_dir_path(raw))
 }
 
 /// A bookmark name from the command line: non-empty, bounded, no control characters.
@@ -736,8 +798,59 @@ mod tests {
         assert!(Open::Url("ssh://h".into()).within_bounds());
         assert!(!Open::Url("x".repeat(MAX_LINK_LEN + 1)).within_bounds());
         assert!(!Open::Bookmark("x".repeat(MAX_BOOKMARK_NAME + 1)).within_bounds());
+        assert!(Open::Dir("x".repeat(MAX_DIR_LEN)).within_bounds());
+        assert!(!Open::Dir("x".repeat(MAX_DIR_LEN + 1)).within_bounds());
         assert!(check_bookmark_name("ok name").is_ok());
         assert!(check_bookmark_name("bad\nname").is_err());
+    }
+
+    #[test]
+    fn dir_path_accepts_valid_and_normalizes_explorer_dot_components() {
+        assert_eq!(check_dir_path(r"C:\").as_deref(), Ok(r"C:\"));
+        assert_eq!(check_dir_path(r"C:\.").as_deref(), Ok(r"C:\"));
+        assert_eq!(check_dir_path("C:/.").as_deref(), Ok("C:/"));
+        assert_eq!(check_dir_path(r"C:\\.").as_deref(), Ok(r"C:\"));
+        assert_eq!(check_dir_path(r"C:\foo\.").as_deref(), Ok(r"C:\foo"));
+        assert_eq!(check_dir_path(r"C:\foo\.\.").as_deref(), Ok(r"C:\foo"));
+        assert_eq!(check_dir_path("C:/foo/.").as_deref(), Ok("C:/foo"));
+        assert_eq!(check_dir_path("/").as_deref(), Ok("/"));
+        assert_eq!(check_dir_path("/.").as_deref(), Ok("/"));
+        assert_eq!(check_dir_path("//.").as_deref(), Ok("/"));
+        assert_eq!(check_dir_path("/tmp/dir/.").as_deref(), Ok("/tmp/dir"));
+        assert_eq!(check_dir_path(".").as_deref(), Ok("."));
+        assert_eq!(check_dir_path("..").as_deref(), Ok(".."));
+        assert_eq!(check_dir_path("sub/..").as_deref(), Ok("sub/.."));
+        assert_eq!(
+            check_dir_path(r"\\server\share\.").as_deref(),
+            Ok(r"\\server\share")
+        );
+        assert_eq!(
+            check_dir_path(r"C:\Users\my folder").as_deref(),
+            Ok(r"C:\Users\my folder")
+        );
+    }
+
+    #[test]
+    fn dir_path_refuses_bad_inputs_without_echoing() {
+        for bad in [
+            "",
+            "   ",
+            "\t",
+            "hunter2\0b",
+            "hunter2\nb",
+            "hunter2\rb",
+            "hunter2\tb",
+            "hunter2\x1bb",
+            "hunter2\x7fb",
+            "hunter2\u{0085}b",
+            &"hunter2".repeat(600),
+        ] {
+            let err = check_dir_path(bad).expect_err("refused");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+        let secret = format!("secret-token\0{}", "y".repeat(10));
+        let err = check_dir_path(&secret).expect_err("refused");
+        assert!(!err.contains("secret-token"), "{err}");
     }
 
     #[test]

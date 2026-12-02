@@ -157,12 +157,19 @@ $realKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$realKeyNa
 $realLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NekoTerm.lnk'
 $realInstall = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\NekoTerm' } else { $null }
 function Get-RealState {
+    $ra = $null
+    try { $ra = (Get-ItemProperty -LiteralPath 'HKCU:\Software\RegisteredApplications' -Name NekoTerm -ErrorAction Stop).NekoTerm } catch { }
     [ordered]@{
         key = (Test-Path -LiteralPath $realKey)
         keyValues = $(if (Test-Path -LiteralPath $realKey) { (Get-ItemProperty -LiteralPath $realKey | ConvertTo-Json -Compress) } else { '' })
         lnk = (Test-Path -LiteralPath $realLnk)
         lnkTime = $(if (Test-Path -LiteralPath $realLnk) { (Get-Item -LiteralPath $realLnk).LastWriteTimeUtc.Ticks } else { 0 })
         install = $(if ($realInstall) { Get-TreeHashes $realInstall } else { '' })
+        osProgId = (Test-Path -LiteralPath 'HKCU:\Software\Classes\NekoTerm.URL.ssh')
+        osCaps = (Test-Path -LiteralPath 'HKCU:\Software\NekoTerm\Capabilities')
+        osRegApp = "$ra"
+        osDirBg = (Test-Path -LiteralPath 'HKCU:\Software\Classes\Directory\Background\shell\NekoTerm')
+        osDir = (Test-Path -LiteralPath 'HKCU:\Software\Classes\Directory\shell\NekoTerm')
     } | ConvertTo-Json -Compress
 }
 $realBefore = Get-RealState

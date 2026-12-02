@@ -1,8 +1,9 @@
 //! Command line. Portable and unit-tested.
 //!
-//! `/S` silent, `/uninstall`, `/dir=<path>`, `/desktop`, `/purge`. Test hooks: `/regkey=<name>`,
-//! `/startmenu=<dir>`, `/desktopdir=<dir>`, `/waittimeout=<ms>`. Update flow: `/waitpid=<pid>` (wait for that
-//! process to exit first), `/relaunch` (start the installed app afterwards). Internal: `/relocated` (the uninstaller copy that runs from %TEMP%).
+//! `/S` silent, `/uninstall`, `/dir=<path>`, `/desktop`, `/purge`, `/no-os-integration`.
+//! Test hooks: `/regkey=<name>`, `/startmenu=<dir>`, `/desktopdir=<dir>`, `/waittimeout=<ms>`.
+//! Update flow: `/waitpid=<pid>` (wait for that process to exit first), `/relaunch` (start the
+//! installed app afterwards). Internal: `/relocated` (the uninstaller copy that runs from %TEMP%).
 //! Names are case-insensitive and accept `/`, `-` or `--`.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -13,6 +14,7 @@ pub struct Options {
     pub uninstall: bool,
     pub purge: bool,
     pub desktop: bool,
+    pub no_os_integration: bool,
     pub relocated: bool,
     /// Internal: process id of the uninstaller that started this copy (the cleanup helper waits for it).
     pub parent: Option<u32>,
@@ -72,6 +74,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("uninstall", false) => o.uninstall = true,
             ("purge", false) => o.purge = true,
             ("desktop", false) => o.desktop = true,
+            ("no-os-integration", false) => o.no_os_integration = true,
             ("relocated", false) => o.relocated = true,
             ("relaunch", false) => o.relaunch = true,
             ("waitpid", _) => {
@@ -137,8 +140,8 @@ mod tests {
     }
     #[test]
     fn flags() {
-        let o = p(&["/S", r"/DIR=C:\a b", "/desktop"]).unwrap();
-        assert!(o.silent && o.desktop && !o.uninstall);
+        let o = p(&["/S", r"/DIR=C:\a b", "/desktop", "/no-os-integration"]).unwrap();
+        assert!(o.silent && o.desktop && o.no_os_integration && !o.uninstall);
         assert_eq!(o.dir.as_deref(), Some(r"C:\a b"));
         let o = p(&["--uninstall", "-purge", "/regkey=X.1"]).unwrap();
         assert!(o.uninstall && o.purge);
