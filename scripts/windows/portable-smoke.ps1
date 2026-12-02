@@ -11,7 +11,8 @@
      OpenConsole.exe.
   3. Closes it with WM_CLOSE (killed after a timeout). The throwaway profile has confirm_on_close off,
      because with it on (the default) a live shell makes the close ask "Quit NekoTerm?" and the process
-     stays; a separate run with the setting on checks that WM_CLOSE leaves the process running for 2 s.
+     stays; separate runs with the setting on check that an idle shell closes without asking and that
+     WM_CLOSE leaves the process running for 2 s while the shell runs a program.
   4. Checks that the throwaway data folder was written (nekoterm.db), that nothing appeared next to
      the exe, and that nothing was added, changed or removed under %LOCALAPPDATA%\NekoTerm and
      %APPDATA%\NekoTerm (listing compared before and after; nothing that existed is touched).
@@ -149,7 +150,8 @@ function Get-Children([int]$ProcId) {
 # Closing the window asks "Quit NekoTerm?" while a session is live and confirm_on_close is on (the default), and
 # the process stays until someone answers. Most runs here test the close itself, so their throwaway profile gets
 # confirm_on_close=false (as smoke.ps1 does): start once so the app creates the schema, stop it, write the setting.
-function Initialize-Profile([string]$Path, [string]$DataDir) {
+# -Settings: other settings to write instead (key -> JSON text); confirm_on_close is then left at its default.
+function Initialize-Profile([string]$Path, [string]$DataDir, [hashtable]$Settings = @{ confirm_on_close = 'false' }) {
     $r = Start-Portable $Path $DataDir
     $w = Wait-Window $r
     if (-not $w) { throw 'profile setup: the window did not appear' }
@@ -157,10 +159,10 @@ function Initialize-Profile([string]$Path, [string]$DataDir) {
     try { $r.Proc.Kill($true) } catch {}
     $r.Proc.WaitForExit(3000) | Out-Null
     $db = Join-Path $DataDir 'nekoterm.db'
-    $sql = "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('confirm_on_close','false',0);"
+    $sql = ($Settings.Keys | ForEach-Object { "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('$_','$($Settings[$_].Replace("'", "''"))',0);" }) -join ' '
     $sw = [Diagnostics.Stopwatch]::StartNew(); $rc = 1
     while ($rc -ne 0 -and $sw.ElapsedMilliseconds -lt 10000) { $rc = [PsSql]::Exec($db, $sql); if ($rc -ne 0) { Start-Sleep -Milliseconds 100 } }
-    if ($rc -ne 0) { throw "profile setup: could not write confirm_on_close (sqlite rc $rc)" }
+    if ($rc -ne 0) { throw "profile setup: could not write $($Settings.Keys -join ', ') (sqlite rc $rc)" }
 }
 function Remove-Tree([string]$Path) {
     for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $Path); $i++) {
@@ -245,15 +247,43 @@ try {
     New-Item -ItemType Directory -Force $dir3 | Out-Null
     $exe3 = Join-Path $dir3 'NekoTerm-portable.exe'
     Copy-Item -LiteralPath $Exe -Destination $exe3
+    # An idle shell at its prompt closes without the question (the close question asks only on evidence of
+    # work); a shell running a program asks. The busy run's shell is cmd.exe running ping.exe as its child.
     $run = Start-Portable $exe3 (Join-Path $ScratchDir 'data3')
     try {
         $w = Wait-Window $run
-        Check 'window appeared (confirm_on_close on)' ($null -ne $w)
+        Check 'window appeared (confirm_on_close on, idle shell)' ($null -ne $w)
         if ($w) {
             Start-Sleep -Milliseconds 1500
             [void][PsWin]::PostMessage($w.Hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            $exited = $run.Proc.WaitForExit(5000)
+            Check 'WM_CLOSE with only an idle shell and confirm_on_close on closes without asking' $exited "(exited=$exited)"
+        }
+    } finally { try { $run.Proc.Kill($true) } catch {}; $run.Proc.WaitForExit(3000) | Out-Null }
+    $data4 = Join-Path $ScratchDir 'data4'
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    Initialize-Profile $exe3 $data4 @{
+        default_shell      = (ConvertTo-Json -InputObject $cmd -Compress)
+        default_shell_args = (ConvertTo-Json -InputObject @('/d', '/k', 'ping -n 600 127.0.0.1 >nul') -Compress)
+    }
+    $run = Start-Portable $exe3 $data4
+    try {
+        $w = Wait-Window $run
+        Check 'window appeared (confirm_on_close on, shell running ping)' ($null -ne $w)
+        if ($w) {
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $ping = $null
+            while (-not $ping -and $sw.ElapsedMilliseconds -lt 10000) {
+                $ping = Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object {
+                    (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)").ExecutablePath -eq $cmd -and
+                    (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)").CommandLine -match 'ping -n 600'
+                }
+                if (-not $ping) { Start-Sleep -Milliseconds 200 }
+            }
+            Check 'the shell started ping.exe' ($null -ne $ping)
+            Start-Sleep -Milliseconds 1000
+            [void][PsWin]::PostMessage($w.Hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
             $exited = $run.Proc.WaitForExit(2000)
-            Check 'WM_CLOSE with a live session and confirm_on_close on asks first (the process stays)' (-not $exited) "(exited=$exited)"
+            Check 'WM_CLOSE with a program running and confirm_on_close on asks first (the process stays)' (-not $exited) "(exited=$exited)"
         }
     } finally { try { $run.Proc.Kill($true) } catch {}; $run.Proc.WaitForExit(3000) | Out-Null }
     Remove-Tree $dir3
