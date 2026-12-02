@@ -1171,9 +1171,18 @@ impl Root {
                 }
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
-            SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
-            SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
+            SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
+            SshEvent::Established => {
+                if let Some(v) = self.dock_view(id)
+                    && let Some(f) = v.read(cx).files_view()
+                {
+                    let dest = v.read(cx).files_destination();
+                    self.drain_pending_ledger_resumes(&f, dest, cx);
+                }
                 cx.notify();
+            }
+            SshEvent::TransfersChanged => {
+                self.notify_transfers_changed(cx);
             }
             SshEvent::FilesLocalChanged(p) => {
                 self.refresh_local_if_affected(p, cx);

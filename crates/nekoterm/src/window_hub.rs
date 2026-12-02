@@ -311,6 +311,7 @@ fn effective_custom_titlebar(cx: &App) -> bool {
 pub fn init_for_test(store: Store, cx: &mut App) {
     let snap = store.load_startup_snapshot().expect("snapshot");
     let layouts = store.list_layouts().unwrap_or_default();
+    let sftp_resume_key = store.sftp_resume_key().ok();
     let opened = Opened {
         store,
         settings: snap.settings,
@@ -318,6 +319,7 @@ pub fn init_for_test(store: Store, cx: &mut App) {
         profiles: snap.profiles,
         layouts,
         trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
+        sftp_resume_key,
         profile_existed: snap.profile_existed,
         restore: (None, crate::update::restore::Taken::NoFile),
     };
@@ -725,7 +727,9 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             }
         }
         Ok(o) => {
-            let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
+            let services = Services::new(o.store.clone())
+                .with_trust_key(o.trust_key.clone())
+                .with_sftp_resume_key(if temporary { None } else { o.sftp_resume_key });
             cx.set_global(services);
 
             // Subscribe ONCE on the shared Store for settings, profiles, and vault lock.
@@ -1034,6 +1038,21 @@ pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| r.reload_sidebar_only(cx));
+            }
+        });
+    }
+}
+
+/// Notify all other open windows that live transfer state or active transfer counts changed so
+/// their status bar badges, Widgets panels, and open Transfers dialogs refresh immediately.
+pub fn broadcast_transfers_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.refresh_transfers_from_other_window(cx));
             }
         });
     }
@@ -1851,6 +1870,61 @@ pub fn eligible_panes_across_windows_with_local(
         }
     }
     out
+}
+
+/// Total unfinished SFTP + in-band transfers across all open windows.
+/// When `local` is `Some((win, count))`, uses `count` directly for `win` without re-reading its `Root`.
+pub fn active_transfers_across_windows_with_local(
+    local: Option<(WindowId, usize)>,
+    cx: &App,
+) -> usize {
+    let mut total = 0usize;
+    let mut saw_local = false;
+    for (id, _, root) in live_windows(cx) {
+        if let Some((local_id, local_count)) = local
+            && id == local_id
+        {
+            total += local_count;
+            saw_local = true;
+        } else if let Some(r) = root.upgrade() {
+            total += r.read(cx).unified_active_transfers_public(cx);
+        }
+    }
+    if !saw_local && let Some((_, local_count)) = local {
+        total += local_count;
+    }
+    total
+}
+
+/// Collect live SFTP and in-band transfer rows across all open windows.
+/// When `local` is `Some((win, rows))`, uses `rows` directly for `win` without re-reading its `Root`.
+pub fn collect_live_transfers_across_windows_with_local(
+    local: Option<(WindowId, Vec<crate::transfers_view::UnifiedTransferRow>)>,
+    cx: &App,
+) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+    let mut out = Vec::new();
+    let mut local = local;
+    for (id, _, root) in live_windows(cx) {
+        if local.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            if let Some((_, rows)) = local.take() {
+                out.extend(rows);
+            }
+        } else if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).collect_live_transfers(cx));
+        }
+    }
+    if let Some((_, rows)) = local {
+        out.extend(rows);
+    }
+    out
+}
+
+/// Collect live SFTP and in-band transfer rows across all open windows so a Transfers modal open
+/// in any window sees live controls for transfers running in every window.
+pub fn collect_live_transfers_across_windows(
+    cx: &App,
+) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+    collect_live_transfers_across_windows_with_local(None, cx)
 }
 
 /// Stop any per-window `Scope::Tab` broadcast across every window except `excluding`.

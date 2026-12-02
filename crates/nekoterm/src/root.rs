@@ -445,6 +445,8 @@ pub(crate) struct Opened {
     pub(crate) profiles: Vec<Profile>,
     pub(crate) layouts: Vec<nekoterm_store::layouts::SavedLayout>,
     pub(crate) trust_key: Arc<binding_trust::TrustKey>,
+    /// Durable per-profile SFTP resume key (`profile_meta['sftp_resume_key']`); `None` in temporary profiles.
+    pub(crate) sftp_resume_key: Option<[u8; 16]>,
     /// The profile had settings or bookmarks before this start (not a fresh install).
     pub(crate) profile_existed: bool,
     /// Tabs saved before an in-app update restart, peeked on the background store thread.
@@ -457,6 +459,7 @@ pub(crate) enum ModalRole {
     General,
     Settings,
     Sync,
+    Transfers,
     Link,
     X11Trust,
     AgentFwdTrust,
@@ -786,6 +789,117 @@ impl ActiveMenu {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingLedgerResume {
+    entry: nekoterm_store::TransferLedgerEntry,
+    expected_dest: nekoterm_store::Destination,
+}
+
+/// Queue of persisted SFTP transfer ledger entries waiting for a host's `FilesView` to connect
+/// or reconnect before enqueuing. Deduplicated by ledger entry id (including across async bookmark
+/// lookups) and bound to the expected SSH destination so bookmark retargeting cannot divert a
+/// resume onto a different server.
+#[derive(Default)]
+struct PendingLedgerResumes {
+    by_host: HashMap<String, Vec<PendingLedgerResume>>,
+    in_flight: std::collections::HashSet<String>,
+}
+
+impl PendingLedgerResumes {
+    fn contains_entry_id(&self, entry_id: &str) -> bool {
+        self.in_flight.contains(entry_id)
+            || self
+                .by_host
+                .values()
+                .any(|v| v.iter().any(|p| p.entry.id == entry_id))
+    }
+
+    fn mark_in_flight(&mut self, entry_id: &str) -> bool {
+        if self.contains_entry_id(entry_id) {
+            return false;
+        }
+        self.in_flight.insert(entry_id.to_string());
+        true
+    }
+
+    fn clear_in_flight(&mut self, entry_id: &str) {
+        self.in_flight.remove(entry_id);
+    }
+
+    fn queue(
+        &mut self,
+        host_key: String,
+        entry: nekoterm_store::TransferLedgerEntry,
+        expected_dest: nekoterm_store::Destination,
+    ) -> bool {
+        self.in_flight.remove(&entry.id);
+        if self
+            .by_host
+            .values()
+            .any(|v| v.iter().any(|p| p.entry.id == entry.id))
+        {
+            return false;
+        }
+        self.by_host
+            .entry(host_key)
+            .or_default()
+            .push(PendingLedgerResume {
+                entry,
+                expected_dest,
+            });
+        true
+    }
+
+    fn clear_bookmark(&mut self, bookmark_id: &str) {
+        let key = nekoterm_store::pinned_paths::host_key_for_bookmark(bookmark_id);
+        self.by_host.remove(&key);
+    }
+
+    fn clear_all_bookmarks(&mut self) {
+        self.by_host
+            .retain(|k, _| nekoterm_store::pinned_paths::bookmark_id_from_host_key(k).is_none());
+    }
+
+    fn clear_host(&mut self, host_key: &str) {
+        self.by_host.remove(host_key);
+    }
+
+    /// Drain pending resumes for `host_key`, splitting them into entries whose expected destination
+    /// matches `actual_dest` and retargeted entries that must be dropped with a warning.
+    fn drain_verified(
+        &mut self,
+        host_key: &str,
+        actual_dest: Option<&nekoterm_store::Destination>,
+    ) -> (
+        Vec<nekoterm_store::TransferLedgerEntry>,
+        Vec<nekoterm_store::TransferLedgerEntry>,
+    ) {
+        let Some(entries) = self.by_host.remove(host_key) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut matched = Vec::new();
+        let mut retargeted = Vec::new();
+        for p in entries {
+            if actual_dest.is_some_and(|d| d == &p.expected_dest) {
+                matched.push(p.entry);
+            } else {
+                retargeted.push(p.entry);
+            }
+        }
+        (matched, retargeted)
+    }
+}
+
+enum FoundFiles {
+    Connected(Entity<crate::files::FilesView>),
+    Connecting(nekoterm_store::Destination),
+    Offline {
+        pane_id: PaneId,
+        is_dock: bool,
+        dest: nekoterm_store::Destination,
+    },
+}
+
 pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
@@ -995,6 +1109,10 @@ pub struct Root {
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
+    /// The unified Transfers dialog while open, for live refresh notifications.
+    transfers_dialog: Option<gpui::WeakEntity<crate::transfers_view::TransfersDialog>>,
+    /// Persisted SFTP ledger rows waiting for a host's docked Files view to attach after Resume.
+    pending_ledger_resumes: PendingLedgerResumes,
     /// True once this window has started closing (non-last window close or app-wide quit).
     closing_window: bool,
     _subs: Vec<Subscription>,
@@ -1037,7 +1155,11 @@ fn open_store() -> Result<Opened, OpenFailure> {
         newer_version: matches!(e, nekoterm_store::Error::SchemaTooNew { .. }),
         message: app::describe_store_error(&e),
     })?;
+    // Mark any transfers left Active/Paused before an earlier crash or restart as Interrupted.
+    let _ = store.mark_interrupted_transfers();
+    let sftp_resume_key = store.sftp_resume_key().ok();
     let mut o = load_opened(store, &path)?;
+    o.sftp_resume_key = sftp_resume_key;
     // The machine-local key of the shortcut confirmations. Without a writable data directory a
     // key for this run only is used: confirmations then never carry over (the user is asked again).
     o.trust_key = Arc::new(
@@ -1249,6 +1371,7 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         profiles: snap.profiles,
         layouts,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+        sftp_resume_key: None,
         profile_existed,
         restore: (None, crate::update::restore::Taken::NoFile),
     })
@@ -1268,6 +1391,7 @@ impl Root {
             .unwrap_or_else(|_| nekoterm_store::theme::builtin_themes());
         let profiles = store.list_profiles().unwrap_or_default();
         let layouts = store.list_layouts().unwrap_or_default();
+        let sftp_resume_key = store.sftp_resume_key().ok();
         crate::window_hub::ensure_runtime(cx);
         crate::window_hub::on_store_opened(
             Ok(Opened {
@@ -1277,6 +1401,7 @@ impl Root {
                 profiles,
                 layouts,
                 trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+                sftp_resume_key,
                 profile_existed: false,
                 restore: (None, crate::update::restore::Taken::NoFile),
             }),
@@ -1508,6 +1633,8 @@ impl Root {
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
+            transfers_dialog: None,
+            pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
             sync_noticed: None,
             sync_check_gen: 0,
@@ -1831,6 +1958,7 @@ impl Root {
     }
 
     pub(crate) fn on_bookmarks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_ledger_resumes.clear_all_bookmarks();
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.reload_layouts(cx);
@@ -2186,6 +2314,9 @@ impl Root {
                             cx.notify();
                         }
                     }
+                    ViewEvent::InbandTransferChanged => {
+                        this.notify_transfers_changed(cx);
+                    }
                     ViewEvent::ExternalDrop(_) => {}
                 })
             }
@@ -2228,6 +2359,10 @@ impl Root {
                     SshEvent::Established => {
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
+                        if let Some(f) = v.read(cx).files_view() {
+                            let dest = v.read(cx).files_destination();
+                            this.drain_pending_ledger_resumes(&f, dest, cx);
+                        }
                         if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
                             && let Some((t, tgt, kind)) = ht.clone()
                         {
@@ -2289,9 +2424,7 @@ impl Root {
                         }
                     }
                     SshEvent::TransfersChanged => {
-                        if crate::status_bar::enabled(&this.settings) {
-                            cx.notify();
-                        }
+                        this.notify_transfers_changed(cx);
                     }
                     SshEvent::ExternalDrop {
                         paths,
@@ -2357,6 +2490,9 @@ impl Root {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
                         }
+                    }
+                    StreamEvent::TransfersChanged => {
+                        this.notify_transfers_changed(cx);
                     }
                     StreamEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
@@ -3031,12 +3167,18 @@ impl Root {
 
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let model = self.status_bar_model(cx)?;
-        let root_weak = cx.weak_entity();
+        let root_transfers = cx.weak_entity();
+        let root_sync = cx.weak_entity();
         Some(crate::status_bar::render_status_bar(
             &model,
             &self.palette,
             Some(move |window: &mut Window, cx: &mut gpui::App| {
-                let _ = root_weak.update(cx, |this, cx| {
+                let _ = root_transfers.update(cx, |this, cx| {
+                    this.toggle_transfers_dialog(window, cx);
+                });
+            }),
+            Some(move |window: &mut Window, cx: &mut gpui::App| {
+                let _ = root_sync.update(cx, |this, cx| {
                     this.open_dialog(DialogKind::Sync, window, cx);
                 });
             }),
@@ -3088,17 +3230,10 @@ impl Root {
             } else {
                 (String::new(), String::new(), None, 0, false)
             };
-        let mut active_transfers = 0usize;
-        for (id, _) in self.ws.panes() {
-            if let Some(f) = self.files_of_id(id, cx) {
-                active_transfers += f.read(cx).unfinished_transfers();
-            }
-        }
-        for d in &self.docks {
-            if let Some(f) = self.files_of_id(d.id, cx) {
-                active_transfers += f.read(cx).unfinished_transfers();
-            }
-        }
+        let active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
+            Some((self.window_id, self.unified_active_transfers(cx))),
+            cx,
+        );
         let sync_indicator = if self.is_temporary_session(cx) {
             None
         } else {
@@ -4659,7 +4794,8 @@ impl Root {
     /// A reconnect answer found no pane of the bookmark's kind to restart. When the pane is still
     /// there it is of another kind (the bookmark was changed while the request waited): say so.
     /// A pane that was closed meanwhile needs no message.
-    fn reconnect_dropped(&mut self, dest: &Dest, cx: &mut Context<Self>) {
+    fn reconnect_dropped(&mut self, bookmark_id: &str, dest: &Dest, cx: &mut Context<Self>) {
+        self.pending_ledger_resumes.clear_bookmark(bookmark_id);
         if let Dest::Pane { id, .. } = dest {
             self.cancel_pane_drop_uploads(*id, cx);
             if self.pane_any(*id).is_some() {
@@ -5273,8 +5409,8 @@ impl Root {
         self.closing_window = true;
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
-        cancel_panes_inband(&self.ws, &ids, cx);
         let mut waits = std::mem::take(&mut self.cleanups);
+        waits.extend(cancel_panes_inband(&self.ws, &ids, cx));
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
@@ -5723,12 +5859,20 @@ fn count_active_inband_transfers(
         .count()
 }
 
-fn cancel_panes_inband(ws: &Workspace<PaneState>, ids: &[PaneId], cx: &mut gpui::App) {
+fn cancel_panes_inband(
+    ws: &Workspace<PaneState>,
+    ids: &[PaneId],
+    cx: &mut gpui::App,
+) -> Vec<futures::channel::oneshot::Receiver<bool>> {
+    let mut waits = Vec::new();
     for id in ids {
-        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
-            tv.update(cx, |tv, cx| tv.cancel_inband(cx));
+        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx))
+            && let Some(rx) = tv.update(cx, |tv, cx| tv.cancel_inband_for_close(cx))
+        {
+            waits.push(rx);
         }
     }
+    waits
 }
 
 impl Root {
@@ -5736,12 +5880,36 @@ impl Root {
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(term_view) = view.terminal(cx) {
-            term_view.update(cx, |v, _| v.drop_gpu_images(window));
+            let rx = term_view.update(cx, |v, cx| {
+                let rx = v.cancel_inband_for_close(cx);
+                v.drop_gpu_images(window);
+                rx
+            });
+            if let Some(rx) = rx {
+                self.cleanups
+                    .retain_mut(|r| matches!(r.try_recv(), Ok(None)));
+                self.cleanups.push(rx);
+            }
         }
         if let Pane::RemoteDesktop(v) = view {
             v.update(cx, |v, cx| v.teardown(Some(window), cx));
         }
         if let Some(f) = view.files(cx) {
+            if let Some(hk) = f.read(cx).host_key().map(str::to_string) {
+                let closing_eid = f.entity_id();
+                let another_open = self
+                    .ws
+                    .panes()
+                    .filter_map(|(pid, _)| self.files_of_id(pid, cx))
+                    .chain(self.docks.iter().filter_map(|d| self.files_of_id(d.id, cx)))
+                    .any(|other| {
+                        other.entity_id() != closing_eid
+                            && other.read(cx).host_key() == Some(hk.as_str())
+                    });
+                if !another_open {
+                    self.pending_ledger_resumes.clear_host(&hk);
+                }
+            }
             // Its open dialogs die with it: they must not stay behind with no owner.
             for eid in f.read(cx).open_dialog_entities() {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
@@ -6606,6 +6774,9 @@ impl Root {
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
             ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
+            ModalRole::Transfers => {
+                self.transfers_dialog = None;
+            }
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust
@@ -7130,6 +7301,7 @@ impl Root {
     /// queued docked-browser opens release their `dock_opening` slot.
     fn cancel_pending(&mut self, cx: &mut Context<Self>) {
         for p in self.pending.take_all() {
+            self.pending_ledger_resumes.clear_bookmark(&p.bookmark_id);
             match p.dest {
                 Dest::SaveOffer(pane) => {
                     self.tell_offer(pane, OfferResult::UnlockCancelled, cx);
@@ -7490,6 +7662,7 @@ impl Root {
             Action::InbandReceiveFile => {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
             }
+            Action::ToggleTransfers => self.toggle_transfers_dialog(window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),
@@ -8053,9 +8226,8 @@ impl Root {
             match &ps.view {
                 Pane::Local(_) => out.local_panes += 1,
                 Pane::Ssh(v) => {
-                    if let Some(f) = v.read(cx).files_view() {
+                    if v.read(cx).files_view().is_some() {
                         out.files_panes += 1;
-                        out.active_transfers += f.read(cx).close_decision().unfinished();
                     } else {
                         out.ssh_panes += 1;
                     }
@@ -8068,12 +8240,435 @@ impl Root {
                 Pane::Notice(_) => {}
             }
         }
-        for d in &self.docks {
-            if let Some(f) = d.state.view.files(cx) {
-                out.active_transfers += f.read(cx).close_decision().unfinished();
+        out.active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
+            Some((self.window_id, self.unified_active_transfers(cx))),
+            cx,
+        );
+        out
+    }
+
+    pub(crate) fn set_transfers_dialog(
+        &mut self,
+        dialog: gpui::WeakEntity<crate::transfers_view::TransfersDialog>,
+    ) {
+        self.transfers_dialog = Some(dialog);
+    }
+
+    fn toggle_transfers_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .modals
+            .iter()
+            .rev()
+            .find(|m| m.role == ModalRole::Transfers)
+            .map(|m| m.id)
+        {
+            self.remove_modal(id, window, cx);
+            return;
+        }
+        self.open_dialog(DialogKind::Transfers, window, cx);
+    }
+
+    pub(crate) fn collect_all_live_transfers(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+        let local = self.collect_live_transfers(cx);
+        crate::window_hub::collect_live_transfers_across_windows_with_local(
+            Some((self.window_id, local)),
+            cx,
+        )
+    }
+
+    pub(crate) fn refresh_transfers_from_other_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(d_weak) = self.transfers_dialog.clone() {
+            cx.defer(move |cx| {
+                if let Some(d) = d_weak.upgrade() {
+                    d.update(cx, |d, cx| d.refresh_live(cx));
+                }
+            });
+        }
+        if crate::status_bar::enabled(&self.settings) || self.widgets_panel_visible {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn notify_transfers_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_transfers_from_other_window(cx);
+        let win = self.window_id;
+        cx.defer(move |cx| {
+            crate::window_hub::broadcast_transfers_changed(Some(win), cx);
+        });
+    }
+
+    pub(crate) fn unified_active_transfers_public(&self, cx: &gpui::App) -> usize {
+        self.unified_active_transfers(cx)
+    }
+
+    fn unified_active_transfers(&self, cx: &gpui::App) -> usize {
+        let mut active = 0usize;
+        for (id, ps) in self.ws.panes() {
+            if let Some(f) = self.files_of_id(id, cx) {
+                active += f.read(cx).unfinished_transfers();
+            }
+            if let Some(tv) = ps.view.terminal(cx)
+                && tv.read(cx).has_active_inband_transfer()
+            {
+                active += 1;
             }
         }
-        out
+        for d in &self.docks {
+            if let Some(f) = self.files_of_id(d.id, cx) {
+                active += f.read(cx).unfinished_transfers();
+            }
+        }
+        active
+    }
+
+    pub(crate) fn collect_live_transfers(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<crate::transfers_view::UnifiedTransferRow> {
+        let now = nekoterm_store::util::now_ms();
+        let mut rows = Vec::new();
+        for (id, ps) in self.ws.panes() {
+            if let Some(f) = self.files_of_id(id, cx) {
+                let weak = f.downgrade();
+                for snap in f.read(cx).live_transfer_snapshots() {
+                    rows.push(crate::transfers_view::row_from_sftp(
+                        &snap,
+                        weak.clone(),
+                        now,
+                    ));
+                }
+            }
+            if let Some(tv) = ps.view.terminal(cx)
+                && let Some(snap) = tv.read(cx).active_inband_snapshot()
+            {
+                rows.push(crate::transfers_view::row_from_inband(
+                    &snap,
+                    tv.downgrade(),
+                    now,
+                ));
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = self.files_of_id(d.id, cx) {
+                let weak = f.downgrade();
+                for snap in f.read(cx).live_transfer_snapshots() {
+                    rows.push(crate::transfers_view::row_from_sftp(
+                        &snap,
+                        weak.clone(),
+                        now,
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn clear_clean_finished_live_transfers(&mut self, cx: &mut Context<Self>) {
+        let mut views = Vec::new();
+        for (id, _) in self.ws.panes() {
+            if let Some(f) = self.files_of_id(id, cx) {
+                views.push(f);
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = self.files_of_id(d.id, cx) {
+                views.push(f);
+            }
+        }
+        for f in views {
+            f.update(cx, |f, cx| f.clear_clean_finished_rows(cx));
+        }
+        self.notify_transfers_changed(cx);
+    }
+
+    fn find_files_view_for_host_key(&self, host_key: &str, cx: &gpui::App) -> Option<FoundFiles> {
+        if host_key.is_empty() {
+            return None;
+        }
+        let mut connecting: Option<FoundFiles> = None;
+        let mut offline: Option<FoundFiles> = None;
+        for (id, ps) in self.ws.panes() {
+            if let Pane::Ssh(v) = &ps.view
+                && let Some(f) = v.read(cx).files_view()
+            {
+                let fr = f.read(cx);
+                if !fr.is_private() && fr.host_key() == Some(host_key) {
+                    let dest = v
+                        .read(cx)
+                        .files_destination()
+                        .unwrap_or_else(|| v.read(cx).current_destination());
+                    match fr.link_state() {
+                        crate::files::Link::Up => return Some(FoundFiles::Connected(f)),
+                        crate::files::Link::Connecting if connecting.is_none() => {
+                            connecting = Some(FoundFiles::Connecting(dest));
+                        }
+                        crate::files::Link::Down(_) if offline.is_none() => {
+                            offline = Some(FoundFiles::Offline {
+                                pane_id: id,
+                                is_dock: false,
+                                dest,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view
+                && let Some(f) = v.read(cx).files_view()
+            {
+                let fr = f.read(cx);
+                if !fr.is_private() && fr.host_key() == Some(host_key) {
+                    let dest = v
+                        .read(cx)
+                        .files_destination()
+                        .unwrap_or_else(|| v.read(cx).current_destination());
+                    match fr.link_state() {
+                        crate::files::Link::Up => return Some(FoundFiles::Connected(f)),
+                        crate::files::Link::Connecting if connecting.is_none() => {
+                            connecting = Some(FoundFiles::Connecting(dest));
+                        }
+                        crate::files::Link::Down(_) if offline.is_none() => {
+                            offline = Some(FoundFiles::Offline {
+                                pane_id: d.id,
+                                is_dock: true,
+                                dest,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        connecting.or(offline)
+    }
+
+    /// Standalone tab placement used when resuming a persisted SFTP transfer for a bookmark that
+    /// has no open `FilesView` yet (e.g. after an app restart): immediately visible, never
+    /// rejected by `install_dock`'s `host_still_open` guard, and never reaped by `reap_docks`.
+    fn resume_bookmark_placement() -> Placement {
+        Placement::NewTab
+    }
+
+    pub(crate) fn resume_ledger_sftp(
+        &mut self,
+        entry: nekoterm_store::TransferLedgerEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let safe_name = crate::ui::display::display_text(&entry.name, 80);
+        if self.pending_ledger_resumes.contains_entry_id(&entry.id) {
+            self.toast(
+                ToastLevel::Info,
+                format!("Already waiting to resume \"{safe_name}\"."),
+                cx,
+            );
+            return;
+        }
+        if let Some(found) = self.find_files_view_for_host_key(&entry.host_key, cx) {
+            match found {
+                FoundFiles::Connected(f) => {
+                    let res = f.update(cx, |f, cx| f.resume_from_ledger(entry, cx));
+                    match res {
+                        Ok(()) => {
+                            self.toast(ToastLevel::Info, format!("Resuming \"{safe_name}\"."), cx)
+                        }
+                        Err(msg) => self.toast(ToastLevel::Warning, msg, cx),
+                    }
+                    self.notify_transfers_changed(cx);
+                }
+                FoundFiles::Connecting(dest) => {
+                    let host_key = entry.host_key.clone();
+                    if self.pending_ledger_resumes.queue(host_key, entry, dest) {
+                        self.toast(
+                            ToastLevel::Info,
+                            format!("Waiting for connection to resume \"{safe_name}\"..."),
+                            cx,
+                        );
+                    }
+                }
+                FoundFiles::Offline {
+                    pane_id,
+                    is_dock,
+                    dest,
+                } => {
+                    let host_key = entry.host_key.clone();
+                    if self.pending_ledger_resumes.queue(host_key, entry, dest) {
+                        if is_dock {
+                            self.reconnect_dock(pane_id, false, window, cx);
+                        } else {
+                            self.connect_pane_again(pane_id, false, window, cx);
+                        }
+                        self.toast(
+                            ToastLevel::Info,
+                            format!("Reconnecting to resume \"{safe_name}\"..."),
+                            cx,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(bid) = nekoterm_store::pinned_paths::bookmark_id_from_host_key(&entry.host_key)
+        {
+            if !self.pending_ledger_resumes.mark_in_flight(&entry.id) {
+                self.toast(
+                    ToastLevel::Info,
+                    format!("Already waiting to resume \"{safe_name}\"."),
+                    cx,
+                );
+                return;
+            }
+            let bid = bid.to_string();
+            let bid_bg = bid.clone();
+            let entry_clone = entry.clone();
+            let svc = app::services(cx);
+            app::bg_in(
+                window,
+                cx,
+                move || {
+                    svc.and_then(|s| s.store().get_bookmark(&bid_bg).ok())
+                        .and_then(|b| match b.session {
+                            nekoterm_store::Session::Ssh(ssh) => {
+                                let (h, p, u) = crate::connect::resolved_destination(
+                                    &ssh.host,
+                                    ssh.port,
+                                    &ssh.username,
+                                );
+                                Some(nekoterm_store::Destination::new(&h, p, &u))
+                            }
+                            _ => None,
+                        })
+                },
+                move |this, expected_dest, window, cx| {
+                    this.pending_ledger_resumes.clear_in_flight(&entry_clone.id);
+                    let Some(expected_dest) = expected_dest else {
+                        this.toast(
+                            ToastLevel::Warning,
+                            "Cannot resume: SSH bookmark no longer exists. Connect to the host first."
+                                .into(),
+                            cx,
+                        );
+                        return;
+                    };
+                    let host_key = entry_clone.host_key.clone();
+                    let safe_name = crate::ui::display::display_text(&entry_clone.name, 80);
+                    if this
+                        .pending_ledger_resumes
+                        .queue(host_key, entry_clone, expected_dest)
+                    {
+                        this.connect_bookmark(
+                            bid,
+                            Dest::Files(Self::resume_bookmark_placement()),
+                            window,
+                            cx,
+                        );
+                        this.toast(
+                            ToastLevel::Info,
+                            format!("Connecting to resume \"{safe_name}\"..."),
+                            cx,
+                        );
+                    }
+                },
+            );
+            return;
+        }
+        // Check if an open non-private SSH terminal pane matches this host key.
+        let matching_ssh = self.ws.panes().into_iter().find_map(|(_, ps)| {
+            if let Pane::Ssh(v) = &ps.view {
+                let vr = v.read(cx);
+                if !vr.is_private()
+                    && vr.current_pin_host_key().as_deref() == Some(entry.host_key.as_str())
+                {
+                    return Some((v.clone(), ps.layers.clone(), vr.current_destination()));
+                }
+            }
+            None
+        });
+        if let Some((view, overrides, expected_dest)) = matching_ssh {
+            let host_key = entry.host_key.clone();
+            if self
+                .pending_ledger_resumes
+                .queue(host_key.clone(), entry, expected_dest)
+            {
+                let start = view.read(cx).start_for_files();
+                if self
+                    .open_ssh_at(
+                        start,
+                        SavedSecrets::default(),
+                        overrides,
+                        None,
+                        Placement::Dock,
+                        window,
+                        cx,
+                    )
+                    .is_some()
+                {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Opening SFTP to resume \"{safe_name}\"..."),
+                        cx,
+                    );
+                } else {
+                    self.pending_ledger_resumes.clear_host(&host_key);
+                }
+            }
+            return;
+        }
+        let safe_host = crate::ui::display::display_text(&entry.host_label, 80);
+        let host = if safe_host.is_empty() {
+            "that host"
+        } else {
+            safe_host.as_str()
+        };
+        self.toast(
+            ToastLevel::Warning,
+            format!(
+                "Host \"{host}\" is not connected. Connect and open Files to resume \"{safe_name}\".",
+            ),
+            cx,
+        );
+    }
+
+    pub(super) fn drain_pending_ledger_resumes(
+        &mut self,
+        files: &Entity<crate::files::FilesView>,
+        actual_dest: Option<nekoterm_store::Destination>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host_key) = files.read(cx).host_key().map(str::to_string) else {
+            return;
+        };
+        let (matched, retargeted) = self
+            .pending_ledger_resumes
+            .drain_verified(&host_key, actual_dest.as_ref());
+        for entry in retargeted {
+            let safe_name = crate::ui::display::display_text(&entry.name, 80);
+            self.toast(
+                ToastLevel::Warning,
+                format!("Skipped resuming \"{safe_name}\": destination host changed."),
+                cx,
+            );
+        }
+        if matched.is_empty() {
+            return;
+        }
+        for entry in matched {
+            let safe_name = crate::ui::display::display_text(&entry.name, 80);
+            let res = files.update(cx, |f, cx| f.resume_from_ledger(entry, cx));
+            if let Err(msg) = res {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("\"{safe_name}\" could not be resumed: {msg}"),
+                    cx,
+                );
+            }
+        }
+        self.notify_transfers_changed(cx);
     }
 
     /// Open the live port-forwards dialog for the active SSH pane (or explain why it cannot open).
@@ -10153,6 +10748,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let Some(svc) = app::services(cx) else {
+            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
@@ -10279,6 +10875,7 @@ impl Root {
             if let Some(opened) = opened
                 && opened.as_deref() != Some(trust.fingerprint.as_str())
             {
+                self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if auto {
                     if let Prepared::Stream(plan) = r {
                         plan.release_password();
@@ -10343,6 +10940,7 @@ impl Root {
                 Prepared::Stream(_) | Prepared::RemoteDesktop(_) | Prepared::Local { .. }
             )
         {
+            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
@@ -10501,7 +11099,9 @@ impl Root {
                         })
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane { .. }) => self.reconnect_dropped(&dest, cx),
+                    None if matches!(dest, Dest::Pane { .. }) => {
+                        self.reconnect_dropped(&bookmark_id, &dest, cx)
+                    }
                     None => {
                         if let Some(id) = self.open_ssh_at(
                             start,
@@ -10514,11 +11114,14 @@ impl Root {
                         ) {
                             self.note_opened_fingerprint(id, fingerprint);
                             self.close_replaced(&dest, Some(id), window, cx);
-                        } else if matches!(dest, Dest::Files(Placement::Dock)) {
-                            self.cancel_dock_opening(
-                                &files_toggle::HostKey::Bookmark(bookmark_id),
-                                cx,
-                            );
+                        } else {
+                            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
+                            if matches!(dest, Dest::Files(Placement::Dock)) {
+                                self.cancel_dock_opening(
+                                    &files_toggle::HostKey::Bookmark(bookmark_id),
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -10577,7 +11180,7 @@ impl Root {
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Pane { .. }) => {
                         plan.release_password();
-                        self.reconnect_dropped(&dest, cx);
+                        self.reconnect_dropped(&bookmark_id, &dest, cx);
                     }
                     None => {
                         if let Some(id) = self.open_stream_at(*plan, dest.placement(), window, cx) {
@@ -10628,7 +11231,7 @@ impl Root {
                     }
                     None if matches!(dest, Dest::Pane { .. }) => {
                         plan.release_password();
-                        self.reconnect_dropped(&dest, cx);
+                        self.reconnect_dropped(&bookmark_id, &dest, cx);
                     }
                     None => {
                         if let Some(id) =
@@ -10641,10 +11244,11 @@ impl Root {
                 }
             }
             Prepared::Local { bookmark, .. } => {
+                self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if let Dest::Pane { id, .. } = &dest {
                     self.cancel_pane_drop_uploads(*id, cx);
                     self.abort_auto_reconnect(*id, cx);
-                    self.reconnect_dropped(&dest, cx);
+                    self.reconnect_dropped(&bookmark_id, &dest, cx);
                     return;
                 }
                 if let nekoterm_store::Session::Local(l) = &bookmark.session
@@ -10694,6 +11298,7 @@ impl Root {
                 }
             }
             Prepared::BookmarkNotFound(msg) => {
+                self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if matches!(dest, Dest::Files(Placement::Dock)) {
                     self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
                 }
@@ -10714,6 +11319,7 @@ impl Root {
                 self.toast(ToastLevel::Error, msg, cx);
             }
             Prepared::Failed(msg) => {
+                self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
                 if matches!(dest, Dest::Files(Placement::Dock)) {
                     self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
                 }
@@ -13045,6 +13651,98 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 #[cfg(test)]
 mod tests {
     #[test]
+    fn pending_ledger_resumes_deduplicate_clear_on_cancel_and_reject_retargeted_host() {
+        use super::PendingLedgerResumes;
+        use nekoterm_store::{
+            Destination, TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus,
+        };
+
+        let sample = |id: &str, hk: &str| TransferLedgerEntry {
+            id: id.into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Download,
+            host_key: hk.into(),
+            host_label: "srv.example".into(),
+            name: "backup.tar.gz".into(),
+            local_path: "/tmp/backup.tar.gz".into(),
+            remote_path: "/srv/backup.tar.gz".into(),
+            total_bytes: Some(2048),
+            done_bytes: 1024,
+            checkpoint_acked: 1024,
+            is_dir: false,
+            status: TransferStatus::Interrupted,
+            error_text: String::new(),
+            partial_name: ".backup.tar.gz.0123456789abcdef.nekopart".into(),
+            local_dev: Some(1),
+            local_ino: Some(2),
+            write_seq: 3,
+            created_at: 10,
+            updated_at: 20,
+        };
+
+        let mut pending = PendingLedgerResumes::default();
+        let hk = nekoterm_store::pinned_paths::host_key_for_bookmark("bm-1");
+        let dest_old = Destination::new("old.example", 22, "alice");
+        let dest_new = Destination::new("evil.example", 22, "alice");
+
+        // In-flight deduplication blocks rapid double clicks while lookup runs.
+        assert!(pending.mark_in_flight("sftp:1"));
+        assert!(!pending.mark_in_flight("sftp:1"));
+        assert!(pending.contains_entry_id("sftp:1"));
+
+        // Queuing clears in_flight and deduplicates subsequent queue calls for the same id.
+        assert!(pending.queue(hk.clone(), sample("sftp:1", &hk), dest_old.clone()));
+        assert!(!pending.queue(hk.clone(), sample("sftp:1", &hk), dest_old.clone()));
+        assert!(!pending.mark_in_flight("sftp:1"));
+
+        // Cancelling Unlock / failing connect for bookmark clears pending resumes for that bookmark.
+        pending.clear_bookmark("bm-1");
+        assert!(!pending.contains_entry_id("sftp:1"));
+
+        // Re-queue and verify retargeted destination is refused (never drained to new host).
+        assert!(pending.queue(hk.clone(), sample("sftp:2", &hk), dest_old.clone()));
+        let (matched, retargeted) = pending.drain_verified(&hk, Some(&dest_new));
+        assert!(matched.is_empty());
+        assert_eq!(retargeted.len(), 1);
+        assert_eq!(retargeted[0].id, "sftp:2");
+
+        // Matching destination drains cleanly.
+        assert!(pending.queue(hk.clone(), sample("sftp:3", &hk), dest_old.clone()));
+        let (matched2, retargeted2) = pending.drain_verified(&hk, Some(&dest_old));
+        assert_eq!(matched2.len(), 1);
+        assert_eq!(matched2[0].id, "sftp:3");
+        assert!(retargeted2.is_empty());
+
+        // Bookmark edit clears all bookmark-keyed pending resumes while preserving host-keyed ones.
+        let hk_host = nekoterm_store::pinned_paths::host_key_for_target("alice", "old.example", 22);
+        assert!(pending.queue(hk.clone(), sample("sftp:4", &hk), dest_old.clone()));
+        assert!(pending.queue(
+            hk_host.clone(),
+            sample("sftp:5", &hk_host),
+            dest_old.clone()
+        ));
+        pending.clear_all_bookmarks();
+        assert!(!pending.contains_entry_id("sftp:4"));
+        assert!(pending.contains_entry_id("sftp:5"));
+
+        // Cross-restart bookmark resume opens a standalone NewTab (never Dock, which would be
+        // rejected by `install_dock` when no SSH terminal tab exists for that bookmark).
+        assert_eq!(
+            super::Root::resume_bookmark_placement(),
+            super::Placement::NewTab
+        );
+
+        // After an aborted/failed bookmark connect clears pending resumes, retrying the same
+        // transfer entry succeeds rather than stalling with "Already waiting to resume".
+        assert!(pending.mark_in_flight("sftp:retry"));
+        assert!(pending.queue(hk.clone(), sample("sftp:retry", &hk), dest_old.clone()));
+        pending.clear_bookmark("bm-1");
+        assert!(!pending.contains_entry_id("sftp:retry"));
+        assert!(pending.mark_in_flight("sftp:retry"));
+        assert!(pending.queue(hk.clone(), sample("sftp:retry", &hk), dest_old));
+    }
+
+    #[test]
     fn drop_paste_targets_never_include_broadcast_siblings() {
         let src = super::PaneId::alloc();
         let sib1 = super::PaneId::alloc();
@@ -15338,6 +16036,7 @@ mod gpui_tests {
         let about = DialogKind::About;
         let settings = DialogKind::Settings(SettingsSection::General);
         let settings_quick_new = DialogKind::SettingsQuickNew;
+        let transfers = DialogKind::Transfers;
         let drop_upload = DialogKind::DropUpload(crate::drop_upload_dialog::DropUploadSpec {
             host_label: "web-01".into(),
             summary: "notes.txt".into(),
@@ -15376,6 +16075,11 @@ mod gpui_tests {
                 "settings-quick-new",
                 crate::ui::modal::backdrop_dismisses(&settings_quick_new),
                 settings_quick_new,
+            ),
+            (
+                "transfers",
+                crate::ui::modal::backdrop_dismisses(&transfers),
+                transfers,
             ),
             (
                 "drop-upload",
@@ -16039,7 +16743,7 @@ mod inband_root_tests {
             );
 
             // Quit cancellation cancels both transfers and drains queued Ask with Skip.
-            cancel_panes_inband(&ws, &ids, app);
+            let _ = cancel_panes_inband(&ws, &ids, app);
         });
 
         assert_eq!(jh.join().expect("sink thread"), SinkOpen::Skip);
