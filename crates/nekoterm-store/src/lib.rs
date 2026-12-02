@@ -40,6 +40,7 @@ pub mod sync;
 mod sync_fs;
 pub mod theme;
 pub mod toolbar;
+pub mod transfer_ledger;
 pub mod triggers;
 pub mod util;
 pub mod vault;
@@ -57,4 +58,7 @@ pub use secrets::{SecretKey, SecretStore, SecretString};
 pub use settings::AppSettings;
 pub use store::{default_data_dir, default_export_dir, StartupSnapshot, Store, StoreEvent};
 pub use theme::{Color, Theme};
+pub use transfer_ledger::{
+    TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus,
+};
 pub use vault::Vault;

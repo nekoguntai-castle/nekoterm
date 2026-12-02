@@ -88,6 +88,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::Reconnect
         | Action::ReconnectFresh
         | Action::OpenFiles
+        | Action::ToggleTransfers
         | Action::PortForwards
         | Action::FilesArrangement
         | Action::SerialToggleDtr

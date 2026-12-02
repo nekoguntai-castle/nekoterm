@@ -840,19 +840,29 @@ async fn parked_read_at_zero_does_not_block_source_moved_replan() {
 
     let m2 = mem.clone();
     let new2 = new.clone();
-    let open_once = Arc::new(AtomicBool::new(false));
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let park_fstat1 = Arc::new(AtomicBool::new(false));
     let park_once = Arc::new(AtomicBool::new(false));
 
-    let (c, _srv) = serve(&mem, ServerCfg::default(), move |r: &Req| {
+    let (c, srv) = serve(&mem, ServerCfg::default(), move |r: &Req| {
         if r.ty == OPEN
             && r.path.as_deref() == Some("/src/moved")
-            && !open_once.swap(true, Ordering::SeqCst)
+            && open_count.fetch_add(1, Ordering::SeqCst) == 0
         {
             m2.file("/src/moved", new2.clone(), 0o644, 1_001);
+        }
+        if r.ty == FSTAT
+            && open_count.load(Ordering::SeqCst) == 1
+            && !park_fstat1.swap(true, Ordering::SeqCst)
+        {
+            // Hold FSTAT #1 until handle 1's pipelined READ(0) is parked on the server so pass 1
+            // always exercises dropping an in-flight parked READ(0) on replan.
+            return Hook::Park("fstat1".into());
         }
         if r.ty == READ
             && r.path.as_deref() == Some("/src/moved")
             && r.offset == 0
+            && open_count.load(Ordering::SeqCst) == 1
             && !park_once.swap(true, Ordering::SeqCst)
         {
             // Never released: pass 1 must replan immediately after FSTAT #1 sees the move.
@@ -864,19 +874,30 @@ async fn parked_read_at_zero_does_not_block_source_moved_replan() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("moved");
-    let res = tokio::time::timeout(
-        Duration::from_secs(5),
+    let dst_task = dst.clone();
+    let task = tokio::spawn(async move {
         run_transfer(
             &Place::Remote(c, "/src/moved".into()),
-            &Place::Local(dst.clone()),
+            &Place::Local(dst_task),
             dl_opts(),
             ControlToken::new(),
             |_| {},
-        ),
+        )
+        .await
+    });
+
+    wait_until(
+        || srv.is_parked("fstat1") && srv.is_parked("stale_read0"),
+        "handle 1 FSTAT #1 and READ(0) parked",
     )
-    .await
-    .expect("source_moved replan must not block on handle 1's parked READ(0)")
-    .unwrap();
+    .await;
+    srv.release("fstat1");
+
+    let res = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("source_moved replan must not block on handle 1's parked READ(0)")
+        .unwrap()
+        .unwrap();
 
     assert!(
         matches!(

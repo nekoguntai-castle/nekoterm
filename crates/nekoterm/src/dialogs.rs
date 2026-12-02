@@ -213,6 +213,15 @@ pub fn open(
             let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
             root.push_modal(d, ModalRole::General, prev, window, cx);
         }
+        DialogKind::Transfers => {
+            let initial_live = root.collect_all_live_transfers(cx);
+            let weak = cx.weak_entity();
+            let d = cx.new(|cx| {
+                crate::transfers_view::TransfersDialog::new(weak, initial_live, window, cx)
+            });
+            root.set_transfers_dialog(d.downgrade());
+            root.push_modal(d, ModalRole::Transfers, prev, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
     }
     if dismissable {
@@ -257,5 +266,7 @@ mod tests {
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
         assert!(can_open(&DialogKind::KnownHosts, false, false));
+        assert!(can_open(&DialogKind::Transfers, false, false));
+        assert!(can_open(&DialogKind::Transfers, true, true));
     }
 }
