@@ -85,6 +85,13 @@ if "$ROOT/scripts/linux/check-bin-version.sh" --bin "$WORK/nekoterm-good" --arch
   echo "FAIL: wrong-arch binary should have been refused" >&2; exit 1
 fi
 
+echo "==> package.sh rejects missing flag value with exit 2"
+RC=0
+"$ROOT/scripts/linux/package.sh" --arch 2>/dev/null || RC=$?
+if [ "$RC" -ne 2 ]; then
+  echo "FAIL: package.sh --arch without value should exit 2 (got $RC)" >&2; exit 1
+fi
+
 echo "==> package.sh creates tarball and verifies contents"
 printf 'synthetic third-party notice\n' >"$WORK/THIRD-PARTY-RUST.txt"
 "$ROOT/scripts/linux/package.sh" \
