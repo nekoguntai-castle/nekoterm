@@ -309,6 +309,40 @@ pub fn item_display_label(item: &ToolbarItem) -> String {
     }
 }
 
+/// Container sizing and wrap mode for [`render_toolbar`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolbarBarLayout {
+    pub wrap: bool,
+    pub clip_overflow: bool,
+    pub fixed_height: Option<f32>,
+    pub min_height: f32,
+    pub pad_y: f32,
+}
+
+/// Compute the container layout mode for the global toolbar strip.
+/// Normal mode stays a crisp single-row strip (`TOOLBAR_HEIGHT` with overflow clipping);
+/// customize mode wraps onto additional rows so `×` badges, spacer labels, and the trailing
+/// drop zone remain reachable without horizontal clipping.
+pub fn toolbar_bar_layout(is_edit: bool) -> ToolbarBarLayout {
+    if is_edit {
+        ToolbarBarLayout {
+            wrap: true,
+            clip_overflow: false,
+            fixed_height: None,
+            min_height: TOOLBAR_HEIGHT,
+            pad_y: 2.0,
+        }
+    } else {
+        ToolbarBarLayout {
+            wrap: false,
+            clip_overflow: true,
+            fixed_height: Some(TOOLBAR_HEIGHT),
+            min_height: TOOLBAR_HEIGHT,
+            pad_y: 0.0,
+        }
+    }
+}
+
 /// Render the global toolbar strip.
 pub fn render_toolbar(
     cfg: &ToolbarConfig,
@@ -318,25 +352,35 @@ pub fn render_toolbar(
     hooks: &ToolbarHooks,
 ) -> Stateful<Div> {
     let len = cfg.items.len();
+    let is_edit = hooks.edit.is_some();
+    let layout = toolbar_bar_layout(is_edit);
     let mut row = div()
         .id("global-toolbar")
+        .debug_selector(|| "global-toolbar".to_string())
         .w_full()
-        .h(px(TOOLBAR_HEIGHT))
+        .flex_none()
         .px_2()
         .flex()
         .flex_row()
         .items_center()
         .gap_1()
-        .overflow_hidden()
         .bg(hsla(p.panel))
         .border_b_1()
-        .border_color(hsla(if hooks.edit.is_some() {
-            p.accent
-        } else {
-            p.border
-        }));
+        .border_color(hsla(if is_edit { p.accent } else { p.border }));
 
-    if hooks.edit.is_none() {
+    if layout.wrap {
+        row = row
+            .min_h(px(layout.min_height))
+            .py(px(layout.pad_y))
+            .flex_wrap();
+    } else {
+        row = row.h(px(layout.fixed_height.unwrap_or(layout.min_height)));
+    }
+    if layout.clip_overflow {
+        row = row.overflow_hidden();
+    }
+
+    if !is_edit {
         let on_ctx = hooks.on_context_menu.clone();
         row = row.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             on_ctx(ev.position, window, cx);
@@ -359,6 +403,7 @@ pub fn render_toolbar(
         let drop_slot = edit.on_drop_slot.clone();
         let mut tail = div()
             .id("toolbar-drop-tail")
+            .debug_selector(|| "toolbar-drop-tail".to_string())
             .relative()
             .h(px(TOOLBAR_HEIGHT - 6.0))
             .min_w(px(28.0))
@@ -1010,6 +1055,23 @@ mod tests {
         assert!(tip.contains("clear and retry"));
     }
 
+    #[test]
+    fn toolbar_bar_layout_wraps_only_in_edit_mode() {
+        let normal = toolbar_bar_layout(false);
+        assert!(!normal.wrap);
+        assert!(normal.clip_overflow);
+        assert_eq!(normal.fixed_height, Some(TOOLBAR_HEIGHT));
+        assert_eq!(normal.min_height, TOOLBAR_HEIGHT);
+        assert_eq!(normal.pad_y, 0.0);
+
+        let edit = toolbar_bar_layout(true);
+        assert!(edit.wrap);
+        assert!(!edit.clip_overflow);
+        assert_eq!(edit.fixed_height, None);
+        assert_eq!(edit.min_height, TOOLBAR_HEIGHT);
+        assert!(edit.pad_y > 0.0);
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn toolbar_renders_at_expected_height_with_live_widgets_and_edit_mode(
@@ -1082,8 +1144,45 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("tb-drop-indicator-item").is_some());
+        let ind = vcx
+            .debug_bounds("tb-drop-indicator-item")
+            .expect("drop indicator item bounds");
+        let bar = vcx
+            .debug_bounds("global-toolbar")
+            .expect("global-toolbar bounds");
+        let tail = vcx
+            .debug_bounds("toolbar-drop-tail")
+            .expect("toolbar-drop-tail bounds");
+        assert!(
+            ind.right() <= bar.right(),
+            "indicator clipped past toolbar right edge: ind={ind:?}, bar={bar:?}"
+        );
+        assert!(
+            tail.right() <= bar.right(),
+            "trailing drop zone clipped past toolbar right edge: tail={tail:?}, bar={bar:?}"
+        );
         assert!(vcx.debug_bounds("tb-drop-indicator-tail").is_none());
+
+        // Narrow edit mode wraps onto additional rows without horizontal clipping.
+        vcx.simulate_resize(size(px(640.0), px(200.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let narrow_bar = vcx
+            .debug_bounds("global-toolbar")
+            .expect("narrow global-toolbar bounds");
+        let narrow_tail = vcx
+            .debug_bounds("toolbar-drop-tail")
+            .expect("narrow toolbar-drop-tail bounds");
+        assert!(
+            narrow_bar.size.height > px(TOOLBAR_HEIGHT),
+            "expected wrapped toolbar height > {TOOLBAR_HEIGHT}, got {:?}",
+            narrow_bar.size.height
+        );
+        assert!(
+            narrow_tail.right() <= narrow_bar.right(),
+            "narrow trailing drop zone clipped: tail={narrow_tail:?}, bar={narrow_bar:?}"
+        );
 
         // In a fresh empty toolbar window with drag_slot == Some(0), only the tail indicator renders.
         let empty_cfg = ToolbarConfig {

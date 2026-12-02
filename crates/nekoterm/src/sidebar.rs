@@ -4783,9 +4783,9 @@ pub(crate) fn next_age_tick(
 fn quick_connect_empty_tip(key: Option<&str>) -> String {
     match key {
         Some(k) => format!(
-            "Tip: Quick connect ({k}) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."
+            "Tip: Quick connect ({k}) reaches any SSH, telnet, serial, RDP or VNC host without saving it; tick Private to leave no trace."
         ),
-        None => "Tip: Quick connect reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace.".to_string(),
+        None => "Tip: Quick connect reaches any SSH, telnet, serial, RDP or VNC host without saving it; tick Private to leave no trace.".to_string(),
     }
 }
 
@@ -4887,6 +4887,9 @@ mod files_tip_tests {
         let key = km.label(&crate::actions::Action::QuickConnect);
         assert!(quick_connect_empty_tip(key.as_deref()).contains("(Ctrl+Alt+Q)"));
         assert!(!quick_connect_empty_tip(key.as_deref()).contains("Ctrl+Shift+N"));
+        assert!(
+            quick_connect_empty_tip(key.as_deref()).contains("SSH, telnet, serial, RDP or VNC")
+        );
         assert!(quick_connect_recent_empty_text(key.as_deref()).contains("(Ctrl+Alt+Q)"));
         assert!(!quick_connect_recent_empty_text(key.as_deref()).contains("Ctrl+Shift+N"));
 
@@ -4901,6 +4904,7 @@ mod files_tip_tests {
             "Quick connect"
         );
         assert!(!quick_connect_empty_tip(None).contains('('));
+        assert!(quick_connect_empty_tip(None).contains("SSH, telnet, serial, RDP or VNC"));
         assert!(!quick_connect_recent_empty_text(None).contains('('));
     }
 }

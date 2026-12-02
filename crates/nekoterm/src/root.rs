@@ -12533,38 +12533,43 @@ impl Render for Root {
         if let Some(bar) = self.render_global_toolbar(&p, cx) {
             root = root.child(bar);
         }
+        let mut workspace_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col();
         if let Some(b) = temp_banner {
-            root = root.child(b);
+            workspace_area = workspace_area.child(b);
         }
         // The update notice: a thin strip like the banner above, empty unless there is one.
-        root = root.child(self.update.clone());
+        workspace_area = workspace_area.child(self.update.clone());
         if let Some((q, _)) = &self.quick {
-            root = root.child(q.clone());
+            workspace_area = workspace_area.child(q.clone());
         }
         if let Some(bar) = self.broadcast_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
         if let Some(bar) = self.quick_save_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
-        root = root.child(body);
+        workspace_area = workspace_area.child(body);
         if let Some(bar) = self.build_status_bar(cx) {
-            root = root.child(bar);
+            workspace_area = workspace_area.child(bar);
         }
         if let Some((ed, _)) = &self.toolbar_editor {
-            root = root.child(
+            workspace_area = workspace_area.child(
                 div()
                     .id("toolbar-editor-layer")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height()))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
+                    .inset_0()
                     .flex()
                     .flex_col()
                     .child(ed.clone()),
             );
         }
+        root = root.child(workspace_area);
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
