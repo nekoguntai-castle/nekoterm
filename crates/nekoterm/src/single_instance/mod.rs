@@ -746,6 +746,7 @@ mod tests {
                 Open::Url("ssh://tester@127.0.0.1:2222".into()),
                 Open::Bookmark("My server".into()),
                 Open::Connect("u@h".into()),
+                Open::Dir(r"C:\Users\demo".into()),
             ],
             ..Default::default()
         };
@@ -805,6 +806,18 @@ mod tests {
         assert!(
             with_new_win.starts_with(r#"{"v":2,"#) && with_new_win.contains(r#""new_window":true"#)
         );
+        // `--dir` uses version 2 too (with or without `--new-window`).
+        let with_dir = encoded(Request {
+            open: vec![crate::deep_link::Open::Dir("/tmp".into())],
+            new_window: true,
+            ..Default::default()
+        });
+        assert!(
+            with_dir.starts_with(r#"{"v":2,"#)
+                && with_dir.contains(r#""kind":"dir""#)
+                && with_dir.contains(r#""new_window":true"#),
+            "{with_dir}"
+        );
     }
 
     #[test]
@@ -852,6 +865,10 @@ mod tests {
                 .join(",")
         );
         let long = format!(r#"[{{"kind":"url","text":"ssh://{}"}}]"#, "a".repeat(600));
+        let long_dir = format!(
+            r#"[{{"kind":"dir","text":"{}"}}]"#,
+            "a".repeat(crate::deep_link::MAX_DIR_LEN + 1)
+        );
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("not json", b"hello there".to_vec()),
             ("empty object", b"{}".to_vec()),
@@ -881,6 +898,7 @@ mod tests {
             ("open not a list", wire_json(2, &real_token, r#""ssh://h""#)),
             ("too many items", wire_json(2, &real_token, &many)),
             ("over-long item", wire_json(2, &real_token, &long)),
+            ("over-long dir", wire_json(2, &real_token, &long_dir)),
             ("oversized line", vec![b'a'; 200 * 1024]),
             (
                 "deeply nested",

@@ -1,19 +1,20 @@
 # Links and the command line
 
-Back to the [README](../../README.md). Registering NekoTerm with the operating system as the `ssh://` and `telnet://`
-handler is described in [deep-links.md](../deep-links.md).
+Back to the [README](../../README.md). Registering NekoTerm with the operating system as the `ssh://`, `telnet://`, `rdp://`, and `vnc://`
+handler (and Windows Explorer "Open in NekoTerm here") is described in [deep-links.md](../deep-links.md).
 
 ```
-nekoterm [URL]                          # ssh://[user@]host[:port]   telnet://host[:port]
-nekoterm --bookmark <name-or-id>        # a saved bookmark: its exact title (ignoring case) or its id
-nekoterm --connect <user@host[:port]>   # SSH
-nekoterm --help | --version             # print and exit; no window
-nekoterm -- <URL>                       # `--` ends the options
+nekoterm [--new-window] [URL]                       # ssh://[user@]host[:port], telnet://host[:port], rdp://[user@]host[:port], vnc://host[:port]
+nekoterm [--new-window] --bookmark <name-or-id>     # a saved bookmark: its exact title (ignoring case) or its id
+nekoterm [--new-window] --connect <user@host[:port]> # SSH
+nekoterm [--new-window] --dir <path>                # local shell in the given folder
+nekoterm --help | --version                         # print and exit; no window
+nekoterm -- <URL>                                   # `--` ends the options
 ```
 
 The older forms (`nekoterm ssh ...`, `telnet`, `serial`, `--selftest`) are unchanged. There is no `--profile` (a profile is
-the `NEKOTERM_DATA_DIR` folder, so another profile is simply another process with its own window) and no `--new-window` (there
-is one window).
+the `NEKOTERM_DATA_DIR` folder, so another profile is simply another process with its own window). `--new-window` opens a new
+NekoTerm window instead of reusing an existing one when handing over to a running instance.
 
 * **A link is outside input and asks first.** `ssh://` and `telnet://` links never connect by themselves. The window shows
   "Open a connection to user@host:port? This link came from outside NekoTerm." with the exact destination in ASCII (the port is
@@ -27,10 +28,17 @@ is one window).
   (ssh_config, host-key question, password prompt). An `ssh://` link only ever opens SSH, whatever the host is called. When a saved bookmark has
   exactly that host, port and user, a second button "Use bookmark ..." opens that bookmark through the ordinary bookmark path
   (vault unlock, saved-password binding, changed-bookmark checks). If your ssh_config maps the name to another host, the question says so.
-* **`--bookmark` and `--connect` typed in a terminal are your own act** and get no extra question, but every ordinary prompt
+* **`--bookmark`, `--connect`, and `--dir` are your own act** and get no extra question, but every ordinary prompt
   still applies (unlock, host key, password, the changed-bookmark and first-use questions). Only URL forms get the confirmation.
   A request handed over by a second launch is read the same way: it cannot tell who typed it, so a URL always asks, while
-  `--bookmark` and `--connect` do not (any program of the same user can already reach the same data folder).
+  `--bookmark`, `--connect`, and `--dir` do not (any program of the same user can already reach the same data folder).
+* **`--dir <path>`** opens a local shell tab in the given folder (respecting the configured default shell and profile).
+  Relative paths are resolved against the caller's working directory before hand-over so a running instance in another
+  directory still opens the intended folder, and trailing `/.` / `\.` components (such as Windows Explorer's `"%V."` on
+  drive roots like `C:\.`) are normalized. Empty/whitespace-only paths, paths over 4096 bytes, and paths with NUL or
+  control characters are refused without echoing the rejected path. If the folder does not exist or is not a directory at
+  open time, a warning toast is shown (and on cold start, if it was the only initial tab, NekoTerm still opens a normal
+  default local tab rather than an empty window).
 * **What a link may contain.** `ssh://[user@]host[:port]`, `telnet://host[:port]` (telnet has no user: the login is typed in
   the session or comes from a bookmark), one optional trailing `/`. Percent escapes are decoded and the result is checked like
   raw text. Refused with a one-line message and exit status 2 (the text itself is never printed or logged): a password
@@ -53,6 +61,5 @@ is one window).
   `MimeType=x-scheme-handler/ssh;x-scheme-handler/telnet;`. Nothing registers itself. For your user: install it as
   `~/.local/share/applications/nekoterm-url-handler.desktop` (with `Exec=` pointing at the binary), refresh that folder's
   desktop database, then `xdg-mime default nekoterm-url-handler.desktop x-scheme-handler/ssh x-scheme-handler/telnet`, and
-  check with `xdg-mime query default x-scheme-handler/ssh`. Windows and macOS: [docs/deep-links.md](../deep-links.md) (not implemented;
-  packaging work).
-* Not in this version: `sftp://`, `rdp://`, `vnc://`, opening a local shell in a directory from the command line, running a command.
+  check with `xdg-mime query default x-scheme-handler/ssh`. Windows and macOS: [docs/deep-links.md](../deep-links.md).
+* Not in this version: `sftp://`, running a command.

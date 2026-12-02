@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cli::{self, Options};
+use crate::os_reg::{self, ManifestOs, DEFAULT_REGKEY};
 use crate::payload::{self, Entry};
 use crate::plain;
 use crate::running;
@@ -17,7 +18,6 @@ use crate::sys::{self, Icon};
 const MANIFEST: &str = "install-manifest.txt";
 const MANIFEST_HEADER: &str = "NekoTerm-install-manifest 1";
 const UNINSTALLER: &str = "uninstall.exe";
-const DEFAULT_REGKEY: &str = "NekoTerm";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct Fail {
@@ -195,6 +195,7 @@ struct Manifest {
     files: Vec<String>,
     shortcuts: Vec<PathBuf>,
     regkey: String,
+    os: ManifestOs,
 }
 
 fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
@@ -228,6 +229,7 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
         files: vec![],
         shortcuts: vec![],
         regkey: DEFAULT_REGKEY.into(),
+        os: ManifestOs::default(),
     };
     for l in lines {
         let l = l.trim_end();
@@ -244,6 +246,8 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
             if cli::valid_regkey(v) {
                 m.regkey = v.to_string();
             }
+        } else {
+            m.os.parse_line(l);
         }
     }
     Ok(Some(m))
@@ -715,6 +719,25 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
         }
     }
 
+    let exe_path = dir.join("nekoterm.exe");
+    let exe_str = exe_path.display().to_string();
+    let manage_os = os_reg::should_manage(&regkey, o.no_os_integration);
+    let os_plan = manage_os.then(|| os_reg::build_plan(&exe_str));
+    let mut owned_schemes = Vec::new();
+    if let Some(plan) = &os_plan {
+        for (scheme, _) in &plan.direct_schemes {
+            let exists = sys::hkcu_key_exists(&os_reg::scheme_subkey(scheme));
+            let cmd = sys::read_hkcu_string(&os_reg::scheme_command_subkey(scheme), "");
+            if os_reg::should_claim_scheme(exists, cmd.as_deref()) {
+                owned_schemes.push((*scheme).to_string());
+            }
+        }
+    }
+    let manifest_os = ManifestOs {
+        os_integration: manage_os,
+        owned_schemes,
+    };
+
     // The manifest is the last file written.
     let total: usize = files.iter().map(|(_, d)| d.len()).sum();
     let mut mf = format!("{MANIFEST_HEADER}\nversion={version}\narch={arch}\nregkey={regkey}\n");
@@ -725,6 +748,7 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
     for s in &recorded {
         mf.push_str(&format!("shortcut={}\n", s.display()));
     }
+    manifest_os.append_lines(&mut mf);
     files.push((MANIFEST.into(), mf.into_bytes()));
 
     log(&format!(
@@ -750,7 +774,6 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
         }
     }
 
-    let exe_path = dir.join("nekoterm.exe");
     let unin = dir.join(UNINSTALLER);
     let entry = sys::write_uninstall_entry(
         &regkey,
@@ -758,7 +781,7 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             ("DisplayName", "NekoTerm".into()),
             ("DisplayVersion", version.clone()),
             ("Publisher", "NekoTerm".into()),
-            ("DisplayIcon", exe_path.display().to_string()),
+            ("DisplayIcon", exe_str.clone()),
             ("InstallLocation", dir.display().to_string()),
             (
                 "UninstallString",
@@ -778,6 +801,23 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
     let mut warnings = Vec::new();
     if let Err(e) = entry {
         warnings.push(format!("Apps & features entry: {e}"));
+    }
+    if let Some(plan) = &os_plan {
+        for spec in &plan.keys {
+            if let Err(e) = sys::write_hkcu_strings(&spec.subkey, &spec.values) {
+                warnings.push(format!("OS integration: {e}"));
+            }
+        }
+        for (scheme, specs) in &plan.direct_schemes {
+            if manifest_os.owned_schemes.iter().any(|s| s == scheme) {
+                for spec in specs {
+                    if let Err(e) = sys::write_hkcu_strings(&spec.subkey, &spec.values) {
+                        warnings.push(format!("OS integration ({scheme}): {e}"));
+                    }
+                }
+            }
+        }
+        sys::notify_assoc_changed();
     }
     let workdir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -1128,10 +1168,34 @@ fn uninstall(o: &Options) -> R<()> {
             }
         }
     }
-    if let Some(loc) = sys::read_uninstall_string(&m.regkey, "InstallLocation") {
-        if same(Path::new(&loc), &dir) && !sys::delete_uninstall_entry(&m.regkey) {
-            log("warning: could not delete the uninstall registry entry");
+    let loc = sys::read_uninstall_string(&m.regkey, "InstallLocation");
+    let owns_reg = loc.as_deref().is_some_and(|l| same(Path::new(l), &dir));
+    if owns_reg && !sys::delete_uninstall_entry(&m.regkey) {
+        log("warning: could not delete the uninstall registry entry");
+    }
+    let owns_os = m.os.os_integration
+        && os_reg::should_manage(&m.regkey, false)
+        && (owns_reg || loc.is_none());
+    if owns_os {
+        let exe_str = exe_path.display().to_string();
+        let scheme_cmds: Vec<(String, Option<String>)> =
+            m.os.owned_schemes
+                .iter()
+                .map(|s| {
+                    let cmd = sys::read_hkcu_string(&os_reg::scheme_command_subkey(s), "");
+                    (s.clone(), cmd)
+                })
+                .collect();
+        for tree in os_reg::owned_trees_to_delete(&m.os.owned_schemes, &scheme_cmds, &exe_str) {
+            if !sys::delete_hkcu_tree(&tree) {
+                log(&format!("warning: could not delete HKCU\\{tree}"));
+            }
         }
+        if !sys::delete_hkcu_value(os_reg::REGISTERED_APPS_KEY, os_reg::REGISTERED_APP_NAME) {
+            log("warning: could not delete RegisteredApplications\\NekoTerm");
+        }
+        sys::delete_hkcu_empty_key(os_reg::CAPABILITIES_ROOT);
+        sys::notify_assoc_changed();
     }
     let _ = fs::remove_file(dir.join(MANIFEST));
     // Empty folders, every level below the install folder, deepest first.

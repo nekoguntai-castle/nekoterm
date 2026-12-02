@@ -1856,9 +1856,13 @@ impl Root {
         let Some(initial) = self.initial.take() else {
             return;
         };
-        // A start with a link, `--bookmark`, `--connect`, `ssh` ... opens what was asked for
-        // instead of the default local shell (the shell was not prefetched either, see `main`).
+        // A start with a link, `--bookmark`, `--connect`, `--dir`, `ssh` ... opens what was asked
+        // for instead of the default local shell (the shell was not prefetched either, see `main`).
         let asked = !initial.is_empty();
+        let only_dirs = asked
+            && initial
+                .iter()
+                .all(|i| matches!(i, Initial::Open(crate::deep_link::Open::Dir(_))));
         self.open_requests(initial, window, cx);
         // Only the very first startup window restores update-restart tabs / startup restore and
         // opens "What's new".
@@ -1882,7 +1886,12 @@ impl Root {
         };
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
-        if self.ws.is_empty() && !asked {
+        if Self::should_open_default_after_initial(
+            self.ws.is_empty(),
+            asked,
+            only_dirs,
+            self.services_ready(),
+        ) {
             let usable = prefetch_usable(&self.settings);
             self.new_local_with(
                 None,
@@ -1900,6 +1909,18 @@ impl Root {
             self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
         }
         self.startup_restored = true;
+    }
+
+    /// Whether `open_initial` should open a fallback default local tab after processing `initial`.
+    /// When `--dir` was the only startup request and failed (leaving `ws` empty while services are
+    /// ready), the window still opens a default local tab rather than starting empty.
+    fn should_open_default_after_initial(
+        ws_empty: bool,
+        asked: bool,
+        only_dirs: bool,
+        services_ready: bool,
+    ) -> bool {
+        ws_empty && (!asked || (only_dirs && services_ready))
     }
 
     /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
@@ -12708,6 +12729,28 @@ pub(crate) fn ai_insert_warning_message(is_private: bool, cmd: &str, clean: &str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_initial_dir_opens_default_local_tab_instead_of_empty_window() {
+        assert!(super::Root::should_open_default_after_initial(
+            true, false, false, true
+        ));
+        assert!(super::Root::should_open_default_after_initial(
+            true, true, true, true
+        ));
+        // Valid `--dir` already opened a tab (`ws_empty == false`).
+        assert!(!super::Root::should_open_default_after_initial(
+            false, true, true, true
+        ));
+        // Async URL/bookmark/connect waits for user confirmation or lookup; don't add a local tab.
+        assert!(!super::Root::should_open_default_after_initial(
+            true, true, false, true
+        ));
+        // Store failed; wait until store is ready.
+        assert!(!super::Root::should_open_default_after_initial(
+            true, true, true, false
+        ));
+    }
+
     #[test]
     fn start_up_writes_the_migration_once() {
         let store = Store::open_in_memory().unwrap();

@@ -22,15 +22,19 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
     OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
-use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Programs, SHChangeNotify, SHGetKnownFolderPath, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
     MB_SETFOREGROUND, MB_YESNO,
@@ -579,6 +583,151 @@ pub fn delete_uninstall_entry(name: &str) -> bool {
     r == 0 || r == 2
 }
 
+pub fn hkcu_key_exists(subkey: &str) -> bool {
+    let mut key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated subkey name and out HKEY; closed if opened.
+    unsafe {
+        let r = RegOpenKeyExW(HKEY_CURRENT_USER, w(subkey).as_ptr(), 0, KEY_READ, &mut key);
+        if r == 0 {
+            RegCloseKey(key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Read a REG_SZ value under `HKCU\<subkey>`. Empty `value` reads `(Default)`.
+pub fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
+    const ERROR_MORE_DATA: u32 = 234;
+    let key_w = w(subkey);
+    let val_w = (!value.is_empty()).then(|| w(value));
+    let val_ptr = val_w.as_ref().map_or(null(), |v| v.as_ptr());
+    let get = |buf: *mut u16, size: &mut u32| -> u32 {
+        // SAFETY: both names are NUL-terminated (or null for `(Default)`), and the buffer agrees with `size`.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key_w.as_ptr(),
+                val_ptr,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf as *mut c_void,
+                size,
+            )
+        }
+    };
+    let mut size = 0u32;
+    if get(null_mut(), &mut size) != 0 {
+        return None;
+    }
+    for _ in 0..3 {
+        if size == 0 || size > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut got = (buf.len() * 2) as u32;
+        match get(buf.as_mut_ptr(), &mut got) {
+            0 => {
+                let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                return Some(String::from_utf16_lossy(&buf[..n]));
+            }
+            ERROR_MORE_DATA => size = got,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Create `HKCU\<subkey>` (including intermediate keys) and set REG_SZ values.
+/// Empty value name sets `(Default)`.
+pub fn write_hkcu_strings(subkey: &str, values: &[(&str, String)]) -> Result<(), String> {
+    let mut key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated names, out pointer, and sizes in bytes; key closed before returning.
+    unsafe {
+        let r = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w(subkey).as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &mut key,
+            null_mut(),
+        );
+        if r != 0 {
+            return Err(format!("cannot create HKCU\\{subkey} (error {r})"));
+        }
+        let mut res = Ok(());
+        for (n, v) in values {
+            let name_w = (!n.is_empty()).then(|| w(n));
+            let name_ptr = name_w.as_ref().map_or(null(), |s| s.as_ptr());
+            let d = w(v);
+            let r = RegSetValueExW(
+                key,
+                name_ptr,
+                0,
+                REG_SZ,
+                d.as_ptr() as *const u8,
+                (d.len() * 2) as u32,
+            );
+            if r != 0 {
+                res = Err(format!("cannot write HKCU\\{subkey}\\{n} (error {r})"));
+            }
+        }
+        RegCloseKey(key);
+        res
+    }
+}
+
+/// Recursively delete `HKCU\<subkey>` and its subkeys. Missing keys count as gone.
+pub fn delete_hkcu_tree(subkey: &str) -> bool {
+    // SAFETY: valid NUL-terminated subkey name; 2 = not found, 3 = path not found.
+    let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w(subkey).as_ptr()) };
+    matches!(r, 0 | 2 | 3)
+}
+
+/// Delete a single named value under `HKCU\<subkey>`. Missing key or value counts as gone.
+pub fn delete_hkcu_value(subkey: &str, value: &str) -> bool {
+    let mut key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated names; key closed before returning.
+    unsafe {
+        let r = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w(subkey).as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut key,
+        );
+        if matches!(r, 2 | 3) {
+            return true;
+        }
+        if r != 0 {
+            return false;
+        }
+        let del = RegDeleteValueW(key, w(value).as_ptr());
+        RegCloseKey(key);
+        matches!(del, 0 | 2)
+    }
+}
+
+/// Delete `HKCU\<subkey>` only if it exists and is empty (best-effort cleanup for parent keys).
+pub fn delete_hkcu_empty_key(subkey: &str) {
+    // SAFETY: valid NUL-terminated name; RegDeleteKeyW fails harmlessly if subkeys remain.
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, w(subkey).as_ptr());
+    }
+}
+
+/// Notify Windows Explorer that protocol/shell associations changed.
+pub fn notify_assoc_changed() {
+    // SAFETY: standard Shell notification with null item pointers.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+    }
+}
+
 // ---- shortcuts ----
 
 type Hr = i32;
@@ -805,5 +954,56 @@ mod tests {
         assert_eq!(read_uninstall_string(&e.0, "Empty"), Some(String::new()));
         assert_eq!(read_uninstall_string(&e.0, "Number"), None);
         assert_eq!(read_uninstall_string(&e.0, "Missing"), None);
+    }
+
+    #[test]
+    fn hkcu_tree_and_value_helpers_round_trip_and_clean_up() {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let root = format!(
+            "Software\\NekoTermTest-osreg-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        struct Guard(String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                delete_hkcu_tree(&self.0);
+            }
+        }
+        let _guard = Guard(root.clone());
+
+        let child = format!("{root}\\Capabilities\\URLAssociations");
+        assert!(!hkcu_key_exists(&child));
+        write_hkcu_strings(&root, &[("", "Root Default".into()), ("Keep", "1".into())])
+            .expect("write root");
+        write_hkcu_strings(
+            &child,
+            &[
+                ("", "DefaultVal".into()),
+                ("ssh", "NekoTerm.URL.ssh".into()),
+            ],
+        )
+        .expect("write child");
+
+        assert!(hkcu_key_exists(&root));
+        assert!(hkcu_key_exists(&child));
+        assert_eq!(read_hkcu_string(&root, ""), Some("Root Default".into()));
+        assert_eq!(read_hkcu_string(&child, ""), Some("DefaultVal".into()));
+        assert_eq!(
+            read_hkcu_string(&child, "ssh"),
+            Some("NekoTerm.URL.ssh".into())
+        );
+
+        assert!(delete_hkcu_value(&child, "ssh"));
+        assert_eq!(read_hkcu_string(&child, "ssh"), None);
+        assert!(delete_hkcu_value(&child, "missing"));
+
+        assert!(delete_hkcu_tree(&format!("{root}\\Capabilities")));
+        assert!(!hkcu_key_exists(&child));
+        assert!(hkcu_key_exists(&root));
+        assert_eq!(read_hkcu_string(&root, "Keep"), Some("1".into()));
+
+        assert!(delete_hkcu_tree(&root));
+        assert!(!hkcu_key_exists(&root));
     }
 }
