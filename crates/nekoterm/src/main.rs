@@ -39,6 +39,8 @@ mod dialogs;
 mod disconnect;
 mod discover;
 mod discover_ui;
+mod drop_escape;
+mod drop_upload_dialog;
 mod editor;
 mod files;
 mod files_toggle;

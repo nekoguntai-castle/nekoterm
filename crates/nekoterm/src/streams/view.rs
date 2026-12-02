@@ -65,6 +65,7 @@ pub enum StreamEvent {
     PasteRequested {
         text: String,
         hidden: bool,
+        broadcast: bool,
     },
     /// A clean end: close the pane (and its tab when it was the last).
     Close,
@@ -646,12 +647,15 @@ impl StreamView {
                 ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
                 ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
                 ViewEvent::Bell => cx.emit(StreamEvent::Bell),
-                ViewEvent::PasteRequested { text, hidden } => {
-                    cx.emit(StreamEvent::PasteRequested {
-                        text: text.clone(),
-                        hidden: *hidden,
-                    })
-                }
+                ViewEvent::PasteRequested {
+                    text,
+                    hidden,
+                    broadcast,
+                } => cx.emit(StreamEvent::PasteRequested {
+                    text: text.clone(),
+                    hidden: *hidden,
+                    broadcast: *broadcast,
+                }),
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
@@ -661,6 +665,7 @@ impl StreamView {
                     body: body.clone(),
                 }),
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
+                ViewEvent::ExternalDrop(_) => {}
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

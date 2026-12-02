@@ -329,6 +329,12 @@ pub fn files_title(host: &str, cwd: &[u8]) -> String {
     }
 }
 
+struct PendingUpload {
+    /// Confirmed remote directory, or `None` to upload into the SFTP home directory once resolved.
+    into: Option<RemotePath>,
+    paths: Vec<PathBuf>,
+}
+
 pub struct FilesView {
     host: String,
     link: Link,
@@ -410,6 +416,8 @@ pub struct FilesView {
     list_h: Rc<std::cell::Cell<f32>>,
     /// Docked: closes this browser (the × on its path line).
     dock_close: Option<rows::CrumbFn>,
+    /// Confirmed terminal-drop uploads waiting for SFTP connect or remote home resolution.
+    pending_uploads: Vec<PendingUpload>,
     /// Canonical host key, cached pinned folders, and monotonic load epoch.
     pin_state: pins::PinState,
     /// Store event subscription cleaned up in `Drop`.
@@ -576,6 +584,7 @@ impl FilesView {
             marked: false,
             list_h: Rc::new(std::cell::Cell::new(0.0)),
             dock_close: None,
+            pending_uploads: Vec::new(),
             pin_state: pins::PinState::new(private, pin_host_key),
             pins_sub: None,
             _pins_events_task: None,
@@ -597,16 +606,23 @@ impl FilesView {
         self.status = None;
         if self.cwd.is_empty() {
             let tx = self.tx.clone();
-            self.home_task = runtime::spawn(async move {
+            match runtime::spawn(async move {
                 let r = client.home().await;
                 let _ = tx.unbounded_send(Msg::Home(epoch, r));
-            })
-            .ok()
-            .map(AbortOnDrop);
+            }) {
+                Ok(h) => self.home_task = Some(AbortOnDrop(h)),
+                Err(_) => {
+                    self.drain_home_waiting_uploads(
+                        "Could not start the remote home lookup; queued upload was cancelled.",
+                        cx,
+                    );
+                }
+            }
         } else {
             let p = self.cwd.clone();
             self.start_list(p, true, cx);
         }
+        self.flush_pending_uploads(cx);
         cx.notify();
     }
 
@@ -615,6 +631,14 @@ impl FilesView {
             self.attach_epoch = self.attach_epoch.wrapping_add(1);
             self.properties_seq = self.properties_seq.wrapping_add(1);
             self.home_task = None;
+            if matches!(link, Link::Down(_)) && !self.pending_uploads.is_empty() {
+                self.pending_uploads.clear();
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection ended before the queued upload could start.".into(),
+                    cx,
+                );
+            }
             if self.editing_path {
                 self.editing_path = false;
                 self.reset_path_text(cx);
@@ -652,6 +676,150 @@ impl FilesView {
 
     pub fn title(&self) -> String {
         files_title(&self.host, self.cwd.as_bytes())
+    }
+
+    /// Current remote directory as UTF-8, if known and non-empty.
+    pub fn cwd_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.cwd.as_bytes())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True while an SFTP session is attached and active.
+    pub fn is_connected(&self) -> bool {
+        self.link == Link::Up
+    }
+
+    /// True if any terminal-drop uploads are still waiting for SFTP connect or home resolution.
+    pub fn has_pending_uploads(&self) -> bool {
+        !self.pending_uploads.is_empty()
+    }
+
+    /// Start uploading `paths` into `into` (or remote home when `None`), queueing until SFTP
+    /// attaches or home resolves if the connection is still coming up.
+    ///
+    /// Returns `true` if the upload was started or queued, or `false` if rejected (e.g. down,
+    /// empty, queue full, or home lookup failed to spawn).
+    pub fn queue_or_upload_paths(
+        &mut self,
+        into: Option<RemotePath>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let target = into.filter(|p| !p.is_empty());
+        match &self.link {
+            Link::Up => match target {
+                Some(dir) => {
+                    self.upload_paths(dir, paths, cx);
+                    true
+                }
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, paths, cx);
+                        true
+                    } else if self.pending_uploads.len()
+                        >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS
+                    {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "Too many uploads are already queued for this connection.".into(),
+                            cx,
+                        );
+                        false
+                    } else {
+                        self.pending_uploads
+                            .push(PendingUpload { into: None, paths });
+                        self.ensure_home_lookup(cx);
+                        !self.pending_uploads.is_empty()
+                    }
+                }
+            },
+            Link::Connecting => {
+                if self.pending_uploads.len() >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Too many uploads are already queued for this connection.".into(),
+                        cx,
+                    );
+                    return false;
+                }
+                self.pending_uploads.push(PendingUpload {
+                    into: target,
+                    paths,
+                });
+                true
+            }
+            Link::Down(_) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The connection is down, so nothing was uploaded.".into(),
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
+    fn drain_home_waiting_uploads(&mut self, msg: &str, cx: &mut Context<Self>) {
+        let before = self.pending_uploads.len();
+        self.pending_uploads.retain(|item| item.into.is_some());
+        if self.pending_uploads.len() < before {
+            self.toast(ToastLevel::Warning, msg.into(), cx);
+        }
+    }
+
+    fn ensure_home_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.home_task.is_some() || self.home.is_some() {
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.drain_home_waiting_uploads(
+                "Could not resolve the remote home folder; queued upload was cancelled.",
+                cx,
+            );
+            return;
+        };
+        let epoch = self.attach_epoch;
+        let tx = self.tx.clone();
+        match runtime::spawn(async move {
+            let r = client.home().await;
+            let _ = tx.unbounded_send(Msg::Home(epoch, r));
+        }) {
+            Ok(h) => self.home_task = Some(AbortOnDrop(h)),
+            Err(_) => {
+                self.drain_home_waiting_uploads(
+                    "Could not start the remote home lookup; queued upload was cancelled.",
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn flush_pending_uploads(&mut self, cx: &mut Context<Self>) {
+        if self.link != Link::Up || self.pending_uploads.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_uploads);
+        let mut waiting_home = Vec::new();
+        for item in pending {
+            match item.into {
+                Some(dir) => self.upload_paths(dir, item.paths, cx),
+                None => {
+                    if let Some(home) = self.home.clone() {
+                        self.upload_paths(home, item.paths, cx);
+                    } else {
+                        waiting_home.push(item);
+                    }
+                }
+            }
+        }
+        if !waiting_home.is_empty() {
+            self.pending_uploads = waiting_home;
+            self.ensure_home_lookup(cx);
+        }
     }
 
     /// Docked in the left panel (`Some(server name)`): the compact layout, with `close` behind a
@@ -978,6 +1146,7 @@ impl FilesView {
     pub fn close_decision(&self) -> CloseDecision {
         let base = close_decision(&self.board.rows);
         let active_edits = self.edits.sessions().len() + self.edits.pending_count();
+        let pending_uploads = self.pending_uploads.len();
         let sync_ops_running = usize::from(self.sync_ops.is_some());
         let in_flight: Vec<RemotePath> = self
             .edits
@@ -987,6 +1156,7 @@ impl FilesView {
             .map(|s| s.remote_path.clone())
             .collect();
         combine_close_decision(base, active_edits, in_flight, sync_ops_running)
+            .with_extra_queued(pending_uploads)
     }
 
     /// Cancel every transfer, sync-ops task, and edit session and wait (at most `bound`) for
@@ -1075,9 +1245,14 @@ impl FilesView {
                 if self.cwd.is_empty() && self.pending_cwd.is_none() {
                     self.start_list(h, false, cx);
                 }
+                self.flush_pending_uploads(cx);
             }
             Msg::Home(_, Err(e)) => {
                 self.home_task = None;
+                self.drain_home_waiting_uploads(
+                    "Could not resolve the remote home folder; queued upload was cancelled.",
+                    cx,
+                );
                 self.say(
                     format!("Could not find the home folder: {}", plain_error(&e)),
                     true,
@@ -6064,6 +6239,48 @@ mod focus_tests {
                 assert!(v.editing_path);
                 v.set_link(Link::Connecting, cx);
                 assert!(!v.editing_path, "disconnect must exit editing_path");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pending_drop_uploads_block_silent_close_and_enforce_queue_cap(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.close_decision(), CloseDecision::Close);
+                // Queue up to the cap while connecting.
+                for i in 0..crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
+                    let ok = v.queue_or_upload_paths(
+                        Some(RemotePath::from("/tmp")),
+                        vec![PathBuf::from(format!("/local/f{i}.txt"))],
+                        cx,
+                    );
+                    assert!(ok, "batch {i} should queue");
+                }
+                // One more exceeds the cap and is refused.
+                assert!(!v.queue_or_upload_paths(
+                    Some(RemotePath::from("/tmp")),
+                    vec![PathBuf::from("/local/overflow.txt")],
+                    cx,
+                ));
+                assert_eq!(
+                    v.close_decision(),
+                    CloseDecision::Ask {
+                        running: 0,
+                        queued: crate::drop_escape::MAX_PENDING_DROP_UPLOADS,
+                        paused: 0,
+                        failed: 0,
+                        edits: 0,
+                        places: Vec::new(),
+                    }
+                );
+                // Disconnect clears pending uploads so close_decision returns to Close.
+                v.set_link(Link::Down("lost".into()), cx);
+                assert!(!v.has_pending_uploads());
+                assert_eq!(v.close_decision(), CloseDecision::Close);
             });
         });
     }

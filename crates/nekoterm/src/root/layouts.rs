@@ -424,6 +424,7 @@ impl Root {
                         size,
                         local_session,
                         None,
+                        None,
                         Layers::default(),
                         None,
                         None,
@@ -614,6 +615,7 @@ impl Root {
                     self.build_local_entry(
                         pane_id,
                         size,
+                        None,
                         None,
                         None,
                         Layers::default(),
