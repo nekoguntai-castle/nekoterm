@@ -611,6 +611,8 @@ pub enum SshEvent {
     LeaveFiles,
     /// A right click on a row of the file browser inside: the window draws the menu.
     FilesMenu(crate::files::menu::MenuRequest),
+    /// The file browser modified a local folder (downloads or compare/sync ops): refresh local view.
+    FilesLocalChanged(std::path::PathBuf),
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -3972,6 +3974,9 @@ impl SshView {
                             cx.emit(SshEvent::TitleChanged)
                         }
                         FilesEvent::TransfersChanged => cx.emit(SshEvent::TransfersChanged),
+                        FilesEvent::LocalChanged(p) => {
+                            cx.emit(SshEvent::FilesLocalChanged(p.clone()))
+                        }
                     }));
                     self.files = Some((target, view));
                 }

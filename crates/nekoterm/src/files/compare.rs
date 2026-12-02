@@ -1,0 +1,1405 @@
+//! Directory compare & sync dialog: pure diff/selection state (`CompareState`) and the
+//! [`CompareDialog`] modal for reviewing and applying local ↔ remote SFTP folder syncs.
+
+use super::board::plain_error;
+use super::model::{format_size, safe_text};
+use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, Window, div, px,
+};
+use nekoterm_core::ssh::runtime;
+use nekoterm_core::ssh::sftp::{
+    CancellationToken, CompareOptions, CompareResult, DiffEntry, DiffStatus, EntryMeta,
+    PlannedAction, RemotePath, SftpClient, SftpError, SyncDirection, SyncOp, compare_dirs,
+    plan_sync_result,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Current scan lifecycle state of the Compare & Sync dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanPhase {
+    Scanning,
+    Ready,
+    Error(String),
+}
+
+/// One displayed row combining a [`DiffEntry`], its [`PlannedAction`], and user check state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareRow {
+    pub entry: DiffEntry,
+    pub action: PlannedAction,
+    pub checked: bool,
+}
+
+impl CompareRow {
+    pub fn actionable(&self) -> bool {
+        self.action.op != SyncOp::Skip
+    }
+}
+
+/// Live counts and byte totals of checked sync operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub uploads: usize,
+    pub upload_bytes: u64,
+    pub downloads: usize,
+    pub download_bytes: u64,
+    pub deletes_remote: usize,
+    pub deletes_local: usize,
+    pub total_checked: usize,
+}
+
+impl SyncSummary {
+    pub fn total_deletes(self) -> usize {
+        self.deletes_remote + self.deletes_local
+    }
+}
+
+/// Pure, UI-free state machine for directory comparison and sync selection.
+#[derive(Clone, Debug)]
+pub struct CompareState {
+    pub phase: ScanPhase,
+    pub scan_gen: u64,
+    pub direction: SyncDirection,
+    pub show_unchanged: bool,
+    pub include_hidden: bool,
+    pub allow_deletes: bool,
+    pub result: Option<CompareResult>,
+    pub rows: Vec<CompareRow>,
+}
+
+impl Default for CompareState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompareState {
+    pub fn new() -> Self {
+        Self {
+            phase: ScanPhase::Scanning,
+            scan_gen: 0,
+            direction: SyncDirection::UploadChanges,
+            show_unchanged: false,
+            include_hidden: false,
+            allow_deletes: false,
+            result: None,
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn compare_options(&self) -> CompareOptions {
+        CompareOptions {
+            include_hidden: self.include_hidden,
+            ..CompareOptions::default()
+        }
+    }
+
+    /// Start a new scan generation, invalidating any earlier in-flight scan and clearing
+    /// `allow_deletes`, `result`, and `rows` so a refresh never arms deletes on newly found files.
+    pub fn begin_scan(&mut self) -> u64 {
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.phase = ScanPhase::Scanning;
+        self.allow_deletes = false;
+        self.result = None;
+        self.rows.clear();
+        self.scan_gen
+    }
+
+    /// Apply a completed scan result. Returns `false` when `scan_gen` is stale and dropped.
+    pub fn finish_scan(&mut self, scan_gen: u64, res: Result<CompareResult, String>) -> bool {
+        if scan_gen != self.scan_gen {
+            return false;
+        }
+        match res {
+            Ok(result) => {
+                if !result.allows_mirror_deletes() {
+                    self.allow_deletes = false;
+                }
+                self.result = Some(result);
+                self.phase = ScanPhase::Ready;
+                self.recompute_plan();
+            }
+            Err(err) => {
+                self.allow_deletes = false;
+                self.result = None;
+                self.rows.clear();
+                self.phase = ScanPhase::Error(err);
+            }
+        }
+        true
+    }
+
+    /// True when Mirror deletes may be enabled (Mirror mode AND a complete, non-truncated scan).
+    pub fn deletes_permitted(&self) -> bool {
+        self.direction.is_mirror()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(CompareResult::allows_mirror_deletes)
+    }
+
+    /// Switch sync direction. Always clears `allow_deletes` so deletes remain strictly opt-in.
+    pub fn set_direction(&mut self, direction: SyncDirection) {
+        if self.direction == direction {
+            return;
+        }
+        self.direction = direction;
+        self.allow_deletes = false;
+        self.recompute_plan();
+    }
+
+    /// Enable or disable deletes (only permitted in Mirror modes with a complete scan).
+    pub fn set_allow_deletes(&mut self, allow: bool) {
+        let effective = allow && self.deletes_permitted();
+        if self.allow_deletes == effective {
+            return;
+        }
+        self.allow_deletes = effective;
+        self.recompute_plan();
+    }
+
+    pub fn set_show_unchanged(&mut self, show: bool) {
+        self.show_unchanged = show;
+    }
+
+    pub fn set_include_hidden(&mut self, include: bool) {
+        self.include_hidden = include;
+    }
+
+    fn recompute_plan(&mut self) {
+        let Some(res) = &self.result else {
+            self.rows.clear();
+            return;
+        };
+        if !res.allows_mirror_deletes() {
+            self.allow_deletes = false;
+        }
+        let allow_deletes = self.allow_deletes && self.direction.is_mirror();
+        let planned = plan_sync_result(res, self.direction, allow_deletes);
+        let mut by_path: HashMap<String, PlannedAction> = HashMap::with_capacity(planned.len());
+        for act in planned {
+            by_path.insert(act.rel_path.clone(), act);
+        }
+        self.rows = res
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let action = by_path.remove(&entry.rel_path)?;
+                let checked = action.op != SyncOp::Skip;
+                Some(CompareRow {
+                    entry: entry.clone(),
+                    action,
+                    checked,
+                })
+            })
+            .collect();
+    }
+
+    /// Row indices currently visible in the diff table.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.show_unchanged || r.entry.status != DiffStatus::Same)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Toggle the checked state of a single row (ignored for `Skip` rows).
+    pub fn toggle_row(&mut self, idx: usize) {
+        if let Some(row) = self.rows.get_mut(idx)
+            && row.actionable()
+        {
+            row.checked = !row.checked;
+        }
+    }
+
+    /// Check all actionable rows.
+    pub fn select_all(&mut self) {
+        for row in &mut self.rows {
+            if row.actionable() {
+                row.checked = true;
+            }
+        }
+    }
+
+    /// Uncheck all rows.
+    pub fn select_none(&mut self) {
+        for row in &mut self.rows {
+            row.checked = false;
+        }
+    }
+
+    /// Count of rows currently planned as deletes (checked or unchecked) when Mirror + allow_deletes.
+    pub fn planned_delete_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r.action.op, SyncOp::DeleteRemote | SyncOp::DeleteLocal))
+            .count()
+    }
+
+    /// Checked actions ordered safely for execution (parent dirs before children for transfers,
+    /// children before parent dirs for deletes).
+    pub fn checked_actions(&self) -> Vec<PlannedAction> {
+        let Some(res) = &self.result else {
+            return Vec::new();
+        };
+        let checked_paths: HashMap<&str, bool> = self
+            .rows
+            .iter()
+            .filter(|r| r.checked && r.actionable())
+            .map(|r| (r.entry.rel_path.as_str(), true))
+            .collect();
+        if checked_paths.is_empty() {
+            return Vec::new();
+        }
+        let allow_deletes = self.allow_deletes && self.deletes_permitted();
+        plan_sync_result(res, self.direction, allow_deletes)
+            .into_iter()
+            .filter(|a| a.op != SyncOp::Skip && checked_paths.contains_key(a.rel_path.as_str()))
+            .collect()
+    }
+
+    /// Live summary of checked actions.
+    pub fn summary(&self) -> SyncSummary {
+        let mut s = SyncSummary::default();
+        for row in &self.rows {
+            if !row.checked || !row.actionable() {
+                continue;
+            }
+            s.total_checked += 1;
+            match row.action.op {
+                SyncOp::Upload => {
+                    s.uploads += 1;
+                    s.upload_bytes = s.upload_bytes.saturating_add(row.action.bytes);
+                }
+                SyncOp::Download => {
+                    s.downloads += 1;
+                    s.download_bytes = s.download_bytes.saturating_add(row.action.bytes);
+                }
+                SyncOp::DeleteRemote => s.deletes_remote += 1,
+                SyncOp::DeleteLocal => s.deletes_local += 1,
+                SyncOp::Skip => {}
+            }
+        }
+        s
+    }
+
+    pub fn can_apply(&self) -> bool {
+        self.phase == ScanPhase::Ready && self.summary().total_checked > 0
+    }
+
+    /// Formatted footer summary: `(main_text, optional_danger_delete_text)`.
+    pub fn format_summary(&self) -> (String, Option<String>) {
+        if self.phase == ScanPhase::Scanning {
+            return ("Scanning folders...".into(), None);
+        }
+        let s = self.summary();
+        if s.total_checked == 0 {
+            return ("No changes selected".into(), None);
+        }
+        let mut parts = Vec::new();
+        if s.uploads > 0 {
+            parts.push(format!(
+                "{} upload{} ({})",
+                s.uploads,
+                if s.uploads == 1 { "" } else { "s" },
+                format_size(s.upload_bytes)
+            ));
+        }
+        if s.downloads > 0 {
+            parts.push(format!(
+                "{} download{} ({})",
+                s.downloads,
+                if s.downloads == 1 { "" } else { "s" },
+                format_size(s.download_bytes)
+            ));
+        }
+        let danger = if s.deletes_remote > 0 {
+            Some(format!(
+                "{} remote delete{}",
+                s.deletes_remote,
+                if s.deletes_remote == 1 { "" } else { "s" }
+            ))
+        } else if s.deletes_local > 0 {
+            Some(format!(
+                "{} local delete{}",
+                s.deletes_local,
+                if s.deletes_local == 1 { "" } else { "s" }
+            ))
+        } else {
+            None
+        };
+        let main = if parts.is_empty() {
+            String::new()
+        } else {
+            parts.join(", ")
+        };
+        (main, danger)
+    }
+}
+
+fn direction_label(dir: SyncDirection) -> &'static str {
+    match dir {
+        SyncDirection::UploadChanges => "Upload",
+        SyncDirection::DownloadChanges => "Download",
+        SyncDirection::TwoWayNewest => "Two-way",
+        SyncDirection::MirrorToRemote => "Mirror \u{2192} Remote",
+        SyncDirection::MirrorToLocal => "Mirror \u{2192} Local",
+    }
+}
+
+fn direction_tooltip(dir: SyncDirection) -> &'static str {
+    match dir {
+        SyncDirection::UploadChanges => {
+            "Upload local-only, newer, or different-size files to remote"
+        }
+        SyncDirection::DownloadChanges => {
+            "Download remote-only, newer, or different-size files to local"
+        }
+        SyncDirection::TwoWayNewest => {
+            "Copy newer and unique files in both directions (conflicts skipped)"
+        }
+        SyncDirection::MirrorToRemote => {
+            "Upload local changes to remote; optionally delete extra remote items"
+        }
+        SyncDirection::MirrorToLocal => {
+            "Download remote changes to local; optionally delete extra local items"
+        }
+    }
+}
+
+fn status_badge(status: DiffStatus, p: &Palette) -> (&'static str, nekoterm_store::Color) {
+    match status {
+        DiffStatus::OnlyLocal => ("Only local", p.ok),
+        DiffStatus::OnlyRemote => ("Only remote", p.accent_fg),
+        DiffStatus::LocalNewer => ("Local newer", p.ok),
+        DiffStatus::RemoteNewer => ("Remote newer", p.accent_fg),
+        DiffStatus::SizeDiffers => ("Size differs", p.warn),
+        DiffStatus::TypeConflict => ("Type conflict", p.danger),
+        DiffStatus::NameConflict => ("Name conflict", p.danger),
+        DiffStatus::UnsafeLocalName => ("Unsafe name", p.danger),
+        DiffStatus::Same => ("Same", p.text_dim),
+        DiffStatus::SkippedSymlink => ("Symlink", p.text_dim),
+    }
+}
+
+fn action_badge(op: SyncOp, p: &Palette) -> (&'static str, nekoterm_store::Color) {
+    match op {
+        SyncOp::Upload => ("\u{2192} Upload", p.ok),
+        SyncOp::Download => ("\u{2190} Download", p.accent_fg),
+        SyncOp::DeleteRemote => ("\u{2715} Delete remote", p.danger),
+        SyncOp::DeleteLocal => ("\u{2715} Delete local", p.danger),
+        SyncOp::Skip => ("Skip", p.text_dim),
+    }
+}
+
+fn format_meta_size(meta: Option<EntryMeta>) -> String {
+    match meta {
+        None => "\u{2014}".into(),
+        Some(m) if m.is_dir => "Folder".into(),
+        Some(m) => format_size(m.size),
+    }
+}
+
+/// Event emitted by [`CompareDialog`] when the user applies a sync or closes the dialog.
+pub enum CompareEvent {
+    Apply {
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        actions: Vec<PlannedAction>,
+    },
+    Close,
+}
+
+type ScanMsg = (u64, Result<CompareResult, String>);
+
+pub struct CompareDialog {
+    local_root: PathBuf,
+    remote_root: RemotePath,
+    client: SftpClient,
+    state: CompareState,
+    cancel: Option<CancellationToken>,
+    scan_task: Option<tokio::task::JoinHandle<()>>,
+    tx: mpsc::UnboundedSender<ScanMsg>,
+    _pump: Task<()>,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    close_focus: FocusHandle,
+    did_focus: bool,
+    submitted: bool,
+}
+
+impl EventEmitter<CompareEvent> for CompareDialog {}
+
+impl Focusable for CompareDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Drop for CompareDialog {
+    fn drop(&mut self) {
+        self.cancel_scan();
+    }
+}
+
+impl CompareDialog {
+    pub fn new(
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        client: SftpClient,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded::<ScanMsg>();
+        let pump = cx.spawn(async move |this, cx| {
+            while let Some((gen_id, res)) = rx.next().await {
+                if this
+                    .update(cx, |d, cx| {
+                        if d.state.finish_scan(gen_id, res) {
+                            d.cancel = None;
+                            d.scan_task = None;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let close_focus = cx.focus_handle().tab_stop(true);
+        let mut dialog = Self {
+            local_root,
+            remote_root,
+            client,
+            state: CompareState::new(),
+            cancel: None,
+            scan_task: None,
+            tx,
+            _pump: pump,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            close_focus,
+            did_focus: false,
+            submitted: false,
+        };
+        dialog.start_scan(cx);
+        dialog
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(tok) = self.cancel.take() {
+            tok.cancel();
+        }
+        if let Some(handle) = self.scan_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        self.cancel_scan();
+        let gen_id = self.state.begin_scan();
+        let tok = CancellationToken::new();
+        self.cancel = Some(tok.clone());
+
+        let client = self.client.clone();
+        let local_root = self.local_root.clone();
+        let remote_root = self.remote_root.clone();
+        let opts = self.state.compare_options();
+        let tx = self.tx.clone();
+
+        match runtime::spawn(async move {
+            let res = compare_dirs(&client, &local_root, &remote_root, &opts, &tok).await;
+            match res {
+                Ok(r) => {
+                    let _ = tx.unbounded_send((gen_id, Ok(r)));
+                }
+                Err(SftpError::Cancelled) => {
+                    // Superseded or closed: nothing to report.
+                }
+                Err(e) => {
+                    let _ = tx.unbounded_send((gen_id, Err(plain_error(&e))));
+                }
+            }
+        }) {
+            Ok(h) => {
+                self.scan_task = Some(h);
+            }
+            Err(_) => {
+                self.cancel = None;
+                self.state
+                    .finish_scan(gen_id, Err("Could not start folder comparison.".into()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.submitted || !self.state.can_apply() {
+            return;
+        }
+        let actions = self.state.checked_actions();
+        if actions.is_empty() {
+            return;
+        }
+        self.submitted = true;
+        self.cancel_scan();
+        cx.emit(CompareEvent::Apply {
+            local_root: self.local_root.clone(),
+            remote_root: self.remote_root.clone(),
+            actions,
+        });
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.submitted {
+            return;
+        }
+        self.submitted = true;
+        self.cancel_scan();
+        cx.emit(CompareEvent::Close);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.close(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_diff_rows(
+        &self,
+        visible: &[usize],
+        range: std::ops::Range<usize>,
+        me: &Entity<Self>,
+        p: Palette,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(range.len());
+        let hover = p.hover;
+        for vis_ix in range {
+            let Some(&row_ix) = visible.get(vis_ix) else {
+                continue;
+            };
+            let Some(row) = self.state.rows.get(row_ix) else {
+                continue;
+            };
+            let actionable = row.actionable();
+            let (st_label, st_color) = status_badge(row.entry.status, &p);
+            let (act_label, act_color) = action_badge(row.action.op, &p);
+            let mut path_text = safe_text(row.entry.rel_path.as_bytes());
+            if row.action.is_dir {
+                path_text.push('/');
+            }
+            let local_sz = format_meta_size(row.entry.local);
+            let remote_sz = format_meta_size(row.entry.remote);
+            let me_toggle = me.clone();
+
+            let check_box = div()
+                .size(px(14.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(hsla(if !actionable {
+                    p.disabled_fg
+                } else if row.checked {
+                    p.accent
+                } else {
+                    p.text_dim
+                }))
+                .bg(hsla(if !actionable {
+                    p.disabled_bg
+                } else if row.checked {
+                    p.accent
+                } else {
+                    p.input_bg
+                }))
+                .text_color(hsla(if actionable {
+                    p.accent_text
+                } else {
+                    p.disabled_fg
+                }))
+                .text_size(px(10.0))
+                .child(if row.checked && actionable {
+                    "\u{2713}"
+                } else {
+                    ""
+                });
+
+            let mut item = div()
+                .id(("compare-row", row_ix))
+                .h(px(24.0))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .pl(px(8.0))
+                .pr(px(SCROLLBAR_GUTTER + 4.0))
+                .border_b_1()
+                .border_color(hsla(p.border))
+                .text_size(px(12.0))
+                .text_color(hsla(if actionable { p.text } else { p.text_dim }))
+                .child(div().w(px(20.0)).flex_none().child(check_box))
+                .child(
+                    div()
+                        .w(px(94.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(hsla(st_color))
+                        .truncate()
+                        .child(st_label),
+                )
+                .child(
+                    div()
+                        .w(px(112.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(hsla(act_color))
+                        .truncate()
+                        .child(act_label),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(path_text))
+                .child(
+                    div()
+                        .w(px(76.0))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(local_sz),
+                )
+                .child(
+                    div()
+                        .w(px(76.0))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(remote_sz),
+                );
+
+            if actionable {
+                item = item
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .on_click(move |_e: &ClickEvent, _w, cx| {
+                        me_toggle.update(cx, |d, cx| {
+                            d.state.toggle_row(row_ix);
+                            cx.notify();
+                        });
+                    });
+            }
+            out.push(item.into_any_element());
+        }
+        out
+    }
+}
+
+impl Render for CompareDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.did_focus {
+            self.did_focus = true;
+            window.focus(&self.close_focus);
+        }
+        let p = palette::current(cx);
+        let me = cx.entity();
+
+        let local_display = safe_text(self.local_root.to_string_lossy().as_bytes());
+        let remote_display = safe_text(self.remote_root.as_bytes());
+
+        let header_paths = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hsla(p.side_local))
+                    .child(format!("Local: {local_display}")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(hsla(p.text_dim))
+                    .child("\u{2194}"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hsla(p.side_remote))
+                    .child(format!("Remote: {remote_display}")),
+            );
+
+        let dir_segments = SyncDirection::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, dir)| {
+                let selected = self.state.direction == dir;
+                segment(
+                    ("compare-dir", ix),
+                    direction_label(dir),
+                    selected,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.state.set_direction(dir);
+                        cx.notify();
+                    }),
+                )
+                .tooltip(direction_tooltip(dir))
+            })
+            .collect();
+
+        let controls_top = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(segmented("compare-direction", &p, dir_segments))
+            .child(button(
+                "compare-refresh",
+                "Refresh",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.start_scan(cx)),
+            ));
+
+        let is_ready = self.state.phase == ScanPhase::Ready;
+        let is_mirror = self.state.direction.is_mirror();
+        let planned_deletes = self.state.planned_delete_count();
+
+        let mut options_left = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(14.0))
+            .child(checkbox(
+                "compare-show-unchanged",
+                "Show unchanged",
+                self.state.show_unchanged,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    let next = !this.state.show_unchanged;
+                    this.state.set_show_unchanged(next);
+                    cx.notify();
+                }),
+            ))
+            .child(checkbox(
+                "compare-include-hidden",
+                "Include hidden",
+                self.state.include_hidden,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    let next = !this.state.include_hidden;
+                    this.state.set_include_hidden(next);
+                    this.start_scan(cx);
+                }),
+            ));
+
+        if is_mirror {
+            let permitted = self.state.deletes_permitted();
+            let del_label = if !permitted && is_ready {
+                "Allow deletes (disabled: incomplete scan)".into()
+            } else if self.state.allow_deletes {
+                if planned_deletes > 0 {
+                    format!(
+                        "Allow deletes ({planned_deletes} item{} will be deleted)",
+                        if planned_deletes == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Allow deletes (none to delete)".into()
+                }
+            } else {
+                "Allow deletes".into()
+            };
+            let del_box = checkbox(
+                "compare-allow-deletes",
+                del_label,
+                self.state.allow_deletes,
+                permitted,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    let next = !this.state.allow_deletes;
+                    this.state.set_allow_deletes(next);
+                    cx.notify();
+                }),
+            );
+            let del_box = if self.state.allow_deletes {
+                del_box.text_color(hsla(p.danger))
+            } else if !permitted && is_ready {
+                del_box.tooltip(crate::ui::tooltip::tooltip(
+                    "Mirror deletes are disabled because this scan was truncated or skipped unreadable entries.",
+                    p,
+                ))
+            } else {
+                del_box
+            };
+            options_left = options_left.child(del_box);
+        }
+
+        let controls_opts = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(options_left)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(button(
+                        "compare-select-all",
+                        "Select all",
+                        ButtonKind::Ghost,
+                        is_ready,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.state.select_all();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button(
+                        "compare-select-none",
+                        "Select none",
+                        ButtonKind::Ghost,
+                        is_ready,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.state.select_none();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let table_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .pl(px(8.0))
+            .pr(px(SCROLLBAR_GUTTER + 4.0))
+            .h(px(24.0))
+            .flex_none()
+            .bg(hsla(p.panel))
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .text_size(px(11.0))
+            .text_color(hsla(p.text_dim))
+            .child(div().w(px(20.0)).flex_none().child("\u{2713}"))
+            .child(div().w(px(94.0)).flex_none().child("Status"))
+            .child(div().w(px(112.0)).flex_none().child("Action"))
+            .child(div().flex_1().min_w_0().child("Path"))
+            .child(
+                div()
+                    .w(px(76.0))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child("Local"),
+            )
+            .child(
+                div()
+                    .w(px(76.0))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child("Remote"),
+            );
+
+        let visible = self.state.visible_indices();
+        let table_body: AnyElement = match &self.state.phase {
+            ScanPhase::Scanning => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(hsla(p.text_dim))
+                .child("Scanning local and remote folders...")
+                .into_any_element(),
+            ScanPhase::Error(err) => div()
+                .size_full()
+                .p(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(hsla(p.danger))
+                .child(format!("Could not compare folders: {err}"))
+                .into_any_element(),
+            ScanPhase::Ready if visible.is_empty() => {
+                let msg = if self.state.rows.is_empty() {
+                    "Both folders are empty."
+                } else {
+                    "Folders are in sync \u{2014} no differences found."
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(msg)
+                    .into_any_element()
+            }
+            ScanPhase::Ready => {
+                let count = visible.len();
+                let me2 = me.clone();
+                virtual_list(
+                    "compare-diff-list",
+                    count,
+                    &self.scroll,
+                    &p,
+                    move |range, _w, cx| me2.read(cx).render_diff_rows(&visible, range, &me2, p),
+                )
+                .into_any_element()
+            }
+        };
+
+        let table = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(80.0))
+            .max_h(px(300.0))
+            .h(px(260.0))
+            .flex_shrink()
+            .w_full()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(hsla(p.border))
+            .bg(hsla(p.bg))
+            .overflow_hidden()
+            .child(table_header)
+            .child(div().flex_1().min_h_0().w_full().child(table_body));
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap(px(6.0))
+            .min_h_0()
+            .flex_shrink()
+            .text_color(hsla(p.text))
+            .child(header_paths)
+            .child(controls_top)
+            .child(controls_opts);
+
+        if let Some(res) = &self.state.result
+            && (res.truncated || res.incomplete)
+        {
+            let banner = match (res.truncated, res.incomplete) {
+                (true, true) => format!(
+                    "Scan truncated and incomplete ({} entries shown, {} skipped) \u{2014} Mirror deletes are disabled.",
+                    res.entries.len(),
+                    res.skipped_errors
+                ),
+                (true, false) => format!(
+                    "Folder limit reached \u{2014} showing first {} entries. Mirror deletes are disabled.",
+                    res.entries.len()
+                ),
+                (false, true) => format!(
+                    "Some folders or entries could not be read ({} skipped) \u{2014} Mirror deletes are disabled.",
+                    res.skipped_errors
+                ),
+                (false, false) => String::new(),
+            };
+            body = body.child(
+                div()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(p.warn))
+                    .bg(hsla(p.panel))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.warn))
+                    .child(banner),
+            );
+        }
+
+        body = body.child(table);
+
+        let (summary_main, summary_danger) = self.state.format_summary();
+        let summary = self.state.summary();
+        let has_deletes = summary.total_deletes() > 0;
+        let can_apply = self.state.can_apply();
+
+        let mut summary_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_1()
+            .min_w_0()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim));
+        if !summary_main.is_empty() {
+            summary_row = summary_row.child(div().truncate().child(summary_main.clone()));
+        }
+        if let Some(del_text) = summary_danger {
+            let prefix = if summary_main.is_empty() { "" } else { ", " };
+            summary_row = summary_row.child(
+                div()
+                    .flex_none()
+                    .text_color(hsla(p.danger))
+                    .child(format!("{prefix}{del_text}")),
+            );
+        }
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(summary_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .gap(px(8.0))
+                    .child(
+                        button(
+                            "compare-close",
+                            "Close",
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                            cx.listener(|this, _e, _w, cx| this.close(cx)),
+                        )
+                        .track_focus(&self.close_focus),
+                    )
+                    .child(button(
+                        "compare-apply",
+                        "Apply Sync",
+                        if has_deletes {
+                            ButtonKind::Danger
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        can_apply,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.apply(cx)),
+                    )),
+            )
+            .into_any_element();
+
+        div()
+            .id("compare-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(
+                &p,
+                window,
+                "Compare & Sync".to_string(),
+                760.0,
+                body.into_any_element(),
+                Some(footer),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_core::ssh::sftp::{ScannedEntry, diff_maps};
+    use std::collections::BTreeMap;
+
+    fn file(size: u64, mtime: i64) -> ScannedEntry {
+        ScannedEntry::Meta(EntryMeta {
+            is_dir: false,
+            size,
+            mtime_secs: Some(mtime),
+        })
+    }
+
+    fn make_result() -> CompareResult {
+        let mut local = BTreeMap::new();
+        let mut remote = BTreeMap::new();
+        local.insert("only_local.txt".into(), file(100, 100));
+        remote.insert("only_remote.txt".into(), file(250, 100));
+        local.insert("newer_local.txt".into(), file(400, 200));
+        remote.insert("newer_local.txt".into(), file(400, 100));
+        local.insert("same.txt".into(), file(50, 100));
+        remote.insert("same.txt".into(), file(50, 100));
+        let entries = diff_maps(local, remote, &CompareOptions::default());
+        CompareResult {
+            entries,
+            truncated: false,
+            incomplete: false,
+            skipped_errors: 0,
+            local_root: PathBuf::from("local"),
+            remote_root: RemotePath::from("/remote"),
+            scanned_local: 3,
+            scanned_remote: 3,
+        }
+    }
+
+    #[test]
+    fn switching_mode_recomputes_plan_and_clears_allow_deletes() {
+        let mut st = CompareState::new();
+        let g = st.begin_scan();
+        assert!(st.finish_scan(g, Ok(make_result())));
+        assert_eq!(st.phase, ScanPhase::Ready);
+
+        // Default UploadChanges: only_local + newer_local checked (500 bytes).
+        let s = st.summary();
+        assert_eq!(s.uploads, 2);
+        assert_eq!(s.upload_bytes, 500);
+        assert_eq!(s.downloads, 0);
+        assert_eq!(s.total_deletes(), 0);
+
+        // MirrorToRemote starts with allow_deletes = false.
+        st.set_direction(SyncDirection::MirrorToRemote);
+        assert!(!st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 0);
+
+        // Turning allow_deletes on adds the remote delete.
+        st.set_allow_deletes(true);
+        assert!(st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 1);
+
+        // Switching away from Mirror clears allow_deletes immediately.
+        st.set_direction(SyncDirection::DownloadChanges);
+        assert!(!st.allow_deletes);
+        assert_eq!(st.summary().downloads, 1);
+        assert_eq!(st.summary().download_bytes, 250);
+        assert_eq!(st.summary().total_deletes(), 0);
+
+        // Attempting to enable allow_deletes outside Mirror is ignored.
+        st.set_allow_deletes(true);
+        assert!(!st.allow_deletes);
+
+        // Switching between Mirror modes also clears allow_deletes.
+        st.set_direction(SyncDirection::MirrorToRemote);
+        st.set_allow_deletes(true);
+        assert!(st.allow_deletes);
+        st.set_direction(SyncDirection::MirrorToLocal);
+        assert!(!st.allow_deletes);
+        assert_eq!(st.summary().deletes_local, 0);
+    }
+
+    #[test]
+    fn toggling_rows_updates_summary_and_ignores_skip_rows() {
+        let mut st = CompareState::new();
+        let g = st.begin_scan();
+        st.finish_scan(g, Ok(make_result()));
+
+        // Find `only_local.txt` and `same.txt`.
+        let local_idx = st
+            .rows
+            .iter()
+            .position(|r| r.entry.rel_path == "only_local.txt")
+            .unwrap();
+        let same_idx = st
+            .rows
+            .iter()
+            .position(|r| r.entry.rel_path == "same.txt")
+            .unwrap();
+
+        assert_eq!(st.summary().uploads, 2);
+        assert_eq!(st.summary().upload_bytes, 500);
+
+        // Uncheck `only_local.txt` (100 bytes).
+        st.toggle_row(local_idx);
+        assert_eq!(st.summary().uploads, 1);
+        assert_eq!(st.summary().upload_bytes, 400);
+
+        // Toggling a `Skip` row (`same.txt`) must remain unchecked.
+        st.toggle_row(same_idx);
+        assert!(!st.rows[same_idx].checked);
+        assert_eq!(st.summary().uploads, 1);
+
+        // Select none disables apply; select all re-enables actionable rows only.
+        st.select_none();
+        assert!(!st.can_apply());
+        assert_eq!(st.summary().total_checked, 0);
+
+        st.select_all();
+        assert!(st.can_apply());
+        assert_eq!(st.summary().uploads, 2);
+        assert!(!st.rows[same_idx].checked);
+    }
+
+    #[test]
+    fn stale_scan_generation_is_dropped_cleanly() {
+        let mut st = CompareState::new();
+        let g1 = st.begin_scan();
+        let g2 = st.begin_scan();
+        assert_ne!(g1, g2);
+
+        // Stale g1 arrives after g2 started -> dropped.
+        assert!(!st.finish_scan(g1, Ok(make_result())));
+        assert_eq!(st.phase, ScanPhase::Scanning);
+        assert!(st.rows.is_empty());
+
+        // Current g2 arrives -> accepted.
+        assert!(st.finish_scan(g2, Ok(make_result())));
+        assert_eq!(st.phase, ScanPhase::Ready);
+        assert!(!st.rows.is_empty());
+
+        // Stale error from g1 after g2 completed -> dropped.
+        assert!(!st.finish_scan(g1, Err("late error".into())));
+        assert_eq!(st.phase, ScanPhase::Ready);
+    }
+
+    #[test]
+    fn show_unchanged_filters_same_rows_and_summary_formats_deletes() {
+        let mut st = CompareState::new();
+        let g = st.begin_scan();
+        st.finish_scan(g, Ok(make_result()));
+
+        // Default: `same.txt` hidden.
+        assert!(!st.show_unchanged);
+        assert_eq!(st.visible_indices().len(), 3);
+        st.set_show_unchanged(true);
+        assert_eq!(st.visible_indices().len(), 4);
+
+        st.set_direction(SyncDirection::MirrorToRemote);
+        st.set_allow_deletes(true);
+        let (main, danger) = st.format_summary();
+        assert!(main.contains("2 uploads"), "{main}");
+        assert_eq!(danger.as_deref(), Some("1 remote delete"));
+    }
+
+    #[test]
+    fn checked_actions_preserves_parent_first_transfers_and_child_first_deletes() {
+        let mut local = BTreeMap::new();
+        local.insert(
+            "up".into(),
+            ScannedEntry::Meta(EntryMeta {
+                is_dir: true,
+                size: 0,
+                mtime_secs: Some(100),
+            }),
+        );
+        local.insert("up/file.txt".into(), file(50, 100));
+
+        let mut remote = BTreeMap::new();
+        remote.insert(
+            "old".into(),
+            ScannedEntry::Meta(EntryMeta {
+                is_dir: true,
+                size: 0,
+                mtime_secs: Some(100),
+            }),
+        );
+        remote.insert("old/leaf.txt".into(), file(25, 100));
+
+        let entries = diff_maps(local, remote, &CompareOptions::default());
+        let mut st = CompareState::new();
+        let g = st.begin_scan();
+        st.finish_scan(
+            g,
+            Ok(CompareResult {
+                entries,
+                truncated: false,
+                incomplete: false,
+                skipped_errors: 0,
+                local_root: PathBuf::from("local"),
+                remote_root: RemotePath::from("/remote"),
+                scanned_local: 2,
+                scanned_remote: 2,
+            }),
+        );
+        st.set_direction(SyncDirection::MirrorToRemote);
+        st.set_allow_deletes(true);
+
+        let actions = st.checked_actions();
+        let pairs: Vec<(&str, SyncOp)> = actions
+            .iter()
+            .map(|a| (a.rel_path.as_str(), a.op))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("up", SyncOp::Upload),
+                ("up/file.txt", SyncOp::Upload),
+                ("old/leaf.txt", SyncOp::DeleteRemote),
+                ("old", SyncOp::DeleteRemote),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_or_incomplete_scan_blocks_mirror_deletes_in_ui_state() {
+        for (truncated, incomplete) in [(true, false), (false, true), (true, true)] {
+            let mut st = CompareState::new();
+            let g = st.begin_scan();
+            let mut res = make_result();
+            res.truncated = truncated;
+            res.incomplete = incomplete;
+            res.skipped_errors = usize::from(incomplete);
+            assert!(st.finish_scan(g, Ok(res)));
+
+            st.set_direction(SyncDirection::MirrorToRemote);
+            assert!(!st.deletes_permitted());
+            st.set_allow_deletes(true);
+            assert!(!st.allow_deletes);
+            assert_eq!(st.summary().total_deletes(), 0);
+            assert!(
+                !st.checked_actions()
+                    .iter()
+                    .any(|a| matches!(a.op, SyncOp::DeleteRemote | SyncOp::DeleteLocal))
+            );
+        }
+    }
+
+    #[test]
+    fn begin_scan_clears_allow_deletes_result_and_rows() {
+        let mut st = CompareState::new();
+        let g1 = st.begin_scan();
+        assert!(st.finish_scan(g1, Ok(make_result())));
+        st.set_direction(SyncDirection::MirrorToRemote);
+        st.set_allow_deletes(true);
+        assert!(st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 1);
+
+        // Refresh / Include hidden triggers begin_scan(): must clear allow_deletes, result, rows.
+        let g2 = st.begin_scan();
+        assert!(!st.allow_deletes);
+        assert!(st.result.is_none());
+        assert!(st.rows.is_empty());
+        assert_eq!(st.summary().total_checked, 0);
+
+        // Completing the refreshed scan must NOT arm deletes automatically.
+        assert!(st.finish_scan(g2, Ok(make_result())));
+        assert!(!st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 0);
+    }
+}

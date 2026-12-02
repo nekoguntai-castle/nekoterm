@@ -2299,6 +2299,9 @@ impl Root {
                     } => {
                         this.ssh_external_drop(id, paths.clone(), reported_cwd.clone(), window, cx)
                     }
+                    SshEvent::FilesLocalChanged(p) => {
+                        this.refresh_local_if_affected(p, cx);
+                    }
                 })
             }
             Pane::Stream(view) => {
