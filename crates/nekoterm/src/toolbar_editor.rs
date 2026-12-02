@@ -1850,6 +1850,9 @@ impl Render for ToolbarEditor {
             .w_full()
             .min_h(px(0.0))
             .bg(crate::ui::palette::hsla_a(p.bg, 0.55))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_drag_move::<ToolbarDrag>(cx.listener(
                 |this, ev: &DragMoveEvent<ToolbarDrag>, _w, cx| {
                     if ev.bounds.contains(&ev.event.position) && this.drag_hover.is_some() {
@@ -2294,6 +2297,148 @@ mod tests {
             if let Some(sel) = &e.selected_id {
                 assert!(e.config().find_item(sel).is_some());
             }
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toolbar_editor_scrim_occludes_clicks_below_and_accepts_off_bar_drop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext, point, size};
+        use std::cell::Cell;
+
+        struct ScrimHost {
+            ed: Entity<ToolbarEditor>,
+            behind_hits: Rc<Cell<usize>>,
+            parent_hits: Rc<Cell<usize>>,
+        }
+
+        impl Render for ScrimHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let behind_l = self.behind_hits.clone();
+                let behind_r = self.behind_hits.clone();
+                let parent_l = self.parent_hits.clone();
+                let parent_r = self.parent_hits.clone();
+                let drag = ToolbarDrag {
+                    source: ToolbarDragSource::BarItem("drag-rm".into()),
+                    label: "Remove me".into(),
+                };
+                div()
+                    .id("scrim-host")
+                    .relative()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        parent_l.set(parent_l.get() + 1)
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                        parent_r.set(parent_r.get() + 1)
+                    })
+                    .child(
+                        div()
+                            .id("behind-editor")
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                behind_l.set(behind_l.get() + 1)
+                            })
+                            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                                behind_r.set(behind_r.get() + 1)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.ed.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("drag-source")
+                            .absolute()
+                            .top(px(2.0))
+                            .left(px(2.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_drag(drag, |d, _, _, cx| {
+                                crate::ui::toolbar::make_drag_ghost(
+                                    d.label.clone(),
+                                    Palette::from_theme(
+                                        &nekoterm_store::theme::builtin_themes()[0],
+                                    ),
+                                    cx,
+                                )
+                            }),
+                    )
+            }
+        }
+
+        let mut initial = ToolbarConfig::default();
+        initial.add_item(
+            ToolbarItem {
+                id: "drag-rm".into(),
+                kind: ToolbarItemKind::Separator,
+            },
+            Some(0),
+        );
+        let behind_hits = Rc::new(Cell::new(0usize));
+        let parent_hits = Rc::new(Cell::new(0usize));
+        let behind_chk = behind_hits.clone();
+        let parent_chk = parent_hits.clone();
+
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| {
+                ToolbarEditor::new(
+                    initial,
+                    Vec::new(),
+                    Vec::new(),
+                    Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]),
+                    cx,
+                )
+            });
+            ScrimHost {
+                ed,
+                behind_hits,
+                parent_hits,
+            }
+        });
+        vcx.simulate_resize(size(px(1200.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        // Click on the scrim outside the centered 900px card: neither behind nor parent receives it.
+        let scrim_pt = point(px(30.0), px(100.0));
+        vcx.simulate_mouse_down(scrim_pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(scrim_pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_down(scrim_pt, MouseButton::Right, Modifiers::none());
+        vcx.simulate_mouse_up(scrim_pt, MouseButton::Right, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(behind_chk.get(), 0, "scrim must occlude elements behind it");
+        assert_eq!(
+            parent_chk.get(),
+            0,
+            "scrim must stop mouse_down propagation to ancestors"
+        );
+
+        // Dragging a bar item onto the scrim still drops off the bar and removes it.
+        let src_pt = point(px(10.0), px(10.0));
+        vcx.simulate_mouse_down(src_pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(px(24.0), px(10.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_move(scrim_pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(scrim_pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        host.read_with(vcx, |h, app| {
+            assert!(
+                h.ed.read(app).config().find_item("drag-rm").is_none(),
+                "off-bar drop onto scrim must still remove item"
+            );
         });
     }
 }
