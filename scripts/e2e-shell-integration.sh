@@ -136,7 +136,7 @@ key Return 0.8
 run 'cat > "$OUT/copied"' 0.6
 key ctrl+shift+v 0.8
 shot s10b-paste-asks
-key Tab 0.4; key Return 0.6
+key Return 0.6                      # Paste is focused
 key ctrl+d 0.3; key ctrl+d 0.6
 wait_for "$OUT/copied" "beta" 10
 check "the clipboard holds the output of the last command ($(tr '\n' '|' < "$OUT/copied" 2>/dev/null))" '[ "$(cat "$OUT/copied" 2>/dev/null)" = "$(printf "alpha\nbeta")" ]'
