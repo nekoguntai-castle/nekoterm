@@ -143,15 +143,20 @@ impl DirInner {
     }
     pub(super) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         let p = self.at(name)?;
+        refuse_symlink(&p)?;
         retrying(|| match std::fs::remove_file(&p) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                // A read-only file cannot be removed until the attribute is cleared.
-                if let Ok(m) = std::fs::metadata(&p) {
+                // A read-only plain file cannot be removed until the attribute is cleared;
+                // never follow a symlink or reparse point when clearing attributes.
+                if let Ok(m) = std::fs::symlink_metadata(&p)
+                    && !is_reparse_or_symlink(&m)
+                {
                     let mut perm = m.permissions();
                     #[allow(clippy::permissions_set_readonly_false)]
                     perm.set_readonly(false);
                     let _ = std::fs::set_permissions(&p, perm);
                 }
+                refuse_symlink(&p)?;
                 std::fs::remove_file(&p)
             }
             other => other,
