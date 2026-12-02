@@ -354,7 +354,7 @@ mod os_defaults {
     /// Ctrl+Shift+Q on Linux and Windows (plain Ctrl+Q is the terminal's XON / quoted-insert key,
     /// which the shell and its programs need).
     pub const QUIT: &[&str] = &["ctrl-shift-q"];
-    /// Ctrl+Shift+F, the common terminal convention (the bookmark search has no default key).
+    /// Ctrl+Shift+F, the common terminal convention (the bookmark search moved to Ctrl+Shift+L).
     pub const FIND_IN_TERMINAL: &[&str] = &["ctrl-shift-f"];
     /// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
     /// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
@@ -2315,6 +2315,15 @@ fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
     Ok(vec![c])
 }
 
+/// Chords that moved from one action to another in the new-user pass: the new owner does not take
+/// the chord when the user had unbound the old owner (stored `""`), which frees the chord for the
+/// program in the terminal. `(new owner, chord, old owner)`.
+const MOVED_CHORDS: &[(Action, &str, Action)] = &[
+    (Action::FindInTerminal, "ctrl-shift-f", Action::FocusSearch),
+    (Action::ClosePane, "ctrl-shift-w", Action::CloseTab),
+    (Action::NewWindow, "ctrl-shift-n", Action::QuickConnect),
+];
+
 /// Default chords that a later version added to an action that existed without one. A stored
 /// binding of the user's on the same chord keeps it (see
 /// `Keymap::drop_new_defaults_taken_by_user_bindings`).
@@ -2630,7 +2639,12 @@ impl Keymap {
                     || self.retired_chords.get(o).is_some_and(|r| r.contains(&c))
             };
             let taken = self.bound.iter().any(|(o, cs)| o != a && user_chord(o, cs));
-            if taken && let Some(cs) = self.bound.get_mut(a) {
+            let freed = MOVED_CHORDS.iter().any(|(n, ch, old)| {
+                n == a && ch == chord && applied.get(old).is_some_and(|(_, v)| v.is_empty())
+            });
+            if (taken || freed)
+                && let Some(cs) = self.bound.get_mut(a)
+            {
                 cs.retain(|x| *x != c);
             }
         }
@@ -4227,7 +4241,15 @@ mod tests {
                 if a.defaults().contains(&v) || v.is_empty() && a.defaults().is_empty() {
                     continue; // equal to the default: not written back
                 }
-                assert_eq!(k.overrides(), o, "{id}={v:?}");
+                // Unbinding the old owner of a moved chord keeps the chord free, and the save
+                // says so on the new owner too (`MOVED_CHORDS`).
+                let mut want = o.clone();
+                for (new, _, old) in MOVED_CHORDS {
+                    if v.is_empty() && *old == a {
+                        want.insert(new.text(), String::new());
+                    }
+                }
+                assert_eq!(k.overrides(), want, "{id}={v:?}");
             }
         }
     }
@@ -5035,6 +5057,25 @@ mod tests {
         };
         assert!(!evil.title().contains('\n'));
         assert!(!evil.title().contains('\u{202E}'));
+    }
+
+    /// A user who unbound the old owner of a moved chord freed it for the program in the
+    /// terminal: the new owner does not take it, and the choice survives a save and reload.
+    #[test]
+    fn a_chord_the_user_freed_is_not_taken_by_its_new_owner() {
+        for (old_id, new_action, c) in [
+            ("focus_search", Action::FindInTerminal, "ctrl-shift-f"),
+            ("close_tab", Action::ClosePane, "ctrl-shift-w"),
+            ("quick_connect", Action::NewWindow, "ctrl-shift-n"),
+        ] {
+            let fresh = Keymap::from_overrides(&BTreeMap::new());
+            assert_eq!(fresh.lookup(&chord(c)), Some(new_action.clone()), "{c}");
+            let k = Keymap::from_overrides(&map(&[(old_id, "")]));
+            assert!(k.problems().is_empty(), "{:?}", k.problems());
+            assert_eq!(k.lookup(&chord(c)), None, "{old_id} unbound keeps {c} free");
+            let again = Keymap::from_overrides(&k.overrides());
+            assert_eq!(again.lookup(&chord(c)), None, "{c} still free after a save");
+        }
     }
 
     /// The new-user pass (the owner, 2026-12-02): keys that moved away from an action leave it

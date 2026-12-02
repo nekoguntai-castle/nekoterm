@@ -42,6 +42,7 @@ Host *
   ServerAliveInterval 5
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.

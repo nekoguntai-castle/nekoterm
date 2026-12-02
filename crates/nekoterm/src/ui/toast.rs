@@ -75,6 +75,13 @@ impl ToastQueue {
         id
     }
 
+    /// Keep toast `id` on screen until at least `until` (a hint that must not be missed).
+    pub fn keep_until(&mut self, id: u64, until: Instant) {
+        if let Some(t) = self.items.iter_mut().find(|t| t.id == id) {
+            t.expires = t.expires.max(until);
+        }
+    }
+
     pub fn dismiss(&mut self, id: u64) -> bool {
         let n = self.items.len();
         self.items.retain(|t| t.id != id);
@@ -171,6 +178,21 @@ impl ToastHost {
         cx: &mut Context<Self>,
     ) -> u64 {
         self.push_inner(level, text, Some(action), cx)
+    }
+
+    /// Like [`Self::push_with_action`], but the toast stays at least `lifetime`.
+    pub fn push_with_action_lasting(
+        &mut self,
+        level: ToastLevel,
+        text: String,
+        action: String,
+        lifetime: Duration,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.push_inner(level, text, Some(action), cx);
+        self.queue.keep_until(id, Instant::now() + lifetime);
+        self.ensure_timer(cx);
+        id
     }
 
     fn push_inner(
