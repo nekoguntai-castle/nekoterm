@@ -1,30 +1,82 @@
 //! What differs per operating system in the update code, behind one seam: one backend per OS
-//! (`unix.rs`, `windows.rs`), no `cfg` anywhere else in `update/`.
+//! (`windows.rs`, `macos.rs`, `linux.rs`, `unix_other.rs`), no `cfg` anywhere else in `update/`.
 //!
 //! * how the downloaded file is opened and sealed (owner-only; on Windows no other process may
 //!   write it while it is open, and it stays renameable);
-//! * whether this build can run an installer at all, and how it is started.
-//!
-//! Linux and macOS have no package to install yet: [`installer_supported`] is false there. On
-//! Windows it is true only for an *installed* build: the per-user registry key
-//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NekoTerm` exists, its `InstallLocation`
-//! is the folder of the running `nekoterm.exe` (canonical paths, compared without regard to case)
-//! and `install-manifest.txt` is in that folder. Anything else is portable and is treated like
-//! Linux (a notice with the releases page, no Install button).
+//! * whether this build can run an installer/updater in place, and how it is started:
+//!   * Windows: installed copies (per-user uninstall registry entry matching the exe folder +
+//!     `install-manifest.txt`) launch `NekoTerm-Setup-<version>-<arch>.exe`.
+//!   * macOS: user-writable `NekoTerm.app` bundles outside `/Volumes/` and `/AppTranslocation/`
+//!     mount and swap from the verified `.dmg`.
+//!   * Linux: user-writable installs with `install-manifest.txt` next to `nekoterm` (outside
+//!     system directories and Flatpak) stage and swap from the verified `.tar.gz`.
+//!   * Other Unix / portable builds: notice-only (`installer_supported` is false).
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-use unix as os;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as os;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+mod unix_other;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+use unix_other as os;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows as os;
+
+mod unix_plan;
+
+#[cfg(unix)]
+pub(super) fn unix_seal_file(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+pub(super) fn unix_path_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cstr` is a NUL-terminated path buffer.
+    unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+pub(super) fn spawn_detached_updater(cmd: &mut std::process::Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `libc::setsid()` is async-signal-safe and detaches the updater into its own session
+    // before `/bin/sh` execs so it survives NekoTerm's exit.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("nekoterm-update-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
 
 /// Make `opts` create the download file new (never an existing file), readable and writable by
 /// the owner only, and (Windows) closed to other writers while it is open.
@@ -64,14 +116,13 @@ pub fn installer_supported() -> bool {
     os::installer_supported()
 }
 
-/// Where the installer writes its log, for the "the update was not installed" notice (Windows only).
+/// Where the installer/updater writes its log, for the "the update was not installed" notice.
 pub fn installer_log_hint() -> Option<&'static str> {
     os::installer_log_hint()
 }
 
-/// Start the verified installer. The caller then quits the app through its normal quit path.
-///
-/// **Not run on Windows** (see the crate README): compiled for both Windows targets only.
+/// Start the verified installer or detached updater. The caller then quits the app through its
+/// normal quit path.
 pub fn start_installer(path: &Path) -> io::Result<()> {
     #[cfg(feature = "update-test-hooks")]
     if std::env::var_os("NEKOTERM_UPDATE_TEST_INSTALLER_FAIL").is_some() {

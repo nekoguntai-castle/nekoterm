@@ -1,8 +1,8 @@
 # Shared by sign-release-assets.ps1 and verify-release-assets.ps1. Dot-source this file.
 #   $ReleaseVersionPattern                   -> regex of a release version: X.Y.Z or X.Y.Z-rc.N
-#   Get-ReleaseAssetNames <version> <arches> [macosArches] -> the file names a release has:
-#                                               Windows (zip, setup exe, portable exe per arch) plus optional macOS (.dmg per arch);
-#                                               the .sha256 files are not published
+#   Get-ReleaseAssetNames <version> <arches> [macosArches] [linuxArches] -> the file names a release has:
+#                                               Windows (zip, setup exe, portable exe per arch), optional macOS (.dmg per arch),
+#                                               and optional Linux (.tar.gz per arch); the .sha256 files are not published
 #   ConvertFrom-B64Line <line>               -> bytes of a minisign key or signature line
 #   Get-KeyId <bytes> <offset>               -> 16 upper-case hex digits, the way minisign prints a key id
 #   Get-SecretKeyInfo, Invoke-MinisignSign   -> shape check of a minisign secret key (empty password allowed); signing with the
@@ -13,7 +13,7 @@
 # pre-release form. Matches crates/nekoterm-core/src/update/version.rs.
 $ReleaseVersionPattern = '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
 
-function Get-ReleaseAssetNames([string]$Version, [string[]]$Arches, [string[]]$MacOsArches = @()) {
+function Get-ReleaseAssetNames([string]$Version, [string[]]$Arches, [string[]]$MacOsArches = @(), [string[]]$LinuxArches = @()) {
     foreach ($a in $Arches) {
         "NekoTerm-$Version-windows-$a.zip"
         "NekoTerm-Setup-$Version-$a.exe"
@@ -21,6 +21,9 @@ function Get-ReleaseAssetNames([string]$Version, [string[]]$Arches, [string[]]$M
     }
     foreach ($m in $MacOsArches) {
         "NekoTerm-$Version-macos-$m.dmg"
+    }
+    foreach ($l in $LinuxArches) {
+        "NekoTerm-$Version-linux-$l.tar.gz"
     }
 }
 function ConvertFrom-B64Line([string]$Line) { [Convert]::FromBase64String($Line.Trim()) }
