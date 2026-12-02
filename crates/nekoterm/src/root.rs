@@ -5409,8 +5409,8 @@ impl Root {
         self.closing_window = true;
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
-        cancel_panes_inband(&self.ws, &ids, cx);
         let mut waits = std::mem::take(&mut self.cleanups);
+        waits.extend(cancel_panes_inband(&self.ws, &ids, cx));
         for id in ids {
             if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
@@ -5859,12 +5859,20 @@ fn count_active_inband_transfers(
         .count()
 }
 
-fn cancel_panes_inband(ws: &Workspace<PaneState>, ids: &[PaneId], cx: &mut gpui::App) {
+fn cancel_panes_inband(
+    ws: &Workspace<PaneState>,
+    ids: &[PaneId],
+    cx: &mut gpui::App,
+) -> Vec<futures::channel::oneshot::Receiver<bool>> {
+    let mut waits = Vec::new();
     for id in ids {
-        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
-            tv.update(cx, |tv, cx| tv.cancel_inband_for_close(cx));
+        if let Some(tv) = ws.pane(*id).and_then(|p| p.view.terminal(cx))
+            && let Some(rx) = tv.update(cx, |tv, cx| tv.cancel_inband_for_close(cx))
+        {
+            waits.push(rx);
         }
     }
+    waits
 }
 
 impl Root {
@@ -5872,10 +5880,16 @@ impl Root {
     /// waits for it (bounded).
     fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(term_view) = view.terminal(cx) {
-            term_view.update(cx, |v, cx| {
-                v.cancel_inband_for_close(cx);
+            let rx = term_view.update(cx, |v, cx| {
+                let rx = v.cancel_inband_for_close(cx);
                 v.drop_gpu_images(window);
+                rx
             });
+            if let Some(rx) = rx {
+                self.cleanups
+                    .retain_mut(|r| matches!(r.try_recv(), Ok(None)));
+                self.cleanups.push(rx);
+            }
         }
         if let Pane::RemoteDesktop(v) = view {
             v.update(cx, |v, cx| v.teardown(Some(window), cx));
@@ -8254,13 +8268,21 @@ impl Root {
         self.open_dialog(DialogKind::Transfers, window, cx);
     }
 
-    pub(super) fn notify_transfers_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_transfers_from_other_window(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.transfers_dialog.as_ref().and_then(|w| w.upgrade()) {
             d.update(cx, |d, cx| d.refresh_live(cx));
         }
         if crate::status_bar::enabled(&self.settings) || self.widgets_panel_visible {
             cx.notify();
         }
+    }
+
+    pub(super) fn notify_transfers_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_transfers_from_other_window(cx);
+        let win = self.window_id;
+        cx.defer(move |cx| {
+            crate::window_hub::broadcast_transfers_changed(Some(win), cx);
+        });
     }
 
     pub(crate) fn unified_active_transfers_public(&self, cx: &gpui::App) -> usize {
@@ -8410,6 +8432,13 @@ impl Root {
         connecting.or(offline)
     }
 
+    /// Standalone tab placement used when resuming a persisted SFTP transfer for a bookmark that
+    /// has no open `FilesView` yet (e.g. after an app restart): immediately visible, never
+    /// rejected by `install_dock`'s `host_still_open` guard, and never reaped by `reap_docks`.
+    fn resume_bookmark_placement() -> Placement {
+        Placement::NewTab
+    }
+
     pub(crate) fn resume_ledger_sftp(
         &mut self,
         entry: nekoterm_store::TransferLedgerEntry,
@@ -8517,7 +8546,12 @@ impl Root {
                         .pending_ledger_resumes
                         .queue(host_key, entry_clone, expected_dest)
                     {
-                        this.connect_bookmark(bid, Dest::Files(Placement::Dock), window, cx);
+                        this.connect_bookmark(
+                            bid,
+                            Dest::Files(Self::resume_bookmark_placement()),
+                            window,
+                            cx,
+                        );
                         this.toast(
                             ToastLevel::Info,
                             format!("Connecting to resume \"{safe_name}\"..."),
@@ -8544,23 +8578,29 @@ impl Root {
             let host_key = entry.host_key.clone();
             if self
                 .pending_ledger_resumes
-                .queue(host_key, entry, expected_dest)
+                .queue(host_key.clone(), entry, expected_dest)
             {
                 let start = view.read(cx).start_for_files();
-                self.open_ssh_at(
-                    start,
-                    SavedSecrets::default(),
-                    overrides,
-                    None,
-                    Placement::Dock,
-                    window,
-                    cx,
-                );
-                self.toast(
-                    ToastLevel::Info,
-                    format!("Opening SFTP to resume \"{safe_name}\"..."),
-                    cx,
-                );
+                if self
+                    .open_ssh_at(
+                        start,
+                        SavedSecrets::default(),
+                        overrides,
+                        None,
+                        Placement::Dock,
+                        window,
+                        cx,
+                    )
+                    .is_some()
+                {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Opening SFTP to resume \"{safe_name}\"..."),
+                        cx,
+                    );
+                } else {
+                    self.pending_ledger_resumes.clear_host(&host_key);
+                }
             }
             return;
         }
@@ -10693,6 +10733,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let Some(svc) = app::services(cx) else {
+            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
@@ -11058,11 +11099,14 @@ impl Root {
                         ) {
                             self.note_opened_fingerprint(id, fingerprint);
                             self.close_replaced(&dest, Some(id), window, cx);
-                        } else if matches!(dest, Dest::Files(Placement::Dock)) {
-                            self.cancel_dock_opening(
-                                &files_toggle::HostKey::Bookmark(bookmark_id),
-                                cx,
-                            );
+                        } else {
+                            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
+                            if matches!(dest, Dest::Files(Placement::Dock)) {
+                                self.cancel_dock_opening(
+                                    &files_toggle::HostKey::Bookmark(bookmark_id),
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -13665,6 +13709,22 @@ mod tests {
         pending.clear_all_bookmarks();
         assert!(!pending.contains_entry_id("sftp:4"));
         assert!(pending.contains_entry_id("sftp:5"));
+
+        // Cross-restart bookmark resume opens a standalone NewTab (never Dock, which would be
+        // rejected by `install_dock` when no SSH terminal tab exists for that bookmark).
+        assert_eq!(
+            super::Root::resume_bookmark_placement(),
+            super::Placement::NewTab
+        );
+
+        // After an aborted/failed bookmark connect clears pending resumes, retrying the same
+        // transfer entry succeeds rather than stalling with "Already waiting to resume".
+        assert!(pending.mark_in_flight("sftp:retry"));
+        assert!(pending.queue(hk.clone(), sample("sftp:retry", &hk), dest_old.clone()));
+        pending.clear_bookmark("bm-1");
+        assert!(!pending.contains_entry_id("sftp:retry"));
+        assert!(pending.mark_in_flight("sftp:retry"));
+        assert!(pending.queue(hk.clone(), sample("sftp:retry", &hk), dest_old));
     }
 
     #[test]
@@ -16668,7 +16728,7 @@ mod inband_root_tests {
             );
 
             // Quit cancellation cancels both transfers and drains queued Ask with Skip.
-            cancel_panes_inband(&ws, &ids, app);
+            let _ = cancel_panes_inband(&ws, &ids, app);
         });
 
         assert_eq!(jh.join().expect("sink thread"), SinkOpen::Skip);

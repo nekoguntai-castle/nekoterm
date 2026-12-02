@@ -1043,6 +1043,21 @@ pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
     }
 }
 
+/// Notify all other open windows that live transfer state or active transfer counts changed so
+/// their status bar badges, Widgets panels, and open Transfers dialogs refresh immediately.
+pub fn broadcast_transfers_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.refresh_transfers_from_other_window(cx));
+            }
+        });
+    }
+}
+
 pub fn broadcast_vault_locked(toast_msg: Option<String>, cx: &mut App) {
     on_sync_auto_vault_locked(cx);
     for (_, handle, _) in live_windows(cx) {
