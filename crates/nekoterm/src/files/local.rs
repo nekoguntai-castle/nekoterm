@@ -664,6 +664,11 @@ impl LocalView {
         self.nav.shown()
     }
 
+    /// The current local folder path (`None` when showing the Windows Drives root).
+    pub fn cwd_path(&self) -> Option<PathBuf> {
+        self.cwd().dir().map(Path::to_path_buf)
+    }
+
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         vec![
             self.focus.clone(),
@@ -754,7 +759,13 @@ impl LocalView {
                 cx.notify();
             }
             // The server side's commands (and local write commands when disabled at Drives).
-            A::Upload | A::UploadFolder | A::Download | A::NewFolder | A::Rename | A::Delete => {}
+            A::Upload
+            | A::UploadFolder
+            | A::Download
+            | A::CompareSync
+            | A::NewFolder
+            | A::Rename
+            | A::Delete => {}
         }
     }
 
