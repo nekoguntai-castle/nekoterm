@@ -3308,6 +3308,7 @@ mod tests {
                 size: Some(5000),
                 prefetched: None,
                 pipeline_end_fstat: false,
+                live_acked: None,
             },
         )
         .await;
