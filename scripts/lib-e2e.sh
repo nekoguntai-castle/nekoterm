@@ -44,7 +44,7 @@ stop_app() {
 }
 # Open a bookmark from the sidebar by (part of its) name: search, move into the list, Enter.
 pick() {
-  key ctrl+shift+f 0.4
+  key ctrl+shift+l 0.4
   $XI type "$1"; sleep 0.6
   key Down 0.4
   key Return "${2:-1.5}"
