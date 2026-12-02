@@ -1086,11 +1086,16 @@ impl TerminalView {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .prompt_state(),
                 others: nekoterm_core::platform::session_procs(pid).into(),
+                known_shell: self
+                    .local_launch
+                    .as_ref()
+                    .is_some_and(|l| crate::close_ask::is_known_shell(&(l.spec)(80, 24).exec)),
             },
             None => LocalLook {
                 foreground: Foreground::Unknown,
                 prompt: Prompt::Unknown,
                 others: crate::close_ask::Others::Unknown,
+                known_shell: false,
             },
         };
         needs_question(live, Session::Local(look))

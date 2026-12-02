@@ -134,6 +134,7 @@ key Escape 0.5
 
 # --- 5: close the tab in front while a confirmation is open
 key ctrl+shift+t 1.0
+$XI type "sleep 600"; key Return 0.5   # an idle shell would close without a question
 key ctrl+shift+w 1.0
 shot 13-confirm-or-closed
 key Escape 0.5
