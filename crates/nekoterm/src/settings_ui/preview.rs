@@ -15,8 +15,10 @@ use gpui::{Div, Font, ParentElement, Styled, div, px};
 use nekoterm_store::settings::{AppSettings, CursorStyle};
 use nekoterm_store::{Color, Theme};
 
-/// Fixed card height in logical pixels so the preview fits cleanly at both 1000×640 and 640×480.
+/// Fixed card height in logical pixels so the full preview fits cleanly at both 1000×640 and 640×480.
 pub const PREVIEW_HEIGHT: f32 = 128.0;
+/// Compact card height in logical pixels for Settings -> Themes, matching the prior 3-line sample height.
+pub const COMPACT_PREVIEW_HEIGHT: f32 = 84.0;
 pub const MIN_PREVIEW_FONT_SIZE: f32 = 9.0;
 pub const MAX_PREVIEW_FONT_SIZE: f32 = 22.0;
 
@@ -234,9 +236,9 @@ fn preview_landscape(opacity_alpha: f32) -> Div {
     scene
 }
 
-fn preview_cursor(spec: &PreviewSpec) -> Div {
-    let h = (spec.preview_font_size * 1.15).round().max(11.0);
-    let w = (spec.preview_font_size * 0.58).round().max(6.0);
+fn preview_cursor(spec: &PreviewSpec, font_size: f32) -> Div {
+    let h = (font_size * 1.15).round().max(11.0);
+    let w = (font_size * 0.58).round().max(6.0);
     match spec.cursor_style {
         CursorStyle::Block => div()
             .flex_none()
@@ -259,6 +261,25 @@ fn span(text: &'static str, color: Color) -> Div {
     div().flex_none().text_color(hsla(color)).child(text)
 }
 
+fn selected_span(text: &'static str, spec: &PreviewSpec) -> Div {
+    div()
+        .flex_none()
+        .px(px(2.0))
+        .rounded(px(2.0))
+        .bg(hsla(spec.selection_bg))
+        .text_color(hsla(spec.foreground))
+        .child(text)
+}
+
+fn badge_label(spec: &PreviewSpec) -> String {
+    let theme = spec.theme_name.trim();
+    if theme.is_empty() {
+        spec.badge.clone()
+    } else {
+        format!("{theme} · {}", spec.badge)
+    }
+}
+
 fn sample_line(height: f32) -> Div {
     div()
         .flex()
@@ -270,19 +291,41 @@ fn sample_line(height: f32) -> Div {
         .h(px(height))
 }
 
-/// Render the compact live terminal preview card for `spec`.
+/// Render the full live terminal preview card for `spec` (Settings -> Terminal).
 ///
 /// Intentionally emits no `form_row` / `segmented` layout probes so `layout_sweep` counts remain
 /// invariant while verifying container bounds and lack of overlap.
 pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
+    render_preview_card(spec, palette, false)
+}
+
+/// Render the compact 3-line live terminal preview card for `spec` (Settings -> Themes).
+///
+/// Keeps height at [`COMPACT_PREVIEW_HEIGHT`] (84 px) so controls below the preview remain at the
+/// same vertical positions.
+pub fn render_terminal_preview_compact(spec: &PreviewSpec, palette: &Palette) -> Div {
+    render_preview_card(spec, palette, true)
+}
+
+fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> Div {
     let alpha = f32::from(spec.opacity) / 100.0;
     let tint = surface_tint(spec.background, spec.effect, spec.opacity, palette);
+    let height = if compact {
+        COMPACT_PREVIEW_HEIGHT
+    } else {
+        PREVIEW_HEIGHT
+    };
+    let font_size = if compact {
+        spec.preview_font_size.min(18.0)
+    } else {
+        spec.preview_font_size
+    };
 
     let mut card = div()
         .relative()
         .w_full()
         .min_w(px(0.0))
-        .h(px(PREVIEW_HEIGHT))
+        .h(px(height))
         .rounded(px(6.0))
         .overflow_hidden()
         .border_1()
@@ -307,47 +350,78 @@ pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
         card = card.child(div().absolute().inset_0().bg(hsla_a(tint, alpha)));
     }
 
-    let line_h = (spec.preview_font_size * 1.25).round().max(12.0);
-    let lines = div()
+    let line_h = (font_size * 1.25).round().max(12.0);
+    let mut lines = div()
         .relative()
         .size_full()
         .min_w(px(0.0))
         .px(px(10.0))
-        .py(px(8.0))
+        .py(px(if compact { 6.0 } else { 8.0 }))
         .flex()
         .flex_col()
         .justify_center()
         .overflow_hidden()
         .font(spec.font.clone())
-        .text_size(px(spec.preview_font_size))
-        .text_color(hsla(spec.foreground))
-        .child(
-            sample_line(line_h)
-                .child(span("user@host", spec.ansi[2]))
-                .child(span(" ", spec.foreground))
-                .child(span("~/project", spec.ansi[4]))
-                .child(span(" $ git status -sb", spec.foreground)),
-        )
-        .child(
-            sample_line(line_h)
-                .child(span("## main...origin/main", spec.ansi[6]))
-                .child(span("  M src/main.rs", spec.ansi[3]))
-                .child(span("  -> != ===", spec.ansi[5])),
-        )
-        .child(
-            sample_line(line_h)
-                .child(span("ok:", spec.ansi[2]))
-                .child(span(" 42 passed ", spec.foreground))
-                .child(span("· warn:", spec.ansi[3]))
-                .child(span(" dim note", spec.ansi[8])),
-        )
-        .child(
-            sample_line(line_h)
-                .child(span("err:", spec.ansi[1]))
-                .child(span(" connection refused ", spec.ansi[1]))
-                .child(span("$ ", spec.ansi[2]))
-                .child(preview_cursor(spec)),
-        );
+        .text_size(px(font_size))
+        .text_color(hsla(spec.foreground));
+
+    if compact {
+        lines = lines
+            .child(
+                sample_line(line_h)
+                    .child(span("user@host", spec.ansi[2]))
+                    .child(span(" ", spec.foreground))
+                    .child(span("~/project", spec.ansi[4]))
+                    .child(span(" $ ", spec.foreground))
+                    .child(selected_span("status", spec))
+                    .child(span(" -> != ===", spec.ansi[5])),
+            )
+            .child(
+                sample_line(line_h)
+                    .child(span("ok:", spec.ansi[2]))
+                    .child(span(" 42 passed ", spec.foreground))
+                    .child(span("· warn:", spec.ansi[3]))
+                    .child(span(" dim note", spec.ansi[8])),
+            )
+            .child(
+                sample_line(line_h)
+                    .child(span("err:", spec.ansi[1]))
+                    .child(span(" denied ", spec.ansi[1]))
+                    .child(span("$ ", spec.ansi[2]))
+                    .child(preview_cursor(spec, font_size)),
+            );
+    } else {
+        lines = lines
+            .child(
+                sample_line(line_h)
+                    .child(span("user@host", spec.ansi[2]))
+                    .child(span(" ", spec.foreground))
+                    .child(span("~/project", spec.ansi[4]))
+                    .child(span(" $ git ", spec.foreground))
+                    .child(selected_span("status", spec))
+                    .child(span(" -sb", spec.foreground)),
+            )
+            .child(
+                sample_line(line_h)
+                    .child(span("## main...origin/main", spec.ansi[6]))
+                    .child(span("  M src/main.rs", spec.ansi[3]))
+                    .child(span("  -> != ===", spec.ansi[5])),
+            )
+            .child(
+                sample_line(line_h)
+                    .child(span("ok:", spec.ansi[2]))
+                    .child(span(" 42 passed ", spec.foreground))
+                    .child(span("· warn:", spec.ansi[3]))
+                    .child(span(" dim note", spec.ansi[8])),
+            )
+            .child(
+                sample_line(line_h)
+                    .child(span("err:", spec.ansi[1]))
+                    .child(span(" denied ", spec.ansi[1]))
+                    .child(span("$ ", spec.ansi[2]))
+                    .child(preview_cursor(spec, font_size)),
+            );
+    }
 
     let badge_bg = spec.background.mix(spec.foreground, 0.12);
     let badge_fg = ensure_contrast(spec.foreground.mix(spec.background, 0.20), badge_bg, 4.5);
@@ -355,7 +429,7 @@ pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
         .absolute()
         .right(px(8.0))
         .bottom(px(6.0))
-        .max_w(px(196.0))
+        .max_w(px(220.0))
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(3.0))
@@ -365,7 +439,7 @@ pub fn render_terminal_preview(spec: &PreviewSpec, palette: &Palette) -> Div {
         .text_size(px(10.0))
         .text_color(hsla(badge_fg))
         .truncate()
-        .child(spec.badge.clone());
+        .child(badge_label(spec));
 
     card.child(lines).child(badge)
 }
@@ -586,8 +660,33 @@ mod tests {
                     }
                     let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
                     let _ = render_terminal_preview(&spec, &palette);
+                    let _ = render_terminal_preview_compact(&spec, &palette);
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_preview_height_and_badge_label_with_theme_name() {
+        // Prior 3-line sample height on Settings -> Themes was ~83 px; 84 px preserves Apply/Import Y.
+        let compact_h = COMPACT_PREVIEW_HEIGHT;
+        assert!((compact_h - 84.0).abs() < f32::EPSILON);
+        const {
+            assert!(COMPACT_PREVIEW_HEIGHT < PREVIEW_HEIGHT);
+        }
+
+        let mut theme = builtin_themes().remove(0);
+        theme.name = "Aurora Dusk".into();
+        let spec = PreviewSpec::from_settings(&AppSettings::default(), &theme, &fonts());
+        assert_eq!(spec.theme_name, "Aurora Dusk");
+        assert_eq!(spec.selection_bg, theme.selection_bg);
+        assert_eq!(
+            badge_label(&spec),
+            "Aurora Dusk · monospace · 14 px · Block"
+        );
+
+        theme.name = "   ".into();
+        let blank_spec = PreviewSpec::from_settings(&AppSettings::default(), &theme, &fonts());
+        assert_eq!(badge_label(&blank_spec), "monospace · 14 px · Block");
     }
 }
