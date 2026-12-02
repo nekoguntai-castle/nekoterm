@@ -19,6 +19,7 @@ pub mod local;
 pub mod menu;
 pub mod model;
 pub mod ops;
+pub mod pins;
 pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
@@ -85,6 +86,12 @@ pub struct BarState {
     pub hidden_on: bool,
     /// The list of drives can be shown (Windows, local side).
     pub drives: bool,
+    /// The current remote folder can be pinned/unpinned.
+    pub pin: bool,
+    /// The current remote folder is already pinned.
+    pub pinned: bool,
+    /// The remote view is a Private session (pinning disabled).
+    pub pin_private: bool,
 }
 
 /// A command of the toolbar (or its "..." menu), for the browser it acts on.
@@ -93,6 +100,7 @@ pub enum BarAction {
     Up,
     Refresh,
     Home,
+    TogglePinCurrent,
     Upload,
     UploadFolder,
     Download,
@@ -365,6 +373,18 @@ pub struct FilesView {
     list_h: Rc<std::cell::Cell<f32>>,
     /// Docked: closes this browser (the × on its path line).
     dock_close: Option<rows::CrumbFn>,
+    /// Canonical store host key for pinned folders (`None` in Private sessions).
+    pin_host_key: Option<String>,
+    /// Cached pinned folders for `pin_host_key`, kept in sync via `StoreEvent::PinnedPathsChanged`.
+    pinned_paths: Vec<nekoterm_store::PinnedPath>,
+    /// Monotonic epoch so stale background pin loads never overwrite newer results.
+    pins_load_epoch: u64,
+    /// Store event subscription cleaned up in `Drop`.
+    pins_sub: Option<(
+        nekoterm_store::Store,
+        nekoterm_store::settings::SubscriptionId,
+    )>,
+    _pins_events_task: Option<Task<()>>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -393,8 +413,10 @@ impl FilesView {
         host: String,
         queue: TransferQueue,
         private: bool,
+        pin_host_key: Option<String>,
         cx: &mut Context<Self>,
     ) -> FilesView {
+        let pin_host_key = if private { None } else { pin_host_key };
         let slot = Arc::new(Slot::new());
         let ep = queue.add_endpoint(Arc::new(SlotProvider(slot.clone())), 2);
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
@@ -457,7 +479,31 @@ impl FilesView {
             Some(dir) => edit::EditManager::new(&dir),
             None => edit::EditManager::new_ephemeral(),
         };
-        FilesView {
+        let (pins_sub, pins_events_task) = if pin_host_key.is_some() {
+            if let Some(svc) = crate::app::services(cx) {
+                let store = svc.store().clone();
+                let (ptx, mut prx) = mpsc::unbounded::<()>();
+                let sub_id = store.subscribe_events(move |ev| {
+                    if matches!(ev, nekoterm_store::StoreEvent::PinnedPathsChanged) {
+                        let _ = ptx.unbounded_send(());
+                    }
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    while prx.next().await.is_some() {
+                        while prx.try_recv().is_ok() {}
+                        if this.update(cx, |v, cx| v.reload_pinned_paths(cx)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (Some((store, sub_id)), Some(task))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let mut view = FilesView {
             host,
             link: Link::Connecting,
             slot,
@@ -518,7 +564,14 @@ impl FilesView {
             marked: false,
             list_h: Rc::new(std::cell::Cell::new(0.0)),
             dock_close: None,
-        }
+            pin_host_key,
+            pinned_paths: Vec::new(),
+            pins_load_epoch: 0,
+            pins_sub,
+            _pins_events_task: pins_events_task,
+        };
+        view.reload_pinned_paths(cx);
+        view
     }
 
     // ------------------------------------------------------------ connection
@@ -610,6 +663,13 @@ impl FilesView {
     pub fn bar_state(&self) -> BarState {
         let connected = self.link == Link::Up;
         let picked = self.sel.visible_count(&self.listing);
+        let (pin, pinned, pin_private) = pins::bar_pin_state(
+            self.private,
+            connected,
+            self.pin_host_key.is_some(),
+            self.cwd.as_bytes(),
+            &self.pinned_paths,
+        );
         BarState {
             up: self.cwd.parent().is_some(),
             refresh: connected,
@@ -622,6 +682,9 @@ impl FilesView {
             copy_path: true,
             hidden_on: self.listing.show_hidden(),
             drives: false,
+            pin,
+            pinned,
+            pin_private,
         }
     }
 
@@ -632,6 +695,7 @@ impl FilesView {
             BarAction::Up if s.up => self.go_up(cx),
             BarAction::Refresh if s.refresh => self.refresh(cx),
             BarAction::Home if s.home => self.go_home(cx),
+            BarAction::TogglePinCurrent if s.pin => self.toggle_pin_current(cx),
             BarAction::Upload if s.upload => self.upload_files_picker(cx),
             BarAction::UploadFolder if s.upload => self.upload_folder_picker(cx),
             BarAction::Download if s.download => self.download_selected(cx),
@@ -677,6 +741,144 @@ impl FilesView {
     #[cfg(all(test, not(windows)))]
     pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
         self.filter_field.read(cx).focus_handle(cx)
+    }
+
+    pub fn pinned_paths(&self) -> &[nekoterm_store::PinnedPath] {
+        &self.pinned_paths
+    }
+
+    pub fn reload_pinned_paths(&mut self, cx: &mut Context<Self>) {
+        if self.private {
+            return;
+        }
+        let Some(host_key) = self.pin_host_key.clone() else {
+            return;
+        };
+        self.pins_load_epoch = self.pins_load_epoch.wrapping_add(1);
+        let epoch = self.pins_load_epoch;
+        crate::app::with_store(
+            cx,
+            move |svc| svc.store().list_pinned_paths(&host_key),
+            move |this, res, cx| {
+                if this.pins_load_epoch != epoch || this.private {
+                    return;
+                }
+                if let Some(Ok(list)) = res {
+                    this.pinned_paths = list;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub fn jump_to_pin(&mut self, pin_id: &str, cx: &mut Context<Self>) {
+        if let Some(pin) = self.pinned_paths.iter().find(|p| p.id == pin_id) {
+            let path = pin.path.clone();
+            self.go(RemotePath::new(path.into_bytes()), cx);
+        }
+    }
+
+    pub fn toggle_pin_current(&mut self, cx: &mut Context<Self>) {
+        if self.private {
+            return;
+        }
+        let Some(host_key) = self.pin_host_key.clone() else {
+            return;
+        };
+        let Some(path) = pins::cwd_string(self.cwd.as_bytes()) else {
+            self.toast(
+                ToastLevel::Warning,
+                "This folder path cannot be pinned.".into(),
+                cx,
+            );
+            return;
+        };
+        crate::app::with_store(
+            cx,
+            move |svc| svc.store().toggle_pinned_path(&host_key, &path, ""),
+            |this, res, cx| match res {
+                Some(Ok(_)) => {
+                    this.reload_pinned_paths(cx);
+                }
+                Some(Err(e)) => {
+                    this.toast(
+                        ToastLevel::Warning,
+                        crate::app::describe_store_error(&e),
+                        cx,
+                    );
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn remove_pin(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.private {
+            return;
+        }
+        crate::app::with_store(
+            cx,
+            move |svc| svc.store().remove_pinned_path(&id),
+            |this, res, cx| match res {
+                Some(Ok(())) => {
+                    this.reload_pinned_paths(cx);
+                }
+                Some(Err(e)) => {
+                    this.toast(
+                        ToastLevel::Warning,
+                        crate::app::describe_store_error(&e),
+                        cx,
+                    );
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn rename_pin_prompt(&mut self, pin: nekoterm_store::PinnedPath, cx: &mut Context<Self>) {
+        if self.private {
+            return;
+        }
+        let this = cx.weak_entity();
+        let id = pin.id.clone();
+        let safe_path = path_text(pin.path.as_bytes());
+        self.prompt(
+            PromptSpec {
+                title: "Rename pinned folder".into(),
+                label: format!("Label for {safe_path} (leave empty to use the folder name):"),
+                initial: pin.label,
+                allow_empty: true,
+                confirm_label: "Save".into(),
+                then: Rc::new(move |label, _w, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |v, cx| v.rename_pin(id, label, cx));
+                }),
+            },
+            cx,
+        );
+    }
+
+    fn rename_pin(&mut self, id: String, label: String, cx: &mut Context<Self>) {
+        if self.private {
+            return;
+        }
+        crate::app::with_store(
+            cx,
+            move |svc| svc.store().rename_pinned_path(&id, &label),
+            |this, res, cx| match res {
+                Some(Ok(())) => {
+                    this.reload_pinned_paths(cx);
+                }
+                Some(Err(e)) => {
+                    this.toast(
+                        ToastLevel::Warning,
+                        crate::app::describe_store_error(&e),
+                        cx,
+                    );
+                }
+                None => {}
+            },
+        );
     }
 
     pub fn unfinished_transfers(&self) -> usize {
@@ -4207,6 +4409,57 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
             ))
+            .child({
+                let (can_pin, is_pinned, is_private) = pins::bar_pin_state(
+                    self.private,
+                    connected,
+                    self.pin_host_key.is_some(),
+                    self.cwd.as_bytes(),
+                    &self.pinned_paths,
+                );
+                let tip = pins::pin_button_tooltip(is_private, can_pin, is_pinned);
+                let mut btn = div()
+                    .id("files-pin-current")
+                    .px(px(7.0))
+                    .h(px(22.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(if is_pinned { p.accent } else { p.border }))
+                    .bg(hsla(if is_pinned { p.selected } else { p.raised }))
+                    .text_size(px(12.0))
+                    .text_color(hsla(if can_pin {
+                        if is_pinned { p.selected_text } else { p.text }
+                    } else {
+                        p.text_dim
+                    }))
+                    .child(crate::ui::icons::icon_sized(
+                        crate::ui::icons::PIN,
+                        hsla(if can_pin {
+                            if is_pinned { p.selected_text } else { p.text }
+                        } else {
+                            p.text_dim
+                        }),
+                        13.0,
+                    ))
+                    .child(if is_pinned { "Pinned" } else { "Pin" })
+                    .tooltip(crate::ui::tooltip::tooltip(tip, p));
+                if can_pin {
+                    let hover = p.hover;
+                    btn = btn
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(hover)))
+                        .on_click(cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                            this.toggle_pin_current(cx);
+                        }));
+                } else {
+                    btn = btn.opacity(0.55);
+                }
+                btn
+            })
             .child(div().flex_1().min_w(px(140.0)).child(path_or_crumbs));
 
         let actions = div()
@@ -4435,16 +4688,52 @@ impl Render for FilesView {
                 this.upload_paths(into, paths.paths().to_vec(), cx)
             }))
             .child(measure);
+        let pin_strip = if !self.private && !self.pinned_paths.is_empty() {
+            let cwd_norm = pins::cwd_string(self.cwd.as_bytes());
+            let me_jump = me.clone();
+            let me_remove = me.clone();
+            let me_rename = me.clone();
+            Some(pins::render_pin_strip(
+                &self.pinned_paths,
+                cwd_norm.as_deref(),
+                connected,
+                compact,
+                &p,
+                move |path, _w, cx| {
+                    me_jump.update(cx, |v, cx| v.go(RemotePath::new(path.into_bytes()), cx));
+                },
+                move |id, _w, cx| {
+                    me_remove.update(cx, |v, cx| v.remove_pin(id, cx));
+                },
+                move |pin, _w, cx| {
+                    me_rename.update(cx, |v, cx| v.rename_pin_prompt(pin, cx));
+                },
+            ))
+        } else {
+            None
+        };
         let view = match head {
             // Docked: one path line; the buttons are the panel's shared toolbar.
-            Some(head) => view.overflow_hidden().child(head),
-            None => view.child(nav).child(actions).child(
-                div()
-                    .px(px(6.0))
-                    .pb(px(3.0))
-                    .flex_none()
-                    .child(self.filter_field.clone()),
-            ),
+            Some(head) => {
+                let mut v = view.overflow_hidden().child(head);
+                if let Some(strip) = pin_strip {
+                    v = v.child(strip);
+                }
+                v
+            }
+            None => {
+                let mut v = view.child(nav);
+                if let Some(strip) = pin_strip {
+                    v = v.child(strip);
+                }
+                v.child(actions).child(
+                    div()
+                        .px(px(6.0))
+                        .pb(px(3.0))
+                        .flex_none()
+                        .child(self.filter_field.clone()),
+                )
+            }
         };
         let mut view = view
             .child(header)
@@ -4459,6 +4748,9 @@ impl Render for FilesView {
 
 impl Drop for FilesView {
     fn drop(&mut self) {
+        if let Some((store, id)) = self.pins_sub.take() {
+            store.unsubscribe_events(id);
+        }
         self.edit_watch = None;
         self.edit_poll_busy = false;
         self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
@@ -4568,7 +4860,7 @@ mod focus_tests {
     fn the_remote_browser_lists_every_focusable_child(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         cx.update(|_, cx| {
             let v = view.read(cx);
             let listed = v.handles(cx);
@@ -4583,7 +4875,7 @@ mod focus_tests {
     fn stale_drag_epoch_or_missing_anchor_resolves_empty(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         view.update(cx, |v, _| {
             v.cwd = RemotePath::from("/dir-a");
             v.nav_epoch = 1;
@@ -4638,7 +4930,7 @@ mod focus_tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         let local_path = cx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.edits = edit::EditManager::new(dir.path());
@@ -4828,7 +5120,7 @@ mod focus_tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
         let toasts_sub = toasts.clone();
 
@@ -4900,7 +5192,7 @@ mod focus_tests {
     fn disconnect_closes_open_chmod_dialog(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         let closed: Rc<RefCell<Vec<gpui::EntityId>>> = Rc::new(Default::default());
         let closed_sub = closed.clone();
 
@@ -4944,7 +5236,7 @@ mod focus_tests {
     fn stale_remote_properties_symlink_target_is_dropped(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         let opened: Rc<RefCell<Vec<String>>> = Rc::new(Default::default());
         let opened_sub = opened.clone();
 
@@ -5019,7 +5311,7 @@ mod focus_tests {
     fn standalone_edit_path_toggles_editing_and_focuses_path_field(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 assert!(!v.editing_path);
@@ -5034,7 +5326,7 @@ mod focus_tests {
     fn standalone_editing_path_exits_on_blur_and_navigation(cx: &mut TestAppContext) {
         let queue = TransferQueue::new(Default::default()).expect("queue");
         let (view, cx) =
-            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, cx));
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
         cx.simulate_resize(gpui::size(px(800.0), px(400.0)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();

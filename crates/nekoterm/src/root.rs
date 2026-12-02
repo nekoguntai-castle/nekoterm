@@ -1824,11 +1824,29 @@ impl Root {
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.reload_layouts(cx);
+        self.reload_all_files_pins(cx);
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
         self.refresh_toolbar_refs(cx);
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    fn reload_all_files_pins(&self, cx: &mut Context<Self>) {
+        for (_, p) in self.ws.panes() {
+            if let Pane::Ssh(v) = &p.view
+                && let Some(files) = v.read(cx).files_view()
+            {
+                files.update(cx, |f, cx| f.reload_pinned_paths(cx));
+            }
+        }
+        for dock in &self.docks {
+            if let Pane::Ssh(v) = &dock.state.view
+                && let Some(files) = v.read(cx).files_view()
+            {
+                files.update(cx, |f, cx| f.reload_pinned_paths(cx));
+            }
+        }
     }
 
     pub(crate) fn on_layouts_changed(&mut self, cx: &mut Context<Self>) {
@@ -14473,8 +14491,9 @@ mod cmd_f_routing_tests {
                     )
                 });
                 let queue = TransferQueue::new(Default::default()).expect("queue");
-                let tabbed_files =
-                    cx.new(|cx| crate::files::FilesView::new("tab-host".into(), queue, false, cx));
+                let tabbed_files = cx.new(|cx| {
+                    crate::files::FilesView::new("tab-host".into(), queue, false, None, cx)
+                });
                 let start = SshStart::from_args_in(
                     &SshArgs {
                         target: "tab-host".into(),

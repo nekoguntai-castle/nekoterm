@@ -24,6 +24,7 @@ use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
 use crate::layouts::{self, SavedLayout};
 use crate::model::{Bookmark, Extra, Group, JumpHost, Risk, Session};
+use crate::pinned_paths::{self, PinnedPath};
 use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
 use crate::secrets::{
     describe_destination, describe_session_destination, secret_keys_for_bookmark,
@@ -103,6 +104,9 @@ pub struct ExportDoc {
     /// Saved workspace layouts. The "reviewed" mark is not exported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layouts: Vec<SavedLayout>,
+    /// Pinned remote folders per host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_paths: Vec<PinnedPath>,
     #[serde(default)]
     pub settings: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +128,7 @@ impl ExportDoc {
             quick_commands: vec![],
             profiles: vec![],
             layouts: vec![],
+            pinned_paths: vec![],
             settings: Map::new(),
             secrets: None,
             extra: Extra::new(),
@@ -243,6 +248,7 @@ pub struct ImportReport {
     pub quick_commands: Counts,
     pub profiles: Counts,
     pub layouts: Counts,
+    pub pinned_paths: Counts,
     /// Of the quick commands this import wrote, how many are unreviewed afterwards (a created
     /// one, or one whose text or Enter flag the file changed). An overwrite that changed nothing
     /// sent leaves a reviewed command reviewed and is not counted.
@@ -279,6 +285,7 @@ impl ImportReport {
             "quick command" => &mut self.quick_commands,
             "profile" => &mut self.profiles,
             "layout" => &mut self.layouts,
+            "pinned folder" => &mut self.pinned_paths,
             _ => &mut self.settings,
         }
     }
@@ -354,6 +361,7 @@ impl ImportReport {
             self.quick_commands,
             self.profiles,
             self.layouts,
+            self.pinned_paths,
             self.settings,
         ]
         .iter()
@@ -494,6 +502,7 @@ impl Store {
             crate::profiles::strip_local_paths(&mut p.values);
         }
         doc.layouts = self.list_layouts()?;
+        doc.pinned_paths = self.list_all_pinned_paths()?;
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings.retain(|k, _| crate::settings::is_exchanged(k));
@@ -798,6 +807,9 @@ impl Store {
             }
             if changed(report.layouts) {
                 self.notify_event(&crate::store::StoreEvent::Layouts);
+            }
+            if changed(report.pinned_paths) {
+                self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
             }
         }
         Ok(report)
@@ -1357,6 +1369,9 @@ fn apply(
 
     // ---- layouts (after bookmarks so bookmark ids can be remapped) ----------
     apply_layouts(tx, doc, strat, &final_id, report)?;
+
+    // ---- pinned remote paths (after bookmarks so bookmark ids remap) --------
+    apply_pinned_paths(tx, doc, strat, &final_id, report)?;
 
     // ---- settings -----------------------------------------------------------
     if opts.include_settings {
@@ -1953,6 +1968,146 @@ fn apply_layouts(
             report.warnings.push(format!(
                 "{to_review} layout(s) with remote targets came from the file and will ask for your review before opening"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Merge the document's pinned remote paths, remapping `bookmark:<old>` host keys when bookmarks
+/// were duplicated, enforcing validation and bounds, and avoiding `(host_key, path)` collisions.
+fn apply_pinned_paths(
+    tx: &Connection,
+    doc: &ExportDoc,
+    strat: MergeStrategy,
+    bookmark_ids: &HashMap<String, String>,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let now = now_ms();
+    for p in &doc.pinned_paths {
+        let shown = crate::util::shown_name(if p.label.is_empty() {
+            &p.path
+        } else {
+            &p.label
+        });
+        if !crate::util::valid_id(&p.id) || !seen.insert(p.id.as_str()) {
+            report.warnings.push(format!(
+                "pinned folder {shown:?} skipped: its id is missing, repeated or has characters that are not allowed"
+            ));
+            report.record("pinned folder", &p.id, &shown, Action::Invalid);
+            continue;
+        }
+        let host_key = pinned_paths::remap_host_key(&p.host_key, bookmark_ids);
+        if let Err(e) = pinned_paths::validate_host_key(&host_key) {
+            report
+                .warnings
+                .push(format!("pinned folder {shown:?} skipped: {e}"));
+            report.record("pinned folder", &p.id, &shown, Action::Invalid);
+            continue;
+        }
+        let path = match pinned_paths::normalize_path(&p.path) {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("pinned folder {shown:?} skipped: {e}"));
+                report.record("pinned folder", &p.id, &shown, Action::Invalid);
+                continue;
+            }
+        };
+        let label = match pinned_paths::validate_label(&p.label) {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("pinned folder {shown:?} skipped: {e}"));
+                report.record("pinned folder", &p.id, &shown, Action::Invalid);
+                continue;
+            }
+        };
+        let display_name = if label.is_empty() {
+            path.clone()
+        } else {
+            label.clone()
+        };
+        let existing_by_id = pinned_paths::get_raw(tx, &p.id)?;
+        let existing_by_pair = pinned_paths::get_by_host_and_path_raw(tx, &host_key, &path)?;
+
+        let res: Result<(String, Action)> = (|| match (&existing_by_id, &existing_by_pair, strat) {
+            (Some(_), _, MergeStrategy::Skip) => Ok((p.id.clone(), Action::Skipped)),
+            (Some(old), Some(other), MergeStrategy::Overwrite) if other.id != old.id => {
+                report.warnings.push(format!(
+                    "pinned folder {shown:?} skipped: that folder is already pinned for this host"
+                ));
+                Ok((p.id.clone(), Action::Skipped))
+            }
+            (Some(old), _, MergeStrategy::Overwrite) => {
+                let updated = PinnedPath {
+                    id: old.id.clone(),
+                    host_key: host_key.clone(),
+                    path: path.clone(),
+                    label: label.clone(),
+                    position: p.position,
+                    created_at: old.created_at,
+                };
+                pinned_paths::update_raw(tx, &updated)?;
+                Ok((updated.id, Action::Updated))
+            }
+            (Some(_), Some(_), MergeStrategy::Duplicate) => Ok((p.id.clone(), Action::Skipped)),
+            (Some(_), None, MergeStrategy::Duplicate) => {
+                let id = new_id();
+                let inserted = PinnedPath {
+                    id: id.clone(),
+                    host_key: host_key.clone(),
+                    path: path.clone(),
+                    label: label.clone(),
+                    position: pinned_paths::next_position_raw(tx, &host_key)?,
+                    created_at: if p.created_at > 0 { p.created_at } else { now },
+                };
+                pinned_paths::insert_raw(tx, &inserted)?;
+                Ok((id, Action::Duplicated))
+            }
+            (None, Some(other), MergeStrategy::Overwrite) => {
+                let updated = PinnedPath {
+                    id: other.id.clone(),
+                    host_key: other.host_key.clone(),
+                    path: other.path.clone(),
+                    label: label.clone(),
+                    position: p.position,
+                    created_at: other.created_at,
+                };
+                pinned_paths::update_raw(tx, &updated)?;
+                Ok((updated.id, Action::Updated))
+            }
+            (None, Some(other), MergeStrategy::Skip | MergeStrategy::Duplicate) => {
+                Ok((other.id.clone(), Action::Skipped))
+            }
+            (None, None, _) => {
+                let inserted = PinnedPath {
+                    id: p.id.clone(),
+                    host_key: host_key.clone(),
+                    path: path.clone(),
+                    label: label.clone(),
+                    position: if p.position >= 0 {
+                        p.position
+                    } else {
+                        pinned_paths::next_position_raw(tx, &host_key)?
+                    },
+                    created_at: if p.created_at > 0 { p.created_at } else { now },
+                };
+                pinned_paths::insert_raw(tx, &inserted)?;
+                Ok((p.id.clone(), Action::Created))
+            }
+        })();
+        match res {
+            Ok((id, action)) => report.record("pinned folder", &id, &display_name, action),
+            Err(Error::PinnedPath(e)) => {
+                report
+                    .warnings
+                    .push(format!("pinned folder {shown:?} skipped: {e}"));
+                report.record("pinned folder", &p.id, &shown, Action::Invalid);
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())

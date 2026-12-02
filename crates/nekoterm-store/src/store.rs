@@ -22,6 +22,7 @@ pub enum StoreEvent {
     Themes,
     QuickCommands,
     Layouts,
+    PinnedPathsChanged,
     Settings(Vec<String>),
 }
 

@@ -27,6 +27,7 @@ pub mod layouts;
 pub mod lease;
 pub mod migrations;
 pub mod model;
+pub mod pinned_paths;
 pub mod profiles;
 pub mod quick_commands;
 pub mod secrets;
@@ -50,6 +51,7 @@ pub use layouts::{
     SavedLayout,
 };
 pub use model::{Bookmark, BookmarkSummary, DeleteMode, Group, Session, SessionKind};
+pub use pinned_paths::{PinnedPath, PinnedPathError};
 pub use quick_commands::{QuickCommand, QuickCommandError, QuickCommandInput};
 pub use secrets::{SecretKey, SecretStore, SecretString};
 pub use settings::AppSettings;
