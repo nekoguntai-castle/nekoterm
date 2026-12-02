@@ -2624,6 +2624,17 @@ impl SshView {
         host_key_for(&self.start, self.edited)
     }
 
+    pub(crate) fn current_destination(&self) -> Destination {
+        self.current_target()
+    }
+
+    pub(crate) fn files_destination(&self) -> Option<Destination> {
+        self.files
+            .as_ref()
+            .map(|(d, _)| d.clone())
+            .or_else(|| self.files_mode.then(|| self.current_target()))
+    }
+
     pub(crate) fn is_private(&self) -> bool {
         self.start.private
     }
@@ -2694,7 +2705,10 @@ impl SshView {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
-            old_term.update(cx, |v, _| v.drop_gpu_images(window));
+            old_term.update(cx, |v, cx| {
+                v.cancel_inband_for_close(cx);
+                v.drop_gpu_images(window);
+            });
         }
         self.term = None;
         self._term_sub = None;

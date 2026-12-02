@@ -1648,6 +1648,10 @@ async fn transfer_pass(
     // through, the next `-N` name is used.
     let mut reuse_name = reuse.as_ref().map(|(n, _, _)| n.clone());
     let mut bump = 0u32;
+    let seeded_remote_seen = seeded
+        .as_ref()
+        .and_then(|s| matches!(s.cand, Dest::Remote(..)).then_some((s.start, s.info.mtime)));
+    let from_seeded = seeded.is_some();
     let (temp, at_temp, start, expect_id) = if let Some(s) = seeded {
         (s.cand, Some((s.info, s.id)), s.start, s.expect)
     } else {
@@ -1726,8 +1730,15 @@ async fn transfer_pass(
             }
         }
     };
-    // What may be removed at the temporary name to start it again: only the file the ledger records as ours.
-    let owned = at_temp.as_ref().map(|(_, id)| *id);
+    // What may be removed at the temporary name to start it again: only the file the ledger records
+    // as ours. For a cross-restart seeded checkpoint, pass `None` so `fresh_remote` (or local
+    // `fresh`) uses `CREAT | EXCL` only and never unlinks a file that appeared or changed meanwhile.
+    let owned = if from_seeded {
+        None
+    } else {
+        at_temp.as_ref().map(|(_, id)| *id)
+    };
+    let remote_seen = seeded_remote_seen.or_else(|| run.temps.remote_seen(dst));
 
     // 4. Open the temporary file. The ledger learns of it *before* it exists.
     run.temps.begin_temp(
@@ -1747,7 +1758,7 @@ async fn transfer_pass(
         start,
         expect_id,
         owned.map(|id| (id, bound)),
-        run.temps.remote_seen(dst),
+        remote_seen,
     )
     .await
     {

@@ -111,6 +111,8 @@ pub struct UnifiedTransferRow {
     pub remote_path: String,
     pub total_bytes: Option<u64>,
     pub done_bytes: u64,
+    pub checkpoint_acked: u64,
+    pub is_dir: bool,
     pub rate_bps: f64,
     pub eta: Option<Duration>,
     pub status: TransferStatus,
@@ -118,6 +120,7 @@ pub struct UnifiedTransferRow {
     pub partial_name: String,
     pub local_dev: Option<u64>,
     pub local_ino: Option<u64>,
+    pub write_seq: u64,
     pub created_at: i64,
     pub updated_at: i64,
     pub live: Option<LiveSource>,
@@ -136,15 +139,25 @@ impl UnifiedTransferRow {
             remote_path: self.remote_path.clone(),
             total_bytes: self.total_bytes,
             done_bytes: self.done_bytes,
+            checkpoint_acked: self.checkpoint_acked,
+            is_dir: self.is_dir,
             status: self.status,
             error_text: self.error_text.clone(),
             partial_name: self.partial_name.clone(),
             local_dev: self.local_dev,
             local_ino: self.local_ino,
+            write_seq: self.write_seq,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
     }
+}
+
+/// Whether a non-live persisted row may be removed with `×`. Rows still marked `Active` or
+/// `Paused` without a local live handle may belong to another open window or process and must
+/// not be deleted from the ledger out from under it.
+pub fn can_remove_persisted_row(status: TransferStatus) -> bool {
+    !matches!(status, TransferStatus::Active | TransferStatus::Paused)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -175,6 +188,8 @@ pub fn row_from_ledger(entry: &TransferLedgerEntry) -> UnifiedTransferRow {
         remote_path: entry.remote_path.clone(),
         total_bytes: entry.total_bytes,
         done_bytes: entry.done_bytes,
+        checkpoint_acked: entry.checkpoint_acked,
+        is_dir: entry.is_dir,
         rate_bps: 0.0,
         eta: None,
         status: entry.status,
@@ -182,6 +197,7 @@ pub fn row_from_ledger(entry: &TransferLedgerEntry) -> UnifiedTransferRow {
         partial_name: entry.partial_name.clone(),
         local_dev: entry.local_dev,
         local_ino: entry.local_ino,
+        write_seq: entry.write_seq,
         created_at: entry.created_at,
         updated_at: entry.updated_at,
         live: None,
@@ -211,6 +227,8 @@ pub fn row_from_sftp(
         remote_path: snap.remote_path.clone(),
         total_bytes: snap.bytes_total,
         done_bytes: snap.bytes_done,
+        checkpoint_acked: 0,
+        is_dir: false,
         rate_bps: snap.rate,
         eta: snap.eta,
         status,
@@ -222,6 +240,7 @@ pub fn row_from_sftp(
         partial_name: String::new(),
         local_dev: None,
         local_ino: None,
+        write_seq: 0,
         created_at: snap.created_at,
         updated_at: now_ms,
         live: Some(LiveSource::Sftp {
@@ -249,6 +268,8 @@ pub fn row_from_inband(
         remote_path: String::new(),
         total_bytes: snap.bytes_total,
         done_bytes: snap.bytes_done,
+        checkpoint_acked: 0,
+        is_dir: false,
         rate_bps: snap.rate_bps,
         eta: None,
         status: TransferStatus::Active,
@@ -256,6 +277,7 @@ pub fn row_from_inband(
         partial_name: String::new(),
         local_dev: None,
         local_ino: None,
+        write_seq: 0,
         created_at: snap.created_at,
         updated_at: now_ms,
         live: Some(LiveSource::Inband {
@@ -479,11 +501,12 @@ impl TransfersDialog {
     }
 
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
-        self.live_rows = self
-            .root
-            .upgrade()
-            .map(|r| r.read(cx).collect_live_transfers(cx))
-            .unwrap_or_default();
+        self.live_rows = crate::window_hub::collect_live_transfers_across_windows(cx);
+        if self.live_rows.is_empty()
+            && let Some(r) = self.root.upgrade()
+        {
+            self.live_rows = r.read(cx).collect_live_transfers(cx);
+        }
         self.recompute();
         self.sync_live_ticker(cx);
         cx.notify();
@@ -500,11 +523,13 @@ impl TransfersDialog {
                     cx.background_executor().timer(LIVE_TICK).await;
                     let keep_going = this
                         .update(cx, |d, cx| {
-                            d.live_rows = d
-                                .root
-                                .upgrade()
-                                .map(|r| r.read(cx).collect_live_transfers(cx))
-                                .unwrap_or_default();
+                            d.live_rows =
+                                crate::window_hub::collect_live_transfers_across_windows(cx);
+                            if d.live_rows.is_empty()
+                                && let Some(r) = d.root.upgrade()
+                            {
+                                d.live_rows = r.read(cx).collect_live_transfers(cx);
+                            }
                             d.recompute();
                             cx.notify();
                             d.live_rows.iter().any(|r| {
@@ -760,16 +785,18 @@ impl TransfersDialog {
                         }),
                     ));
                 }
-                let id = row.id.clone();
-                actions = actions.child(small_btn(
-                    ("tr-remove", idx),
-                    "\u{00d7}",
-                    false,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.remove_persisted(id.clone(), cx);
-                    }),
-                ));
+                if can_remove_persisted_row(row.status) {
+                    let id = row.id.clone();
+                    actions = actions.child(small_btn(
+                        ("tr-remove", idx),
+                        "\u{00d7}",
+                        false,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.remove_persisted(id.clone(), cx);
+                        }),
+                    ));
+                }
             }
         }
 
@@ -1033,7 +1060,12 @@ impl Render for TransfersDialog {
             .child(list_area)
             .into_any_element();
 
-        let has_finished = self.summary.history > 0;
+        let has_finished = self.merged.iter().any(|r| {
+            matches!(
+                r.status,
+                TransferStatus::Completed | TransferStatus::Cancelled
+            )
+        });
         let footer = div()
             .w_full()
             .flex()
@@ -1110,11 +1142,14 @@ mod tests {
             remote_path: format!("/srv/{id}.bin"),
             total_bytes: Some(1000),
             done_bytes: 500,
+            checkpoint_acked: 256,
+            is_dir: false,
             status,
             error_text: String::new(),
             partial_name: ".part.0123456789abcdef.nekopart".into(),
             local_dev: Some(1),
             local_ino: Some(2),
+            write_seq: 4,
             created_at: updated_at,
             updated_at,
         }
@@ -1138,6 +1173,8 @@ mod tests {
             remote_path: format!("/srv/{id}.bin"),
             total_bytes: Some(1000),
             done_bytes,
+            checkpoint_acked: 0,
+            is_dir: false,
             rate_bps: 4096.0,
             eta: Some(Duration::from_secs(5)),
             status,
@@ -1145,6 +1182,7 @@ mod tests {
             partial_name: String::new(),
             local_dev: None,
             local_ino: None,
+            write_seq: 0,
             created_at: updated_at,
             updated_at,
             live: None,
@@ -1349,5 +1387,30 @@ mod tests {
         let failed = detail_line(&r);
         assert!(failed.contains("Failed"));
         assert!(failed.contains("permission denied"));
+    }
+
+    #[test]
+    fn persisted_row_removal_guard_and_checkpoint_roundtrip() {
+        assert!(!can_remove_persisted_row(TransferStatus::Active));
+        assert!(!can_remove_persisted_row(TransferStatus::Paused));
+        assert!(can_remove_persisted_row(TransferStatus::Interrupted));
+        assert!(can_remove_persisted_row(TransferStatus::Completed));
+        assert!(can_remove_persisted_row(TransferStatus::Failed));
+        assert!(can_remove_persisted_row(TransferStatus::Cancelled));
+
+        let mut e = ledger_entry(
+            "sftp:dir",
+            TransferProtocol::Sftp,
+            TransferDirection::Download,
+            TransferStatus::Interrupted,
+            50,
+        );
+        e.is_dir = true;
+        e.checkpoint_acked = 123;
+        e.write_seq = 9;
+        let round = row_from_ledger(&e).to_ledger_entry();
+        assert!(round.is_dir);
+        assert_eq!(round.checkpoint_acked, 123);
+        assert_eq!(round.write_seq, 9);
     }
 }

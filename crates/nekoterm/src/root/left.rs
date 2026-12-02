@@ -592,8 +592,11 @@ impl Root {
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
-                if let Some(f) = self.files_of_id(id, cx) {
-                    self.drain_pending_ledger_resumes(&f, cx);
+                if let Some(v) = self.dock_view(id)
+                    && let Some(f) = v.read(cx).files_view()
+                {
+                    let dest = v.read(cx).files_destination();
+                    self.drain_pending_ledger_resumes(&f, dest, cx);
                 }
                 cx.notify();
             }

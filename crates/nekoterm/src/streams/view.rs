@@ -570,7 +570,10 @@ impl StreamView {
             self.kept = Some(old);
         }
         if let Some(old_term) = &self.term {
-            old_term.update(cx, |v, _| v.drop_gpu_images(window));
+            old_term.update(cx, |v, cx| {
+                v.cancel_inband_for_close(cx);
+                v.drop_gpu_images(window);
+            });
         }
         self.term = None;
         self._sub = None;
