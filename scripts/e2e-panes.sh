@@ -201,6 +201,8 @@ $XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
 key u 0.2; key Return 1.0
 run "stty size > \"$OUT/z_menu2\"" 0.6
 check "right-click menu, Unzoom pane: the size is back ($(cols "$OUT/z_menu2"))" '[ "$(cols "$OUT/z_menu2")" = "$(cols "$OUT/z_before")" ]'
+# A shell idle at its prompt closes without a question: give this one a job running.
+run "sleep 600 &" 0.5
 $XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
 key End 0.2; key Return 1.0
 shot p08e-menu-close-pane-asks
@@ -208,6 +210,7 @@ key Escape 0.8
 # Also verify Escape dismissed the Close-pane dialog rather than leaking into bash readline.
 run "echo ok > \"\$O/menu_close_ok\"" 0.5
 check "right-click menu, Close pane asked and Escape kept all three shells" '[ -s "$OUT/menu_close_ok" ] && pid_alive "$OUT/pid1" && pid_alive "$OUT/pid2" && pid_alive "$OUT/pid3"'
+run "kill %1" 0.5
 key ctrl+shift+z 0.8
 key alt+shift+Right 0.8
 shot p09-focus-move-ended-the-zoom
@@ -216,10 +219,12 @@ check "a focus move while zoomed ended the zoom and went to pane 2 ($(cols "$OUT
 hit f
 check "...and the keyboard is in pane 2 (hits $(hitsof 2))" '[ "$(hitsof 2)" = 2 ]'
 
-# --- 6. close the middle pane (pane 2, the top right one): asks, Enter confirms
+# --- 6. close the middle pane (pane 2, the top right one): with a job running it asks, and the
+# question starts on Close, so Enter confirms
+run "sleep 600 &" 0.5
 key ctrl+shift+x 1.0
 shot p10-close-pane-asks
-key Tab 0.4; key Return 1.2        # a dangerous dialog starts on Cancel: Tab to the confirm button
+key Return 1.2
 shot p11-pane-closed
 check "closing pane 2 ended only its shell" '! pid_alive "$OUT/pid2" && pid_alive "$OUT/pid1" && pid_alive "$OUT/pid3"'
 check "the app is still running" alive
@@ -233,11 +238,12 @@ check "exit in pane 3 closed only pane 3" '! pid_alive "$OUT/pid3" && pid_alive 
 hit h
 check "pane 1 got the keyboard and still runs (hits $(hitsof 1))" '[ "$(hitsof 1)" = 3 ]'
 
-# --- 8. a tab with three panes closes with one question
+# --- 8. a tab with three panes (one running a job) closes with one question, which starts on Close
 key ctrl+shift+d 1.0
 ident 4
 key ctrl+shift+s 1.0
 ident 5
+run "sleep 600 &" 0.5
 shot p13-three-panes-again
 key ctrl+shift+t 1.5
 ident 6
@@ -245,7 +251,7 @@ shot p14-second-tab
 key ctrl+shift+Tab 0.8
 key ctrl+shift+w 1.0
 shot p15-close-tab-asks
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot p16-tab-closed
 check "closing the tab ended all three of its shells with one answer" '! pid_alive "$OUT/pid1" && ! pid_alive "$OUT/pid4" && ! pid_alive "$OUT/pid5"'
 check "the other tab is untouched" 'pid_alive "$OUT/pid6" && alive'

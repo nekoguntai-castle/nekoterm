@@ -1,24 +1,23 @@
 //! Does closing a pane, a tab or the window need a "still has a running session" question?
 //!
 //! A remote session (SSH, telnet, serial) always does: closing drops a connection that may hold
-//! state the user cannot get back. A local shell does unless there is positive evidence that it
-//! is idle. The terminal's foreground process group alone is not that evidence: PowerShell
-//! cmdlets and loops, `cmd` batch builtins and a shell function run inside the shell process,
-//! a background job (`make &`) is not in the foreground group, a program `exec`ed by the shell
-//! keeps the shell's process id, and the OS answer can be a moment old. So the question is skipped
-//! only when all three agree:
+//! state the user cannot get back. A local shell does when there is evidence of work:
 //!
-//! * shell integration says the shell is at its prompt and no command has started (the prompt
-//!   mark is the last mark, no output mark after it), and it has sent a command mark (C) at least
-//!   once in this session, so a missing C means something (PowerShell without PSReadLine never
-//!   sends C; a nested PowerShell prompt sends no marks at all);
-//! * the OS says the shell itself is in the terminal's foreground;
-//! * no other live process is in the shell's session (Unix; a background job), or, on Windows,
-//!   no live process the shell started, on any console (a GUI program, a `Start-Job` worker).
+//! * the OS says another program is in the terminal's foreground (a child of the shell);
+//! * another live process is in the shell's session (Unix; a background job such as `make &`),
+//!   or, on Windows, a live process the shell started, on any console (a GUI program, a
+//!   `Start-Job` worker);
+//! * shell integration says a command has started and its prompt has not come back;
+//! * or the OS could not say (the foreground or the other processes are unknown).
 //!
-//! Without shell integration there is no evidence, and the question is asked, as it always was.
-//! Not seen: work a PowerShell does on other threads of its own process (`Start-ThreadJob`,
-//! runspaces) once its prompt is back, and a program whose parent already ended.
+//! So a local shell that the OS reports in its own foreground with nothing else running closes
+//! without a question, with or without shell integration (the owner's new-user review: every
+//! PowerShell and cmd tab asked, because shell integration is off until the user sets it up).
+//! The trade-off, accepted: work a shell does inside its own process looks idle to the OS
+//! (PowerShell cmdlets and loops, `cmd` batch builtins, a shell function, `Start-ThreadJob` and
+//! runspaces, a program `exec`ed by the shell), and the OS answer can be a moment old. With shell
+//! integration on, a started command (C mark without the next prompt) still asks; without it,
+//! closing such a tab ends that work without a question.
 
 /// What the app knows about the session in a pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +98,8 @@ pub fn needs_question(live: bool, session: Session) -> bool {
         Session::Remote => true,
         Session::Local(l) => {
             !(l.foreground == Foreground::Shell
-                && l.prompt == Prompt::Waiting
-                && l.others == Others::None)
+                && l.others == Others::None
+                && l.prompt != Prompt::Busy)
         }
     }
 }
@@ -138,15 +137,23 @@ mod tests {
         assert!(needs_question(true, Session::Remote));
     }
 
+    /// The owner's new-user review: an idle PowerShell or cmd tab (no shell integration) asked
+    /// "still has a running session" on every close.
     #[test]
-    fn a_prompt_mark_with_the_shell_in_the_foreground_and_nothing_else_running_is_the_only_idle_case()
-     {
-        assert!(!needs_question(true, local(IDLE)));
-        // Every other combination asks.
+    fn a_shell_in_its_own_foreground_with_nothing_else_running_closes_without_marks() {
+        let l = LocalLook {
+            prompt: Prompt::Unknown,
+            ..IDLE
+        };
+        assert!(!needs_question(true, local(l)));
+    }
+
+    #[test]
+    fn the_os_saying_idle_and_no_started_command_are_the_only_quiet_cases() {
         let fgs = [Foreground::Shell, Foreground::Child, Foreground::Unknown];
         let prompts = [Prompt::Waiting, Prompt::Busy, Prompt::Unknown];
         let others = [Others::None, Others::Some, Others::Unknown];
-        let mut skipped = 0;
+        let mut quiet = Vec::new();
         for foreground in fgs {
             for prompt in prompts {
                 for o in others {
@@ -156,13 +163,21 @@ mod tests {
                         others: o,
                     };
                     if !needs_question(true, local(l)) {
-                        skipped += 1;
-                        assert_eq!(l, IDLE);
+                        quiet.push(l);
                     }
                 }
             }
         }
-        assert_eq!(skipped, 1);
+        assert_eq!(
+            quiet,
+            vec![
+                IDLE,
+                LocalLook {
+                    prompt: Prompt::Unknown,
+                    ..IDLE
+                }
+            ]
+        );
     }
 
     #[test]
@@ -175,13 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn in_process_work_with_no_prompt_mark_asks() {
-        // A PowerShell loop or Start-Sleep: the shell is the foreground, nothing else runs, and
-        // shell integration has not said the shell is waiting.
-        for prompt in [Prompt::Unknown, Prompt::Busy] {
-            let l = LocalLook { prompt, ..IDLE };
-            assert!(needs_question(true, local(l)), "{prompt:?}");
-        }
+    fn a_started_command_seen_by_shell_integration_asks() {
+        // A PowerShell loop or Start-Sleep with integration on: the OS sees only the shell, but
+        // the C mark says a command runs.
+        let l = LocalLook {
+            prompt: Prompt::Busy,
+            ..IDLE
+        };
+        assert!(needs_question(true, local(l)));
     }
 
     #[test]

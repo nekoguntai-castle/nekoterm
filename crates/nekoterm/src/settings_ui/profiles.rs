@@ -1022,6 +1022,7 @@ impl SettingsDialog {
                     message: delete_message(&name, users, is_default),
                     confirm_label: "Delete".into(),
                     danger: true,
+                    starts_on_confirm: false,
                     unattended: false,
                     quiet_period: false,
                     alt: None,

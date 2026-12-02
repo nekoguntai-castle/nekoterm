@@ -126,8 +126,69 @@ impl QuietGate {
     }
 }
 
+/// Where the keyboard is when Enter is pressed in a confirm dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterAt {
+    ConfirmButton,
+    CancelButton,
+    AltButton,
+    /// The dialog itself (or anything else in it).
+    Elsewhere,
+}
+
+/// What an Enter press does in a confirm dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterAnswer {
+    Confirm,
+    Cancel,
+    Alt,
+    /// Nothing on the press: a focused button takes the key's release, as before.
+    Release,
+}
+
+/// What Enter does. A dialog that starts on its confirm button ([`ConfirmSpec::starts_on_confirm`])
+/// answers on the press, for the button that has the keyboard (the confirm button when the dialog
+/// itself has it). Otherwise, as before: a plain question confirms when the dialog itself has the
+/// keyboard, a dangerous one never on Enter alone, and a focused button takes the release.
+fn enter_answer(starts_on_confirm: bool, danger: bool, at: EnterAt) -> EnterAnswer {
+    match at {
+        _ if !starts_on_confirm => {
+            if !danger && at == EnterAt::Elsewhere {
+                EnterAnswer::Confirm
+            } else {
+                EnterAnswer::Release
+            }
+        }
+        EnterAt::ConfirmButton | EnterAt::Elsewhere => EnterAnswer::Confirm,
+        EnterAt::CancelButton => EnterAnswer::Cancel,
+        EnterAt::AltButton => EnterAnswer::Alt,
+    }
+}
+
+/// Enter (or the keypad's) with no modifier.
+fn is_enter(k: &gpui::Keystroke) -> bool {
+    matches!(k.key.as_str(), "enter" | "numpadenter") && !k.modifiers.modified()
+}
+
+/// Space with no modifier.
+fn is_space(k: &gpui::Keystroke) -> bool {
+    k.key == "space" && !k.modifiers.modified()
+}
+
+/// May this key release "click" the focused button of a dialog that starts on its confirm
+/// button? Enter never (it answered on its press); Space only when the dialog saw its press after
+/// the grace period, so a Space pressed before the dialog could be seen cannot confirm.
+fn release_clicks(enter: bool, space: bool, space_pressed_here: bool) -> bool {
+    if enter {
+        return false;
+    }
+    !space || space_pressed_here
+}
+
 pub struct ConfirmDialog {
     spec: ConfirmSpec,
+    /// The dialog saw a Space press (after the grace period), not yet released.
+    space_pressed: bool,
     gate: QuietGate,
     focus: FocusHandle,
     /// The Cancel button: where a dangerous dialog starts.
@@ -158,7 +219,11 @@ impl ConfirmDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let confirm_focus = cx.focus_handle().tab_stop(true);
         let alt_focus = cx.focus_handle().tab_stop(true);
-        if spec.danger {
+        if spec.starts_on_confirm {
+            // Something the user has just asked for: Enter confirms (keys typed before the dialog
+            // could be seen are still ignored on a dangerous one).
+            window.focus(&confirm_focus);
+        } else if spec.danger {
             // Default focus is Cancel: a stray Enter or Space cannot confirm.
             window.focus(&cancel_focus);
         }
@@ -166,6 +231,7 @@ impl ConfirmDialog {
         ConfirmDialog {
             gate: QuietGate::new(spec.quiet_period, opened),
             spec,
+            space_pressed: false,
             focus: cx.focus_handle(),
             cancel_focus,
             confirm_focus,
@@ -204,16 +270,51 @@ impl ConfirmDialog {
                 cx.emit(AppRequest::CloseDialog);
                 cx.stop_propagation();
             }
-            // A dangerous dialog is confirmed by its button (Tab to it, then Enter or Space), never
-            // by Enter alone.
-            _ if !self.spec.danger
-                && ev.keystroke.key == "enter"
-                && self.focus.is_focused(window) =>
-            {
-                self.confirm(window, cx);
+            _ if is_enter(&ev.keystroke) => {
+                // Auto-repeat of an Enter held since before the dialog answers nothing.
+                if ev.is_held && self.spec.starts_on_confirm {
+                    cx.stop_propagation();
+                    return;
+                }
+                let at = if self.confirm_focus.is_focused(window) {
+                    EnterAt::ConfirmButton
+                } else if self.cancel_focus.is_focused(window) {
+                    EnterAt::CancelButton
+                } else if self.alt_focus.is_focused(window) {
+                    EnterAt::AltButton
+                } else {
+                    EnterAt::Elsewhere
+                };
+                match enter_answer(self.spec.starts_on_confirm, self.spec.danger, at) {
+                    EnterAnswer::Confirm => self.confirm(window, cx),
+                    EnterAnswer::Cancel => cx.emit(AppRequest::CloseDialog),
+                    EnterAnswer::Alt => self.choose_alt(window, cx),
+                    EnterAnswer::Release => return,
+                }
                 cx.stop_propagation();
             }
             _ => {}
+        }
+    }
+
+    /// A dialog that starts on its confirm button: the keyboard "click" of a focused button comes
+    /// with the key's release, which [`release_clicks`] decides.
+    fn on_key_up_capture(
+        &mut self,
+        ev: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.spec.starts_on_confirm {
+            return;
+        }
+        let space = is_space(&ev.keystroke);
+        if !release_clicks(is_enter(&ev.keystroke), space, self.space_pressed) {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        if space {
+            self.space_pressed = false;
         }
     }
 
@@ -235,6 +336,14 @@ impl ConfirmDialog {
             std::time::Instant::now(),
         ) {
             cx.stop_propagation();
+            return;
+        }
+        if self.spec.starts_on_confirm && is_space(&ev.keystroke) {
+            if ev.is_held {
+                cx.stop_propagation();
+            } else {
+                self.space_pressed = true;
+            }
         }
     }
 }
@@ -352,6 +461,7 @@ impl Render for ConfirmDialog {
             .id("confirm-dialog")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key_capture))
+            .capture_key_up(cx.listener(Self::on_key_up_capture))
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
@@ -567,6 +677,48 @@ mod tests {
         g.key(t);
         assert!(g.allows(GateButton::Confirm, t));
         assert!(g.allows(GateButton::Alt, t));
+    }
+
+    /// The owner's new-user review: a question about something the user has just asked for
+    /// (close a tab, reconnect, send their own text) starts on its button and Enter answers it.
+    #[test]
+    fn a_dialog_that_starts_on_confirm_answers_enter_for_the_focused_button() {
+        use EnterAnswer as A;
+        use EnterAt as At;
+        for danger in [true, false] {
+            assert_eq!(enter_answer(true, danger, At::Elsewhere), A::Confirm);
+            assert_eq!(enter_answer(true, danger, At::ConfirmButton), A::Confirm);
+            assert_eq!(enter_answer(true, danger, At::CancelButton), A::Cancel);
+            assert_eq!(enter_answer(true, danger, At::AltButton), A::Alt);
+        }
+    }
+
+    #[test]
+    fn other_dialogs_keep_their_enter() {
+        use EnterAnswer as A;
+        use EnterAt as At;
+        // A plain question confirms on Enter when the dialog itself has the keyboard.
+        assert_eq!(enter_answer(false, false, At::Elsewhere), A::Confirm);
+        // A dangerous one never on Enter alone: only a focused button, on the key's release.
+        assert_eq!(enter_answer(false, true, At::Elsewhere), A::Release);
+        for at in [At::ConfirmButton, At::CancelButton, At::AltButton] {
+            assert_eq!(enter_answer(false, true, at), A::Release);
+            assert_eq!(enter_answer(false, false, at), A::Release);
+        }
+    }
+
+    #[test]
+    fn a_key_release_never_clicks_for_enter_and_only_for_a_space_pressed_here() {
+        assert!(
+            !release_clicks(true, false, false),
+            "Enter answered on its press"
+        );
+        assert!(
+            !release_clicks(false, true, false),
+            "a Space pressed before the dialog"
+        );
+        assert!(release_clicks(false, true, true));
+        assert!(release_clicks(false, false, false), "other keys pass");
     }
 
     #[test]

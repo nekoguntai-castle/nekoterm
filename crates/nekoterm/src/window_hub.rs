@@ -1435,6 +1435,8 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
                             message,
                             confirm_label.into(),
                             install,
+                            // The user asked to quit: Enter quits, unless transfers would be cut.
+                            transfers.is_none(),
                             window,
                             cx,
                         );

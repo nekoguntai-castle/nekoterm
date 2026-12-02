@@ -120,7 +120,7 @@ $XI type 'echo KBD-TAB-$((5*5))'; $XI key Return; sleep 1
 shot 10-kbd-connected
 check "keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $BASTION_CONTAINER)\" -gt \"$KBD0\" ]"
 $XI key ctrl+shift+w; sleep 0.8
-$XI key Tab; sleep 0.3; $XI key Return; sleep 0.8   # a live session asks before its tab closes
+$XI key Return; sleep 0.8   # a live session asks before its tab closes; the question starts on Close
 # Two rounds (password, then a verification code).
 $XI key ctrl+shift+n; sleep 0.7; $XI type "kbdmulti"; $XI key Return; sleep 2.5
 sleep 1.5; $XI key y; sleep 2.5
@@ -131,7 +131,7 @@ $XI type 'echo MULTI-TAB'; $XI key Return; sleep 1
 shot 12-kbd-multi-connected
 check "two-round keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $MP_CONTAINER)\" -gt \"$MP0\" ]"
 $XI key ctrl+shift+w; sleep 0.8
-$XI key Tab; sleep 0.3; $XI key Return; sleep 0.8
+$XI key Return; sleep 0.8
 # Cancelling a prompt: Esc on NekoTerm's password dialog ends the attempt, sends nothing, and the tab offers a retry.
 PW0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
 $XI key ctrl+shift+n; sleep 0.7; $XI type "fixture"; $XI key Return; sleep 2.5
