@@ -456,6 +456,7 @@ pub(crate) struct Opened {
 pub(crate) enum ModalRole {
     General,
     Settings,
+    Sync,
     Link,
     X11Trust,
     AgentFwdTrust,
@@ -1530,6 +1531,20 @@ impl Root {
                     cx.notify();
                 }
             }));
+        root._subs.push(cx.subscribe_in(
+            &root.toasts,
+            window,
+            |this, _t, ev: &crate::ui::toast::ToastEvent, window, cx| match ev {
+                crate::ui::toast::ToastEvent::Action { label, .. }
+                    if label == crate::sync_auto::OPEN_SYNC_ACTION =>
+                {
+                    this.open_dialog(DialogKind::Sync, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        root._subs
+            .push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(|_this, cx| cx.notify()));
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
             window,
@@ -2970,9 +2985,18 @@ impl Root {
         )
     }
 
-    fn build_status_bar(&self, cx: &gpui::App) -> Option<gpui::Stateful<gpui::Div>> {
+    fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let model = self.status_bar_model(cx)?;
-        Some(crate::status_bar::render_status_bar(&model, &self.palette))
+        let root_weak = cx.weak_entity();
+        Some(crate::status_bar::render_status_bar(
+            &model,
+            &self.palette,
+            Some(move |window: &mut Window, cx: &mut gpui::App| {
+                let _ = root_weak.update(cx, |this, cx| {
+                    this.open_dialog(DialogKind::Sync, window, cx);
+                });
+            }),
+        ))
     }
 
     fn status_bar_model(&self, cx: &gpui::App) -> Option<crate::status_bar::StatusBarModel> {
@@ -3031,6 +3055,17 @@ impl Root {
                 active_transfers += f.read(cx).unfinished_transfers();
             }
         }
+        let sync_indicator = if self.is_temporary_session(cx) {
+            None
+        } else {
+            let auto_on = crate::sync_ui::sync_auto_sync_of(&self.settings);
+            let has_path = !crate::sync_ui::sync_path_of(&self.settings).is_empty();
+            let auto_state = cx
+                .try_global::<crate::sync_auto::SyncAutoGlobal>()
+                .map(|g| g.state.clone())
+                .unwrap_or_default();
+            crate::sync_auto::status_badge(&auto_state, auto_on, has_path)
+        };
         Some(crate::status_bar::StatusBarModel::build(
             crate::status_bar::StatusBarInput {
                 protocol,
@@ -3040,6 +3075,7 @@ impl Root {
                 logging,
                 broadcast: self.broadcast.scope(),
                 active_transfers,
+                sync_indicator,
             },
         ))
     }
@@ -4542,6 +4578,19 @@ impl Root {
 
     pub(crate) fn toast_public(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
         self.toast(level, text, cx);
+    }
+
+    pub(crate) fn toast_with_action_public(
+        &mut self,
+        level: ToastLevel,
+        text: String,
+        action: String,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::ui::display::message_text(&text);
+        self.toasts.update(cx, |t, cx| {
+            t.push_with_action(level, text, action, cx);
+        });
     }
 
     /// The window or the sidebar/drawer changed size: forget the painted area (the estimate
@@ -6143,6 +6192,7 @@ impl Root {
         if !matches!(self.phase, Phase::Ready)
             || self.is_temporary_session(cx)
             || !crate::sync_ui::sync_auto_check_of(&self.settings)
+            || crate::sync_ui::sync_auto_sync_of(&self.settings)
         {
             return;
         }
@@ -6415,6 +6465,7 @@ impl Root {
             ModalRole::Link => self.link_modal_closed(window, cx),
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
+            ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust

@@ -181,6 +181,7 @@ Owner decision on 2026-11-30: include all six waves below before cutting the fir
 | W3.2 | Multi-window & tab tear-off | macOS | `feat/multi-window-and-tearoff` | bundled (`feat/v0.1.0-release-bundle`) | Split app-global store/services out of `Root`, support multiple OS windows, tab tear-off and re-attach, and cross-window broadcast (`docs/ui-design.md` item 16). |
 | W3.3 | macOS parity | macOS | `feat/macos-parity` | bundled (`feat/v0.1.0-release-bundle`) | `Cmd` (`platform`) keybinding support in keymap/recorder/defaults, macOS OS CWD source (`libproc`), macOS deep-link `on_open_urls`, native verification. |
 | W3.4 | Encrypted sync | macOS | `feat/sync-encrypted-file` | merged (PR 155) | Local-first encrypted file sync (`nekoterm-sync-v1`, Argon2id + XChaCha20-Poly1305) with deterministic 3-way conflict preview (`SyncDialog`). |
+| W3.5 | Saved layouts in sync + watch-folder auto-sync | Windows | `feat/sync-auto-and-layouts` | implemented, verifying | Adds `layouts` to `nekoterm-sync-v1` three-way diff/conflict resolution (`KeepLocal`/`KeepRemote`/`KeepBoth`, backward-compatible deserialization, `reviewed = false` and bounds enforced on pull) plus opt-in machine-local watch-folder automatic sync (`ui.sync_auto_sync`) driven by `AppRuntime` (`sync_auto.rs`, `StoreEvent` debounce, 2-poll remote file settle guard, 15s poll only while unlocked & enabled, clickable status bar & Settings badge, non-modal conflict/attention toasts). |
 
 ### Wave 4 — Custom chrome, toolbar & advanced layouts (`docs/ui-design.md`)
 

@@ -772,13 +772,33 @@ impl Store {
                 default_cleared: false,
                 bookmarks_cleared: 0,
             });
+            self.notify_event(&crate::store::StoreEvent::Profiles);
         }
         if !opts.dry_run && (!plan.settings_changed.is_empty() || pinned_vault) {
             let mut keys = plan.settings_changed.clone();
             if pinned_vault && !keys.iter().any(|k| k == "secret_backend_resolved") {
                 keys.push("secret_backend_resolved".into());
             }
-            self.notify(&crate::settings::SettingsChange { keys });
+            self.notify(&crate::settings::SettingsChange { keys: keys.clone() });
+            self.notify_event(&crate::store::StoreEvent::Settings(keys));
+        }
+        if !opts.dry_run {
+            let changed = |c: Counts| c.created + c.updated + c.duplicated > 0;
+            if changed(report.groups) {
+                self.notify_event(&crate::store::StoreEvent::Groups);
+            }
+            if changed(report.bookmarks) {
+                self.notify_event(&crate::store::StoreEvent::Bookmarks);
+            }
+            if changed(report.themes) {
+                self.notify_event(&crate::store::StoreEvent::Themes);
+            }
+            if changed(report.quick_commands) {
+                self.notify_event(&crate::store::StoreEvent::QuickCommands);
+            }
+            if changed(report.layouts) {
+                self.notify_event(&crate::store::StoreEvent::Layouts);
+            }
         }
         Ok(report)
     }

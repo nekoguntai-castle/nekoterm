@@ -304,6 +304,7 @@ impl Store {
             self.notify(&SettingsChange {
                 keys: changed.clone(),
             });
+            self.notify_event(&crate::store::StoreEvent::Settings(changed.clone()));
         }
         Ok(changed)
     }
@@ -334,6 +335,7 @@ impl Store {
                 self.notify(&SettingsChange {
                     keys: vec![key.to_string()],
                 });
+                self.notify_event(&crate::store::StoreEvent::Settings(vec![key.to_string()]));
             }
             return Ok(());
         }
@@ -357,6 +359,7 @@ impl Store {
             self.notify(&SettingsChange {
                 keys: vec![key.to_string()],
             });
+            self.notify_event(&crate::store::StoreEvent::Settings(vec![key.to_string()]));
         }
         Ok(())
     }
