@@ -19,7 +19,7 @@
 #      tab, and stacked dialogs with a tab ending and the window deactivated underneath.
 #   8. After keyboard use of the sidebar, a click on the terminal gives it the keyboard.
 #   9. A new host key is a Yes / No question: Esc on the way (closing the quick-connect bar over it) and another key
-#      do not decide it, N refuses; Ctrl+Shift+N opens the quick-connect bar over a prompt like over any other layer.
+#      do not decide it, N refuses; Ctrl+Shift+G opens the quick-connect bar over a prompt like over any other layer.
 #  10. A prompt that arrives while the keyboard is in the sidebar search shows that it is waiting (dimmed, with
 #      a hint); the Esc that brings the keyboard back to it does not refuse the host key.
 # Needs the SSH fixture (scenarios 3, 4, 6, 7, 9 and 10). The shots must be looked at by eye.
@@ -39,6 +39,7 @@ Host *
   IdentitiesOnly yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$OUT/data" SHELL=/bin/bash O="$OUT"
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
@@ -99,7 +100,7 @@ key ctrl+d 0.8
 
 # --- 3: an SSH prompt arriving in a background tab
 $XI type "tee \$O/bg.txt"; key Return 0.3
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
 key ctrl+shift+Tab 0.0         # to the other tab right away, before the host-key prompt arrives
@@ -117,7 +118,7 @@ $XI type "echo CONNECTED-$((6*7))"; key Return 1.0
 shot 09-connected-shell
 
 # --- 4: a prompt arrives while Settings is open
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
 key ctrl+comma 0.0
@@ -134,6 +135,7 @@ key Escape 0.5
 
 # --- 5: close the tab in front while a confirmation is open
 key ctrl+shift+t 1.0
+$XI type "sleep 600"; key Return 0.5   # an idle shell would close without a question
 key ctrl+shift+w 1.0
 shot 13-confirm-or-closed
 key Escape 0.5
@@ -144,7 +146,7 @@ check "app alive at the end" alive
 # tab's content) hands the keyboard to the prompt again.
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 failed_logins() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Failed password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 3.5
 shot 14-password-prompt-in-the-active-tab
@@ -183,7 +185,7 @@ $XI move $((WX+600)) $((WY+300))
 $XI type "tee \$O/t1.txt"; key Return 0.8
 key ctrl+shift+t 1.5
 $XI type "tee \$O/t2.txt"; key Return 0.8
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
 # 16 rapid switches from tab 3 end on tab 1 (16 mod 3 = 1 step forward) while the prompt arrives.
@@ -223,7 +225,7 @@ check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "st
 # (the terminal's mouse gate is not left at "sidebar" by keyboard use).
 key ctrl+shift+t 1.5
 $XI type "tee \$O/t8.txt"; key Return 0.8
-key ctrl+shift+f 0.8
+key ctrl+shift+l 0.8
 $XI type "abc"; sleep 0.6
 $XI click $((WX+650)) $((WY+300)); sleep 0.8
 $XI type "afterclick"; key Return 0.8
@@ -238,17 +240,17 @@ check "8: alive" alive
 
 # --- 9: the Esc that closes the bar or brings the keyboard back is not an answer to the host-key question (Esc on the
 # question itself means No, but it never reaches it here). Another key does not decide; N refuses.
-# Also: Ctrl+Shift+N works the same whichever non-modal layer has the keyboard (it did nothing over a prompt).
+# Also: Ctrl+Shift+G works the same whichever non-modal layer has the keyboard (it did nothing over a prompt).
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 known() { grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts" 2>/dev/null; }
 rm -f "$OUT/known_hosts"
 key ctrl+shift+t 1.5
 $XI type "tee \$O/t9.txt"; key Return 0.6
-key ctrl+shift+n 1.0; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3; key Return 3.0
+key ctrl+shift+g 1.0; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3; key Return 3.0
 shot 23-host-key-prompt
-# Ctrl+Shift+N over a prompt opens the quick-connect bar like it does over the sidebar; what is typed goes into the
+# Ctrl+Shift+G over a prompt opens the quick-connect bar like it does over the sidebar; what is typed goes into the
 # bar, not into the prompt, and Esc closes only the bar.
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 shot 24-quick-connect-over-a-prompt
 $XI type "zzz"; sleep 0.4
 shot 25-typed-into-the-quick-connect-bar-not-the-prompt
@@ -273,10 +275,10 @@ check "9: N refused it (nothing was recorded)" '! known'
 # --- 10: a prompt that arrives while the keyboard is in the sidebar search says so, and the Esc that brings the
 # keyboard back to it is not an answer.
 rm -f "$OUT/known_hosts"
-key ctrl+shift+n 1.0
+key ctrl+shift+g 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
-key ctrl+shift+f 0.1
+key ctrl+shift+l 0.1
 sleep 3.0
 shot 31-prompt-arrived-while-in-search-dimmed-with-a-hint
 key Escape 0.8

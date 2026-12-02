@@ -6,7 +6,8 @@
 . "$ROOT/scripts/lib-xvfb.sh"
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 DATA="$OUT/data"
-export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+# NEKOTERM_NO_SHELL_HINT: the one-time shell integration toast would cover the top of screenshots.
+export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash NEKOTERM_NO_SHELL_HINT=1
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
@@ -44,7 +45,7 @@ stop_app() {
 }
 # Open a bookmark from the sidebar by (part of its) name: search, move into the list, Enter.
 pick() {
-  key ctrl+shift+f 0.4
+  key ctrl+shift+l 0.4
   $XI type "$1"; sleep 0.6
   key Down 0.4
   key Return "${2:-1.5}"

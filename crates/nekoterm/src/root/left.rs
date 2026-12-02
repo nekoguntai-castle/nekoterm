@@ -1108,6 +1108,7 @@ impl Root {
                     message: format!("\"{title}\": {note}"),
                     confirm_label: "Close files".into(),
                     danger: true,
+                    starts_on_confirm: false,
                     unattended: false,
                     quiet_period: false,
                     alt: None,

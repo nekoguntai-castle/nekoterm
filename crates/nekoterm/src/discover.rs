@@ -307,7 +307,7 @@ mod tests {
             vec!["Cmd+T".to_string(), "Ctrl+Shift+T".to_string()]
         );
         let new_win = find(&s, &Action::NewWindow).expect("new window is bound by default");
-        assert_eq!(new_win.keys, vec!["Ctrl+Alt+N".to_string()]);
+        assert_eq!(new_win.keys, vec!["Ctrl+Shift+N".to_string()]);
         let tabs = s.iter().find(|s| s.group == Group::Tabs).unwrap();
         assert!(tabs.rows.iter().any(|r| r.action == Action::NewTab));
         // Check for updates has no default key.

@@ -8,24 +8,25 @@ Back to the [README](../README.md). Links and command-line forms are in
 
 | key | action |
 | --- | --- |
-| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
-| Ctrl+Shift+N (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
+| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (the tab, when it has one pane; a whole tab: its × button, its right-click menu or the palette) |
+| Ctrl+Shift+N | new window |
+| Ctrl+Shift+G (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it; a paste of two or more lines asks first, see "Pasting several lines") |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
-| Ctrl+Shift+H | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
+| Ctrl+Shift+F | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | files for the active SSH pane's host: with the Files view showing in the left panel it opens and focuses that view (again inside it: back to the terminal); otherwise it opens the Files pane (SFTP), the same as the **Files** button in the tab bar (next to the gear). See "The left panel" below |
 | Ctrl+Shift+R | reconnect this tab (SSH, telnet, serial) |
-| Ctrl+Shift+F6 | new bookmark group (Find in terminal is Ctrl+Shift+H) |
+| Ctrl+Shift+F6 | new bookmark group |
 | Ctrl+Shift+D / Ctrl+Shift+S | split the pane right / down: on an SSH, telnet or serial pane this opens another session to the same host (a Private pane, a local pane and a Files pane get a local shell); "Split pane ... with a local shell" in the palette always opens a shell |
 | Ctrl+Shift+F3 / Ctrl+Shift+F4 / Ctrl+Shift+F5 | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
 | palette, tab right-click menu, double click on a tab | **Rename tab** (an empty name restores the automatic one) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
-| Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
+| Ctrl+Shift+E / Ctrl+Shift+L | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
 | Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar). A dim line at its bottom names the key that opens it and that Esc closes it (only "Esc closes" when no key opens it; the line is left out when the window is too short for it and a few rows) |
@@ -57,7 +58,7 @@ Turn it off with **Show activity on background tabs** in Settings, General (on b
 
 ## Quick connect
 
-You do not need a bookmark to connect. Ctrl+Shift+N, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"
+You do not need a bookmark to connect. Ctrl+Shift+G, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"
 button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, serial)" open the quick-connect bar under the tab
 strip. The first row takes an address; the second row has the fields:
 
@@ -115,7 +116,7 @@ A paste of two or more lines into one pane asks first, so a block copied from a 
 * The dialog is titled "Paste 12 lines?" and shows the whole text in a read-only, scrollable, monospace preview. Nothing is cut: a long text scrolls, and a line wider than the dialog continues on the next row, marked with a small arrow. Even a multi-megabyte paste opens at once, because only the rows in view are drawn. The text is drawn as plain text, never interpreted.
 * Characters that would be invisible are shown as marks in a dimmer colour: Esc as the Esc symbol, Tab as an arrow, every line break as a return mark, other control characters as their control pictures, and everything else that draws as nothing or looks like something else (zero-width and direction characters, joiners, fillers, variation selectors, tag characters, private-use characters, and every space that is not an ordinary space) by code point, such as `<U+202E>`. A pasted text that really contains the characters that look like these marks (a literal return arrow or Esc symbol) looks the same as the mark; the dim colour is the only difference.
 * Under bracketed paste (a program that asked for it) Esc characters are removed from the text before it is sent, so an Esc shown in the preview is not delivered in that mode. In a plain terminal it is sent as typed.
-* Buttons: **Paste** and **Cancel**. Focus starts on Cancel. Enter cancels wherever the keyboard is, except on the Paste button, where it pastes; it never ticks the "Don't ask again" box (Space does). Tab moves to Paste and Shift+Tab to the box. Esc cancels.
+* Buttons: **Paste** and **Cancel**. Focus starts on Paste, so Enter pastes. Enter pastes wherever the keyboard is, except on Cancel, where it cancels; it never ticks the "Don't ask again" box (Space does). Shift+Tab moves to Cancel. Esc cancels. Keys pressed in the first moment after the dialog appears (typed before it could be seen) are ignored. This is the same when the pane is asking for a password (see below): read the warning before pressing Enter.
 * **Don't ask again for multi-line paste**: tick it and press Paste to stop the question. The same switch is in Settings, Terminal, **Ask before pasting several lines**, with its description, so it can be turned back on (stored as `ui.paste_confirm`; absent means on). If the setting cannot be saved, a notice says so and the question comes back next time.
 * Under broadcast typing the question is asked once for all panes, with the same preview and the pane count ("Paste 12 lines into 3 panes?"), and, as before, also for one line that ends in a line break. That question does not depend on the setting and has no "Don't ask again".
 * A multi-line paste into a pane that is asking for a password (input hidden) always asks, whatever the setting says, because the first line answers the prompt and the rest would run as commands. The dialog shows the counts only, never the text, and says "This pane is asking for a password. Only the first line would answer it." It has no "Don't ask again". A paste of a single line (a password and its line break) goes straight through. "Asking for a password" means: a local Linux or macOS shell has echo off in line mode, or the last unfinished line a program printed mentions a password, passphrase or passcode (escape sequences, window titles and directory reports are not counted, nor what you typed on that line; with shell integration the shell's own prompt and the command line being edited are not counted either). Broadcast typing goes by echo off only: a prompt text never makes panes leave a broadcast. On Windows the text is the only signal (ConPTY does not expose the console's echo mode), and over SSH the remote terminal's settings are not visible: a `read -s` whose prompt does not mention a password is not recognised.
@@ -134,8 +135,8 @@ Remote is the server of the active SSH tab: the same browser as the Files pane (
 **Ctrl+Shift+Y** (the action "Open files for this host"): with the keyboard in the docked Files view it gives the keyboard back to the terminal; with a Files pane for this host in the tab it works that pane as before; with the Files view showing in the left panel and an SSH pane active it opens (if needed) and focuses the docked view; in every other case it opens the Files pane in a split as before. So the key behaves as it always did until you put the Files view on screen. The **Files** button on a pane and **Open files** in a bookmark's menu always use the pane.
 ## Find in the terminal
 
-Ctrl+Shift+H (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
-pane. (Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and its programs, so neither is used.) A
+Ctrl+Shift+F (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
+pane. (Plain Ctrl+F belongs to the shell and its programs, so it is never taken.) A
 selection of one line becomes the query (at most 1,000 characters; the search starts when typing pauses). The bar has a text field, the match count ("3 of 17"), Prev and Next, **Aa** (match
 case; off by default) and **.\*** (the query is a regular expression; off by default, the text is then searched literally), and Close.
 
@@ -152,12 +153,24 @@ case; off by default) and **.\*** (the query is a regular expression; off by def
 
 ## Closing a pane or tab
 
-With "confirm on close" on, closing a pane, a tab or the window asks "still has a running session" for an SSH, telnet or serial
-session that is up. A local shell closes without a question only when three things agree: shell integration says it waits at its
-prompt (the last prompt mark has no command started after it), the OS says the shell itself is in the terminal's foreground, and
-(Linux) no other process is alive in the shell's session, which is what a background job (`make &`) is. A shell without shell
-integration, a PowerShell cmdlet or loop, a batch file, a program started by the profile or by `exec`, a background job, or a
-system where the OS cannot say is asked about. A session that already ended closes without a question.
+With "Ask before closing tabs, panes or windows with running sessions" on (the default), closing a pane, a tab or the window
+asks "still has a running session" for an SSH, telnet or serial session that is up. A local shell asks only when there is
+evidence of work: the OS says another program is in the terminal's foreground, another process the shell started is alive (a
+background job such as `make &`; on Windows any program the shell started, a GUI program or a `Start-Job` worker included),
+shell integration says a command has started and its prompt has not come back, or the OS cannot say. An idle shell (bash, zsh, fish, sh, nu, PowerShell, cmd and the like), with or
+without shell integration, closes without a question; a pane whose program is something else (an editor, `wsl.exe`, `ssh` from a
+profile) keeps asking unless its shell integration says it is at a prompt. Not seen without shell integration: work a shell does inside its own
+process (a PowerShell cmdlet or loop, a `cmd` batch builtin, a shell function), which the OS shows as an idle shell. A
+session that already ended closes without a question.
+
+The question starts on its **Close** (or **Quit**, **Reconnect**) button, so Enter closes and Esc keeps everything; keys typed in
+the first half second after it appeared are ignored. While file transfers are running it starts on **Cancel** instead, since
+closing interrupts them. The same holds for the other questions about something you have just asked for: **Reconnect?**,
+**Send N lines to terminal?** and a multi-line or several-pane quick command (unless it was started by a key binding, or the
+command was imported and never reviewed) and **Install SSH public key**. On these, Enter or Space answers when you let go of
+the key, for the button that has the keyboard; a key that was already down when the question appeared, or held down, answers
+nothing. Questions about deleting, trusting or running something you did not write yourself (**Insert command into terminal?**
+for AI-written text included) start on Cancel.
 
 ## Right-click menu and the Files button
 
@@ -181,7 +194,7 @@ nekoterm ssh [-p port] [-l user] [-i identity-file] [user@]host[:port]
 nekoterm ssh <alias-from-~/.ssh/config>
 ```
 
-opens an SSH tab (the quick-connect bar, Ctrl+Shift+N, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
+opens an SSH tab (the quick-connect bar, Ctrl+Shift+G, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
 ServerAliveInterval, Include, Match, ... see the [core README](../crates/nekoterm-core/README.md) for the exact list). Auth for a typed address is tried in OpenSSH's order: ssh-agent,
 key files, keyboard-interactive, password. A bookmark left at its default methods tries ssh-agent, key files, password, then keyboard-interactive, so a saved password is used before the server's own prompt. The same holds for a saved bookmark used as a jump host. A `PreferredAuthentications` line for the host in `~/.ssh/config` wins over that, other lines that switch a method off (`PasswordAuthentication no`, ...) still apply, and a bookmark whose methods were changed keeps its own order.
 
@@ -285,7 +298,7 @@ If a newer version is known, a small arrow icon appears in the tab bar next to t
 
 ## After an update
 
-The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+W). A fresh install shows nothing.
 
 If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
 

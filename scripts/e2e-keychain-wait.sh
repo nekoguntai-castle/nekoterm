@@ -28,6 +28,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 for t in dbus-daemon python3 openssl Xvfb; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
 DATA="$OUT/data"
 export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" SHELL=/bin/bash
+export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 PASSWORD="kc-wait-pw-1"
