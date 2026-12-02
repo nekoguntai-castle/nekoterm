@@ -1177,12 +1177,11 @@ on the signature or the installer is an error of the download, not "no update".
 * **Text from the server** (release name, notes) is untrusted: cut to 80 characters (name) and 8,000 characters / 200 lines (notes; only
   the first 24,000 characters of the input are looked at), with control, bidi and invisible characters *written out* (`\u{202e}`), shown
   as plain text only, never as markup, never as a link (`text.rs`).
-* **Asset**: chosen by exact name for this OS and architecture, never by position or by anything in the notes. Windows:
-  `NekoTerm-Setup-<version>-<arch>.exe` with `<arch>` `arm64` or `x64` (the names `scripts/windows/release.ps1` writes) and its signature
-  `<that name>.minisig`. Exactly one asset of each name must exist, its `browser_download_url` must be exactly
+* **Asset**: chosen by exact name for this OS and architecture, never by position or by anything in the notes:
+  `NekoTerm-Setup-<version>-<arch>.exe` on Windows (`arm64` / `x64`), `NekoTerm-<version>-macos-<arch>.dmg` on macOS (`arm64` / `x64`), and `NekoTerm-<version>-linux-<arch>.tar.gz` on Linux (`x64` / `arm64`), each with its signature `<that name>.minisig`. Exactly one asset of each name must exist, its `browser_download_url` must be exactly
   `https://github.com/nekoguntai-castle/nekoterm/releases/download/v<version>/<name>` (no query, no other path), its declared size
   `1..=400 MB` (signature `1..=4 KB`). Otherwise the release is still announced but has no installer (the notice only says where to
-  get it). Linux and macOS have no installer yet, so nothing is chosen there.
+  get it). On-device auto-update runs on installed Windows builds, user-writable `NekoTerm.app` macOS bundles (not `/Volumes/` or `/AppTranslocation/`), and user-writable Linux installs with `install-manifest.txt`; other installs get a notice only.
 
 ### Signature and the trusted comment (`verify.rs`)
 

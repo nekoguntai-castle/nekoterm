@@ -29,6 +29,7 @@ param(
     [Parameter(Mandatory)][string]$Minisign,
     [string[]]$Arches = @('arm64', 'x64'),
     [string[]]$MacOsArches = @(),
+    [string[]]$LinuxArches = @(),
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [string]$KeyFile = '',
     # Dry run: sign with a throwaway key made here (minisign -G -W), never the secret. The public half is written to
@@ -59,7 +60,7 @@ if (-not $KeyFile) {
 # the finally block below deletes only a file this run created.
 if (Test-Path -LiteralPath $KeyFile) { throw "the key file path $KeyFile already exists; this script only writes a new file there and deletes it afterwards. Pass a path that does not exist (or remove the stale file yourself)." }
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
-$names = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches)
+$names = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
 foreach ($n in $names) { if (-not (Test-Path -LiteralPath (Join-Path $Dir $n))) { throw "missing release asset $n in $Dir" } }
 
 # New file readable and writable by the current user only, before any key content goes in.

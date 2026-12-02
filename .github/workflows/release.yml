@@ -1,4 +1,4 @@
-# Release: build Windows (arm64, x64) and macOS (arm64, x64) on GitHub-hosted runners when a
+# Release: build Windows (arm64, x64), macOS (arm64, x64), and Linux (x64, arm64) on GitHub-hosted runners when a
 # v<X.Y.Z> or v<X.Y.Z-rc.N> tag is pushed, sign every asset with minisign, verify the signatures,
 # and publish a GitHub release (a pre-release, never "latest", for an rc tag).
 # Details: docs/windows-arm64.md ("Release workflow (GitHub)") and docs/macos.md.
@@ -323,10 +323,108 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
 
+  build-linux:
+    name: build linux ${{ matrix.arch }}
+    needs: guard
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        shell: bash
+        run: ./scripts/ci/apt-deps.sh build
+
+      - name: Restore cargo and target cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+          rustup --version
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup target add --toolchain "$channel" "${{ matrix.target }}"
+          v=$(rustc "+$channel" --version)
+          echo "$v"
+          case "$v" in
+            *"$channel"*) ;;
+            *) echo "rustc reports '$v', rust-toolchain.toml pins $channel" >&2; exit 1 ;;
+          esac
+
+      - name: Fetch crate sources for Linux target
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "${{ matrix.target }}"
+
+      - name: Build and package tarball
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/nekoterm/Cargo.toml | head -n 1)
+          cargo build --release --locked --target "${{ matrix.target }}" -p nekoterm
+          ./scripts/linux/package.sh \
+            --arch "${{ matrix.arch }}" \
+            --bin "target/${{ matrix.target }}/release/nekoterm" \
+            --out-dir dist \
+            --version "$VERSION" \
+            --verify-tar
+          ls -lh dist
+
+      - name: SHA-256 manifest of what was built
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p manifest
+          (cd dist && sha256sum -- *.tar.gz) >"manifest/SHA256SUMS-linux-${{ matrix.arch }}.txt"
+          cat "manifest/SHA256SUMS-linux-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          # The .sha256 sidecar written by package.sh is not published: minisign covers the .tar.gz.
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-linux-${{ matrix.arch }}
+          path: manifest/SHA256SUMS-linux-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
+
   # Manual run only. No environment, no secret, nothing signed with the release key, nothing uploaded.
   dry-run:
     name: dry run (throwaway key)
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-linux]
     if: github.server_url == 'https://github.com' && github.event_name != 'push'
     runs-on: windows-latest
     timeout-minutes: 30
@@ -366,7 +464,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PUB: ${{ runner.temp }}\dry-run.pub
-        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -Minisign $env:MINISIGN -Throwaway -PubOut $env:PUB
+        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN -Throwaway -PubOut $env:PUB
 
       - name: Remove the throwaway key file
         if: always()
@@ -377,14 +475,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           KEY_ID: ${{ steps.sign.outputs.key_id }}
           PUB: ${{ runner.temp }}\dry-run.pub
-        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -Minisign $env:MINISIGN -KeyId $env:KEY_ID -PubKeyFile $env:PUB
+        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN -KeyId $env:KEY_ID -PubKeyFile $env:PUB
 
       - name: Done
         run: Write-Host 'Dry run finished with a throwaway key. Nothing was published or uploaded. packaging/minisign.pub is only checked by a real release.'
 
   publish:
     name: sign and publish
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-linux]
     if: github.server_url == 'https://github.com' && github.event_name == 'push'
     runs-on: windows-latest
     # The signing key is an environment secret: this job is the only one that can read it, and only
@@ -438,7 +536,7 @@ jobs:
         env:
           NEKOTERM_RELEASE_SIGNING_KEY: ${{ secrets.NEKOTERM_RELEASE_SIGNING_KEY }}
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -Minisign $env:MINISIGN
+        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN
 
       - name: Remove the signing key file
         if: always()
@@ -447,7 +545,7 @@ jobs:
       - name: Verify signatures with packaging/minisign.pub
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -Minisign $env:MINISIGN
+        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN
 
       - name: Create or resume the draft release, upload, publish
         env:
@@ -462,7 +560,7 @@ jobs:
           $isRc = $env:PRERELEASE -eq 'true'
           if ($isRc -ne ($env:VERSION -match '-rc\.')) { throw "prerelease=$env:PRERELEASE does not fit version $env:VERSION" }
           $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name)
-          if ($files.Count -ne 16) { throw "expected 16 files (8 assets and 8 signatures), found $($files.Count)" }
+          if ($files.Count -ne 20) { throw "expected 20 files (10 assets and 10 signatures), found $($files.Count)" }
 
           # An existing release for this tag: a draft is resumed, a published one is final.
           $json = gh release view $env:TAG --json isDraft,tagName 2>&1
@@ -471,7 +569,7 @@ jobs:
             if (-not $rel.isDraft) { throw "release $env:TAG is already published. Never replace published files: delete the release and the tag by hand and release a new version (docs/windows-arm64.md, 'If a release goes wrong')." }
             Write-Host "resuming the existing draft release $env:TAG"
           } elseif (("$json") -match 'release not found') {
-            $notes = "NekoTerm $env:VERSION for Windows (ARM64 and x64: installer Setup, portable exe, zip package) and macOS (ARM64 and x64: .dmg disk image). Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
+            $notes = "NekoTerm $env:VERSION for Windows (ARM64 and x64: installer Setup, portable exe, zip package), macOS (ARM64 and x64: .dmg disk image), and Linux (x64 and ARM64: .tar.gz archive). Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
             # A release candidate is a pre-release from the start (never "latest").
             $kind = if ($isRc) { @('--prerelease') } else { @() }
             if ($isRc) { $notes = "Release candidate. $notes" }
@@ -482,7 +580,7 @@ jobs:
           gh release upload $env:TAG ($files | ForEach-Object FullName) --clobber
           if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
 
-          # Exactly the 16 files must be attached before the draft goes public.
+          # Exactly the 20 files must be attached before the draft goes public.
           $have = @((gh release view $env:TAG --json assets | ConvertFrom-Json).assets | ForEach-Object name | Sort-Object)
           $want = @($files | ForEach-Object Name)
           if (($have -join '|') -cne ($want -join '|')) { throw "draft has [$($have -join ', ')], expected [$($want -join ', ')]" }
