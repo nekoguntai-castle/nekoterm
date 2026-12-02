@@ -345,12 +345,14 @@ pub fn plain_io(e: &std::io::Error) -> String {
     }
 }
 
-fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
+pub fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
         NotFound => "That item no longer exists.".into(),
         PermissionDenied => format!("Permission denied while trying to {verb}."),
         AlreadyExists => "An item with that name already exists.".into(),
+        DirectoryNotEmpty => "That folder is not empty.".into(),
+        InvalidInput => "Refused to follow a symbolic link or invalid path.".into(),
         _ => format!("Could not {verb}."),
     }
 }

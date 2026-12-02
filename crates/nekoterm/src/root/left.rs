@@ -594,6 +594,9 @@ impl Root {
             SshEvent::TransfersChanged if crate::status_bar::enabled(&self.settings) => {
                 cx.notify();
             }
+            SshEvent::FilesLocalChanged(p) => {
+                self.refresh_local_if_affected(p, cx);
+            }
             _ => {}
         }
     }
@@ -869,30 +872,59 @@ impl Root {
         cx: &gpui::App,
     ) -> (bool, &'static str) {
         let remote_ok = shown_remote.is_some_and(|(_, f)| f.read(cx).can_compare());
+        if !remote_ok {
+            return (false, "Compare & sync: connect to a remote folder first");
+        }
+        // When only the remote browser is shown, Compare opens the local folder picker rather
+        // than silently pairing with a hidden local browser.
+        if !self.panel.side.shows_local() {
+            return (true, "Compare & sync remote folder with a local folder...");
+        }
         let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
-        match (remote_ok, local_dir.is_some(), self.local.is_some()) {
-            (true, true, _) => (true, "Compare & sync local and remote folders"),
-            (true, false, true) => (
+        if local_dir.is_some() {
+            (true, "Compare & sync local and remote folders")
+        } else {
+            (
                 false,
                 "Compare & sync: open a local folder first (cannot compare Drives root)",
-            ),
-            (true, false, false) => (false, "Compare & sync: show the local browser first"),
-            (false, _, _) => (false, "Compare & sync: connect to a remote folder first"),
+            )
         }
     }
 
     fn open_dock_compare(&mut self, cx: &mut Context<Self>) {
-        let Some(local_dir) = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path()) else {
-            return;
-        };
         let Some((_, remote)) = self.shown_remote(cx) else {
             return;
         };
         if !remote.read(cx).can_compare() {
             return;
         }
+        if !self.panel.side.shows_local() {
+            remote.update(cx, |v, cx| v.open_compare_picker(cx));
+            cx.notify();
+            return;
+        }
+        let Some(local_dir) = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path()) else {
+            return;
+        };
         remote.update(cx, |v, cx| v.open_compare_with(local_dir, cx));
         cx.notify();
+    }
+
+    /// Refresh the docked local browser if its shown directory overlaps `changed`.
+    pub(super) fn refresh_local_if_affected(
+        &mut self,
+        changed: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((l, _)) = &self.local {
+            let overlaps = l.read(cx).cwd_path().is_some_and(|cwd| {
+                cwd == changed || cwd.starts_with(changed) || changed.starts_with(&cwd)
+            });
+            if overlaps {
+                let l = l.clone();
+                l.update(cx, |v, cx| v.refresh(cx));
+            }
+        }
     }
 
     /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
@@ -1113,17 +1145,22 @@ impl Root {
                 BarAction::NewFolder,
                 cx,
             ))
-            .child({
-                let (cmp_ok, cmp_tip) = self.dock_compare_state(shown_remote, cx);
-                self.bar_button(
-                    "files-bar-compare",
-                    icons::COMPARE_SYNC,
-                    cmp_tip,
-                    cmp_ok,
-                    BarAction::CompareSync,
-                    cx,
-                )
-            })
+            .when(
+                left_panel::metrics::toolbar_shows_compare(
+                    self.left_stack.get().map_or(self.sidebar_width, |m| m.2),
+                ),
+                |d| {
+                    let (cmp_ok, cmp_tip) = self.dock_compare_state(shown_remote, cx);
+                    d.child(self.bar_button(
+                        "files-bar-compare",
+                        icons::COMPARE_SYNC,
+                        cmp_tip,
+                        cmp_ok,
+                        BarAction::CompareSync,
+                        cx,
+                    ))
+                },
+            )
             .child(more)
             .into_any_element()
     }

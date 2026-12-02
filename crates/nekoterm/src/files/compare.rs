@@ -18,7 +18,7 @@ use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     CancellationToken, CompareOptions, CompareResult, DiffEntry, DiffStatus, EntryMeta,
     PlannedAction, RemotePath, SftpClient, SftpError, SyncDirection, SyncOp, compare_dirs,
-    plan_sync,
+    plan_sync_result,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -103,10 +103,14 @@ impl CompareState {
         }
     }
 
-    /// Start a new scan generation, invalidating any earlier in-flight scan.
+    /// Start a new scan generation, invalidating any earlier in-flight scan and clearing
+    /// `allow_deletes`, `result`, and `rows` so a refresh never arms deletes on newly found files.
     pub fn begin_scan(&mut self) -> u64 {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.phase = ScanPhase::Scanning;
+        self.allow_deletes = false;
+        self.result = None;
+        self.rows.clear();
         self.scan_gen
     }
 
@@ -117,17 +121,30 @@ impl CompareState {
         }
         match res {
             Ok(result) => {
+                if !result.allows_mirror_deletes() {
+                    self.allow_deletes = false;
+                }
                 self.result = Some(result);
                 self.phase = ScanPhase::Ready;
                 self.recompute_plan();
             }
             Err(err) => {
+                self.allow_deletes = false;
                 self.result = None;
                 self.rows.clear();
                 self.phase = ScanPhase::Error(err);
             }
         }
         true
+    }
+
+    /// True when Mirror deletes may be enabled (Mirror mode AND a complete, non-truncated scan).
+    pub fn deletes_permitted(&self) -> bool {
+        self.direction.is_mirror()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(CompareResult::allows_mirror_deletes)
     }
 
     /// Switch sync direction. Always clears `allow_deletes` so deletes remain strictly opt-in.
@@ -140,9 +157,9 @@ impl CompareState {
         self.recompute_plan();
     }
 
-    /// Enable or disable deletes (only permitted in Mirror modes).
+    /// Enable or disable deletes (only permitted in Mirror modes with a complete scan).
     pub fn set_allow_deletes(&mut self, allow: bool) {
-        let effective = allow && self.direction.is_mirror();
+        let effective = allow && self.deletes_permitted();
         if self.allow_deletes == effective {
             return;
         }
@@ -163,8 +180,11 @@ impl CompareState {
             self.rows.clear();
             return;
         };
+        if !res.allows_mirror_deletes() {
+            self.allow_deletes = false;
+        }
         let allow_deletes = self.allow_deletes && self.direction.is_mirror();
-        let planned = plan_sync(&res.entries, self.direction, allow_deletes);
+        let planned = plan_sync_result(res, self.direction, allow_deletes);
         let mut by_path: HashMap<String, PlannedAction> = HashMap::with_capacity(planned.len());
         for act in planned {
             by_path.insert(act.rel_path.clone(), act);
@@ -242,8 +262,8 @@ impl CompareState {
         if checked_paths.is_empty() {
             return Vec::new();
         }
-        let allow_deletes = self.allow_deletes && self.direction.is_mirror();
-        plan_sync(&res.entries, self.direction, allow_deletes)
+        let allow_deletes = self.allow_deletes && self.deletes_permitted();
+        plan_sync_result(res, self.direction, allow_deletes)
             .into_iter()
             .filter(|a| a.op != SyncOp::Skip && checked_paths.contains_key(a.rel_path.as_str()))
             .collect()
@@ -366,6 +386,8 @@ fn status_badge(status: DiffStatus, p: &Palette) -> (&'static str, nekoterm_stor
         DiffStatus::RemoteNewer => ("Remote newer", p.accent_fg),
         DiffStatus::SizeDiffers => ("Size differs", p.warn),
         DiffStatus::TypeConflict => ("Type conflict", p.danger),
+        DiffStatus::NameConflict => ("Name conflict", p.danger),
+        DiffStatus::UnsafeLocalName => ("Unsafe name", p.danger),
         DiffStatus::Same => ("Same", p.text_dim),
         DiffStatus::SkippedSymlink => ("Symlink", p.text_dim),
     }
@@ -801,7 +823,10 @@ impl Render for CompareDialog {
             ));
 
         if is_mirror {
-            let del_label = if self.state.allow_deletes {
+            let permitted = self.state.deletes_permitted();
+            let del_label = if !permitted && is_ready {
+                "Allow deletes (disabled: incomplete scan)".into()
+            } else if self.state.allow_deletes {
                 if planned_deletes > 0 {
                     format!(
                         "Allow deletes ({planned_deletes} item{} will be deleted)",
@@ -817,7 +842,7 @@ impl Render for CompareDialog {
                 "compare-allow-deletes",
                 del_label,
                 self.state.allow_deletes,
-                true,
+                permitted,
                 &p,
                 cx.listener(|this, _e, _w, cx| {
                     let next = !this.state.allow_deletes;
@@ -827,6 +852,11 @@ impl Render for CompareDialog {
             );
             let del_box = if self.state.allow_deletes {
                 del_box.text_color(hsla(p.danger))
+            } else if !permitted && is_ready {
+                del_box.tooltip(crate::ui::tooltip::tooltip(
+                    "Mirror deletes are disabled because this scan was truncated or skipped unreadable entries.",
+                    p,
+                ))
             } else {
                 del_box
             };
@@ -960,8 +990,10 @@ impl Render for CompareDialog {
         let table = div()
             .flex()
             .flex_col()
-            .h(px(300.0))
-            .min_h(px(120.0))
+            .flex_1()
+            .min_h(px(80.0))
+            .max_h(px(300.0))
+            .h(px(260.0))
             .flex_shrink()
             .w_full()
             .rounded(px(4.0))
@@ -975,7 +1007,8 @@ impl Render for CompareDialog {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .flex_1()
+            .gap(px(6.0))
             .min_h_0()
             .flex_shrink()
             .text_color(hsla(p.text))
@@ -984,22 +1017,36 @@ impl Render for CompareDialog {
             .child(controls_opts);
 
         if let Some(res) = &self.state.result
-            && res.truncated
+            && (res.truncated || res.incomplete)
         {
+            let banner = match (res.truncated, res.incomplete) {
+                (true, true) => format!(
+                    "Scan truncated and incomplete ({} entries shown, {} skipped) \u{2014} Mirror deletes are disabled.",
+                    res.entries.len(),
+                    res.skipped_errors
+                ),
+                (true, false) => format!(
+                    "Folder limit reached \u{2014} showing first {} entries. Mirror deletes are disabled.",
+                    res.entries.len()
+                ),
+                (false, true) => format!(
+                    "Some folders or entries could not be read ({} skipped) \u{2014} Mirror deletes are disabled.",
+                    res.skipped_errors
+                ),
+                (false, false) => String::new(),
+            };
             body = body.child(
                 div()
+                    .flex_none()
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded(px(4.0))
                     .border_1()
                     .border_color(hsla(p.warn))
                     .bg(hsla(p.panel))
                     .text_size(px(12.0))
                     .text_color(hsla(p.warn))
-                    .child(format!(
-                        "Folder limit reached \u{2014} showing first {} entries",
-                        res.entries.len()
-                    )),
+                    .child(banner),
             );
         }
 
@@ -1114,6 +1161,8 @@ mod tests {
         CompareResult {
             entries,
             truncated: false,
+            incomplete: false,
+            skipped_errors: 0,
             local_root: PathBuf::from("local"),
             remote_root: RemotePath::from("/remote"),
             scanned_local: 3,
@@ -1280,6 +1329,8 @@ mod tests {
             Ok(CompareResult {
                 entries,
                 truncated: false,
+                incomplete: false,
+                skipped_errors: 0,
                 local_root: PathBuf::from("local"),
                 remote_root: RemotePath::from("/remote"),
                 scanned_local: 2,
@@ -1303,5 +1354,52 @@ mod tests {
                 ("old", SyncOp::DeleteRemote),
             ]
         );
+    }
+
+    #[test]
+    fn truncated_or_incomplete_scan_blocks_mirror_deletes_in_ui_state() {
+        for (truncated, incomplete) in [(true, false), (false, true), (true, true)] {
+            let mut st = CompareState::new();
+            let g = st.begin_scan();
+            let mut res = make_result();
+            res.truncated = truncated;
+            res.incomplete = incomplete;
+            res.skipped_errors = usize::from(incomplete);
+            assert!(st.finish_scan(g, Ok(res)));
+
+            st.set_direction(SyncDirection::MirrorToRemote);
+            assert!(!st.deletes_permitted());
+            st.set_allow_deletes(true);
+            assert!(!st.allow_deletes);
+            assert_eq!(st.summary().total_deletes(), 0);
+            assert!(
+                !st.checked_actions()
+                    .iter()
+                    .any(|a| matches!(a.op, SyncOp::DeleteRemote | SyncOp::DeleteLocal))
+            );
+        }
+    }
+
+    #[test]
+    fn begin_scan_clears_allow_deletes_result_and_rows() {
+        let mut st = CompareState::new();
+        let g1 = st.begin_scan();
+        assert!(st.finish_scan(g1, Ok(make_result())));
+        st.set_direction(SyncDirection::MirrorToRemote);
+        st.set_allow_deletes(true);
+        assert!(st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 1);
+
+        // Refresh / Include hidden triggers begin_scan(): must clear allow_deletes, result, rows.
+        let g2 = st.begin_scan();
+        assert!(!st.allow_deletes);
+        assert!(st.result.is_none());
+        assert!(st.rows.is_empty());
+        assert_eq!(st.summary().total_checked, 0);
+
+        // Completing the refreshed scan must NOT arm deletes automatically.
+        assert!(st.finish_scan(g2, Ok(make_result())));
+        assert!(!st.allow_deletes);
+        assert_eq!(st.summary().deletes_remote, 0);
     }
 }

@@ -1,33 +1,42 @@
 //! Directory comparison and sync planning (local folder vs. remote SFTP folder).
 //!
-//! Pure diffing (`diff_maps`), sync planning (`plan_sync`), and transfer spec construction
-//! (`build_transfer_specs`, `build_mkdir_targets`) have no I/O or UI dependencies.
+//! Pure diffing (`diff_maps`), sync planning (`plan_sync`, `plan_sync_result`), transfer spec
+//! construction (`build_transfer_specs`, `build_mkdir_targets`), and `localfs::Dir`-rooted local
+//! operations (`local_mkdir_rel`, `local_remove_rel`) have no UI dependencies.
 //!
 //! Safety invariants:
-//! * Symbolic links are NEVER followed or descended into on either side; they are recorded as
-//!   [`DiffStatus::SkippedSymlink`] and always plan [`SyncOp::Skip`].
-//! * [`DiffStatus::TypeConflict`] and [`DiffStatus::Same`] always plan [`SyncOp::Skip`].
+//! * Symbolic links (and Windows reparse points / NTFS directory junctions) are NEVER followed or
+//!   descended into on either side; they are recorded as [`DiffStatus::SkippedSymlink`] and always
+//!   plan [`SyncOp::Skip`].
+//! * [`DiffStatus::TypeConflict`], [`DiffStatus::NameConflict`], [`DiffStatus::UnsafeLocalName`],
+//!   [`DiffStatus::SkippedSymlink`], and [`DiffStatus::Same`] always plan [`SyncOp::Skip`].
 //! * Destructive operations ([`SyncOp::DeleteRemote`], [`SyncOp::DeleteLocal`]) are ONLY emitted
-//!   in Mirror modes when `allow_deletes == true`, and are ordered deepest-first (children before
-//!   parent directories) so non-recursive directory removal can never wipe unchecked descendants.
+//!   in Mirror modes when `allow_deletes == true` AND the scan is neither truncated nor incomplete,
+//!   and are ordered deepest-first (children before parent directories) so non-recursive directory
+//!   removal can never wipe unchecked descendants.
 //! * All relative paths use forward slashes and are validated against traversal (`..`), absolute
-//!   paths, drive prefixes, backslashes, and NUL bytes.
+//!   paths, drive prefixes, backslashes, and NUL bytes; local-filesystem safety rules
+//!   ([`LocalNameRules`]) catch case/Unicode-folding collisions and unsafe Windows names upfront.
 
 use super::client::SftpClient;
 use super::error::SftpError;
 use super::localfs;
-use super::path::{RemotePath, check_remote_name, join_local};
+use super::path::{
+    LocalNameRules, RemotePath, check_remote_name, fold_key, join_local, sanitize_component,
+};
 use super::queue::{EndpointId, Location, TransferSpec};
 use super::transfer::{ConflictPolicy, SymlinkPolicy, TransferOptions};
 use super::wire::FileType;
 use crate::ssh::Untrusted;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
-/// Cooperative cancellation token for directory comparison scans.
+/// Cooperative cancellation token for directory comparison scans and sync operations.
 #[derive(Clone, Debug)]
 pub struct CancellationToken {
     flag: Arc<AtomicBool>,
@@ -77,6 +86,14 @@ impl CancellationToken {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Limits and rules for comparing a local directory with a remote directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareOptions {
@@ -89,6 +106,8 @@ pub struct CompareOptions {
     pub max_depth: usize,
     /// Maximum number of entries scanned per side before stopping cleanly with `truncated = true`.
     pub max_entries: usize,
+    /// Local filesystem naming rules used to detect case/Unicode collisions and unsafe local names.
+    pub local_rules: LocalNameRules,
 }
 
 impl Default for CompareOptions {
@@ -98,6 +117,7 @@ impl Default for CompareOptions {
             include_hidden: false,
             max_depth: 16,
             max_entries: 20_000,
+            local_rules: LocalNameRules::native(),
         }
     }
 }
@@ -141,6 +161,11 @@ pub enum DiffStatus {
     SizeDiffers,
     /// One side is a file and the other is a directory.
     TypeConflict,
+    /// Multiple paths collide under the local filesystem's case or Unicode-normalisation rules.
+    NameConflict,
+    /// A path segment cannot be written safely on the local filesystem (e.g., Windows reserved
+    /// device name, forbidden character, ADS colon, trailing dot/space, or 8.3 short alias).
+    UnsafeLocalName,
     Same,
     SkippedSymlink,
 }
@@ -159,11 +184,24 @@ pub struct DiffEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareResult {
     pub entries: Vec<DiffEntry>,
+    /// True when `max_depth` or `max_entries` cut off scanning on either side.
     pub truncated: bool,
+    /// True when any subdirectory or entry could not be listed, opened, `lstat`'d, or decoded.
+    pub incomplete: bool,
+    /// Count of unreadable/skipped subdirectories or entries encountered during scanning.
+    pub skipped_errors: usize,
     pub local_root: PathBuf,
     pub remote_root: RemotePath,
     pub scanned_local: usize,
     pub scanned_remote: usize,
+}
+
+impl CompareResult {
+    /// Mirror deletes are permitted ONLY when the scan saw both trees completely without
+    /// hitting depth/entry limits or skipping unreadable entries.
+    pub fn allows_mirror_deletes(&self) -> bool {
+        !self.truncated && !self.incomplete
+    }
 }
 
 /// Synchronization direction / strategy.
@@ -174,11 +212,13 @@ pub enum SyncDirection {
     /// Download `OnlyRemote`, `RemoteNewer`, and `SizeDiffers` to local.
     DownloadChanges,
     /// Upload `OnlyLocal`/`LocalNewer`, download `OnlyRemote`/`RemoteNewer`;
-    /// `SizeDiffers` and `TypeConflict` default to `Skip` so the user decides.
+    /// `SizeDiffers` and conflicts default to `Skip` so the user decides.
     TwoWayNewest,
-    /// `UploadChanges` plus `DeleteRemote` for `OnlyRemote` ONLY when `allow_deletes == true`.
+    /// `UploadChanges` plus `DeleteRemote` for `OnlyRemote` ONLY when `allow_deletes == true`
+    /// and the scan is complete.
     MirrorToRemote,
-    /// `DownloadChanges` plus `DeleteLocal` for `OnlyLocal` ONLY when `allow_deletes == true`.
+    /// `DownloadChanges` plus `DeleteLocal` for `OnlyLocal` ONLY when `allow_deletes == true`
+    /// and the scan is complete.
     MirrorToLocal,
 }
 
@@ -209,7 +249,7 @@ pub enum SyncOp {
     Skip,
 }
 
-/// One planned synchronization step produced by [`plan_sync`].
+/// One planned synchronization step produced by [`plan_sync`] / [`plan_sync_result`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedAction {
     pub rel_path: String,
@@ -252,8 +292,41 @@ pub fn validate_rel_path(rel_path: &str) -> Result<(), SftpError> {
     Ok(())
 }
 
-fn join_local_rel(root: &Path, rel_path: &str) -> Result<PathBuf, SftpError> {
-    validate_rel_path(rel_path)?;
+/// True when every segment of `rel_path` passes `validate_rel_path` AND is unchanged by
+/// [`sanitize_component`] under `rules` (catching Windows reserved device names, forbidden
+/// characters, nested colons/ADS, trailing dots/spaces, 8.3 short aliases, control/bidi chars,
+/// and overlong components).
+pub fn is_safe_local_rel_path(rel_path: &str, rules: LocalNameRules) -> bool {
+    if validate_rel_path(rel_path).is_err() {
+        return false;
+    }
+    rel_path
+        .split('/')
+        .all(|seg| matches!(sanitize_component(seg.as_bytes(), rules), Ok(clean) if !clean.changed))
+}
+
+fn folded_rel_path(rel_path: &str, rules: LocalNameRules) -> String {
+    let mut out = String::with_capacity(rel_path.len());
+    for (i, seg) in rel_path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&fold_key(seg, rules));
+    }
+    out
+}
+
+fn join_local_rel(
+    root: &Path,
+    rel_path: &str,
+    rules: LocalNameRules,
+) -> Result<PathBuf, SftpError> {
+    if !is_safe_local_rel_path(rel_path, rules) {
+        return Err(SftpError::InvalidName {
+            name: Untrusted::line(rel_path, 200),
+            reason: "relative path is not safe on the local file system",
+        });
+    }
     let mut path = root.to_path_buf();
     for seg in rel_path.split('/') {
         path = join_local(&path, seg)?;
@@ -277,6 +350,8 @@ fn rel_depth(rel_path: &str) -> usize {
 /// Pure comparison of two scanned directory maps.
 ///
 /// Entries with invalid relative paths (traversal, absolute, NUL, backslash) are discarded.
+/// Case/Unicode-folding collisions under `opts.local_rules` are marked [`DiffStatus::NameConflict`],
+/// and paths unsafe for the local filesystem are marked [`DiffStatus::UnsafeLocalName`].
 /// Results are sorted deterministically by `rel_path`.
 pub fn diff_maps(
     local: BTreeMap<String, ScannedEntry>,
@@ -295,11 +370,67 @@ pub fn diff_maps(
         }
     }
 
+    // Detect case-folded / Unicode-normalisation collisions across both sides and ancestor dirs.
+    let mut colliding_folded: HashSet<String> = HashSet::new();
+    if opts.local_rules.case_insensitive || opts.local_rules.unicode_insensitive {
+        let mut by_folded: HashMap<String, BTreeSet<&str>> = HashMap::new();
+        for &k in &keys {
+            // Record the path itself and every ancestor prefix so a colliding parent directory
+            // (`Dir` vs `dir`) also protects all descendants below it.
+            let mut end = 0usize;
+            for (i, b) in k.bytes().enumerate() {
+                if b == b'/' {
+                    let prefix = &k[..i];
+                    by_folded
+                        .entry(folded_rel_path(prefix, opts.local_rules))
+                        .or_default()
+                        .insert(prefix);
+                    end = i + 1;
+                }
+            }
+            let _ = end;
+            by_folded
+                .entry(folded_rel_path(k, opts.local_rules))
+                .or_default()
+                .insert(k);
+        }
+        for (folded, spellings) in by_folded {
+            if spellings.len() > 1 {
+                colliding_folded.insert(folded);
+            }
+        }
+    }
+
+    let is_colliding = |k: &str| -> bool {
+        if colliding_folded.is_empty() {
+            return false;
+        }
+        for (i, b) in k.bytes().enumerate() {
+            if b == b'/' && colliding_folded.contains(&folded_rel_path(&k[..i], opts.local_rules)) {
+                return true;
+            }
+        }
+        colliding_folded.contains(&folded_rel_path(k, opts.local_rules))
+    };
+
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let l = local.get(key).copied();
         let r = remote.get(key).copied();
-        let status = classify(l, r, opts.mtime_tolerance_secs);
+        let status =
+            if l.is_some_and(ScannedEntry::is_symlink) || r.is_some_and(ScannedEntry::is_symlink) {
+                DiffStatus::SkippedSymlink
+            } else if !is_safe_local_rel_path(key, opts.local_rules) {
+                DiffStatus::UnsafeLocalName
+            } else if is_colliding(key) {
+                DiffStatus::NameConflict
+            } else {
+                classify_meta(
+                    l.and_then(ScannedEntry::meta),
+                    r.and_then(ScannedEntry::meta),
+                    opts.mtime_tolerance_secs,
+                )
+            };
         out.push(DiffEntry {
             rel_path: key.to_string(),
             local: l.and_then(ScannedEntry::meta),
@@ -310,18 +441,12 @@ pub fn diff_maps(
     out
 }
 
-fn classify(
-    local: Option<ScannedEntry>,
-    remote: Option<ScannedEntry>,
+fn classify_meta(
+    local: Option<EntryMeta>,
+    remote: Option<EntryMeta>,
     mtime_tolerance_secs: u64,
 ) -> DiffStatus {
-    if local.is_some_and(ScannedEntry::is_symlink) || remote.is_some_and(ScannedEntry::is_symlink) {
-        return DiffStatus::SkippedSymlink;
-    }
-    match (
-        local.and_then(ScannedEntry::meta),
-        remote.and_then(ScannedEntry::meta),
-    ) {
+    match (local, remote) {
         (Some(_), None) => DiffStatus::OnlyLocal,
         (None, Some(_)) => DiffStatus::OnlyRemote,
         (Some(l), Some(r)) => {
@@ -359,6 +484,17 @@ fn classify(
     }
 }
 
+/// Produce an execution-ordered sync plan from a [`CompareResult`], forcing `allow_deletes = false`
+/// whenever the scan was truncated or incomplete.
+pub fn plan_sync_result(
+    result: &CompareResult,
+    direction: SyncDirection,
+    allow_deletes: bool,
+) -> Vec<PlannedAction> {
+    let safe_deletes = allow_deletes && result.allows_mirror_deletes();
+    plan_sync(&result.entries, direction, safe_deletes)
+}
+
 /// Produce an execution-ordered sync plan from a diff.
 ///
 /// Ordering guarantees:
@@ -378,9 +514,11 @@ pub fn plan_sync(
 
     for entry in entries {
         let op = match entry.status {
-            DiffStatus::TypeConflict | DiffStatus::SkippedSymlink | DiffStatus::Same => {
-                SyncOp::Skip
-            }
+            DiffStatus::TypeConflict
+            | DiffStatus::NameConflict
+            | DiffStatus::UnsafeLocalName
+            | DiffStatus::SkippedSymlink
+            | DiffStatus::Same => SyncOp::Skip,
             DiffStatus::OnlyLocal => match direction {
                 SyncDirection::UploadChanges
                 | SyncDirection::TwoWayNewest
@@ -476,11 +614,12 @@ pub fn plan_sync(
 /// * file [`TransferSpec`]s with [`ConflictPolicy::Overwrite`] (parent-before-child order; parent
 ///   directories are created automatically by the transfer engine);
 /// * remote paths to delete (deepest-first, validated against traversal);
-/// * local paths to delete (deepest-first, validated against traversal).
+/// * local paths to delete (deepest-first, validated against traversal and `base_opts.name_rules`).
 ///
-/// Any action with an invalid relative path is silently rejected. Directory transfer actions are
-/// not turned into recursive `TransferSpec`s (so unchecked children inside a directory are never
-/// copied implicitly); use [`build_mkdir_targets`] to create checked empty directories.
+/// Any action with an invalid or locally unsafe relative path is rejected. Directory transfer
+/// actions are not turned into recursive `TransferSpec`s (so unchecked children inside a directory
+/// are never copied implicitly); use [`build_mkdir_targets`] / [`local_mkdir_rel`] to create
+/// checked empty directories.
 pub fn build_transfer_specs(
     actions: &[PlannedAction],
     local_root: &Path,
@@ -492,6 +631,7 @@ pub fn build_transfer_specs(
     let mut remote_del_rows: Vec<(usize, bool, &str, RemotePath)> = Vec::new();
     let mut local_del_rows: Vec<(usize, bool, &str, PathBuf)> = Vec::new();
 
+    let rules = base_opts.name_rules;
     let mut overwrite_opts = base_opts.clone();
     overwrite_opts.conflict = ConflictPolicy::Overwrite;
     overwrite_opts.resolver = None;
@@ -501,7 +641,7 @@ pub fn build_transfer_specs(
         match action.op {
             SyncOp::Upload if !action.is_dir => {
                 let (Ok(local_p), Ok(remote_p)) = (
-                    join_local_rel(local_root, &action.rel_path),
+                    join_local_rel(local_root, &action.rel_path, rules),
                     join_remote_rel(remote_root, &action.rel_path),
                 ) else {
                     continue;
@@ -519,7 +659,7 @@ pub fn build_transfer_specs(
             }
             SyncOp::Download if !action.is_dir => {
                 let (Ok(local_p), Ok(remote_p)) = (
-                    join_local_rel(local_root, &action.rel_path),
+                    join_local_rel(local_root, &action.rel_path, rules),
                     join_remote_rel(remote_root, &action.rel_path),
                 ) else {
                     continue;
@@ -547,7 +687,7 @@ pub fn build_transfer_specs(
                 ));
             }
             SyncOp::DeleteLocal => {
-                let Ok(local_p) = join_local_rel(local_root, &action.rel_path) else {
+                let Ok(local_p) = join_local_rel(local_root, &action.rel_path, rules) else {
                     continue;
                 };
                 local_del_rows.push((
@@ -587,6 +727,7 @@ pub fn build_mkdir_targets(
     local_root: &Path,
     remote_root: &RemotePath,
 ) -> (Vec<RemotePath>, Vec<PathBuf>) {
+    let rules = LocalNameRules::native();
     let mut remote_dirs: Vec<(usize, &str, RemotePath)> = Vec::new();
     let mut local_dirs: Vec<(usize, &str, PathBuf)> = Vec::new();
 
@@ -601,7 +742,7 @@ pub fn build_mkdir_targets(
                 }
             }
             SyncOp::Download => {
-                if let Ok(lp) = join_local_rel(local_root, &action.rel_path) {
+                if let Ok(lp) = join_local_rel(local_root, &action.rel_path, rules) {
                     local_dirs.push((rel_depth(&action.rel_path), action.rel_path.as_str(), lp));
                 }
             }
@@ -618,11 +759,107 @@ pub fn build_mkdir_targets(
     )
 }
 
+/// Create `rel_path` (and any missing parents) beneath `root` using `localfs::Dir`, stepping
+/// component-by-component with `open_child` so symbolic links and Windows reparse points/junctions
+/// below `root` are NEVER traversed.
+pub fn local_mkdir_rel(root: &Path, rel_path: &str) -> io::Result<()> {
+    if !is_safe_local_rel_path(rel_path, LocalNameRules::native()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe or invalid relative path",
+        ));
+    }
+    let mut cur = localfs::Dir::open_root(root)?;
+    for seg in rel_path.split('/') {
+        let os = OsStr::new(seg);
+        match cur.lstat(os)? {
+            Some(m) if m.kind == localfs::Kind::Dir => {
+                cur = cur.open_child(os)?;
+            }
+            Some(m) if m.kind == localfs::Kind::Symlink => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to traverse a symbolic link",
+                ));
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a file exists at this path",
+                ));
+            }
+            None => {
+                match cur.mkdir(os) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                cur = cur.open_child(os)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove a single file or empty directory at `rel_path` beneath `root` using `localfs::Dir`,
+/// stepping through parent directories with `open_child` (never following symlinks or Windows
+/// reparse points/junctions) and refusing to remove symlinks.
+///
+/// Returns `Ok(true)` if an item was removed, `Ok(false)` if it was already absent.
+pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
+    if !is_safe_local_rel_path(rel_path, LocalNameRules::native()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe or invalid relative path",
+        ));
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty relative path",
+        ));
+    };
+    let mut cur = match localfs::Dir::open_root(root) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for &seg in parents {
+        match cur.open_child(OsStr::new(seg)) {
+            Ok(next) => cur = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    let leaf_os = OsStr::new(leaf);
+    let Some(meta) = cur.lstat(leaf_os)? else {
+        return Ok(false);
+    };
+    match meta.kind {
+        localfs::Kind::Symlink => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refused to delete symbolic link",
+        )),
+        localfs::Kind::Dir => match cur.remove_dir(leaf_os) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        },
+        _ => match cur.remove_file(leaf_os) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        },
+    }
+}
+
 /// Compare a local directory against a remote SFTP directory asynchronously.
 ///
 /// The local walk runs on Tokio's blocking pool via `localfs` so the async executor is never
 /// blocked; the remote walk uses `client.read_dir` and `lstat`. Neither side ever follows
-/// symlinks.
+/// symlinks. A child cancellation guard ensures that an early error on either side (or dropping
+/// the future) cancels the blocking local walk immediately.
 pub async fn compare_dirs(
     client: &SftpClient,
     local_root: &Path,
@@ -634,19 +871,40 @@ pub async fn compare_dirs(
         return Err(SftpError::Cancelled);
     }
 
-    let local_fut = walk_local(local_root.to_path_buf(), opts.clone(), cancel.clone());
-    let remote_fut = walk_remote(client, remote_root, opts, cancel);
+    let scan_cancel = CancellationToken::new();
+    let _cancel_guard = CancelOnDrop(scan_cancel.clone());
 
-    let (local_scan, remote_scan) = tokio::try_join!(local_fut, remote_fut)?;
+    let local_fut = walk_local(local_root.to_path_buf(), opts.clone(), scan_cancel.clone());
+    let remote_fut = walk_remote(client, remote_root, opts, &scan_cancel);
+
+    let (local_scan, remote_scan) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            scan_cancel.cancel();
+            return Err(SftpError::Cancelled);
+        }
+        res = async { tokio::try_join!(local_fut, remote_fut) } => match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                scan_cancel.cancel();
+                return Err(e);
+            }
+        }
+    };
 
     if cancel.is_cancelled() {
         return Err(SftpError::Cancelled);
     }
 
     let entries = diff_maps(local_scan.entries, remote_scan.entries, opts);
+    let skipped_errors = local_scan
+        .skipped_errors
+        .saturating_add(remote_scan.skipped_errors);
     Ok(CompareResult {
         entries,
         truncated: local_scan.truncated || remote_scan.truncated,
+        incomplete: local_scan.incomplete || remote_scan.incomplete || skipped_errors > 0,
+        skipped_errors,
         local_root: local_root.to_path_buf(),
         remote_root: remote_root.clone(),
         scanned_local: local_scan.scanned,
@@ -657,6 +915,8 @@ pub async fn compare_dirs(
 struct WalkScan {
     entries: BTreeMap<String, ScannedEntry>,
     truncated: bool,
+    incomplete: bool,
+    skipped_errors: usize,
     scanned: usize,
 }
 
@@ -677,7 +937,7 @@ async fn walk_local(
 
 enum LocalWalkErr {
     Cancelled,
-    Io(std::io::Error),
+    Io(io::Error),
 }
 
 fn walk_local_blocking(
@@ -692,6 +952,8 @@ fn walk_local_blocking(
     let mut entries = BTreeMap::new();
     let mut scanned = 0usize;
     let mut truncated = false;
+    let mut incomplete = false;
+    let mut skipped_errors = 0usize;
 
     let mut stack: Vec<(localfs::Dir, String, usize)> = vec![(root_dir, String::new(), 0)];
 
@@ -702,7 +964,11 @@ fn walk_local_blocking(
         let mut iter = match dir.list() {
             Ok(it) => it,
             Err(e) if depth == 0 => return Err(LocalWalkErr::Io(e)),
-            Err(_) => continue,
+            Err(_) => {
+                incomplete = true;
+                skipped_errors = skipped_errors.saturating_add(1);
+                continue;
+            }
         };
         let mut subdirs: Vec<(std::ffi::OsString, String)> = Vec::new();
         loop {
@@ -713,10 +979,16 @@ fn walk_local_blocking(
                 Ok(b) if b.is_empty() => break,
                 Ok(b) => b,
                 Err(e) if depth == 0 => return Err(LocalWalkErr::Io(e)),
-                Err(_) => break,
+                Err(_) => {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
+                    break;
+                }
             };
             for (os_name, meta) in batch {
                 let Some(name) = os_name.to_str() else {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
                     continue;
                 };
                 if !opts.include_hidden && name.starts_with('.') {
@@ -728,6 +1000,8 @@ fn walk_local_blocking(
                     format!("{prefix}/{name}")
                 };
                 if validate_rel_path(&rel).is_err() {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
                     continue;
                 }
                 if scanned >= opts.max_entries {
@@ -735,6 +1009,8 @@ fn walk_local_blocking(
                     return Ok(WalkScan {
                         entries,
                         truncated,
+                        incomplete,
+                        skipped_errors,
                         scanned,
                     });
                 }
@@ -778,8 +1054,12 @@ fn walk_local_blocking(
             if cancel.is_cancelled() {
                 return Err(LocalWalkErr::Cancelled);
             }
-            if let Ok(child) = dir.open_child(&os_name) {
-                stack.push((child, rel, depth + 1));
+            match dir.open_child(&os_name) {
+                Ok(child) => stack.push((child, rel, depth + 1)),
+                Err(_) => {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
+                }
             }
         }
     }
@@ -787,6 +1067,8 @@ fn walk_local_blocking(
     Ok(WalkScan {
         entries,
         truncated,
+        incomplete,
+        skipped_errors,
         scanned,
     })
 }
@@ -800,6 +1082,8 @@ async fn walk_remote(
     let mut entries = BTreeMap::new();
     let mut scanned = 0usize;
     let mut truncated = false;
+    let mut incomplete = false;
+    let mut skipped_errors = 0usize;
 
     let mut stack: Vec<(RemotePath, String, usize)> = vec![(root.clone(), String::new(), 0)];
 
@@ -816,7 +1100,11 @@ async fn walk_remote(
             Err(e) if depth == 0 || e.is_transient() || e.ends_session() || e.lost_session() => {
                 return Err(e);
             }
-            Err(_) => continue,
+            Err(_) => {
+                incomplete = true;
+                skipped_errors = skipped_errors.saturating_add(1);
+                continue;
+            }
         };
 
         let mut subdirs: Vec<(RemotePath, String)> = Vec::new();
@@ -840,15 +1128,23 @@ async fn walk_remote(
                     rd.close().await;
                     return Err(e);
                 }
-                Err(_) => break,
+                Err(_) => {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
+                    break;
+                }
             };
 
             for item in batch {
                 let raw = item.name.as_bytes();
                 if check_remote_name(raw).is_err() {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
                     continue;
                 }
                 let Ok(name) = std::str::from_utf8(raw) else {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
                     continue;
                 };
                 if !opts.include_hidden && name.starts_with('.') {
@@ -860,6 +1156,8 @@ async fn walk_remote(
                     format!("{prefix}/{name}")
                 };
                 if validate_rel_path(&rel).is_err() {
+                    incomplete = true;
+                    skipped_errors = skipped_errors.saturating_add(1);
                     continue;
                 }
                 if scanned >= opts.max_entries {
@@ -891,7 +1189,11 @@ async fn walk_remote(
                             rd.close().await;
                             return Err(e);
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            incomplete = true;
+                            skipped_errors = skipped_errors.saturating_add(1);
+                            continue;
+                        }
                     }
                 }
 
@@ -928,11 +1230,18 @@ async fn walk_remote(
             }
         }
 
+        let rejected = rd.rejected().0;
+        if rejected > 0 {
+            incomplete = true;
+            skipped_errors = skipped_errors.saturating_add(rejected);
+        }
         rd.close().await;
         if hit_cap {
             return Ok(WalkScan {
                 entries,
                 truncated,
+                incomplete,
+                skipped_errors,
                 scanned,
             });
         }
@@ -946,6 +1255,8 @@ async fn walk_remote(
     Ok(WalkScan {
         entries,
         truncated,
+        incomplete,
+        skipped_errors,
         scanned,
     })
 }
@@ -1004,7 +1315,11 @@ mod tests {
         local.insert("link_vs_file".into(), ScannedEntry::Symlink);
         remote.insert("link_vs_file".into(), file(5, Some(100)));
 
-        let diff = diff_maps(local, remote, &CompareOptions::default());
+        let opts = CompareOptions {
+            local_rules: LocalNameRules::UNIX,
+            ..CompareOptions::default()
+        };
+        let diff = diff_maps(local, remote, &opts);
         let by_path: BTreeMap<&str, DiffStatus> = diff
             .iter()
             .map(|e| (e.rel_path.as_str(), e.status))
@@ -1031,19 +1346,18 @@ mod tests {
     fn mtime_tolerance_boundary_is_inclusive() {
         let opts = CompareOptions {
             mtime_tolerance_secs: 2,
+            local_rules: LocalNameRules::UNIX,
             ..CompareOptions::default()
         };
         let mut local = BTreeMap::new();
         let mut remote = BTreeMap::new();
 
-        // Exactly at boundary (diff == 2): treated as within tolerance.
         local.insert("eq_same_size.txt".into(), file(10, Some(102)));
         remote.insert("eq_same_size.txt".into(), file(10, Some(100)));
 
         local.insert("eq_diff_size.txt".into(), file(10, Some(102)));
         remote.insert("eq_diff_size.txt".into(), file(11, Some(100)));
 
-        // Just past boundary (diff == 3): newer wins.
         local.insert("gt_local.txt".into(), file(10, Some(103)));
         remote.insert("gt_local.txt".into(), file(10, Some(100)));
 
@@ -1078,6 +1392,191 @@ mod tests {
         assert_eq!(diff[0].rel_path, "good/file.txt");
     }
 
+    #[test]
+    fn diff_maps_flags_case_and_unicode_collisions_as_name_conflict() {
+        // Case-insensitive (Windows/NTFS): Foo.txt vs foo.txt must NEVER pair Download + DeleteLocal.
+        let mut local = BTreeMap::new();
+        let mut remote = BTreeMap::new();
+        local.insert("Foo.txt".into(), file(10, Some(100)));
+        remote.insert("foo.txt".into(), file(20, Some(200)));
+        // Multiple remote files colliding under local rules.
+        remote.insert("README".into(), file(5, Some(100)));
+        remote.insert("readme".into(), file(6, Some(100)));
+        // Colliding parent directories protect descendants too.
+        local.insert("Dir".into(), dir(Some(100)));
+        local.insert("Dir/a.txt".into(), file(1, Some(100)));
+        remote.insert("dir".into(), dir(Some(100)));
+        remote.insert("dir/b.txt".into(), file(2, Some(100)));
+        // Unrelated file remains unaffected.
+        remote.insert("safe.txt".into(), file(3, Some(100)));
+
+        let win_opts = CompareOptions {
+            local_rules: LocalNameRules::WINDOWS,
+            ..CompareOptions::default()
+        };
+        let diff = diff_maps(local, remote, &win_opts);
+        let by_path: BTreeMap<&str, DiffStatus> = diff
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.status))
+            .collect();
+
+        for colliding in [
+            "Foo.txt",
+            "foo.txt",
+            "README",
+            "readme",
+            "Dir",
+            "Dir/a.txt",
+            "dir",
+            "dir/b.txt",
+        ] {
+            assert_eq!(
+                by_path[colliding],
+                DiffStatus::NameConflict,
+                "{colliding} must be NameConflict"
+            );
+        }
+        assert_eq!(by_path["safe.txt"], DiffStatus::OnlyRemote);
+
+        // Even MirrorToLocal with allow_deletes=true skips every NameConflict!
+        for act in plan_sync(&diff, SyncDirection::MirrorToLocal, true) {
+            if act.rel_path == "safe.txt" {
+                assert_eq!(act.op, SyncOp::Download);
+            } else {
+                assert_eq!(act.op, SyncOp::Skip, "{} must plan Skip", act.rel_path);
+            }
+        }
+
+        // macOS NFC vs NFD collision.
+        let mut mac_local = BTreeMap::new();
+        let mut mac_remote = BTreeMap::new();
+        mac_local.insert("\u{00E9}t\u{00E9}.txt".into(), file(10, Some(100)));
+        mac_remote.insert("e\u{0301}te\u{0301}.txt".into(), file(10, Some(200)));
+        let mac_opts = CompareOptions {
+            local_rules: LocalNameRules::MACOS,
+            ..CompareOptions::default()
+        };
+        let mac_diff = diff_maps(mac_local, mac_remote, &mac_opts);
+        assert_eq!(mac_diff.len(), 2);
+        assert!(
+            mac_diff
+                .iter()
+                .all(|e| e.status == DiffStatus::NameConflict)
+        );
+    }
+
+    #[test]
+    fn diff_maps_flags_windows_unsafe_local_names_as_skip() {
+        let bad_names = [
+            "CON",
+            "NUL.txt",
+            "dir/C:foo",
+            "dir/file:ads",
+            "foo.",
+            "bar ",
+            "a<b",
+            "REPORT~1.TXT",
+        ];
+        let mut remote = BTreeMap::new();
+        for n in bad_names {
+            remote.insert(n.to_string(), file(10, Some(100)));
+        }
+        remote.insert("ok/clean.txt".into(), file(10, Some(100)));
+
+        let win_opts = CompareOptions {
+            local_rules: LocalNameRules::WINDOWS,
+            ..CompareOptions::default()
+        };
+        let diff = diff_maps(BTreeMap::new(), remote, &win_opts);
+        let by_path: BTreeMap<&str, DiffStatus> = diff
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.status))
+            .collect();
+
+        for n in bad_names {
+            assert_eq!(
+                by_path.get(n),
+                Some(&DiffStatus::UnsafeLocalName),
+                "{n} must be classified as UnsafeLocalName"
+            );
+        }
+        assert_eq!(by_path["ok/clean.txt"], DiffStatus::OnlyRemote);
+
+        // All UnsafeLocalName rows plan Skip in every mode.
+        for dir_mode in SyncDirection::ALL {
+            for act in plan_sync(&diff, dir_mode, true) {
+                if act.rel_path != "ok/clean.txt" {
+                    assert_eq!(
+                        act.op,
+                        SyncOp::Skip,
+                        "{} must plan Skip in {dir_mode:?}",
+                        act.rel_path
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_sync_result_blocks_mirror_deletes_on_truncated_or_incomplete_scans() {
+        let mut local = BTreeMap::new();
+        let mut remote = BTreeMap::new();
+        local.insert("only_local.txt".into(), file(10, Some(100)));
+        remote.insert("only_remote.txt".into(), file(20, Some(100)));
+        let entries = diff_maps(local, remote, &CompareOptions::default());
+
+        let base = CompareResult {
+            entries,
+            truncated: false,
+            incomplete: false,
+            skipped_errors: 0,
+            local_root: PathBuf::from("local"),
+            remote_root: RemotePath::from("/remote"),
+            scanned_local: 1,
+            scanned_remote: 1,
+        };
+
+        // Complete scan allows mirror deletes when allow_deletes == true.
+        assert!(base.allows_mirror_deletes());
+        let ok_remote = plan_sync_result(&base, SyncDirection::MirrorToRemote, true);
+        assert!(ok_remote.iter().any(|a| a.op == SyncOp::DeleteRemote));
+        let ok_local = plan_sync_result(&base, SyncDirection::MirrorToLocal, true);
+        assert!(ok_local.iter().any(|a| a.op == SyncOp::DeleteLocal));
+
+        // Truncated scan forces ZERO deletes even with allow_deletes == true.
+        let truncated = CompareResult {
+            truncated: true,
+            ..base.clone()
+        };
+        assert!(!truncated.allows_mirror_deletes());
+        for dir_mode in [SyncDirection::MirrorToRemote, SyncDirection::MirrorToLocal] {
+            let plan = plan_sync_result(&truncated, dir_mode, true);
+            assert!(
+                !plan
+                    .iter()
+                    .any(|a| matches!(a.op, SyncOp::DeleteRemote | SyncOp::DeleteLocal)),
+                "truncated scan must never emit deletes in {dir_mode:?}"
+            );
+        }
+
+        // Incomplete scan forces ZERO deletes even with allow_deletes == true.
+        let incomplete = CompareResult {
+            incomplete: true,
+            skipped_errors: 1,
+            ..base
+        };
+        assert!(!incomplete.allows_mirror_deletes());
+        for dir_mode in [SyncDirection::MirrorToRemote, SyncDirection::MirrorToLocal] {
+            let plan = plan_sync_result(&incomplete, dir_mode, true);
+            assert!(
+                !plan
+                    .iter()
+                    .any(|a| matches!(a.op, SyncOp::DeleteRemote | SyncOp::DeleteLocal)),
+                "incomplete scan must never emit deletes in {dir_mode:?}"
+            );
+        }
+    }
+
     fn sample_entries() -> Vec<DiffEntry> {
         let mut local = BTreeMap::new();
         let mut remote = BTreeMap::new();
@@ -1094,7 +1593,14 @@ mod tests {
         local.insert("same.txt".into(), file(70, Some(100)));
         remote.insert("same.txt".into(), file(70, Some(100)));
         local.insert("sym".into(), ScannedEntry::Symlink);
-        diff_maps(local, remote, &CompareOptions::default())
+        diff_maps(
+            local,
+            remote,
+            &CompareOptions {
+                local_rules: LocalNameRules::UNIX,
+                ..CompareOptions::default()
+            },
+        )
     }
 
     #[test]
@@ -1107,7 +1613,6 @@ mod tests {
                 .collect()
         };
 
-        // UploadChanges: never deletes even if allow_deletes = true.
         for del in [false, true] {
             let m = ops_of(SyncDirection::UploadChanges, del);
             assert_eq!(m["only_local.txt"], SyncOp::Upload);
@@ -1120,7 +1625,6 @@ mod tests {
             assert_eq!(m["sym"], SyncOp::Skip);
         }
 
-        // DownloadChanges: never deletes even if allow_deletes = true.
         for del in [false, true] {
             let m = ops_of(SyncDirection::DownloadChanges, del);
             assert_eq!(m["only_remote.txt"], SyncOp::Download);
@@ -1133,7 +1637,6 @@ mod tests {
             assert_eq!(m["sym"], SyncOp::Skip);
         }
 
-        // TwoWayNewest: SizeDiffers and TypeConflict default to Skip, never deletes.
         for del in [false, true] {
             let m = ops_of(SyncDirection::TwoWayNewest, del);
             assert_eq!(m["only_local.txt"], SyncOp::Upload);
@@ -1146,7 +1649,6 @@ mod tests {
             assert_eq!(m["sym"], SyncOp::Skip);
         }
 
-        // MirrorToRemote without allow_deletes: NO deletes!
         let m_no = ops_of(SyncDirection::MirrorToRemote, false);
         assert_eq!(m_no["only_local.txt"], SyncOp::Upload);
         assert_eq!(m_no["local_newer.txt"], SyncOp::Upload);
@@ -1155,7 +1657,6 @@ mod tests {
         assert_eq!(m_no["conflict"], SyncOp::Skip);
         assert_eq!(m_no["sym"], SyncOp::Skip);
 
-        // MirrorToRemote with allow_deletes: DeleteRemote for OnlyRemote only.
         let m_yes = ops_of(SyncDirection::MirrorToRemote, true);
         assert_eq!(m_yes["only_local.txt"], SyncOp::Upload);
         assert_eq!(m_yes["only_remote.txt"], SyncOp::DeleteRemote);
@@ -1163,14 +1664,12 @@ mod tests {
         assert_eq!(m_yes["conflict"], SyncOp::Skip);
         assert_eq!(m_yes["sym"], SyncOp::Skip);
 
-        // MirrorToLocal without allow_deletes: NO deletes!
         let l_no = ops_of(SyncDirection::MirrorToLocal, false);
         assert_eq!(l_no["only_remote.txt"], SyncOp::Download);
         assert_eq!(l_no["only_local.txt"], SyncOp::Skip);
         assert_eq!(l_no["conflict"], SyncOp::Skip);
         assert_eq!(l_no["sym"], SyncOp::Skip);
 
-        // MirrorToLocal with allow_deletes: DeleteLocal for OnlyLocal only.
         let l_yes = ops_of(SyncDirection::MirrorToLocal, true);
         assert_eq!(l_yes["only_remote.txt"], SyncOp::Download);
         assert_eq!(l_yes["only_local.txt"], SyncOp::DeleteLocal);
@@ -1288,7 +1787,6 @@ mod tests {
         let (specs, remote_dels, local_dels) =
             build_transfer_specs(&actions, &local_root, &remote_root, ep, &base);
 
-        // Only file transfers (not dir `a`, not `../evil.txt`), ordered shallowest-first.
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].options.conflict, ConflictPolicy::Overwrite);
         assert_eq!(specs[0].options.symlinks, SymlinkPolicy::Skip);
@@ -1309,7 +1807,6 @@ mod tests {
             Location::Remote(ep, RemotePath::from("/srv/root/a/b/file.txt"))
         );
 
-        // Remote deletes: deepest-first, traversal rejected.
         assert_eq!(
             remote_dels,
             vec![
@@ -1318,7 +1815,6 @@ mod tests {
             ]
         );
 
-        // Local deletes: deepest-first.
         assert_eq!(
             local_dels,
             vec![
@@ -1327,7 +1823,6 @@ mod tests {
             ]
         );
 
-        // Checked empty dirs extracted separately.
         let (rmk, lmk) = build_mkdir_targets(&actions, &local_root, &remote_root);
         assert_eq!(rmk, vec![RemotePath::from("/srv/root/a")]);
         assert!(lmk.is_empty());
@@ -1346,7 +1841,6 @@ mod tests {
         std::fs::write(root.join("a/b/two.txt"), b"22").unwrap();
         std::fs::write(root.join("a/b/c/three.txt"), b"333").unwrap();
 
-        // Default: include_hidden = false.
         let cancel = CancellationToken::new();
         let scan = walk_local(
             root.to_path_buf(),
@@ -1356,13 +1850,13 @@ mod tests {
         .await
         .unwrap();
         assert!(!scan.truncated);
+        assert!(!scan.incomplete);
         assert!(scan.entries.contains_key("visible.txt"));
         assert!(scan.entries.contains_key("a/b/c/three.txt"));
         assert!(!scan.entries.contains_key(".hidden"));
         assert!(!scan.entries.contains_key(".hidden_dir"));
         assert!(!scan.entries.contains_key(".hidden_dir/inside.txt"));
 
-        // include_hidden = true.
         let scan_hidden = walk_local(
             root.to_path_buf(),
             CompareOptions {
@@ -1376,7 +1870,6 @@ mod tests {
         assert!(scan_hidden.entries.contains_key(".hidden"));
         assert!(scan_hidden.entries.contains_key(".hidden_dir/inside.txt"));
 
-        // max_depth = 1: includes root children and `a/*`, truncates at `a/b`.
         let scan_depth = walk_local(
             root.to_path_buf(),
             CompareOptions {
@@ -1392,7 +1885,6 @@ mod tests {
         assert!(scan_depth.entries.contains_key("a/b"));
         assert!(!scan_depth.entries.contains_key("a/b/two.txt"));
 
-        // max_entries = 2: sets truncated cleanly without error.
         let scan_cap = walk_local(
             root.to_path_buf(),
             CompareOptions {
@@ -1406,7 +1898,6 @@ mod tests {
         assert!(scan_cap.truncated);
         assert_eq!(scan_cap.scanned, 2);
 
-        // Cancelled token returns SftpError::Cancelled.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let err = walk_local(root.to_path_buf(), CompareOptions::default(), cancelled)
@@ -1416,25 +1907,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walk_local_records_symlink_and_never_descends() {
+    async fn walk_local_and_local_ops_refuse_symlinks_and_windows_junctions() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("secret.txt"), b"nope").unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
 
+        // 1. Always verify `local_mkdir_rel` / `local_remove_rel` traversal & non-recursive safety.
+        assert!(local_mkdir_rel(&root, "../escape").is_err());
+        assert!(local_mkdir_rel(&root, "/abs").is_err());
+        assert!(local_remove_rel(&root, "../outside/precious.txt").is_err());
+        assert!(outside.join("precious.txt").exists());
+
+        local_mkdir_rel(&root, "safe/sub").unwrap();
+        std::fs::write(root.join("safe/sub/keep.txt"), b"1").unwrap();
+        // Removing non-empty parent dir fails without deleting unchecked child!
+        assert!(local_remove_rel(&root, "safe/sub").is_err());
+        assert!(root.join("safe/sub/keep.txt").exists());
+        // Removing child first then parent succeeds.
+        assert!(local_remove_rel(&root, "safe/sub/keep.txt").unwrap());
+        assert!(local_remove_rel(&root, "safe/sub").unwrap());
+        assert!(local_remove_rel(&root, "safe").unwrap());
+        assert!(!root.join("safe").exists());
+
+        // 2. Symlink / Windows NTFS junction safety.
+        let link_path = root.join("link_dir");
         #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&outside, root.join("link_dir")).is_ok();
+        let linked = {
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            true
+        };
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&outside, root.join("link_dir")).is_ok();
-
+        let linked = {
+            // NTFS directory junctions do not require elevation on standard Windows, though
+            // restricted sandboxes may deny FSCTL_SET_REPARSE_POINT.
+            let j_ok = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            j_ok || std::os::windows::fs::symlink_dir(&outside, &link_path).is_ok()
+        };
         if !linked {
-            // Unprivileged Windows without Developer Mode cannot create symlinks;
-            // pure symlink handling is already covered by `diff_maps_covers_all_status_variants`.
+            eprintln!("skipped junction check: process lacks privilege to create reparse points");
             return;
         }
 
+        // Walker records it as Symlink and NEVER descends into `outside`.
         let scan = walk_local(
             root.clone(),
             CompareOptions::default(),
@@ -1444,8 +1970,97 @@ mod tests {
         .unwrap();
         assert_eq!(scan.entries.get("link_dir"), Some(&ScannedEntry::Symlink));
         assert!(
-            !scan.entries.contains_key("link_dir/secret.txt"),
-            "symlink directory must never be descended into"
+            !scan.entries.contains_key("link_dir/precious.txt"),
+            "symlink/junction directory must never be descended into"
         );
+
+        // `local_mkdir_rel` refuses to traverse through the link/junction.
+        assert!(local_mkdir_rel(&root, "link_dir/escaped").is_err());
+        assert!(!outside.join("escaped").exists());
+
+        // `local_remove_rel` refuses to delete the link itself or anything through it.
+        assert!(local_remove_rel(&root, "link_dir").is_err());
+        assert!(local_remove_rel(&root, "link_dir/precious.txt").is_err());
+        assert!(outside.join("precious.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_cancels_child_token_immediately_on_early_peer_error() {
+        let child = CancellationToken::new();
+        let observed = child.clone();
+        let peer_err = async { Err::<(), SftpError>(SftpError::ConnectionLost("dropped".into())) };
+        let slow_walk = {
+            let tok = child.clone();
+            async move {
+                tok.cancelled().await;
+                Err::<(), SftpError>(SftpError::Cancelled)
+            }
+        };
+
+        let res: Result<((), ()), SftpError> = {
+            let _guard = CancelOnDrop(child.clone());
+            tokio::try_join!(slow_walk, peer_err)
+        };
+        assert!(matches!(res, Err(SftpError::ConnectionLost(_))));
+        assert!(
+            observed.is_cancelled(),
+            "child token must be cancelled immediately when peer fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn top_level_run_transfer_skips_symlink_when_policy_is_skip() {
+        use super::super::engine::run_transfer;
+        use super::super::transfer::{ControlToken, FileOutcome, Place, SkipReason};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("secret.txt"), b"nope").unwrap();
+
+        let link_path = tmp.path().join("link_src");
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&target, &link_path).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let linked = {
+            let j_ok = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            j_ok || std::os::windows::fs::symlink_dir(&target, &link_path).is_ok()
+        };
+        if !linked {
+            eprintln!("skipped: process lacks privilege to create test symlink/junction");
+            return;
+        }
+
+        let dst = tmp.path().join("dest");
+        let opts = TransferOptions {
+            symlinks: SymlinkPolicy::Skip,
+            ..TransferOptions::default()
+        };
+        let res = run_transfer(
+            &Place::Local(link_path),
+            &Place::Local(dst.clone()),
+            opts,
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res,
+            super::super::engine::TransferResult::File(FileOutcome::Skipped(SkipReason::Symlink))
+        );
+        assert!(!dst.exists(), "skipped symlink must not create destination");
     }
 }
