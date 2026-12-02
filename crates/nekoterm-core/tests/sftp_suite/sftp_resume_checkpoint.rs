@@ -64,7 +64,7 @@ async fn run_paused_download(
     let ep1 = q1.add_endpoint(Arc::new(FixedClient(client)), 1);
     let events = q1.events();
     let mut opts = base_opts(resume_key);
-    opts.rate_limit = Some(64 * 1024);
+    opts.rate_limit = Some(32 * 1024);
     let id1 = q1
         .enqueue(TransferSpec {
             source: Location::Remote(ep1, remote_path.into()),
@@ -76,7 +76,7 @@ async fn run_paused_download(
 
     // Wait until at least 2 chunks have been written and acknowledged, then pause.
     let mut paused = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(cp) = q1.checkpoint(id1)
             && cp.acked >= 32 * 1024
@@ -111,7 +111,7 @@ async fn run_paused_download(
 async fn sftp_resume_checkpoint_download_continues_across_fresh_queue() {
     let mem = Mem::new();
     mem.dir("/srv");
-    let data = pattern(192 * 1024, 11);
+    let data = pattern(512 * 1024, 11);
     mem.file("/srv/archive.bin", data.clone(), 0o644, 1_700_000_000);
 
     let dir = tempfile::tempdir().unwrap();
@@ -170,7 +170,7 @@ async fn sftp_resume_checkpoint_download_continues_across_fresh_queue() {
 async fn sftp_resume_checkpoint_wrong_key_refuses_and_preserves_existing_partial() {
     let mem = Mem::new();
     mem.dir("/srv");
-    let data = pattern(192 * 1024, 23);
+    let data = pattern(512 * 1024, 23);
     mem.file("/srv/file.bin", data.clone(), 0o644, 1_700_000_001);
 
     let dir = tempfile::tempdir().unwrap();
@@ -230,7 +230,7 @@ async fn sftp_resume_checkpoint_wrong_key_refuses_and_preserves_existing_partial
 async fn sftp_resume_checkpoint_extended_or_swapped_file_refuses_safely() {
     let mem = Mem::new();
     mem.dir("/srv");
-    let data = pattern(192 * 1024, 41);
+    let data = pattern(512 * 1024, 41);
     mem.file("/srv/safe.bin", data.clone(), 0o644, 1_700_000_002);
 
     // Case 1: partial file extended past `cp.acked` (still <= total).
@@ -352,7 +352,7 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     mem.dir("/up");
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("upload.bin");
-    let data = pattern(192 * 1024, 59);
+    let data = pattern(512 * 1024, 59);
     std::fs::write(&src, &data).unwrap();
     let key = durable_key();
 
@@ -370,7 +370,7 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
-    opts1.rate_limit = Some(64 * 1024);
+    opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
         .enqueue(TransferSpec {
             source: Location::Local(src.clone()),
@@ -381,7 +381,7 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
         .unwrap();
 
     let mut paused = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(cp) = q1.checkpoint(id1)
             && cp.acked >= 32 * 1024
@@ -447,7 +447,7 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     assert_eq!(mem.read("/up/upload.bin").unwrap(), data);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected_and_preserved() {
     use crate::common::scripted_sftp::{LSTAT, OPEN, READ};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -456,7 +456,7 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
     mem.dir("/up");
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("toctou.bin");
-    let data = pattern(192 * 1024, 73);
+    let data = pattern(512 * 1024, 73);
     std::fs::write(&src, &data).unwrap();
     let key = durable_key();
 
@@ -474,7 +474,7 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
     let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
-    opts1.rate_limit = Some(64 * 1024);
+    opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
         .enqueue(TransferSpec {
             source: Location::Local(src.clone()),
@@ -485,7 +485,7 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
         .unwrap();
 
     let mut paused = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(cp) = q1.checkpoint(id1)
             && cp.acked >= 32 * 1024
@@ -587,7 +587,7 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unlinked() {
     use crate::common::scripted_sftp::{LSTAT, OPEN, READ};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -596,7 +596,7 @@ async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unl
     mem.dir("/up");
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("plant.bin");
-    let data = pattern(192 * 1024, 83);
+    let data = pattern(512 * 1024, 83);
     std::fs::write(&src, &data).unwrap();
     let key = durable_key();
 
@@ -613,7 +613,7 @@ async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unl
     let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
-    opts1.rate_limit = Some(64 * 1024);
+    opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
         .enqueue(TransferSpec {
             source: Location::Local(src.clone()),
@@ -624,7 +624,7 @@ async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unl
         .unwrap();
 
     let mut paused = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(cp) = q1.checkpoint(id1)
             && cp.acked >= 32 * 1024
