@@ -15,8 +15,8 @@ Files and transfers
 - Small SFTP downloads are faster: two round trips per file are gone.
 
 Keys
-- Default keys now follow common terminal conventions. Ctrl+Shift+F finds in the terminal (was Ctrl+Shift+H), Ctrl+Shift+L searches bookmarks (was Ctrl+Shift+F), Ctrl+Shift+W closes the pane, or the tab when it has only one pane (was Ctrl+Shift+X), Ctrl+Shift+N opens a new window (was Ctrl+Alt+N), and Ctrl+Shift+G opens Quick Connect (was Ctrl+Shift+N).
-- Close tab has no default key outside macOS (use the × button, the tab menu or the palette), and snapping a floating pane to a half has none either (use the palette).
+- Default keys now follow common terminal conventions, so Ctrl+Shift+F, Ctrl+Shift+W and Ctrl+Shift+N now do something different. Ctrl+Shift+F finds in the terminal (was Ctrl+Shift+H), Ctrl+Shift+L searches bookmarks (was Ctrl+Shift+F), Ctrl+Shift+W closes the pane, or the tab when it has only one pane (was Ctrl+Shift+X), Ctrl+Shift+N opens a new window (was Ctrl+Alt+N), and Ctrl+Shift+G opens Quick Connect (was Ctrl+Shift+N).
+- Close tab has no default key outside macOS (use the × button, the tab menu or the palette), and snapping a floating pane to a half has none either (was Ctrl+Alt+arrows; use the palette).
 - A key you set yourself stays yours. A key you removed is not given to a new action.
 - When a local shell has no shell integration, NekoTerm offers once to set it up.
 
