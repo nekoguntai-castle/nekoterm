@@ -17,18 +17,21 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, Corners, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollWheelEvent, ShapedLine, Size, StatefulInteractiveElement, StrikethroughStyle, Styled,
-    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, outline, point, px, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, DragMoveEvent, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font,
+    FontFallbacks, FontStyle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, RenderImage, ScrollDelta, ScrollWheelEvent, ShapedLine, Size,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, UTF16Selection,
+    UnderlineStyle, Window, canvas, div, fill, outline, point, px, size,
 };
+use nekoterm_core::shell::ShellKind;
 use nekoterm_core::shell_integration::WorkingDir;
 use nekoterm_core::shell_integration::marks::LineId;
 use nekoterm_core::terminal::graphics::Placement;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
@@ -480,6 +483,8 @@ pub enum ViewEvent {
     },
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
+    /// Local OS file(s) were dropped onto a remote SSH terminal pane (`DropTargetKind::SshRemote`).
+    ExternalDrop(Vec<PathBuf>),
 }
 
 /// Size of one cell in the terminal font.
@@ -635,12 +640,25 @@ struct Frame {
     stale_images: Vec<Arc<RenderImage>>,
 }
 
+/// How dropping OS files (`gpui::ExternalPaths`) onto this terminal view behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTargetKind {
+    /// Local shell: format dropped paths for this shell and paste them via the paste path.
+    LocalShell,
+    /// SSH terminal: forward the drop to `SshView` -> `Root` for upload confirmation (or paste).
+    SshRemote,
+    /// Telnet / Serial / other attached stream: paste POSIX-escaped paths, never upload.
+    StreamPaste,
+}
+
 /// How a local tab starts its shell: builds the spawn spec for a grid size, and optionally
 /// types a startup command once the shell is up.
 #[derive(Clone)]
 pub struct LocalLaunch {
     pub spec: Arc<dyn Fn(u16, u16) -> nekoterm_core::SpawnSpec + Send + Sync>,
     pub post_input: Option<String>,
+    /// Known shell kind for path escaping on drag-and-drop (inferred from `spec.exec` when `None`).
+    pub shell_kind: Option<ShellKind>,
 }
 
 /// The least time between two changes of the reported working directory reaching the host (the
@@ -825,6 +843,12 @@ pub struct TerminalView {
     visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
+    /// How dropping external OS files onto this pane behaves.
+    drop_kind: DropTargetKind,
+    /// Shell kind for local path escaping (inferred from `local_launch` when `None`).
+    shell_kind: Option<ShellKind>,
+    /// True while an external OS file drag (`ExternalPaths`) is hovering over this pane.
+    external_drag_hover: bool,
     /// Cached sticky prompt state keyed by `(content_gen, sticky_prompt_enabled)`.
     sticky_cache: Option<(u64, bool, Option<crate::shell_state::StickyPrompt>)>,
     /// Bumped whenever `settings.triggers` changes so cached `RowShape` entries re-shape.
@@ -925,6 +949,9 @@ impl TerminalView {
             broadcast_active: false,
             visible: true,
             local_launch: None,
+            drop_kind: DropTargetKind::StreamPaste,
+            shell_kind: None,
+            external_drag_hover: false,
             sticky_cache: None,
             triggers_gen: 0,
             trigger_alerts: TriggerRateLimiter::default(),
@@ -950,6 +977,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, true, cx);
+        view.drop_kind = DropTargetKind::LocalShell;
+        view.shell_kind = launch.shell_kind;
         view.local_launch = Some(launch);
         let connected = match prefetched {
             Some(c) => {
@@ -1061,6 +1090,98 @@ impl TerminalView {
             ViewLifecycle::Running(s) => s.shell_shown.clone(),
             ViewLifecycle::Ended(s) => s.shell_shown.clone(),
             ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
+    /// Configure how OS file drops (`ExternalPaths`) behave on this terminal view.
+    pub fn set_drop_target(&mut self, kind: DropTargetKind) {
+        self.drop_kind = kind;
+    }
+
+    /// The latest unmodified working directory reported by the terminal program via OSC 7 / 9;9.
+    /// Untrusted server text — only used as an editable, user-confirmed suggestion in the SSH
+    /// drop-upload dialog, never acted upon silently.
+    pub fn reported_cwd(&self) -> Option<String> {
+        let s = self.lifecycle.running()?;
+        let g = s
+            .terminal
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = g.cwd.as_ref()?;
+        if r.dir.altered {
+            return None;
+        }
+        Some(r.dir.path.clone())
+    }
+
+    fn effective_shell_kind(&self) -> ShellKind {
+        if let Some(kind) = self.shell_kind {
+            return kind;
+        }
+        if let Some(launch) = &self.local_launch {
+            let spec = (launch.spec)(80, 24);
+            return crate::drop_escape::infer_shell_kind(&spec.exec);
+        }
+        ShellKind::Posix
+    }
+
+    fn on_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.external_drag_hover) {
+            cx.notify();
+        }
+        let dropped: Vec<PathBuf> = paths.paths().to_vec();
+        if dropped.is_empty() {
+            return;
+        }
+        match self.drop_kind {
+            DropTargetKind::SshRemote => {
+                if !self.session_live() || self.inband_blocks_input() {
+                    return;
+                }
+                cx.emit(ViewEvent::ExternalDrop(dropped));
+            }
+            DropTargetKind::LocalShell | DropTargetKind::StreamPaste => {
+                if !self.session_live() {
+                    cx.emit(ViewEvent::Notice(
+                        "Session is not running; dropped path(s) were not pasted.".into(),
+                    ));
+                    return;
+                }
+                if self.inband_blocks_input() {
+                    return;
+                }
+                if self.input_hidden() {
+                    cx.emit(ViewEvent::Notice(
+                        "Did not paste dropped path(s) into a password prompt.".into(),
+                    ));
+                    return;
+                }
+                let kind = match self.drop_kind {
+                    DropTargetKind::LocalShell => self.effective_shell_kind(),
+                    DropTargetKind::StreamPaste | DropTargetKind::SshRemote => ShellKind::Posix,
+                };
+                match crate::drop_escape::format_paths_for_shell(&dropped, kind) {
+                    Some(formatted) => {
+                        cx.emit(ViewEvent::PasteRequested {
+                            text: formatted,
+                            hidden: false,
+                        });
+                    }
+                    None => {
+                        cx.emit(ViewEvent::Notice(
+                            "Could not paste dropped path(s): unsupported characters for this shell."
+                                .into(),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -2854,7 +2975,8 @@ impl TerminalView {
     fn on_mouse_leave(&mut self, cx: &mut Context<Self>) {
         let changed = self.last_mouse_pos.take().is_some()
             | std::mem::take(&mut self.scrollbar_hover)
-            | self.hovered_link.take().is_some();
+            | self.hovered_link.take().is_some()
+            | std::mem::take(&mut self.external_drag_hover);
         if changed {
             cx.notify();
         }
@@ -2864,7 +2986,8 @@ impl TerminalView {
         let changed = self.scrollbar_drag.take().is_some()
             | std::mem::take(&mut self.scrollbar_hover)
             | self.hovered_link.take().is_some()
-            | self.last_mouse_pos.take().is_some();
+            | self.last_mouse_pos.take().is_some()
+            | std::mem::take(&mut self.external_drag_hover);
         if changed {
             cx.notify();
         }
@@ -3393,6 +3516,9 @@ impl Render for TerminalView {
         if !link_modifier_active(&window.modifiers()) {
             self.hovered_link = None;
         }
+        if self.external_drag_hover && !cx.has_active_drag() {
+            self.external_drag_hover = false;
+        }
         let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = self.lifecycle.error() {
             return div()
@@ -3455,6 +3581,7 @@ impl Render for TerminalView {
                     v.on_mouse_leave(cx);
                 }
             }))
+            .on_drop::<ExternalPaths>(cx.listener(Self::on_external_drop))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -3465,6 +3592,51 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             );
+        let can_drop_external = self.session_live() && !self.inband_blocks_input();
+        if can_drop_external {
+            let p = crate::ui::palette::current(cx);
+            let accent = crate::ui::palette::hsla(p.accent);
+            root = root
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |v, ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
+                        let inside = ev.bounds.contains(&ev.event.position);
+                        if v.external_drag_hover != inside {
+                            v.external_drag_hover = inside;
+                            cx.notify();
+                        }
+                    },
+                ));
+            if self.external_drag_hover {
+                let badge_text = match self.drop_kind {
+                    DropTargetKind::SshRemote => "Drop to upload or paste",
+                    DropTargetKind::LocalShell | DropTargetKind::StreamPaste => {
+                        "Drop to paste path(s)"
+                    }
+                };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(12.0))
+                                .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.94))
+                                .border_1()
+                                .border_color(accent)
+                                .text_size(px(12.0))
+                                .text_color(hsla(self.theme.tab_text))
+                                .child(badge_text),
+                        ),
+                );
+            }
+        }
         if let Some(sp) = sticky {
             root = root.child(sp);
         }

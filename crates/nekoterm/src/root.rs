@@ -859,6 +859,8 @@ pub struct Root {
     docks: Vec<left::Dock>,
     /// Hosts whose docked browser is being opened (a connect, a question), and since when.
     dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
+    pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
     /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The local browser of the docked Files view.
@@ -1436,6 +1438,7 @@ impl Root {
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
+            pending_drop_uploads: HashMap::new(),
             panel_saved_mode: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
@@ -2156,6 +2159,7 @@ impl Root {
                             cx.notify();
                         }
                     }
+                    ViewEvent::ExternalDrop(_) => {}
                 })
             }
             Pane::Ssh(view) => {
@@ -2259,6 +2263,12 @@ impl Root {
                         if crate::status_bar::enabled(&this.settings) {
                             cx.notify();
                         }
+                    }
+                    SshEvent::ExternalDrop {
+                        paths,
+                        reported_cwd,
+                    } => {
+                        this.ssh_external_drop(id, paths.clone(), reported_cwd.clone(), window, cx)
                     }
                 })
             }
@@ -3292,13 +3302,15 @@ impl Root {
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
         let local = crate::shell_picker::local_session_for(profile);
-        self.new_local_with(
+        self.new_local_at_with_kind(
             Some(local),
+            Some(profile.kind),
             None,
             Layers::default(),
             None,
             None,
             start_dir,
+            Placement::NewTab,
             window,
             cx,
         );
@@ -3350,6 +3362,7 @@ impl Root {
         id: PaneId,
         size: gpui::Size<gpui::Pixels>,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
+        shell_kind: Option<nekoterm_core::shell::ShellKind>,
         bookmark_id: Option<String>,
         ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
@@ -3370,6 +3383,22 @@ impl Root {
             .unwrap_or_else(|| shell_name(&self.settings));
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
+        let resolved_shell_kind = shell_kind.unwrap_or_else(|| {
+            let explicit = ls
+                .as_ref()
+                .and_then(|l| l.shell.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    app_settings
+                        .default_shell
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            match explicit {
+                Some(prog) => crate::drop_escape::infer_shell_kind(prog),
+                None => nekoterm_core::shell::default_profile().kind,
+            }
+        });
         let has_own_dir = ls
             .as_ref()
             .and_then(|l| l.start_directory.as_deref())
@@ -3386,6 +3415,7 @@ impl Root {
                 spec
             }),
             post_input: post,
+            shell_kind: Some(resolved_shell_kind),
         };
         self.build_local_launch_entry(
             id,
@@ -3428,6 +3458,7 @@ impl Root {
                 rows: r,
             }),
             post_input: None,
+            shell_kind: Some(nekoterm_core::shell::ShellKind::Posix),
         };
         self.open_local_launch_at(
             title,
@@ -3539,12 +3570,41 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.new_local_at_with_kind(
+            local,
+            None,
+            bookmark_id,
+            ov,
+            log_overrides,
+            prefetched,
+            start_dir,
+            at,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_local_at_with_kind(
+        &mut self,
+        local: Option<(nekoterm_store::model::LocalSession, String)>,
+        shell_kind: Option<nekoterm_core::shell::ShellKind>,
+        bookmark_id: Option<String>,
+        ov: Layers,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
+        start_dir: Option<std::path::PathBuf>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
         let size = self.plan_placement(id, at, window, cx)?;
         let state = self.build_local_entry(
             id,
             size,
             local,
+            shell_kind,
             bookmark_id,
             ov,
             log_overrides,
@@ -6995,10 +7055,12 @@ impl Root {
                     self.tell_offer(pane, OfferResult::UnlockCancelled, cx);
                 }
                 Dest::Files(Placement::Dock) => {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(p.bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(p.bookmark_id), cx);
                 }
                 Dest::Pane { id: pane, .. } => {
+                    if let Some(v) = self.dock_view(pane) {
+                        v.update(cx, |v, cx| v.cancel_pending_drop_uploads(cx));
+                    }
                     self.abort_auto_reconnect(pane, cx);
                 }
                 _ => {}
@@ -9825,6 +9887,14 @@ impl Root {
                                 if let Some(t) = root.dock_opening.remove(&old_host) {
                                     root.dock_opening.entry(new_host.clone()).or_insert(t);
                                 }
+                                if let Some(mut queued) =
+                                    root.pending_drop_uploads.remove(&old_host)
+                                {
+                                    root.pending_drop_uploads
+                                        .entry(new_host.clone())
+                                        .or_default()
+                                        .append(&mut queued);
+                                }
                                 if root.dock_at(&new_host).is_none()
                                     && let Some(di) = root.dock_at(&old_host)
                                 {
@@ -9978,8 +10048,7 @@ impl Root {
     ) {
         let Some(svc) = app::services(cx) else {
             if matches!(dest, Dest::Files(Placement::Dock)) {
-                self.dock_opening
-                    .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
             if let Dest::Pane { id, .. } = dest {
                 self.abort_auto_reconnect(id, cx);
@@ -10165,8 +10234,7 @@ impl Root {
             )
         {
             if matches!(dest, Dest::Files(Placement::Dock)) {
-                self.dock_opening
-                    .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
             match r {
                 Prepared::Stream(plan) => plan.release_password(),
@@ -10337,8 +10405,10 @@ impl Root {
                             self.note_opened_fingerprint(id, fingerprint);
                             self.close_replaced(&dest, Some(id), window, cx);
                         } else if matches!(dest, Dest::Files(Placement::Dock)) {
-                            self.dock_opening
-                                .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                            self.cancel_dock_opening(
+                                &files_toggle::HostKey::Bookmark(bookmark_id),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -10509,8 +10579,7 @@ impl Root {
             }
             Prepared::BookmarkNotFound(msg) => {
                 if matches!(dest, Dest::Files(Placement::Dock)) {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
                 }
                 if let Dest::ReplaceInPlace(old) = dest
                     && let Some(PaneState {
@@ -10526,8 +10595,7 @@ impl Root {
             }
             Prepared::Failed(msg) => {
                 if matches!(dest, Dest::Files(Placement::Dock)) {
-                    self.dock_opening
-                        .remove(&files_toggle::HostKey::Bookmark(bookmark_id));
+                    self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
                 }
                 if let Dest::Pane { id, .. } = dest {
                     self.abort_auto_reconnect(id, cx);

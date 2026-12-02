@@ -3364,6 +3364,7 @@ mod gpui_tests {
                 rows,
             }),
             post_input: None,
+            shell_kind: None,
         };
         let term = cx.update(|cx| {
             cx.new(|cx| {
