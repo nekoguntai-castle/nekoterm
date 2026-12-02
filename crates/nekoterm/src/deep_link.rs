@@ -402,46 +402,80 @@ impl Open {
     }
 }
 
-/// Strip trailing `/.` or `\.` components (such as Windows Explorer's `"%V."` on a drive root
-/// `C:\.`) without breaking root paths like `/` or `C:\`.
+fn is_bare_unc_server(prefix: &str) -> bool {
+    let Some(rest) = prefix
+        .strip_prefix(r"\\")
+        .or_else(|| prefix.strip_prefix("//"))
+    else {
+        return false;
+    };
+    if rest.starts_with(r"?\") || rest.starts_with("?/") {
+        return false;
+    }
+    rest.split(['\\', '/']).filter(|s| !s.is_empty()).count() < 2
+}
+
+fn is_verbatim_drive_prefix(prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    b.len() == 6
+        && (prefix.starts_with(r"\\?\") || prefix.starts_with("//?/"))
+        && b[4].is_ascii_alphabetic()
+        && b[5] == b':'
+}
+
+/// Strip trailing `/.` or `\.` components (such as Windows Explorer's `"%V\."` on a drive root
+/// `C:\\.` or `C:\.`) without breaking root paths like `/`, `C:\`, `\\?\C:\`, or bare `\\server\.`.
 pub fn normalize_dir_path(raw: &str) -> String {
-    let mut s = raw;
+    let mut s = raw.to_string();
     loop {
         if s == "/." {
             return "/".to_string();
         }
-        if s == "\\." {
-            return "\\".to_string();
+        if s == r"\." {
+            return r"\".to_string();
         }
-        if s.len() == 4 {
-            let b = s.as_bytes();
-            if b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'\\' | b'/')
-                && b[3] == b'.'
-            {
-                return s[..3].to_string();
-            }
+        let Some((prefix, sep)) = s
+            .strip_suffix("/.")
+            .map(|p| (p, '/'))
+            .or_else(|| s.strip_suffix(r"\.").map(|p| (p, '\\')))
+        else {
+            break;
+        };
+        if prefix.is_empty() {
+            break;
         }
-        if let Some(prefix) = s.strip_suffix("/.").or_else(|| s.strip_suffix("\\.")) {
-            if prefix.is_empty() {
+        if prefix.len() == 2 {
+            let b = prefix.as_bytes();
+            if b[0].is_ascii_alphabetic() && b[1] == b':' {
+                s = format!("{prefix}{sep}");
                 break;
             }
-            if prefix.len() == 3 {
-                let b = prefix.as_bytes();
-                if b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
-                    return prefix.to_string();
-                }
-            }
-            if prefix == "/" {
-                return "/".to_string();
-            }
-            s = prefix;
-            continue;
         }
-        break;
+        if is_verbatim_drive_prefix(prefix) {
+            s = format!("{prefix}{sep}");
+            break;
+        }
+        if prefix.len() == 3 {
+            let b = prefix.as_bytes();
+            if b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+                return prefix.to_string();
+            }
+        }
+        if prefix.len() == 7
+            && is_verbatim_drive_prefix(&prefix[..6])
+            && matches!(prefix.as_bytes()[6], b'\\' | b'/')
+        {
+            return prefix.to_string();
+        }
+        if prefix == "/" {
+            return "/".to_string();
+        }
+        if is_bare_unc_server(prefix) {
+            break;
+        }
+        s = prefix.to_string();
     }
-    s.to_string()
+    s
 }
 
 /// A local directory path from `--dir`: non-empty, bounded, no NUL or control characters,
@@ -811,8 +845,15 @@ mod tests {
         assert_eq!(check_dir_path("C:/.").as_deref(), Ok("C:/"));
         assert_eq!(check_dir_path(r"C:\\.").as_deref(), Ok(r"C:\"));
         assert_eq!(check_dir_path(r"C:\foo\.").as_deref(), Ok(r"C:\foo"));
+        assert_eq!(check_dir_path(r"C:\foo\").as_deref(), Ok(r"C:\foo\"));
         assert_eq!(check_dir_path(r"C:\foo\.\.").as_deref(), Ok(r"C:\foo"));
         assert_eq!(check_dir_path("C:/foo/.").as_deref(), Ok("C:/foo"));
+        assert_eq!(check_dir_path(r"\\?\C:\.").as_deref(), Ok(r"\\?\C:\"));
+        assert_eq!(check_dir_path(r"\\?\C:\\.").as_deref(), Ok(r"\\?\C:\"));
+        assert_eq!(
+            check_dir_path(r"\\?\C:\foo\.").as_deref(),
+            Ok(r"\\?\C:\foo")
+        );
         assert_eq!(check_dir_path("/").as_deref(), Ok("/"));
         assert_eq!(check_dir_path("/.").as_deref(), Ok("/"));
         assert_eq!(check_dir_path("//.").as_deref(), Ok("/"));
@@ -823,6 +864,15 @@ mod tests {
         assert_eq!(
             check_dir_path(r"\\server\share\.").as_deref(),
             Ok(r"\\server\share")
+        );
+        assert_eq!(
+            check_dir_path(r"\\server\.").as_deref(),
+            Ok(r"\\server\."),
+            "bare UNC server prefix must not be stripped to \\\\server"
+        );
+        assert_eq!(
+            check_dir_path(r"C:\Users\my folder\.").as_deref(),
+            Ok(r"C:\Users\my folder")
         );
         assert_eq!(
             check_dir_path(r"C:\Users\my folder").as_deref(),

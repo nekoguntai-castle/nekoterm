@@ -733,23 +733,29 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             }
         }
     }
-    let manifest_os = ManifestOs {
-        os_integration: manage_os,
-        owned_schemes,
-    };
+    let manifest_os = os_reg::resolve_manifest_os(
+        manage_os,
+        owned_schemes.clone(),
+        old.as_ref().map(|m| &m.os),
+    );
 
     // The manifest is the last file written.
     let total: usize = files.iter().map(|(_, d)| d.len()).sum();
-    let mut mf = format!("{MANIFEST_HEADER}\nversion={version}\narch={arch}\nregkey={regkey}\n");
-    for (rel, _) in &files {
-        mf.push_str(&format!("file={rel}\n"));
-    }
-    mf.push_str(&format!("file={MANIFEST}\n"));
-    for s in &recorded {
-        mf.push_str(&format!("shortcut={}\n", s.display()));
-    }
-    manifest_os.append_lines(&mut mf);
-    files.push((MANIFEST.into(), mf.into_bytes()));
+    let file_rels: Vec<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
+    let format_manifest = |os: &ManifestOs| {
+        let mut mf =
+            format!("{MANIFEST_HEADER}\nversion={version}\narch={arch}\nregkey={regkey}\n");
+        for rel in &file_rels {
+            mf.push_str(&format!("file={rel}\n"));
+        }
+        mf.push_str(&format!("file={MANIFEST}\n"));
+        for s in &recorded {
+            mf.push_str(&format!("shortcut={}\n", s.display()));
+        }
+        os.append_lines(&mut mf);
+        mf
+    };
+    files.push((MANIFEST.into(), format_manifest(&manifest_os).into_bytes()));
 
     log(&format!(
         "installing {version} ({arch}) into {} (upgrade: {})",
@@ -808,13 +814,33 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
                 warnings.push(format!("OS integration: {e}"));
             }
         }
+        let mut succeeded_schemes = Vec::new();
         for (scheme, specs) in &plan.direct_schemes {
             if manifest_os.owned_schemes.iter().any(|s| s == scheme) {
+                let mut scheme_ok = true;
                 for spec in specs {
                     if let Err(e) = sys::write_hkcu_strings(&spec.subkey, &spec.values) {
+                        scheme_ok = false;
                         warnings.push(format!("OS integration ({scheme}): {e}"));
                     }
                 }
+                if scheme_ok {
+                    succeeded_schemes.push((*scheme).to_string());
+                }
+            }
+        }
+        if succeeded_schemes != manifest_os.owned_schemes {
+            let reconciled = ManifestOs {
+                os_integration: manifest_os.os_integration,
+                owned_schemes: succeeded_schemes,
+            };
+            let manifest_path = dir.join(MANIFEST);
+            let tmp_path = with_ext(&manifest_path, ".nt-new");
+            let write_res = fs::write(&tmp_path, format_manifest(&reconciled).as_bytes())
+                .and_then(|()| rename_retry(&tmp_path, &manifest_path));
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                warnings.push(format!("OS integration manifest update: {e}"));
             }
         }
         sys::notify_assoc_changed();

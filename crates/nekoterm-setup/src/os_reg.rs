@@ -81,11 +81,11 @@ pub fn url_command(exe_path: &str) -> String {
 }
 
 pub fn explorer_bg_command(exe_path: &str) -> String {
-    format!("\"{exe_path}\" --dir \"%V.\"")
+    format!("\"{exe_path}\" --dir \"%V\\.\"")
 }
 
 pub fn explorer_dir_command(exe_path: &str) -> String {
-    format!("\"{exe_path}\" --dir \"%1.\"")
+    format!("\"{exe_path}\" --dir \"%1\\.\"")
 }
 
 pub fn prog_id_subkey(prog_id: &str) -> String {
@@ -225,11 +225,28 @@ pub fn should_claim_scheme(key_exists: bool, existing_command: Option<&str>) -> 
 }
 
 /// Whether uninstall should remove `Software\Classes\<scheme>` for an owned scheme.
-/// Leaves the key alone if the user later pointed it at another program or another NekoTerm copy.
+/// Only removes when a command exists and still points to `our_exe`; missing/empty commands or
+/// commands pointing elsewhere are left alone.
 pub fn should_remove_direct_scheme(existing_command: Option<&str>, our_exe: &str) -> bool {
-    match existing_command {
-        None => true,
-        Some(cmd) => command_matches_exe(cmd, our_exe),
+    existing_command.is_some_and(|cmd| command_matches_exe(cmd, our_exe))
+}
+
+/// Resolve the `ManifestOs` to record in `install-manifest.txt`.
+/// When OS integration is disabled for this run (`manage_os == false`, e.g. `/no-os-integration`
+/// or a redirected `/regkey`), any existing `old` ownership is preserved so a later uninstall
+/// still cleans up previously registered keys.
+pub fn resolve_manifest_os(
+    manage_os: bool,
+    claimed_schemes: Vec<String>,
+    old: Option<&ManifestOs>,
+) -> ManifestOs {
+    if manage_os {
+        ManifestOs {
+            os_integration: true,
+            owned_schemes: claimed_schemes,
+        }
+    } else {
+        old.cloned().unwrap_or_default()
     }
 }
 
@@ -357,7 +374,7 @@ mod tests {
         let bg_cmd = find(&format!(r"{EXPLORER_BG_KEY}\command"));
         assert_eq!(
             bg_cmd.values,
-            vec![("", format!("\"{exe}\" --dir \"%V.\""))]
+            vec![("", format!("\"{exe}\" --dir \"%V\\.\""))]
         );
 
         let dir = find(EXPLORER_DIR_KEY);
@@ -371,7 +388,7 @@ mod tests {
         let dir_cmd = find(&format!(r"{EXPLORER_DIR_KEY}\command"));
         assert_eq!(
             dir_cmd.values,
-            vec![("", format!("\"{exe}\" --dir \"%1.\""))]
+            vec![("", format!("\"{exe}\" --dir \"%1\\.\""))]
         );
 
         assert_eq!(plan.direct_schemes.len(), 4);
@@ -441,7 +458,14 @@ mod tests {
     #[test]
     fn uninstall_removes_only_direct_schemes_still_pointing_to_this_exe() {
         let exe = r"C:\Users\demo\AppData\Local\Programs\NekoTerm\nekoterm.exe";
-        let owned = vec!["ssh".into(), "telnet".into(), "rdp".into()];
+        assert!(!should_remove_direct_scheme(None, exe));
+        assert!(!should_remove_direct_scheme(Some(""), exe));
+        assert!(should_remove_direct_scheme(
+            Some(&format!("\"{exe}\" -- \"%1\"")),
+            exe
+        ));
+
+        let owned = vec!["ssh".into(), "telnet".into(), "rdp".into(), "vnc".into()];
         let cmds = vec![
             ("ssh".into(), Some(format!("\"{exe}\" -- \"%1\""))),
             (
@@ -452,6 +476,7 @@ mod tests {
                 "rdp".into(),
                 Some(r#""C:\OtherCopy\nekoterm.exe" -- "%1""#.into()),
             ),
+            ("vnc".into(), None),
         ];
         let del = owned_trees_to_delete(&owned, &cmds, exe);
         assert!(del.contains(&r"Software\Classes\NekoTerm.URL.ssh".into()));
@@ -462,5 +487,32 @@ mod tests {
         assert!(del.contains(&r"Software\Classes\ssh".into()));
         assert!(!del.contains(&r"Software\Classes\telnet".into()));
         assert!(!del.contains(&r"Software\Classes\rdp".into()));
+        assert!(!del.contains(&r"Software\Classes\vnc".into()));
+
+        // Preserves Software\Classes\ssh when its command is None.
+        let del_none = owned_trees_to_delete(&["ssh".into()], &[("ssh".into(), None)], exe);
+        assert!(!del_none.contains(&r"Software\Classes\ssh".into()));
+    }
+
+    #[test]
+    fn upgrade_with_no_os_integration_preserves_previous_manifest_ownership() {
+        let old = ManifestOs {
+            os_integration: true,
+            owned_schemes: vec!["ssh".into(), "rdp".into()],
+        };
+        let preserved = resolve_manifest_os(false, Vec::new(), Some(&old));
+        assert_eq!(preserved, old);
+
+        let fresh_disabled = resolve_manifest_os(false, Vec::new(), None);
+        assert_eq!(fresh_disabled, ManifestOs::default());
+
+        let upgraded = resolve_manifest_os(true, vec!["ssh".into()], Some(&old));
+        assert_eq!(
+            upgraded,
+            ManifestOs {
+                os_integration: true,
+                owned_schemes: vec!["ssh".into()],
+            }
+        );
     }
 }

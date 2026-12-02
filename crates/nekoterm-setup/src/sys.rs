@@ -24,7 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
@@ -597,7 +597,7 @@ pub fn hkcu_key_exists(subkey: &str) -> bool {
     }
 }
 
-/// Read a REG_SZ value under `HKCU\<subkey>`. Empty `value` reads `(Default)`.
+/// Read a REG_SZ or REG_EXPAND_SZ value under `HKCU\<subkey>`. Empty `value` reads `(Default)`.
 pub fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
     const ERROR_MORE_DATA: u32 = 234;
     let key_w = w(subkey);
@@ -610,7 +610,7 @@ pub fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
                 HKEY_CURRENT_USER,
                 key_w.as_ptr(),
                 val_ptr,
-                RRF_RT_REG_SZ,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                 null_mut(),
                 buf as *mut c_void,
                 size,

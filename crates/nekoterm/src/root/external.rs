@@ -171,6 +171,10 @@ impl ExternalQueue {
         self.asking = false;
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && !self.asking
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.waiting.len()
@@ -403,6 +407,9 @@ impl Root {
                 cx,
             );
             return;
+        }
+        if !matches!(o, Open::Dir(_)) {
+            self.only_dir_initial = false;
         }
         if !self.external.push(o) {
             self.toast(
@@ -745,6 +752,9 @@ impl Root {
             } else {
                 queue_dropped += 1;
             }
+        }
+        if queued > 0 {
+            self.only_dir_initial = false;
         }
         if queue_dropped > 0 {
             self.toast(

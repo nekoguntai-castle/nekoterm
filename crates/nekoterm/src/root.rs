@@ -797,8 +797,11 @@ pub struct Root {
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
-    /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
+    /// Requests from outside (links, `--bookmark`, `--connect`, `--dir`) waiting their turn.
     external: external::ExternalQueue,
+    /// True when cold startup consumed an `initial` list containing only `Open::Dir` while the
+    /// store had not opened yet (`StorePhase::Failed`); cleared once store becomes ready.
+    only_dir_initial: bool,
     phase: Phase,
     /// Tabs requested at start-up (command line); taken by `open_initial` once the store has opened or failed.
     initial: Option<Vec<Initial>>,
@@ -1392,6 +1395,7 @@ impl Root {
             broadcast_views_on: false,
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
+            only_dir_initial: false,
             phase: Phase::Opening,
             initial: None,
             settings,
@@ -1764,6 +1768,7 @@ impl Root {
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.open_initial(window, cx);
         self.pump_external(window, cx);
+        self.finish_deferred_only_dir_fallback(window, cx);
     }
 
     pub(crate) fn on_global_reloaded(
@@ -1863,6 +1868,7 @@ impl Root {
             && initial
                 .iter()
                 .all(|i| matches!(i, Initial::Open(crate::deep_link::Open::Dir(_))));
+        self.only_dir_initial = only_dirs && !self.services_ready();
         self.open_requests(initial, window, cx);
         // Only the very first startup window restores update-restart tabs / startup restore and
         // opens "What's new".
@@ -1921,6 +1927,42 @@ impl Root {
         services_ready: bool,
     ) -> bool {
         ws_empty && (!asked || (only_dirs && services_ready))
+    }
+
+    /// Whether `on_runtime_store_ready` should open a fallback default local tab after a deferred
+    /// cold-start `--dir` (held across `StorePhase::Failed`) failed once the store became ready.
+    fn should_finish_deferred_only_dir(
+        only_dir_initial: bool,
+        ws_empty: bool,
+        services_ready: bool,
+        external_idle: bool,
+    ) -> bool {
+        only_dir_initial && ws_empty && services_ready && external_idle
+    }
+
+    fn finish_deferred_only_dir_fallback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::should_finish_deferred_only_dir(
+            self.only_dir_initial,
+            self.ws.is_empty(),
+            self.services_ready(),
+            self.external.is_idle(),
+        ) {
+            self.only_dir_initial = false;
+            let prefetched = take_prefetched_shell();
+            let usable = prefetch_usable(&self.settings);
+            self.new_local_with(
+                None,
+                None,
+                Layers::default(),
+                None,
+                hand_over(prefetched, usable),
+                None,
+                window,
+                cx,
+            );
+        } else if self.services_ready() && self.external.is_idle() {
+            self.only_dir_initial = false;
+        }
     }
 
     /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
@@ -12749,6 +12791,83 @@ mod tests {
         assert!(!super::Root::should_open_default_after_initial(
             true, true, true, false
         ));
+    }
+
+    #[test]
+    fn deferred_only_dir_from_store_failure_recovers_to_default_tab_when_bad_dir_fails() {
+        use super::external::{DirTarget, ExternalQueue, resolve_dir_target};
+        use crate::deep_link::Open;
+
+        // Simulate cold start on StorePhase::Failed with `--dir <nonexistent>`.
+        let missing = std::env::temp_dir().join("nekoterm-missing-deferred-dir-test");
+        let _ = std::fs::remove_dir_all(&missing);
+        let mut queue = ExternalQueue::default();
+        assert!(queue.push(Open::Dir(missing.to_string_lossy().into_owned())));
+        // StorePhase::Failed: `services_ready == false`, so `only_dir_initial` is deferred.
+        let mut only_dir_initial = true;
+        let mut ws_empty = true;
+        assert!(!super::Root::should_open_default_after_initial(
+            ws_empty,
+            true,
+            only_dir_initial,
+            false
+        ));
+        assert!(queue.next(false).is_none());
+        assert!(!queue.is_idle());
+
+        // User switches to Temporary Profile -> Store becomes ready -> pump_external runs.
+        while let Some(o) = queue.next(true) {
+            if let Open::Dir(raw) = o
+                && let DirTarget::Open(_) = resolve_dir_target(&raw)
+            {
+                ws_empty = false;
+            }
+        }
+        assert!(ws_empty, "bad --dir opened no tab");
+        assert!(queue.is_idle());
+        assert!(super::Root::should_finish_deferred_only_dir(
+            only_dir_initial,
+            ws_empty,
+            true,
+            queue.is_idle()
+        ));
+        only_dir_initial = false;
+        assert!(!super::Root::should_finish_deferred_only_dir(
+            only_dir_initial,
+            ws_empty,
+            true,
+            queue.is_idle()
+        ));
+
+        // If the deferred `--dir` succeeded, no extra default tab is opened.
+        let existing = tempfile::tempdir().expect("tempdir");
+        assert!(queue.push(Open::Dir(existing.path().to_string_lossy().into_owned())));
+        ws_empty = true;
+        while let Some(Open::Dir(raw)) = queue.next(true) {
+            if let DirTarget::Open(_) = resolve_dir_target(&raw) {
+                ws_empty = false;
+            }
+        }
+        assert!(!ws_empty);
+        assert!(!super::Root::should_finish_deferred_only_dir(
+            true,
+            ws_empty,
+            true,
+            queue.is_idle()
+        ));
+
+        // If a pending URL dialog is active (`!queue.is_idle()`), do not inject a local tab behind it.
+        assert!(queue.push(Open::Url("ssh://host.example".into())));
+        assert!(queue.next(true).is_some());
+        assert!(!queue.is_idle());
+        assert!(!super::Root::should_finish_deferred_only_dir(
+            true,
+            true,
+            true,
+            queue.is_idle()
+        ));
+        queue.finish();
+        assert!(queue.is_idle());
     }
 
     #[test]
