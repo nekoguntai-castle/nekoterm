@@ -143,13 +143,13 @@ check "Cancel sent nothing" '[ ! -e "$OUT/m2a" ] && [ ! -e "$OUT/m2b" ]'
 palette "run quick command two lines" 1.2
 ORIG=$(dbq "SELECT text FROM quick_commands WHERE name = 'two lines'")
 dbx "UPDATE quick_commands SET text = 'touch $OUT/m2c' WHERE name = 'two lines'"
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot q06b-edited-while-asking-sends-nothing
 check "the command was edited while the question was open: nothing was sent, not the shown text and not the new one" '[ ! -e "$OUT/m2a" ] && [ ! -e "$OUT/m2b" ] && [ ! -e "$OUT/m2c" ]'
 check "and the edited text is not reviewed (the mark follows the content)" '[ "$(qc_reviewed "two lines")" = 0 ]'
 dbx "UPDATE quick_commands SET text = '$(printf %s "$ORIG" | sed "s/'/''/g")' WHERE name = 'two lines'"
 palette "run quick command two lines" 1.2
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot q07-two-lines-ran
 check "confirmed: both lines ran (pasted as one block, Enter at the end)" 'waitfile "$OUT/m2a" && waitfile "$OUT/m2b"'
 # A program that asks for a hidden answer after the question was shown: "Run" sends nothing.
@@ -158,7 +158,7 @@ $XI type 'sleep 7; read -s -p "hidden answer: " HID'; key Return 0.5
 palette "run quick command two lines" 1.2
 shot q07b-asks-while-the-shell-sleeps
 sleep 7.5
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot q07c-hidden-answer-refused
 sleep 1
 check "the program asked for a hidden answer meanwhile: nothing was sent" '[ ! -e "$OUT/m2a" ] && [ ! -e "$OUT/m2b" ]'
@@ -181,7 +181,7 @@ check "nothing was sent while the question is open ($(bclines) lines)" '[ "$(bcl
 key Escape 1.0
 check "Cancel sent nothing ($(bclines) lines)" '[ "$(bclines)" = 1 ]'
 palette "run quick command bc" 1.2
-key Tab 0.4; key Return 1.5
+key Return 1.5
 shot q10-broadcast-ran
 check "the answer sent it to all three panes, once each (files $(bcfiles), lines $(bclines))" '[ "$(bcfiles)" = 3 ] && [ "$(bclines)" = 4 ]'
 palette "stop broadcast typing" 0.8
@@ -197,7 +197,7 @@ palette "run quick command two lines" 1.2
 shot q11b-asks-on-the-ssh-pane
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 sleep 3
-key Tab 0.4; key Return 1.5         # "Run" for a session that ended while the question was open
+key Return 1.5                 # "Run" (the question starts on it) for a session that ended while the question was open
 shot q11c-ended-while-asking-refused
 key Return 2.0                      # reconnect: the password prompt comes
 shot q12-password-prompt

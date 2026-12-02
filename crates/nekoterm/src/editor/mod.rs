@@ -1348,6 +1348,7 @@ impl BookmarkEditor {
             message: "This bookmark has unsaved changes. Close the editor and lose them?".into(),
             confirm_label: "Discard".into(),
             danger: true,
+            starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,

@@ -306,6 +306,7 @@ mod tests {
                 message: "Proceed?".into(),
                 confirm_label: "Yes".into(),
                 danger,
+                starts_on_confirm: false,
                 unattended: false,
                 quiet_period: false,
                 alt: None,

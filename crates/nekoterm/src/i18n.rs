@@ -264,7 +264,7 @@ fn en(msg: Msg) -> &'static str {
         Msg::SecProfiles => "Profiles",
         Msg::LanguageTitle => "Language",
         Msg::LanguageHint => "Interface language. Automatic follows your system locale",
-        Msg::ConfirmOnClose => "Ask before closing a window with open sessions",
+        Msg::ConfirmOnClose => "Ask before closing tabs, panes or windows with running sessions",
         Msg::ShowTabNumbers => "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
         Msg::ShowTabActivity => "Show activity on background tabs",
         Msg::UpdatesSection => "Updates",
@@ -339,7 +339,9 @@ fn ja(msg: Msg) -> &'static str {
         Msg::SecProfiles => "プロファイル",
         Msg::LanguageTitle => "言語",
         Msg::LanguageHint => "表示言語を設定します（自動はシステムロケールに従います）",
-        Msg::ConfirmOnClose => "セッションが開いているウィンドウを閉じる前に確認する",
+        Msg::ConfirmOnClose => {
+            "実行中のセッションがあるタブ・ペイン・ウィンドウを閉じる前に確認する"
+        }
         Msg::ShowTabNumbers => "タブ番号を表示する（Ctrl+Alt+1〜9で切り替え）",
         Msg::ShowTabActivity => "バックグラウンドタブのアクティビティを表示する",
         Msg::UpdatesSection => "アップデート",

@@ -287,6 +287,11 @@ pub struct ConfirmSpec {
     pub message: String,
     pub confirm_label: String,
     pub danger: bool,
+    /// The dialog asks about something the user has just asked for (close a tab, reconnect, send
+    /// their own text): focus starts on the confirm button and Enter confirms, as on an everyday
+    /// dialog, while a dangerous one keeps its grace period (keys typed before it could be seen
+    /// are ignored) and its colour. False: a dangerous dialog starts on Cancel.
+    pub starts_on_confirm: bool,
     /// The dialog opened without a direct user action on it (a shortcut run, a reconnect of a
     /// changed bookmark): Tab does not move focus for the first [`crate::confirm::UNATTENDED_TAB_GRACE`],
     /// so a command being typed underneath cannot walk to the button.

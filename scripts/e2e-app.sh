@@ -318,8 +318,9 @@ shot 45b-import-tab-file-chosen-passphrase-field-shown
 check "the passphrase field appeared once the file was chosen (before any preview)" '[ "$(region_diff "$OUT/45a-import-tab-no-file-yet.png" "$OUT/45b-import-tab-file-chosen-passphrase-field-shown.png" 150 350 860 430)" -gt 300 ]'
 key Escape 1.0
 
-# --- close every tab (each live session asks for confirmation) and check the exit status
-for _ in 1 2 3; do key ctrl+shift+w 1.0; key Tab 0.3; key Return 0.8; done
+# --- close every tab and check the exit status. A live session asks and the question starts on
+# Close, so Enter closes it; an idle local shell closes at once and the Enter goes to the next tab.
+for _ in 1 2 3; do key ctrl+shift+w 1.0; key Return 0.8; done
 sleep 1.5
 if kill -0 $APP 2>/dev/null; then echo "FAIL: app still running after closing all tabs"; FAIL=1; stop_app; else wait $APP; check "app exited with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
@@ -332,6 +333,8 @@ check "the throwaway data dir was used (never the real one)" "[ -s '$DATA/nekote
 key ctrl+shift+p 0.8; $XI type "quit"; sleep 0.5
 shot 46-palette-quit-is-first
 key Escape 0.8
+# an idle shell quits without a question, so give it something running
+$XI type "sleep 600"; key Return 0.8
 key ctrl+q 1.0
 shot 46b-plain-ctrl-q-is-left-to-the-shell
 check "plain Ctrl+Q did not quit (it belongs to the shell)" alive
@@ -340,7 +343,7 @@ shot 47-quit-asks-while-a-shell-runs
 check "Ctrl+Shift+Q asked instead of quitting at once" alive
 key Escape 0.8
 check "cancelling the quit kept the app" alive
-key ctrl+shift+q 1.0; key Tab 0.3; key Return 2.5
+key ctrl+shift+q 1.0; key Return 2.5
 if kill -0 $APP 2>/dev/null; then echo "FAIL: Ctrl+Shift+Q then Enter did not quit"; FAIL=1; stop_app; else wait $APP; check "Ctrl+Shift+Q then Enter quit the app with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1
