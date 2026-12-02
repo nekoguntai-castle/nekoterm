@@ -3835,7 +3835,10 @@ mod tests {
         assert_eq!(k.problems().len(), 1, "{:?}", k.problems());
         assert_eq!(k.problems()[0].key, "new_tab");
         assert_eq!(k.lookup(&chord("ctrl-shift-t")), Some(Action::NewTab));
-        assert!(k.chords(&Action::ClosePane).is_empty(), "\"\" still unbinds");
+        assert!(
+            k.chords(&Action::ClosePane).is_empty(),
+            "\"\" still unbinds"
+        );
         assert_eq!(k.overrides(), o, "kept verbatim until the row is changed");
     }
 
