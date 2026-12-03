@@ -14,8 +14,9 @@
 //!   ordinary navigation supersedes the listing in flight (history and the listing generation are
 //!   the navigation function's own).
 //! * A path being typed in the browser is not interrupted; that change is not replayed.
-//! * A change seen while the browser of the same host is not connected yet is kept for when it
-//!   is (`Follow::Wait`); a change for another host, or with no browser, is dropped (`Idle`).
+//! * A browser that is not ready (no dock yet, no connected view, hidden, a dialog open) is waited
+//!   for: the look is not noted, so opening the dock later goes to the terminal's folder.
+//! * Reports from another host than the pane's own server (nested ssh) are ignored (`accept_host`).
 
 /// What the terminal reported at one look: which pane it was and its folder, as reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,16 +34,56 @@ impl<P> Seen<P> {
     }
 }
 
-/// What the docked remote browser is like right now.
+/// Facts about the docked remote browser of the active tab's host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Browser<'a> {
-    /// A browser is docked for the host of the active tab and shown.
-    pub same_host: bool,
+pub struct DockFacts<'a> {
+    /// A dock exists for the host (it may still be connecting).
+    pub has_dock: bool,
+    /// Its file browser view exists (it is made once the session is up).
+    pub has_view: bool,
     pub connected: bool,
+    /// The left panel shows the remote browser right now.
+    pub shown: bool,
+    /// One of its dialogs (permissions, compare, conflicts) is open.
+    pub dialog_open: bool,
     /// The user is typing a path in it.
     pub editing_path: bool,
     /// The folder it shows.
     pub cwd: Option<&'a str>,
+}
+
+/// What the docked remote browser is like right now, as far as following goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Browser<'a> {
+    /// No dock for this host yet.
+    NoDock,
+    /// A dock without a connected browser yet.
+    NotReady,
+    /// The panel does not show it.
+    Hidden,
+    /// A dialog of it is open.
+    Busy,
+    /// The user is typing a path.
+    Typing,
+    Ready {
+        cwd: Option<&'a str>,
+    },
+}
+
+pub fn browser_state<'a>(f: DockFacts<'a>) -> Browser<'a> {
+    if !f.has_dock {
+        Browser::NoDock
+    } else if !f.has_view || !f.connected {
+        Browser::NotReady
+    } else if !f.shown {
+        Browser::Hidden
+    } else if f.dialog_open {
+        Browser::Busy
+    } else if f.editing_path {
+        Browser::Typing
+    } else {
+        Browser::Ready { cwd: f.cwd }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,36 +96,54 @@ pub enum Follow {
     Wait,
 }
 
-/// Should the browser move? `on`: the switch. `last`: the last look that was noted (None before
-/// the first). `now`: the look now.
-pub fn decide<P: PartialEq>(
-    on: bool,
-    last: Option<&Seen<P>>,
-    now: &Seen<P>,
-    browser: Browser<'_>,
-) -> Follow {
-    if !on {
-        return Follow::Idle;
-    }
+/// Should the browser move? `last`: the last look that was noted (None before the first).
+/// `now`: the look now. The caller has already checked that the switch is on.
+pub fn decide<P: PartialEq>(last: Option<&Seen<P>>, now: &Seen<P>, browser: Browser<'_>) -> Follow {
     let Some(target) = now.valid() else {
         return Follow::Idle;
     };
     let changed = last.is_none_or(|l| l.pane != now.pane || l.valid().as_deref() != Some(&target));
-    if !changed || !browser.same_host || browser.editing_path {
+    if !changed {
         return Follow::Idle;
     }
-    if !browser.connected {
-        return Follow::Wait;
+    match browser {
+        Browser::NoDock | Browser::NotReady | Browser::Hidden | Browser::Busy => Follow::Wait,
+        Browser::Typing => Follow::Idle,
+        Browser::Ready { cwd } if cwd == Some(target.as_str()) => Follow::Idle,
+        Browser::Ready { .. } => Follow::Go(target),
     }
-    if browser.cwd == Some(target.as_str()) {
-        return Follow::Idle;
-    }
-    Follow::Go(target)
 }
 
 /// The folder for the one-shot "Go to terminal folder": the reported one if valid.
 pub fn one_shot<P>(now: &Seen<P>) -> Option<String> {
     now.valid()
+}
+
+/// Does a settings reload set the switch? Not while its own save is in flight, and not when the
+/// read started before that save landed (`written`: the read generation at the last landed save).
+pub fn reload_applies(read_gen: Option<u64>, written: Option<u64>, pending: u32) -> bool {
+    pending == 0
+        && match written {
+            None => true,
+            Some(w) => read_gen.unwrap_or(u64::MAX) > w,
+        }
+}
+
+/// Is a report from `reported` the pane's own server? The first host a pane reports is taken as
+/// its server (kept in `home`); later reports from another host (a nested `ssh` inside the
+/// session) are not. A report without a host is accepted. Limit: if the first report already
+/// comes from a nested session, that one counts as home.
+pub fn accept_host(home: &mut Option<String>, reported: Option<&str>) -> bool {
+    let Some(h) = reported else {
+        return true;
+    };
+    match home {
+        None => {
+            *home = Some(h.to_string());
+            true
+        }
+        Some(own) => own.eq_ignore_ascii_case(h),
+    }
 }
 
 /// Why "Go to terminal folder" is not available, in plain words.
@@ -103,25 +162,58 @@ mod tests {
     }
 
     fn ready<'a>(cwd: Option<&'a str>) -> Browser<'a> {
-        Browser {
-            same_host: true,
+        Browser::Ready { cwd }
+    }
+
+    fn facts<'a>() -> DockFacts<'a> {
+        DockFacts {
+            has_dock: true,
+            has_view: true,
             connected: true,
+            shown: true,
+            dialog_open: false,
             editing_path: false,
-            cwd,
+            cwd: Some("/home/u"),
         }
     }
 
     #[test]
-    fn off_never_moves() {
-        let n = seen(1, Some("/srv"));
-        assert_eq!(decide(false, None, &n, ready(Some("/"))), Follow::Idle);
+    fn browser_state_picks_the_first_reason_in_order() {
+        assert_eq!(browser_state(facts()), ready(Some("/home/u")));
+        let f = |g: fn(&mut DockFacts<'static>)| {
+            let mut x = facts();
+            g(&mut x);
+            browser_state(x)
+        };
+        assert_eq!(f(|x| x.has_dock = false), Browser::NoDock);
+        // A dock whose view is not made yet (the first connect) is waited for, not skipped.
+        assert_eq!(f(|x| x.has_view = false), Browser::NotReady);
+        assert_eq!(f(|x| x.connected = false), Browser::NotReady);
+        assert_eq!(f(|x| x.shown = false), Browser::Hidden);
+        assert_eq!(f(|x| x.dialog_open = true), Browser::Busy);
+        assert_eq!(f(|x| x.editing_path = true), Browser::Typing);
+        // Order: no dock beats everything, hidden beats a dialog.
+        assert_eq!(
+            f(|x| {
+                x.has_dock = false;
+                x.shown = false;
+            }),
+            Browser::NoDock
+        );
+        assert_eq!(
+            f(|x| {
+                x.shown = false;
+                x.dialog_open = true;
+            }),
+            Browser::Hidden
+        );
     }
 
     #[test]
     fn first_look_with_a_valid_folder_goes() {
         let n = seen(1, Some("/srv/app/"));
         assert_eq!(
-            decide(true, None, &n, ready(Some("/home/u"))),
+            decide(None, &n, ready(Some("/home/u"))),
             Follow::Go("/srv/app".into())
         );
     }
@@ -131,24 +223,18 @@ mod tests {
         let a = seen(1, Some("/srv"));
         let b = seen(1, Some("/srv/app"));
         assert_eq!(
-            decide(true, Some(&a), &b, ready(Some("/srv"))),
+            decide(Some(&a), &b, ready(Some("/srv"))),
             Follow::Go("/srv/app".into())
         );
         // The same folder again (every redraw): nothing, even if the user browsed elsewhere.
-        assert_eq!(
-            decide(true, Some(&b), &b, ready(Some("/etc"))),
-            Follow::Idle
-        );
+        assert_eq!(decide(Some(&b), &b, ready(Some("/etc"))), Follow::Idle);
     }
 
     #[test]
     fn a_trailing_slash_is_not_a_change() {
         let a = seen(1, Some("/srv/app"));
         let b = seen(1, Some("/srv/app/"));
-        assert_eq!(
-            decide(true, Some(&a), &b, ready(Some("/etc"))),
-            Follow::Idle
-        );
+        assert_eq!(decide(Some(&a), &b, ready(Some("/etc"))), Follow::Idle);
     }
 
     #[test]
@@ -156,7 +242,7 @@ mod tests {
         let a = seen(1, Some("/srv"));
         let b = seen(2, Some("/srv"));
         assert_eq!(
-            decide(true, Some(&a), &b, ready(Some("/etc"))),
+            decide(Some(&a), &b, ready(Some("/etc"))),
             Follow::Go("/srv".into())
         );
     }
@@ -165,10 +251,7 @@ mod tests {
     fn already_there_does_not_navigate() {
         let a = seen(1, Some("/srv"));
         let b = seen(1, Some("/srv/app"));
-        assert_eq!(
-            decide(true, Some(&a), &b, ready(Some("/srv/app"))),
-            Follow::Idle
-        );
+        assert_eq!(decide(Some(&a), &b, ready(Some("/srv/app"))), Follow::Idle);
     }
 
     #[test]
@@ -182,49 +265,37 @@ mod tests {
             "~/x",
         ] {
             let n = seen(1, Some(bad));
-            assert_eq!(decide(true, None, &n, ready(None)), Follow::Idle, "{bad:?}");
+            assert_eq!(decide(None, &n, ready(None)), Follow::Idle, "{bad:?}");
         }
         let long = format!("/{}", "a".repeat(10_000));
         assert_eq!(
-            decide(true, None, &seen(1, Some(&long)), ready(None)),
+            decide(None, &seen(1, Some(&long)), ready(None)),
             Follow::Idle
         );
-        assert_eq!(
-            decide(true, None, &seen(1, None), ready(None)),
-            Follow::Idle
-        );
+        assert_eq!(decide(None, &seen(1, None), ready(None)), Follow::Idle);
     }
 
     #[test]
-    fn another_host_or_no_browser_is_dropped() {
+    fn a_browser_that_is_not_ready_waits_and_is_not_recorded() {
         let n = seen(1, Some("/srv"));
-        let b = Browser {
-            same_host: false,
-            ..ready(None)
-        };
-        assert_eq!(decide(true, None, &n, b), Follow::Idle);
-    }
-
-    #[test]
-    fn a_browser_not_connected_yet_waits() {
-        let n = seen(1, Some("/srv"));
-        let b = Browser {
-            connected: false,
-            ..ready(None)
-        };
-        assert_eq!(decide(true, None, &n, b), Follow::Wait);
-        // Nothing valid to wait for: not a wait.
-        assert_eq!(decide(true, None, &seen(1, None), b), Follow::Idle);
+        for b in [
+            Browser::NoDock,
+            Browser::NotReady,
+            Browser::Hidden,
+            Browser::Busy,
+        ] {
+            assert_eq!(decide(None, &n, b), Follow::Wait, "{b:?}");
+            // Nothing valid to wait for: not a wait.
+            assert_eq!(decide(None, &seen(1, None), b), Follow::Idle, "{b:?}");
+            // Unchanged since the last look: nothing to wait for either.
+            assert_eq!(decide(Some(&n), &n, b), Follow::Idle, "{b:?}");
+        }
     }
 
     #[test]
     fn typing_a_path_is_not_interrupted() {
         let n = seen(1, Some("/srv"));
-        let b = Browser {
-            editing_path: true,
-            ..ready(None)
-        };
-        assert_eq!(decide(true, None, &n, b), Follow::Idle);
+        assert_eq!(decide(None, &n, Browser::Typing), Follow::Idle);
     }
 
     #[test]
@@ -237,5 +308,36 @@ mod tests {
     #[test]
     fn the_reason_is_plain_text() {
         assert!(!NOT_REPORTED.contains('\n'));
+    }
+
+    #[test]
+    fn a_reload_older_than_the_save_or_during_it_is_ignored() {
+        // First read, nothing written yet: applies, even at generation 0.
+        assert!(reload_applies(Some(0), None, 0));
+        assert!(reload_applies(None, None, 0));
+        // A save in flight.
+        assert!(!reload_applies(Some(9), Some(1), 1));
+        // A read that started before the save landed (arrives after its done callback).
+        assert!(!reload_applies(Some(5), Some(5), 0));
+        assert!(!reload_applies(Some(4), Some(5), 0));
+        // A newer read (an import) applies; an unknown generation counts as newest.
+        assert!(reload_applies(Some(6), Some(5), 0));
+        assert!(reload_applies(None, Some(5), 0));
+    }
+
+    #[test]
+    fn only_the_panes_own_server_is_followed() {
+        let mut home = None;
+        assert!(accept_host(&mut home, Some("a.example")));
+        assert_eq!(home.as_deref(), Some("a.example"));
+        assert!(accept_host(&mut home, Some("A.example")));
+        // A nested ssh to another machine.
+        assert!(!accept_host(&mut home, Some("b.example")));
+        assert_eq!(home.as_deref(), Some("a.example"));
+        // No host given: accepted, and it does not set the home.
+        let mut h2 = None;
+        assert!(accept_host(&mut h2, None));
+        assert_eq!(h2, None);
+        assert!(accept_host(&mut home, None));
     }
 }

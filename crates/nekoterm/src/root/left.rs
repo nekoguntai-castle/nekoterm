@@ -272,7 +272,11 @@ impl Root {
         }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
-        if self.follow_pending_writes == 0 {
+        if crate::files_follow::reload_applies(
+            read_gen,
+            self.follow_written_gen,
+            self.follow_pending_writes,
+        ) {
             let on = settings
                 .extra
                 .get(left_panel::keys::FOLLOW)
@@ -1553,23 +1557,67 @@ impl Root {
 
     // ------------------------------------------------------------ follow the terminal's folder
 
-    /// What the active tab's terminal reports now, when the active pane is an SSH session.
-    fn terminal_look(&self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
+    /// What the active tab's terminal reports now, when the active pane is an SSH session. A
+    /// report from another host than the pane's own server (a nested `ssh`) counts as no folder.
+    fn terminal_look(&mut self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
         let (id, ps) = self.ws.active_pane()?;
-        match &ps.view {
-            Pane::Ssh(v) => Some(crate::files_follow::Seen {
-                pane: id,
-                folder: v.read(cx).terminal_reported_cwd(cx),
-            }),
+        let dir = match &ps.view {
+            Pane::Ssh(v) => v.read(cx).terminal_reported_dir(cx),
+            _ => return None,
+        };
+        let folder = dir.and_then(|(host, path)| {
+            let mut home = self.follow_hosts.get(&id).cloned();
+            let ok = crate::files_follow::accept_host(&mut home, host.as_deref());
+            if let Some(h) = home {
+                self.follow_hosts.insert(id, h);
+            }
+            ok.then_some(path)
+        });
+        Some(crate::files_follow::Seen { pane: id, folder })
+    }
+
+    /// The facts about the docked remote browser of the active tab's host.
+    fn follow_browser_facts(
+        &self,
+        cx: &gpui::App,
+    ) -> (crate::files_follow::DockFacts<'static>, Option<String>) {
+        let host = self.active_host(cx).map(|a| a.0);
+        let dock = host.as_ref().and_then(|h| self.dock_at(h));
+        let view = dock.and_then(|i| match &self.docks[i].state.view {
+            Pane::Ssh(v) => v.read(cx).files_view(),
             _ => None,
-        }
+        });
+        let (connected, editing, dialog, cwd) = match &view {
+            Some(f) => {
+                let v = f.read(cx);
+                (
+                    v.is_connected(),
+                    v.is_editing_path(),
+                    !v.open_dialog_entities().is_empty(),
+                    v.cwd_str().map(str::to_string),
+                )
+            }
+            None => (false, false, false, None),
+        };
+        (
+            crate::files_follow::DockFacts {
+                has_dock: dock.is_some(),
+                has_view: view.is_some(),
+                connected,
+                shown: self.dock_shown_sides().1,
+                dialog_open: dialog,
+                editing_path: editing,
+                cwd: None,
+            },
+            cwd,
+        )
     }
 
     /// Move the docked remote browser to the terminal's folder when "Follow terminal folder" is on
     /// and `files_follow::decide` says so. Cheap and idempotent: it acts only on a change of the
     /// active pane or of its reported folder (called from `sync_focus` and when a dock connects).
     pub(super) fn follow_terminal_check(&mut self, cx: &mut Context<Self>) {
-        use crate::files_follow::{Browser, Follow};
+        use crate::files_follow::Follow;
         if !self.follow_terminal {
             self.follow_last = None;
             return;
@@ -1578,28 +1626,15 @@ impl Root {
             self.follow_last = None;
             return;
         };
-        let shown = self.shown_remote(cx);
-        let facts = shown.as_ref().map(|(_, f)| {
-            let v = f.read(cx);
-            (
-                v.is_connected(),
-                v.is_editing_path(),
-                v.cwd_str().map(str::to_string),
-            )
-        });
-        let (connected, editing_path, cwd) = facts.unwrap_or((false, false, None));
-        let browser = Browser {
-            same_host: shown.is_some(),
-            connected,
-            editing_path,
-            cwd: cwd.as_deref(),
-        };
-        match crate::files_follow::decide(true, self.follow_last.as_ref(), &now, browser) {
+        let (mut facts, cwd) = self.follow_browser_facts(cx);
+        facts.cwd = cwd.as_deref();
+        let browser = crate::files_follow::browser_state(facts);
+        match crate::files_follow::decide(self.follow_last.as_ref(), &now, browser) {
             Follow::Wait => {}
             Follow::Idle => self.follow_last = Some(now),
             Follow::Go(path) => {
                 self.follow_last = Some(now);
-                if let Some((_, f)) = shown {
+                if let Some((_, f)) = self.shown_remote(cx) {
                     f.update(cx, |v, cx| {
                         v.go(
                             nekoterm_core::ssh::sftp::RemotePath::new(path.into_bytes()),
@@ -1628,6 +1663,7 @@ impl Root {
             },
             |root: &mut Root, _, cx| {
                 root.follow_pending_writes = root.follow_pending_writes.saturating_sub(1);
+                root.follow_written_gen = Some(crate::window_hub::current_read_gen(cx));
                 cx.notify();
             },
         );
