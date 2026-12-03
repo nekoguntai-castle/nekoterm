@@ -422,6 +422,8 @@ pub enum Initial {
     Open(crate::deep_link::Open),
     /// A telnet or serial tab (`nekoterm telnet ...`, `nekoterm serial ...`).
     Stream(Box<StreamPlan>),
+    /// One window of the last session (`session-restore.json`) opened by the first window.
+    RestoredWindow(Box<crate::session_restore::SessionWindow>),
 }
 
 /// Why the store could not be opened.
@@ -1991,6 +1993,7 @@ impl Root {
             match i {
                 Initial::Stream(plan) => self.open_stream(*plan, window, cx),
                 Initial::Open(o) => self.enqueue_open(o, window, cx),
+                Initial::RestoredWindow(w) => self.restore_window_tabs(*w, window, cx),
                 Initial::Ssh(args) => {
                     let s = app::settings(cx);
                     match SshStart::from_args_with(&args, Some(&s)) {
