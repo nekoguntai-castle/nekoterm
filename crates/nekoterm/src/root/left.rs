@@ -22,6 +22,10 @@ use gpui::{ClickEvent, Div};
 /// A remote browser docked in the left panel.
 pub(super) struct Dock {
     pub id: PaneId,
+    /// The SSH terminal whose place this browser shows (`files_place`), with the file browser
+    /// entity it was shown in (a browser made again after a retarget starts without an owner);
+    /// None until it has shown one.
+    pub owner: Option<(PaneId, gpui::EntityId)>,
     pub host: files_toggle::HostKey,
     pub state: PaneState,
 }
@@ -340,7 +344,7 @@ impl Root {
                 .unwrap_or(false);
             if on != self.follow_terminal {
                 self.follow_terminal = on;
-                self.follow_last = None;
+                self.follow_seen.clear();
             }
         }
         self.ensure_local(window, cx);
@@ -732,7 +736,12 @@ impl Root {
             history_target: None,
             _sub: Some(sub),
         };
-        self.docks.push(Dock { id, host, state });
+        self.docks.push(Dock {
+            id,
+            owner: None,
+            host,
+            state,
+        });
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1724,6 +1733,90 @@ impl Root {
             < 2.0 * left_panel::metrics::MIN_LIST_W
     }
 
+    // ------------------------------------------------------------ each terminal's place
+
+    /// The docked Server view keeps a place per SSH terminal (`files_place`): when the active pane
+    /// is an SSH terminal that is not the one its host's browser shows the place of, save that
+    /// one's place and show this one's. Cheap and idempotent (called from `follow_terminal_check`,
+    /// so from `sync_focus` and when a dock connects). Only the tabs' active pane counts: the
+    /// keyboard in the dock does not change it, and a Files pane in a tab is not a terminal.
+    fn server_place_check(&mut self, cx: &mut Context<Self>) {
+        use crate::files_place::Switch;
+        let Some((pane, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let host = match &ps.view {
+            Pane::Ssh(v) if !v.read(cx).is_files() => v.read(cx).host_key(),
+            _ => return,
+        };
+        let Some(i) = self.dock_at(&host) else {
+            return;
+        };
+        let Some(f) = (match &self.docks[i].state.view {
+            Pane::Ssh(d) => d.read(cx).files_view(),
+            _ => None,
+        }) else {
+            return;
+        };
+        let view_id = f.entity_id();
+        let owner = self.docks[i]
+            .owner
+            .filter(|(_, e)| *e == view_id)
+            .map(|(p, _)| p);
+        if owner == Some(pane) {
+            return; // the usual case, without the look-ups below
+        }
+        let ready = {
+            let v = f.read(cx);
+            v.is_connected() && !v.is_editing_path() && v.open_dialog_entities().is_empty()
+        } && self.dock_shown_sides().1;
+        let owner_alive = owner.is_some_and(|o| self.ws.pane(o).is_some());
+        let has_record = self.places.has(pane, &host);
+        match crate::files_place::on_active(owner, pane, ready, owner_alive, has_record) {
+            Switch::Same | Switch::Wait => {}
+            Switch::Change { save_into, restore } => {
+                if let Some(old) = save_into
+                    && let Some(p) = f.read(cx).place(cx)
+                {
+                    self.places.save(old, host.clone(), p);
+                }
+                self.docks[i].owner = Some((pane, view_id));
+                let rec = if restore {
+                    self.places.get(pane, &host).cloned()
+                } else {
+                    None
+                };
+                f.update(cx, |v, cx| match rec {
+                    Some(p) => v.restore_place(p, cx),
+                    None => v.fresh_place(cx),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Drop what is kept per pane for panes that are gone (and places of a pane whose host is not
+    /// the one it was kept for).
+    fn prune_pane_records(&mut self, cx: &gpui::App) {
+        let live: Vec<(PaneId, files_toggle::HostKey)> = self
+            .ws
+            .panes()
+            .filter_map(|(id, p)| match &p.view {
+                Pane::Ssh(v) if !v.read(cx).is_files() => Some((id, v.read(cx).host_key())),
+                _ => None,
+            })
+            .collect();
+        self.places.retain_live(&live);
+        let alive = |id: &PaneId| live.iter().any(|(l, _)| l == id);
+        self.follow_seen.retain(|id, _| alive(id));
+        self.follow_hosts.retain(|id, _| alive(id));
+        for d in &mut self.docks {
+            if d.owner.is_some_and(|(o, _)| !alive(&o)) {
+                d.owner = None;
+            }
+        }
+    }
+
     // ------------------------------------------------------------ follow the terminal's folder
 
     /// What the active tab's terminal reports now, when the active pane is an SSH session. A
@@ -1787,22 +1880,25 @@ impl Root {
     /// active pane or of its reported folder (called from `sync_focus` and when a dock connects).
     pub(super) fn follow_terminal_check(&mut self, cx: &mut Context<Self>) {
         use crate::files_follow::Follow;
+        // First the terminal's own place, so following acts on the place of the terminal in front.
+        self.server_place_check(cx);
         if !self.follow_terminal {
-            self.follow_last = None;
+            self.follow_seen.clear();
             return;
         }
         let Some(now) = self.terminal_look(cx) else {
-            self.follow_last = None;
             return;
         };
         let (mut facts, cwd) = self.follow_browser_facts(cx);
         facts.cwd = cwd.as_deref();
         let browser = crate::files_follow::browser_state(facts);
-        match crate::files_follow::decide(self.follow_last.as_ref(), &now, browser) {
+        match crate::files_follow::decide(self.follow_seen.get(&now.pane), &now, browser) {
             Follow::Wait => {}
-            Follow::Idle => self.follow_last = Some(now),
+            Follow::Idle => {
+                self.follow_seen.insert(now.pane, now);
+            }
             Follow::Go(path) => {
-                self.follow_last = Some(now);
+                self.follow_seen.insert(now.pane, now);
                 if let Some((_, f)) = self.shown_remote(cx) {
                     f.update(cx, |v, cx| {
                         v.go(
@@ -1819,7 +1915,7 @@ impl Root {
     /// terminal's folder at once.
     pub(super) fn toggle_follow_terminal(&mut self, cx: &mut Context<Self>) {
         self.follow_terminal = !self.follow_terminal;
-        self.follow_last = None;
+        self.follow_seen.clear();
         let on = self.follow_terminal;
         self.follow_pending_writes = self.follow_pending_writes.saturating_add(1);
         app::with_store(
@@ -3649,6 +3745,7 @@ impl Root {
     /// (`left_panel::dock_fate`): at once, or after a question while transfers run. A private
     /// browser always goes with its private tab.
     pub(super) fn reap_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_pane_records(cx);
         let present: Vec<files_toggle::HostKey> = self
             .ws
             .panes()
