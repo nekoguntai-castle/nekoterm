@@ -1715,7 +1715,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.sidebar_width",
         Kind::Float {
-            min: 0.0,
+            min: 180.0,
             max: 100_000.0,
         },
         DefaultValue::Absent(&DefaultValue::Float(260.0)),
@@ -1796,7 +1796,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.right_width",
         Kind::Float {
-            min: 0.0,
+            min: 180.0,
             max: 100_000.0,
         },
         DefaultValue::Absent(&DefaultValue::Float(260.0)),

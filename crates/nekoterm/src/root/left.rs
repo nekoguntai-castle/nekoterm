@@ -319,8 +319,9 @@ impl Root {
             .extra
             .get(left_panel::keys::RIGHT_WIDTH)
             .and_then(|v| v.as_f64())
+            .and_then(left_panel::stored_side_width)
         {
-            self.right_width = w as f32;
+            self.right_width = w;
         }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
@@ -468,10 +469,12 @@ impl Root {
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
         if !sides.shows(qc) {
-            self.quick_drawer_prev_mode = sides.get(self.view_last.get(qc));
-        } else if !self.panel.sides.shows(qc) {
             self.quick_drawer_prev_mode =
-                self.panel.sides.get(sides.side_of(qc).unwrap_or_default());
+                left_panel::QuickBack::of(sides.get(self.view_last.get(qc)));
+        } else if !self.panel.sides.shows(qc) {
+            self.quick_drawer_prev_mode = left_panel::QuickBack::of(
+                self.panel.sides.get(sides.side_of(qc).unwrap_or_default()),
+            );
         }
         self.panel.sides = sides;
         self.panel_saved = sides;
