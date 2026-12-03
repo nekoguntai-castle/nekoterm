@@ -11,7 +11,6 @@ use crate::app::{
 };
 use crate::files::board;
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
-use crate::ssh_view::SshView;
 use crate::ui::broadcast::{self, Broadcast, Ended};
 use crate::ui::palette::Palette;
 use crate::ui::panes::{DetachedTab, Layout, PaneId};
@@ -1648,7 +1647,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
         })
         .ok()
         .flatten();
-    let Some(((detached, quick_saves, x11_asks), _)) = extracted else {
+    let Some(((detached, quick_saves, moved_asks), _)) = extracted else {
         return false;
     };
 
@@ -1669,7 +1668,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let payload = std::rc::Rc::new(std::cell::RefCell::new(Some((
         detached,
         quick_saves,
-        x11_asks,
+        moved_asks,
     ))));
     let payload_in = payload.clone();
     let opened = cx.open_window(
@@ -1681,11 +1680,11 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
             ..Default::default()
         },
         move |window, cx| {
-            let (d, qs, x11) = payload_in
+            let (d, qs, asks) = payload_in
                 .borrow_mut()
                 .take()
                 .expect("open_window runs builder once");
-            cx.new(|cx| Root::new_with_detached(window, cx, d, qs, x11, custom_titlebar))
+            cx.new(|cx| Root::new_with_detached(window, cx, d, qs, asks, custom_titlebar))
         },
     );
     match opened {
@@ -1697,11 +1696,11 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
         }
         Err(e) => {
             eprintln!("nekoterm: could not open a tear-off window: {e}");
-            if let Some((d, qs, x11)) = payload.borrow_mut().take() {
+            if let Some((d, qs, asks)) = payload.borrow_mut().take() {
                 let _ = src_handle.update(cx, |view, window, cx| {
                     if let Ok(root) = view.downcast::<Root>() {
                         root.update(cx, |r, cx| {
-                            r.adopt_detached_tab(d, qs, x11, None, window, cx)
+                            r.adopt_detached_tab(d, qs, asks, None, window, cx)
                         });
                     }
                 });
@@ -1810,11 +1809,12 @@ pub fn transfer_tab_to_window(
                 if !r.is_accepting_transfer() {
                     return false;
                 }
-                let Some((detached, quick_saves, x11_asks)) = payload_in.borrow_mut().take() else {
+                let Some((detached, quick_saves, moved_asks)) = payload_in.borrow_mut().take()
+                else {
                     return false;
                 };
                 let moved_tab_id =
-                    r.adopt_detached_tab(detached, quick_saves, x11_asks, slot, window, cx);
+                    r.adopt_detached_tab(detached, quick_saves, moved_asks, slot, window, cx);
                 if let Some((target_pane, dir)) = dock {
                     r.dock_tab_onto_public(moved_tab_id, target_pane, dir, window, cx);
                 }
@@ -1824,11 +1824,11 @@ pub fn transfer_tab_to_window(
         })
         .unwrap_or(false);
     if !adopted {
-        if let Some((d, qs, x11)) = payload.borrow_mut().take() {
+        if let Some((d, qs, asks)) = payload.borrow_mut().take() {
             let _ = src_handle.update(cx, |view, window, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
                     root.update(cx, |r, cx| {
-                        r.adopt_detached_tab(d, qs, x11, None, window, cx);
+                        r.adopt_detached_tab(d, qs, asks, None, window, cx);
                     });
                 }
             });
@@ -2207,7 +2207,7 @@ pub fn run_quick_in_panes(
 pub type DetachedPayload = (
     DetachedTab<crate::root::PaneState>,
     Vec<(PaneId, crate::quick_save::TakenEntry)>,
-    Vec<(crate::x11::AskRequest, WeakEntity<SshView>)>,
+    crate::root::MovedAsks,
 );
 
 // ---------------------------------------------------------------- watch-folder auto-sync
