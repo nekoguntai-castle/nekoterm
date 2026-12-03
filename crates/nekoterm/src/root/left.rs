@@ -1,6 +1,7 @@
-//! The left panel's window side: the icon rail and the views it picks, the docked Files view (a remote
-//! browser for the host of the active SSH tab and a local browser for this computer), and the
-//! keyboard rules around them. The decisions are plain data in `left_panel.rs`.
+//! The left panel's window side: the icon rail and the views it picks, the files area (the
+//! Server view, a remote browser for the host of the active SSH tab, and the This computer view,
+//! a local browser; shown alone or together), and the keyboard rules around them. The decisions
+//! are plain data in `left_panel.rs`.
 //!
 //! The remote browser is the Files pane's own view: a Files-mode `SshView` made through the
 //! ordinary connect flow (`Placement::Dock`), so trust questions, the unlock queue, passwords,
@@ -12,7 +13,7 @@ use super::*;
 use crate::files::local::{LocalEvent, LocalView};
 use crate::files::{BarAction, BarState};
 use crate::left_panel::{
-    self, Arrange, FilesKey, FilesSide, PanelMode, PanelState, Part, Remote, Slot, View, Which,
+    self, Arrange, FilesKey, PanelMode, PanelState, Part, Remote, Slot, View, Which,
 };
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::widgets::SegPick;
@@ -146,9 +147,14 @@ impl Root {
         }
     }
 
-    /// Is the docked Files view on screen?
+    /// Is the files area (the Server view, This computer, or both) on screen?
     pub(super) fn dock_visible(&self) -> bool {
         self.sidebar_visible && self.panel.mode.shows_files()
+    }
+
+    /// Is the Server view (the docked remote browser) on screen?
+    pub(super) fn server_visible(&self) -> bool {
+        self.sidebar_visible && self.panel.mode.shows_server()
     }
 
     /// Is the dedicated Quick Commands drawer currently shown in the left panel?
@@ -202,8 +208,8 @@ impl Root {
             )
         } else {
             (
-                self.panel.side.shows_local(),
-                self.panel.side.shows_remote(),
+                self.panel.mode.shows_local_files(),
+                self.panel.mode.shows_server(),
             )
         }
     }
@@ -267,11 +273,11 @@ impl Root {
         // started before the panel's last write landed is older than the panel's own state and
         // is dropped (it put an old Show mode back); a newer one (an import) applies.
         let stored = PanelState::from_settings(s, f);
-        let current =
-            self.panel_loaded
-                .then_some((self.panel, self.panel_saved_mode, self.panel_saved_side));
+        let current = self
+            .panel_loaded
+            .then_some((self.panel, self.panel_saved_mode));
         let read = read_gen.unwrap_or(u64::MAX);
-        if let Some((state, saved_mode, saved_side)) = left_panel::on_reload(
+        if let Some((state, saved_mode)) = left_panel::on_reload(
             current,
             stored,
             read,
@@ -280,8 +286,13 @@ impl Root {
         ) {
             self.panel = state;
             self.panel_saved_mode = saved_mode;
-            self.panel_saved_side = saved_side;
             self.panel_loaded = true;
+            // A layout of the old Remote / Local / Both switch was just moved to the two browser
+            // views: write it back now, which removes the old key, so the next start does not
+            // move a later choice again.
+            if PanelState::needs_migration_write(|k| settings.extra.contains_key(k)) {
+                self.save_panel(cx);
+            }
         }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
@@ -303,15 +314,14 @@ impl Root {
         self.ensure_local(window, cx);
     }
 
-    /// Write the panel state. The view mode and Files side are the ones the user chose
-    /// (`panel_saved_mode`, `panel_saved_side`): transient reveals never become the saved choice.
-    /// One atomic transaction for all keys; while writes are in flight, reloads cannot overwrite
+    /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`):
+    /// transient reveals never become the saved choice. One atomic transaction for all keys
+    /// (the retired ones are removed in it); while writes are in flight, reloads cannot overwrite
     /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
     /// than it (see `load_panel`).
     fn save_panel(&mut self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.mode = self.panel_saved_mode;
-        kept.side = self.panel_saved_side;
         let values = kept.to_settings();
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
@@ -320,6 +330,9 @@ impl Root {
                 let _ = s.store().update_settings(|st| {
                     for (k, v) in values {
                         st.extra.insert(k.to_string(), v);
+                    }
+                    for k in left_panel::keys_retired() {
+                        st.extra.remove(k);
                     }
                 });
             },
@@ -331,8 +344,7 @@ impl Root {
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local.is_some() || !(self.panel.mode.shows_files() && self.panel.side.shows_local())
-        {
+        if self.local.is_some() || !self.panel.mode.shows_local_files() {
             return;
         }
         let view = cx.new(LocalView::new);
@@ -434,16 +446,16 @@ impl Root {
         if !mode.shows_quick_commands() && self.quick_drawer_opened_sidebar {
             self.quick_drawer_opened_sidebar = false;
             self.set_sidebar_visible(true, window, cx);
-        } else if !mode.shows_files() && self.files_reveal_opened_sidebar {
+        } else if !mode.shows_server() && self.files_reveal_opened_sidebar {
             self.files_reveal_opened_sidebar = false;
             self.set_sidebar_visible(true, window, cx);
         } else if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
         }
         self.ensure_local(window, cx);
-        // Choosing Files for an SSH tab is a request for its files: connect now (the one place
+        // Choosing Server for an SSH tab is a request for its files: connect now (the one place
         // that opens a connection by itself; following tab switches never does).
-        if mode.shows_files() && self.panel.side.shows_remote() {
+        if mode.shows_server() {
             self.open_dock_for_active(window, cx);
         }
         if mode.shows_quick_commands() {
@@ -458,38 +470,11 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn set_files_side(
-        &mut self,
-        side: FilesSide,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_files_side_inner(side, true, window, cx);
-    }
-
-    fn set_files_side_inner(
-        &mut self,
-        side: FilesSide,
-        save: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let was_in_dock = self.dock_has_focus(window, cx);
-        let changed = self.panel_saved_side != side;
-        self.panel.side = side;
-        self.panel_saved_side = side;
-        if save && changed {
-            self.save_panel(cx);
-        }
-        self.ensure_local(window, cx);
-        if side.shows_remote() {
-            self.open_dock_for_active(window, cx);
-        }
-        if was_in_dock && !self.dock_has_focus(window, cx) {
-            self.intent = Some(Intent::ActivePane);
-        }
-        self.sync_focus(window, cx);
-        cx.notify();
+    /// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
+    /// Server view's place (as the old switch's Local did).
+    fn show_local_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.panel.mode.replacing(View::Files, View::LocalFiles);
+        self.set_panel_mode(mode, window, cx);
     }
 
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
@@ -502,8 +487,10 @@ impl Root {
         }
         if !self.panel.mode.shows_bookmarks() {
             // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
-            self.panel.mode = if self.panel.mode.shows_files() {
+            self.panel.mode = if self.panel.mode.shows_server() {
                 PanelMode::pair(View::Bookmarks, View::Files)
+            } else if self.panel.mode.shows_local_files() {
+                PanelMode::pair(View::Bookmarks, View::LocalFiles)
             } else if self.panel.mode.shows_recent() {
                 PanelMode::pair(View::Bookmarks, View::Recent)
             } else {
@@ -1315,8 +1302,8 @@ impl Root {
 
     // ------------------------------------------------------------ keyboard
 
-    /// Put the keyboard in the docked Files view: the remote browser when it is shown, else the
-    /// local one.
+    /// Put the keyboard in the files area: the remote browser when the Server view is shown and
+    /// has one, else the local one when This computer is shown.
     pub(super) fn focus_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dock_visible() {
             return;
@@ -1326,7 +1313,7 @@ impl Root {
             active.as_ref(),
             self.docks.iter().map(|d| &d.host),
         ) {
-            Remote::Shown(i) if self.panel.side.shows_remote() => match &self.docks[i].state.view {
+            Remote::Shown(i) if self.panel.mode.shows_server() => match &self.docks[i].state.view {
                 Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
                 _ => None,
             },
@@ -1335,15 +1322,15 @@ impl Root {
         let local = self
             .local
             .as_ref()
-            .filter(|_| self.panel.side.shows_local())
+            .filter(|_| self.panel.mode.shows_local_files())
             .map(|(l, _)| l.focus_handle(cx));
         // In a panel too short for everything, the side that takes the keyboard is the one shown
         // (the files rather than the bookmarks, this browser rather than the other).
         self.prefer_bookmarks = false;
-        let target = match (remote, local) {
-            (Some(h), _) => Some((h, Which::Remote)),
-            (None, Some(h)) => Some((h, Which::Local)),
-            _ => None,
+        let target = match left_panel::dock_focus_target(remote.is_some(), local.is_some()) {
+            Some(Which::Remote) => remote.map(|h| (h, Which::Remote)),
+            Some(Which::Local) => local.map(|h| (h, Which::Local)),
+            None => None,
         };
         if let Some((h, side)) = target {
             self.files_active = side;
@@ -1371,18 +1358,16 @@ impl Root {
     ) -> bool {
         let active_is_ssh = self.active_host(cx).is_some();
         let in_dock = self.dock_has_focus(window, cx);
-        match left_panel::files_key(in_dock, pane_for_host, self.dock_visible(), active_is_ssh) {
+        // Only the Server view counts as "the dock" here: with This computer alone the key opens
+        // the host's Files pane as before (it is about the host's files).
+        match left_panel::files_key(in_dock, pane_for_host, self.server_visible(), active_is_ssh) {
             FilesKey::Pane => false,
             FilesKey::LeaveDock => {
                 self.leave_dock(window, cx);
                 true
             }
             FilesKey::FocusDock => {
-                // With Browse set to Local the key only moves the keyboard to the local browser: it
-                // never opens a connection by itself.
-                if self.panel.side.shows_remote() {
-                    self.open_dock_for_active(window, cx);
-                }
+                self.open_dock_for_active(window, cx);
                 self.focus_dock(window, cx);
                 true
             }
@@ -1393,11 +1378,15 @@ impl Root {
 
     /// The browser the toolbar acts on: the only one shown, else the one used last.
     fn acting_side(&self) -> Which {
-        match self.panel.side {
-            FilesSide::Local => Which::Local,
-            FilesSide::Remote => Which::Remote,
-            FilesSide::Both => self.files_active,
-        }
+        left_panel::acting_side(self.panel.mode, self.files_active)
+    }
+
+    /// Are both browsers (Server and This computer) shown together?
+    fn both_browsers(&self) -> bool {
+        matches!(
+            self.panel.mode.browsers(),
+            Some(left_panel::Browsers::Both { .. })
+        )
     }
 
     /// The docked remote browser shown for the active tab, if there is one.
@@ -1546,7 +1535,7 @@ impl Root {
         }
         // When only the remote browser is shown, Compare opens the local folder picker rather
         // than silently pairing with a hidden local browser.
-        if !self.panel.side.shows_local() {
+        if !self.panel.mode.shows_local_files() {
             return (true, "Compare & sync remote folder with a local folder...");
         }
         let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
@@ -1567,7 +1556,7 @@ impl Root {
         if !remote.read(cx).can_compare() {
             return;
         }
-        if !self.panel.side.shows_local() {
+        if !self.panel.mode.shows_local_files() {
             remote.update(cx, |v, cx| v.open_compare_picker(cx));
             cx.notify();
             return;
@@ -1761,15 +1750,16 @@ impl Root {
         }
     }
 
-    /// Browse = Both: side by side or stacked (the "..." menu and the palette). In a panel too
+    /// Server and This computer together: side by side or stacked (the "..." menu and the
+    /// palette). Without the two shown, they are shown in the arrangement already chosen
+    /// (`left_panel::mode_for_arrange`), not flipped: the user asked to see both. In a panel too
     /// narrow for two lists the choice is kept and the user is told why it does not show yet.
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panel.arrange = self.panel.arrange.toggled();
-        if !self.panel.mode.shows_files() {
-            self.set_panel_mode_inner(PanelMode::FILES, false, window, cx);
-        }
-        if self.panel.side != FilesSide::Both {
-            self.set_files_side_inner(FilesSide::Both, false, window, cx);
+        if self.both_browsers() {
+            self.panel.arrange = self.panel.arrange.toggled();
+        } else {
+            let mode = left_panel::mode_for_arrange(self.panel.mode);
+            self.set_panel_mode_inner(mode, false, window, cx);
         }
         self.save_panel(cx);
         if self.panel.arrange == Arrange::SideBySide && self.too_narrow_for_two() {
@@ -1819,7 +1809,7 @@ impl Root {
     }
 
     /// The one toolbar of the Files view. It acts on one side: that side's colour as its left
-    /// edge and its name as a label ("Local" or "Remote: server"), so which one is plain.
+    /// edge and its name as a label ("This computer" or "Server: name"), so which one is plain.
     fn files_toolbar(
         &mut self,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
@@ -1830,7 +1820,11 @@ impl Root {
         let side = self.acting_side();
         let s = self.bar_state_with(shown_remote, cx);
         let (colour, label, label_tooltip) = match side {
-            Which::Local => (p.side_local, "Local".to_string(), "Local".to_string()),
+            Which::Local => (
+                p.side_local,
+                "This computer".to_string(),
+                "This computer".to_string(),
+            ),
             Which::Remote => {
                 let host = self.active_host(cx);
                 let (name, private) = host.as_ref().map_or_else(
@@ -1838,7 +1832,7 @@ impl Root {
                     |a| (a.1.clone(), host_is_private(&a.0)),
                 );
                 let mark = if private { " (private)" } else { "" };
-                let label = format!("Remote: {name}{mark}");
+                let label = format!("Server: {name}{mark}");
                 let shared = host
                     .as_ref()
                     .and_then(|(k, _)| self.dock_at(k))
@@ -2107,13 +2101,13 @@ impl Root {
                 "Ctrl+L"
             },
         ));
-        if self.panel.side == FilesSide::Both {
+        if self.both_browsers() {
             let item = match self.panel.arrange {
-                Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack local above remote"),
+                Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack the two lists"),
                 Arrange::Stacked if self.too_narrow_for_two() => {
                     MenuItem::new("bar-arrange", "Side by side (widen the panel first)").disabled()
                 }
-                Arrange::Stacked => MenuItem::new("bar-arrange", "Local and remote side by side"),
+                Arrange::Stacked => MenuItem::new("bar-arrange", "The two lists side by side"),
             };
             items.push(item.separator());
         }
@@ -2480,7 +2474,8 @@ impl Root {
     /// does.
     fn rail_tip(&self, v: View, shown: bool, attention: bool, running: usize) -> String {
         let name = match v {
-            View::Files => crate::discover::action_tip(&self.keymap, "Files", &Action::OpenFiles),
+            View::Files => crate::discover::action_tip(&self.keymap, v.label(), &Action::OpenFiles),
+            View::LocalFiles => v.label().to_string(),
             View::Transfers => {
                 crate::discover::action_tip(&self.keymap, "Transfers", &Action::ToggleTransfers)
             }
@@ -2506,8 +2501,13 @@ impl Root {
         } else {
             ""
         };
+        let pair_note = if v.is_browser() {
+            " Server and This computer shown together share one toolbar: drag files between them."
+        } else {
+            ""
+        };
         format!(
-            "{name}{state}.{running_note} Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{note}"
+            "{name}{state}.{running_note} Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{pair_note}{note}"
         )
     }
 
@@ -2518,7 +2518,7 @@ impl Root {
         use crate::ui::icons;
         let p = self.palette;
         let state = self.rail_state();
-        let displayed = if self.dock_visible() && self.panel.side.shows_remote() {
+        let displayed = if self.server_visible() {
             self.active_host(cx).map(|a| a.0)
         } else {
             None
@@ -2551,6 +2551,7 @@ impl Root {
             let segs = match v {
                 View::Bookmarks => icons::BOOKMARK,
                 View::Files => icons::FILES,
+                View::LocalFiles => icons::LOCAL_COMPUTER,
                 View::Recent => icons::RECENT,
                 View::Transfers => icons::TRANSFERS,
                 View::QuickCommands => icons::QUICK_CMD,
@@ -2851,9 +2852,14 @@ impl Root {
                 },
             )
         });
+        let files_name = match mode.browsers() {
+            Some(left_panel::Browsers::Local) => View::LocalFiles.label(),
+            Some(left_panel::Browsers::Remote) => View::Files.label(),
+            _ => "Files",
+        };
         let files_child: Option<gpui::AnyElement> = match plan.files {
             Part::Hidden => None,
-            Part::Bar => Some(self.collapsed_bar("left-files-bar", "Files", cx, |r| {
+            Part::Bar => Some(self.collapsed_bar("left-files-bar", files_name, cx, |r| {
                 r.prefer_bookmarks = false
             })),
             Part::Shown(_) => {
@@ -2907,7 +2913,8 @@ impl Root {
         el.child(inner).into_any_element()
     }
 
-    /// The Files view: the Browse switch, the one toolbar, and the browsers as the plan says.
+    /// The files area: the one toolbar, the note when side by side does not fit, and the
+    /// browsers of the shown views (Server, This computer) as the plan says.
     fn files_view(
         &mut self,
         plan: &left_panel::DockPlan,
@@ -2915,61 +2922,35 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
-        let side = self.panel.side;
+        let both = self.both_browsers();
         let me = cx.entity();
-        let pick = |s: FilesSide| -> SegPick {
-            let this = me.clone();
-            Rc::new(move |_e, window, cx| this.update(cx, |r, cx| r.set_files_side(s, window, cx)))
-        };
-        let items = vec![
-            (
-                FilesSide::Local.label().into(),
-                side == FilesSide::Local,
-                pick(FilesSide::Local),
-            ),
-            (
-                FilesSide::Remote.label().into(),
-                side == FilesSide::Remote,
-                pick(FilesSide::Remote),
-            ),
-            (
-                FilesSide::Both.label().into(),
-                side == FilesSide::Both,
-                pick(FilesSide::Both),
-            ),
-        ];
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(6.0))
-            .h(px(left_panel::metrics::BROWSE_BAR))
-            .flex_none()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("Browse"),
-            )
-            .child(crate::ui::widgets::segment_bar("files-side", &p, items));
-        if plan.side_by_side_refused {
+        // Side by side chosen but the panel is too narrow: one line says why they are stacked
+        // (its height is in the plan, `metrics::NOTE_BAR`).
+        let note = plan.side_by_side_refused.then(|| {
             let (note, tip) = left_panel::notes::STACKED;
-            bar = bar.child(
-                crate::ui::ellipsis::fitted("files-sbs-refused", note, tip, p)
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim)),
-            );
-        }
+            div()
+                .debug_selector(|| "files-sbs-refused-line".to_string())
+                .h(px(left_panel::metrics::NOTE_BAR))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(6.0))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(hsla(p.border))
+                .child(
+                    crate::ui::ellipsis::fitted("files-sbs-refused", note, tip, p)
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim)),
+                )
+        });
         let toolbar = self.files_toolbar(shown_remote, cx);
 
         // Mark the side the toolbar acts on, and tell the remote browser it is docked.
         let acting = self.acting_side();
         if let Some((l, _)) = &self.local {
-            let on = side == FilesSide::Both && acting == Which::Local;
+            let on = both && acting == Which::Local;
             l.update(cx, |v, _| v.set_marked(on));
         }
         if let Some((i, f)) = shown_remote {
@@ -2979,7 +2960,7 @@ impl Root {
             if host_is_private(&host) {
                 name.push_str(" (private)");
             }
-            let on = side == FilesSide::Both && acting == Which::Remote;
+            let on = both && acting == Which::Remote;
             // The × on its path line closes it whichever side the toolbar acts on.
             let this = me.clone();
             let close: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
@@ -3013,10 +2994,14 @@ impl Root {
                     this.update(cx, |r, cx| r.set_files_active(w, window, cx))
                 })
             };
-            let items = vec![
-                ("Local".into(), shown_local, sw(Which::Local)),
-                ("Remote".into(), !shown_local, sw(Which::Remote)),
-            ];
+            // In the order of the two views, as the lists are when both fit.
+            let local_item = ("This computer".into(), shown_local, sw(Which::Local));
+            let server_item = ("Server".into(), !shown_local, sw(Which::Remote));
+            let items = if plan.local_first {
+                vec![local_item, server_item]
+            } else {
+                vec![server_item, local_item]
+            };
             area = area.child(
                 div()
                     .debug_selector(|| "files-short-switch".to_string())
@@ -3040,13 +3025,20 @@ impl Root {
             );
         }
         let both_shown = plan.local.is_shown() && plan.remote.is_shown();
-        if let Part::Shown(a) = plan.local {
-            let el = self.side_el(Which::Local, cx);
+        // The two browsers in the order of their views: the first one has a fixed size (the
+        // split is its share), the second takes the rest.
+        let (first, first_part, second, second_part) = if plan.local_first {
+            (Which::Local, plan.local, Which::Remote, plan.remote)
+        } else {
+            (Which::Remote, plan.remote, Which::Local, plan.local)
+        };
+        if let Part::Shown(a) = first_part {
+            let el = self.side_el(first, cx);
             let half = div().overflow_hidden().child(el);
             area = area.child(match (both_shown, plan.side_by_side) {
                 (true, true) => half.w(px(a)).h_full().flex_none(),
                 (true, false) => half.h(px(a)).w_full().flex_none(),
-                _ => half.flex_1().min_h(px(0.0)),
+                _ => half.flex_1().min_h(px(0.0)).min_w(px(0.0)),
             });
         }
         if both_shown {
@@ -3100,8 +3092,8 @@ impl Root {
                 },
             ));
         }
-        if plan.remote.is_shown() {
-            let el = self.side_el(Which::Remote, cx);
+        if second_part.is_shown() {
+            let el = self.side_el(second, cx);
             area = area.child(
                 div()
                     .flex_1()
@@ -3115,8 +3107,8 @@ impl Root {
             .size_full()
             .flex()
             .flex_col()
-            .child(bar)
             .child(toolbar)
+            .children(note)
             .child(area)
             .into_any_element()
     }
@@ -3131,7 +3123,7 @@ impl Root {
     fn remote_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let active = self.active_host(cx);
-        let marked = self.panel.side == FilesSide::Both && self.acting_side() == Which::Remote;
+        let marked = self.both_browsers() && self.acting_side() == Which::Remote;
         // No browser to show: the side's own line (its colour and name) and one short note.
         let frame = |label: String| {
             let head = div()
@@ -3189,15 +3181,15 @@ impl Root {
                     |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
                 ));
                 // Offered only where the local side is not on screen already.
-                if !self.panel.side.shows_local() {
+                if !self.panel.mode.shows_local_files() {
                     b = b.child(self.note_button(
                         "files-show-local",
                         "Show local files",
                         cx,
-                        |this, window, cx| this.set_files_side(FilesSide::Local, window, cx),
+                        |this, window, cx| this.show_local_instead(window, cx),
                     ));
                 }
-                frame("Remote".into())
+                frame("Server".into())
                     .child(note(
                         "The active tab is not an SSH session: no server to browse.".into(),
                     ))
