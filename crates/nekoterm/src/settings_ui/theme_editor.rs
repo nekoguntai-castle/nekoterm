@@ -116,7 +116,7 @@ impl SettingsDialog {
         let want = self.te.draft.as_ref().map(|d| d.theme().clone());
         if want != self.te.sent {
             self.te.sent = want.clone();
-            cx.emit(AppRequest::ThemeEdits(want));
+            cx.emit(AppRequest::ThemeEdits(want.map(Box::new)));
         }
     }
 

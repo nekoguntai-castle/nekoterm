@@ -488,7 +488,7 @@ pub enum AppRequest {
     ThemePreview(Option<String>),
     /// The colours of a custom theme as they are being edited in Settings: the active terminal
     /// draws them wherever it shows that theme (None: the stored colours again).
-    ThemeEdits(Option<nekoterm_store::Theme>),
+    ThemeEdits(Option<Box<nekoterm_store::Theme>>),
     Run(crate::actions::Action),
     /// The vault was unlocked (or created): retry what needed it.
     VaultUnlocked,

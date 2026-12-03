@@ -734,7 +734,7 @@ fn colour_edits_go_to_the_terminal_once_and_are_taken_back_on_leaving_the_page(
     let _sub = cx.update(|_, app| {
         app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
             if let AppRequest::ThemeEdits(t) = ev {
-                sent2.borrow_mut().push(t.clone());
+                sent2.borrow_mut().push(t.as_deref().cloned());
             }
         })
     });
