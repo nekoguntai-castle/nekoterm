@@ -417,6 +417,19 @@ pub struct CommandStream {
     diag: Arc<ProxyDiag>,
 }
 
+/// The ProxyCommand child's `Command`: piped stdio and no NekoTerm secrets in its environment.
+fn build_proxy_command(line: &str) -> Result<tokio::process::Command, SshError> {
+    let mut command = crate::platform::shell_command(line)
+        .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?;
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_remove(crate::spec::AI_API_KEY_ENV)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
 fn spawn_command(
     cmd: &str,
     host: &str,
@@ -425,13 +438,7 @@ fn spawn_command(
     name: Option<&str>,
 ) -> Result<CommandStream, SshError> {
     let line = expand_proxy_command(cmd, host, port, user, name)?;
-    let mut command = crate::platform::shell_command(&line)
-        .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?;
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let command = build_proxy_command(&line)?;
     let crate::platform::Proxy {
         mut child,
         stdin,
@@ -553,6 +560,17 @@ impl AsyncWrite for CommandStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_proxy_command_child_does_not_inherit_the_ai_api_key() {
+        let cmd = build_proxy_command("true").expect("command");
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
+            "expected NEKOTERM_AI_API_KEY to be explicitly removed from the ProxyCommand env"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_port_and_an_unknown_name_are_told_apart_by_kind() {

@@ -192,9 +192,14 @@ pub(super) fn dir_is_shared(_path: &Path) -> bool {
 }
 
 /// Show a folder in Explorer.
+fn file_manager_command(dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("explorer");
+    cmd.arg(dir).env_remove(crate::spec::AI_API_KEY_ENV);
+    cmd
+}
+
 pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
-    std::process::Command::new("explorer")
-        .arg(dir)
+    file_manager_command(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -203,9 +208,14 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Open a local file strictly in Notepad (never ShellExecute / Explorer).
+fn editor_command(path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("notepad.exe");
+    cmd.arg(path).env_remove(crate::spec::AI_API_KEY_ENV);
+    cmd
+}
+
 pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    std::process::Command::new("notepad.exe")
-        .arg(path)
+    editor_command(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -713,6 +723,19 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::test_support::*;
+
+    #[test]
+    fn helper_programs_do_not_inherit_the_ai_api_key() {
+        let p = std::path::Path::new("C:\\x");
+        for cmd in [super::file_manager_command(p), super::editor_command(p)] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
+                "{:?} must not inherit the AI API key",
+                cmd.get_program()
+            );
+        }
+    }
 
     #[test]
     fn restrict_works_on_paths_over_260_chars() {
