@@ -774,6 +774,11 @@ enum ActiveMenu {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
     },
+    /// The right-click menu of an icon of the left panel's rail.
+    Rail {
+        menu: Entity<crate::ui::menu::ContextMenu>,
+        _sub: Subscription,
+    },
 }
 
 impl ActiveMenu {
@@ -784,6 +789,7 @@ impl ActiveMenu {
             ActiveMenu::Shell(m) => m.element().into_any_element(),
             ActiveMenu::Files { menu, .. }
             | ActiveMenu::Toolbar { menu, .. }
+            | ActiveMenu::Rail { menu, .. }
             | ActiveMenu::Snap { menu, .. } => menu.clone().into_any_element(),
         }
     }
@@ -1557,7 +1563,7 @@ impl Root {
             custom_titlebar,
             sidebar: sidebar.clone(),
             quick_drawer: quick_drawer.clone(),
-            quick_drawer_prev_mode: crate::left_panel::PanelMode::Bookmarks,
+            quick_drawer_prev_mode: crate::left_panel::PanelMode::BOOKMARKS,
             quick_drawer_opened_sidebar: false,
             files_reveal_opened_sidebar: false,
             sidebar_visible: true,
@@ -3278,11 +3284,13 @@ impl Root {
 
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
-        let side = if self.sidebar_visible {
-            self.sidebar_width + 5.0
-        } else {
-            0.0
-        };
+        // The icon rail is always there; the panel beside it only while it is open.
+        let side = crate::left_panel::metrics::RAIL_W
+            + if self.sidebar_visible {
+                self.sidebar_width + 5.0
+            } else {
+                0.0
+            };
         let right = self.active_right_drawer_width(window);
         gpui::size(
             (vp.width - px(side + right)).max(px(1.0)),
@@ -3391,11 +3399,12 @@ impl Root {
             return r;
         }
         let c = self.content_size(window);
-        let x = if self.sidebar_visible {
-            self.sidebar_width + tiles::DIVIDER
-        } else {
-            0.0
-        };
+        let x = crate::left_panel::metrics::RAIL_W
+            + if self.sidebar_visible {
+                self.sidebar_width + tiles::DIVIDER
+            } else {
+                0.0
+            };
         Rect::new(
             x,
             TAB_BAR_HEIGHT + self.toolbar_height(),
@@ -13389,6 +13398,7 @@ impl Render for Root {
             _ => {
                 let content = self.layout_view(window, cx);
                 let mut row = div().flex().flex_row().flex_1().min_h_0().w_full();
+                row = row.child(self.rail(cx));
                 if self.sidebar_visible {
                     let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
                     row = row
@@ -15613,7 +15623,7 @@ mod cmd_f_routing_tests {
                         window,
                         cx,
                     );
-                    r.panel.mode = crate::left_panel::PanelMode::Files;
+                    r.panel.mode = crate::left_panel::PanelMode::FILES;
                     r.panel.side = crate::left_panel::FilesSide::Local;
                     r.sidebar_visible = true;
                     r.ensure_local(window, cx);
@@ -16250,8 +16260,8 @@ mod gpui_tests {
             root.update(app, |r, cx| {
                 r.sidebar_pref = false;
                 r.sidebar_visible = false;
-                r.panel.mode = crate::left_panel::PanelMode::Bookmarks;
-                r.panel_saved_mode = crate::left_panel::PanelMode::Bookmarks;
+                r.panel.mode = crate::left_panel::PanelMode::BOOKMARKS;
+                r.panel_saved_mode = crate::left_panel::PanelMode::BOOKMARKS;
                 r.panel.side = crate::left_panel::FilesSide::Local;
                 r.panel_saved_side = crate::left_panel::FilesSide::Local;
                 r.prefer_bookmarks = true;
@@ -16261,8 +16271,8 @@ mod gpui_tests {
                 assert!(r.sidebar_visible);
                 assert!(r.files_reveal_opened_sidebar);
                 assert!(!r.sidebar_pref, "saved sidebar_pref must stay false");
-                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::Both);
-                assert_eq!(r.panel_saved_mode, crate::left_panel::PanelMode::Bookmarks);
+                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::BOOKMARKS_FILES);
+                assert_eq!(r.panel_saved_mode, crate::left_panel::PanelMode::BOOKMARKS);
                 assert_eq!(r.panel.side, crate::left_panel::FilesSide::Both);
                 assert_eq!(r.panel_saved_side, crate::left_panel::FilesSide::Local);
                 assert!(
