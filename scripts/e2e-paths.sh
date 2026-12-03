@@ -88,10 +88,13 @@ click 159 250; shot 02c-settings-shell
 click 159 283; shot 02d-settings-window
 click 159 316; shot 02e-settings-connections
 click 173 349; shot 04-settings-keybindings
-click 161 448; shot 03-settings-logging
-click 159 481; shot 05-settings-secrets
-click 159 514; shot 05b-settings-updates
-click 159 547; shot 05c-settings-ai
+click 161 469; shot 03-settings-logging
+click 159 502; shot 05-settings-secrets
+# The list is taller than the 400 px it has here ("Quick commands" and "Updates and sync" take two
+# lines): scroll it to the end (69 px) for the last two pages.
+$XI move $((WX+159)) $((WY+400)); $XI wheel down 5; sleep 0.5
+click 159 476; shot 05b-settings-updates
+click 159 520; shot 05c-settings-ai
 key Escape 0.8
 
 # --- 2. keybinding capture
@@ -282,7 +285,7 @@ NEKOTERM_DATA_DIR="$OUT/notadir/sub" start_app
 shot 39-store-could-not-open
 click 352 434 1.5
 shot 40-temporary-profile-banner
-key ctrl+comma 1.0; click 159 481; shot 41-temporary-secrets-settings
+key ctrl+comma 1.0; click 159 502; shot 41-temporary-secrets-settings
 click 614 189 0.8; shot 42-backend-cannot-change
 key Escape 0.8
 stop_app

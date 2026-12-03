@@ -15,7 +15,7 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   build, or chosen in Settings) it runs about every 4 hours (`update::state::interval_for`); the channel decides, not the version of the
   build, so a final build set to Release candidates also checks every 4 hours and a release-candidate build set to Stable once a day. A failed automatic check is silent (it is written to the log and
   tried again in an hour). It never runs in a temporary profile, nor when `NEKOTERM_DATA_DIR` is set (the test and end-to-end hook).
-- **Settings, General, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
+- **Settings, Updates and sync, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
   made, and the result of an automatic check that was already running is dropped. The palette action **Check for updates** always works
   and always says what it found (up to date, "no release published yet", a new version, or why the check failed). A build whose own
   version is neither `X.Y.Z` nor `X.Y.Z-rc.N` has updating switched off (no check, no offer, one log line). A release-candidate build (`0.1.0-rc.1`) keeps updating on.
@@ -82,7 +82,7 @@ A release candidate has the version `X.Y.Z-rc.N` (`N` a positive integer; no oth
 
 ## Update channels
 
-The setting **Update channel** (Settings, General, Updates; machine-local, not exported) has three values:
+The setting **Update channel** (Settings, Updates and sync; machine-local, not exported) has three values:
 
 - **Follow this build** (the default): Release candidates when the running build is itself a candidate (`X.Y.Z-rc.N`), Stable otherwise.
 - **Stable**: final releases only. One request, `GET /repos/nekoguntai-castle/nekoterm/releases/latest`. A candidate is never offered. A candidate build that chooses Stable waits for the next final release above its own version (`0.1.0-rc.3` is offered `0.1.0`, never an older one).

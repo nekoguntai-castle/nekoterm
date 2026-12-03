@@ -287,7 +287,7 @@ fn sweep_page(
 
 fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     let line = one_line_segmented_height(cx);
-    let mut found: BTreeSet<&'static str> = BTreeSet::new();
+    let mut found: Vec<(SettingsSection, &'static str)> = Vec::new();
     for (section, _) in SECTIONS {
         let at = format!("{section:?} at {}x{}", win.0, win.1);
         let r = sweep_page(cx, *section, win, line, None);
@@ -296,7 +296,7 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             r.rows, r.segmented
         );
         problems.extend(r.problems);
-        found.extend(r.found);
+        found.extend(r.found.iter().map(|k| (*section, *k)));
         // A page that has rows must have had them measured.
         if let Some((_, rows, segs)) = MIN_MEASURED.iter().find(|(s, _, _)| s == section)
             && (r.rows < *rows || r.segmented < *segs)
@@ -347,7 +347,7 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
         for id in &r.wrapped {
             problems.push(format!("{at}: segmented control {id:?} wraps"));
         }
-        found.extend(r.found);
+        found.extend(r.found.iter().map(|k| (SettingsSection::Background, *k)));
     }
     // Quick commands editor (Name, Text, Enter, Description, Folder, Scope) must also fit cleanly
     // at both normal and smallest window sizes.
@@ -391,22 +391,34 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
         for id in &r.wrapped {
             problems.push(format!("{at}: segmented control {id:?} wraps"));
         }
-        found.extend(r.found);
+        found.extend(r.found.iter().map(|k| (SettingsSection::Window, *k)));
     }
-    // Every setting of the registry that has a page is drawn as a row on it.
+    // Every setting of the registry that has a page is drawn as a row on that page (search,
+    // "reset this page" and revert go by the registry's page), and on no other.
     for info in registry::all() {
         // The key bindings map is edited as one row per action on its own page, not as a row.
         let own_page = matches!(info.kind, registry::Kind::ChordMap);
-        if info.page.is_some() && !own_page && !found.contains(info.key) {
+        let Some(page) = info.page else { continue };
+        if own_page {
+            continue;
+        }
+        let home = super::search::section_of(page);
+        if !found.contains(&(home, info.key)) {
             problems.push(format!(
-                "setting {:?} (page {:?}) has no row on its page",
-                info.key, info.page
+                "setting {:?} (page {page:?}) has no row on its page",
+                info.key
+            ));
+        }
+        for (s, _) in found.iter().filter(|(s, k)| *k == info.key && *s != home) {
+            problems.push(format!(
+                "setting {:?} (page {page:?}) also has a row on {s:?}",
+                info.key
             ));
         }
     }
 }
 
-/// Settings for which the General section shows the Startup layout selector.
+/// Settings for which the Window page shows the Startup layout selector.
 fn show_startup_layout_control(d: &mut SettingsDialog) {
     d.s.extra.insert(
         crate::layouts_ui::STARTUP_RESTORE_KEY.into(),

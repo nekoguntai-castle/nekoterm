@@ -879,7 +879,7 @@ impl SettingInfo {
 }
 
 static REGISTRY: &[SettingInfo] = &[
-    // General page
+    // Window, Connections, Updates and sync, AI assistant (once the one General page)
     row(
         "confirm_on_close",
         Kind::Bool,
@@ -1181,7 +1181,7 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
-    // Terminal page
+    // Appearance, Background, Terminal, Shell (once the one Terminal page)
     row(
         "font_family",
         Kind::Text,
@@ -1459,7 +1459,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.sticky_prompt",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::Terminal),
+        Some(Page::Shell),
         "Show sticky prompt header",
         "Pin a compact bar at the top of the terminal showing the running or scrolled command when its prompt scrolls out of view. Absent means on",
     )
@@ -1652,7 +1652,7 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["shortcuts", "keys", "hotkeys", "chords", "bindings"]),
-    // Secrets page
+    // Security page
     row(
         "secret_backend",
         Kind::Choice(SECRET_BACKENDS),
