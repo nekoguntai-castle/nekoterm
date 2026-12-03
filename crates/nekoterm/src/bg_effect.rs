@@ -13,6 +13,8 @@ use nekoterm_core::platform::backdrop::Backdrop;
 use nekoterm_store::settings::AppSettings;
 
 pub const OPACITY_KEY: &str = "ui.window_opacity";
+/// The opacity of the sidebar, tabs, toolbar and status bar, apart from the terminal area (global).
+pub const CHROME_OPACITY_KEY: &str = "ui.chrome_opacity";
 pub const EFFECT_KEY: &str = crate::backdrop_setting::KEY;
 
 pub const MIN_OPACITY: u8 = 30;
@@ -105,8 +107,17 @@ pub fn chosen_effect(s: &AppSettings) -> Effect {
 /// The window opacity in percent, 30 to 100: the stored value, else 100 (solid). This is read
 /// from the resolved settings of a tab, so a profile that only picks an effect stays solid.
 pub fn opacity(s: &AppSettings) -> u8 {
+    percent(s, OPACITY_KEY)
+}
+
+/// The chrome opacity in percent, 30 to 100: the stored value, else 100 (solid).
+pub fn chrome_opacity(s: &AppSettings) -> u8 {
+    percent(s, CHROME_OPACITY_KEY)
+}
+
+fn percent(s: &AppSettings, key: &str) -> u8 {
     s.extra
-        .get(OPACITY_KEY)
+        .get(key)
         .and_then(|v| v.as_i64())
         .map_or(SOLID, |v| {
             v.clamp(i64::from(MIN_OPACITY), i64::from(SOLID)) as u8
@@ -242,6 +253,32 @@ pub fn system_support(b: Backdrop) -> Result<(), String> {
 /// The plan for these (resolved) settings on this machine.
 pub fn plan_for(s: &AppSettings) -> Plan {
     plan(opacity(s), chosen_effect(s), &system_support)
+}
+
+/// The window for a tab once the chrome is counted: the tab's own plan when its terminals are
+/// see-through; otherwise, when the chrome is below 100%, see-through at the chrome's opacity
+/// with the chosen effect (the terminals stay solid: each pane fills by its own plan).
+pub fn window_plan(
+    tab: Plan,
+    chrome: u8,
+    wanted: Effect,
+    support: &dyn Fn(Backdrop) -> Result<(), String>,
+) -> Plan {
+    if tab.mode != Mode::Solid || chrome >= SOLID {
+        return tab;
+    }
+    plan(chrome, wanted, support)
+}
+
+/// How opaque the chrome is drawn: its own opacity while the window is see-through, solid when
+/// the window is not (nothing would show through, and a solid window under a faded chrome only
+/// looks washed out).
+pub fn chrome_alpha(window_see_through: bool, chrome: u8) -> f32 {
+    if window_see_through {
+        f32::from(chrome.clamp(MIN_OPACITY, SOLID)) / 100.0
+    } else {
+        1.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +445,44 @@ mod tests {
     }
     fn none_ok(_: Backdrop) -> Result<(), String> {
         Err("not here".into())
+    }
+
+    #[test]
+    fn a_faded_chrome_makes_a_solid_tab_see_through_at_its_own_opacity() {
+        let solid = plan(SOLID, Effect::Frosted, &all_ok);
+        let w = window_plan(solid, 60, Effect::Frosted, &all_ok);
+        assert_ne!(w.mode, Mode::Solid);
+        assert_eq!(w.opacity, 60);
+        // A solid chrome leaves the tab's plan alone.
+        assert_eq!(window_plan(solid, SOLID, Effect::Frosted, &all_ok), solid);
+        // See-through terminals keep their own opacity whatever the chrome says.
+        let tab = plan(80, Effect::Clear, &all_ok);
+        assert_eq!(window_plan(tab, 40, Effect::Frosted, &all_ok), tab);
+        // No material on this machine: Clear is used, still see-through.
+        assert_eq!(
+            window_plan(solid, 50, Effect::Frosted, &none_ok).mode,
+            Mode::Clear
+        );
+    }
+
+    #[test]
+    fn the_chrome_fades_only_while_the_window_is_see_through() {
+        assert_eq!(chrome_alpha(true, 70), 0.7);
+        assert_eq!(chrome_alpha(false, 70), 1.0);
+        assert_eq!(chrome_alpha(true, SOLID), 1.0);
+        assert_eq!(chrome_alpha(true, 5), 0.3);
+    }
+
+    #[test]
+    fn chrome_opacity_reads_the_stored_value_within_bounds() {
+        let mut s = AppSettings::default();
+        assert_eq!(chrome_opacity(&s), SOLID);
+        s.extra.insert(CHROME_OPACITY_KEY.into(), json!(45));
+        assert_eq!(chrome_opacity(&s), 45);
+        s.extra.insert(CHROME_OPACITY_KEY.into(), json!(5));
+        assert_eq!(chrome_opacity(&s), MIN_OPACITY);
+        // Separate from the terminal's opacity.
+        assert_eq!(opacity(&s), SOLID);
     }
     fn only_acrylic(b: Backdrop) -> Result<(), String> {
         if b == Backdrop::Acrylic {

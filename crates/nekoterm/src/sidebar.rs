@@ -3374,7 +3374,7 @@ impl Render for Sidebar {
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(p.panel))
+            .bg(p.chrome_inner(p.panel))
             .text_color(hsla(p.text))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "down"
@@ -3395,7 +3395,11 @@ impl Render for Sidebar {
                     // the Recent section or the Files view below.
                     .overflow_hidden()
                     .border_1()
-                    .border_color(hsla(if focused { p.focus_ring } else { p.panel }))
+                    .border_color(if focused {
+                        hsla(p.focus_ring)
+                    } else {
+                        p.chrome_inner(p.panel)
+                    })
                     .track_focus(&self.focus)
                     .key_context("Sidebar")
                     .on_key_down(cx.listener(Self::on_key));

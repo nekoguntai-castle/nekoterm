@@ -2005,7 +2005,7 @@ impl Root {
             id, axis, drag_id, &p, None, on_drag, on_end, on_nudge,
         )
         .debug_selector(move || format!("{id}-grip"))
-        .bg(hsla(p.panel))
+        .bg(p.chrome_inner(p.panel))
         .flex()
         .items_center()
         .justify_center();
