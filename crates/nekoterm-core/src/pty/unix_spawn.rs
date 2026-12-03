@@ -150,8 +150,9 @@ fn lock_stuck() -> std::sync::MutexGuard<'static, StuckChecks> {
 /// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
 /// directory) is used. Stuck helpers are counted per path: a path at or below one that hung is
 /// not asked again (`Hung`), any other path is still checked, and only when many helpers are
-/// stuck at once is a check skipped (`Unknown`, which keeps the requested folder: not having been
-/// able to ask is no reason to move the user's tab).
+/// stuck at once is a check skipped (`Unknown`). Only `Dir` keeps the folder: an unchecked one is
+/// not passed on, because the child's `chdir` on a dead mount would block the tab being opened.
+/// (Canonicalising the path first would be a blocking `stat` itself, so it is not done.)
 fn is_dir_bounded(dir: &Path, wait: std::time::Duration) -> DirCheck {
     let path = dir.to_path_buf();
     answer_within(dir, wait, move || path.is_dir())
