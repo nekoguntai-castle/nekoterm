@@ -725,6 +725,46 @@ fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut Test
 }
 
 #[gpui::test]
+fn colour_edits_go_to_the_terminal_once_and_are_taken_back_on_leaving_the_page(
+    cx: &mut TestAppContext,
+) {
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sent2 = sent.clone();
+    let _sub = cx.update(|_, app| {
+        app.subscribe(&dialog, move |_, ev: &AppRequest, _| {
+            if let AppRequest::ThemeEdits(t) = ev {
+                sent2.borrow_mut().push(t.as_deref().cloned());
+            }
+        })
+    });
+    let mut custom = nekoterm_store::theme::builtin_themes().remove(0);
+    custom.id = "custom:test-live".into();
+    let mut draft = crate::theme_edit::Draft::open(&custom).expect("open custom draft");
+    draft
+        .set_hex(crate::theme_edit::Slot::Foreground, "#112233")
+        .expect("valid colour");
+    let edited = draft.theme().clone();
+
+    dialog.update(cx, |d, cx| {
+        d.te.draft = Some(draft);
+        d.te_push(cx);
+        // Nothing changed since: nothing more is sent.
+        d.te_push(cx);
+    });
+    // No redraw in between: the page would drop this draft, its theme not being the chosen one.
+    assert_eq!(*sent.borrow(), vec![Some(edited.clone())]);
+
+    dialog.update(cx, |d, cx| d.switch_section(SettingsSection::Window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        *sent.borrow(),
+        vec![Some(edited), None],
+        "leaving the page puts the stored colours back on the terminal"
+    );
+}
+
+#[gpui::test]
 fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppContext) {
     let (dialog, cx) = open(cx, SettingsSection::Terminal);
     cx.simulate_resize(size(px(1400.0), px(900.0)));
