@@ -13,8 +13,8 @@ use nekoterm_store::TransferStatus;
 use crate::root::Root;
 use crate::transfers_data::TransfersData;
 use crate::transfers_view::{
-    PanelItem, UnifiedTransferRow, detail_line, more_text, panel_detail_line, panel_items,
-    progress_fraction, row_actions, small_btn, status_color,
+    PanelItem, UnifiedTransferRow, action_key, detail_line, more_text, panel_detail_line,
+    panel_items, progress_fraction, small_btn, status_color,
 };
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::tooltip::chrome_tooltip;
@@ -132,10 +132,11 @@ impl TransfersPanel {
             .items_center()
             .gap(px(3.0))
             .flex_none();
-        for (n, action) in row_actions(row).into_iter().enumerate() {
+        let offered = self.data.read(cx).actions_of(row);
+        for action in offered {
             let row = row.clone();
             actions = actions.child(small_btn(
-                ("tp-action", idx * 8 + n),
+                ("tp-action", action_key(&row.id, action)),
                 action.label(),
                 action.is_primary(),
                 p,

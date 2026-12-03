@@ -1150,6 +1150,8 @@ impl Root {
                 self.intent = Some(Intent::ActivePane);
             }
             self.sync_focus(window, cx);
+            // Its transfers are gone: the Transfers views and the rail badge read again.
+            self.notify_transfers_changed(cx);
             cx.notify();
         }
     }
@@ -2114,6 +2116,31 @@ impl Root {
 
     // ------------------------------------------------------------ the icon rail
 
+    /// Keep the Transfers view only while it is on screen: made when it first shows, dropped when
+    /// the panel is collapsed, shows something else, or folds the half to a bar (its store
+    /// subscription and refresh tick go with it).
+    pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
+        let need = left_panel::transfers_panel_needed(
+            self.sidebar_visible,
+            self.panel.mode,
+            self.transfers_folded,
+        );
+        if need && self.transfers_panel.is_none() {
+            let live = self.collect_all_live_transfers(cx);
+            let root = cx.weak_entity();
+            self.transfers_panel =
+                Some(cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, cx)));
+        } else if !need && self.transfers_panel.is_some() {
+            self.transfers_panel = None;
+        }
+    }
+
+    /// The Transfers shortcut: show the view, or hide it.
+    pub(super) fn toggle_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = left_panel::transfers_toggle(self.rail_state());
+        self.apply_rail(next, window, cx);
+    }
+
     /// What the rail's clicks work on: the views shown and whether the panel is open.
     fn rail_state(&self) -> left_panel::RailState {
         left_panel::RailState {
@@ -2422,19 +2449,6 @@ impl Root {
         if slots.contains(&Slot::Quick) {
             self.sync_quick_drawer_bookmark(cx);
         }
-        // The Transfers view is made when it first shows and dropped when it is not shown any
-        // more (its refresh ticker goes with it).
-        if slots.contains(&Slot::Transfers) {
-            if self.transfers_panel.is_none() {
-                let live = self.collect_all_live_transfers(cx);
-                let root = cx.weak_entity();
-                self.transfers_panel =
-                    Some(cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, cx)));
-            }
-        } else {
-            self.transfers_panel = None;
-        }
-
         // The plan, from the size the panel body had when it last painted.
         let shown_remote = self.shown_remote(cx);
         let content = match other_slot {
@@ -2475,6 +2489,10 @@ impl Root {
         };
         let plan = left_panel::plan(&input);
         self.last_plan.set(Some((input, plan)));
+        // The Transfers view lives only while it is drawn (not folded to a bar).
+        self.transfers_folded =
+            mode.shows_files() && other_slot == Some(Slot::Transfers) && !plan.bookmarks.is_shown();
+        self.sync_transfers_panel(cx);
 
         let mut body = div()
             .relative()
