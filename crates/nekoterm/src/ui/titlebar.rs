@@ -387,7 +387,7 @@ pub fn window_controls(
             .items_center()
             .h_full()
             .flex_none()
-            .bg(hsla(p.panel))
+            .bg(p.chrome_inner(p.panel))
             .child(min_btn)
             .child(max_btn)
             .child(close_btn),
@@ -438,7 +438,12 @@ pub fn modal_titlebar_overlay(
     } else {
         overlay = overlay.child(div().flex_1().h_full());
     }
-    Some(overlay.children(window_controls(maximized, p, layout, on_close)))
+    // Over the scrim the buttons keep a solid ground, whatever the chrome opacity.
+    let solid = Palette {
+        chrome_alpha: 1.0,
+        ..*p
+    };
+    Some(overlay.children(window_controls(maximized, &solid, layout, on_close)))
 }
 
 /// Active Linux CSD resize edges and corners for the current tiling, fullscreen, and maximized
