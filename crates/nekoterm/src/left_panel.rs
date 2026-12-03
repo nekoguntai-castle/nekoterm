@@ -7,8 +7,14 @@
 //! together the two browsers share one files area, stacked or side by side ([`Arrange`]), with
 //! one toolbar: the layout drag and drop between them needs.
 //!
+//! Each view can be docked on the left or the right side of the window ([`Side`], [`Sides`]):
+//! each side shows nothing, one view or two stacked, and a view is on one side at most. The rail
+//! stays at the left edge; a click shows or hides a view where it was last, a drag of its icon
+//! places it ([`place`], [`Zone`]). [`PanelState`] is the layout of one side, what [`plan`] is
+//! made from; [`Docking`] is what both sides remember.
+//!
 //! Everything here is decided from facts the root gathers; nothing is remembered between calls
-//! except what is written to the settings ([`PanelState::to_settings`]).
+//! except what is written to the settings ([`Docking::to_settings`]).
 
 use crate::files_toggle::HostKey;
 
@@ -17,9 +23,16 @@ pub mod keys {
     /// The old single word ("bookmarks", "files", "both", "quick_commands"): still read, and
     /// still written (the nearest old value) so an older version keeps a sensible layout.
     pub const MODE: &str = "ui.left_panel";
-    /// The shown views, top to bottom, as a comma list ("bookmarks,files"). Wins over `MODE`.
+    /// The views of the left side, top to bottom, as a comma list ("bookmarks,files"). Wins over
+    /// `MODE`. An empty list with no `MODE`: the left side shows nothing (`MODE` is removed then).
     pub const VIEWS: &str = "ui.left_views";
     pub const SPLIT: &str = "ui.left_split";
+    /// The views of the right side, in the same form (missing or empty: nothing there).
+    pub const RIGHT_VIEWS: &str = "ui.right_views";
+    /// The right side's divider: the upper view's share, as `SPLIT` is for the left.
+    pub const RIGHT_SPLIT: &str = "ui.right_split";
+    /// The right side's width (the left one's is `ui.sidebar_width`).
+    pub const RIGHT_WIDTH: &str = "ui.right_width";
     /// Retired: the old Remote / Local / Both switch of the single Files view. Only read, to
     /// move an old layout to the Server and This computer views ([`migrate_side`]); every save
     /// of the panel removes it, so the move happens once.
@@ -87,7 +100,7 @@ pub mod notes {
     /// On a line above the two browsers, when side by side is chosen but does not fit.
     pub const STACKED: (&str, &str) = (
         "stacked",
-        "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
+        "Side by side is chosen, but the panel is too narrow for two lists: drag its inner edge (toward the terminal) to widen it.",
     );
     /// After the This computer | Server switch, when only one list fits.
     pub const ONE_AT_A_TIME: (&str, &str) = (
@@ -435,6 +448,18 @@ impl View {
         View::QuickCommands,
     ];
 
+    /// Its place on the rail (an index into [`View::RAIL`]).
+    pub fn index(self) -> usize {
+        match self {
+            View::Bookmarks => 0,
+            View::Files => 1,
+            View::LocalFiles => 2,
+            View::Recent => 3,
+            View::Transfers => 4,
+            View::QuickCommands => 5,
+        }
+    }
+
     /// Is it one of the two file browsers (Server or This computer)?
     pub fn is_browser(self) -> bool {
         matches!(self, View::Files | View::LocalFiles)
@@ -552,6 +577,17 @@ impl PanelMode {
 
     pub fn shows(self, v: View) -> bool {
         self.first == v || self.second == Some(v)
+    }
+
+    /// `v` taken off: the other view alone, None when `v` was the only one, unchanged when it
+    /// is not shown.
+    pub fn without(self, v: View) -> Option<PanelMode> {
+        match self.second {
+            Some(b) if b == v => Some(PanelMode::one(self.first)),
+            Some(b) if self.first == v => Some(PanelMode::one(b)),
+            None if self.first == v => None,
+            _ => Some(self),
+        }
     }
 
     /// `from` put in place of `to` where it is shown (the same place in the stack); a mode
@@ -736,15 +772,56 @@ pub enum Slot {
     Transfers,
 }
 
-/// The panel's width when its right edge is dragged to `pointer_x` (window coordinates): the panel
-/// starts after the icon rail, which is not part of the width or of the room the content keeps.
-pub fn panel_width_at(pointer_x: f32, window_width: f32, min: f32) -> f32 {
-    crate::ui::split::clamp_sidebar(
-        pointer_x - metrics::RAIL_W,
-        (window_width - metrics::RAIL_W).max(0.0),
-        min,
-        0.5,
-    )
+/// The width of a side when its inner edge is dragged to `pointer_x` (window coordinates). The
+/// sides lie between `start` (the icon rail's edge: the rail is not part of a width) and `end`
+/// (the window's right edge, less a drawer there); `other` is the width the other side takes now
+/// (0 when it shows nothing). A side keeps at least `min` and at most half the room, and the
+/// terminal between the two keeps its least width (`ui::split::MIN_CONTENT`); in a tiny window
+/// that limit wins over `min`.
+pub fn side_width_at(
+    side: Side,
+    pointer_x: f32,
+    start: f32,
+    end: f32,
+    other: f32,
+    min: f32,
+) -> f32 {
+    use crate::ui::split::{GRIP_WIDTH, MIN_CONTENT};
+    let room = sane(end - start);
+    let other = sane(other);
+    let grips = if other > 0.0 {
+        2.0 * GRIP_WIDTH
+    } else {
+        GRIP_WIDTH
+    };
+    let by_content = (room - other - MIN_CONTENT - grips).max(0.0);
+    let max = (room * 0.5).min(by_content);
+    let raw = match side {
+        Side::Left => pointer_x - start,
+        Side::Right => end - pointer_x,
+    };
+    if !raw.is_finite() {
+        return min.min(max);
+    }
+    raw.min(max).max(min).min(by_content)
+}
+
+/// The widths the two sides are drawn at in `room` (the window less the rail and a drawer):
+/// the remembered widths while they fit; when together they would leave the terminal less than
+/// its least width, both give way in proportion. A remembered width is never changed by this, so
+/// a wider window brings it back. None: the side is not drawn (0).
+pub fn fit_sides(room: f32, left: Option<f32>, right: Option<f32>) -> (f32, f32) {
+    use crate::ui::split::{GRIP_WIDTH, MIN_CONTENT};
+    let l = left.map_or(0.0, sane);
+    let r = right.map_or(0.0, sane);
+    let grips = GRIP_WIDTH * f32::from(u8::from(left.is_some()) + u8::from(right.is_some()));
+    let avail = (sane(room) - MIN_CONTENT - grips).max(0.0);
+    let total = l + r;
+    if total <= avail || total <= 0.0 {
+        return (l, r);
+    }
+    let k = avail / total;
+    (l * k, r * k)
 }
 
 /// What each of two stacked views that are not the Files view gets in a panel of `height`
@@ -757,111 +834,341 @@ pub fn pair_sizes(height: f32, split: f32) -> (f32, f32) {
 
 // ---------------------------------------------------------------- the rail
 
-/// What the rail's clicks work on: which views are shown, and whether the panel is open (not
-/// collapsed to the rail). Collapsing keeps the views, so opening again brings them back.
+/// A side of the window a view can be docked on (the rail stays at the left edge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
+impl Side {
+    pub const BOTH: [Side; 2] = [Side::Left, Side::Right];
+
+    pub fn other(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
+/// Would `a` and `b` on the two sides need one thing drawn twice? Bookmarks and Recent are the
+/// one bookmark list (its Recent section), so they never sit on different sides.
+fn clash(a: View, b: View) -> bool {
+    a == b || draws_as_one(a, b)
+}
+
+/// `mode` less every view that clashes with one of `other` (None: nothing is left).
+fn keep_off(mode: PanelMode, other: Option<PanelMode>) -> Option<PanelMode> {
+    let Some(o) = other else {
+        return Some(mode);
+    };
+    let mut out = Some(mode);
+    for v in mode.views() {
+        if o.views().any(|w| clash(v, w)) {
+            out = out.and_then(|m| m.without(v));
+        }
+    }
+    out
+}
+
+/// What each side shows: nothing, one view, or two stacked (the first above the second). A
+/// view is on one side at most, and Bookmarks and Recent are never on different sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sides {
+    pub left: Option<PanelMode>,
+    pub right: Option<PanelMode>,
+}
+
+impl Default for Sides {
+    fn default() -> Self {
+        Sides::left_only(PanelMode::BOOKMARKS)
+    }
+}
+
+impl Sides {
+    /// `mode` on the left, nothing on the right (the layout before there was a right side).
+    pub fn left_only(mode: PanelMode) -> Sides {
+        Sides {
+            left: Some(mode),
+            right: None,
+        }
+    }
+
+    pub fn get(self, side: Side) -> Option<PanelMode> {
+        match side {
+            Side::Left => self.left,
+            Side::Right => self.right,
+        }
+    }
+
+    fn with(mut self, side: Side, mode: Option<PanelMode>) -> Sides {
+        match side {
+            Side::Left => self.left = mode,
+            Side::Right => self.right = mode,
+        }
+        self
+    }
+
+    /// The side that shows `v` (the left one first).
+    pub fn side_of(self, v: View) -> Option<Side> {
+        Side::BOTH
+            .into_iter()
+            .find(|s| self.get(*s).is_some_and(|m| m.shows(v)))
+    }
+
+    pub fn shows(self, v: View) -> bool {
+        self.side_of(v).is_some()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.left.is_none() && self.right.is_none()
+    }
+
+    /// Every view on either side, the left one's first.
+    pub fn views(self) -> impl Iterator<Item = View> {
+        self.left
+            .into_iter()
+            .flat_map(PanelMode::views)
+            .chain(self.right.into_iter().flat_map(PanelMode::views))
+    }
+
+    /// `v` taken off its side (a side left with nothing shows nothing).
+    pub fn without(self, v: View) -> Sides {
+        Sides {
+            left: self.left.and_then(|m| m.without(v)),
+            right: self.right.and_then(|m| m.without(v)),
+        }
+    }
+
+    /// `mode` on `side`, in place of what it showed: its views (and a view drawn as one with one
+    /// of them) leave the other side.
+    pub fn put(self, side: Side, mode: PanelMode) -> Sides {
+        let other = self.get(side.other()).and_then(|o| keep_off(o, Some(mode)));
+        self.with(side.other(), other).with(side, Some(mode))
+    }
+
+    /// A layout read from the settings made whole: a view listed on both sides (or drawn as one
+    /// with a view on the left) stays left.
+    pub fn normalized(self) -> Sides {
+        Sides {
+            left: self.left,
+            right: self.right.and_then(|r| keep_off(r, self.left)),
+        }
+    }
+
+    /// The side whose two views are Server and This computer (the pair the arrangement is for).
+    pub fn browsers_side(self) -> Option<Side> {
+        Side::BOTH.into_iter().find(|s| {
+            matches!(
+                self.get(*s).and_then(PanelMode::browsers),
+                Some(Browsers::Both { .. })
+            )
+        })
+    }
+}
+
+/// Where each view was docked last: a hidden view comes back there (first time: the left). Kept
+/// for the session only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LastSides([Side; 6]);
+
+impl LastSides {
+    pub fn get(self, v: View) -> Side {
+        self.0[v.index()]
+    }
+
+    /// Every view `sides` shows is remembered on its side.
+    pub fn record(mut self, sides: Sides) -> LastSides {
+        for side in Side::BOTH {
+            for v in sides.get(side).into_iter().flat_map(PanelMode::views) {
+                self.0[v.index()] = side;
+            }
+        }
+        self
+    }
+}
+
+/// What the rail's clicks, drags and menu work on: what each side shows, whether the sides are
+/// open (not collapsed to the rail by the toggle or a narrow window: collapsing keeps the views,
+/// so opening again brings them back), and where each view was last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailState {
-    pub mode: PanelMode,
+    pub sides: Sides,
     pub open: bool,
+    pub last: LastSides,
 }
 
 impl RailState {
     /// Is `v` on screen?
     pub fn is_shown(self, v: View) -> bool {
-        self.open && self.mode.shows(v)
+        self.open && self.sides.shows(v)
     }
 
-    fn with(self, mode: PanelMode) -> RailState {
-        RailState { mode, open: true }
+    /// Where `v` is, else where it was last.
+    pub fn home(self, v: View) -> Side {
+        self.sides.side_of(v).unwrap_or(self.last.get(v))
+    }
+
+    fn with(self, sides: Sides) -> RailState {
+        RailState {
+            sides,
+            open: true,
+            last: self.last.record(sides),
+        }
     }
 
     fn collapsed(self) -> RailState {
         RailState {
-            mode: self.mode,
             open: false,
+            ..self
         }
     }
 
-    /// Take `v` off the screen: the other view stays alone; the only view collapses the panel.
+    /// `mode` on `side` (see [`Sides::put`]), the sides open.
+    fn show(self, side: Side, mode: PanelMode) -> RailState {
+        self.with(self.sides.put(side, mode))
+    }
+
+    /// Take `v` off the screen: the other view of its side stays alone; a side left with nothing
+    /// shows nothing. When `v` was the only view on screen the sides collapse instead and keep
+    /// it, so opening them again brings it back.
     pub fn hide(self, v: View) -> RailState {
         if !self.is_shown(v) {
             return self;
         }
-        match (self.mode.first(), self.mode.second()) {
-            (f, Some(s)) if f == v => self.with(PanelMode::alone(s)),
-            (f, Some(_)) => self.with(PanelMode::alone(f)),
-            _ => self.collapsed(),
+        let rest = self.sides.without(v);
+        if rest.is_empty() {
+            self.collapsed()
+        } else {
+            self.with(rest)
         }
+    }
+
+    /// The same sides and the same open state (where hidden views were last aside).
+    fn same(self, o: RailState) -> bool {
+        self.sides == o.sides && self.open == o.open
     }
 }
 
-/// A plain click on the icon of `v`: it is shown alone and the panel opens if it was collapsed;
-/// a click on the icon of the only shown view collapses the panel to the rail. On a collapsed
-/// panel, the icon of a view that was in the panel opens it again as it was (the pair comes back).
+/// A plain click on the icon of `v`: it is shown alone on its side (where it is, else where it
+/// was last) and the sides open if they were collapsed; a click on a view alone on its side hides
+/// it (the only view on screen collapses the sides). With the sides collapsed, the icon of a view
+/// that is on a side opens them again as they were (a pair comes back).
 pub fn click(s: RailState, v: View) -> RailState {
-    if !s.open && s.mode.shows(v) {
-        return s.with(s.mode);
+    if !s.open && s.sides.shows(v) {
+        return s.with(s.sides);
     }
-    if s.open && s.mode == PanelMode::alone(v) {
-        return s.collapsed();
+    let side = s.home(v);
+    if s.open && s.sides.get(side) == Some(PanelMode::alone(v)) {
+        return s.hide(v);
     }
-    s.with(PanelMode::alone(v))
+    s.show(side, PanelMode::alone(v))
 }
 
 /// Is the Transfers view worth keeping alive (its store subscription and 250 ms refresh)? Only
-/// while the panel is open, shows it, and the half it is in is not folded to a bar.
-pub fn transfers_panel_needed(open: bool, mode: PanelMode, folded: bool) -> bool {
-    open && mode.shows_transfers() && !folded
+/// while the sides are open, one shows it, and the half it is in is not folded to a bar.
+pub fn transfers_panel_needed(open: bool, sides: Sides, folded: bool) -> bool {
+    open && sides.shows(View::Transfers) && !folded
 }
 
 /// The Transfers shortcut: show the view, or hide it when it is on screen.
 pub fn transfers_toggle(s: RailState) -> RailState {
-    if s.is_shown(View::Transfers) {
-        s.hide(View::Transfers)
-    } else if !s.open && s.mode.shows(View::Transfers) {
-        s.with(s.mode)
+    let t = View::Transfers;
+    if s.is_shown(t) {
+        s.hide(t)
+    } else if !s.open && s.sides.shows(t) {
+        s.with(s.sides)
     } else {
-        s.with(PanelMode::alone(View::Transfers))
+        s.show(s.home(t), PanelMode::alone(t))
     }
 }
 
-/// Ctrl+click: a view that is not shown joins the first shown one, stacked under it (with two
-/// shown, it takes the second one's place: never more than two); a shown view in a pair is
-/// hidden, alone it collapses the panel. With the panel collapsed it is a plain click.
-pub fn ctrl_click(s: RailState, v: View) -> RailState {
-    if !s.open {
-        return click(s, v);
-    }
-    if s.mode.shows(v) {
-        return s.hide(v);
-    }
-    s.with(PanelMode::pair(s.mode.first(), v))
+/// Where a dragged rail icon can be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// The strip at that edge of the window: the view alone on that side.
+    Edge(Side),
+    /// The upper half of a docked view: stacked above it (on its side).
+    Above(View),
+    /// The lower half of a docked view: stacked below it.
+    Below(View),
 }
 
-/// The Quick commands shortcut. `prev` is the mode to go back to when the drawer is alone.
+/// A rail icon dropped on a zone: the view moves there and leaves where it was. On a docked
+/// view's half it is stacked with that view; a third view on that side gives way (never more
+/// than two). A zone that no longer applies (the view under it is gone, or it is the dragged view
+/// itself) changes nothing.
+pub fn place(s: RailState, v: View, z: Zone) -> RailState {
+    match z {
+        Zone::Edge(side) => s.show(side, PanelMode::alone(v)),
+        Zone::Above(o) | Zone::Below(o) => {
+            let Some(side) = s.sides.side_of(o).filter(|_| o != v && s.open) else {
+                return s;
+            };
+            let mode = if matches!(z, Zone::Above(_)) {
+                PanelMode::pair(v, o)
+            } else {
+                PanelMode::pair(o, v)
+            };
+            s.show(side, mode)
+        }
+    }
+}
+
+/// The zones a side offers while an icon is dragged, top to bottom, each with its share of the
+/// side's height: the upper and lower half of each view on it (none: the side is empty and only
+/// its edge strip takes a drop). `first_share` is the first view's share of the height as drawn.
+pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)> {
+    let Some(m) = mode else {
+        return Vec::new();
+    };
+    let first = match m.second() {
+        Some(_) => unit(first_share),
+        None => 1.0,
+    };
+    let mut out = vec![
+        (Zone::Above(m.first()), first / 2.0),
+        (Zone::Below(m.first()), first / 2.0),
+    ];
+    if let Some(b) = m.second() {
+        let rest = 1.0 - first;
+        out.push((Zone::Above(b), rest / 2.0));
+        out.push((Zone::Below(b), rest / 2.0));
+    }
+    out
+}
+
+/// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
+/// is alone there.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
-/// * Shown alone: back to `prev`.
-/// * In the saved mode but the panel collapsed: the panel opens as it was (a pair comes back).
-/// * Not in the mode: shown alone, and the mode it replaced is remembered as `prev`.
+/// * Shown alone: its side goes back to `prev` (less what is on the other side now; nothing
+///   left: the drawer is hidden as by its icon).
+/// * On a side but the sides collapsed: they open as they were (a pair comes back).
+/// * On no side: shown alone where it was last, and what that side showed is remembered as
+///   `prev`.
 ///
 /// Returns the new state and the new `prev`.
-pub fn quick_toggle(s: RailState, prev: PanelMode) -> (RailState, PanelMode) {
+pub fn quick_toggle(s: RailState, prev: Option<PanelMode>) -> (RailState, Option<PanelMode>) {
     let qc = View::QuickCommands;
+    let side = s.home(qc);
     if s.is_shown(qc) {
-        if s.mode == PanelMode::QUICK_COMMANDS {
-            let back = if prev.shows_quick_commands() {
-                PanelMode::BOOKMARKS
-            } else {
-                prev
-            };
-            (s.with(back), prev)
+        if s.sides.get(side) == Some(PanelMode::QUICK_COMMANDS) {
+            let back = prev
+                .filter(|p| !p.shows_quick_commands())
+                .unwrap_or(PanelMode::BOOKMARKS);
+            match keep_off(back, s.sides.get(side.other())) {
+                Some(b) => (s.show(side, b), prev),
+                None => (s.hide(qc), prev),
+            }
         } else {
             (s.hide(qc), prev)
         }
-    } else if s.mode.shows_quick_commands() {
-        (s.with(s.mode), prev)
+    } else if s.sides.shows(qc) {
+        (s.with(s.sides), prev)
     } else {
-        (s.with(PanelMode::QUICK_COMMANDS), s.mode)
+        (s.show(side, PanelMode::QUICK_COMMANDS), s.sides.get(side))
     }
 }
 
@@ -890,9 +1197,10 @@ pub fn mirrored_pointer(pointer: f32, top: f32, height: f32) -> f32 {
 /// An entry of the menu of a rail icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    ShowAlone,
-    /// Show it as the second view, under this shown one.
-    ShowBelow(View),
+    /// Alone on that side ("Dock left", "Dock right").
+    Dock(Side),
+    /// Stacked under this shown view, on its side.
+    StackWith(View),
     Hide,
 }
 
@@ -905,17 +1213,19 @@ fn draws_as_one(a: View, b: View) -> bool {
 }
 
 /// The entries of the menu of the icon of `v`, in order. Transfers has one like the others.
+/// Not offered when it would change nothing: `v` alone on that side already, `v` below `o`
+/// already, or the two drawn the same (Bookmarks with Recent is the one list).
 pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
     let mut out = Vec::new();
-    if !(s.open && s.mode == PanelMode::alone(v)) {
-        out.push(Choice::ShowAlone);
+    for side in Side::BOTH {
+        if !choose(s, v, Choice::Dock(side)).same(s) {
+            out.push(Choice::Dock(side));
+        }
     }
     if s.open {
-        for o in s.mode.views() {
-            // Not offered when it would change nothing: `v` is already below `o`, or the two
-            // draw the same (Bookmarks with Recent is the one list).
-            if o != v && choose(s, v, Choice::ShowBelow(o)) != s && !draws_as_one(o, v) {
-                out.push(Choice::ShowBelow(o));
+        for o in s.sides.views() {
+            if o != v && !draws_as_one(o, v) && !choose(s, v, Choice::StackWith(o)).same(s) {
+                out.push(Choice::StackWith(o));
             }
         }
     }
@@ -928,9 +1238,8 @@ pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
 /// What a choice from that menu does (a choice that no longer applies changes nothing).
 pub fn choose(s: RailState, v: View, c: Choice) -> RailState {
     match c {
-        Choice::ShowAlone => s.with(PanelMode::alone(v)),
-        Choice::ShowBelow(o) if s.is_shown(o) && o != v => s.with(PanelMode::pair(o, v)),
-        Choice::ShowBelow(_) => s,
+        Choice::Dock(side) => place(s, v, Zone::Edge(side)),
+        Choice::StackWith(o) => place(s, v, Zone::Below(o)),
         Choice::Hide => s.hide(v),
     }
 }
@@ -976,13 +1285,18 @@ pub fn dock_focus_target(remote: bool, local: bool) -> Option<Which> {
 }
 
 /// The views the arrangement (stacked or side by side) needs: Server and This computer
-/// together. A panel that shows them already keeps its order; any other shows This computer
-/// above Server (the order Browse = Both had).
-pub fn mode_for_arrange(mode: PanelMode) -> PanelMode {
-    match mode.browsers() {
-        Some(Browsers::Both { .. }) => mode,
-        _ => PanelMode::BOTH_BROWSERS,
+/// together on one side. A side that shows them already keeps its order; otherwise This computer
+/// above Server (the order Browse = Both had) takes the side of the Server view, else of This
+/// computer, else where Server was last (`server_home`), and leaves the other side.
+pub fn arrange_sides(sides: Sides, server_home: Side) -> Sides {
+    if sides.browsers_side().is_some() {
+        return sides;
     }
+    let side = sides
+        .side_of(View::Files)
+        .or(sides.side_of(View::LocalFiles))
+        .unwrap_or(server_home);
+    sides.put(side, PanelMode::BOTH_BROWSERS)
 }
 
 /// Least and most of the height one half of a stacked pair keeps.
@@ -1046,23 +1360,86 @@ impl Default for PanelState {
     }
 }
 
-impl PanelState {
+/// Everything the two sides remember: what each shows, each one's divider, and the layout of the
+/// Server and This computer pair (on whichever side has it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Docking {
+    pub sides: Sides,
+    /// The left side's divider (as [`PanelState::split`]).
+    pub split: f32,
+    /// The right side's divider.
+    pub right_split: f32,
+    pub files_split: f32,
+    pub sbs_split: f32,
+    pub arrange: Arrange,
+}
+
+impl Default for Docking {
+    fn default() -> Self {
+        let d = PanelState::default();
+        Docking {
+            sides: Sides::default(),
+            split: d.split,
+            right_split: d.split,
+            files_split: d.files_split,
+            sbs_split: d.sbs_split,
+            arrange: d.arrange,
+        }
+    }
+}
+
+impl Docking {
+    pub fn split(&self, side: Side) -> f32 {
+        match side {
+            Side::Left => self.split,
+            Side::Right => self.right_split,
+        }
+    }
+
+    pub fn split_mut(&mut self, side: Side) -> &mut f32 {
+        match side {
+            Side::Left => &mut self.split,
+            Side::Right => &mut self.right_split,
+        }
+    }
+
+    /// The layout of one side as [`plan`] takes it (None: the side shows nothing).
+    pub fn side_state(&self, side: Side) -> Option<PanelState> {
+        Some(PanelState {
+            mode: self.sides.get(side)?,
+            split: self.split(side),
+            files_split: self.files_split,
+            sbs_split: self.sbs_split,
+            arrange: self.arrange,
+        })
+    }
+
     /// Read from the settings' extra values (a missing or wrong value is the default). A layout
     /// saved with the old Remote / Local / Both switch is moved to the two browser views here
-    /// ([`migrate_side`]); [`PanelState::needs_migration_write`] says when to write it back.
+    /// ([`migrate_side`]); [`Docking::needs_migration_write`] says when to write it back. A view
+    /// listed on both sides stays left ([`Sides::normalized`]).
     pub fn from_settings(
         get_str: impl Fn(&str) -> Option<String>,
         get_f64: impl Fn(&str) -> Option<f64>,
-    ) -> PanelState {
-        let d = PanelState::default();
-        let mode = PanelMode::from_stored(
-            get_str(keys::VIEWS).as_deref(),
-            get_str(keys::MODE).as_deref(),
-        )
-        .unwrap_or(d.mode);
-        PanelState {
-            mode: migrate_side(mode, get_str(keys::SIDE).as_deref()),
-            split: get_f64(keys::SPLIT).map_or(d.split, |f| unit(f as f32)),
+    ) -> Docking {
+        let d = Docking::default();
+        let (views, old) = (get_str(keys::VIEWS), get_str(keys::MODE));
+        // An empty list with no old word is a left side that shows nothing (this version writes
+        // it so); anything else is read as before, the bookmark list when nothing usable is there.
+        let left_empty = old.is_none() && views.as_deref().is_some_and(|v| v.trim().is_empty());
+        let left = (!left_empty).then(|| {
+            let mode = PanelMode::from_stored(views.as_deref(), old.as_deref())
+                .unwrap_or(PanelMode::BOOKMARKS);
+            migrate_side(mode, get_str(keys::SIDE).as_deref())
+        });
+        let right = get_str(keys::RIGHT_VIEWS)
+            .as_deref()
+            .and_then(PanelMode::parse_list);
+        let split = |k: &str, d: f32| get_f64(k).map_or(d, |f| unit(f as f32));
+        Docking {
+            sides: Sides { left, right }.normalized(),
+            split: split(keys::SPLIT, d.split),
+            right_split: split(keys::RIGHT_SPLIT, d.right_split),
             files_split: get_f64(keys::FILES_SPLIT).map_or(d.files_split, clamp_split),
             sbs_split: get_f64(keys::SBS_SPLIT).map_or(d.sbs_split, clamp_split),
             arrange: get_str(keys::ARRANGE).map_or(d.arrange, |s| Arrange::parse(&s)),
@@ -1076,15 +1453,20 @@ impl PanelState {
         keys_retired().iter().any(|k| has_key(k))
     }
 
-    /// The values as the settings store them.
-    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 6] {
+    /// The values as the settings store them, all written together: a value, or None for a key
+    /// to remove. The old word (`MODE`) is the left side's nearest old value; with nothing on the
+    /// left it is removed (an older version then reads its default, the bookmark list).
+    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 8] {
+        let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
         [
-            (keys::MODE, self.mode.as_str().into()),
-            (keys::VIEWS, self.mode.to_list().into()),
-            (keys::SPLIT, f64::from(self.split).into()),
-            (keys::FILES_SPLIT, f64::from(self.files_split).into()),
-            (keys::SBS_SPLIT, f64::from(self.sbs_split).into()),
-            (keys::ARRANGE, self.arrange.as_str().into()),
+            (keys::MODE, self.sides.left.map(|m| m.as_str().into())),
+            (keys::VIEWS, Some(list(self.sides.left).into())),
+            (keys::SPLIT, Some(f64::from(self.split).into())),
+            (keys::RIGHT_VIEWS, Some(list(self.sides.right).into())),
+            (keys::RIGHT_SPLIT, Some(f64::from(self.right_split).into())),
+            (keys::FILES_SPLIT, Some(f64::from(self.files_split).into())),
+            (keys::SBS_SPLIT, Some(f64::from(self.sbs_split).into())),
+            (keys::ARRANGE, Some(self.arrange.as_str().into())),
         ]
     }
 }
@@ -1095,58 +1477,83 @@ pub fn keys_retired() -> [&'static str; 1] {
     [keys::SIDE]
 }
 
-/// What a settings reload does to the panel.
+/// What a settings reload does to the sides.
 /// * The first read takes the stored state.
 /// * A read that started before the panel's last write landed (`read_gen <= written_gen`) is
-///   older than the panel's own state: it changes nothing (it would put an old Show mode back).
-/// * A newer read is a real change (an import, another window): it applies, except that a mode
-///   shown for now (`current.mode != saved_mode`) stays while the stored choice is the same one.
+///   older than the panel's own state: it changes nothing (it would put an old layout back).
+/// * A newer read is a real change (an import, another window): it applies, except that views
+///   shown for now (`current.sides != saved`) stay while the stored choice is the same one.
 ///
-/// `current`: the panel's state and the mode the user chose, None before the first read.
+/// `current`: the state and the sides the user chose, None before the first read.
 /// `pending_writes`: number of panel saves currently in flight; while any write is pending,
-/// reloads cannot overwrite the user's in-flight panel choice.
-/// Returns the new state and chosen mode, or None to keep the panel as it is.
+/// reloads cannot overwrite the user's in-flight choice.
+/// Returns the new state and chosen sides, or None to keep the panel as it is.
 pub fn on_reload(
-    current: Option<(PanelState, PanelMode)>,
-    stored: PanelState,
+    current: Option<(Docking, Sides)>,
+    stored: Docking,
     read_gen: u64,
     written_gen: u64,
     pending_writes: u64,
-) -> Option<(PanelState, PanelMode)> {
+) -> Option<(Docking, Sides)> {
     match current {
-        None => Some((stored, stored.mode)),
+        None => Some((stored, stored.sides)),
         Some(_) if pending_writes > 0 || read_gen <= written_gen => None,
-        Some((cur, saved_mode)) => {
+        Some((cur, saved)) => {
             let mut s = stored;
-            if cur.mode != saved_mode && stored.mode == saved_mode {
-                s.mode = cur.mode;
+            if cur.sides != saved && stored.sides == saved {
+                s.sides = cur.sides;
             }
-            Some((s, stored.mode))
+            Some((s, stored.sides))
         }
     }
 }
 
-/// Transiently reveal the Server view in the left panel without mutating saved preferences.
-/// A shown This computer view stays, with Server under it (the pair drag and drop needs);
-/// otherwise Server joins the first shown view.
+/// Transiently reveal the Server view without mutating saved preferences. It comes on the side
+/// where it was last (`server_home`): a This computer view there stays, with Server under it
+/// (the pair drag and drop needs); otherwise Server joins the first view of that side, or is
+/// alone on it.
 ///
 /// Returns `(next_panel, prefer_bookmarks, files_reveal_opened_sidebar)`.
 pub fn reveal_dock_files_state(
-    mut panel: PanelState,
+    mut panel: Docking,
+    server_home: Side,
     sidebar_visible: bool,
     mut files_reveal_opened_sidebar: bool,
-) -> (PanelState, bool, bool) {
-    if !panel.mode.shows_server() {
-        panel.mode = if panel.mode.shows_local_files() {
-            PanelMode::BOTH_BROWSERS
-        } else {
-            PanelMode::pair(panel.mode.first(), View::Files)
+) -> (Docking, bool, bool) {
+    if !panel.sides.shows(View::Files) {
+        let mode = match panel.sides.get(server_home) {
+            Some(m) if m.shows_local_files() => PanelMode::BOTH_BROWSERS,
+            Some(m) => PanelMode::pair(m.first(), View::Files),
+            None => PanelMode::FILES,
         };
+        panel.sides = panel.sides.put(server_home, mode);
     }
     if !sidebar_visible {
         files_reveal_opened_sidebar = true;
     }
     (panel, false, files_reveal_opened_sidebar)
+}
+
+/// The side the bookmark shortcuts bring the list up on, and what that side shows then: the list
+/// with the side's browser (Server first), else with Recent, else alone. None: it is shown.
+pub fn with_bookmarks(sides: Sides, home: Side) -> Option<(Side, PanelMode)> {
+    if sides.shows(View::Bookmarks) {
+        return None;
+    }
+    // Recent is drawn by the bookmark list: the list comes up on its side.
+    let home = sides.side_of(View::Recent).unwrap_or(home);
+    let m = sides.get(home);
+    let shows = |v: View| m.is_some_and(|m| m.shows(v));
+    let mode = if shows(View::Files) {
+        PanelMode::pair(View::Bookmarks, View::Files)
+    } else if shows(View::LocalFiles) {
+        PanelMode::pair(View::Bookmarks, View::LocalFiles)
+    } else if shows(View::Recent) {
+        PanelMode::pair(View::Bookmarks, View::Recent)
+    } else {
+        PanelMode::BOOKMARKS
+    };
+    Some((home, mode))
 }
 
 /// Which side the toolbar acts on, after a look at where the keyboard is. A click sets the side
@@ -1509,36 +1916,41 @@ mod tests {
             k if k == keys::ARRANGE => Some("side_by_side".to_string()),
             _ => None,
         };
-        let st = PanelState::from_settings(stored, |k| (k == keys::FILES_SPLIT).then_some(0.3));
-        assert_eq!(st.mode, PanelMode::BOTH_BROWSERS);
+        let st = Docking::from_settings(stored, |k| (k == keys::FILES_SPLIT).then_some(0.3));
+        assert_eq!(st.sides.left, Some(PanelMode::BOTH_BROWSERS));
         assert_eq!(st.arrange, Arrange::SideBySide, "the arrangement is kept");
         assert!((st.files_split - 0.3).abs() < 1e-6, "the divider is kept");
-        assert!(PanelState::needs_migration_write(|k| stored(k).is_some()));
+        assert!(Docking::needs_migration_write(|k| stored(k).is_some()));
         // What is written back has no old switch in it, so the next read moves nothing.
-        let written: std::collections::HashMap<&str, serde_json::Value> =
-            st.to_settings().into_iter().collect();
-        assert!(!written.contains_key(keys::SIDE));
+        let w = written(st);
+        assert!(!w.contains_key(keys::SIDE));
         assert!(keys_retired().contains(&keys::SIDE));
-        assert!(!PanelState::needs_migration_write(
-            |k| written.contains_key(k)
-        ));
-        let again = PanelState::from_settings(
-            |k| written.get(k).and_then(|v| v.as_str()).map(str::to_string),
-            |k| written.get(k).and_then(|v| v.as_f64()),
-        );
-        assert_eq!(again.mode, PanelMode::BOTH_BROWSERS);
+        assert!(!Docking::needs_migration_write(|k| w.contains_key(k)));
+        let again = read_back(&w);
+        assert_eq!(again.sides.left, Some(PanelMode::BOTH_BROWSERS));
         // A later choice of Server alone is not moved back (the key is gone).
-        let later = PanelState {
-            mode: PanelMode::FILES,
+        let later = Docking {
+            sides: Sides::left_only(PanelMode::FILES),
             ..again
         };
-        let w2: std::collections::HashMap<&str, serde_json::Value> =
-            later.to_settings().into_iter().collect();
-        let read2 = PanelState::from_settings(
-            |k| w2.get(k).and_then(|v| v.as_str()).map(str::to_string),
-            |_| None,
+        assert_eq!(
+            read_back(&written(later)).sides.left,
+            Some(PanelMode::FILES)
         );
-        assert_eq!(read2.mode, PanelMode::FILES);
+    }
+
+    fn written(d: Docking) -> std::collections::HashMap<&'static str, serde_json::Value> {
+        d.to_settings()
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect()
+    }
+
+    fn read_back(w: &std::collections::HashMap<&'static str, serde_json::Value>) -> Docking {
+        Docking::from_settings(
+            |k| w.get(k).and_then(|v| v.as_str()).map(str::to_string),
+            |k| w.get(k).and_then(|v| v.as_f64()),
+        )
     }
 
     #[test]
@@ -1558,13 +1970,37 @@ mod tests {
     #[test]
     fn the_arrangement_shows_both_browsers_and_keeps_their_order() {
         use View::{Files, LocalFiles};
-        assert_eq!(mode_for_arrange(PanelMode::FILES), PanelMode::BOTH_BROWSERS);
+        let one = |m| Sides::left_only(m);
+        let arr = |s| arrange_sides(s, Side::Left);
+        assert_eq!(arr(one(PanelMode::FILES)), one(PanelMode::BOTH_BROWSERS));
         assert_eq!(
-            mode_for_arrange(PanelMode::BOOKMARKS),
-            PanelMode::BOTH_BROWSERS
+            arr(one(PanelMode::BOOKMARKS)),
+            one(PanelMode::BOTH_BROWSERS)
         );
-        let r = PanelMode::pair(Files, LocalFiles);
-        assert_eq!(mode_for_arrange(r), r);
+        let r = one(PanelMode::pair(Files, LocalFiles));
+        assert_eq!(arr(r), r);
+        // On two sides: the pair goes to the Server view's side and leaves the other.
+        let split = Sides {
+            left: Some(PanelMode::pair(View::Bookmarks, LocalFiles)),
+            right: Some(PanelMode::FILES),
+        };
+        assert_eq!(
+            arr(split),
+            Sides {
+                left: Some(PanelMode::BOOKMARKS),
+                right: Some(PanelMode::BOTH_BROWSERS)
+            }
+        );
+        // Neither shown: where Server was last.
+        let none = Sides {
+            left: Some(PanelMode::BOOKMARKS),
+            right: None,
+        };
+        assert_eq!(
+            arrange_sides(none, Side::Right).right,
+            Some(PanelMode::BOTH_BROWSERS)
+        );
+        assert_eq!(arrange_sides(none, Side::Right).left, none.left);
         // "Show local files" on the Server view puts This computer in its place.
         assert_eq!(
             PanelMode::BOOKMARKS_FILES.replacing(Files, LocalFiles),
@@ -1597,21 +2033,21 @@ mod tests {
 
     #[test]
     fn the_state_is_remembered_in_the_settings_and_read_back() {
-        let s = PanelState {
-            mode: PanelMode::pair(View::Files, View::LocalFiles),
+        let s = Docking {
+            sides: Sides {
+                left: Some(PanelMode::pair(View::Files, View::LocalFiles)),
+                right: Some(PanelMode::pair(View::Transfers, View::Recent)),
+            },
             split: 0.3,
+            right_split: 0.7,
             files_split: 0.6,
             sbs_split: 0.35,
             arrange: Arrange::SideBySide,
         };
-        let stored: std::collections::HashMap<&str, serde_json::Value> =
-            s.to_settings().into_iter().collect();
-        let back = PanelState::from_settings(
-            |k| stored.get(k).and_then(|v| v.as_str()).map(str::to_string),
-            |k| stored.get(k).and_then(|v| v.as_f64()),
-        );
-        assert_eq!(back.mode, s.mode);
+        let back = read_back(&written(s));
+        assert_eq!(back.sides, s.sides);
         assert!((back.split - 0.3).abs() < 1e-6);
+        assert!((back.right_split - 0.7).abs() < 1e-6);
         assert!((back.files_split - 0.6).abs() < 1e-6);
         assert!((back.sbs_split - 0.35).abs() < 1e-6);
         assert_eq!(back.arrange, Arrange::SideBySide);
@@ -1873,14 +2309,27 @@ mod tests {
 
     #[test]
     fn missing_or_wild_settings_are_the_defaults() {
-        let d = PanelState::default();
-        let none = PanelState::from_settings(|_| None, |_| None);
+        let d = Docking::default();
+        let none = Docking::from_settings(|_| None, |_| None);
         assert_eq!(none, d);
-        let wild = PanelState::from_settings(|_| Some("zzz".into()), |_| Some(f64::NAN));
-        assert_eq!(wild.mode, PanelMode::BOOKMARKS);
+        let wild = Docking::from_settings(|_| Some("zzz".into()), |_| Some(f64::NAN));
+        assert_eq!(wild.sides, Sides::left_only(PanelMode::BOOKMARKS));
         assert_eq!(wild.split, 0.5);
-        let huge = PanelState::from_settings(|_| None, |_| Some(1e9));
+        assert_eq!(wild.right_split, 0.5);
+        let huge = Docking::from_settings(|_| None, |_| Some(1e9));
         assert_eq!(huge.split, 1.0);
+    }
+
+    /// The layout with one side per view taken back from the settings, as written.
+    fn dk(sides: Sides) -> Docking {
+        Docking {
+            sides,
+            ..Docking::default()
+        }
+    }
+
+    fn sl(mode: PanelMode) -> Sides {
+        Sides::left_only(mode)
     }
 
     /// A possible cause of the Show switch ignoring a click on Files (on-screen pass): every
@@ -1889,68 +2338,57 @@ mod tests {
     /// dropped: a newer one (an import) still applies.
     #[test]
     fn a_settings_read_older_than_the_panels_last_write_changes_nothing() {
-        let stored = PanelState {
-            mode: PanelMode::BOOKMARKS_FILES,
-            ..PanelState::default()
-        };
-        let (first, saved_mode) = on_reload(None, stored, 1, 0, 0).expect("the first read applies");
+        let stored = dk(sl(PanelMode::BOOKMARKS_FILES));
+        let (first, saved) = on_reload(None, stored, 1, 0, 0).expect("the first read applies");
         assert_eq!(
-            (first.mode, saved_mode),
-            (PanelMode::BOOKMARKS_FILES, PanelMode::BOOKMARKS_FILES)
+            (first.sides, saved),
+            (
+                sl(PanelMode::BOOKMARKS_FILES),
+                sl(PanelMode::BOOKMARKS_FILES)
+            )
         );
-        let clicked = PanelState {
-            mode: PanelMode::FILES,
+        let clicked = Docking {
+            sides: sl(PanelMode::FILES),
             ..first
         };
+        let chosen = sl(PanelMode::FILES);
         // The click was written when read 5 was the latest started: reads up to 5 are stale.
-        assert_eq!(
-            on_reload(Some((clicked, PanelMode::FILES)), stored, 5, 5, 0),
-            None
-        );
-        assert_eq!(
-            on_reload(Some((clicked, PanelMode::FILES)), stored, 3, 5, 0),
-            None
-        );
+        assert_eq!(on_reload(Some((clicked, chosen)), stored, 5, 5, 0), None);
+        assert_eq!(on_reload(Some((clicked, chosen)), stored, 3, 5, 0), None);
         // While a write is in flight (`pending_writes > 0`), even a newer read cannot overwrite
         // the panel's local state before the write commits and latches `written_gen`.
-        assert_eq!(
-            on_reload(Some((clicked, PanelMode::FILES)), stored, 6, 0, 1),
-            None
-        );
+        assert_eq!(on_reload(Some((clicked, chosen)), stored, 6, 0, 1), None);
         // A read that started after the write is a real change and applies.
-        let imported = PanelState {
-            mode: PanelMode::BOTH_BROWSERS,
+        let imported = Docking {
+            sides: Sides {
+                left: Some(PanelMode::BOOKMARKS),
+                right: Some(PanelMode::BOTH_BROWSERS),
+            },
             ..stored
         };
-        let (s, saved_mode) =
-            on_reload(Some((clicked, PanelMode::FILES)), imported, 6, 5, 0).expect("applies");
-        assert_eq!(
-            (s.mode, saved_mode),
-            (PanelMode::BOTH_BROWSERS, PanelMode::BOTH_BROWSERS)
-        );
+        let (s, saved) = on_reload(Some((clicked, chosen)), imported, 6, 5, 0).expect("applies");
+        assert_eq!((s.sides, saved), (imported.sides, imported.sides));
     }
 
     #[test]
     fn a_mode_shown_for_now_survives_a_reload_of_the_same_choice() {
-        let stored = PanelState {
-            mode: PanelMode::BOOKMARKS,
-            ..PanelState::default()
-        };
-        let (now, prefer_bookmarks, opened_sidebar) = reveal_dock_files_state(stored, false, false);
-        assert_eq!(now.mode, PanelMode::BOOKMARKS_FILES);
+        let stored = dk(sl(PanelMode::BOOKMARKS));
+        let (now, prefer_bookmarks, opened_sidebar) =
+            reveal_dock_files_state(stored, Side::Left, false, false);
+        assert_eq!(now.sides, sl(PanelMode::BOOKMARKS_FILES));
         assert!(!prefer_bookmarks);
         assert!(opened_sidebar);
 
         // Reloading the same stored settings preserves the transient reveal without clobbering
         // the saved mode.
-        let (reloaded, saved_mode) =
-            on_reload(Some((now, PanelMode::BOOKMARKS)), stored, 9, 1, 0).expect("applies");
-        assert_eq!(reloaded.mode, PanelMode::BOOKMARKS_FILES);
-        assert_eq!(saved_mode, PanelMode::BOOKMARKS);
+        let (reloaded, saved) =
+            on_reload(Some((now, stored.sides)), stored, 9, 1, 0).expect("applies");
+        assert_eq!(reloaded.sides, sl(PanelMode::BOOKMARKS_FILES));
+        assert_eq!(saved, sl(PanelMode::BOOKMARKS));
 
         // In a short window, prefer_bookmarks = false ensures the browser is shown (not folded
         // to a bar).
-        let mut short = input((800.0, 360.0), now.mode);
+        let mut short = input((800.0, 360.0), PanelMode::BOOKMARKS_FILES);
         short.prefer_bookmarks = prefer_bookmarks;
         assert!(plan(&short).files.is_shown());
     }
@@ -1959,38 +2397,55 @@ mod tests {
     fn a_reveal_of_the_server_keeps_this_computer_on_screen() {
         use View::{Bookmarks, Files, LocalFiles, Transfers};
         let reveal = |mode| {
-            reveal_dock_files_state(
-                PanelState {
-                    mode,
-                    ..PanelState::default()
-                },
-                true,
-                false,
-            )
-            .0
-            .mode
+            reveal_dock_files_state(dk(sl(mode)), Side::Left, true, false)
+                .0
+                .sides
+                .left
         };
         // This computer shown (alone or with another view): it stays, Server under it.
-        assert_eq!(reveal(PanelMode::LOCAL_FILES), PanelMode::BOTH_BROWSERS);
+        assert_eq!(
+            reveal(PanelMode::LOCAL_FILES),
+            Some(PanelMode::BOTH_BROWSERS)
+        );
         assert_eq!(
             reveal(PanelMode::pair(Bookmarks, LocalFiles)),
-            PanelMode::BOTH_BROWSERS
+            Some(PanelMode::BOTH_BROWSERS)
         );
         // Server shown already: nothing changes (its place and order are kept).
         let r = PanelMode::pair(Files, LocalFiles);
-        assert_eq!(reveal(r), r);
+        assert_eq!(reveal(r), Some(r));
         assert_eq!(
             reveal(PanelMode::BOOKMARKS_FILES),
-            PanelMode::BOOKMARKS_FILES
+            Some(PanelMode::BOOKMARKS_FILES)
         );
         // Otherwise Server joins the first view.
         assert_eq!(
             reveal(PanelMode::pair(Transfers, Bookmarks)),
-            PanelMode::pair(Transfers, Files)
+            Some(PanelMode::pair(Transfers, Files))
         );
         // The sidebar was already open: the reveal did not open it.
-        let (_, _, opened) = reveal_dock_files_state(PanelState::default(), true, false);
+        let (_, _, opened) = reveal_dock_files_state(Docking::default(), Side::Left, true, false);
         assert!(!opened);
+    }
+
+    #[test]
+    fn a_reveal_of_the_server_comes_on_the_side_it_was_last_on() {
+        use View::{Bookmarks, Files, LocalFiles};
+        // This computer on the left, Server last on the right (hidden): it comes on the right,
+        // alone, and the left side is left as it was.
+        let local_left = dk(sl(PanelMode::pair(Bookmarks, LocalFiles)));
+        let (now, _, _) = reveal_dock_files_state(local_left, Side::Right, true, false);
+        assert_eq!(
+            now.sides,
+            Sides {
+                left: Some(PanelMode::pair(Bookmarks, LocalFiles)),
+                right: Some(PanelMode::FILES),
+            }
+        );
+        // Server on the right already: nothing moves.
+        let (again, _, _) = reveal_dock_files_state(now, Side::Left, true, false);
+        assert_eq!(again.sides, now.sides);
+        assert_eq!(now.sides.side_of(Files), Some(Side::Right));
     }
 
     /// Review finding: the panel set the acting side from wherever the keyboard was on every
@@ -2154,8 +2609,23 @@ mod tests {
 
     use View::{Bookmarks, Files, QuickCommands, Recent, Transfers};
 
+    /// Everything on the left side (the layout before there was a right one).
     fn rs(mode: PanelMode, open: bool) -> RailState {
-        RailState { mode, open }
+        RailState {
+            sides: Sides::left_only(mode),
+            open,
+            last: LastSides::default(),
+        }
+    }
+
+    /// `left` and `right`, open, with where the views are remembered as their places.
+    fn two(left: Option<PanelMode>, right: Option<PanelMode>) -> RailState {
+        let sides = Sides { left, right };
+        RailState {
+            sides,
+            open: true,
+            last: LastSides::default().record(sides),
+        }
     }
 
     fn panel(p: RailState) -> RailState {
@@ -2168,39 +2638,49 @@ mod tests {
         // A click shows This computer alone (in place of Server).
         let server = rs(PanelMode::FILES, true);
         assert_eq!(click(server, LocalFiles), rs(PanelMode::LOCAL_FILES, true));
-        // Ctrl+click stacks it under Server; on This computer, Server goes under it.
+        // Dropped on the lower half of Server it stacks under it; on This computer's upper half,
+        // Server goes above it.
         assert_eq!(
-            ctrl_click(server, LocalFiles),
+            place(server, LocalFiles, Zone::Below(Files)),
             rs(PanelMode::pair(Files, LocalFiles), true)
         );
         let local = rs(PanelMode::LOCAL_FILES, true);
-        assert_eq!(ctrl_click(local, Files), rs(PanelMode::BOTH_BROWSERS, true));
-        // In the pair, Ctrl+click hides one; the other stays alone.
+        assert_eq!(
+            place(local, Files, Zone::Below(LocalFiles)),
+            rs(PanelMode::BOTH_BROWSERS, true)
+        );
+        // In the pair, Hide takes one; the other stays alone.
         let both = rs(PanelMode::BOTH_BROWSERS, true);
-        assert_eq!(ctrl_click(both, Files), local);
-        assert_eq!(ctrl_click(both, LocalFiles), server);
-        // The menu reorders the pair (Server above This computer) and offers Show below.
+        assert_eq!(choose(both, Files, Choice::Hide), local);
+        assert_eq!(choose(both, LocalFiles, Choice::Hide), server);
+        // The menu reorders the pair (Server above This computer) and docks either elsewhere.
         assert_eq!(
             menu_choices(both, Files),
-            vec![Choice::ShowAlone, Choice::Hide]
+            vec![
+                Choice::Dock(Side::Left),
+                Choice::Dock(Side::Right),
+                Choice::Hide
+            ]
         );
         assert_eq!(
             menu_choices(both, LocalFiles),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files), Choice::Hide]
+            vec![
+                Choice::Dock(Side::Left),
+                Choice::Dock(Side::Right),
+                Choice::StackWith(Files),
+                Choice::Hide
+            ]
         );
         assert_eq!(
-            choose(both, LocalFiles, Choice::ShowBelow(Files)),
+            choose(both, LocalFiles, Choice::StackWith(Files)),
             rs(PanelMode::pair(Files, LocalFiles), true)
         );
-        assert_eq!(
-            menu_choices(server, LocalFiles),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files)]
-        );
-        // With the bookmarks and Server, Ctrl+click on This computer takes the second place.
+        // With the bookmarks and Server, This computer dropped under Server takes the
+        // bookmarks' place (never more than two on a side).
         let bm = rs(PanelMode::BOOKMARKS_FILES, true);
         assert_eq!(
-            ctrl_click(bm, LocalFiles),
-            rs(PanelMode::pair(Bookmarks, LocalFiles), true)
+            place(bm, LocalFiles, Zone::Below(Files)),
+            rs(PanelMode::pair(Files, LocalFiles), true)
         );
         // Collapsed with the pair: either icon brings the pair back.
         let c = rs(PanelMode::BOTH_BROWSERS, false);
@@ -2216,7 +2696,7 @@ mod tests {
         assert_eq!(
             quick_toggle(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
-                PanelMode::BOOKMARKS
+                Some(PanelMode::BOOKMARKS)
             )
             .0,
             local
@@ -2237,8 +2717,9 @@ mod tests {
                 QuickCommands
             ]
         );
-        for v in View::RAIL {
+        for (i, v) in View::RAIL.into_iter().enumerate() {
             assert_eq!(View::parse_key(v.key()), Some(v));
+            assert_eq!(v.index(), i);
         }
         // Server keeps the stored word of the single Files view: saved layouts keep it.
         assert_eq!(View::parse_key("files"), Some(Files));
@@ -2288,7 +2769,7 @@ mod tests {
         let s = rs(PanelMode::FILES, true);
         assert_eq!(click(s, Transfers), rs(PanelMode::alone(Transfers), true));
         assert_eq!(
-            ctrl_click(s, Transfers),
+            place(s, Transfers, Zone::Below(Files)),
             rs(PanelMode::pair(Files, Transfers), true)
         );
         // Clicked while it is the only view: the panel collapses; again, it is back.
@@ -2303,10 +2784,14 @@ mod tests {
         );
         assert_eq!(
             menu_choices(s, Transfers),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files)]
+            vec![
+                Choice::Dock(Side::Left),
+                Choice::Dock(Side::Right),
+                Choice::StackWith(Files)
+            ]
         );
         assert_eq!(
-            choose(s, Transfers, Choice::ShowAlone),
+            choose(s, Transfers, Choice::Dock(Side::Left)),
             rs(PanelMode::alone(Transfers), true)
         );
         let both = rs(PanelMode::pair(Files, Transfers), true);
@@ -2317,77 +2802,207 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_click_stacks_a_second_view_under_the_first_and_never_a_third() {
+    fn a_dropped_icon_stacks_with_a_docked_view_and_never_makes_a_third() {
         let one = rs(PanelMode::BOOKMARKS, true);
-        let two = panel(ctrl_click(one, Files));
+        let two = panel(place(one, Files, Zone::Below(Bookmarks)));
         assert_eq!(two, rs(PanelMode::BOOKMARKS_FILES, true));
-        // A third replaces the second.
-        let three = panel(ctrl_click(two, QuickCommands));
+        // Above: the dropped view goes first.
+        assert_eq!(
+            place(one, Files, Zone::Above(Bookmarks)),
+            rs(PanelMode::pair(Files, Bookmarks), true)
+        );
+        // A third view dropped on one of a pair takes the other's place.
+        let three = panel(place(two, QuickCommands, Zone::Below(Bookmarks)));
         assert_eq!(three, rs(PanelMode::pair(Bookmarks, QuickCommands), true));
-        assert_eq!(three.mode.views().count(), 2);
-        // A shown view in a pair is hidden; the other stays alone.
+        let three = panel(place(two, QuickCommands, Zone::Above(Files)));
+        assert_eq!(three, rs(PanelMode::pair(QuickCommands, Files), true));
+        // Dropped on its own half, on a view that is not shown, or with the sides collapsed:
+        // nothing changes.
+        assert_eq!(place(two, Files, Zone::Below(Files)), two);
+        assert_eq!(place(one, Files, Zone::Below(Recent)), one);
+        let c = rs(PanelMode::BOOKMARKS, false);
+        assert_eq!(place(c, Files, Zone::Below(Bookmarks)), c);
+        // A move inside a pair reorders it.
         assert_eq!(
-            panel(ctrl_click(two, Files)),
-            rs(PanelMode::BOOKMARKS, true)
+            place(two, Bookmarks, Zone::Below(Files)),
+            rs(PanelMode::pair(Files, Bookmarks), true)
+        );
+    }
+
+    #[test]
+    fn a_view_docked_on_the_other_side_leaves_the_first_and_is_on_one_side_only() {
+        use View::LocalFiles;
+        // Server dropped on the right edge: it leaves the left pair and is alone on the right.
+        let s = rs(PanelMode::pair(LocalFiles, Files), true);
+        let moved = place(s, Files, Zone::Edge(Side::Right));
+        assert_eq!(moved.sides.left, Some(PanelMode::LOCAL_FILES));
+        assert_eq!(moved.sides.right, Some(PanelMode::FILES));
+        assert_eq!(moved.last.get(Files), Side::Right);
+        // Every view is on one side at most, whatever is dropped where.
+        let zones = |s: RailState| {
+            let mut z: Vec<Zone> = Side::BOTH.into_iter().map(Zone::Edge).collect();
+            for v in s.sides.views() {
+                z.push(Zone::Above(v));
+                z.push(Zone::Below(v));
+            }
+            z
+        };
+        let mut states = vec![moved, s, rs(PanelMode::BOOKMARKS, true)];
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for st in &states {
+                for v in View::RAIL {
+                    for z in zones(*st) {
+                        next.push(place(*st, v, z));
+                    }
+                }
+            }
+            states = next;
+        }
+        for st in states {
+            for v in View::RAIL {
+                let on: Vec<Side> = Side::BOTH
+                    .into_iter()
+                    .filter(|sd| st.sides.get(*sd).is_some_and(|m| m.shows(v)))
+                    .collect();
+                assert!(on.len() <= 1, "{v:?} on {on:?}: {st:?}");
+            }
+            // Bookmarks and Recent (one list) are never on different sides.
+            let (b, r) = (st.sides.side_of(Bookmarks), st.sides.side_of(Recent));
+            assert!(b.is_none() || r.is_none() || b == r, "{st:?}");
+            assert!(
+                st.sides
+                    .get(Side::Left)
+                    .is_none_or(|m| m.views().count() <= 2)
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_view_comes_back_on_the_side_it_was_last_on() {
+        use View::LocalFiles;
+        let s = two(Some(PanelMode::LOCAL_FILES), Some(PanelMode::FILES));
+        // Server hidden: its side shows nothing, the left one stays.
+        let hidden = click(s, Files);
+        assert_eq!(hidden.sides.right, None);
+        assert_eq!(hidden.sides.left, Some(PanelMode::LOCAL_FILES));
+        assert!(hidden.open);
+        // A click brings it back on the right, not on the left.
+        let back = click(hidden, Files);
+        assert_eq!(back.sides, s.sides);
+        // The only view on screen: the sides collapse and keep it.
+        let only = two(None, Some(PanelMode::FILES));
+        let c = click(only, Files);
+        assert!(!c.open);
+        assert_eq!(c.sides, only.sides);
+        assert_eq!(click(c, Files), only);
+        // A click on a view in a pair shows it alone on its side; the other side stays.
+        let pair = two(
+            Some(PanelMode::BOOKMARKS),
+            Some(PanelMode::pair(Transfers, Files)),
+        );
+        let alone = click(pair, Transfers);
+        assert_eq!(alone.sides.right, Some(PanelMode::alone(Transfers)));
+        assert_eq!(alone.sides.left, Some(PanelMode::BOOKMARKS));
+        // Hide in a pair keeps the other; LocalFiles first time comes on the left.
+        assert_eq!(
+            choose(pair, Files, Choice::Hide).sides.right,
+            Some(PanelMode::alone(Transfers))
         );
         assert_eq!(
-            panel(ctrl_click(two, Bookmarks)),
-            rs(PanelMode::FILES, true)
+            click(pair, LocalFiles).sides.left,
+            Some(PanelMode::LOCAL_FILES)
         );
-        // Alone, it collapses like a plain click.
-        assert_eq!(
-            panel(ctrl_click(one, Bookmarks)),
-            rs(PanelMode::BOOKMARKS, false)
-        );
-        // Collapsed: it opens that view alone.
-        let c = rs(PanelMode::BOOKMARKS_FILES, false);
-        assert_eq!(panel(ctrl_click(c, Recent)), rs(PanelMode::RECENT, true));
+    }
+
+    #[test]
+    fn bookmarks_and_recent_never_sit_on_different_sides() {
+        let s = two(Some(PanelMode::pair(Bookmarks, Recent)), None);
+        // Recent docked right: the bookmark list (the same thing drawn) leaves the left.
+        let r = place(s, Recent, Zone::Edge(Side::Right));
+        assert_eq!(r.sides.right, Some(PanelMode::RECENT));
+        assert_eq!(r.sides.left, None);
+        // Bookmarks shown alone where they were last (left): Recent leaves the right.
+        let b = click(r, Bookmarks);
+        assert_eq!(b.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(b.sides.right, None);
+        // Read from settings with them split: the right one gives way.
+        let read = Sides {
+            left: Some(PanelMode::BOOKMARKS),
+            right: Some(PanelMode::pair(Recent, Transfers)),
+        }
+        .normalized();
+        assert_eq!(read.right, Some(PanelMode::alone(Transfers)));
     }
 
     #[test]
     fn the_menu_offers_what_applies() {
         let files = rs(PanelMode::FILES, true);
+        let docks = [Choice::Dock(Side::Left), Choice::Dock(Side::Right)];
         assert_eq!(
             menu_choices(files, Recent),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files)]
+            [&docks[..], &[Choice::StackWith(Files)]].concat()
         );
-        assert_eq!(menu_choices(files, Files), vec![Choice::Hide]);
+        // Alone on the left already: only the right side and Hide.
+        assert_eq!(
+            menu_choices(files, Files),
+            vec![Choice::Dock(Side::Right), Choice::Hide]
+        );
         let pair = rs(PanelMode::BOOKMARKS_FILES, true);
-        // Files is below the bookmarks already: "Show below Bookmarks" would change nothing.
+        // Files is below the bookmarks already: "Stack with Bookmarks" would change nothing.
         assert_eq!(
             menu_choices(pair, Files),
-            vec![Choice::ShowAlone, Choice::Hide]
+            [&docks[..], &[Choice::Hide]].concat()
         );
         // The bookmarks can go below Files (a reorder).
         assert_eq!(
             menu_choices(pair, Bookmarks),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files), Choice::Hide]
+            [&docks[..], &[Choice::StackWith(Files), Choice::Hide]].concat()
         );
-        // Recent below Bookmarks draws the same as Bookmarks alone: not offered.
+        // Recent with Bookmarks draws the same as Bookmarks alone: not offered.
         assert_eq!(
             menu_choices(pair, Recent),
-            vec![Choice::ShowAlone, Choice::ShowBelow(Files)]
+            [&docks[..], &[Choice::StackWith(Files)]].concat()
+        );
+        assert_eq!(menu_choices(rs(PanelMode::BOOKMARKS, true), Recent), docks);
+        // Collapsed: nothing to stack with; hide has nothing to hide; "Dock left" opens.
+        let c = rs(PanelMode::FILES, false);
+        assert_eq!(menu_choices(c, Files), docks);
+        // A view on the right offers to stack with the views of either side.
+        let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
+        assert_eq!(
+            menu_choices(s, Transfers),
+            [
+                &docks[..],
+                &[Choice::StackWith(Bookmarks), Choice::StackWith(Files)]
+            ]
+            .concat()
         );
         assert_eq!(
-            menu_choices(rs(PanelMode::BOOKMARKS, true), Recent),
-            vec![Choice::ShowAlone]
+            choose(s, Transfers, Choice::StackWith(Files)).sides.right,
+            Some(PanelMode::pair(Files, Transfers))
         );
-        // Collapsed: nothing is below anything; hide has nothing to hide.
-        let c = rs(PanelMode::FILES, false);
-        assert_eq!(menu_choices(c, Files), vec![Choice::ShowAlone]);
+        assert_eq!(
+            menu_choices(s, Files),
+            vec![
+                Choice::Dock(Side::Left),
+                Choice::StackWith(Bookmarks),
+                Choice::Hide
+            ]
+        );
     }
 
     #[test]
     fn the_quick_commands_shortcut_works_on_pairs_and_remembers_only_the_alone_case() {
         let qc = QuickCommands;
-        let prev = PanelMode::BOOKMARKS;
+        let prev = Some(PanelMode::BOOKMARKS);
         // From another mode: the drawer alone, and that mode is remembered.
         let (s, p) = quick_toggle(rs(PanelMode::BOOKMARKS_FILES, true), prev);
         assert_eq!(
             (s, p),
             (
                 rs(PanelMode::QUICK_COMMANDS, true),
-                PanelMode::BOOKMARKS_FILES
+                Some(PanelMode::BOOKMARKS_FILES)
             )
         );
         // Alone: back to what it replaced.
@@ -2396,18 +3011,38 @@ mod tests {
         // Alone with a remembered mode that has it too: the bookmark list.
         let (s3, _) = quick_toggle(
             rs(PanelMode::QUICK_COMMANDS, true),
-            PanelMode::QUICK_COMMANDS,
+            Some(PanelMode::QUICK_COMMANDS),
         );
-        assert_eq!(s3.mode, PanelMode::BOOKMARKS);
+        assert_eq!(s3.sides.left, Some(PanelMode::BOOKMARKS));
         // In a pair: only the drawer goes; the other view stays; the remembered mode is kept.
         let pair = rs(PanelMode::pair(Files, qc), true);
-        let (s4, p4) = quick_toggle(pair, PanelMode::RECENT);
-        assert_eq!((s4, p4), (rs(PanelMode::FILES, true), PanelMode::RECENT));
+        let (s4, p4) = quick_toggle(pair, Some(PanelMode::RECENT));
+        assert_eq!(
+            (s4, p4),
+            (rs(PanelMode::FILES, true), Some(PanelMode::RECENT))
+        );
         let pair2 = rs(PanelMode::pair(qc, Recent), true);
         assert_eq!(quick_toggle(pair2, prev).0, rs(PanelMode::RECENT, true));
         // Collapsed with the drawer in a pair: the panel opens as it was.
         let (s5, p5) = quick_toggle(rs(PanelMode::pair(Files, qc), false), prev);
         assert_eq!((s5, p5), (rs(PanelMode::pair(Files, qc), true), prev));
+        // On the right: alone there, back to what the right showed; what is on the left now
+        // stays there.
+        let r = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
+        let r = RailState {
+            last: r.last.record(Sides {
+                left: None,
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }),
+            ..r
+        };
+        let (on, was) = quick_toggle(r, None);
+        assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
+        assert_eq!(on.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(was, Some(PanelMode::FILES));
+        let (off, _) = quick_toggle(on, Some(PanelMode::BOOKMARKS_FILES));
+        assert_eq!(off.sides.right, Some(PanelMode::FILES));
+        assert_eq!(off.sides.left, Some(PanelMode::BOOKMARKS));
     }
 
     #[test]
@@ -2468,7 +3103,7 @@ mod tests {
             rs(PanelMode::pair(Recent, Files), true)
         );
         assert_eq!(
-            panel(ctrl_click(c, Files)),
+            panel(click(c, Files)),
             rs(PanelMode::pair(Recent, Files), true)
         );
         assert_eq!(
@@ -2481,18 +3116,22 @@ mod tests {
     fn menu_choices_change_the_stack() {
         let files = rs(PanelMode::FILES, true);
         assert_eq!(
-            choose(files, Recent, Choice::ShowBelow(Files)),
+            choose(files, Recent, Choice::StackWith(Files)),
             rs(PanelMode::pair(Files, Recent), true)
         );
         assert_eq!(
-            choose(files, Recent, Choice::ShowAlone),
+            choose(files, Recent, Choice::Dock(Side::Left)),
             rs(PanelMode::RECENT, true)
         );
+        // Dock right: alone there, the left side keeps its view.
+        let right = choose(files, Recent, Choice::Dock(Side::Right));
+        assert_eq!(right.sides.left, Some(PanelMode::FILES));
+        assert_eq!(right.sides.right, Some(PanelMode::RECENT));
         // Reorder inside a pair.
         let pair = rs(PanelMode::BOOKMARKS_FILES, true);
-        assert_eq!(choose(pair, Files, Choice::ShowBelow(Bookmarks)), pair);
+        assert_eq!(choose(pair, Files, Choice::StackWith(Bookmarks)), pair);
         assert_eq!(
-            choose(pair, Bookmarks, Choice::ShowBelow(Files)),
+            choose(pair, Bookmarks, Choice::StackWith(Files)),
             rs(PanelMode::pair(Files, Bookmarks), true)
         );
         assert_eq!(
@@ -2503,10 +3142,41 @@ mod tests {
             choose(files, Files, Choice::Hide),
             rs(PanelMode::FILES, false)
         );
-        // "Below X" where X is not shown (the panel changed while the menu was open): nothing.
-        assert_eq!(choose(files, Recent, Choice::ShowBelow(Bookmarks)), files);
+        // "Stack with X" where X is not shown (the panel changed while the menu was open):
+        // nothing.
+        assert_eq!(choose(files, Recent, Choice::StackWith(Bookmarks)), files);
         // Hiding a view that is not shown changes nothing.
         assert_eq!(choose(files, Recent, Choice::Hide), files);
+    }
+
+    #[test]
+    fn a_side_offers_the_halves_of_its_views_as_drop_zones() {
+        assert!(side_zones(None, 0.5).is_empty());
+        let one = side_zones(Some(PanelMode::FILES), 0.3);
+        assert_eq!(
+            one,
+            vec![(Zone::Above(Files), 0.5), (Zone::Below(Files), 0.5)]
+        );
+        let two = side_zones(Some(PanelMode::BOOKMARKS_FILES), 0.4);
+        let zs: Vec<Zone> = two.iter().map(|z| z.0).collect();
+        assert_eq!(
+            zs,
+            vec![
+                Zone::Above(Bookmarks),
+                Zone::Below(Bookmarks),
+                Zone::Above(Files),
+                Zone::Below(Files)
+            ]
+        );
+        let total: f32 = two.iter().map(|z| z.1).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert!((two[0].1 - 0.2).abs() < 1e-6 && (two[2].1 - 0.3).abs() < 1e-6);
+        // A share that is not a number still adds up.
+        let wild: f32 = side_zones(Some(PanelMode::BOOKMARKS_FILES), f32::NAN)
+            .iter()
+            .map(|z| z.1)
+            .sum();
+        assert!((wild - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2539,20 +3209,60 @@ mod tests {
 
     #[test]
     fn the_panel_edge_drag_does_not_count_the_rail_in_the_width() {
+        let left = |x, window: f32, other| {
+            side_width_at(Side::Left, x, metrics::RAIL_W, window, other, 180.0)
+        };
         // The pointer on the edge of a 260 px panel: rail + 260.
-        assert_eq!(
-            panel_width_at(metrics::RAIL_W + 260.0, 1200.0, 180.0),
-            260.0
-        );
+        assert_eq!(left(metrics::RAIL_W + 260.0, 1200.0, 0.0), 260.0);
         // Never narrower than the minimum, never more than half of what is left of the window.
-        assert_eq!(panel_width_at(0.0, 1200.0, 180.0), 180.0);
-        assert_eq!(
-            panel_width_at(5000.0, 1000.0, 180.0),
-            (1000.0 - metrics::RAIL_W) * 0.5
-        );
+        assert_eq!(left(0.0, 1200.0, 0.0), 180.0);
+        assert_eq!(left(5000.0, 1000.0, 0.0), (1000.0 - metrics::RAIL_W) * 0.5);
         // The content keeps its least width beside the rail and the panel.
-        let w = panel_width_at(900.0, 400.0, 180.0);
+        let w = left(900.0, 400.0, 0.0);
         assert!(w + metrics::RAIL_W + crate::ui::split::MIN_CONTENT <= 400.0 + 1e-3 || w <= 180.0);
+        assert!(left(f32::NAN, 1200.0, 0.0) >= 0.0);
+    }
+
+    #[test]
+    fn the_right_side_is_dragged_from_its_left_edge_and_both_leave_the_terminal_room() {
+        use crate::ui::split::{GRIP_WIDTH, MIN_CONTENT};
+        let (start, end) = (metrics::RAIL_W, 1400.0);
+        // The pointer 300 px left of the window's right edge: 300 wide.
+        assert_eq!(
+            side_width_at(Side::Right, end - 300.0, start, end, 0.0, 180.0),
+            300.0
+        );
+        // With a wide left side, the right one stops where the terminal keeps its least width.
+        let left = 600.0;
+        let r = side_width_at(Side::Right, start, start, end, left, 180.0);
+        assert!(
+            left + r + 2.0 * GRIP_WIDTH + MIN_CONTENT <= end - start + 1e-3,
+            "{r}"
+        );
+        // And the left one the same with the right one open.
+        let l = side_width_at(Side::Left, end, start, end, 500.0, 180.0);
+        assert!(l + 500.0 + 2.0 * GRIP_WIDTH + MIN_CONTENT <= end - start + 1e-3);
+    }
+
+    #[test]
+    fn two_remembered_widths_that_do_not_fit_together_give_way_in_proportion() {
+        use crate::ui::split::{GRIP_WIDTH, MIN_CONTENT};
+        // They fit: drawn as remembered.
+        assert_eq!(fit_sides(1200.0, Some(260.0), Some(300.0)), (260.0, 300.0));
+        assert_eq!(fit_sides(1200.0, Some(260.0), None), (260.0, 0.0));
+        assert_eq!(fit_sides(1200.0, None, None), (0.0, 0.0));
+        // A narrower window: both shrink by the same share, the terminal keeps its least width.
+        let room = 800.0;
+        let (l, r) = fit_sides(room, Some(400.0), Some(400.0));
+        assert!((l - r).abs() < 1e-3);
+        assert!((l + r + 2.0 * GRIP_WIDTH + MIN_CONTENT - room).abs() < 1e-3);
+        let (l, r) = fit_sides(room, Some(600.0), Some(200.0));
+        assert!((l / r - 3.0).abs() < 1e-3, "{l} {r}");
+        // Nonsense in, nothing negative out.
+        let (l, r) = fit_sides(f32::NAN, Some(f32::NAN), Some(-5.0));
+        assert!(l >= 0.0 && r >= 0.0);
+        let (l, r) = fit_sides(100.0, Some(300.0), Some(300.0));
+        assert!(l >= 0.0 && r >= 0.0 && l + r <= 1e-3);
     }
 
     #[test]
@@ -2594,30 +3304,47 @@ mod tests {
             PanelMode::pair(Files, QuickCommands),
         ] {
             assert_eq!(PanelMode::parse_list(&mode.to_list()), Some(mode));
-            let s = PanelState {
-                mode,
-                ..PanelState::default()
+            let back = read_back(&written(dk(sl(mode))));
+            assert_eq!(back.sides, sl(mode));
+            // The same views on the right, nothing on the left.
+            let right = Sides {
+                left: None,
+                right: Some(mode),
             };
-            let stored: std::collections::HashMap<&str, serde_json::Value> =
-                s.to_settings().into_iter().collect();
-            let back = PanelState::from_settings(
-                |k| stored.get(k).and_then(|v| v.as_str()).map(str::to_string),
-                |k| stored.get(k).and_then(|v| v.as_f64()),
-            );
-            assert_eq!(back.mode, mode);
+            assert_eq!(read_back(&written(dk(right))).sides, right);
         }
-        // The old key is written too, as the nearest old value.
-        let both = PanelState {
-            mode: PanelMode::BOOKMARKS_FILES,
-            ..PanelState::default()
-        };
-        assert!(
-            both.to_settings()
-                .iter()
-                .any(|(k, v)| *k == keys::MODE && v == "both")
-        );
+        // The old key is written too, as the nearest old value of the left side.
+        let both = written(dk(sl(PanelMode::BOOKMARKS_FILES)));
+        assert_eq!(both.get(keys::MODE).and_then(|v| v.as_str()), Some("both"));
         assert_eq!(PanelMode::pair(Recent, Files).as_str(), "files");
         assert_eq!(PanelMode::RECENT.as_str(), "bookmarks");
+        // Nothing on the left: the old key is removed (so it cannot win over the empty list)
+        // and the list is empty.
+        let empty = dk(Sides {
+            left: None,
+            right: Some(PanelMode::FILES),
+        });
+        let values = empty.to_settings();
+        assert!(values.iter().any(|(k, v)| *k == keys::MODE && v.is_none()));
+        assert!(
+            values
+                .iter()
+                .any(|(k, v)| *k == keys::VIEWS && v.as_ref().and_then(|v| v.as_str()) == Some(""))
+        );
+        // Every key is written or removed in the one save.
+        let ks: Vec<&str> = values.iter().map(|(k, _)| *k).collect();
+        for k in [
+            keys::MODE,
+            keys::VIEWS,
+            keys::SPLIT,
+            keys::RIGHT_VIEWS,
+            keys::RIGHT_SPLIT,
+            keys::FILES_SPLIT,
+            keys::SBS_SPLIT,
+            keys::ARRANGE,
+        ] {
+            assert!(ks.contains(&k), "{k}");
+        }
     }
 
     #[test]
@@ -2632,20 +3359,20 @@ mod tests {
             ("", PanelMode::BOOKMARKS),
         ] {
             let st =
-                PanelState::from_settings(|k| (k == keys::MODE).then(|| old.to_string()), |_| None);
-            assert_eq!(st.mode, want, "old value {old:?}");
+                Docking::from_settings(|k| (k == keys::MODE).then(|| old.to_string()), |_| None);
+            assert_eq!(st.sides, sl(want), "old value {old:?}");
         }
         // Neither key: the default.
         assert_eq!(
-            PanelState::from_settings(|_| None, |_| None).mode,
-            PanelMode::BOOKMARKS
+            Docking::from_settings(|_| None, |_| None).sides,
+            sl(PanelMode::BOOKMARKS)
         );
     }
 
     #[test]
     fn the_new_list_wins_over_the_old_value_and_junk_in_it_is_skipped() {
         let read = |views: &str, old: Option<&str>| {
-            PanelState::from_settings(
+            Docking::from_settings(
                 |k| match k {
                     k if k == keys::VIEWS => Some(views.to_string()),
                     k if k == keys::MODE => old.map(str::to_string),
@@ -2653,7 +3380,9 @@ mod tests {
                 },
                 |_| None,
             )
-            .mode
+            .sides
+            .left
+            .unwrap_or(PanelMode::QUICK_COMMANDS)
         };
         assert_eq!(
             read("recent,files", Some("files")),
@@ -2695,13 +3424,66 @@ mod tests {
         );
         // Nothing usable in the list: the old value, then the bookmark list.
         assert_eq!(read("nonsense", Some("both")), PanelMode::BOOKMARKS_FILES);
-        assert_eq!(read("", None), PanelMode::BOOKMARKS);
+        assert_eq!(read("nonsense", None), PanelMode::BOOKMARKS);
+        assert_eq!(read("", Some("files")), PanelMode::FILES);
         assert_eq!(read("transfers", None), PanelMode::alone(Transfers));
         // The old key is written with it as the bookmark list: the list still wins.
         assert_eq!(
             PanelMode::from_stored(Some("transfers"), Some("bookmarks")),
             Some(PanelMode::alone(Transfers))
         );
+        // An empty list and no old word: nothing on the left (written so when every view was
+        // moved to the right).
+        let left = |views: &str| {
+            Docking::from_settings(|k| (k == keys::VIEWS).then(|| views.to_string()), |_| None)
+                .sides
+                .left
+        };
+        assert_eq!(left(""), None);
+        assert_eq!(left("  "), None);
+    }
+
+    #[test]
+    fn a_view_listed_on_both_sides_is_read_on_the_left() {
+        let read = |left: &str, right: &str| {
+            Docking::from_settings(
+                |k| match k {
+                    k if k == keys::VIEWS => Some(left.to_string()),
+                    k if k == keys::RIGHT_VIEWS => Some(right.to_string()),
+                    _ => None,
+                },
+                |_| None,
+            )
+            .sides
+        };
+        assert_eq!(
+            read("files", "files,transfers"),
+            Sides {
+                left: Some(PanelMode::FILES),
+                right: Some(PanelMode::alone(Transfers)),
+            }
+        );
+        assert_eq!(
+            read("files", "files"),
+            Sides {
+                left: Some(PanelMode::FILES),
+                right: None,
+            }
+        );
+        // Junk on the right is nothing there.
+        assert_eq!(read("bookmarks", "zzz").right, None);
+        // An old layout moved by the retired switch still leaves the right side consistent.
+        let st = Docking::from_settings(
+            |k| match k {
+                k if k == keys::VIEWS => Some("files".to_string()),
+                k if k == keys::SIDE => Some("both".to_string()),
+                k if k == keys::RIGHT_VIEWS => Some("local_files,quick_commands".to_string()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(st.sides.left, Some(PanelMode::BOTH_BROWSERS));
+        assert_eq!(st.sides.right, Some(PanelMode::QUICK_COMMANDS));
     }
 }
 
@@ -2826,22 +3608,32 @@ mod sidebar_tests {
     #[test]
     fn the_transfers_view_is_kept_only_while_it_is_on_screen() {
         use View::{Files, Transfers};
-        let alone = PanelMode::alone(Transfers);
-        let pair = PanelMode::pair(Files, Transfers);
-        // Needed: the panel is open, shows it, and it is not folded to a bar.
+        let alone = Sides::left_only(PanelMode::alone(Transfers));
+        let pair = Sides::left_only(PanelMode::pair(Files, Transfers));
+        let right = Sides {
+            left: Some(PanelMode::FILES),
+            right: Some(PanelMode::alone(Transfers)),
+        };
+        // Needed: the panel is open, a side shows it, and it is not folded to a bar.
         assert!(transfers_panel_needed(true, alone, false));
         assert!(transfers_panel_needed(true, pair, false));
+        assert!(transfers_panel_needed(true, right, false));
         // Collapsed panel, folded half, or another view: not needed (its refresh stops).
         assert!(!transfers_panel_needed(false, alone, false));
         assert!(!transfers_panel_needed(true, pair, true));
-        assert!(!transfers_panel_needed(true, PanelMode::FILES, false));
-        assert!(!transfers_panel_needed(true, PanelMode::BOOKMARKS, false));
+        let files = Sides::left_only(PanelMode::FILES);
+        assert!(!transfers_panel_needed(true, files, false));
+        assert!(!transfers_panel_needed(true, Sides::default(), false));
     }
 
     #[test]
     fn the_transfers_action_shows_and_hides_the_view() {
         use View::{Files, Transfers};
-        let rs = |mode, open| RailState { mode, open };
+        let rs = |mode, open| RailState {
+            sides: Sides::left_only(mode),
+            open,
+            last: LastSides::default(),
+        };
         // Not shown: it is shown alone and the panel opens.
         let s = rs(PanelMode::FILES, true);
         assert_eq!(transfers_toggle(s), rs(PanelMode::alone(Transfers), true));

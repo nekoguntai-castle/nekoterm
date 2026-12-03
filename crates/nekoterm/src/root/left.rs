@@ -13,7 +13,7 @@ use super::*;
 use crate::files::local::{LocalEvent, LocalView};
 use crate::files::{BarAction, BarState};
 use crate::left_panel::{
-    self, Arrange, FilesKey, PanelMode, PanelState, Part, Remote, Slot, View, Which,
+    self, Arrange, Docking, FilesKey, Part, Remote, Side, Sides, Slot, View, Which, Zone,
 };
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::widgets::SegPick;
@@ -101,6 +101,14 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
 
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
+const DRAG_RIGHT: u64 = 7003;
+
+/// A side's last plan and what it was made from (for the divider drags and nudges).
+pub(super) type PlanCell = Rc<Cell<Option<(left_panel::DockInput, left_panel::DockPlan)>>>;
+
+/// The payload of a rail icon dragged to dock its view somewhere.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RailDrag(pub View);
 
 impl Root {
     // ------------------------------------------------------------ facts
@@ -147,71 +155,85 @@ impl Root {
         }
     }
 
-    /// Is the files area (the Server view, This computer, or both) on screen?
+    /// Where a side's body last painted: (x, y, width, height) in window coordinates.
+    fn stack_cell(&self, side: Side) -> &Rc<Cell<Option<(f32, f32, f32, f32)>>> {
+        match side {
+            Side::Left => &self.left_stack,
+            Side::Right => &self.right_stack,
+        }
+    }
+
+    /// A side's last plan and what it was made from.
+    fn plan_cell(&self, side: Side) -> &PlanCell {
+        match side {
+            Side::Left => &self.last_plan,
+            Side::Right => &self.right_last_plan,
+        }
+    }
+
+    /// The plan of `side` as it is now: from the size it last painted at and the current state,
+    /// so a query made right after a change (before the next draw) never sees a stale layout.
+    /// None before the side was first drawn, or when it shows nothing.
+    fn side_plan(&self, side: Side) -> Option<left_panel::DockPlan> {
+        let state = self.panel.side_state(side)?;
+        let (mut inp, _) = self.plan_cell(side).get()?;
+        inp.state = state;
+        inp.prefer_bookmarks = self.prefer_bookmarks;
+        inp.active = self.files_active;
+        Some(left_panel::plan(&inp))
+    }
+
+    /// Is `v` on screen (on a side, the sides open)? Not whether it is folded to a bar.
+    pub(super) fn view_on_screen(&self, v: View) -> bool {
+        self.sidebar_visible && self.panel.sides.shows(v)
+    }
+
+    /// Is the files area (the Server view, This computer, or both, on either side) on screen?
     pub(super) fn dock_visible(&self) -> bool {
-        self.sidebar_visible && self.panel.mode.shows_files()
+        self.view_on_screen(View::Files) || self.view_on_screen(View::LocalFiles)
     }
 
-    /// Is the Server view (the docked remote browser) on screen?
+    /// Is the Server view (the docked remote browser) on screen, on either side?
     pub(super) fn server_visible(&self) -> bool {
-        self.sidebar_visible && self.panel.mode.shows_server()
+        self.view_on_screen(View::Files)
     }
 
-    /// Is the dedicated Quick Commands drawer currently shown in the left panel?
-    pub(super) fn quick_drawer_shown(&self) -> bool {
-        if !self.sidebar_visible || !self.panel.mode.shows_quick_commands() {
+    /// Is `v`, a view that is not a browser, drawn on its side (not folded to a bar beside a
+    /// files area in a side too short for both)?
+    fn other_half_shown(&self, v: View) -> bool {
+        if !self.sidebar_visible {
             return false;
         }
-        // Beside the Files view in a panel too short for both, it may be folded to a bar.
-        if self.panel.mode.shows_files()
-            && let Some((mut inp, _)) = self.last_plan.get()
-        {
-            inp.state = self.panel;
-            inp.prefer_bookmarks = self.prefer_bookmarks;
-            inp.active = self.files_active;
-            return left_panel::plan(&inp).bookmarks.is_shown();
-        }
-        true
+        let Some(side) = self.panel.sides.side_of(v) else {
+            return false;
+        };
+        self.side_plan(side).is_none_or(|p| p.bookmarks.is_shown())
+    }
+
+    /// Is the dedicated Quick Commands drawer currently shown (on either side)?
+    pub(super) fn quick_drawer_shown(&self) -> bool {
+        self.other_half_shown(View::QuickCommands)
     }
 
     /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
     pub(super) fn bookmarks_shown(&self) -> bool {
-        if !self.sidebar_visible || !self.panel.mode.shows_bookmarks() {
-            return false;
-        }
-        if let Some((mut inp, _)) = self.last_plan.get() {
-            inp.state = self.panel;
-            inp.prefer_bookmarks = self.prefer_bookmarks;
-            inp.active = self.files_active;
-            left_panel::plan(&inp).bookmarks.is_shown()
-        } else {
-            true
-        }
+        self.other_half_shown(View::Bookmarks)
     }
 
-    /// Which browsers in the docked Files view are currently drawn: `(local_shown, remote_shown)`.
-    /// Recomputes the plan against current `panel`, `prefer_bookmarks`, and `files_active` so
-    /// focus queries made right after a state change (before the next `render`) never see a stale
-    /// layout.
+    /// Which browsers are currently drawn, wherever they are docked: `(local_shown,
+    /// remote_shown)`.
     fn dock_shown_sides(&self) -> (bool, bool) {
-        if !self.dock_visible() {
-            return (false, false);
-        }
-        if let Some((mut inp, _)) = self.last_plan.get() {
-            inp.state = self.panel;
-            inp.prefer_bookmarks = self.prefer_bookmarks;
-            inp.active = self.files_active;
-            let plan = left_panel::plan(&inp);
-            (
-                plan.files.is_shown() && plan.local.is_shown(),
-                plan.files.is_shown() && plan.remote.is_shown(),
-            )
-        } else {
-            (
-                self.panel.mode.shows_local_files(),
-                self.panel.mode.shows_server(),
-            )
-        }
+        let drawn = |v: View, part: fn(&left_panel::DockPlan) -> Part| {
+            self.view_on_screen(v)
+                && self.panel.sides.side_of(v).is_some_and(|side| {
+                    self.side_plan(side)
+                        .is_none_or(|p| p.files.is_shown() && part(&p).is_shown())
+                })
+        };
+        (
+            drawn(View::LocalFiles, |p| p.local),
+            drawn(View::Files, |p| p.remote),
+        )
     }
 
     /// Index of the docked remote browser currently shown for the active tab, if any.
@@ -272,12 +294,10 @@ impl Root {
         // Every settings write (the panel's own included) reloads the settings. A read that
         // started before the panel's last write landed is older than the panel's own state and
         // is dropped (it put an old Show mode back); a newer one (an import) applies.
-        let stored = PanelState::from_settings(s, f);
-        let current = self
-            .panel_loaded
-            .then_some((self.panel, self.panel_saved_mode));
+        let stored = Docking::from_settings(s, f);
+        let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
         let read = read_gen.unwrap_or(u64::MAX);
-        if let Some((state, saved_mode)) = left_panel::on_reload(
+        if let Some((state, saved)) = left_panel::on_reload(
             current,
             stored,
             read,
@@ -285,14 +305,22 @@ impl Root {
             self.panel_pending_writes,
         ) {
             self.panel = state;
-            self.panel_saved_mode = saved_mode;
+            self.panel_saved = saved;
             self.panel_loaded = true;
+            self.view_last = self.view_last.record(state.sides);
             // A layout of the old Remote / Local / Both switch was just moved to the two browser
             // views: write it back now, which removes the old key, so the next start does not
             // move a later choice again.
-            if PanelState::needs_migration_write(|k| settings.extra.contains_key(k)) {
+            if Docking::needs_migration_write(|k| settings.extra.contains_key(k)) {
                 self.save_panel(cx);
             }
+        }
+        if let Some(w) = settings
+            .extra
+            .get(left_panel::keys::RIGHT_WIDTH)
+            .and_then(|v| v.as_f64())
+        {
+            self.right_width = w as f32;
         }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
@@ -314,14 +342,14 @@ impl Root {
         self.ensure_local(window, cx);
     }
 
-    /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`):
-    /// transient reveals never become the saved choice. One atomic transaction for all keys
+    /// Write the panel state. The views are the ones the user chose (`panel_saved`): transient
+    /// reveals never become the saved choice. One atomic transaction for all keys of both sides
     /// (the retired ones are removed in it); while writes are in flight, reloads cannot overwrite
     /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
     /// than it (see `load_panel`).
     fn save_panel(&mut self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
-        kept.mode = self.panel_saved_mode;
+        kept.sides = self.panel_saved;
         let values = kept.to_settings();
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
@@ -329,7 +357,14 @@ impl Root {
             move |s| {
                 let _ = s.store().update_settings(|st| {
                     for (k, v) in values {
-                        st.extra.insert(k.to_string(), v);
+                        match v {
+                            Some(v) => {
+                                st.extra.insert(k.to_string(), v);
+                            }
+                            None => {
+                                st.extra.remove(k);
+                            }
+                        }
                     }
                     for k in left_panel::keys_retired() {
                         st.extra.remove(k);
@@ -344,7 +379,7 @@ impl Root {
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local.is_some() || !self.panel.mode.shows_local_files() {
+        if self.local.is_some() || !self.panel.sides.shows(View::LocalFiles) {
             return;
         }
         let view = cx.new(LocalView::new);
@@ -387,12 +422,13 @@ impl Root {
         self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
-            let restore = next.mode;
-            self.panel.mode = restore;
-            self.panel_saved_mode = restore;
+            self.panel.sides = next.sides;
+            self.panel_saved = next.sides;
+            self.view_last = next.last;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
-            if self.sidebar_forced {
+            // `!next.open`: the drawer was the only view on screen (the sides collapse).
+            if self.sidebar_forced || !next.open {
                 self.set_sidebar_visible(false, window, cx);
             } else if opened_for_drawer {
                 self.apply_sidebar_shown(window, cx);
@@ -408,45 +444,45 @@ impl Root {
             self.quick_drawer_opened_sidebar = true;
             self.apply_sidebar_shown(window, cx);
         }
-        self.set_panel_mode_inner(next.mode, true, window, cx);
+        self.set_sides_inner(next.sides, true, window, cx);
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
     }
 
-    /// The switch at the top of the panel.
-    pub(super) fn set_panel_mode(
-        &mut self,
-        mode: PanelMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_panel_mode_inner(mode, true, window, cx);
+    /// What the two sides show, as the user chose it (saved).
+    pub(super) fn set_sides(&mut self, sides: Sides, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_sides_inner(sides, true, window, cx);
     }
 
-    fn set_panel_mode_inner(
+    fn set_sides_inner(
         &mut self,
-        mode: PanelMode,
+        sides: Sides,
         save: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_in_left = self.left_has_focus(window, cx);
-        let changed = self.panel_saved_mode != mode;
-        if !mode.shows_quick_commands() {
-            self.quick_drawer_prev_mode = mode;
-        } else if !self.panel.mode.shows_quick_commands() {
-            self.quick_drawer_prev_mode = self.panel.mode;
+        let changed = self.panel_saved != sides;
+        // What the drawer's side goes back to when the drawer alone is toggled off
+        // (`left_panel::quick_toggle`).
+        let qc = View::QuickCommands;
+        if !sides.shows(qc) {
+            self.quick_drawer_prev_mode = sides.get(self.view_last.get(qc));
+        } else if !self.panel.sides.shows(qc) {
+            self.quick_drawer_prev_mode =
+                self.panel.sides.get(sides.side_of(qc).unwrap_or_default());
         }
-        self.panel.mode = mode;
-        self.panel_saved_mode = mode;
+        self.panel.sides = sides;
+        self.panel_saved = sides;
+        self.view_last = self.view_last.record(sides);
         if save && changed {
             self.save_panel(cx);
         }
-        if !mode.shows_quick_commands() && self.quick_drawer_opened_sidebar {
+        if !sides.shows(qc) && self.quick_drawer_opened_sidebar {
             self.quick_drawer_opened_sidebar = false;
             self.set_sidebar_visible(true, window, cx);
-        } else if !mode.shows_server() && self.files_reveal_opened_sidebar {
+        } else if !sides.shows(View::Files) && self.files_reveal_opened_sidebar {
             self.files_reveal_opened_sidebar = false;
             self.set_sidebar_visible(true, window, cx);
         } else if !self.sidebar_visible {
@@ -455,10 +491,10 @@ impl Root {
         self.ensure_local(window, cx);
         // Choosing Server for an SSH tab is a request for its files: connect now (the one place
         // that opens a connection by itself; following tab switches never does).
-        if mode.shows_server() {
+        if sides.shows(View::Files) {
             self.open_dock_for_active(window, cx);
         }
-        if mode.shows_quick_commands() {
+        if sides.shows(qc) {
             self.sync_quick_drawer_bookmark(cx);
             self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         }
@@ -473,8 +509,15 @@ impl Root {
     /// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
     /// Server view's place (as the old switch's Local did).
     fn show_local_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = self.panel.mode.replacing(View::Files, View::LocalFiles);
-        self.set_panel_mode(mode, window, cx);
+        let sides = self.panel.sides;
+        let Some(side) = sides.side_of(View::Files) else {
+            return;
+        };
+        let Some(mode) = sides.get(side) else {
+            return;
+        };
+        let next = sides.put(side, mode.replacing(View::Files, View::LocalFiles));
+        self.set_sides(next, window, cx);
     }
 
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
@@ -485,17 +528,11 @@ impl Root {
             self.prefer_bookmarks = true;
             cx.notify();
         }
-        if !self.panel.mode.shows_bookmarks() {
-            // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
-            self.panel.mode = if self.panel.mode.shows_server() {
-                PanelMode::pair(View::Bookmarks, View::Files)
-            } else if self.panel.mode.shows_local_files() {
-                PanelMode::pair(View::Bookmarks, View::LocalFiles)
-            } else if self.panel.mode.shows_recent() {
-                PanelMode::pair(View::Bookmarks, View::Recent)
-            } else {
-                PanelMode::BOOKMARKS
-            };
+        if let Some((side, mode)) =
+            left_panel::with_bookmarks(self.panel.sides, self.view_last.get(View::Bookmarks))
+        {
+            // For now only: the user's saved choice (`panel_saved`) is not touched.
+            self.panel.sides = self.panel.sides.put(side, mode);
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
@@ -677,6 +714,7 @@ impl Root {
     pub(super) fn reveal_dock_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (next_panel, prefer_bookmarks, opened_sidebar) = left_panel::reveal_dock_files_state(
             self.panel,
+            self.view_last.get(View::Files),
             self.sidebar_visible,
             self.files_reveal_opened_sidebar,
         );
@@ -1313,16 +1351,18 @@ impl Root {
             active.as_ref(),
             self.docks.iter().map(|d| &d.host),
         ) {
-            Remote::Shown(i) if self.panel.mode.shows_server() => match &self.docks[i].state.view {
-                Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
-                _ => None,
-            },
+            Remote::Shown(i) if self.panel.sides.shows(View::Files) => {
+                match &self.docks[i].state.view {
+                    Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let local = self
             .local
             .as_ref()
-            .filter(|_| self.panel.mode.shows_local_files())
+            .filter(|_| self.panel.sides.shows(View::LocalFiles))
             .map(|(l, _)| l.focus_handle(cx));
         // In a panel too short for everything, the side that takes the keyboard is the one shown
         // (the files rather than the bookmarks, this browser rather than the other).
@@ -1376,17 +1416,44 @@ impl Root {
 
     // ------------------------------------------------------------ the Files view's toolbar
 
-    /// The browser the toolbar acts on: the only one shown, else the one used last.
+    /// The browser a key for the files acts on: the only one on a side, else the one used last.
     fn acting_side(&self) -> Which {
-        left_panel::acting_side(self.panel.mode, self.files_active)
+        match (
+            self.panel.sides.shows(View::LocalFiles),
+            self.panel.sides.shows(View::Files),
+        ) {
+            (true, false) => Which::Local,
+            (false, true) => Which::Remote,
+            _ => self.files_active,
+        }
     }
 
-    /// Are both browsers (Server and This computer) shown together?
+    /// The browser the toolbar of the files area on `side` acts on: the only one there, else
+    /// (both there) the one used last.
+    fn acting_on(&self, side: Side) -> Which {
+        match self.panel.sides.get(side) {
+            Some(m) => left_panel::acting_side(m, self.files_active),
+            None => self.files_active,
+        }
+    }
+
+    /// The browser a menu opened for `w` acts on now: `w` while its view is on a side, else
+    /// the other one (so a choice made after it left does nothing, `menu_still_applies`).
+    fn still_acting(&self, w: Which) -> Which {
+        let view = match w {
+            Which::Local => View::LocalFiles,
+            Which::Remote => View::Files,
+        };
+        match (self.panel.sides.shows(view), w) {
+            (true, _) => w,
+            (false, Which::Local) => Which::Remote,
+            (false, Which::Remote) => Which::Local,
+        }
+    }
+
+    /// Are both browsers (Server and This computer) shown together, on one side?
     fn both_browsers(&self) -> bool {
-        matches!(
-            self.panel.mode.browsers(),
-            Some(left_panel::Browsers::Both { .. })
-        )
+        self.panel.sides.browsers_side().is_some()
     }
 
     /// The docked remote browser shown for the active tab, if there is one.
@@ -1429,9 +1496,7 @@ impl Root {
         };
         // A click wins: the keyboard only takes over when it moves, and only into a side that
         // was drawn (gpui keeps the keyboard in a view that is no longer on screen).
-        let (local_shown, remote_shown) = self.last_plan.get().map_or((true, true), |(_, p)| {
-            (p.local.is_shown(), p.remote.is_shown())
-        });
+        let (local_shown, remote_shown) = self.dock_shown_sides();
         let (active, seen) = left_panel::follow_focus(
             self.files_active,
             self.focus_seen,
@@ -1443,17 +1508,18 @@ impl Root {
         self.focus_seen = seen;
     }
 
-    fn bar_state(&self, cx: &gpui::App) -> BarState {
+    fn bar_state(&self, which: Which, cx: &gpui::App) -> BarState {
         let sr = self.shown_remote(cx);
-        self.bar_state_with(sr.as_ref(), cx)
+        self.bar_state_with(which, sr.as_ref(), cx)
     }
 
     fn bar_state_with(
         &self,
+        which: Which,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         cx: &gpui::App,
     ) -> BarState {
-        match self.acting_side() {
+        match which {
             Which::Local => self
                 .local
                 .as_ref()
@@ -1515,13 +1581,19 @@ impl Root {
         cx.notify();
     }
 
-    /// A command of the toolbar, on the side it acts on.
-    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+    /// A command of a toolbar, on the browser it acts on.
+    pub(super) fn bar_act(
+        &mut self,
+        which: Which,
+        a: BarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if a == BarAction::CompareSync {
             self.open_dock_compare(cx);
             return;
         }
-        self.bar_act_on(self.acting_side(), a, window, cx);
+        self.bar_act_on(which, a, window, cx);
     }
 
     fn dock_compare_state(
@@ -1535,7 +1607,7 @@ impl Root {
         }
         // When only the remote browser is shown, Compare opens the local folder picker rather
         // than silently pairing with a hidden local browser.
-        if !self.panel.mode.shows_local_files() {
+        if !self.panel.sides.shows(View::LocalFiles) {
             return (true, "Compare & sync remote folder with a local folder...");
         }
         let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
@@ -1556,7 +1628,7 @@ impl Root {
         if !remote.read(cx).can_compare() {
             return;
         }
-        if !self.panel.mode.shows_local_files() {
+        if !self.panel.sides.shows(View::LocalFiles) {
             remote.update(cx, |v, cx| v.open_compare_picker(cx));
             cx.notify();
             return;
@@ -1598,10 +1670,19 @@ impl Root {
         }
     }
 
-    /// Is the panel too narrow for two lists side by side?
-    fn too_narrow_for_two(&self) -> bool {
-        let w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
-        w - left_panel::metrics::GRIP < 2.0 * left_panel::metrics::MIN_LIST_W
+    /// The width `side` was last drawn at (before its first draw: its remembered width).
+    fn side_drawn_width(&self, side: Side) -> f32 {
+        let stored = match side {
+            Side::Left => self.sidebar_width,
+            Side::Right => self.right_width,
+        };
+        self.stack_cell(side).get().map_or(stored, |m| m.2)
+    }
+
+    /// Is `side` too narrow for two lists side by side?
+    fn too_narrow_for_two(&self, side: Side) -> bool {
+        self.side_drawn_width(side) - left_panel::metrics::GRIP
+            < 2.0 * left_panel::metrics::MIN_LIST_W
     }
 
     // ------------------------------------------------------------ follow the terminal's folder
@@ -1751,27 +1832,35 @@ impl Root {
     }
 
     /// Server and This computer together: side by side or stacked (the "..." menu and the
-    /// palette). Without the two shown, they are shown in the arrangement already chosen
-    /// (`left_panel::mode_for_arrange`), not flipped: the user asked to see both. In a panel too
-    /// narrow for two lists the choice is kept and the user is told why it does not show yet.
+    /// palette). Without the two shown on one side, they are put together on one side
+    /// (`left_panel::arrange_sides`) in the arrangement already chosen, not flipped: the user
+    /// asked to see both. In a panel too narrow for two lists the choice is kept and the user is
+    /// told why it does not show yet.
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.both_browsers() {
             self.panel.arrange = self.panel.arrange.toggled();
         } else {
-            let mode = left_panel::mode_for_arrange(self.panel.mode);
-            self.set_panel_mode_inner(mode, false, window, cx);
+            let sides =
+                left_panel::arrange_sides(self.panel.sides, self.view_last.get(View::Files));
+            self.set_sides_inner(sides, false, window, cx);
         }
         self.save_panel(cx);
-        if self.panel.arrange == Arrange::SideBySide && self.too_narrow_for_two() {
+        let narrow = self
+            .panel
+            .sides
+            .browsers_side()
+            .is_some_and(|s| self.too_narrow_for_two(s));
+        if self.panel.arrange == Arrange::SideBySide && narrow {
             self.toast(
                 ToastLevel::Info,
-                "Side by side needs a wider panel: drag the panel's right edge to the right. Until then the two lists are stacked.".into(),
+                "Side by side needs a wider panel: drag the panel's inner edge to widen it. Until then the two lists are stacked.".into(),
                 cx,
             );
         }
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bar_button(
         &self,
         id: &'static str,
@@ -1779,6 +1868,7 @@ impl Root {
         tip: &str,
         enabled: bool,
         a: BarAction,
+        which: Which,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette;
@@ -1800,7 +1890,7 @@ impl Root {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hsla(hover)))
                 .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
-                    this.bar_act(a, window, cx)
+                    this.bar_act(which, a, window, cx)
                 }));
         } else {
             b = b.opacity(0.6);
@@ -1812,13 +1902,14 @@ impl Root {
     /// edge and its name as a label ("This computer" or "Server: name"), so which one is plain.
     fn files_toolbar(
         &mut self,
+        dock: Side,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use crate::ui::icons;
         let p = self.palette;
-        let side = self.acting_side();
-        let s = self.bar_state_with(shown_remote, cx);
+        let side = self.acting_on(dock);
+        let s = self.bar_state_with(side, shown_remote, cx);
         let (colour, label, label_tooltip) = match side {
             Which::Local => (
                 p.side_local,
@@ -1870,9 +1961,9 @@ impl Root {
             ))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_bar_menu(ev.position, window, cx)
+                    this.open_bar_menu(ev.position, side, window, cx)
                 }),
             );
         let (up_tip, dl_tip, ul_tip, mk_tip) = if remote {
@@ -1913,13 +2004,22 @@ impl Root {
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(hsla(colour)),
             )
-            .child(self.bar_button("files-bar-up", icons::UP, ul_tip, s.up, BarAction::Up, cx))
+            .child(self.bar_button(
+                "files-bar-up",
+                icons::UP,
+                ul_tip,
+                s.up,
+                BarAction::Up,
+                side,
+                cx,
+            ))
             .child(self.bar_button(
                 "files-bar-refresh",
                 icons::REFRESH,
                 "Refresh (F5)",
                 s.refresh,
                 BarAction::Refresh,
+                side,
                 cx,
             ))
             .child(self.bar_button(
@@ -1928,9 +2028,10 @@ impl Root {
                 "Home folder",
                 s.home,
                 BarAction::Home,
+                side,
                 cx,
             ));
-        let panel_w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
+        let panel_w = self.side_drawn_width(dock);
         let pin_shown = crate::files::pins::show_docked_pin_button(remote, panel_w);
         if pin_shown {
             let pin_tip = crate::files::pins::pin_button_tooltip(s.pin_private, s.pin, s.pinned);
@@ -1940,6 +2041,7 @@ impl Root {
                 pin_tip,
                 s.pin,
                 BarAction::TogglePinCurrent,
+                side,
                 cx,
             );
             if s.pinned && s.pin {
@@ -1957,6 +2059,7 @@ impl Root {
             up_tip,
             s.upload,
             BarAction::Upload,
+            side,
             cx,
         ))
         .child(self.bar_button(
@@ -1965,6 +2068,7 @@ impl Root {
             dl_tip,
             s.download,
             BarAction::Download,
+            side,
             cx,
         ))
         .child(self.bar_button(
@@ -1973,6 +2077,7 @@ impl Root {
             mk_tip,
             s.new_folder,
             BarAction::NewFolder,
+            side,
             cx,
         ))
         .when(
@@ -1985,6 +2090,7 @@ impl Root {
                     cmp_tip,
                     cmp_ok,
                     BarAction::CompareSync,
+                    side,
                     cx,
                 ))
             },
@@ -1997,6 +2103,7 @@ impl Root {
     fn open_bar_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,
+        side: Which,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2004,8 +2111,7 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
-        let s = self.bar_state(cx);
-        let side = self.acting_side();
+        let s = self.bar_state(side, cx);
         let mut items = Vec::new();
         if side == Which::Remote {
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
@@ -2101,10 +2207,10 @@ impl Root {
                 "Ctrl+L"
             },
         ));
-        if self.both_browsers() {
+        if let Some(pair_side) = self.panel.sides.browsers_side() {
             let item = match self.panel.arrange {
                 Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack the two lists"),
-                Arrange::Stacked if self.too_narrow_for_two() => {
+                Arrange::Stacked if self.too_narrow_for_two(pair_side) => {
                     MenuItem::new("bar-arrange", "Side by side (widen the panel first)").disabled()
                 }
                 Arrange::Stacked => MenuItem::new("bar-arrange", "The two lists side by side"),
@@ -2126,9 +2232,9 @@ impl Root {
                     this.active_menu = None;
                 }
                 if let MenuEvent::Chosen(id) = ev {
-                    let now = (this.acting_side(), this.active_host(cx).map(|a| a.0));
+                    let now = (this.still_acting(side), this.active_host(cx).map(|a| a.0));
                     if left_panel::menu_still_applies(&opened_for, &now) {
-                        this.bar_menu_chosen(id, window, cx);
+                        this.bar_menu_chosen(id, side, window, cx);
                     } else {
                         this.toast(
                             ToastLevel::Info,
@@ -2147,7 +2253,13 @@ impl Root {
         cx.notify();
     }
 
-    fn bar_menu_chosen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn bar_menu_chosen(
+        &mut self,
+        id: &str,
+        which: Which,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(pin_id) = id.strip_prefix("bar-jump-pin:") {
             if let Some((_, f)) = self.shown_remote(cx) {
                 f.update(cx, |v, cx| v.jump_to_pin(pin_id, cx));
@@ -2177,7 +2289,7 @@ impl Root {
             }
             _ => return,
         };
-        self.bar_act(a, window, cx);
+        self.bar_act(which, a, window, cx);
     }
 
     // ------------------------------------------------------------ drawing
@@ -2348,12 +2460,12 @@ impl Root {
     // ------------------------------------------------------------ the icon rail
 
     /// Keep the Transfers view only while it is on screen: made when it first shows, dropped when
-    /// the panel is collapsed, shows something else, or folds the half to a bar (its store
+    /// the sides are collapsed, show something else, or fold its half to a bar (its store
     /// subscription and refresh tick go with it).
     pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
         let need = left_panel::transfers_panel_needed(
             self.sidebar_visible,
-            self.panel.mode,
+            self.panel.sides,
             self.transfers_folded,
         );
         if need && self.transfers_panel.is_none() {
@@ -2372,52 +2484,52 @@ impl Root {
         self.apply_rail(next, window, cx);
     }
 
-    /// What the rail's clicks work on: the views shown and whether the panel is open.
+    /// What the rail's clicks, drags and menu work on: what each side shows, whether the sides
+    /// are open, and where each view was last.
     fn rail_state(&self) -> left_panel::RailState {
         left_panel::RailState {
-            mode: self.panel.mode,
+            sides: self.panel.sides,
             open: self.sidebar_visible,
+            last: self.view_last,
         }
     }
 
-    /// A click on the icon of `v` (`stack`: with the modifier that adds a second view).
-    pub(super) fn rail_pick(
-        &mut self,
-        v: View,
-        stack: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let s = self.rail_state();
-        let next = if stack {
-            left_panel::ctrl_click(s, v)
-        } else {
-            left_panel::click(s, v)
-        };
+    /// A click on the icon of `v`.
+    pub(super) fn rail_pick(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+        let next = left_panel::click(self.rail_state(), v);
         self.apply_rail(next, window, cx);
     }
 
-    /// Put the panel in the state a rail click or menu choice decided.
+    /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now).
+    fn rail_drop(&mut self, v: View, z: Zone, window: &mut Window, cx: &mut Context<Self>) {
+        self.rail_drag = None;
+        let next = left_panel::place(self.rail_state(), v, z);
+        self.apply_rail(next, window, cx);
+    }
+
+    /// Put the sides in the state a rail click, drop or menu choice decided.
     fn apply_rail(
         &mut self,
         next: left_panel::RailState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.view_last = next.last;
         if !next.open {
             // Collapse to the rail: the views are kept for when it opens again.
             self.set_sidebar_visible(false, window, cx);
             cx.notify();
             return;
         }
-        self.set_panel_mode(next.mode, window, cx);
-        // A mode that is already the saved one and a hidden panel: the mode call opens it.
+        self.set_sides(next.sides, window, cx);
+        // Sides that are already the saved ones and hidden: the call above opens them.
         if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
         }
     }
 
-    /// The right-click menu of a rail icon: Show alone, Show below each other shown view, Hide.
+    /// The right-click menu of a rail icon: Dock left, Dock right, Stack with each other shown
+    /// view, Hide.
     pub(super) fn open_rail_menu(
         &mut self,
         v: View,
@@ -2435,8 +2547,9 @@ impl Root {
             .enumerate()
             .map(|(i, c)| {
                 let label = match c {
-                    left_panel::Choice::ShowAlone => "Show alone".to_string(),
-                    left_panel::Choice::ShowBelow(o) => format!("Show below {}", o.label()),
+                    left_panel::Choice::Dock(Side::Left) => "Dock left".to_string(),
+                    left_panel::Choice::Dock(Side::Right) => "Dock right".to_string(),
+                    left_panel::Choice::StackWith(o) => format!("Stack with {}", o.label()),
                     left_panel::Choice::Hide => "Hide".to_string(),
                 };
                 MenuItem::new(format!("rail-{i}"), label)
@@ -2486,12 +2599,11 @@ impl Root {
             ),
             View::Bookmarks | View::Recent => v.label().to_string(),
         };
-        let key = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
+        let state = match (shown, self.panel.sides.side_of(v)) {
+            (true, Some(Side::Right)) => " - shown on the right",
+            (true, _) => " - shown",
+            (false, _) => "",
         };
-        let state = if shown { " - shown" } else { "" };
         let running_note = crate::transfers_view::badge_tip(running)
             .filter(|_| v == View::Transfers)
             .map(|t| format!(" {t}."))
@@ -2502,12 +2614,12 @@ impl Root {
             ""
         };
         let pair_note = if v.is_browser() {
-            " Server and This computer shown together share one toolbar: drag files between them."
+            " Server and This computer can be docked on opposite sides, or stacked on one side with one toolbar: drag files between them."
         } else {
             ""
         };
         format!(
-            "{name}{state}.{running_note} Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{pair_note}{note}"
+            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, or stack it with a shown view. Right-click: more.{pair_note}{note}"
         )
     }
 
@@ -2577,14 +2689,20 @@ impl Root {
                     if !ev.standard_click() {
                         return;
                     }
-                    let m = ev.modifiers();
-                    let stack = if cfg!(target_os = "macos") {
-                        m.platform
-                    } else {
-                        m.control
-                    };
-                    this.rail_pick(v, stack, window, cx);
+                    this.rail_pick(v, window, cx);
                 }))
+                // Dragged: drop zones show at both edges and on the docked views
+                // (`dock_zones`); a drop anywhere else does nothing.
+                .on_drag(RailDrag(v), {
+                    let me = cx.entity();
+                    move |d: &RailDrag, _at, _w, cx| {
+                        me.update(cx, |r, cx| {
+                            r.rail_drag = Some(d.0);
+                            cx.notify();
+                        });
+                        crate::ui::toolbar::make_drag_ghost(d.0.label().to_string(), p, cx)
+                    }
+                })
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -2661,14 +2779,19 @@ impl Root {
         }
     }
 
-    /// The whole content of the left panel: the views the rail chose, laid out by
-    /// [`left_panel::plan`] when the Files view is among them.
-    pub(super) fn left_column(
+    /// The whole content of one side: the views docked there, laid out by [`left_panel::plan`]
+    /// when a browser is among them. While a rail icon is dragged, the halves of its views are
+    /// drop zones over it.
+    pub(super) fn side_column(
         &mut self,
+        side: Side,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let mode = self.panel.mode;
+        let Some(state) = self.panel.side_state(side) else {
+            return div().into_any_element();
+        };
+        let mode = state.mode;
         let slots = mode.slots();
         let me = cx.entity();
         let other_slot = slots.iter().copied().find(|s| *s != Slot::Files);
@@ -2687,7 +2810,7 @@ impl Root {
         if slots.contains(&Slot::Quick) {
             self.sync_quick_drawer_bookmark(cx);
         }
-        // The plan, from the size the panel body had when it last painted.
+        // The plan, from the size the side's body had when it last painted.
         let shown_remote = self.shown_remote(cx);
         let content = match other_slot {
             Some(Slot::Sidebar(_)) => self.sidebar.read(cx).content_height(),
@@ -2695,10 +2818,11 @@ impl Root {
             _ => 100_000.0,
         };
         self.follow_focus_with(shown_remote.as_ref(), window, cx);
-        let (w, h) = match self.left_stack.get() {
+        let (stack_cell, plan_cell) = (self.stack_cell(side).clone(), self.plan_cell(side).clone());
+        let (w, h) = match stack_cell.get() {
             Some((_, _, w, h)) => (w, h),
             None => (
-                self.sidebar_width,
+                self.side_drawn_width(side),
                 f32::from(window.viewport_size().height)
                     - crate::ui::tabs::TAB_BAR_HEIGHT
                     - self.toolbar_height(),
@@ -2707,30 +2831,60 @@ impl Root {
         // What the remote side draws besides its usual parts (the row of open browsers, the
         // transfer strip, a banner of its connection): its height less its list's and the usual
         // parts', from the last draw.
-        if let (Some((_, _, _, side_h)), Some(list_h)) = (
-            self.remote_side.get(),
-            shown_remote
-                .as_ref()
-                .and_then(|(_, f)| f.read(cx).list_height()),
-        ) {
+        if mode.shows_server()
+            && let (Some((_, _, _, side_h)), Some(list_h)) = (
+                self.remote_side.get(),
+                shown_remote
+                    .as_ref()
+                    .and_then(|(_, f)| f.read(cx).list_height()),
+            )
+        {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
             self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
         }
         let input = left_panel::DockInput {
             width: w,
             height: h,
-            state: self.panel,
+            state,
             bookmarks_content: content,
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
             remote_extra: self.remote_extra,
         };
         let plan = left_panel::plan(&input);
-        self.last_plan.set(Some((input, plan)));
+        plan_cell.set(Some((input, plan)));
         // The Transfers view lives only while it is drawn (not folded to a bar).
-        self.transfers_folded =
-            mode.shows_files() && other_slot == Some(Slot::Transfers) && !plan.bookmarks.is_shown();
+        if mode.shows_transfers() {
+            self.transfers_folded = mode.shows_files()
+                && other_slot == Some(Slot::Transfers)
+                && !plan.bookmarks.is_shown();
+        }
         self.sync_transfers_panel(cx);
+
+        // While a rail icon is dragged: the halves of this side's views take a drop. The first
+        // view's share of the height is the one drawn.
+        let dragging = self.rail_drag.is_some() && cx.has_active_drag();
+        let first_h = match (mode.second(), slots.len()) {
+            (None, _) => h,
+            (Some(_), 2) if !mode.shows_files() => left_panel::pair_sizes(h, state.split).0,
+            (Some(_), 2) if files_first => plan.files.size(),
+            (Some(_), 2) => plan.bookmarks.size(),
+            // Two views drawn as one: Server and This computer (stacked: the toolbar and the
+            // first list), or Bookmarks with Recent.
+            _ if mode.shows_files() && !plan.side_by_side => {
+                left_panel::metrics::TOOLBAR
+                    + if plan.local_first {
+                        plan.local.size()
+                    } else {
+                        plan.remote.size()
+                    }
+            }
+            _ => h / 2.0,
+        };
+        let zones = dragging.then(|| {
+            let share = if h > 1.0 { first_h / h } else { 0.5 };
+            self.zone_overlay(left_panel::side_zones(Some(mode), share), cx)
+        });
 
         let mut body = div()
             .relative()
@@ -2738,20 +2892,24 @@ impl Root {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(Self::measure(self.left_stack.clone(), me.clone()));
+            .child(Self::measure(stack_cell.clone(), me.clone()));
+        let (stack_id, stack_drag) = match side {
+            Side::Left => ("left-stack", DRAG_LEFT),
+            Side::Right => ("right-stack", DRAG_RIGHT),
+        };
 
         // Two views that are not the Files view: stacked with a divider, or one alone.
         if !mode.shows_files() {
-            let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
+            let (stack, last) = (stack_cell.clone(), plan_cell.clone());
             let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
             let two: Vec<Slot> = slots.clone();
             if let [a, b] = two[..] {
-                let (ha, _) = left_panel::pair_sizes(h, self.panel.split);
+                let (ha, _) = left_panel::pair_sizes(h, state.split);
                 body = body
                     .child(self.other_half(a).h(px(ha)).flex_none())
                     .child(self.divider(
-                        "left-stack",
-                        DRAG_LEFT,
+                        stack_id,
+                        stack_drag,
                         Axis::Vertical,
                         false,
                         move |y, _w, cx| {
@@ -2761,15 +2919,16 @@ impl Root {
                             };
                             let f = left_panel::pair_split_at(y, top, height);
                             d1.update(cx, |r, cx| {
-                                r.panel.split = f;
+                                *r.panel.split_mut(side) = f;
                                 cx.notify();
                             })
                         },
                         move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
                         move |dy, _w, cx| {
                             d3.update(cx, |r, cx| {
-                                r.panel.split = left_panel::clamp_split(f64::from(
-                                    r.panel.split + dy / (h - left_panel::metrics::GRIP).max(1.0),
+                                let s = r.panel.split(side);
+                                *r.panel.split_mut(side) = left_panel::clamp_split(f64::from(
+                                    s + dy / (h - left_panel::metrics::GRIP).max(1.0),
                                 ));
                                 r.save_panel(cx);
                                 cx.notify();
@@ -2780,7 +2939,7 @@ impl Root {
             } else if let Some(a) = two.first() {
                 body = body.child(self.other_half(*a).flex_1().min_h(px(0.0)));
             }
-            return body.into_any_element();
+            return body.children(zones).into_any_element();
         }
 
         // The Files view, alone or with one other view above or below it.
@@ -2810,12 +2969,12 @@ impl Root {
         let divider_child: Option<gpui::AnyElement> = (plan.bookmarks.is_shown()
             && plan.files.is_shown())
         .then(|| {
-            let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
+            let (stack, last) = (stack_cell.clone(), plan_cell.clone());
             let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
             let last2 = last.clone();
             self.divider(
-                "left-stack",
-                DRAG_LEFT,
+                stack_id,
+                stack_drag,
                 Axis::Vertical,
                 false,
                 // The other half follows the pointer between its least height and what it
@@ -2832,7 +2991,7 @@ impl Root {
                     };
                     let f = left_panel::bookmarks_split_at(y, top, &input);
                     d1.update(cx, |r, cx| {
-                        r.panel.split = f;
+                        *r.panel.split_mut(side) = f;
                         cx.notify();
                     })
                 },
@@ -2845,7 +3004,7 @@ impl Root {
                     let dy = if files_first { -dy } else { dy };
                     let f = left_panel::bookmarks_split_at(plan.bookmarks.size() + dy, 0.0, &input);
                     d3.update(cx, |r, cx| {
-                        r.panel.split = f;
+                        *r.panel.split_mut(side) = f;
                         r.save_panel(cx);
                         cx.notify();
                     })
@@ -2863,7 +3022,7 @@ impl Root {
                 r.prefer_bookmarks = false
             })),
             Part::Shown(_) => {
-                let files = self.files_view(&plan, shown_remote.as_ref(), cx);
+                let files = self.files_view(side, &plan, shown_remote.as_ref(), cx);
                 Some(
                     div()
                         .debug_selector(|| "left-files".to_string())
@@ -2886,7 +3045,91 @@ impl Root {
                 .children(divider_child)
                 .children(files_child);
         }
-        body.into_any_element()
+        body.children(zones).into_any_element()
+    }
+
+    /// The drop zones over a side while a rail icon is dragged: one band per zone, top to
+    /// bottom, each its share of the height high (`left_panel::side_zones`).
+    fn zone_overlay(&self, zones: Vec<(Zone, f32)>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut col = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col();
+        for (z, share) in zones {
+            let label = match z {
+                Zone::Above(v) => format!("Stack above {}", v.label()),
+                Zone::Below(v) => format!("Stack below {}", v.label()),
+                Zone::Edge(_) => continue,
+            };
+            col = col.child(
+                self.zone_band(z, label, cx)
+                    .h(gpui::relative(share))
+                    .w_full(),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// One drop zone: a tinted band with what a drop there does; brighter while the dragged icon
+    /// is over it.
+    fn zone_band(&self, z: Zone, label: String, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let (tint, over) = (
+            crate::ui::palette::hsla_a(p.accent, 0.12),
+            crate::ui::palette::hsla_a(p.accent, 0.35),
+        );
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(tint)
+            .text_size(px(12.0))
+            .text_color(hsla(p.text))
+            .child(label)
+            .drag_over::<RailDrag>(move |s, _, _, _| s.bg(over))
+            .on_drop(
+                cx.listener(move |this, d: &RailDrag, window, cx| {
+                    this.rail_drop(d.0, z, window, cx)
+                }),
+            )
+    }
+
+    /// The strips at the window's left and right edges while a rail icon is dragged: a drop
+    /// there docks the view alone on that side. Drawn over the window's body (the caller puts
+    /// them last, so they are above the sides' own zones).
+    pub(super) fn dock_edge_zones(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        if self.rail_drag.is_none() || !cx.has_active_drag() {
+            return Vec::new();
+        }
+        const STRIP: f32 = 56.0;
+        Side::BOTH
+            .into_iter()
+            .map(|side| {
+                let label = match side {
+                    Side::Left => "Dock left",
+                    Side::Right => "Dock right",
+                };
+                let band = self
+                    .zone_band(Zone::Edge(side), label.to_string(), cx)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(STRIP))
+                    .occlude();
+                match side {
+                    Side::Left => band.left(px(left_panel::metrics::RAIL_W)),
+                    Side::Right => band.right_0(),
+                }
+                .into_any_element()
+            })
+            .collect()
     }
 
     /// One browser of the Files view, wrapped so a click into it makes it the side the toolbar
@@ -2917,6 +3160,7 @@ impl Root {
     /// browsers of the shown views (Server, This computer) as the plan says.
     fn files_view(
         &mut self,
+        side: Side,
         plan: &left_panel::DockPlan,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         cx: &mut Context<Self>,
@@ -2945,7 +3189,7 @@ impl Root {
                         .text_color(hsla(p.text_dim)),
                 )
         });
-        let toolbar = self.files_toolbar(shown_remote, cx);
+        let toolbar = self.files_toolbar(side, shown_remote, cx);
 
         // Mark the side the toolbar acts on, and tell the remote browser it is docked.
         let acting = self.acting_side();
@@ -2978,8 +3222,12 @@ impl Root {
             .flex_1()
             .min_h(px(0.0))
             .flex()
-            .overflow_hidden()
-            .child(Self::measure(self.files_stack.clone(), me.clone()));
+            .overflow_hidden();
+        // Measured only where both browsers are (one side at most): two measures writing one
+        // cell would take turns.
+        if both {
+            area = area.child(Self::measure(self.files_stack.clone(), me.clone()));
+        }
         area = if plan.side_by_side {
             area.flex_row()
         } else {
@@ -3181,7 +3429,7 @@ impl Root {
                     |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
                 ));
                 // Offered only where the local side is not on screen already.
-                if !self.panel.mode.shows_local_files() {
+                if !self.panel.sides.shows(View::LocalFiles) {
                     b = b.child(self.note_button(
                         "files-show-local",
                         "Show local files",
