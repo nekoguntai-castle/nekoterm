@@ -35,7 +35,7 @@ shot() { xwd -id "$W" -out "$OUT/$1.xwd" && python3 "$ROOT/scripts/xwd2png.py" "
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
 sleep 2
 $XI move $((WX+500)) $((WY+300)); sleep 0.3
-# The sidebar is part of the window now: hide it (Ctrl+Shift+B) so the terminal geometry below is the old one.
+# The left panel is part of the window now: collapse it (Ctrl+Shift+B) so the terminal geometry below is the old one, less the 38 px icon rail (the x coordinates below start after it).
 $XI key ctrl+shift+b; sleep 1.2
 $XI type 'echo KEYTEST_one; seq 1 150 | tail -n 3'; $XI key Return; sleep 1
 $XI key ctrl+shift+t; sleep 1.5
@@ -51,7 +51,7 @@ shot 3-scrolled-back
 $XI key shift+Next; sleep 0.3
 $XI key shift+Next; sleep 0.3
 $XI type 'echo typing-snaps-to-bottom'; $XI key Return; sleep 0.8
-$XI drag $((WX+8)) $((WY+585)) $((WX+420)) $((WY+585)); sleep 0.7
+$XI drag $((WX+46)) $((WY+585)) $((WX+458)) $((WY+585)); sleep 0.7
 shot 4-selection
 $XI key ctrl+shift+c; sleep 0.3; $XI move $((WX+500)) $((WY+300))
 $XI type 'echo PASTED:'; $XI key ctrl+shift+v; $XI key Return; sleep 0.8
@@ -64,9 +64,9 @@ $XI type "export MOUSE_PROBE_LOG=$PLOG; python3 /tmp/nt_probe.py"; $XI key Retur
 $XI click $((WX+300)) $((WY+200)) 1; sleep 0.4
 $XI click $((WX+500)) $((WY+260)) 3; sleep 0.4
 $XI move $((WX+400)) $((WY+300)); $XI wheel up 2; $XI wheel down 1; sleep 0.4
-$XI drag $((WX+200)) $((WY+330)) $((WX+420)) $((WY+330)); sleep 0.5
+$XI drag $((WX+238)) $((WY+330)) $((WX+458)) $((WY+330)); sleep 0.5
 shot 5a-mouse-probe
-$XI shiftdrag $((WX+30)) $((WY+120)) $((WX+400)) $((WY+120)); sleep 0.6
+$XI shiftdrag $((WX+68)) $((WY+120)) $((WX+438)) $((WY+120)); sleep 0.6
 shot 5b-mouse-probe-shift-selects
 check "left press reported (SGR code 0)" "grep -q '^mouse 0 [0-9]* [0-9]* press' $PLOG"
 check "left release reported" "grep -q '^mouse 0 [0-9]* [0-9]* release' $PLOG"
@@ -76,7 +76,7 @@ check "wheel down reported (SGR code 65)" "grep -q '^mouse 65 ' $PLOG"
 check "drag motion reported (SGR code 32)" "grep -q '^mouse 32 ' $PLOG"
 check "wheel did not become arrow keys" "! grep -Eq 'x1b(\\[|O)[AB]' $PLOG"
 LINES_BEFORE=$(wc -l < $PLOG)
-$XI shiftdrag $((WX+30)) $((WY+150)) $((WX+400)) $((WY+150)); sleep 0.4
+$XI shiftdrag $((WX+68)) $((WY+150)) $((WX+438)) $((WY+150)); sleep 0.4
 check "shift+drag is not reported (local selection)" "[ $LINES_BEFORE -eq \$(wc -l < $PLOG) ]"
 $XI type q; sleep 0.8
 shot 5c-probe-quit

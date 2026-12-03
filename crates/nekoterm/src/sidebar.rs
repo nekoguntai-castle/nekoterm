@@ -9,6 +9,7 @@ use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, EditTarget, PromptSpec, Services, describe_store_error,
     extra_strings, services, settings, ui_keys, with_store,
 };
+use crate::left_panel::SidebarPart;
 use crate::recent::{self, BookmarkUse};
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
@@ -883,6 +884,9 @@ pub struct Sidebar {
     ssh_config_open: bool,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
+    /// Which parts are drawn: all, the bookmark list without Recent, or Recent alone (the left
+    /// panel's rail shows Bookmarks and Recent as views of their own).
+    part: crate::left_panel::SidebarPart,
     /// Cached parsed environment labels keyed by the `AppSettings` Arc so `virtual_list`
     /// never re-parses JSON per draw.
     label_cache: Option<(
@@ -944,6 +948,7 @@ impl Sidebar {
             layouts_open: true,
             ssh_config_open: false,
             compact: false,
+            part: crate::left_panel::SidebarPart::Full,
             label_cache: None,
         };
         if services(cx).is_some() {
@@ -2398,6 +2403,11 @@ impl Sidebar {
         self.compact = on;
     }
 
+    /// Which parts to draw (the window sets it before each draw from what the panel shows).
+    pub fn set_part(&mut self, part: crate::left_panel::SidebarPart) {
+        self.part = part;
+    }
+
     pub fn recent_section_height(history_on: bool, recent_open: bool, count: usize) -> f32 {
         if !history_on {
             return 0.0;
@@ -2415,6 +2425,16 @@ impl Sidebar {
     /// About how high everything the list has to show is (search row, rows or welcome, the
     /// Recent section): the bookmark half of the panel never gets more than this.
     pub fn content_height(&self) -> f32 {
+        if self.part == crate::left_panel::SidebarPart::Recent {
+            return match &self.loaded {
+                Some(l) => Self::recent_section_height(
+                    l.history_on,
+                    self.recent_open,
+                    l.merged_recents.len(),
+                ),
+                None => 0.0,
+            };
+        }
         let head = if self.show_filter_bar() { 78.0 } else { 40.0 };
         let body = match &self.loaded {
             None => 40.0,
@@ -2445,10 +2465,10 @@ impl Sidebar {
             None => 0.0,
         };
         let recent = match &self.loaded {
-            Some(l) => {
+            Some(l) if self.part == crate::left_panel::SidebarPart::Full => {
                 Self::recent_section_height(l.history_on, self.recent_open, l.merged_recents.len())
             }
-            None => 0.0,
+            _ => 0.0,
         };
         let ssh_cfg = match &self.loaded {
             Some(l) if !l.ssh_hosts.is_empty() => {
@@ -2685,7 +2705,7 @@ impl Sidebar {
         }));
     }
 
-    fn render_recents(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_recents(&self, p: Palette, fill: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if !l.history_on {
             return None;
@@ -2726,21 +2746,29 @@ impl Sidebar {
                     })),
             );
         }
-        let mut col = div()
+        let col = div()
             .id("sb-recent")
+            .debug_selector(|| "sb-recent".to_string())
             .flex()
             .flex_col()
-            .flex_none()
-            .max_h(px(260.0))
-            .border_t_1()
             .border_color(hsla(p.border))
             .child(header);
+        // Under the bookmarks it is a section of its own height; as a view of its own it fills the
+        // panel and its list scrolls.
+        let mut col = if fill {
+            col.flex_1().min_h(px(0.0)).overflow_hidden()
+        } else {
+            col.flex_none().max_h(px(260.0)).border_t_1()
+        };
         if open {
             let mut list = div()
                 .id("sb-recent-list")
                 .flex()
                 .flex_col()
                 .overflow_y_scroll();
+            if fill {
+                list = list.flex_1().min_h(px(0.0));
+            }
             if rows.is_empty() {
                 let quick_key = cx
                     .try_global::<crate::app::KeymapGlobal>()
@@ -3090,6 +3118,37 @@ impl Render for Sidebar {
         let app_profiles = crate::app::profiles(cx);
         let labels = self.env_labels_cached(&app_settings);
 
+        // The Recent view of the left panel: this list alone, filling the panel.
+        if self.part == SidebarPart::Recent {
+            let mut root = div()
+                .id("sidebar")
+                .debug_selector(|| "sidebar".to_string())
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(hsla(p.panel))
+                .text_color(hsla(p.text));
+            root = match self.render_recents(p, true, cx) {
+                Some(r) => root.child(r),
+                None => root.child(
+                    div()
+                        .p(px(14.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child(if self.loaded.is_some() {
+                            "Connection history is off, so there is no Recent list."
+                        } else {
+                            "Loading..."
+                        }),
+                ),
+            };
+            if let Some((m, _, _)) = &self.menu {
+                m.update(cx, |m, _| m.set_palette(p));
+                root = root.child(m.clone());
+            }
+            return root;
+        }
+
         let quick_tip = cx
             .try_global::<crate::app::KeymapGlobal>()
             .map(|k| {
@@ -3409,7 +3468,9 @@ impl Render for Sidebar {
         if let Some(l) = self.render_layouts(p, cx) {
             root = root.child(l);
         }
-        if let Some(r) = self.render_recents(p, cx) {
+        if self.part == SidebarPart::Full
+            && let Some(r) = self.render_recents(p, false, cx)
+        {
             root = root.child(r);
         }
         if let Some(s) = self.render_ssh_config(p, cx) {
