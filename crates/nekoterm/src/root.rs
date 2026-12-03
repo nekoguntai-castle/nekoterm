@@ -1486,7 +1486,7 @@ impl Root {
         cx: &mut Context<Self>,
         detached: panes::DetachedTab<PaneState>,
         quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
-        x11_asks: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+        asks: MovedAsks,
         custom_titlebar: bool,
     ) -> Root {
         let mut root = Self::new_shell_init(window, cx, custom_titlebar);
@@ -1522,7 +1522,7 @@ impl Root {
                 root.phase = Phase::Failed(f);
             }
         }
-        root.adopt_detached_tab(detached, quick_saves, x11_asks, None, window, cx);
+        root.adopt_detached_tab(detached, quick_saves, asks, None, window, cx);
         root
     }
 
@@ -5775,19 +5775,16 @@ impl Root {
         self.sync_unlock_dialog(window, cx);
         let quick_saves = self.quick_saves.take_entries(&moved_ids);
 
-        let mut moved_x11 = Vec::new();
-        let mut kept_x11 = std::collections::VecDeque::new();
-        while let Some((req, weak)) = self.x11_asks.pop_front() {
-            if weak
-                .upgrade()
-                .is_some_and(|v| moved_ssh.contains(&v.entity_id()))
-            {
-                moved_x11.push((req, weak));
-            } else {
-                kept_x11.push_back((req, weak));
-            }
-        }
-        self.x11_asks = kept_x11;
+        let moved_asks = MovedAsks {
+            x11: take_moved_asks(&mut self.x11_asks, |(_, weak)| {
+                weak.upgrade()
+                    .is_some_and(|v| moved_ssh.contains(&v.entity_id()))
+            }),
+            agent_fwd: take_moved_asks(&mut self.agent_fwd_asks, |(_, weak)| {
+                weak.upgrade()
+                    .is_some_and(|v| moved_ssh.contains(&v.entity_id()))
+            }),
+        };
 
         self.active_menu = None;
         self.tab_drag_hover = None;
@@ -5822,14 +5819,14 @@ impl Root {
             self.prune_orphaned_pending_drop_uploads(cx);
         }
         cx.notify();
-        Some(((detached, quick_saves, moved_x11), pending_toast))
+        Some(((detached, quick_saves, moved_asks), pending_toast))
     }
 
     pub(crate) fn adopt_detached_tab(
         &mut self,
         mut detached: panes::DetachedTab<PaneState>,
         quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
-        x11_asks: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+        asks: MovedAsks,
         slot: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5842,10 +5839,12 @@ impl Root {
         let idx = self.ws.insert_tab(detached, slot);
         let inserted_tab_id = self.ws.tabs[idx].id;
         self.quick_saves.insert_entries(quick_saves);
-        self.x11_asks.extend(x11_asks);
+        self.x11_asks.extend(asks.x11);
+        self.agent_fwd_asks.extend(asks.agent_fwd);
         self.select(idx, window, cx);
         self.sync_broadcast_views(cx);
         self.pump_x11_asks(window, cx);
+        self.pump_agent_fwd_asks(window, cx);
         cx.notify();
         inserted_tab_id
     }
@@ -13856,6 +13855,32 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
     closed_tab != active_tab
 }
 
+/// Take the entries of `queue` that `is_moved` accepts, in order, and leave the others in their
+/// order. Used for the pending X11 and agent-forwarding questions of a tab that moves to another
+/// window.
+fn take_moved_asks<T>(
+    queue: &mut std::collections::VecDeque<T>,
+    is_moved: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut moved = Vec::new();
+    let mut kept = std::collections::VecDeque::new();
+    while let Some(item) = queue.pop_front() {
+        if is_moved(&item) {
+            moved.push(item);
+        } else {
+            kept.push_back(item);
+        }
+    }
+    *queue = kept;
+    moved
+}
+
+/// The pending questions that travel with a tab to another window.
+pub(crate) struct MovedAsks {
+    x11: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    agent_fwd: Vec<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
+}
+
 pub(crate) fn right_drawer_width(viewport_width: f32) -> f32 {
     let max_w = if viewport_width < 800.0 { 280.0 } else { 340.0 };
     (viewport_width * 0.42).clamp(240.0, max_w)
@@ -13918,6 +13943,19 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asks_of_moved_panes_move_and_the_others_stay_in_order() {
+        use std::collections::VecDeque;
+        // (ask id, owning pane)
+        let mut q: VecDeque<(u32, u32)> = VecDeque::from([(1, 10), (2, 20), (3, 10), (4, 30)]);
+        let moved = super::take_moved_asks(&mut q, |(_, pane)| *pane == 10);
+        assert_eq!(moved, [(1, 10), (3, 10)]);
+        assert_eq!(q, VecDeque::from([(2, 20), (4, 30)]));
+        let none = super::take_moved_asks(&mut q, |_| false);
+        assert!(none.is_empty());
+        assert_eq!(q.len(), 2);
+    }
+
     #[test]
     fn pending_ledger_resumes_deduplicate_clear_on_cancel_and_reject_retargeted_host() {
         use super::PendingLedgerResumes;
