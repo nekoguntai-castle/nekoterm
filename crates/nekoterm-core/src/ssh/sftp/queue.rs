@@ -93,7 +93,7 @@ impl ClientProvider for FixedClient {
     }
 }
 
-/// An attempt that moved at least this many bytes before it failed gets the retry budget back
+/// An attempt that got at least this many bytes further than any attempt before it gets the retry budget back
 /// (1 MiB: more than a stall's worth of window, small enough that a slow link earns it quickly).
 pub const PROGRESS_RESETS_RETRIES: u64 = 1024 * 1024;
 
@@ -472,14 +472,18 @@ struct Entry {
     /// Times this transfer was started (shown in events).
     attempt: u32,
     /// Failures that were retried since the last sign of life: the only thing that uses up the
-    /// retry budget. Reset to 0 when an attempt moved at least [`PROGRESS_RESETS_RETRIES`] bytes
-    /// before it failed (a link that keeps dropping but keeps moving data is not a lost cause) and
+    /// retry budget. Reset to 0 when an attempt got at least [`PROGRESS_RESETS_RETRIES`] bytes
+    /// further than any attempt before it (a link that keeps dropping but keeps moving data is
+    /// not a lost cause; one that starts again from nothing and drops at the same places is) and
     /// when the user resumes a paused transfer.
     retries: u32,
-    /// `bytes_done` of the last progress report before the running attempt started (for a resumed
-    /// file that already includes the part that was there): what the attempt moved is the
-    /// difference to its own last report.
-    attempt_base: u64,
+    /// The largest `bytes_done` any attempt has reported.
+    high_water: u64,
+    /// `high_water` when the budget was last handed back, raised to the first report of every
+    /// attempt (what a resumed attempt found already there is not progress it made).
+    credited: u64,
+    /// The running attempt has reported at least once.
+    attempt_reported: bool,
     seq: u64,
     priority: i32,
     ctl: Option<ControlToken>,
@@ -996,7 +1000,9 @@ impl TransferQueue {
                 state: TransferState::Queued,
                 attempt: 0,
                 retries: 0,
-                attempt_base: 0,
+                high_water: 0,
+                credited: 0,
+                attempt_reported: false,
                 seq: id.0,
                 ctl: None,
                 want_paused: false,
@@ -1089,26 +1095,32 @@ impl TransferQueue {
             return false;
         }
         // A user who resumes starts over with the whole budget and no waiting: the back-off was
-        // for the link as it was, not for what the user decides now.
-        if e.want_paused || e.state == TransferState::Paused {
-            e.retries = 0;
-            e.not_before = None;
-        }
-        e.want_paused = false;
+        // for the link as it was, not for what the user decides now. (Finished transfers are not
+        // touched.)
         match e.state {
             TransferState::Paused => {
+                e.want_paused = false;
+                e.retries = 0;
+                e.not_before = None;
                 let ok = g.set_state(&self.sh.bus, id, TransferState::Queued);
                 drop(g);
                 self.schedule();
                 ok
             }
             TransferState::Running => {
+                if e.want_paused {
+                    e.retries = 0;
+                }
+                e.want_paused = false;
                 if let Some(c) = &e.ctl {
                     c.resume();
                 }
                 true
             }
-            TransferState::Queued => true,
+            TransferState::Queued => {
+                e.want_paused = false;
+                true
+            }
             _ => false,
         }
     }
@@ -1476,7 +1488,7 @@ impl TransferQueue {
                     attempt = e.attempt;
                     e.ctl = Some(ctl.clone());
                     e.not_before = None;
-                    e.attempt_base = e.last_progress.as_ref().map_or(0, |p| p.bytes_done);
+                    e.attempt_reported = false;
                 }
                 g.set_state(&self.sh.bus, id, TransferState::Running);
                 // The guard exists before the task does: if the runtime has shut down and the
@@ -1562,7 +1574,7 @@ impl TransferQueue {
                         && e.attempt == attempt
                         && e.state == TransferState::Running
                     {
-                        e.last_progress = Some(p.clone());
+                        e.note_progress(&p);
                         me.sh.bus.progress(id, attempt, &p);
                     }
                 }),
@@ -1614,27 +1626,19 @@ impl TransferQueue {
             }
             g.running_total = g.running_total.saturating_sub(1);
             let (want_paused, cancel_requested, retries) = match g.entries.get(&id) {
-                Some(e) => {
-                    // Reports of an older attempt are dropped (see `on_progress`), so the last one
-                    // is this attempt's, or the base itself when it reported nothing.
-                    let moved = e
-                        .last_progress
-                        .as_ref()
-                        .map_or(0, |p| p.bytes_done.saturating_sub(e.attempt_base));
-                    (
-                        e.want_paused,
-                        e.cancel_requested || ctl.signal() == Signal::Cancel,
-                        if moved >= PROGRESS_RESETS_RETRIES {
-                            0
-                        } else {
-                            e.retries
-                        },
-                    )
-                }
+                Some(e) => (
+                    e.want_paused,
+                    e.cancel_requested || ctl.signal() == Signal::Cancel,
+                    e.retries,
+                ),
                 None => return,
             };
+            let mut retries = retries;
             if let Some(e) = g.entries.get_mut(&id) {
                 e.ctl = None;
+                if e.earned_budget() {
+                    retries = 0;
+                }
             }
             let bus = &self.sh.bus;
             let to = match outcome {
@@ -1727,6 +1731,30 @@ impl TransferQueue {
             self.spawn_cleanup(id, t);
         }
         self.schedule();
+    }
+}
+
+impl Entry {
+    /// File a report of the running attempt.
+    fn note_progress(&mut self, p: &ProgressSnapshot) {
+        if !self.attempt_reported {
+            // What a resumed attempt found already there is not progress it made.
+            self.attempt_reported = true;
+            self.credited = self.credited.max(p.bytes_done);
+        }
+        self.high_water = self.high_water.max(p.bytes_done);
+        self.last_progress = Some(p.clone());
+    }
+
+    /// Did the attempt that just ended get [`PROGRESS_RESETS_RETRIES`] bytes further than any
+    /// attempt before it? Counts once per such stretch.
+    fn earned_budget(&mut self) -> bool {
+        if self.high_water >= self.credited.saturating_add(PROGRESS_RESETS_RETRIES) {
+            self.credited = self.high_water;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2328,13 +2356,20 @@ mod tests {
         }
     }
 
-    /// Ends the running `attempt` with a dropped connection after it reported `bytes_done`.
-    fn drop_link(q: &TransferQueue, id: TransferId, attempt: u32, bytes_done: u64) {
-        lock(&q.sh.inner)
-            .entries
+    /// A progress report of the running attempt, as `on_progress` files it.
+    fn report(q: &TransferQueue, id: TransferId, bytes_done: u64) {
+        let mut g = lock(&q.sh.inner);
+        g.entries
             .get_mut(&id)
             .expect("entry")
-            .last_progress = Some(snap(bytes_done));
+            .note_progress(&snap(bytes_done));
+    }
+
+    /// Ends the running `attempt` with a dropped connection. It started at `start` (what was
+    /// already there when it resumed, or 0 when it began again) and got as far as `end`.
+    fn drop_link(q: &TransferQueue, id: TransferId, attempt: u32, start: u64, end: u64) {
+        report(q, id, start);
+        report(q, id, end);
         q.finish(
             id,
             attempt,
@@ -2374,7 +2409,13 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         for attempt in 1..=6u32 {
             wait_attempt_running(&q, attempt).await;
-            drop_link(&q, id, attempt, u64::from(attempt) * 2 * MIB);
+            drop_link(
+                &q,
+                id,
+                attempt,
+                u64::from(attempt - 1) * 2 * MIB,
+                u64::from(attempt) * 2 * MIB,
+            );
             let (state, _) = only_state(&q);
             assert!(
                 !matches!(state, TransferState::Failed { .. }),
@@ -2383,19 +2424,51 @@ mod tests {
         }
         // Drops without progress still use the budget up: two retries, then the failure.
         wait_attempt_running(&q, 7).await;
-        drop_link(&q, id, 7, 12 * MIB);
+        drop_link(&q, id, 7, 12 * MIB, 12 * MIB);
         wait_attempt_running(&q, 8).await;
-        drop_link(&q, id, 8, 12 * MIB);
+        drop_link(&q, id, 8, 12 * MIB, 12 * MIB);
         assert!(matches!(only_state(&q).0, TransferState::Failed { .. }));
         // A trickle below the threshold does not count as progress.
         let (q, id) = hanging_queue(Duration::from_millis(5));
         for attempt in 1..=2u32 {
             wait_attempt_running(&q, attempt).await;
-            drop_link(&q, id, attempt, u64::from(attempt) * 1000);
+            drop_link(
+                &q,
+                id,
+                attempt,
+                u64::from(attempt - 1) * 1000,
+                u64::from(attempt) * 1000,
+            );
         }
         wait_attempt_running(&q, 3).await;
-        drop_link(&q, id, 3, 3000);
+        drop_link(&q, id, 3, 2000, 3000);
         assert!(matches!(only_state(&q).0, TransferState::Failed { .. }));
+    }
+
+    /// Attempts that start again from nothing (no partial file to continue) and drop at varying
+    /// points: only getting further than ever before counts as progress, so the budget is not
+    /// handed back again and again for the same first 50 MiB.
+    #[tokio::test]
+    async fn restarts_from_zero_do_not_earn_the_budget_back_twice() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        const MIB: u64 = 1024 * 1024;
+        for (attempt, end) in [
+            (1u32, 50 * MIB),
+            (2, 10 * MIB),
+            (3, 50 * MIB),
+            (4, 10 * MIB),
+        ] {
+            if matches!(only_state(&q).0, TransferState::Failed { .. }) {
+                break;
+            }
+            wait_attempt_running(&q, attempt).await;
+            drop_link(&q, id, attempt, 0, end);
+        }
+        let (state, attempts) = only_state(&q);
+        assert!(
+            matches!(state, TransferState::Failed { .. }) && attempts <= 3,
+            "{state:?} after {attempts} attempts without any net progress"
+        );
     }
 
     /// A user who resumes starts again with the whole budget and without the back-off wait.
@@ -2403,7 +2476,7 @@ mod tests {
     async fn resume_clears_the_retry_count_and_the_backoff() {
         let (q, id) = hanging_queue(Duration::from_secs(3600));
         wait_attempt_running(&q, 1).await;
-        drop_link(&q, id, 1, 0);
+        drop_link(&q, id, 1, 0, 0);
         assert_eq!(only_state(&q).0, TransferState::Queued);
         assert!(lock(&q.sh.inner).entries[&id].not_before.is_some());
         assert!(q.pause(id));
