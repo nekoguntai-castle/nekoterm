@@ -481,6 +481,10 @@ pub struct Place {
 struct Restoring {
     gn: u64,
     place: Place,
+    /// The home folder was already tried as a fallback (`files_place::restore_fallback`).
+    home_tried: bool,
+    /// Why this is a fallback: shown once the listing is complete.
+    note: Option<String>,
 }
 
 pub struct FilesView {
@@ -1668,8 +1672,12 @@ impl FilesView {
                 self.pending_cwd = None;
                 self.list_task = None;
                 let shown = target.map(|t| path_text(t.as_bytes())).unwrap_or_default();
-                self.say(format!("Could not open {shown}: {}", plain_error(&e)), true);
+                let why = format!("Could not open {shown}: {}", plain_error(&e));
+                self.say(why.clone(), true);
                 self.reset_path_text(cx);
+                // A terminal's place that is gone must not leave the previous terminal's folder
+                // on screen as this one's.
+                self.restore_failed(gn, &why, cx);
                 cx.notify();
             }
             Msg::OpDone {
@@ -2195,6 +2203,10 @@ impl FilesView {
     /// operation wanted, a restore in flight; results of operations started before come back as a
     /// note instead of acting on this view (a new visit). The folder shown stays.
     fn leave_place(&mut self, cx: &mut Context<Self>) {
+        // A path being typed ends here, as a click elsewhere ends it (the switch does not wait
+        // for it: see `files_place::BrowserFacts::editing_path`).
+        self.editing_path = false;
+        self.reset_path_text(cx);
         self.restoring = None;
         self.want_select = None;
         self.nav_epoch += 1;
@@ -2218,14 +2230,55 @@ impl FilesView {
     pub fn restore_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.leave_place(cx);
         self.set_scroll_y(0.0);
+        self.list_for_restore(place, false, None, cx);
+        cx.notify();
+    }
+
+    /// Start the listing of a restore and remember what to put back when it is complete.
+    fn list_for_restore(
+        &mut self,
+        place: Place,
+        home_tried: bool,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.go(place.path.clone(), cx);
+        self.note_restore(place, home_tried, note);
+    }
+
+    /// The listing of `place.path` has just been started (if it could be): it is a restore.
+    fn note_restore(&mut self, place: Place, home_tried: bool, note: Option<String>) {
         if self.pending_cwd.as_ref() == Some(&place.path) {
             self.restoring = Some(Restoring {
                 gn: self.listing.generation(),
                 place,
+                home_tried,
+                note,
             });
         }
-        cx.notify();
+    }
+
+    /// The listing of a restore failed (the folder was removed, or is not readable now): go to
+    /// its parent, from the root to the home folder once, saying why. True when it was a restore.
+    fn restore_failed(&mut self, gn: u64, why: &str, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.restoring.take_if(|r| r.gn == gn) else {
+            return false;
+        };
+        let Some(next) =
+            crate::files_place::restore_fallback(&r.place.path, self.home.as_ref(), r.home_tried)
+        else {
+            return false;
+        };
+        let home_tried = r.home_tried || self.home.as_ref() == Some(&next);
+        let note = format!("{why} (showing {} instead)", path_text(next.as_bytes()));
+        let place = Place {
+            path: next,
+            scroll_y: 0.0,
+            sel: Selection::default(),
+            filter: String::new(),
+        };
+        self.list_for_restore(place, home_tried, Some(note), cx);
+        true
     }
 
     /// The listing of a restore is complete: put back what the user has not changed meanwhile.
@@ -2235,6 +2288,9 @@ impl FilesView {
         };
         if r.gn != self.listing.generation() {
             return;
+        }
+        if let Some(n) = r.note {
+            self.say(n, true);
         }
         let p = r.place;
         if self.sel.is_empty() {
@@ -6506,6 +6562,93 @@ mod focus_tests {
             assert!(listed.contains(&v.focus));
             assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
             assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
+        });
+    }
+
+    /// A→B→A for one docked browser: A's place is read, B (first visit) starts fresh while a path
+    /// was being typed, then A's place comes back once its listing is complete; a restore whose
+    /// folder fails to list does not stay pending. The listings are fed by hand (no server).
+    #[gpui::test]
+    fn terminal_place_round_trip_and_switch_while_typing_a_path(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let entry =
+            |n: &str| FileEntry::new(n.as_bytes().to_vec(), FileType::File, Some(1), None, None);
+        // Terminal A: /a with b selected and the filter "b".
+        let saved = cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.cwd = RemotePath::from("/a");
+                let gn = v.listing.begin(false);
+                v.listing
+                    .batch(gn, vec![entry("a1"), entry("b1"), entry("b2")]);
+                v.listing.finish(gn, 0);
+                let row = v.listing.row_of(b"b1").expect("row");
+                v.sel.click(row, Mods::None, &v.listing);
+                v.filter_field.update(cx, |f, cx| f.set_text("b", cx));
+                v.listing.set_filter("b");
+                v.place(cx).expect("a place")
+            })
+        });
+        assert_eq!(saved.path, RemotePath::from("/a"));
+        assert!(saved.sel.is_selected(b"b1"));
+        assert_eq!(saved.filter, "b");
+        // Switch to terminal B (first visit) while a path is being typed: the edit ends, nothing
+        // of A is carried over, the folder shown stays.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.editing_path = true;
+                v.path_field.update(cx, |f, cx| f.set_text("/half-typ", cx));
+                v.fresh_place(cx);
+                assert!(!v.editing_path);
+                assert_eq!(v.path_field.read(cx).text(), path_text(b"/a"));
+                assert!(v.sel.is_empty());
+                assert!(v.filter_field.read(cx).text().is_empty());
+                assert_eq!(v.listing.filter(), "");
+                assert_eq!(v.cwd, RemotePath::from("/a"));
+            })
+        });
+        // Back to A: its listing arrives (b2 is gone meanwhile), then its place is put back.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.leave_place(cx);
+                let gn = v.listing.begin(true);
+                v.pending_cwd = Some(saved.path.clone());
+                v.note_restore(saved.clone(), false, None);
+                assert_eq!(
+                    v.place(cx).map(|p| p.filter),
+                    Some("b".to_string()),
+                    "a switch away before the listing comes saves the place being restored"
+                );
+                v.on_msg(Msg::Batch(gn, vec![entry("a1"), entry("b1")]), cx);
+                v.on_msg(Msg::Done(gn, 0), cx);
+                assert!(v.restoring.is_none());
+                assert!(v.sel.is_selected(b"b1"));
+                assert_eq!(v.filter_field.read(cx).text(), "b");
+                assert_eq!(v.listing.filter(), "b");
+            })
+        });
+        // A restore whose folder is gone: not left pending (with no connection the fallback
+        // cannot list, so the error stays).
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.leave_place(cx);
+                let gn = v.listing.begin(true);
+                let gone = Place {
+                    path: RemotePath::from("/a/gone"),
+                    scroll_y: 0.0,
+                    sel: Selection::default(),
+                    filter: String::new(),
+                };
+                v.pending_cwd = Some(gone.path.clone());
+                v.note_restore(gone, false, None);
+                v.on_msg(
+                    Msg::ListFailed(gn, SftpError::Protocol("no such folder".into())),
+                    cx,
+                );
+                assert!(v.restoring.is_none());
+                assert!(v.pending_cwd.is_none());
+            })
         });
     }
 

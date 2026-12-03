@@ -1265,7 +1265,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            SshEvent::App(r) => self.handle_request(r.clone(), None, window, cx),
+            SshEvent::App(r) => {
+                let closed = matches!(r, AppRequest::CloseDialogOf(_));
+                self.handle_request(r.clone(), None, window, cx);
+                // Every dialog of a file browser closes through this request: a terminal switch
+                // that waited for the dialog happens now (`server_place_check`).
+                if closed {
+                    self.follow_terminal_check(cx);
+                }
+            }
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
             SshEvent::ReconnectRequested { auto } => self.reconnect_dock(id, *auto, window, cx),
             SshEvent::SavePassword { secret, dest } => {
@@ -1704,23 +1712,25 @@ impl Root {
     /// one's place and show this one's. Cheap and idempotent (called from `follow_terminal_check`,
     /// so from `sync_focus` and when a dock connects). Only the tabs' active pane counts: the
     /// keyboard in the dock does not change it, and a Files pane in a tab is not a terminal.
-    fn server_place_check(&mut self, cx: &mut Context<Self>) {
+    /// False while the switch waits: "Follow terminal folder" must not look at the active
+    /// terminal then (`files_place::follow_may_look`).
+    fn server_place_check(&mut self, cx: &mut Context<Self>) -> bool {
         use crate::files_place::Switch;
         let Some((pane, ps)) = self.ws.active_pane() else {
-            return;
+            return true;
         };
         let host = match &ps.view {
             Pane::Ssh(v) if !v.read(cx).is_files() => v.read(cx).host_key(),
-            _ => return,
+            _ => return true,
         };
         let Some(i) = self.dock_at(&host) else {
-            return;
+            return true;
         };
         let Some(f) = (match &self.docks[i].state.view {
             Pane::Ssh(d) => d.read(cx).files_view(),
             _ => None,
         }) else {
-            return;
+            return true;
         };
         let view_id = f.entity_id();
         let owner = self.docks[i]
@@ -1728,15 +1738,22 @@ impl Root {
             .filter(|(_, e)| *e == view_id)
             .map(|(p, _)| p);
         if owner == Some(pane) {
-            return; // the usual case, without the look-ups below
+            return true; // the usual case, without the look-ups below
         }
         let ready = {
             let v = f.read(cx);
-            v.is_connected() && !v.is_editing_path() && v.open_dialog_entities().is_empty()
-        } && self.dock_shown_sides().1;
+            crate::files_place::browser_ready(crate::files_place::BrowserFacts {
+                connected: v.is_connected(),
+                dialog_open: !v.open_dialog_entities().is_empty(),
+                editing_path: v.is_editing_path(),
+                shown: self.dock_shown_sides().1,
+            })
+        };
         let owner_alive = owner.is_some_and(|o| self.ws.pane(o).is_some());
         let has_record = self.places.has(pane, &host);
-        match crate::files_place::on_active(owner, pane, ready, owner_alive, has_record) {
+        let switch = crate::files_place::on_active(owner, pane, ready, owner_alive, has_record);
+        let may_look = crate::files_place::follow_may_look(&switch);
+        match switch {
             Switch::Same | Switch::Wait => {}
             Switch::Change { save_into, restore } => {
                 if let Some(old) = save_into
@@ -1757,6 +1774,7 @@ impl Root {
                 cx.notify();
             }
         }
+        may_look
     }
 
     /// Drop what is kept per pane for panes that are gone (and places of a pane whose host is not
@@ -1845,9 +1863,12 @@ impl Root {
     pub(super) fn follow_terminal_check(&mut self, cx: &mut Context<Self>) {
         use crate::files_follow::Follow;
         // First the terminal's own place, so following acts on the place of the terminal in front.
-        self.server_place_check(cx);
+        let may_look = self.server_place_check(cx);
         if !self.follow_terminal {
             self.follow_seen.clear();
+            return;
+        }
+        if !may_look {
             return;
         }
         let Some(now) = self.terminal_look(cx) else {
