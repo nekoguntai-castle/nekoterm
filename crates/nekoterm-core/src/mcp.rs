@@ -16,6 +16,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::spec::AI_API_KEY_ENV;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -770,9 +771,6 @@ pub fn transport_from_streams<'a, R: BufRead + 'a, W: Write + 'a>(
         }),
     )
 }
-
-/// Environment variable holding NekoTerm's optional AI API key; stripped from external MCP child processes.
-const AI_API_KEY_ENV: &str = "NEKOTERM_AI_API_KEY";
 
 fn build_stdio_command(config: &McpServerConfig) -> Command {
     let mut cmd = Command::new(config.command.trim());
