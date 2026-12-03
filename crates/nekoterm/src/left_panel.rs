@@ -1,8 +1,10 @@
 //! The left panel's state and decisions, as plain data (the window side is `root/left.rs`).
 //!
-//! The panel under the tab bar shows the bookmark list, the Files .find(|v| v.key() == s)iew, or both stacked with a
-//! draggable divider. The Files view has a remote browser (for the host of the active SSH tab)
-//! and a local one (this computer's folders), shown one at a time or both stacked.
+//! The panel under the tab bar shows up to two views, one above the other with a draggable
+//! divider: the bookmark list, the Recent section, the Files view, the Transfers view and the
+//! Quick commands drawer (the icon rail picks them). The Files view has a remote browser (for
+//! the host of the active SSH tab) and a local one (this computer's folders), shown one at a
+//! time or both stacked.
 //!
 //! Everything here is decided from facts the root gathers; nothing is remembered between calls
 //! except what is written to the settings ([`PanelState::to_settings`]).
@@ -698,6 +700,23 @@ pub fn click(s: RailState, v: View) -> RailState {
         return s.collapsed();
     }
     s.with(PanelMode::alone(v))
+}
+
+/// Is the Transfers view worth keeping alive (its store subscription and 250 ms refresh)? Only
+/// while the panel is open, shows it, and the half it is in is not folded to a bar.
+pub fn transfers_panel_needed(open: bool, mode: PanelMode, folded: bool) -> bool {
+    open && mode.shows_transfers() && !folded
+}
+
+/// The Transfers shortcut: show the view, or hide it when it is on screen.
+pub fn transfers_toggle(s: RailState) -> RailState {
+    if s.is_shown(View::Transfers) {
+        s.hide(View::Transfers)
+    } else if !s.open && s.mode.shows(View::Transfers) {
+        s.with(s.mode)
+    } else {
+        s.with(PanelMode::alone(View::Transfers))
+    }
 }
 
 /// Ctrl+click: a view that is not shown joins the first shown one, stacked under it (with two
@@ -2425,6 +2444,48 @@ mod sidebar_tests {
         assert!(
             threshold - metrics::toolbar_fixed_width(true) >= metrics::MIN_TOOLBAR_LABEL_W,
             "when shown, the label keeps at least MIN_TOOLBAR_LABEL_W"
+        );
+    }
+
+    #[test]
+    fn the_transfers_view_is_kept_only_while_it_is_on_screen() {
+        use View::{Files, Transfers};
+        let alone = PanelMode::alone(Transfers);
+        let pair = PanelMode::pair(Files, Transfers);
+        // Needed: the panel is open, shows it, and it is not folded to a bar.
+        assert!(transfers_panel_needed(true, alone, false));
+        assert!(transfers_panel_needed(true, pair, false));
+        // Collapsed panel, folded half, or another view: not needed (its refresh stops).
+        assert!(!transfers_panel_needed(false, alone, false));
+        assert!(!transfers_panel_needed(true, pair, true));
+        assert!(!transfers_panel_needed(true, PanelMode::FILES, false));
+        assert!(!transfers_panel_needed(true, PanelMode::BOOKMARKS, false));
+    }
+
+    #[test]
+    fn the_transfers_action_shows_and_hides_the_view() {
+        use View::{Files, Transfers};
+        let rs = |mode, open| RailState { mode, open };
+        // Not shown: it is shown alone and the panel opens.
+        let s = rs(PanelMode::FILES, true);
+        assert_eq!(transfers_toggle(s), rs(PanelMode::alone(Transfers), true));
+        assert_eq!(
+            transfers_toggle(rs(PanelMode::FILES, false)),
+            rs(PanelMode::alone(Transfers), true)
+        );
+        // Collapsed with it in the panel: the panel opens as it was.
+        let kept = rs(PanelMode::pair(Files, Transfers), false);
+        assert_eq!(
+            transfers_toggle(kept),
+            rs(PanelMode::pair(Files, Transfers), true)
+        );
+        // Shown: hidden (the other view of a pair stays; alone it collapses the panel).
+        let both = rs(PanelMode::pair(Files, Transfers), true);
+        assert_eq!(transfers_toggle(both), rs(PanelMode::FILES, true));
+        let only = rs(PanelMode::alone(Transfers), true);
+        assert_eq!(
+            transfers_toggle(only),
+            rs(PanelMode::alone(Transfers), false)
         );
     }
 }

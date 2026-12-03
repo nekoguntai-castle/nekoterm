@@ -3049,6 +3049,47 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
     }
 }
 
+/// Ledger ids that windows other than `excluding` are waiting to resume.
+pub fn pending_resume_ids_in_other_windows(
+    excluding: WindowId,
+    cx: &App,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (id, _, root) in live_windows(cx) {
+        if id != excluding
+            && let Some(r) = root.upgrade()
+        {
+            out.extend(r.read(cx).pending_resume_ids());
+        }
+    }
+    out
+}
+
+/// Ledger ids any open window is waiting to resume.
+pub fn pending_resume_ids_across_windows(cx: &App) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (_, _, root) in live_windows(cx) {
+        if let Some(r) = root.upgrade() {
+            out.extend(r.read(cx).pending_resume_ids());
+        }
+    }
+    out
+}
+
+/// Clear the finished transfers in the browsers of every window except `excluding`.
+pub fn clear_finished_in_other_windows(excluding: WindowId, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if id == excluding {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.clear_finished_here(cx));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

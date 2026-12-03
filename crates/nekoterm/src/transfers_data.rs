@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use std::collections::HashSet;
+
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, Task, WeakEntity, Window};
@@ -16,7 +18,7 @@ use crate::app::with_store;
 use crate::root::Root;
 use crate::transfers_view::{
     LiveSource, RowAction, TransferSummary, UnifiedTransferRow, has_clearable, merge_unified_rows,
-    summarize_rows,
+    row_actions, summarize_rows, without_resume_when_pending,
 };
 
 const LIVE_TICK: Duration = Duration::from_millis(250);
@@ -25,6 +27,9 @@ pub struct TransfersData {
     root: WeakEntity<Root>,
     live_rows: Vec<UnifiedTransferRow>,
     persisted_rows: Vec<TransferLedgerEntry>,
+    /// Ledger ids being resumed in any window (queued for a connection): their Resume button is
+    /// off so one transfer is not started twice.
+    pending_resumes: HashSet<String>,
     /// Live and persisted rows, deduplicated and in display order.
     pub merged: Vec<UnifiedTransferRow>,
     pub summary: TransferSummary,
@@ -53,6 +58,7 @@ impl TransfersData {
             root,
             live_rows: Vec::new(),
             persisted_rows: Vec::new(),
+            pending_resumes: HashSet::new(),
             merged: Vec::new(),
             summary: TransferSummary::default(),
             loading: false,
@@ -65,6 +71,11 @@ impl TransfersData {
         data.set_live_rows(initial_live, cx);
         data.reload_persisted(cx);
         data
+    }
+
+    /// The buttons of `row` now.
+    pub fn actions_of(&self, row: &UnifiedTransferRow) -> Vec<RowAction> {
+        without_resume_when_pending(row_actions(row), self.pending_resumes.contains(&row.id))
     }
 
     pub fn has_clearable(&self) -> bool {
@@ -114,6 +125,7 @@ impl TransfersData {
 
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
         self.live_rows = self.collect_live(cx);
+        self.pending_resumes = crate::window_hub::pending_resume_ids_across_windows(cx);
         self.recompute();
         self.sync_live_ticker(cx);
         cx.notify();
@@ -134,6 +146,8 @@ impl TransfersData {
                     let keep_going = this
                         .update(cx, |d, cx| {
                             d.live_rows = d.collect_live(cx);
+                            d.pending_resumes =
+                                crate::window_hub::pending_resume_ids_across_windows(cx);
                             d.recompute();
                             cx.notify();
                             d.any_running()
@@ -188,6 +202,7 @@ impl TransfersData {
     pub fn clear_finished(&mut self, cx: &mut Context<Self>) {
         if let Some(root) = self.root.upgrade() {
             root.update(cx, |r, cx| r.clear_clean_finished_live_transfers(cx));
+            // (that clears the other windows' browsers too)
         }
         if crate::app::services(cx).is_some() && !crate::app::is_temporary(cx) {
             with_store(

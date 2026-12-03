@@ -162,6 +162,10 @@ pub fn can_remove_persisted_row(status: TransferStatus) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferSummary {
     pub active: usize,
+    /// Transfers running through a live handle (this process, any window): the count the rail's
+    /// badge shows too (`unified_active_transfers`). `active` also counts ledger rows that say
+    /// Active or Paused with no live handle here.
+    pub running: usize,
     pub interrupted: usize,
     pub history: usize,
 }
@@ -170,8 +174,8 @@ impl TransferSummary {
     /// The short line of the panel view: what runs and what waits to be resumed.
     pub fn panel_text(self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if self.active > 0 {
-            parts.push(format!("{} running", self.active));
+        if self.running > 0 {
+            parts.push(format!("{} running", self.running));
         }
         if self.interrupted > 0 {
             parts.push(format!("{} interrupted", self.interrupted));
@@ -183,7 +187,7 @@ impl TransferSummary {
                 "No transfers yet".to_string()
             };
         }
-        parts.join(" {00b7} ")
+        parts.join(" \u{00b7} ")
     }
 
     pub fn format_summary(self) -> String {
@@ -353,9 +357,18 @@ pub fn filter_unified_rows(
         .collect()
 }
 
+/// Does a row count as running? It has a live handle in this process (any window) and is active
+/// or paused. The rail's badge counts the same thing.
+pub fn is_running(live: bool, status: TransferStatus) -> bool {
+    live && matches!(status, TransferStatus::Active | TransferStatus::Paused)
+}
+
 pub fn summarize_rows(rows: &[UnifiedTransferRow]) -> TransferSummary {
     let mut out = TransferSummary::default();
     for r in rows {
+        if is_running(r.live.is_some(), r.status) {
+            out.running += 1;
+        }
         match r.status {
             TransferStatus::Active | TransferStatus::Paused => out.active += 1,
             TransferStatus::Interrupted => out.interrupted += 1,
@@ -555,6 +568,35 @@ pub fn row_actions(row: &UnifiedTransferRow) -> Vec<RowAction> {
     )
 }
 
+/// A key for the button of `action` on the row `row_id`, for the element id: the row's own identity,
+/// not its place in the list, so a re-sort between press and release cannot hand a click to
+/// another row's button.
+pub fn action_key(row_id: &str, action: RowAction) -> u64 {
+    // FNV-1a: the same on every run and platform.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in row_id
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(std::iter::once(action as u8))
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Take the buttons that start a saved transfer again off a row that is already being resumed
+/// (in any window), so it cannot be started twice.
+pub fn without_resume_when_pending(actions: Vec<RowAction>, pending: bool) -> Vec<RowAction> {
+    if !pending {
+        return actions;
+    }
+    actions
+        .into_iter()
+        .filter(|a| !matches!(a, RowAction::ResumeSaved | RowAction::RetrySaved))
+        .collect()
+}
+
 /// Most live rows and most recent rows the panel view draws (the window lists them all).
 pub const PANEL_LIVE_MAX: usize = 50;
 pub const PANEL_RECENT_MAX: usize = 15;
@@ -748,7 +790,7 @@ impl TransfersDialog {
 
     fn render_row(
         &self,
-        idx: usize,
+        _idx: usize,
         row: &UnifiedTransferRow,
         p: &Palette,
         cx: &Context<Self>,
@@ -769,10 +811,11 @@ impl TransfersDialog {
             .items_center()
             .gap(px(4.0))
             .flex_none();
-        for (n, action) in row_actions(row).into_iter().enumerate() {
+        let offered = self.data.read(cx).actions_of(row);
+        for action in offered {
             let row = row.clone();
             actions = actions.child(small_btn(
-                ("tr-action", idx * 8 + n),
+                ("tr-action", action_key(&row.id, action)),
                 action.label(),
                 action.is_primary(),
                 p,
@@ -901,7 +944,7 @@ impl TransfersDialog {
 }
 
 pub(crate) fn small_btn(
-    id: (&'static str, usize),
+    id: (&'static str, u64),
     label: &'static str,
     primary: bool,
     p: &Palette,
@@ -1246,6 +1289,7 @@ mod tests {
             summary,
             TransferSummary {
                 active: 2,
+                running: 0,
                 interrupted: 1,
                 history: 2,
             }
@@ -1575,15 +1619,16 @@ mod tests {
 
     #[test]
     fn panel_summary_names_what_runs_and_what_waits() {
-        let s = |active, interrupted, history| TransferSummary {
-            active,
+        let s = |running, interrupted, history| TransferSummary {
+            active: running,
+            running,
             interrupted,
             history,
         };
         assert_eq!(s(0, 0, 0).panel_text(), "No transfers yet");
         assert_eq!(s(0, 0, 4).panel_text(), "Nothing running");
         assert_eq!(s(2, 0, 4).panel_text(), "2 running");
-        assert_eq!(s(1, 3, 0).panel_text(), "1 running {00b7} 3 interrupted");
+        assert_eq!(s(1, 3, 0).panel_text(), "1 running \u{00b7} 3 interrupted");
     }
 
     #[test]
@@ -1595,5 +1640,56 @@ mod tests {
         assert!(!has_clearable(&rows));
         assert!(has_clearable(&[row_of("c", TransferStatus::Completed, 1)]));
         assert!(has_clearable(&[row_of("c", TransferStatus::Cancelled, 1)]));
+    }
+
+    #[test]
+    fn button_keys_follow_the_row_and_the_action_not_the_place() {
+        use RowAction::*;
+        let all = [
+            Pause,
+            Resume,
+            Cancel,
+            Retry,
+            ResumeSaved,
+            RetrySaved,
+            Remove,
+        ];
+        // Same row, same action: the same key, however the list is ordered.
+        assert_eq!(action_key("sftp:a", Remove), action_key("sftp:a", Remove));
+        // Different actions of one row, and one action of different rows, differ.
+        let mut keys: Vec<u64> = all.iter().map(|a| action_key("sftp:a", *a)).collect();
+        keys.extend(all.iter().map(|a| action_key("sftp:b", *a)));
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+        // A row id that ends like another one starts does not run into it.
+        assert_ne!(action_key("ab", Pause), action_key("a", Resume));
+    }
+
+    #[test]
+    fn a_row_being_resumed_elsewhere_offers_no_second_resume() {
+        use RowAction::*;
+        let acts = vec![ResumeSaved, Remove];
+        assert_eq!(without_resume_when_pending(acts.clone(), false), acts);
+        assert_eq!(without_resume_when_pending(acts, true), vec![Remove]);
+        assert_eq!(
+            without_resume_when_pending(vec![RetrySaved, Remove], true),
+            vec![Remove]
+        );
+        assert_eq!(without_resume_when_pending(vec![Pause], true), vec![Pause]);
+    }
+
+    #[test]
+    fn running_needs_a_live_handle_and_an_active_or_paused_state() {
+        assert!(is_running(true, TransferStatus::Active));
+        assert!(is_running(true, TransferStatus::Paused));
+        assert!(!is_running(true, TransferStatus::Failed));
+        assert!(!is_running(true, TransferStatus::Completed));
+        // A ledger row that says Active with no live handle is another process's: not counted.
+        assert!(!is_running(false, TransferStatus::Active));
+        let rows = vec![row_of("x", TransferStatus::Active, 1)];
+        let s = summarize_rows(&rows);
+        assert_eq!((s.active, s.running), (1, 0));
     }
 }
