@@ -20,6 +20,40 @@ pub const UNSAFE_NAME_NOTICE: &str =
 pub const OTHER_HOST_NOTICE: &str =
     "These files are on another server. Drag them to the local side first to download them.";
 
+/// Shown when the browser the files came from is not open any more.
+pub const BROWSER_GONE_NOTICE: &str =
+    "The Files view these files came from was closed, so they were not pasted.";
+
+/// What is being dragged over a terminal pane right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hover {
+    #[default]
+    NotOver,
+    /// Files from the desktop.
+    Desktop,
+    /// Local items out of the app's Files view.
+    LocalItems,
+    /// Server items out of the app's Files view.
+    RemoteItems,
+}
+
+/// The badge shown over the pane while dragging, or `None` for no badge and no highlight (the
+/// drop would only show a notice).
+pub fn badge(hover: Hover, target: DropTargetKind) -> Option<&'static str> {
+    let paste = "Drop to paste path(s)";
+    match (hover, target) {
+        (Hover::NotOver, _) => None,
+        (Hover::Desktop | Hover::LocalItems, DropTargetKind::SshRemote) => {
+            Some("Drop to upload or paste")
+        }
+        (Hover::Desktop | Hover::LocalItems, _) => Some(paste),
+        (Hover::RemoteItems, t) => match outcome(true, t) {
+            Outcome::PasteRemotePaths => Some(paste),
+            Outcome::OnServerNotice | Outcome::AsDesktopDrop => None,
+        },
+    }
+}
+
 /// What a drop of in-app files does on a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -36,6 +70,15 @@ pub fn outcome(from_remote: bool, target: DropTargetKind) -> Outcome {
         (false, _) => Outcome::AsDesktopDrop,
         (true, DropTargetKind::SshRemote) => Outcome::PasteRemotePaths,
         (true, DropTargetKind::LocalShell | DropTargetKind::StreamPaste) => Outcome::OnServerNotice,
+    }
+}
+
+/// May server paths be pasted into the terminal of `terminal`? `Err` holds the notice.
+pub fn paste_allowed(terminal: &HostKey, browser: Option<&HostKey>) -> Result<(), &'static str> {
+    match browser {
+        None => Err(BROWSER_GONE_NOTICE),
+        Some(b) if same_host(terminal, Some(b)) => Ok(()),
+        Some(_) => Err(OTHER_HOST_NOTICE),
     }
 }
 
@@ -65,7 +108,7 @@ pub fn remote_paste_text(dir: &RemotePath, items: &[Item]) -> Result<String, &'s
         }
         let full = dir.join(&it.raw);
         let s = std::str::from_utf8(full.as_bytes()).map_err(|_| UNSAFE_NAME_NOTICE)?;
-        if !s.starts_with('/') || s.chars().any(char::is_control) {
+        if !s.starts_with('/') || s.chars().any(crate::quick_review::is_invisible) {
             return Err(UNSAFE_NAME_NOTICE);
         }
         parts.push(crate::drop_escape::escape_posix_text(s).ok_or(UNSAFE_NAME_NOTICE)?);
@@ -166,5 +209,76 @@ mod tests {
         let dir = std::path::Path::new("base");
         let p = local_paths(dir, &[item(b"a"), item(b".."), item(b"b/c")]);
         assert_eq!(p, vec![dir.join("a")]);
+    }
+
+    #[test]
+    fn refuses_bidi_and_zero_width_names() {
+        let dir = RemotePath::from("/d");
+        for bad in ["a\u{202e}b", "a\u{200b}b", "a\u{feff}", "a\u{2066}b"] {
+            assert_eq!(
+                remote_paste_text(&dir, &[item(bad.as_bytes())]),
+                Err(UNSAFE_NAME_NOTICE),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gone_browser_and_another_host_have_their_own_notices() {
+        assert_eq!(paste_allowed(&target("a"), Some(&target("a"))), Ok(()));
+        assert_eq!(
+            paste_allowed(&target("a"), Some(&target("b"))),
+            Err(OTHER_HOST_NOTICE)
+        );
+        assert_eq!(paste_allowed(&target("a"), None), Err(BROWSER_GONE_NOTICE));
+        assert!(!BROWSER_GONE_NOTICE.contains("another server"));
+    }
+
+    #[test]
+    fn same_host_tells_private_and_bookmark_apart() {
+        let plain = target("u");
+        let mut private = target("u");
+        if let HostKey::Target { private: p, .. } = &mut private {
+            *p = true;
+        }
+        assert!(!same_host(&plain, Some(&private)));
+        assert!(!same_host(&private, Some(&plain)));
+        assert!(same_host(&private, Some(&private.clone())));
+        let bm = HostKey::Bookmark("b1".into());
+        assert!(!same_host(&bm, Some(&plain)));
+        assert!(!same_host(&plain, Some(&bm)));
+        assert!(same_host(&bm, Some(&HostKey::Bookmark("b1".into()))));
+        assert!(!same_host(&bm, Some(&HostKey::Bookmark("b2".into()))));
+    }
+
+    #[test]
+    fn badge_follows_what_the_drop_will_do() {
+        use Hover::*;
+        let all = [
+            DropTargetKind::LocalShell,
+            DropTargetKind::SshRemote,
+            DropTargetKind::StreamPaste,
+        ];
+        for k in all {
+            assert_eq!(badge(NotOver, k), None);
+        }
+        assert_eq!(
+            badge(Desktop, DropTargetKind::SshRemote),
+            Some("Drop to upload or paste")
+        );
+        assert_eq!(
+            badge(LocalItems, DropTargetKind::SshRemote),
+            Some("Drop to upload or paste")
+        );
+        for k in [DropTargetKind::LocalShell, DropTargetKind::StreamPaste] {
+            assert_eq!(badge(Desktop, k), Some("Drop to paste path(s)"));
+            assert_eq!(badge(LocalItems, k), Some("Drop to paste path(s)"));
+            // Server files only show the notice: no highlight, no badge.
+            assert_eq!(badge(RemoteItems, k), None);
+        }
+        assert_eq!(
+            badge(RemoteItems, DropTargetKind::SshRemote),
+            Some("Drop to paste path(s)")
+        );
     }
 }
