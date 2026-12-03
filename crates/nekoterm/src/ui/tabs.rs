@@ -315,9 +315,18 @@ pub fn tab_strip(
             .text_size(px(13.0))
             .cursor_pointer()
             .border_b_2()
-            .bg(hsla(tab_bg))
+            // A plain inactive tab is the strip itself: see-through with it.
+            .bg(if !is_active && tint.is_none() {
+                p.chrome_inner(p.panel)
+            } else {
+                hsla(tab_bg)
+            })
             .text_color(hsla(tab_fg))
-            .border_color(hsla(if is_active { p.accent } else { p.panel }))
+            .border_color(if is_active {
+                hsla(p.accent)
+            } else {
+                p.chrome_inner(p.panel)
+            })
             .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
             .on_click(move |e: &ClickEvent, w, cx| {
                 sel(tid, w, cx);
@@ -509,7 +518,7 @@ pub fn tab_strip(
         .h(px(TAB_BAR_HEIGHT))
         .flex_none()
         .items_end()
-        .bg(hsla(p.panel))
+        .bg(p.chrome_inner(p.panel))
         .child(measure)
         .child(row);
     if overflow {

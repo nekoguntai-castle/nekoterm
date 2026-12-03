@@ -662,8 +662,16 @@ impl Render for QuickDrawer {
                         .py(px(4.0))
                         .rounded(px(3.0))
                         .border_1()
-                        .border_color(hsla(if is_host && !sel { p.border } else { p.panel }))
-                        .bg(hsla(if sel { p.selected } else { p.panel }))
+                        .border_color(if is_host && !sel {
+                            hsla(p.border)
+                        } else {
+                            p.chrome_inner(p.panel)
+                        })
+                        .bg(if sel {
+                            hsla(p.selected)
+                        } else {
+                            p.chrome_inner(p.panel)
+                        })
                         .text_color(hsla(if sel { p.selected_text } else { p.text }))
                         .cursor_pointer()
                         .hover(move |s| if sel { s } else { s.bg(hsla(hover)) })

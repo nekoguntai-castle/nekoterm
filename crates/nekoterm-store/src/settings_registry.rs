@@ -1248,6 +1248,24 @@ static REGISTRY: &[SettingInfo] = &[
         "frosted",
     ]),
     row(
+        "ui.chrome_opacity",
+        Kind::Int { min: 30, max: 100 },
+        DefaultValue::Absent(&DefaultValue::Int(100)),
+        Some(Page::Background),
+        "Sidebar, tabs and toolbar opacity",
+        "Separate from the terminal area. 100% keeps them solid. Below 100% the window effect turns on by itself and the desktop shows through them",
+    )
+    .keywords(&[
+        "transparent",
+        "see-through",
+        "opacity",
+        "chrome",
+        "sidebar",
+        "tab bar",
+        "toolbar",
+        "status bar",
+    ]),
+    row(
         "ui.window_backdrop",
         Kind::Choice(BACKDROPS),
         DefaultValue::Absent(&DefaultValue::Text("acrylic")),
@@ -2338,7 +2356,9 @@ mod search_reset_tests {
 
     #[test]
     fn search_skips_settings_without_a_control() {
-        assert!(search("sidebar").is_empty());
+        // The sidebar width, its visibility and the open groups have no control: only the chrome
+        // opacity row (whose title names the sidebar) is found.
+        assert_eq!(keys("sidebar"), vec!["ui.chrome_opacity"]);
         assert!(!keys("resolved").contains(&"secret_backend_resolved"));
     }
 
