@@ -2244,6 +2244,7 @@ mod tests {
         assert_eq!(
             quick_toggle(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
+                PanelMode::pair(LocalFiles, QuickCommands),
                 PanelMode::BOOKMARKS
             )
             .0,
