@@ -947,6 +947,12 @@ pub struct Root {
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
+    /// A custom theme's colours as Settings is editing them, shown on the active tab's panes
+    /// that use that theme (`appearance::edited_colours`). Dropped with the preview when Settings
+    /// closes.
+    theme_edits: Option<nekoterm_store::Theme>,
+    /// Renderer themes made from `theme_edits`, per minimum contrast; emptied whenever it changes.
+    edits_cache: HashMap<String, Arc<Theme>>,
     palette: Palette,
     keymap: Keymap,
     /// Whether this window was created with the custom title bar (creation-only in gpui).
@@ -1552,6 +1558,8 @@ impl Root {
             last_env: Default::default(),
             label_cache: Default::default(),
             preview: None,
+            theme_edits: None,
+            edits_cache: HashMap::new(),
             palette,
             keymap,
             custom_titlebar,
@@ -3135,6 +3143,23 @@ impl Root {
         t
     }
 
+    /// The renderer's theme for the colours being edited, cached per minimum contrast until the
+    /// edits change (`set_theme_edits` empties the cache), so redrawing restyles nothing.
+    fn edited_theme(
+        cache: &mut HashMap<String, Arc<Theme>>,
+        edited: &nekoterm_store::Theme,
+        min_contrast: f32,
+    ) -> Arc<Theme> {
+        cache
+            .entry(min_contrast.to_string())
+            .or_insert_with(|| {
+                let mut t = Theme::from_store(edited);
+                t.min_contrast = min_contrast;
+                Arc::new(t)
+            })
+            .clone()
+    }
+
     /// Settings and theme for one pane (None: the pane is gone). A theme preview shows on every
     /// pane of the active tab.
     fn pane_look(
@@ -3149,7 +3174,13 @@ impl Root {
         let mut s = self.term_settings(&ov, cx);
         s.log = log;
         let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
-        let theme = self.renderer_theme(&id, s.min_contrast);
+        let theme = if let Some(edited) =
+            appearance::edited_colours(self.theme_edits.as_ref(), &id, in_active_tab)
+        {
+            Self::edited_theme(&mut self.edits_cache, edited, s.min_contrast)
+        } else {
+            self.renderer_theme(&id, s.min_contrast)
+        };
         Some((s, theme))
     }
 
@@ -6784,6 +6815,7 @@ impl Root {
                 });
             }
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
+            AppRequest::ThemeEdits(t) => self.set_theme_edits(t, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
             AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
             AppRequest::VaultUnlocked => {
@@ -6889,6 +6921,21 @@ impl Root {
         self.apply_to_panes(window, cx);
     }
 
+    /// Show a custom theme's colours as they are being edited (`None`: its stored colours).
+    fn set_theme_edits(
+        &mut self,
+        t: Option<nekoterm_store::Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_edits == t {
+            return;
+        }
+        self.theme_edits = t;
+        self.edits_cache.clear();
+        self.apply_to_panes(window, cx);
+    }
+
     /// Take a dialog off the stack. Hands the keyboard back to what had it before the dialog
     /// opened (if that still belongs to the new owner), drops a theme preview when the last
     /// dialog is gone, and cancels the queued connects if it was the Unlock dialog they waited for.
@@ -6918,10 +6965,14 @@ impl Root {
             self.intent = Some(Intent::Restore(h));
         }
         drop(entry);
-        if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role))
-            && self.preview.is_some()
-        {
-            self.set_preview(None, window, cx);
+        if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role)) {
+            // Unsaved colour edits go with Settings, like a theme only being tried.
+            if self.preview.is_some() {
+                self.set_preview(None, window, cx);
+            }
+            if self.theme_edits.is_some() {
+                self.set_theme_edits(None, window, cx);
+            }
         }
         self.sync_focus(window, cx);
         cx.notify();
