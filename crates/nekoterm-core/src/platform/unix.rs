@@ -313,33 +313,38 @@ fn spawn_detached_and_reap(mut cmd: std::process::Command) -> std::io::Result<()
     Ok(())
 }
 
-/// Show a folder in the system file manager (`open` on macOS, `xdg-open` elsewhere).
-pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+/// The command that shows `dir` in the file manager. The AI API key is not passed on.
+fn file_manager_command(dir: &Path) -> std::process::Command {
     #[cfg(target_os = "macos")]
     let prog = "open";
     #[cfg(not(target_os = "macos"))]
     let prog = "xdg-open";
     let arg = guard_dash_arg(dir);
     let mut cmd = std::process::Command::new(prog);
-    cmd.arg(&arg);
-    spawn_detached_and_reap(cmd)
+    cmd.arg(&arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    cmd
 }
 
-/// Open a local file strictly in a text editor (`open -t` on macOS; safe GUI `$VISUAL`/`$EDITOR`
-/// or `xdg-open` on Linux after extension filtering).
-pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
+/// Show a folder in the system file manager (`open` on macOS, `xdg-open` elsewhere).
+pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    spawn_detached_and_reap(file_manager_command(dir))
+}
+
+/// The command that opens `path` in a text editor (`open -t` on macOS; safe GUI `$VISUAL`/`$EDITOR`
+/// or `xdg-open` on Linux after extension filtering). The AI API key is not passed on.
+fn editor_command(path: &Path) -> std::process::Command {
     let arg = guard_dash_arg(path);
     #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        cmd.arg("-t").arg(&arg);
-        spawn_detached_and_reap(cmd)
-    }
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-t");
+        c
+    };
     #[cfg(not(target_os = "macos"))]
-    {
+    let mut cmd = {
         let visual = std::env::var("VISUAL").ok();
         let editor = std::env::var("EDITOR").ok();
-        let mut cmd = if let Some((prog, args)) =
+        if let Some((prog, args)) =
             super::linux_editor_command(visual.as_deref(), editor.as_deref())
         {
             let mut c = std::process::Command::new(prog);
@@ -347,10 +352,15 @@ pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
             c
         } else {
             std::process::Command::new("xdg-open")
-        };
-        cmd.arg(&arg);
-        spawn_detached_and_reap(cmd)
-    }
+        }
+    };
+    cmd.arg(&arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    cmd
+}
+
+/// Open a local file strictly in a text editor.
+pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
+    spawn_detached_and_reap(editor_command(path))
 }
 
 fn cstr_path(p: &Path) -> std::io::Result<std::ffi::CString> {
@@ -749,6 +759,19 @@ impl Drop for ChildGuard {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn helper_programs_do_not_inherit_the_ai_api_key() {
+        let p = Path::new("/tmp/x");
+        for cmd in [file_manager_command(p), editor_command(p)] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
+                "{:?} must not inherit the AI API key",
+                cmd.get_program()
+            );
+        }
+    }
 
     fn spawn(line: &str) -> ProxyChild {
         let mut c = shell_command(line).expect("command");
