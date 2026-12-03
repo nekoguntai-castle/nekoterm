@@ -1119,6 +1119,9 @@ pub struct Root {
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
     /// The unified Transfers dialog while open, for live refresh notifications.
     transfers_dialog: Option<gpui::WeakEntity<crate::transfers_view::TransfersDialog>>,
+    /// The Transfers view of the left panel while the panel shows it (made on first show,
+    /// dropped when it is not shown any more so its refresh ticker stops).
+    transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
     /// Persisted SFTP ledger rows waiting for a host's docked Files view to attach after Resume.
     pending_ledger_resumes: PendingLedgerResumes,
     /// True once this window has started closing (non-last window close or app-wide quit).
@@ -1642,6 +1645,7 @@ impl Root {
             update: update.clone(),
             update_dialog: None,
             transfers_dialog: None,
+            transfers_panel: None,
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
             shell_hint_task: None,
@@ -8404,6 +8408,14 @@ impl Root {
         self.transfers_dialog = Some(dialog);
     }
 
+    /// Open the Transfers window (the panel view's "Open in window"); one already open stays.
+    pub(crate) fn open_transfers_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modals.iter().any(|m| m.role == ModalRole::Transfers) {
+            return;
+        }
+        self.open_dialog(DialogKind::Transfers, window, cx);
+    }
+
     fn toggle_transfers_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self
             .modals
@@ -8437,9 +8449,11 @@ impl Root {
                 }
             });
         }
-        if crate::status_bar::enabled(&self.settings) || self.widgets_panel_visible {
-            cx.notify();
+        if let Some(panel) = self.transfers_panel.clone() {
+            cx.defer(move |cx| panel.update(cx, |p, cx| p.refresh_live(cx)));
         }
+        // The status bar, the Widgets panel and the rail's badge show the running count.
+        cx.notify();
     }
 
     pub(super) fn notify_transfers_changed(&mut self, cx: &mut Context<Self>) {
