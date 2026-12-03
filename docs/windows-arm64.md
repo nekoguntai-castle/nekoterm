@@ -550,8 +550,25 @@ Run against VcXsrv 21.1.16.1 (x64, under emulation) and a Debian test host: rest
 (`xdpyinfo` ran on the host, window counts 1 and 0 respectively), a wrong cookie was refused cleanly, and with no X server running
 the failure was clean in about 2.4 s. The owner check on the local X server (the listener's user SID must equal ours; looked up
 in the TCP table through the connection itself) is unit-tested: row matching and port byte order on every OS, and on Windows
-that this process's own listener passes and a connection without a matching row is refused. Not covered: a second Windows
-user's listener, the app's GUI flow on screen (bookmark setting, chip, trusted dialog), windowed clients.
+that this process's own listener passes and a connection without a matching row is refused.
+
+The app's GUI flow was then run on screen (release build of main, throwaway data folder, the same VcXsrv with cookie
+authentication, DISPLAY unset so the default localhost:0 applied, XAUTHORITY pointing at the cookie file, and an ssh_config
+that says ForwardX11 yes and ForwardX11Trusted yes for the host). Three bookmarks to the test host, key authentication:
+- Restricted: no question; on the host DISPLAY=localhost:10.0, xdpyinfo exit 0, no XTEST. xlogo opened a native window
+  through VcXsrv (captured by its window handle) and the chip read "X11 restricted · 1 window"; the popover showed the setting's
+  source, the local display, the window counts and what the mode lets the host do.
+- Off: nothing forwarded although ssh_config says yes (DISPLAY unset on the host, xdpyinfo fails), no chip, no question.
+- Trusted, first use: the question opened with focus on "Cancel the connection" and showed the host key. "Use restricted this
+  time" gave a restricted forward (no XTEST); the next connection asked again. "Allow trusted for this host" gave XTEST, and the
+  chip turned to the attention colour; the popover said "Trusted: you allowed it for this host key".
+- "Stop forwarding for this session": the next X client on the host failed, the shell kept working, the chip read "X11 stopped"
+  and the popover counted the refused window.
+- Trusted again: no question (the app logged "answered from the remembered list"), XTEST present.
+- With VcXsrv stopped, a restricted bookmark still connected; nothing was forwarded (DISPLAY unset on the host) and the chip
+  read "X11 unavailable" with the reason (connection refused) in the popover.
+
+Not covered: a second Windows user's listener; long-lived or several windowed clients at once; X servers other than VcXsrv.
 
 ### Not run on the device
 
