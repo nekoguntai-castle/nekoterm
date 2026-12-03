@@ -1160,7 +1160,7 @@ impl TerminalView {
     fn on_external_drop(
         &mut self,
         paths: &ExternalPaths,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver {
@@ -1169,6 +1169,9 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
         }
+        // A drop is the user pointing at this pane, like a click (ui/focus.rs rule 2): the
+        // keyboard follows, so Enter runs what was pasted.
+        window.focus(&self.focus);
         self.drop_local_paths(paths.paths().to_vec(), cx);
     }
 
@@ -1176,7 +1179,7 @@ impl TerminalView {
     fn on_files_drop(
         &mut self,
         data: &crate::files::rows::DragData,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::term_drop::{self, Outcome};
@@ -1186,6 +1189,8 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
         }
+        // As for a desktop drop: the keyboard leaves the Files view for this pane.
+        window.focus(&self.focus);
         let resolved = data.resolve(cx).clone();
         if resolved.items.is_empty() {
             return;
