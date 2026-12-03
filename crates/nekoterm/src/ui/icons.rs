@@ -418,7 +418,11 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
             SplitDirection::Down => "split_down",
             _ => "split_right",
         },
-        Action::OpenFiles | Action::FilesArrangement | Action::ToggleTransfers => "files",
+        Action::OpenFiles
+        | Action::FilesArrangement
+        | Action::FilesFollowTerminal
+        | Action::FilesGoTerminalFolder
+        | Action::ToggleTransfers => "files",
         Action::FindInTerminal | Action::FocusSearch => "find",
         Action::Settings | Action::OpenProfiles | Action::Themes => "settings",
         Action::CommandPalette => "palette",

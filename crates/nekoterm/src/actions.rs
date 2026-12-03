@@ -204,6 +204,10 @@ pub enum Action {
     PortForwards,
     /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
     FilesArrangement,
+    /// Docked remote browser: follow the active SSH terminal's current folder (switch).
+    FilesFollowTerminal,
+    /// Docked remote browser: go to the active SSH terminal's current folder once.
+    FilesGoTerminalFolder,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
     /// Detach the active pane from a multi-pane tab into a brand-new tab.
@@ -568,6 +572,16 @@ pub const KINDS: &[KindInfo] = &[
     plain(
         "files_arrangement",
         "Files: local and remote side by side or stacked",
+        &[],
+    ),
+    plain(
+        "files_follow_terminal",
+        "Files: follow the terminal's folder (on / off)",
+        &[],
+    ),
+    plain(
+        "files_go_terminal_folder",
+        "Files: go to the terminal's folder",
         &[],
     ),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
@@ -1446,6 +1460,8 @@ impl Action {
             Action::OpenFiles => ("open_files", vec![]),
             Action::PortForwards => ("port_forwards", vec![]),
             Action::FilesArrangement => ("files_arrangement", vec![]),
+            Action::FilesFollowTerminal => ("files_follow_terminal", vec![]),
+            Action::FilesGoTerminalFolder => ("files_go_terminal_folder", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::DetachPane => ("detach_pane", vec![]),
             Action::FocusPane { target } => (
@@ -1873,6 +1889,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "open_files" => Action::OpenFiles,
         "port_forwards" => Action::PortForwards,
         "files_arrangement" => Action::FilesArrangement,
+        "files_follow_terminal" => Action::FilesFollowTerminal,
+        "files_go_terminal_folder" => Action::FilesGoTerminalFolder,
         "close_pane" => Action::ClosePane,
         "detach_pane" => Action::DetachPane,
         "focus_pane" => Action::FocusPane {
@@ -4094,9 +4112,11 @@ mod tests {
                 Action::InbandSendFile => 80,
                 Action::InbandReceiveFile => 81,
                 Action::ToggleTransfers => 82,
+                Action::FilesFollowTerminal => 83,
+                Action::FilesGoTerminalFolder => 84,
             }
         }
-        const VARIANTS: usize = 83;
+        const VARIANTS: usize = 85;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4470,6 +4490,8 @@ mod tests {
                 | Action::SaveLayout
                 | Action::InbandSendFile
                 | Action::InbandReceiveFile
+                | Action::FilesFollowTerminal
+                | Action::FilesGoTerminalFolder
                 | Action::ToggleTransfers => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }

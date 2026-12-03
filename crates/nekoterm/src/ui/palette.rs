@@ -163,6 +163,10 @@ pub struct Palette {
     /// between the two reads at a glance. Every text token still reaches its floor on them.
     pub local_tint: Color,
     pub remote_tint: Color,
+    /// How opaque the window chrome (tab bar, sidebar, toolbar, status bar) is drawn: below 1.0
+    /// only while the window is see-through and the chrome opacity setting asks for it
+    /// (`bg_effect::chrome_alpha`). Dialogs, menus and the terminal never use it.
+    pub chrome_alpha: f32,
 }
 
 impl Palette {
@@ -304,6 +308,22 @@ impl Palette {
             side_remote,
             local_tint,
             remote_tint,
+            chrome_alpha: 1.0,
+        }
+    }
+
+    /// The fill of an outer chrome surface (tab bar, sidebar, toolbar, status bar).
+    pub fn chrome(&self, c: Color) -> gpui::Hsla {
+        hsla_a(c, self.chrome_alpha)
+    }
+
+    /// The fill of a surface drawn inside an outer chrome surface of the same colour: none while
+    /// the chrome is see-through, so the two do not add up to a more opaque fill.
+    pub fn chrome_inner(&self, c: Color) -> gpui::Hsla {
+        if self.chrome_alpha < 1.0 {
+            gpui::transparent_black()
+        } else {
+            hsla(c)
         }
     }
 

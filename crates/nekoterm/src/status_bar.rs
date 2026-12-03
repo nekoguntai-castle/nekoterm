@@ -241,7 +241,7 @@ where
         .justify_between()
         .gap(px(8.0))
         .px(px(8.0))
-        .bg(hsla(p.panel))
+        .bg(p.chrome(p.panel))
         .border_t_1()
         .border_color(hsla(p.border))
         .child(left)

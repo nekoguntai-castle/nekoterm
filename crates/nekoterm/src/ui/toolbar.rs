@@ -364,7 +364,7 @@ pub fn render_toolbar(
         .flex_row()
         .items_center()
         .gap_1()
-        .bg(hsla(p.panel))
+        .bg(p.chrome(p.panel))
         .border_b_1()
         .border_color(hsla(if is_edit { p.accent } else { p.border }));
 
