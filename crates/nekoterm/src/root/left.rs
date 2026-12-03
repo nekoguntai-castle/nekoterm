@@ -383,13 +383,18 @@ impl Root {
     /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
     /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (next, prev) = left_panel::quick_toggle(self.rail_state(), self.quick_drawer_prev_mode);
+        let (next, prev) = left_panel::quick_toggle(
+            self.rail_state(),
+            self.panel_saved_mode,
+            self.quick_drawer_prev_mode,
+        );
         self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
             let restore = next.mode;
+            self.panel_saved_mode =
+                left_panel::quick_saved_after_toggle_off(self.panel_saved_mode, restore, prev);
             self.panel.mode = restore;
-            self.panel_saved_mode = restore;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
             if self.sidebar_forced {
@@ -435,8 +440,10 @@ impl Root {
         let changed = self.panel_saved_mode != mode;
         if !mode.shows_quick_commands() {
             self.quick_drawer_prev_mode = mode;
-        } else if !self.panel.mode.shows_quick_commands() {
-            self.quick_drawer_prev_mode = self.panel.mode;
+        } else if !self.panel_saved_mode.shows_quick_commands() {
+            // The saved choice, not a transient reveal that happens to be showing; a saved mode
+            // that already holds the drawer is not what it replaces, so `prev` stays.
+            self.quick_drawer_prev_mode = self.panel_saved_mode;
         }
         self.panel.mode = mode;
         self.panel_saved_mode = mode;
