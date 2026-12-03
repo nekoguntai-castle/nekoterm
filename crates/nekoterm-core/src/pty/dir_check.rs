@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 /// Stuck helpers tolerated in total. Past this no new check is started for a path that is not
-/// already known to be under a stuck one; its answer is "unknown", not "not a directory".
+/// already known to be under a stuck one; its answer is "unknown", which does not keep the folder.
 pub(crate) const MAX_STUCK_CHECKS: usize = 16;
 
 /// What to do about a check that is about to start.
@@ -35,11 +35,12 @@ pub(crate) enum DirCheck {
 }
 
 impl DirCheck {
-    /// Whether the requested folder is kept as a candidate. Only a definite "no" or a hang drops
-    /// it: a check that could not run says nothing about the folder, so the user's choice stands
-    /// (the child tries it with `chdir` and falls back to the next candidate if that fails).
+    /// Whether the folder stays a candidate. Only a definite yes does. A folder that was not
+    /// checked is dropped too: the child would `chdir` into it after the fork, and on a dead
+    /// mount that blocks the child while the parent waits for its exec report on the thread that
+    /// opens the tab. Falling back to the next candidate (home) is the safe answer.
     pub(crate) fn keep(self) -> bool {
-        matches!(self, DirCheck::Dir | DirCheck::Unknown)
+        matches!(self, DirCheck::Dir)
     }
 }
 
@@ -109,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn the_total_is_bounded_and_an_unchecked_folder_is_kept() {
+    fn the_total_is_bounded_and_an_unchecked_folder_is_not_kept() {
         let names: Vec<String> = (0..MAX_STUCK_CHECKS).map(|i| format!("/m{i}/x")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut s = stuck(&refs);
@@ -119,7 +120,9 @@ mod tests {
         assert_eq!(s.admit(Path::new("/m0/x/deeper")), Admission::Covered);
         s.remove(Path::new("/m3/x"));
         assert_eq!(s.admit(Path::new("/home/me")), Admission::Check);
-        assert!(DirCheck::Unknown.keep() && DirCheck::Dir.keep());
+        assert!(DirCheck::Dir.keep());
+        // Not checked is not kept: the child would chdir into a possibly dead mount.
+        assert!(!DirCheck::Unknown.keep());
         assert!(!DirCheck::NotDir.keep() && !DirCheck::Hung.keep());
     }
 }
