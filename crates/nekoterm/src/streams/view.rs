@@ -78,6 +78,8 @@ pub enum StreamEvent {
     /// The user clicked the mark of a question this pane is too small for: an explicit move,
     /// honoured by the root at once (like `SshEvent::ClaimKeyboard`).
     ClaimKeyboard,
+    /// Something was dropped on the terminal (`ViewEvent::Pointed`): make this the active pane.
+    Pointed,
     /// Enter on a dead tab or auto-reconnect: the root reloads the saved password (unless `auto`) and calls `restart`.
     ReconnectRequested {
         auto: bool,
@@ -675,6 +677,7 @@ impl StreamView {
                 }),
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
+                ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
                 ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
             }),
         );

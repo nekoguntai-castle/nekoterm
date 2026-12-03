@@ -465,6 +465,10 @@ pub enum ViewEvent {
     OpenLink(String),
     /// The emulator emitted `TermEvent::Bell`.
     Bell,
+    /// Something was dropped on this pane (from the desktop or the Files view): the user pointed
+    /// at it, so the host makes it the active pane as for a click (`ui/focus.rs` rule 2), and
+    /// Enter then runs what was pasted.
+    Pointed,
     /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
     /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
     Notice(String),
@@ -1169,6 +1173,8 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
         }
+        // The user pointed at this pane: the host makes it the active one, as for a click.
+        cx.emit(ViewEvent::Pointed);
         self.drop_local_paths(paths.paths().to_vec(), cx);
     }
 
@@ -1186,6 +1192,8 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
         }
+        // As for a desktop drop: the keyboard leaves the Files view for this pane.
+        cx.emit(ViewEvent::Pointed);
         let resolved = data.resolve(cx).clone();
         if resolved.items.is_empty() {
             return;
