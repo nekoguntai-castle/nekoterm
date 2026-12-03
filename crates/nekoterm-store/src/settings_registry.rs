@@ -1744,6 +1744,14 @@ static REGISTRY: &[SettingInfo] = &[
         "What the left panel shows: bookmarks, files, or both stacked",
     ),
     row(
+        "ui.left_views",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
+        None,
+        "Left panel views",
+        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, quick_commands, comma separated); wins over the older Left panel view",
+    ),
+    row(
         "ui.left_split",
         Kind::Float { min: 0.0, max: 1.0 },
         DefaultValue::Absent(&DefaultValue::Float(0.4)),
