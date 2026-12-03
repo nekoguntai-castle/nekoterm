@@ -735,6 +735,26 @@ pub fn ctrl_click(s: RailState, v: View) -> RailState {
     s.with(PanelMode::pair(s.mode.first(), v))
 }
 
+/// The saved mode once the Quick Commands drawer is toggled off. `saved` is what the saved mode
+/// is while the drawer is up (the drawer alone is stored as the mode), `restored` what the panel
+/// shows now and `prev` the mode the drawer replaced. When only the drawer was saved, the saved
+/// choice goes back to `prev`, not to a transient reveal (Files after a drop) that is showing.
+pub fn quick_saved_after_toggle_off(
+    saved: PanelMode,
+    restored: PanelMode,
+    prev: PanelMode,
+) -> PanelMode {
+    if saved == PanelMode::QUICK_COMMANDS {
+        if prev.shows_quick_commands() {
+            PanelMode::BOOKMARKS
+        } else {
+            prev
+        }
+    } else {
+        restored
+    }
+}
+
 /// The Quick commands shortcut. `prev` is the mode to go back to when the drawer is alone.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
 /// * Shown alone: back to `prev`.
@@ -759,7 +779,14 @@ pub fn quick_toggle(s: RailState, saved: PanelMode, prev: PanelMode) -> (RailSta
     } else if s.mode.shows_quick_commands() {
         (s.with(s.mode), prev)
     } else {
-        (s.with(PanelMode::QUICK_COMMANDS), saved)
+        // A saved mode that already holds the drawer (it was stored when the drawer went up and
+        // a transient reveal hid it) is not the mode the drawer replaces: keep `prev`.
+        let replaced = if saved.shows_quick_commands() {
+            prev
+        } else {
+            saved
+        };
+        (s.with(PanelMode::QUICK_COMMANDS), replaced)
     }
 }
 
@@ -2053,6 +2080,61 @@ mod tests {
         // Toggled off again: the saved choice is what is restored.
         let (s2, _) = quick_toggle(s, saved, p);
         assert_eq!(s2.mode, saved);
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_keeps_the_pick_made_before_the_drawer() {
+        // Saved: Recent. The drawer goes up (the drawer alone is stored as the mode).
+        let (s, prev) = quick_toggle(
+            rs(PanelMode::RECENT, true),
+            PanelMode::RECENT,
+            PanelMode::RECENT,
+        );
+        assert_eq!(
+            (s.mode, prev),
+            (PanelMode::QUICK_COMMANDS, PanelMode::RECENT)
+        );
+        let saved = PanelMode::QUICK_COMMANDS;
+        // A transient reveal hides the drawer for now (Bookmarks shown, saved still the drawer).
+        let shown = rs(PanelMode::BOOKMARKS, true);
+        // Toggled on: the mode it replaces is still the pick made before, not the stored drawer.
+        let (s, prev) = quick_toggle(shown, saved, prev);
+        assert_eq!(
+            (s.mode, prev),
+            (PanelMode::QUICK_COMMANDS, PanelMode::RECENT)
+        );
+        // Toggled off: back to Recent, and that is what is saved.
+        let (s, prev) = quick_toggle(s, saved, prev);
+        assert_eq!(s.mode, PanelMode::RECENT);
+        assert_eq!(
+            quick_saved_after_toggle_off(saved, s.mode, prev),
+            PanelMode::RECENT
+        );
+    }
+
+    #[test]
+    fn toggling_the_drawer_off_saves_the_pick_before_it_not_a_transient_reveal() {
+        let qc = QuickCommands;
+        let prev = PanelMode::RECENT;
+        // The drawer alone was saved; Files was revealed beside it, then the drawer is hidden.
+        assert_eq!(
+            quick_saved_after_toggle_off(PanelMode::QUICK_COMMANDS, PanelMode::FILES, prev),
+            prev
+        );
+        // A pair the user chose (Files + the drawer) keeps what is left of it.
+        assert_eq!(
+            quick_saved_after_toggle_off(PanelMode::pair(Files, qc), PanelMode::FILES, prev),
+            PanelMode::FILES
+        );
+        // Drawer alone with a remembered mode that has the drawer too: the bookmark list.
+        assert_eq!(
+            quick_saved_after_toggle_off(
+                PanelMode::QUICK_COMMANDS,
+                PanelMode::BOOKMARKS,
+                PanelMode::QUICK_COMMANDS
+            ),
+            PanelMode::BOOKMARKS
+        );
     }
 
     #[test]
