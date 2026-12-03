@@ -1316,6 +1316,13 @@ impl SettingsDialog {
                 this.sync_mcp_servers_from_global(cx);
             },
         ));
+        // The stored themes changed (sync, an import, another window): redraw, so a theme being
+        // edited without changes reopens on what is stored now and the terminal follows it.
+        subs.push(cx.observe_global::<crate::app::ThemesGlobal>(
+            |_this: &mut SettingsDialog, cx| {
+                cx.notify();
+            },
+        ));
         subs.push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(
             |_this: &mut SettingsDialog, cx| {
                 cx.notify();
@@ -2035,6 +2042,7 @@ impl SettingsDialog {
         self.clear_key_edit();
         self.revert_theme_pick(cx);
         self.te.clear_draft();
+        self.te_push(cx);
     }
 
     /// Show another page. A theme that was only previewed or edited without saving does not come along.

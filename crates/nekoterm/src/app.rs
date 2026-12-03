@@ -486,6 +486,9 @@ pub enum AppRequest {
     CustomizeToolbar(nekoterm_store::toolbar::ToolbarConfig),
     /// Show this theme on the active terminal without saving (None: back to the saved one).
     ThemePreview(Option<String>),
+    /// The colours of a custom theme as they are being edited in Settings: the active terminal
+    /// draws them wherever it shows that theme (None: the stored colours again).
+    ThemeEdits(Option<nekoterm_store::Theme>),
     Run(crate::actions::Action),
     /// The vault was unlocked (or created): retry what needed it.
     VaultUnlocked,
