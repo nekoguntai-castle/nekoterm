@@ -371,7 +371,11 @@ impl Root {
     /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
     /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (next, prev) = left_panel::quick_toggle(self.rail_state(), self.quick_drawer_prev_mode);
+        let (next, prev) = left_panel::quick_toggle(
+            self.rail_state(),
+            self.panel_saved_mode,
+            self.quick_drawer_prev_mode,
+        );
         self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
@@ -424,7 +428,8 @@ impl Root {
         if !mode.shows_quick_commands() {
             self.quick_drawer_prev_mode = mode;
         } else if !self.panel.mode.shows_quick_commands() {
-            self.quick_drawer_prev_mode = self.panel.mode;
+            // The saved choice, not a transient reveal that happens to be showing.
+            self.quick_drawer_prev_mode = self.panel_saved_mode;
         }
         self.panel.mode = mode;
         self.panel_saved_mode = mode;
