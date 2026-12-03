@@ -1,4 +1,4 @@
-//! Live terminal preview card for Settings → Terminal and Settings → Themes (`docs/ui-design.md`
+//! Live terminal preview card for Settings → Appearance and Settings → Background (`docs/ui-design.md`
 //! section 3, principle 5).
 //!
 //! Computes a pure [`PreviewSpec`] from the active `AppSettings`, resolved `Theme` (including live
@@ -291,7 +291,7 @@ fn sample_line(height: f32) -> Div {
         .h(px(height))
 }
 
-/// Render the full live terminal preview card for `spec` (Settings -> Terminal).
+/// Render the full live terminal preview card for `spec` (Settings -> Appearance and Background).
 ///
 /// Intentionally emits no `form_row` / `segmented` layout probes so `layout_sweep` counts remain
 /// invariant while verifying container bounds and lack of overlap.

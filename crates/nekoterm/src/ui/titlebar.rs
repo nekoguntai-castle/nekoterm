@@ -576,7 +576,7 @@ mod tests {
         let info = nekoterm_store::settings_registry::find(KEY).expect("registered");
         assert_eq!(
             info.page,
-            Some(nekoterm_store::settings_registry::Page::General)
+            Some(nekoterm_store::settings_registry::Page::Window)
         );
         assert!(!info.portable, "ui.* titlebar setting is machine-local");
         assert_eq!(info.default.effective_json(), serde_json::json!(true));

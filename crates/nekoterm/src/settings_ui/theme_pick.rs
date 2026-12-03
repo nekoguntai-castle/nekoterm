@@ -8,10 +8,10 @@
 //!   terminal: the window chrome keeps the saved theme).
 //! - Apply saves the choice. Until the saved setting arrives the preview stays, so nothing
 //!   flickers.
-//! - Leaving the Themes page, or closing Settings, without Apply drops the choice and the
+//! - Leaving the Appearance page, or closing Settings, without Apply drops the choice and the
 //!   preview.
 
-/// The theme chosen on the Themes page.
+/// The theme chosen on the Appearance page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemePick {
     chosen: String,

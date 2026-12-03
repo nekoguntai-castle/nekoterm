@@ -1,4 +1,4 @@
-//! The "Look" section of Settings, Terminal page: a look picked by plain name (Solid, Frosted,
+//! The "Look" section of Settings, Background page: a look picked by plain name (Solid, Frosted,
 //! Tinted, Clear, Image) as the one control; under it the window opacity, then only what the
 //! look needs (the window effect for a see-through look with a picture, the picture with how it is
 //! placed and dimmed for Image), and the minimum text contrast.

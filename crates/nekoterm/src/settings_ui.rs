@@ -50,15 +50,19 @@ use std::time::Duration;
 // ===================================================================== pure logic
 
 pub const SECTIONS: &[(SettingsSection, &str)] = &[
-    (SettingsSection::General, "General"),
+    (SettingsSection::Appearance, "Appearance"),
+    (SettingsSection::Background, "Background"),
     (SettingsSection::Terminal, "Terminal"),
-    (SettingsSection::Logging, "Logging"),
-    (SettingsSection::Themes, "Themes"),
+    (SettingsSection::Shell, "Shell"),
+    (SettingsSection::Window, "Window"),
+    (SettingsSection::Connections, "Connections"),
     (SettingsSection::Keybindings, "Keybindings"),
-    (SettingsSection::Secrets, "Secrets"),
-    // Last, so the rows above keep their places (scripts click the categories by position).
     (SettingsSection::QuickCommands, "Quick commands"),
     (SettingsSection::Profiles, "Profiles"),
+    (SettingsSection::Logging, "Logging"),
+    (SettingsSection::Secrets, "Security"),
+    (SettingsSection::Updates, "Updates and sync"),
+    (SettingsSection::Ai, "AI assistant"),
 ];
 
 /// Does going from page `cur` to page `new` start at the top? A page change does; picking the
@@ -305,7 +309,7 @@ pub fn join_shell_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// What the Themes page says above the preview. `tab_theme`: the active tab uses its own theme
+/// What the Appearance page says above the preview. `tab_theme`: the active tab uses its own theme
 /// (a bookmark or profile sets one), so Apply would not change what it shows.
 pub fn themes_hint(pending: bool, tab_theme: Option<&str>) -> String {
     match (tab_theme, pending) {
@@ -441,7 +445,7 @@ pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
     parse_theme_bytes(path, &data)
 }
 
-/// What the Themes pane draws for one theme.
+/// What the theme list draws for one theme.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemePreviewModel {
     pub background: Color,
@@ -450,7 +454,7 @@ pub struct ThemePreviewModel {
     pub contrast: f32,
     pub warning: Option<String>,
 }
-/// Is this a light theme? (The list on the Themes page says so in words and an icon.)
+/// Is this a light theme? (The list on the Appearance page says so in words and an icon.)
 pub fn is_light(t: &Theme) -> bool {
     t.appearance == nekoterm_store::theme::Appearance::Light
 }
@@ -789,6 +793,11 @@ pub struct SettingsDialog {
     highlight_task: Option<Task<()>>,
     /// The row key still waiting to be scrolled into view (read when the row is painted).
     scroll_to: Rc<Cell<Option<&'static str>>>,
+    /// The page list scrolls in a short window; the marked page is scrolled into view when it
+    /// changes (a search hit, the arrow keys, a page opened from elsewhere).
+    nav_scroll: gpui::ScrollHandle,
+    /// The page the list last scrolled into view, so a wheel scroll of the list is not undone.
+    nav_shown: Option<SettingsSection>,
     /// The update controller (for the update mark and "Check now" on the Updates rows).
     update: Option<Entity<crate::update::UpdateController>>,
     _subs: Vec<Subscription>,
@@ -1398,6 +1407,8 @@ impl SettingsDialog {
             highlight: None,
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
+            nav_scroll: gpui::ScrollHandle::new(),
+            nav_shown: None,
             update: None,
             _subs: subs,
         };
@@ -1928,7 +1939,14 @@ impl SettingsDialog {
         self.flush(cx);
     }
 
-    /// Choose a theme on the Themes page: the active terminal previews it (the window chrome
+    /// The theme the sample in Appearance is drawn in: one only being tried (or edited) there; on
+    /// every other page `leave_section` has put the saved one back, so it is the saved theme.
+    fn sample_theme(&self, cx: &App) -> Theme {
+        let themes = crate::app::themes(cx);
+        preview::resolve_preview_theme(&themes, self.pick.chosen(), self.te.draft.as_ref())
+    }
+
+    /// Choose a theme on the Appearance page: the active terminal previews it (the window chrome
     /// keeps the saved theme), nothing is saved until Apply.
     fn preview_theme(&mut self, id: String, cx: &mut Context<Self>) {
         self.theme_apply_checks.next();
@@ -2759,7 +2777,14 @@ impl SettingsDialog {
         )
     }
 
-    fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The pages that were once the one General page: Window, Connections, Updates and sync, and
+    /// AI assistant. They share the controls built at the top.
+    fn render_general(
+        &mut self,
+        section: SettingsSection,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         use crate::i18n::{Msg, from_settings, t};
         let locale = from_settings(&self.s);
         let s = &self.s;
@@ -2858,10 +2883,10 @@ impl SettingsDialog {
                 p,
             )
         });
-        div()
-            .flex()
-            .flex_col()
-            .child(section_title(t(locale, Msg::SecGeneral), p))
+        let page = div().flex().flex_col();
+        match section {
+            SettingsSection::Window => page
+                .child(section_title(t(locale, Msg::SecWindow), p))
             .child(self.setting_row(
                 crate::i18n::SETTING_KEY,
                 form_row(
@@ -2999,6 +3024,21 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.toolbar_row(p, cx))
+            .child(section_title("Startup", p))
+            .child(self.setting_row_stacked(
+                crate::layouts_ui::STARTUP_RESTORE_KEY,
+                form_row_stacked(
+                    "On startup",
+                    Some("Default opens one fresh local shell. Last session restores your non-private tabs and split trees, keeping remote sessions as Reconnect placeholders.".into()),
+                    segmented("startup-restore", p, sr_segs),
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .children(layout_row)
+            ,
+            SettingsSection::Connections => page
             .child(section_title("Connections", p))
             .child(self.check_row(
                 crate::reconnect::AUTO_RECONNECT_KEY,
@@ -3061,19 +3101,61 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title("Startup", p))
-            .child(self.setting_row_stacked(
-                crate::layouts_ui::STARTUP_RESTORE_KEY,
-                form_row_stacked(
-                    "On startup",
-                    Some("Default opens one fresh local shell. Last session restores your non-private tabs and split trees, keeping remote sessions as Reconnect placeholders.".into()),
-                    segmented("startup-restore", p, sr_segs),
+            .child(section_title(t(locale, Msg::HistorySection), p))
+            .child(self.check_row("history_enabled", checkbox(
+                    "history-enabled",
+                    t(locale, Msg::HistoryEnabled),
+                    hist,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "history_max_connections",
+                form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "history_max_quick_connect",
+                form_row(
+                    t(locale, Msg::QuickConnectKept),
+                    None,
+                    self.hist_quick.clone(),
                     p,
                 ),
                 p,
                 cx,
             ))
-            .children(layout_row)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .py(px(4.0))
+                    .child(button(
+                        "clear-conn",
+                        t(locale, Msg::ClearConnHistory),
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.clear_history(false, cx)),
+                    ))
+                    .child(button(
+                        "clear-quick",
+                        t(locale, Msg::ClearQuickHistory),
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
+                    )),
+            )
+                .child(self.render_env_labels(p, cx)),
+            SettingsSection::Updates => page
             .child(section_title(t(locale, Msg::UpdatesSection), p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",
@@ -3149,62 +3231,9 @@ impl SettingsDialog {
                 ),
                 p,
             ))
-            .child(section_title(t(locale, Msg::HistorySection), p))
-            .child(self.check_row("history_enabled", checkbox(
-                    "history-enabled",
-                    t(locale, Msg::HistoryEnabled),
-                    hist,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                "history_max_connections",
-                form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                "history_max_quick_connect",
-                form_row(
-                    t(locale, Msg::QuickConnectKept),
-                    None,
-                    self.hist_quick.clone(),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .py(px(4.0))
-                    .child(button(
-                        "clear-conn",
-                        t(locale, Msg::ClearConnHistory),
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.clear_history(false, cx)),
-                    ))
-                    .child(button(
-                        "clear-quick",
-                        t(locale, Msg::ClearQuickHistory),
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
-                    )),
-            )
-            .child(self.render_sync_section(p, cx))
-            .child(self.render_env_labels(p, cx))
-            .child(self.render_ai_mcp(p, cx))
+                .child(self.render_sync_section(p, cx)),
+            _ => page.child(self.render_ai_mcp(p, cx)),
+        }
     }
 
     fn sync_mcp_servers_from_global(&mut self, cx: &mut Context<Self>) {
@@ -3929,7 +3958,14 @@ impl SettingsDialog {
         );
     }
 
-    fn render_terminal(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The pages that were once the one Terminal page: Appearance (with the theme list),
+    /// Background, Terminal (behaviour) and Shell. They share the controls built at the top.
+    fn render_terminal(
+        &mut self,
+        section: SettingsSection,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let cs = self.s.cursor_style;
         let blink = self.s.cursor_blink;
         let cos = self.s.copy_on_select;
@@ -4118,14 +4154,8 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
-        let themes = crate::app::themes(cx);
-        let active_theme = preview::resolve_preview_theme(&themes, &self.s.theme_id, None);
+        let active_theme = self.sample_theme(cx);
         let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
-        let current_theme = themes
-            .iter()
-            .find(|t| t.id == self.s.theme_id)
-            .map(|t| format!("{} ({})", t.name, theme_pick::appearance_word(is_light(t))))
-            .unwrap_or_else(|| self.s.theme_id.clone());
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -4197,15 +4227,22 @@ impl SettingsDialog {
         .len();
         let locale = crate::i18n::from_settings(&self.s);
         use crate::i18n::{Msg, t};
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .pb(px(8.0))
-                    .child(preview::render_terminal_preview(&preview_spec, p)),
-            )
+        let preview = div()
+            .pb(px(8.0))
+            .child(preview::render_terminal_preview(&preview_spec, p));
+        let page = div().flex().flex_col();
+        match section {
+            SettingsSection::Appearance => page
+                .child(section_title(t(locale, Msg::ThemeLabel), p))
+                .child({
+                    // The theme list is the theme setting's row: search scrolls to it and
+                    // "Reset to default" sits under it.
+                    let list = self.render_themes(p, cx);
+                    self.setting_row_stacked("theme_id", list, p, cx)
+                })
             .child(section_title(t(locale, Msg::FontSection), p))
+            // The sample shows the font and cursor below it in the theme chosen above.
+            .child(preview)
             .child(self.setting_row(
                 "font_family",
                 form_row(
@@ -4243,45 +4280,6 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title(t(locale, Msg::AppearanceSection), p))
-            .child(self.setting_row(
-                "theme_id",
-                form_row(
-                    t(locale, Msg::ThemeLabel),
-                    Some("Pick and preview themes on the Themes page".into()),
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(div().text_size(px(13.0)).child(current_theme))
-                        .child(crate::ui::widgets::link(
-                            "theme-change",
-                            "Change\u{2026}",
-                            p,
-                            cx.listener(|this, _e, _w, cx| {
-                                this.switch_section(SettingsSection::Themes, cx);
-                                cx.notify();
-                            }),
-                        )),
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.render_background(p, cx))
-            .child(self.setting_row(
-                crate::ui::tiles::UNFOCUSED_DIM_KEY,
-                form_row(
-                    "Unfocused pane dimming",
-                    Some("0% off, up to 50% when a tab has two or more panes".into()),
-                    dim_control,
-                    p,
-                ),
-                p,
-                cx,
-            ))
             .child(self.setting_row_stacked(
                 "cursor_style",
                 form_row_stacked(t(locale, Msg::CursorLabel), None, segmented("cursor-style", p, segs), p),
@@ -4301,6 +4299,117 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            ,
+            SettingsSection::Background => page
+                .child(preview)
+                .child(self.render_background(p, cx))
+            .child(self.setting_row(
+                crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                form_row(
+                    "Unfocused pane dimming",
+                    Some("0% off, up to 50% when a tab has two or more panes".into()),
+                    dim_control,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            ,
+            SettingsSection::Shell => page
+            .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
+            .child(self.check_row(
+                crate::appearance::STICKY_PROMPT_KEY,
+                checkbox(
+                    "sticky-prompt",
+                    "Show sticky prompt header when scrolled inside a command block",
+                    crate::appearance::sticky_prompt(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::appearance::sticky_prompt(&this.s);
+                        this.queue(
+                            crate::appearance::STICKY_PROMPT_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::appearance::STICKY_PROMPT_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row("ui.shell_new_in_cwd", checkbox(
+                    "shell-new-in-cwd",
+                    t(locale, Msg::NewInCwd),
+                    crate::shell_ui::new_in_cwd(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::shell_ui::new_in_cwd(&this.s);
+                        this.queue(
+                            crate::shell_ui::NEW_IN_CWD_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(form_row(
+                "Directory and prompt marks",
+                Some(
+                    "off until you add a few lines to your shell; NekoTerm never changes it".into(),
+                ),
+                button(
+                    "shell-setup-open",
+                    "Show shell integration setup",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::ShellSetup))
+                    }),
+                ),
+                p,
+            ))
+            .child(section_title(t(locale, Msg::LocalShellSection), p))
+            .child(self.setting_row(
+                "default_shell",
+                form_row(
+                    t(locale, Msg::ShellLabel),
+                    Some("empty uses the system default".into()),
+                    shell_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "default_shell_args",
+                form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
+                p,
+                cx,
+            ))
+            ,
+            _ => page
             .child(section_title(t(locale, Msg::BehaviourSection), p))
             .child(self.setting_row(
                 "scrollback_lines",
@@ -4500,98 +4609,8 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
-            .child(self.check_row(
-                crate::appearance::STICKY_PROMPT_KEY,
-                checkbox(
-                    "sticky-prompt",
-                    "Show sticky prompt header when scrolled inside a command block",
-                    crate::appearance::sticky_prompt(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::appearance::sticky_prompt(&this.s);
-                        this.queue(
-                            crate::appearance::STICKY_PROMPT_KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::appearance::STICKY_PROMPT_KEY.to_string(),
-                                        false.into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row("ui.shell_new_in_cwd", checkbox(
-                    "shell-new-in-cwd",
-                    t(locale, Msg::NewInCwd),
-                    crate::shell_ui::new_in_cwd(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::shell_ui::new_in_cwd(&this.s);
-                        this.queue(
-                            crate::shell_ui::NEW_IN_CWD_KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
-                                        false.into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(form_row(
-                "Directory and prompt marks",
-                Some(
-                    "off until you add a few lines to your shell; NekoTerm never changes it".into(),
-                ),
-                button(
-                    "shell-setup-open",
-                    "Show shell integration setup",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|_this, _e, _w, cx| {
-                        cx.emit(AppRequest::Open(DialogKind::ShellSetup))
-                    }),
-                ),
-                p,
-            ))
-            .child(section_title(t(locale, Msg::LocalShellSection), p))
-            .child(self.setting_row(
-                "default_shell",
-                form_row(
-                    t(locale, Msg::ShellLabel),
-                    Some("empty uses the system default".into()),
-                    shell_col,
-                    p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                "default_shell_args",
-                form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
-                p,
-                cx,
-            ))
+            ,
+        }
     }
 
     fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -5433,10 +5452,15 @@ pub fn merge_keybindings(
 fn section_msg(s: SettingsSection) -> crate::i18n::Msg {
     use crate::i18n::Msg;
     match s {
-        SettingsSection::General => Msg::SecGeneral,
+        SettingsSection::Appearance => Msg::SecAppearance,
+        SettingsSection::Background => Msg::SecBackground,
         SettingsSection::Terminal => Msg::SecTerminal,
+        SettingsSection::Shell => Msg::SecShell,
+        SettingsSection::Window => Msg::SecWindow,
+        SettingsSection::Connections => Msg::SecConnections,
+        SettingsSection::Updates => Msg::SecUpdates,
+        SettingsSection::Ai => Msg::SecAi,
         SettingsSection::Logging => Msg::SecLogging,
-        SettingsSection::Themes => Msg::SecThemes,
         SettingsSection::Keybindings => Msg::SecKeybindings,
         SettingsSection::Secrets => Msg::SecSecrets,
         SettingsSection::QuickCommands => Msg::SecQuickCommands,
@@ -5449,11 +5473,18 @@ impl Render for SettingsDialog {
         let p = palette::current(cx);
         let locale = crate::i18n::from_settings(&self.s);
         self.push_palettes(p, cx);
+        // Thirteen pages: in a short window the list scrolls on its own.
         let mut nav = div()
+            .id("settings-nav")
+            .debug_selector(|| "settings-nav".to_string())
             .flex()
             .flex_col()
             .w(px(130.0))
             .flex_none()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
             .gap(px(2.0));
         let searching = !self.search.read(cx).text().is_empty();
         let marked = search::nav_marked(
@@ -5461,13 +5492,20 @@ impl Render for SettingsDialog {
             self.results.get(self.sel).and_then(|h| h.section()),
             self.section,
         );
+        if marked != self.nav_shown {
+            self.nav_shown = marked;
+            if let Some(ix) = marked.and_then(|m| SECTIONS.iter().position(|(s, _)| *s == m)) {
+                self.nav_scroll.scroll_to_item(ix);
+            }
+        }
         for (sec, name) in SECTIONS {
             let sec = *sec;
             let on = Some(sec) == marked;
             let item = div()
                 .id(gpui::ElementId::Name(format!("sec-{name}").into()))
                 .px(px(10.0))
-                .py(px(5.0))
+                .py(px(4.0))
+                .flex_none()
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(hsla(p.raised))
@@ -5504,10 +5542,15 @@ impl Render for SettingsDialog {
             right.children(self.render_results(&p, cx))
         } else {
             let pane = match self.section {
-                SettingsSection::General => self.render_general(&p, cx),
-                SettingsSection::Terminal => self.render_terminal(&p, cx),
+                s @ (SettingsSection::Appearance
+                | SettingsSection::Background
+                | SettingsSection::Terminal
+                | SettingsSection::Shell) => self.render_terminal(s, &p, cx),
+                s @ (SettingsSection::Window
+                | SettingsSection::Connections
+                | SettingsSection::Updates
+                | SettingsSection::Ai) => self.render_general(s, &p, cx),
                 SettingsSection::Logging => self.render_logging(&p, cx),
-                SettingsSection::Themes => self.render_themes(&p, cx),
                 SettingsSection::Keybindings => self.render_keys(&p, cx),
                 SettingsSection::Secrets => self.render_secrets(&p, cx),
                 SettingsSection::QuickCommands => self.render_quick_commands(&p, cx),
@@ -5602,12 +5645,12 @@ mod tests {
     #[test]
     fn a_page_change_resets_the_scroll_but_the_same_page_does_not() {
         assert!(scroll_resets(
-            SettingsSection::General,
+            SettingsSection::Window,
             SettingsSection::Terminal
         ));
         assert!(scroll_resets(
             SettingsSection::Profiles,
-            SettingsSection::General
+            SettingsSection::Appearance
         ));
         assert!(!scroll_resets(
             SettingsSection::Terminal,
@@ -5883,7 +5926,7 @@ mod tests {
             Some(Action::NewTab)
         );
         // On another section or while search results are shown, capture does not swallow keys.
-        assert_eq!(ke.active_capture(SettingsSection::General, true), None);
+        assert_eq!(ke.active_capture(SettingsSection::Window, true), None);
         assert_eq!(ke.active_capture(SettingsSection::Keybindings, false), None);
         // Clicking Change on the same action cancels; on a different action switches cleanly.
         ke.toggle_capture(Action::CloseTab);
@@ -5974,49 +6017,55 @@ mod tests {
     #[test]
     fn section_navigation_clamps() {
         assert_eq!(
-            step_section(SettingsSection::General, -1),
-            SettingsSection::General
+            step_section(SettingsSection::Appearance, -1),
+            SettingsSection::Appearance
         );
         assert_eq!(
-            step_section(SettingsSection::General, 1),
-            SettingsSection::Terminal
+            step_section(SettingsSection::Appearance, 1),
+            SettingsSection::Background
         );
         assert_eq!(
             step_section(SettingsSection::Keybindings, 1),
-            SettingsSection::Secrets
-        );
-        assert_eq!(
-            step_section(SettingsSection::Secrets, 1),
             SettingsSection::QuickCommands
         );
-        assert_eq!(
-            step_section(SettingsSection::QuickCommands, 1),
-            SettingsSection::Profiles
-        );
-        assert_eq!(
-            step_section(SettingsSection::Profiles, 1),
-            SettingsSection::Profiles
-        );
+        assert_eq!(step_section(SettingsSection::Ai, 1), SettingsSection::Ai);
     }
 
-    /// The categories that existed before keep their rows (the end-to-end scripts click them by
-    /// position): a new category goes after them.
+    /// The pages by topic, in the order the owner chose (2026-12-03): what a terminal looks like
+    /// first, then how it behaves, then the window, connections, keys and the rest. Every page
+    /// is listed once, and the store's pages each have one.
     #[test]
-    fn existing_categories_keep_their_positions() {
+    fn the_pages_are_by_topic_and_each_registry_page_has_one() {
         let names: Vec<&str> = SECTIONS.iter().map(|(_, n)| *n).collect();
         assert_eq!(
-            &names[..6],
+            names,
             [
-                "General",
+                "Appearance",
+                "Background",
                 "Terminal",
-                "Logging",
-                "Themes",
+                "Shell",
+                "Window",
+                "Connections",
                 "Keybindings",
-                "Secrets"
+                "Quick commands",
+                "Profiles",
+                "Logging",
+                "Security",
+                "Updates and sync",
+                "AI assistant",
             ]
         );
-        assert_eq!(names.get(6), Some(&"Quick commands"));
-        assert_eq!(names.get(7), Some(&"Profiles"));
+        for info in nekoterm_store::settings_registry::all() {
+            if let Some(page) = info.page {
+                let sec = search::section_of(page);
+                assert!(
+                    SECTIONS.iter().any(|(s, _)| *s == sec),
+                    "{} has no page",
+                    info.key
+                );
+                assert_eq!(search::section_label(sec), page.label(), "{}", info.key);
+            }
+        }
     }
 
     #[test]

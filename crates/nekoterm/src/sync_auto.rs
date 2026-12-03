@@ -112,7 +112,7 @@ pub enum SyncBadgeKind {
     Attention,
 }
 
-/// Compact badge description shared between the status bar and Settings → General → Sync.
+/// Compact badge description shared between the status bar and Settings → Updates and sync → Sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStatusBadge {
     pub kind: SyncBadgeKind,
@@ -335,7 +335,7 @@ pub fn store_event_triggers_sync(ev: &StoreEvent) -> bool {
     }
 }
 
-/// Human-readable one-line summary for Settings → General → Sync.
+/// Human-readable one-line summary for Settings → Updates and sync → Sync.
 pub fn format_auto_sync_status(
     state: &AutoSyncState,
     enabled: bool,
