@@ -946,6 +946,8 @@ pub struct Root {
     last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     theme_cache: HashMap<String, Arc<Theme>>,
+    /// The shown tab's terminals are see-through (`tab_plan`), apart from the chrome's opacity.
+    terminal_see_through: bool,
     preview: Option<String>,
     palette: Palette,
     keymap: Keymap,
@@ -1545,6 +1547,7 @@ impl Root {
             backdrop_failed_for: None,
             themes,
             theme_cache: HashMap::new(),
+            terminal_see_through: false,
             profiles,
             look_gen: 0,
             seen_tree_gen: 0,
@@ -3109,7 +3112,10 @@ impl Root {
         // The chrome follows the saved theme; a preview shows on the active terminal only.
         let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
+        // The chrome opacity follows the window, not the theme (`sync_chrome_alpha`).
+        let chrome_alpha = self.palette.chrome_alpha;
         self.palette = Palette::from_theme(t);
+        self.palette.chrome_alpha = chrome_alpha;
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
@@ -11700,6 +11706,12 @@ impl Root {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            // A window see-through only for its chrome keeps the terminal area solid: gaps between
+            // panes and an empty area do not show the desktop.
+            .when(
+                self.window.see_through() && !self.terminal_see_through,
+                |d| d.bg(hsla(self.palette.bg)),
+            )
             .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
@@ -13188,7 +13200,7 @@ impl Render for Root {
             .w_full()
             .h(px(TAB_BAR_HEIGHT))
             .flex_none()
-            .bg(hsla(p.panel))
+            .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
             .child(
                 div()
@@ -13397,7 +13409,7 @@ impl Render for Root {
                                 .w(px(self.sidebar_width))
                                 .flex_none()
                                 .h_full()
-                                .bg(hsla(p.panel))
+                                .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
                                 .child(self.left_column(window, cx)),
                         )
