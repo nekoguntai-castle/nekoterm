@@ -720,7 +720,10 @@ fn build_form_row(
 /// A section heading: larger, semibold, in the text colour, with a rule under it. Control labels
 /// (`form_row`) are regular weight and smaller, so the two never look alike.
 pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
+    let text: SharedString = text.into();
+    let probe = text.clone();
     div()
+        .debug_selector(move || format!("section-title:{probe}"))
         .mt(px(12.0))
         .mb(px(4.0))
         .pb(px(3.0))
@@ -729,7 +732,7 @@ pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
         .text_size(px(14.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(hsla(p.text))
-        .child(text.into())
+        .child(text)
 }
 
 /// A row whose control sits in the control column, under no label: for a check box that carries
