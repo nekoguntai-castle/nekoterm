@@ -1,4 +1,4 @@
-//! The left panel's window side: the Bookmarks / Files switch, the docked Files view (a remote
+//! The left panel's window side: the icon rail and the views it picks, the docked Files view (a remote
 //! browser for the host of the active SSH tab and a local browser for this computer), and the
 //! keyboard rules around them. The decisions are plain data in `left_panel.rs`.
 //!
@@ -12,10 +12,11 @@ use super::*;
 use crate::files::local::{LocalEvent, LocalView};
 use crate::files::{BarAction, BarState};
 use crate::left_panel::{
-    self, Arrange, FilesKey, FilesSide, PanelMode, PanelState, Part, Remote, Which,
+    self, Arrange, FilesKey, FilesSide, PanelMode, PanelState, Part, Remote, Slot, View, Which,
 };
+use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::widgets::SegPick;
-use gpui::ClickEvent;
+use gpui::{ClickEvent, Div};
 
 /// A remote browser docked in the left panel.
 pub(super) struct Dock {
@@ -152,7 +153,19 @@ impl Root {
 
     /// Is the dedicated Quick Commands drawer currently shown in the left panel?
     pub(super) fn quick_drawer_shown(&self) -> bool {
-        self.sidebar_visible && self.panel.mode.shows_quick_commands()
+        if !self.sidebar_visible || !self.panel.mode.shows_quick_commands() {
+            return false;
+        }
+        // Beside the Files view in a panel too short for both, it may be folded to a bar.
+        if self.panel.mode.shows_files()
+            && let Some((mut inp, _)) = self.last_plan.get()
+        {
+            inp.state = self.panel;
+            inp.prefer_bookmarks = self.prefer_bookmarks;
+            inp.active = self.files_active;
+            return left_panel::plan(&inp).bookmarks.is_shown();
+        }
+        true
     }
 
     /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
@@ -354,15 +367,15 @@ impl Root {
             .update(cx, |q, cx| q.set_active_bookmark(id, title, cx));
     }
 
-    /// Toggle the Quick Commands drawer in the left panel.
+    /// Toggle the Quick Commands drawer in the left panel (`left_panel::quick_toggle` decides:
+    /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
+    /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (next, prev) = left_panel::quick_toggle(self.rail_state(), self.quick_drawer_prev_mode);
+        self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
-            let restore = if self.quick_drawer_prev_mode == PanelMode::QuickCommands {
-                PanelMode::Bookmarks
-            } else {
-                self.quick_drawer_prev_mode
-            };
+            let restore = next.mode;
             self.panel.mode = restore;
             self.panel_saved_mode = restore;
             self.save_panel(cx);
@@ -379,14 +392,11 @@ impl Root {
             cx.notify();
             return;
         }
-        if self.panel.mode != PanelMode::QuickCommands {
-            self.quick_drawer_prev_mode = self.panel.mode;
-        }
         if !self.sidebar_visible {
             self.quick_drawer_opened_sidebar = true;
             self.apply_sidebar_shown(window, cx);
         }
-        self.set_panel_mode_inner(PanelMode::QuickCommands, true, window, cx);
+        self.set_panel_mode_inner(next.mode, true, window, cx);
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
@@ -413,7 +423,7 @@ impl Root {
         let changed = self.panel_saved_mode != mode;
         if !mode.shows_quick_commands() {
             self.quick_drawer_prev_mode = mode;
-        } else if self.panel.mode != PanelMode::QuickCommands {
+        } else if !self.panel.mode.shows_quick_commands() {
             self.quick_drawer_prev_mode = self.panel.mode;
         }
         self.panel.mode = mode;
@@ -441,10 +451,7 @@ impl Root {
             self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         }
         // The keyboard cannot stay in a view that is no longer drawn.
-        if (!mode.shows_files() && !mode.shows_quick_commands())
-            || (!mode.shows_bookmarks() && !mode.shows_quick_commands())
-            || (was_in_left && !self.left_has_focus(window, cx))
-        {
+        if was_in_left && !self.left_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
         }
         self.sync_focus(window, cx);
@@ -495,7 +502,13 @@ impl Root {
         }
         if !self.panel.mode.shows_bookmarks() {
             // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
-            self.panel.mode = PanelMode::Both;
+            self.panel.mode = if self.panel.mode.shows_files() {
+                PanelMode::pair(View::Bookmarks, View::Files)
+            } else if self.panel.mode.shows_recent() {
+                PanelMode::pair(View::Bookmarks, View::Recent)
+            } else {
+                PanelMode::BOOKMARKS
+            };
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
@@ -1751,7 +1764,7 @@ impl Root {
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel.arrange = self.panel.arrange.toggled();
         if !self.panel.mode.shows_files() {
-            self.set_panel_mode_inner(PanelMode::Files, false, window, cx);
+            self.set_panel_mode_inner(PanelMode::FILES, false, window, cx);
         }
         if self.panel.side != FilesSide::Both {
             self.set_files_side_inner(FilesSide::Both, false, window, cx);
@@ -2336,14 +2349,150 @@ impl Root {
         .into_any_element()
     }
 
-    /// The whole content of the left panel: the switch, then what it selects, laid out by
-    /// [`left_panel::plan`].
-    pub(super) fn left_column(
+    // ------------------------------------------------------------ the icon rail
+
+    /// What the rail's clicks work on: the views shown and whether the panel is open.
+    fn rail_state(&self) -> left_panel::RailState {
+        left_panel::RailState {
+            mode: self.panel.mode,
+            open: self.sidebar_visible,
+        }
+    }
+
+    /// A click on the icon of `v` (`stack`: with the modifier that adds a second view).
+    pub(super) fn rail_pick(
         &mut self,
+        v: View,
+        stack: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) {
+        let s = self.rail_state();
+        let pick = if stack {
+            left_panel::ctrl_click(s, v)
+        } else {
+            left_panel::click(s, v)
+        };
+        match pick {
+            left_panel::Pick::Transfers => self.toggle_transfers_dialog(window, cx),
+            left_panel::Pick::Panel(next) => self.apply_rail(next, window, cx),
+        }
+    }
+
+    /// Put the panel in the state a rail click or menu choice decided.
+    fn apply_rail(
+        &mut self,
+        next: left_panel::RailState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !next.open {
+            // Collapse to the rail: the views are kept for when it opens again.
+            self.set_sidebar_visible(false, window, cx);
+            cx.notify();
+            return;
+        }
+        self.set_panel_mode(next.mode, window, cx);
+        // A mode that is already the saved one and a hidden panel: the mode call opens it.
+        if !self.sidebar_visible {
+            self.set_sidebar_visible(true, window, cx);
+        }
+    }
+
+    /// The right-click menu of a rail icon: Show alone, Show below each other shown view, Hide.
+    pub(super) fn open_rail_menu(
+        &mut self,
+        v: View,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.rail_state();
+        let choices = left_panel::menu_choices(s, v);
+        if choices.is_empty() {
+            return;
+        }
+        let items: Vec<MenuItem> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let label = match c {
+                    left_panel::Choice::ShowAlone => "Show alone".to_string(),
+                    left_panel::Choice::ShowBelow(o) => format!("Show below {}", o.label()),
+                    left_panel::Choice::Hide => "Hide".to_string(),
+                };
+                MenuItem::new(format!("rail-{i}"), label)
+            })
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                    this.active_menu = None;
+                }
+                if let MenuEvent::Chosen(id) = ev
+                    && let Some(c) = id
+                        .strip_prefix("rail-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| choices.get(n).copied())
+                {
+                    // Decided again from what is on screen now: a menu left open while the panel
+                    // changed never acts on a stale picture.
+                    let next = left_panel::choose(this.rail_state(), v, c);
+                    this.apply_rail(next, window, cx);
+                }
+                this.sync_focus(window, cx);
+                cx.notify();
+            },
+        );
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
+    /// does.
+    fn rail_tip(&self, v: View, shown: bool, attention: bool) -> String {
+        let name = match v {
+            View::Files => crate::discover::action_tip(&self.keymap, "Files", &Action::OpenFiles),
+            View::Transfers => {
+                crate::discover::action_tip(&self.keymap, "Transfers", &Action::ToggleTransfers)
+            }
+            View::QuickCommands => crate::discover::action_tip(
+                &self.keymap,
+                "Quick commands",
+                &Action::ToggleQuickCommands,
+            ),
+            View::Bookmarks | View::Recent => v.label().to_string(),
+        };
+        if !v.is_panel_view() {
+            return format!("{name}: opens the Transfers window (not a view of the panel yet)");
+        }
+        let key = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let state = if shown { " - shown" } else { "" };
+        let note = if attention {
+            " A \"!\" means a server's file browser that is not on screen wants a look: a question to answer or a transfer that failed."
+        } else {
+            ""
+        };
+        format!(
+            "{name}{state}. Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{note}"
+        )
+    }
+
+    /// The strip of icons at the window's left edge, one per [`View`], always shown (also with
+    /// the panel collapsed). A shown view has a filled background and a bar at the rail's edge,
+    /// so it never reads from colour alone.
+    pub(super) fn rail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::ui::icons;
         let p = self.palette;
+        let state = self.rail_state();
         let displayed = if self.dock_visible() && self.panel.side.shows_remote() {
             self.active_host(cx).map(|a| a.0)
         } else {
@@ -2353,116 +2502,141 @@ impl Root {
             .docks_wanting_attention(cx)
             .iter()
             .any(|h| Some(h) != displayed.as_ref());
-        let mode = self.panel.mode;
-        let me = cx.entity();
-        let pick = |m: PanelMode| -> SegPick {
-            let this = me.clone();
-            Rc::new(move |_e, window, cx| this.update(cx, |r, cx| r.set_panel_mode(m, window, cx)))
-        };
-        let files_label = if attention {
-            "Files !"
-        } else {
-            PanelMode::Files.label()
-        };
-        let items = vec![
-            (
-                PanelMode::Bookmarks.label().into(),
-                mode == PanelMode::Bookmarks,
-                pick(PanelMode::Bookmarks),
-            ),
-            (
-                files_label.into(),
-                mode == PanelMode::Files,
-                pick(PanelMode::Files),
-            ),
-            (
-                PanelMode::Both.label().into(),
-                mode == PanelMode::Both,
-                pick(PanelMode::Both),
-            ),
-        ];
-        let qc_active = mode == PanelMode::QuickCommands;
-        let qc_tip = crate::discover::action_tip(
-            &self.keymap,
-            "Quick commands",
-            &Action::ToggleQuickCommands,
-        );
-        let qc_hover = p.hover;
-        let bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(6.0))
-            .h(px(left_panel::metrics::SHOW_BAR))
+        let mut col = div()
+            .id("left-rail")
+            .debug_selector(|| "left-rail".to_string())
+            .w(px(left_panel::metrics::RAIL_W))
+            .h_full()
             .flex_none()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("Show"),
-            )
-            .child(crate::ui::widgets::segment_bar_tips(
-                "left-switch",
-                &p,
-                items,
-                move |ix| {
-                    (ix == 1 && attention).then(|| {
-                        "A server's file browser that is not on screen wants a look: a question to answer or a transfer that failed.".into()
-                    })
-                },
-            ))
-            .child(
-                div()
-                    .id("left-quick-commands")
-                    .ml_auto()
-                    .flex_none()
-                    .w(px(24.0))
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(hsla(if qc_active { p.accent } else { p.border }))
-                    .bg(hsla(if qc_active { p.selected } else { p.raised }))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hsla(qc_hover)))
-                    .child(crate::ui::icons::icon(
-                        crate::ui::icons::QUICK_CMD,
-                        hsla(if qc_active { p.selected_text } else { p.text_dim }),
-                    ))
-                    .tooltip(crate::ui::tooltip::chrome_tooltip(qc_tip, p))
-                    .on_click(cx.listener(|this, _e: &ClickEvent, window, cx| {
-                        this.toggle_quick_commands(window, cx);
-                    })),
-            );
-
-        if mode.shows_quick_commands() {
-            return div()
-                .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .pt(px(4.0))
+            .bg(hsla(p.panel))
+            .border_r_1()
+            .border_color(hsla(p.border));
+        for (i, v) in View::RAIL.into_iter().enumerate() {
+            let shown = state.is_shown(v);
+            let segs = match v {
+                View::Bookmarks => icons::BOOKMARK,
+                View::Files => icons::FILES,
+                View::Recent => icons::RECENT,
+                View::Transfers => icons::TRANSFERS,
+                View::QuickCommands => icons::QUICK_CMD,
+            };
+            let color = hsla(if shown { p.selected_text } else { p.text_dim });
+            let hover = p.hover;
+            let tip = self.rail_tip(v, shown, v == View::Files && attention);
+            let mut item = div()
+                .id(("rail-icon", i))
+                .debug_selector(move || format!("rail-{}", v.key()))
+                .relative()
+                .w_full()
+                .h(px(38.0))
+                .flex_none()
                 .flex()
-                .flex_col()
-                .child(bar)
-                .child(
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .child(icons::icon_sized(segs, color, 18.0))
+                .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if !ev.standard_click() {
+                        return;
+                    }
+                    let m = ev.modifiers();
+                    let stack = if cfg!(target_os = "macos") {
+                        m.platform
+                    } else {
+                        m.control
+                    };
+                    this.rail_pick(v, stack, window, cx);
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        this.open_rail_menu(v, ev.position, window, cx);
+                        cx.stop_propagation();
+                    }),
+                );
+            if shown {
+                item = item.bg(hsla(p.selected)).child(
                     div()
-                        .debug_selector(|| "left-quick-commands-body".to_string())
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(self.quick_drawer.clone()),
-                )
-                .into_any_element();
+                        .debug_selector(move || format!("rail-mark-{}", v.key()))
+                        .absolute()
+                        .left_0()
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(3.0))
+                        .bg(hsla(p.accent)),
+                );
+            }
+            if v == View::Files && attention {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.accent))
+                        .child("!"),
+                );
+            }
+            col = col.child(item);
+        }
+        col.into_any_element()
+    }
+
+    /// One half of the panel that is not the Files view.
+    fn other_half(&self, slot: Slot) -> Div {
+        match slot {
+            Slot::Quick => div()
+                .debug_selector(|| "left-quick-commands-body".to_string())
+                .overflow_hidden()
+                .child(self.quick_drawer.clone()),
+            _ => div()
+                .debug_selector(|| "left-bookmarks".to_string())
+                .overflow_hidden()
+                .child(self.sidebar.clone()),
+        }
+    }
+
+    /// The whole content of the left panel: the views the rail chose, laid out by
+    /// [`left_panel::plan`] when the Files view is among them.
+    pub(super) fn left_column(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mode = self.panel.mode;
+        let slots = mode.slots();
+        let me = cx.entity();
+        let other_slot = slots.iter().copied().find(|s| *s != Slot::Files);
+        let files_first = slots.first() == Some(&Slot::Files);
+        let part = slots.iter().find_map(|s| match s {
+            Slot::Sidebar(p) => Some(*p),
+            _ => None,
+        });
+        if let Some(part) = part {
+            let stacked = slots.len() > 1;
+            self.sidebar.update(cx, |s, _| {
+                s.set_part(part);
+                s.set_compact(stacked);
+            });
+        }
+        if slots.contains(&Slot::Quick) {
+            self.sync_quick_drawer_bookmark(cx);
         }
 
         // The plan, from the size the panel body had when it last painted.
         let shown_remote = self.shown_remote(cx);
-        let both = mode == PanelMode::Both;
-        self.sidebar.update(cx, |s, _| s.set_compact(both));
-        let content = self.sidebar.read(cx).content_height();
+        let content = match other_slot {
+            Some(Slot::Sidebar(_)) => self.sidebar.read(cx).content_height(),
+            // The drawer takes whatever it is given.
+            _ => 100_000.0,
+        };
         self.follow_focus_with(shown_remote.as_ref(), window, cx);
         let (w, h) = match self.left_stack.get() {
             Some((_, _, w, h)) => (w, h),
@@ -2470,8 +2644,7 @@ impl Root {
                 self.sidebar_width,
                 f32::from(window.viewport_size().height)
                     - crate::ui::tabs::TAB_BAR_HEIGHT
-                    - self.toolbar_height()
-                    - left_panel::metrics::SHOW_BAR,
+                    - self.toolbar_height(),
             ),
         };
         // What the remote side draws besides its usual parts (the row of open browsers, the
@@ -2500,47 +2673,100 @@ impl Root {
 
         let mut body = div()
             .relative()
-            .flex_1()
-            .min_h(px(0.0))
+            .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(Self::measure(self.left_stack.clone(), me.clone()));
-        match plan.bookmarks {
-            Part::Hidden => {}
-            Part::Bar => {
-                body = body.child(
-                    self.collapsed_bar("left-bookmarks-bar", "Bookmarks", cx, |r| {
-                        r.prefer_bookmarks = true
-                    }),
+
+        // Two views that are not the Files view: stacked with a divider, or one alone.
+        if !mode.shows_files() {
+            let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
+            let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
+            let two: Vec<Slot> = slots.clone();
+            if let [a, b] = two[..] {
+                let (ha, _) = left_panel::pair_sizes(h, self.panel.split);
+                body = body
+                    .child(self.other_half(a).h(px(ha)).flex_none())
+                    .child(self.divider(
+                        "left-stack",
+                        DRAG_LEFT,
+                        Axis::Vertical,
+                        false,
+                        move |y, _w, cx| {
+                            let (Some((_, top, _, height)), Some(_)) = (stack.get(), last.get())
+                            else {
+                                return;
+                            };
+                            let f = left_panel::pair_split_at(y, top, height);
+                            d1.update(cx, |r, cx| {
+                                r.panel.split = f;
+                                cx.notify();
+                            })
+                        },
+                        move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+                        move |dy, _w, cx| {
+                            d3.update(cx, |r, cx| {
+                                r.panel.split = left_panel::clamp_split(f64::from(
+                                    r.panel.split + dy / (h - left_panel::metrics::GRIP).max(1.0),
+                                ));
+                                r.save_panel(cx);
+                                cx.notify();
+                            })
+                        },
+                    ))
+                    .child(self.other_half(b).flex_1().min_h(px(0.0)));
+            } else if let Some(a) = two.first() {
+                body = body.child(self.other_half(*a).flex_1().min_h(px(0.0)));
+            }
+            return body.into_any_element();
+        }
+
+        // The Files view, alone or with one other view above or below it.
+        let bar_text = match other_slot {
+            Some(Slot::Quick) => "Quick commands",
+            Some(Slot::Sidebar(left_panel::SidebarPart::Recent)) => "Recent",
+            _ => "Bookmarks",
+        };
+        let other_child: Option<gpui::AnyElement> = match (plan.bookmarks, other_slot) {
+            (Part::Hidden, _) | (_, None) => None,
+            (Part::Bar, _) => Some(self.collapsed_bar("left-bookmarks-bar", bar_text, cx, |r| {
+                r.prefer_bookmarks = true
+            })),
+            (Part::Shown(bh), Some(slot)) => {
+                let half = self.other_half(slot);
+                Some(
+                    if plan.files == Part::Hidden {
+                        half.flex_1().min_h(px(0.0))
+                    } else {
+                        half.h(px(bh)).flex_none()
+                    }
+                    .into_any_element(),
                 )
             }
-            Part::Shown(bh) => {
-                let half = div()
-                    .debug_selector(|| "left-bookmarks".to_string())
-                    .overflow_hidden()
-                    .child(self.sidebar.clone());
-                body = body.child(if plan.files == Part::Hidden {
-                    half.flex_1().min_h(px(0.0))
-                } else {
-                    half.h(px(bh)).flex_none()
-                });
-            }
-        }
-        if plan.bookmarks.is_shown() && plan.files.is_shown() {
+        };
+        let divider_child: Option<gpui::AnyElement> = (plan.bookmarks.is_shown()
+            && plan.files.is_shown())
+        .then(|| {
             let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
             let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
             let last2 = last.clone();
-            body = body.child(self.divider(
+            self.divider(
                 "left-stack",
                 DRAG_LEFT,
                 Axis::Vertical,
                 false,
-                // The bookmark half follows the pointer between its least height and what it has
-                // to show; the fraction saved is the one drawn (no dead zone past the content).
+                // The other half follows the pointer between its least height and what it
+                // has to show; the fraction saved is the one drawn (no dead zone past the
+                // content). With the Files view on top the pointer is measured from below.
                 move |y, _w, cx| {
                     let (Some((_, top, _, _)), Some((input, _))) = (stack.get(), last.get()) else {
                         return;
+                    };
+                    let y = if files_first {
+                        left_panel::mirrored_pointer(y, top, input.height)
+                    } else {
+                        y
                     };
                     let f = left_panel::bookmarks_split_at(y, top, &input);
                     d1.update(cx, |r, cx| {
@@ -2554,6 +2780,7 @@ impl Root {
                     let Some((input, plan)) = last2.get() else {
                         return;
                     };
+                    let dy = if files_first { -dy } else { dy };
                     let f = left_panel::bookmarks_split_at(plan.bookmarks.size() + dy, 0.0, &input);
                     d3.update(cx, |r, cx| {
                         r.panel.split = f;
@@ -2561,34 +2788,38 @@ impl Root {
                         cx.notify();
                     })
                 },
-            ));
-        }
-        match plan.files {
-            Part::Hidden => {}
-            Part::Bar => {
-                body = body.child(self.collapsed_bar("left-files-bar", "Files", cx, |r| {
-                    r.prefer_bookmarks = false
-                }))
-            }
+            )
+        });
+        let files_child: Option<gpui::AnyElement> = match plan.files {
+            Part::Hidden => None,
+            Part::Bar => Some(self.collapsed_bar("left-files-bar", "Files", cx, |r| {
+                r.prefer_bookmarks = false
+            })),
             Part::Shown(_) => {
                 let files = self.files_view(&plan, shown_remote.as_ref(), cx);
-                body = body.child(
+                Some(
                     div()
                         .debug_selector(|| "left-files".to_string())
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_hidden()
-                        .child(files),
-                );
+                        .child(files)
+                        .into_any_element(),
+                )
             }
+        };
+        if files_first {
+            body = body
+                .children(files_child)
+                .children(divider_child)
+                .children(other_child);
+        } else {
+            body = body
+                .children(other_child)
+                .children(divider_child)
+                .children(files_child);
         }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(bar)
-            .child(body)
-            .into_any_element()
+        body.into_any_element()
     }
 
     /// One browser of the Files view, wrapped so a click into it makes it the side the toolbar
@@ -3044,6 +3275,23 @@ impl Root {
         self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    /// The same for the rail's icon menu.
+    pub(super) fn check_rail_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_menu, Some(ActiveMenu::Rail { .. })) {
+            return;
+        }
+        if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
     }
 
     /// Close the menu when what it was for is gone: the window lost focus, a dialog or the

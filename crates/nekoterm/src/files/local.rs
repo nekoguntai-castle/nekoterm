@@ -2435,9 +2435,9 @@ mod layout_tests {
     fn planned(win: (f32, f32)) -> f32 {
         let p = left_panel::plan(&left_panel::DockInput {
             width: 260.0,
-            height: win.1 - 30.0 - metrics::SHOW_BAR,
+            height: win.1 - 30.0,
             state: left_panel::PanelState {
-                mode: left_panel::PanelMode::Both,
+                mode: left_panel::PanelMode::BOOKMARKS_FILES,
                 side: left_panel::FilesSide::Both,
                 ..Default::default()
             },
