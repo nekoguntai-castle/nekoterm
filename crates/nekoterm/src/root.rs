@@ -1012,13 +1012,15 @@ pub struct Root {
     /// The view whose rail icon is being dragged (drop zones are drawn while it is).
     rail_drag: Option<crate::left_panel::View>,
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
-    /// the last terminal look acted on and the saves in flight (see `files_follow`).
+    /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
     follow_pending_writes: u32,
     follow_written_gen: Option<u64>,
     /// The host each pane first reported (see `files_follow::accept_host`).
     follow_hosts: HashMap<PaneId, String>,
-    follow_last: Option<crate::files_follow::Seen<PaneId>>,
+    follow_seen: HashMap<PaneId, crate::files_follow::Seen<PaneId>>,
+    /// Where the docked Server view was for each SSH terminal (`files_place`; session only).
+    places: crate::files_place::Places<PaneId, files_toggle::HostKey, crate::files::Place>,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
     /// Where the panel body (under the Show switch) and the browsers' area last painted:
@@ -1629,7 +1631,8 @@ impl Root {
             follow_pending_writes: 0,
             follow_written_gen: None,
             follow_hosts: HashMap::new(),
-            follow_last: None,
+            follow_seen: HashMap::new(),
+            places: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
@@ -15462,6 +15465,7 @@ mod tests {
                 let dock_sub = cx.subscribe(&dock_ssh, |_, _, _, _| {});
                 r.docks.push(left::Dock {
                     id: dock_id,
+                    owner: None,
                     host: files_toggle::HostKey::Target {
                         user: "alice".into(),
                         host: "dock.example".into(),
@@ -16598,6 +16602,7 @@ mod gpui_tests {
                 let dock_id = PaneId::alloc();
                 r.docks.push(left::Dock {
                     id: dock_id,
+                    owner: None,
                     host,
                     state: PaneState {
                         view: Pane::Ssh(dock_ssh.clone()),
