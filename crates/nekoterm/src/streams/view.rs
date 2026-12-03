@@ -675,7 +675,7 @@ impl StreamView {
                 }),
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
-                ViewEvent::ExternalDrop(_) => {}
+                ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

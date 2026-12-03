@@ -206,9 +206,10 @@ impl SettingsDialog {
 
     /// Opacity from the slider. Written to the store at once (not after the usual pause) so the
     /// window follows the thumb, but not more often than every 70 ms while dragging.
-    fn bg_set_opacity(&mut self, v: u8, cx: &mut Context<Self>) {
+    /// Used for the window opacity and the chrome opacity (`key`).
+    fn bg_set_opacity(&mut self, key: &'static str, v: u8, cx: &mut Context<Self>) {
         let v = v.clamp(bg_effect::MIN_OPACITY, bg_effect::SOLID);
-        self.bg_set(bg_effect::OPACITY_KEY, Some(json!(v)), cx);
+        self.bg_set(key, Some(json!(v)), cx);
         let now = Instant::now();
         if self
             .bg
@@ -446,12 +447,20 @@ impl SettingsDialog {
         row
     }
 
-    fn bg_opacity_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let opacity = bg_effect::opacity(&self.s);
+    /// A 30 to 100% slider with its value and the GPU info icon, for `key` (the window opacity or
+    /// the chrome opacity).
+    fn bg_opacity_row(
+        &mut self,
+        key: &'static str,
+        ids: (&'static str, &'static str),
+        opacity: u8,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let me = cx.entity();
         let info = with_tooltip(
             div()
-                .id("bg-opacity-info")
+                .id(ids.1)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -478,7 +487,7 @@ impl SettingsDialog {
             .gap_x(px(10.0))
             .gap_y(px(4.0))
             .child(slider(
-                "bg-opacity",
+                ids.0,
                 f32::from(opacity),
                 f32::from(bg_effect::MIN_OPACITY),
                 f32::from(bg_effect::SOLID),
@@ -486,7 +495,7 @@ impl SettingsDialog {
                 true,
                 p,
                 move |v, _w, app| {
-                    me.update(app, |d, cx| d.bg_set_opacity(v.round() as u8, cx));
+                    me.update(app, |d, cx| d.bg_set_opacity(key, v.round() as u8, cx));
                 },
             ))
             .child(
@@ -502,7 +511,9 @@ impl SettingsDialog {
 
     fn bg_effect_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let opacity = bg_effect::opacity(&self.s);
-        let solid = opacity >= bg_effect::SOLID;
+        // The effect is used while the terminal or the chrome is below 100%.
+        let solid =
+            opacity >= bg_effect::SOLID && bg_effect::chrome_opacity(&self.s) >= bg_effect::SOLID;
         let chosen = bg_effect::chosen_effect(&self.s);
         let mut segs: Vec<crate::ui::widgets::Seg> = Vec::new();
         let mut unavailable: Vec<String> = Vec::new();
@@ -760,12 +771,18 @@ impl SettingsDialog {
                 p,
             ));
         if show.opacity {
-            let opacity = self.bg_opacity_row(p, cx);
+            let opacity = self.bg_opacity_row(
+                bg_effect::OPACITY_KEY,
+                ("bg-opacity", "bg-opacity-info"),
+                bg_effect::opacity(&self.s),
+                p,
+                cx,
+            );
             col = col.child(self.setting_row(
                 bg_effect::OPACITY_KEY,
                 form_row(
                     "Window opacity",
-                    Some("30 to 100%. Solid at 100%".into()),
+                    Some("The terminal area, 30 to 100%. Solid at 100%".into()),
                     opacity,
                     p,
                 ),
@@ -773,7 +790,27 @@ impl SettingsDialog {
                 cx,
             ));
         }
-        if show.effect {
+        // Always shown: the chrome is see-through on its own, whatever the look.
+        let chrome = self.bg_opacity_row(
+            bg_effect::CHROME_OPACITY_KEY,
+            ("bg-chrome-opacity", "bg-chrome-opacity-info"),
+            bg_effect::chrome_opacity(&self.s),
+            p,
+            cx,
+        );
+        col = col.child(self.setting_row(
+            bg_effect::CHROME_OPACITY_KEY,
+            form_row(
+                "Sidebar, tabs and toolbar",
+                Some("Their own opacity, apart from the terminal. Solid at 100%".into()),
+                chrome,
+                p,
+            ),
+            p,
+            cx,
+        ));
+        // A faded chrome uses the effect too: it can be chosen whatever the look.
+        if show.effect || bg_effect::chrome_opacity(&self.s) < bg_effect::SOLID {
             let effect = self.bg_effect_row(p, cx);
             col = col.child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
