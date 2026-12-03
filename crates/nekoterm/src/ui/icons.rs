@@ -244,6 +244,16 @@ pub const FILES: &[Seg] = &[
     ((1.5, 13.5), (1.5, 3.5)),
 ];
 
+/// This computer (the left panel's local browser): a monitor on a stand.
+pub const LOCAL_COMPUTER: &[Seg] = &[
+    ((1.5, 2.5), (14.5, 2.5)),
+    ((14.5, 2.5), (14.5, 10.5)),
+    ((14.5, 10.5), (1.5, 10.5)),
+    ((1.5, 10.5), (1.5, 2.5)),
+    ((8.0, 10.5), (8.0, 13.0)),
+    ((4.5, 13.5), (11.5, 13.5)),
+];
+
 /// Find: magnifier glass.
 pub const FIND: &[Seg] = &[
     ((4.5, 6.5), (6.5, 4.5)),
