@@ -1307,6 +1307,26 @@ impl StreamView {
         self.start(window, cx);
     }
 
+    /// Test hook: retarget this tab as "Edit and retry" does (marks the tab down first).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn edit_target_for_test(
+        &mut self,
+        host: &str,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ended.is_none() {
+            self.ended = Some(SessionEnd::Lost("test".into()));
+        }
+        let t = disconnect::Target {
+            host: host.into(),
+            port,
+            user: String::new(),
+        };
+        self.retry_edited(t, window, cx);
+    }
+
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Click::Act(a) => self.run_action(a, None, window, cx),
@@ -2205,5 +2225,39 @@ mod tests {
 
         assert!(!view.read_with(cx, |v, _| v.auto_reconnect.ever_connected()));
         assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn stream_view_edit_and_retry_forgets_the_bookmark(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_telnet_plan("one.example", 23);
+        plan.bookmark_id = Some("bm-host-a".into());
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = StreamView::new(
+                plan,
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v.term = None;
+            v._sub = None;
+            v._obs = None;
+            v.ended = Some(SessionEnd::Lost("drop".into()));
+            v
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.bookmark_id().map(str::to_string)),
+            Some("bm-host-a".to_string())
+        );
+        cx.update(|w, app| {
+            view.update(app, |v, cx| v.edit_target_for_test("two.example", 1, w, cx));
+        });
+        assert!(view.read_with(cx, |v, _| v.is_edited()));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.bookmark_id().map(str::to_string)),
+            None
+        );
     }
 }

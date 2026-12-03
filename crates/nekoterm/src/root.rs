@@ -398,6 +398,11 @@ impl PaneState {
         live_bookmark(self.bookmark_id.as_deref(), self.is_edited(cx))
     }
 
+    /// The quick-connect text this pane was opened from, unless "Edit and retry" retargeted it.
+    fn live_quick_text(&self, cx: &gpui::App) -> Option<&str> {
+        live_bookmark(self.quick_text.as_deref(), self.is_edited(cx))
+    }
+
     /// What `crate::tab_label::split_target` needs to know about this pane.
     fn split_source(&self, cx: &gpui::App) -> crate::tab_label::SplitSource<'_> {
         use crate::tab_label::{PaneKind, SplitSource};
@@ -2904,8 +2909,8 @@ impl Root {
                     private: ps.private,
                     files,
                     plain_local: matches!(ps.view, Pane::Local(_)) && ps.bookmark_id.is_none(),
-                    bookmark_id: ps.bookmark_id.as_deref(),
-                    quick_text: ps.quick_text.as_deref(),
+                    bookmark_id: ps.live_bookmark_id(cx),
+                    quick_text: ps.live_quick_text(cx),
                     // Never the live terminal title: a program sets that, and it can hold a
                     // command line with a password in it.
                     label: &ps.open_label,
@@ -15315,6 +15320,43 @@ mod tests {
             r.resize_active(Dir::Left, 5, window, cx);
             let shrunk = r.ws.tabs[1].floating_pane(p2).unwrap().rect;
             assert!((shrunk.w - 0.50).abs() < 1e-5);
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_stream_tab_no_longer_belongs_to_its_bookmark(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some("bm-a")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                let view = match r.ws.pane(id).map(|ps| &ps.view) {
+                    Some(Pane::Stream(v)) => v.clone(),
+                    _ => panic!("not a stream pane"),
+                };
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.quick_text = Some("telnet one.example".into());
+                }
+                {
+                    let ps = r.ws.pane(id).expect("pane");
+                    assert_eq!(ps.live_bookmark_id(cx), Some("bm-a"));
+                    assert_eq!(ps.live_quick_text(cx), Some("telnet one.example"));
+                }
+                view.update(cx, |v, cx| v.edit_target_for_test("two.example", 1, w, cx));
+                let ps = r.ws.pane(id).expect("pane");
+                // The root's own copies stay, but nothing that reconnects, tints, saves a layout or
+                // restores after an update may read them for an edited tab.
+                assert_eq!(ps.live_bookmark_id(cx), None);
+                assert_eq!(ps.live_quick_text(cx), None);
+            });
         });
     }
 
