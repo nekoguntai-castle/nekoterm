@@ -335,7 +335,7 @@ impl Root {
         let sidebar = self.sidebar.read(cx);
         let tree_gen = sidebar.tree_gen();
         let private = self.pane_is_private(pane);
-        let kind: u8 = match (&ps.view, ps.bookmark_id.as_deref()) {
+        let kind: u8 = match (&ps.view, ps.live_bookmark_id(cx)) {
             (Pane::Local(_), _) => 0,
             (_, Some(_)) => 1,
             (_, None) => 2,
@@ -345,17 +345,17 @@ impl Root {
                 && k.tree_gen == tree_gen
                 && k.kind == kind
                 && k.private == private
-                && k.bookmark.as_deref() == ps.bookmark_id.as_deref()
+                && k.bookmark.as_deref() == ps.live_bookmark_id(cx)
                 && k.layers == ps.layers
         };
         if let Some(hit) = self.mark_cache.borrow().lookup(pane, same) {
             return hit;
         }
 
-        let live = ps.bookmark_id.as_deref().and_then(|id| sidebar.env_of(id));
+        let live = ps.live_bookmark_id(cx).and_then(|id| sidebar.env_of(id));
         let mut last = self.last_env.borrow_mut();
         if let Some(env) = &live {
-            crate::mark_cache::remember_last(&mut last, pane, ps.bookmark_id.as_deref(), env);
+            crate::mark_cache::remember_last(&mut last, pane, ps.live_bookmark_id(cx), env);
         }
         let opened = crate::sidebar::BookmarkEnv {
             label: ps.layers.env_label.clone(),
@@ -368,7 +368,7 @@ impl Root {
         };
         let env = crate::mark_cache::env_for(
             live,
-            crate::mark_cache::last_for(&last, &pane, ps.bookmark_id.as_deref()),
+            crate::mark_cache::last_for(&last, &pane, ps.live_bookmark_id(cx)),
             opened,
         );
         drop(last);
@@ -389,7 +389,7 @@ impl Root {
             _ => None,
         };
         let own_colour = crate::tab_tint::for_resolved(env.color.as_deref(), &resolved.values);
-        let source = match (&ps.view, ps.bookmark_id.as_deref()) {
+        let source = match (&ps.view, ps.live_bookmark_id(cx)) {
             (Pane::Local(_), _) => Source::Local,
             (_, Some(id)) => Source::Bookmark(id),
             (_, None) => Source::Quick,
@@ -408,7 +408,7 @@ impl Root {
             tree_gen,
             kind,
             private,
-            bookmark: ps.bookmark_id.clone(),
+            bookmark: ps.live_bookmark_id(cx).map(str::to_string),
             layers: ps.layers.clone(),
         };
         self.mark_cache.borrow_mut().fill(pane, key, answer)

@@ -317,6 +317,11 @@ impl Pane {
     }
 }
 
+/// The decision behind `PaneState::live_bookmark_id`.
+fn live_bookmark(stored: Option<&str>, edited: bool) -> Option<&str> {
+    if edited { None } else { stored }
+}
+
 /// Everything that belongs to one session, keyed by its [`PaneId`] in `Root::ws`. A tab owns
 /// only its layout, its active pane id and the title shown on the strip.
 pub(crate) struct PaneState {
@@ -384,6 +389,13 @@ impl PaneState {
             Pane::RemoteDesktop(v) => v.read(cx).is_edited(),
             Pane::Local(_) | Pane::Notice(_) => false,
         }
+    }
+
+    /// The bookmark a reconnect, a tint or a saved layout may use for this pane: the one it was
+    /// opened from, unless "Edit and retry" retargeted it (an edited tab no longer is that host).
+    /// The view owns the edited flag, so ask it rather than trusting the copy in `bookmark_id`.
+    fn live_bookmark_id(&self, cx: &gpui::App) -> Option<&str> {
+        live_bookmark(self.bookmark_id.as_deref(), self.is_edited(cx))
     }
 
     /// What `crate::tab_label::split_target` needs to know about this pane.
@@ -2972,7 +2984,7 @@ impl Root {
             .ws
             .panes()
             .chain(self.docks.iter().map(|d| (d.id, &d.state)))
-            .filter_map(|(id, ps)| ps.bookmark_id.clone().map(|b| (id, b)))
+            .filter_map(|(id, ps)| ps.live_bookmark_id(cx).map(|b| (id, b.to_string())))
             .collect();
         if reads.is_empty() {
             return;
@@ -4884,7 +4896,7 @@ impl Root {
                 }
                 v.mark_reconnect();
             });
-            match ps.bookmark_id.clone() {
+            match ps.live_bookmark_id(cx).map(str::to_string) {
                 Some(b) => self.connect_bookmark_with(
                     b,
                     Dest::Pane {
@@ -4904,7 +4916,7 @@ impl Root {
             return;
         }
         if let Pane::RemoteDesktop(v) = &ps.view {
-            match ps.bookmark_id.clone() {
+            match ps.live_bookmark_id(cx).map(str::to_string) {
                 Some(b) => self.connect_bookmark(
                     b,
                     Dest::Pane {
@@ -15255,6 +15267,13 @@ mod tests {
             assert!(!v.read(app).is_auto_reconnect_attempting());
             assert!(!v.read(app).is_auto_reconnect_counting_down());
         });
+    }
+
+    #[test]
+    fn edited_tab_does_not_keep_its_original_bookmark() {
+        assert_eq!(super::live_bookmark(Some("bm-a"), false), Some("bm-a"));
+        assert_eq!(super::live_bookmark(Some("bm-a"), true), None);
+        assert_eq!(super::live_bookmark(None, true), None);
     }
 
     #[cfg(not(windows))]
