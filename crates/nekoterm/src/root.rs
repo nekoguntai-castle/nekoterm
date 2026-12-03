@@ -7821,15 +7821,19 @@ impl Root {
             Action::NewGroup => self
                 .sidebar
                 .update(cx, |s, cx| s.new_group_prompt(None, cx)),
-            Action::Settings => {
-                self.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx)
-            }
+            Action::Settings => self.open_dialog(
+                DialogKind::Settings(SettingsSection::Appearance),
+                window,
+                cx,
+            ),
             Action::OpenProfiles => {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Profiles), window, cx)
             }
-            Action::Themes => {
-                self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
-            }
+            Action::Themes => self.open_dialog(
+                DialogKind::Settings(SettingsSection::Appearance),
+                window,
+                cx,
+            ),
             Action::CommandPalette => self.open_palette(window, cx),
             Action::ChangeFontSize { change } => {
                 if let Some(tv) = self.active_view(cx) {
@@ -16169,7 +16173,7 @@ mod gpui_tests {
             prefill: None,
         });
         let about = DialogKind::About;
-        let settings = DialogKind::Settings(SettingsSection::General);
+        let settings = DialogKind::Settings(SettingsSection::Appearance);
         let settings_quick_new = DialogKind::SettingsQuickNew;
         let transfers = DialogKind::Transfers;
         let drop_upload = DialogKind::DropUpload(crate::drop_upload_dialog::DropUploadSpec {
@@ -16476,7 +16480,11 @@ mod gpui_tests {
 
         cx.update(|window, app| {
             root.update(app, |r, cx| {
-                r.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx);
+                r.open_dialog(
+                    DialogKind::Settings(SettingsSection::Appearance),
+                    window,
+                    cx,
+                );
             });
         });
         refresh(cx);

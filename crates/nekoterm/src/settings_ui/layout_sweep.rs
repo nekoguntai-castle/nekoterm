@@ -39,23 +39,29 @@ const SMALLEST: (f32, f32) = (
 const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 
 /// Fewest form rows and segmented controls the sweep must have measured on a page: a probe whose
-/// numbers stopped matching would otherwise make every check pass on nothing. (The Terminal page
+/// numbers stopped matching would otherwise make every check pass on nothing. (The Background page
 /// draws the window effect and picture rows only for a look that uses them: the sweep draws that
 /// look separately.)
 /// (section, rows, segmented controls)
 const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
-    (SettingsSection::General, 5, 2),
-    (SettingsSection::Terminal, 12, 3),
+    (SettingsSection::Appearance, 3, 1),
+    (SettingsSection::Background, 4, 1),
+    (SettingsSection::Terminal, 6, 4),
+    (SettingsSection::Shell, 3, 0),
+    (SettingsSection::Window, 4, 3),
+    (SettingsSection::Connections, 4, 0),
     (SettingsSection::Logging, 7, 1),
-    (SettingsSection::Secrets, 2, 1),
+    (SettingsSection::Secrets, 3, 1),
     (SettingsSection::Profiles, 1, 0),
+    (SettingsSection::Updates, 4, 1),
+    (SettingsSection::Ai, 6, 2),
 ];
-/// Fewest form rows and segmented controls the General page must measure when `ui.startup_restore`
+/// Fewest form rows and segmented controls the Window page must measure when `ui.startup_restore`
 /// is `"layout"` (showing the Startup layout selector row): (rows, segmented controls).
-const MIN_STARTUP_LAYOUT: (usize, usize) = (6, 2);
-/// Fewest form rows and segmented controls the Terminal page must measure with every Look control
+const MIN_STARTUP_LAYOUT: (usize, usize) = (5, 3);
+/// Fewest form rows and segmented controls the Background page must measure with every Look control
 /// shown (the window effect and the picture rows included): (rows, segmented controls).
-const MIN_CUSTOM_LOOK: (usize, usize) = (17, 5);
+const MIN_CUSTOM_LOOK: (usize, usize) = (9, 3);
 /// Layout rounding.
 const SLACK: f32 = 0.6;
 
@@ -323,10 +329,10 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     // The Look section draws the window effect and the picture rows only for a look that needs
     // them. A see-through window with a picture (Custom) needs all of them: draw that too.
     {
-        let at = format!("Terminal (Look with a picture) at {}x{}", win.0, win.1);
+        let at = format!("Background (Look with a picture) at {}x{}", win.0, win.1);
         let r = sweep_page(
             cx,
-            SettingsSection::Terminal,
+            SettingsSection::Background,
             win,
             line,
             Some(show_every_look_control),
@@ -367,10 +373,10 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     }
     // The Startup layout picker is only shown when ui.startup_restore == "layout": sweep that too.
     {
-        let at = format!("General (Startup layout) at {}x{}", win.0, win.1);
+        let at = format!("Window (Startup layout) at {}x{}", win.0, win.1);
         let r = sweep_page(
             cx,
-            SettingsSection::General,
+            SettingsSection::Window,
             win,
             line,
             Some(show_startup_layout_control),

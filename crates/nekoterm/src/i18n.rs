@@ -111,14 +111,19 @@ pub fn resolve_auto_locale() -> Locale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Msg {
     SettingsTitle,
-    SecGeneral,
+    SecAppearance,
+    SecBackground,
     SecTerminal,
-    SecLogging,
-    SecThemes,
+    SecShell,
+    SecWindow,
+    SecConnections,
     SecKeybindings,
-    SecSecrets,
     SecQuickCommands,
     SecProfiles,
+    SecLogging,
+    SecSecrets,
+    SecUpdates,
+    SecAi,
     LanguageTitle,
     LanguageHint,
     ConfirmOnClose,
@@ -183,14 +188,19 @@ impl Msg {
     /// Every `Msg` variant, for exhaustiveness tests.
     pub const ALL: &'static [Msg] = &[
         Msg::SettingsTitle,
-        Msg::SecGeneral,
+        Msg::SecAppearance,
+        Msg::SecBackground,
         Msg::SecTerminal,
-        Msg::SecLogging,
-        Msg::SecThemes,
+        Msg::SecShell,
+        Msg::SecWindow,
+        Msg::SecConnections,
         Msg::SecKeybindings,
-        Msg::SecSecrets,
         Msg::SecQuickCommands,
         Msg::SecProfiles,
+        Msg::SecLogging,
+        Msg::SecSecrets,
+        Msg::SecUpdates,
+        Msg::SecAi,
         Msg::LanguageTitle,
         Msg::LanguageHint,
         Msg::ConfirmOnClose,
@@ -254,14 +264,19 @@ impl Msg {
 fn en(msg: Msg) -> &'static str {
     match msg {
         Msg::SettingsTitle => "Settings",
-        Msg::SecGeneral => "General",
+        Msg::SecAppearance => "Appearance",
+        Msg::SecBackground => "Background",
         Msg::SecTerminal => "Terminal",
-        Msg::SecLogging => "Logging",
-        Msg::SecThemes => "Themes",
+        Msg::SecShell => "Shell",
+        Msg::SecWindow => "Window",
+        Msg::SecConnections => "Connections",
         Msg::SecKeybindings => "Keybindings",
-        Msg::SecSecrets => "Secrets",
         Msg::SecQuickCommands => "Quick commands",
         Msg::SecProfiles => "Profiles",
+        Msg::SecLogging => "Logging",
+        Msg::SecSecrets => "Security",
+        Msg::SecUpdates => "Updates and sync",
+        Msg::SecAi => "AI assistant",
         Msg::LanguageTitle => "Language",
         Msg::LanguageHint => "Interface language. Automatic follows your system locale",
         Msg::ConfirmOnClose => "Ask before closing tabs, panes or windows with running sessions",
@@ -329,14 +344,19 @@ fn en(msg: Msg) -> &'static str {
 fn ja(msg: Msg) -> &'static str {
     match msg {
         Msg::SettingsTitle => "設定",
-        Msg::SecGeneral => "一般",
+        Msg::SecAppearance => "外観",
+        Msg::SecBackground => "背景",
         Msg::SecTerminal => "ターミナル",
-        Msg::SecLogging => "ログ",
-        Msg::SecThemes => "テーマ",
+        Msg::SecShell => "シェル",
+        Msg::SecWindow => "ウィンドウ",
+        Msg::SecConnections => "接続",
         Msg::SecKeybindings => "キーバインド",
-        Msg::SecSecrets => "シークレット",
         Msg::SecQuickCommands => "クイックコマンド",
         Msg::SecProfiles => "プロファイル",
+        Msg::SecLogging => "ログ",
+        Msg::SecSecrets => "セキュリティ",
+        Msg::SecUpdates => "更新と同期",
+        Msg::SecAi => "AI アシスタント",
         Msg::LanguageTitle => "言語",
         Msg::LanguageHint => "表示言語を設定します（自動はシステムロケールに従います）",
         Msg::ConfirmOnClose => {
@@ -458,14 +478,19 @@ mod tests {
         // Exhaustive match ensures `Msg::ALL` stays complete if a variant is added.
         let check_all = |m: Msg| match m {
             Msg::SettingsTitle
-            | Msg::SecGeneral
+            | Msg::SecAppearance
+            | Msg::SecBackground
             | Msg::SecTerminal
-            | Msg::SecLogging
-            | Msg::SecThemes
+            | Msg::SecShell
+            | Msg::SecWindow
+            | Msg::SecConnections
             | Msg::SecKeybindings
-            | Msg::SecSecrets
             | Msg::SecQuickCommands
             | Msg::SecProfiles
+            | Msg::SecLogging
+            | Msg::SecSecrets
+            | Msg::SecUpdates
+            | Msg::SecAi
             | Msg::LanguageTitle
             | Msg::LanguageHint
             | Msg::ConfirmOnClose
@@ -527,6 +552,6 @@ mod tests {
         for m in Msg::ALL {
             check_all(*m);
         }
-        assert_eq!(Msg::ALL.len(), 66);
+        assert_eq!(Msg::ALL.len(), 71);
     }
 }
