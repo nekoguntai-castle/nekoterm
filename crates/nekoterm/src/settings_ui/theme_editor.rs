@@ -1,4 +1,4 @@
-//! The colour editor on the Themes page: for a custom theme, a field per colour (hex text and a
+//! The colour editor on the Appearance page: for a custom theme, a field per colour (hex text and a
 //! swatch) with the preview above it showing the edits as they are typed. Built-in themes are
 //! read-only (the page offers Duplicate for them). The model is `theme_edit`.
 

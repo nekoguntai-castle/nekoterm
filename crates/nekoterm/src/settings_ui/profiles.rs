@@ -1342,7 +1342,7 @@ impl SettingsDialog {
     }
 
     /// Keep the theme choice's options in step with the installed themes (a theme added,
-    /// renamed or deleted in the Themes page), as the General page does.
+    /// renamed or deleted on the Appearance page).
     fn pf_refresh_theme_select(&mut self, cx: &mut Context<Self>) {
         let opts: Vec<(String, String)> = crate::app::themes(cx)
             .iter()

@@ -309,7 +309,7 @@ pub fn join_shell_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// What the Themes page says above the preview. `tab_theme`: the active tab uses its own theme
+/// What the Appearance page says above the preview. `tab_theme`: the active tab uses its own theme
 /// (a bookmark or profile sets one), so Apply would not change what it shows.
 pub fn themes_hint(pending: bool, tab_theme: Option<&str>) -> String {
     match (tab_theme, pending) {
@@ -445,7 +445,7 @@ pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
     parse_theme_bytes(path, &data)
 }
 
-/// What the Themes pane draws for one theme.
+/// What the theme list draws for one theme.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemePreviewModel {
     pub background: Color,
@@ -454,7 +454,7 @@ pub struct ThemePreviewModel {
     pub contrast: f32,
     pub warning: Option<String>,
 }
-/// Is this a light theme? (The list on the Themes page says so in words and an icon.)
+/// Is this a light theme? (The list on the Appearance page says so in words and an icon.)
 pub fn is_light(t: &Theme) -> bool {
     t.appearance == nekoterm_store::theme::Appearance::Light
 }
@@ -793,6 +793,11 @@ pub struct SettingsDialog {
     highlight_task: Option<Task<()>>,
     /// The row key still waiting to be scrolled into view (read when the row is painted).
     scroll_to: Rc<Cell<Option<&'static str>>>,
+    /// The page list scrolls in a short window; the marked page is scrolled into view when it
+    /// changes (a search hit, the arrow keys, a page opened from elsewhere).
+    nav_scroll: gpui::ScrollHandle,
+    /// The page the list last scrolled into view, so a wheel scroll of the list is not undone.
+    nav_shown: Option<SettingsSection>,
     /// The update controller (for the update mark and "Check now" on the Updates rows).
     update: Option<Entity<crate::update::UpdateController>>,
     _subs: Vec<Subscription>,
@@ -1402,6 +1407,8 @@ impl SettingsDialog {
             highlight: None,
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
+            nav_scroll: gpui::ScrollHandle::new(),
+            nav_shown: None,
             update: None,
             _subs: subs,
         };
@@ -1932,7 +1939,14 @@ impl SettingsDialog {
         self.flush(cx);
     }
 
-    /// Choose a theme on the Themes page: the active terminal previews it (the window chrome
+    /// The theme the sample in Appearance is drawn in: one only being tried (or edited) there; on
+    /// every other page `leave_section` has put the saved one back, so it is the saved theme.
+    fn sample_theme(&self, cx: &App) -> Theme {
+        let themes = crate::app::themes(cx);
+        preview::resolve_preview_theme(&themes, self.pick.chosen(), self.te.draft.as_ref())
+    }
+
+    /// Choose a theme on the Appearance page: the active terminal previews it (the window chrome
     /// keeps the saved theme), nothing is saved until Apply.
     fn preview_theme(&mut self, id: String, cx: &mut Context<Self>) {
         self.theme_apply_checks.next();
@@ -4140,8 +4154,7 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
-        let themes = crate::app::themes(cx);
-        let active_theme = preview::resolve_preview_theme(&themes, &self.s.theme_id, None);
+        let active_theme = self.sample_theme(cx);
         let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
         let mut shell_col = div()
             .flex()
@@ -4220,7 +4233,6 @@ impl SettingsDialog {
         let page = div().flex().flex_col();
         match section {
             SettingsSection::Appearance => page
-                .child(preview)
                 .child(section_title(t(locale, Msg::ThemeLabel), p))
                 .child({
                     // The theme list is the theme setting's row: search scrolls to it and
@@ -4229,6 +4241,8 @@ impl SettingsDialog {
                     self.setting_row_stacked("theme_id", list, p, cx)
                 })
             .child(section_title(t(locale, Msg::FontSection), p))
+            // The sample shows the font and cursor below it in the theme chosen above.
+            .child(preview)
             .child(self.setting_row(
                 "font_family",
                 form_row(
@@ -5470,6 +5484,7 @@ impl Render for SettingsDialog {
             .h_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
             .gap(px(2.0));
         let searching = !self.search.read(cx).text().is_empty();
         let marked = search::nav_marked(
@@ -5477,6 +5492,12 @@ impl Render for SettingsDialog {
             self.results.get(self.sel).and_then(|h| h.section()),
             self.section,
         );
+        if marked != self.nav_shown {
+            self.nav_shown = marked;
+            if let Some(ix) = marked.and_then(|m| SECTIONS.iter().position(|(s, _)| *s == m)) {
+                self.nav_scroll.scroll_to_item(ix);
+            }
+        }
         for (sec, name) in SECTIONS {
             let sec = *sec;
             let on = Some(sec) == marked;

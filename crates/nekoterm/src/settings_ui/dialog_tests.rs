@@ -657,7 +657,7 @@ fn leaving_keybindings_clears_capture_and_non_keybindings_on_key_ignores_capture
     dialog.read_with(cx, |d, _| {
         assert!(
             d.keymap.label(&crate::actions::Action::NewTab).is_some(),
-            "NewTab must not be unbound while on General section"
+            "NewTab must not be unbound while on the Window page"
         );
     });
 }
@@ -854,4 +854,63 @@ fn a_drag_back_to_the_start_or_along_one_edge_keeps_the_rest_following_the_windo
     redraw(cx);
     let (w, h) = dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s));
     assert!(w.is_some() && h.is_none(), "{w:?} {h:?}");
+}
+
+#[gpui::test]
+fn the_page_list_scrolls_to_the_open_page_in_a_short_window(cx: &mut TestAppContext) {
+    // Thirteen pages do not fit the list in the 1000 x 640 window: the last one starts hidden.
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    redraw(cx);
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    let last = cx
+        .debug_bounds("sec-AI assistant")
+        .expect("last page drawn");
+    assert!(
+        last.bottom() > nav.bottom(),
+        "the list is expected to overflow: {last:?} {nav:?}"
+    );
+    // Opening that page (from the AI panel, the arrow keys or a search hit) brings it into view.
+    dialog.update(cx, |d, cx| d.switch_section(SettingsSection::Ai, cx));
+    redraw(cx);
+    redraw(cx);
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    let last = cx
+        .debug_bounds("sec-AI assistant")
+        .expect("last page drawn");
+    assert!(
+        last.top() >= nav.top() - px(1.0) && last.bottom() <= nav.bottom() + px(1.0),
+        "the open page is in view: {last:?} {nav:?}"
+    );
+    // A page already in view does not move the list.
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::Appearance, cx)
+    });
+    redraw(cx);
+    redraw(cx);
+    let first = cx.debug_bounds("sec-Appearance").expect("first page drawn");
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    assert!(first.top() >= nav.top() - px(1.0), "{first:?} {nav:?}");
+}
+
+#[gpui::test]
+fn a_theme_tried_on_appearance_shows_in_its_preview(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    redraw(cx);
+    let saved = dialog.read_with(cx, |d, _| d.s.theme_id.clone());
+    let themes = nekoterm_store::theme::builtin_themes();
+    let other = themes
+        .iter()
+        .find(|t| t.id != saved)
+        .expect("a second built-in theme")
+        .clone();
+    dialog.update(cx, |d, cx| d.preview_theme(other.id.clone(), cx));
+    redraw(cx);
+    let shown = dialog.read_with(cx, |d, cx| d.sample_theme(cx).id);
+    assert_eq!(shown, other.id, "the sample follows the theme being tried");
+    // Leaving the page puts the saved theme back, in the sample too.
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::Background, cx)
+    });
+    let shown = dialog.read_with(cx, |d, cx| d.sample_theme(cx).id);
+    assert_eq!(shown, saved);
 }
