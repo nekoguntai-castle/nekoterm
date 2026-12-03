@@ -488,6 +488,12 @@ pub enum ViewEvent {
     InbandTransferChanged,
     /// Local OS file(s) were dropped onto a remote SSH terminal pane (`DropTargetKind::SshRemote`).
     ExternalDrop(Vec<PathBuf>),
+    /// Server file(s) dragged out of a Files view onto an SSH terminal pane: the escaped absolute
+    /// paths to paste, and the browser they came from (the pane owner compares hosts).
+    RemoteDrop {
+        origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
+        text: String,
+    },
 }
 
 /// Size of one cell in the terminal font.
@@ -1158,7 +1164,65 @@ impl TerminalView {
         if !crate::ui::focus::terminal_accepts_click(cx) {
             return;
         }
-        let dropped: Vec<PathBuf> = paths.paths().to_vec();
+        self.drop_local_paths(paths.paths().to_vec(), cx);
+    }
+
+    /// Files dragged out of the app's own Files view (local or server side).
+    fn on_files_drop(
+        &mut self,
+        data: &crate::files::rows::DragData,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::term_drop::{self, Outcome};
+        if std::mem::take(&mut self.external_drag_hover) {
+            cx.notify();
+        }
+        if !crate::ui::focus::terminal_accepts_click(cx) {
+            return;
+        }
+        let resolved = data.resolve(cx).clone();
+        if resolved.items.is_empty() {
+            return;
+        }
+        match (
+            &resolved.from,
+            term_drop::outcome(
+                matches!(resolved.from, crate::files::drag::Place::Remote(_)),
+                self.drop_kind,
+            ),
+        ) {
+            (crate::files::drag::Place::Local(dir), Outcome::AsDesktopDrop) => {
+                let paths = term_drop::local_paths(dir, &resolved.items);
+                self.drop_local_paths(paths, cx);
+            }
+            (_, Outcome::OnServerNotice) => {
+                cx.emit(ViewEvent::Notice(term_drop::ON_SERVER_NOTICE.into()));
+            }
+            (crate::files::drag::Place::Remote(dir), Outcome::PasteRemotePaths) => {
+                if !self.session_live() || self.inband_blocks_input() {
+                    return;
+                }
+                if self.input_hidden() {
+                    cx.emit(ViewEvent::Notice(
+                        "Did not paste dropped path(s) into a password prompt.".into(),
+                    ));
+                    return;
+                }
+                match term_drop::remote_paste_text(dir, &resolved.items) {
+                    Ok(text) => cx.emit(ViewEvent::RemoteDrop {
+                        origin: resolved.origin.clone(),
+                        text,
+                    }),
+                    Err(n) => cx.emit(ViewEvent::Notice(n.into())),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dropped local paths (from the desktop or the local file browser).
+    fn drop_local_paths(&mut self, dropped: Vec<PathBuf>, cx: &mut Context<Self>) {
         if dropped.is_empty() {
             return;
         }
@@ -3604,6 +3668,7 @@ impl Render for TerminalView {
                 }
             }))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_external_drop))
+            .on_drop::<crate::files::rows::DragData>(cx.listener(Self::on_files_drop))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -3625,6 +3690,19 @@ impl Render for TerminalView {
             let accent = crate::ui::palette::hsla(p.accent);
             root = root
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
+                .drag_over::<crate::files::rows::DragData>(move |s, _, _, _| {
+                    s.border_2().border_color(accent)
+                })
+                .on_drag_move::<crate::files::rows::DragData>(cx.listener(
+                    |v, ev: &DragMoveEvent<crate::files::rows::DragData>, _w, cx| {
+                        let inside = crate::ui::focus::terminal_accepts_click(cx)
+                            && ev.bounds.contains(&ev.event.position);
+                        if v.external_drag_hover != inside {
+                            v.external_drag_hover = inside;
+                            cx.notify();
+                        }
+                    },
+                ))
                 .on_drag_move::<ExternalPaths>(cx.listener(
                     |v, ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
                         let inside = crate::ui::focus::terminal_accepts_click(cx)

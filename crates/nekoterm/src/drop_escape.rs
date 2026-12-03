@@ -103,6 +103,11 @@ fn is_posix_safe_bare(s: &str) -> bool {
         })
 }
 
+/// Escape a path that lives on a POSIX server (text, not a local path) for pasting into its shell.
+pub fn escape_posix_text(s: &str) -> Option<String> {
+    escape_posix(s)
+}
+
 fn escape_posix(s: &str) -> Option<String> {
     if s.is_empty() || s.contains('\0') {
         return None;
