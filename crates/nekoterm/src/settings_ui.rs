@@ -4,6 +4,7 @@
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod background;
+pub mod dialog_size;
 mod env_labels;
 mod json_view;
 mod logging;
@@ -469,13 +470,6 @@ pub fn theme_preview_model(t: &Theme) -> ThemePreviewModel {
     }
 }
 
-/// Responsive height for the Settings nav + scroll pane from the window viewport height.
-/// Matches `400.0` at the 640 px default E2E window height so existing E2E click positions hold,
-/// shrinks cleanly for `640x480`, and expands on taller windows.
-pub fn pane_body_height(viewport_height: f32) -> f32 {
-    (viewport_height * 0.92 - 188.8).max(240.0)
-}
-
 /// Safe suggested file name for exporting `theme_name` as `.nekotheme`.
 pub fn theme_export_suggested_name(theme_name: &str) -> String {
     let mut stem: String = theme_name
@@ -766,6 +760,10 @@ pub struct SettingsDialog {
     env: env_labels::EnvUi,
     // keybindings
     keymap: Keymap,
+    /// The dialog is being resized by one of its grips.
+    resize: Option<dialog_size::Drag>,
+    /// Size while a resize is in progress (written to the store when the button is released).
+    resize_to: Option<(f32, f32)>,
     key_edit: KeyEdit,
     kb_filter: Entity<TextField>,
     key_msg: Option<String>,
@@ -1383,6 +1381,8 @@ impl SettingsDialog {
             te: Default::default(),
             env: Default::default(),
             keymap,
+            resize: None,
+            resize_to: None,
             key_edit: KeyEdit::Idle,
             kb_filter,
             key_msg: None,
@@ -5519,7 +5519,14 @@ impl Render for SettingsDialog {
             window.focus(&h);
         }
         let header = self.render_header(&p, cx);
-        let pane_h = pane_body_height(f32::from(window.viewport_size().height));
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        self.drop_stale_resize(cx);
+        let (dialog_w, dialog_h) = match self.resize_to {
+            Some(s) => dialog_size::fit(s, vw, vh),
+            None => dialog_size::effective(dialog_size::chosen(&self.s), vw, vh),
+        };
+        let pane_h = dialog_size::pane_height(dialog_h);
         let body = div()
             .flex()
             .flex_col()
@@ -5552,6 +5559,7 @@ impl Render for SettingsDialog {
             footer = footer.child(r);
         }
         let footer = footer.child(close).into_any_element();
+        let grips = self.resize_grips((dialog_w, dialog_h), &p, cx);
         div()
             .id("settings-dialog")
             .track_focus(&self.focus)
@@ -5561,11 +5569,13 @@ impl Render for SettingsDialog {
                     &p,
                     window,
                     crate::i18n::t(locale, crate::i18n::Msg::SettingsTitle),
-                    780.0,
+                    dialog_w,
                     body,
                     Some(footer),
                 )
-                .debug_selector(|| "settings-frame".to_string()),
+                .debug_selector(|| "settings-frame".to_string())
+                .relative()
+                .children(grips),
             )
     }
 }
@@ -5575,6 +5585,9 @@ mod layout_sweep;
 
 #[cfg(all(test, not(windows)))]
 mod dialog_tests;
+
+#[cfg(all(test, not(windows)))]
+mod overflow_report;
 
 // ======================================================================== tests
 
@@ -6004,13 +6017,6 @@ mod tests {
         );
         assert_eq!(names.get(6), Some(&"Quick commands"));
         assert_eq!(names.get(7), Some(&"Profiles"));
-    }
-
-    #[test]
-    fn pane_body_height_fits_small_windows_keeps_e2e_baseline_and_grows_on_large_windows() {
-        assert!((pane_body_height(640.0) - 400.0).abs() < 0.01);
-        assert!(pane_body_height(480.0) >= 240.0 && pane_body_height(480.0) < 280.0);
-        assert!(pane_body_height(1080.0) > 700.0);
     }
 
     #[test]

@@ -1696,6 +1696,28 @@ static REGISTRY: &[SettingInfo] = &[
         "Whether the bookmark sidebar is shown",
     ),
     row(
+        "ui.settings_width",
+        Kind::Float {
+            min: 0.0,
+            max: 100_000.0,
+        },
+        DefaultValue::Absent(&DefaultValue::Float(780.0)),
+        None,
+        "Settings width",
+        "Width the Settings dialog was dragged to (absent: a default that follows the window)",
+    ),
+    row(
+        "ui.settings_height",
+        Kind::Float {
+            min: 0.0,
+            max: 100_000.0,
+        },
+        DefaultValue::Absent(&DefaultValue::Float(589.0)),
+        None,
+        "Settings height",
+        "Height the Settings dialog was dragged to (absent: a default that follows the window)",
+    ),
+    row(
         "ui.left_panel",
         Kind::Choice(LEFT_PANEL_MODES),
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),

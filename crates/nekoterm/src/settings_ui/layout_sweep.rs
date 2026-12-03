@@ -1,7 +1,7 @@
 //! Layout sweep: draw every Settings page in a test window and fail when a row is laid out
 //! badly. It walks `SECTIONS` (every page the dialog has, which includes every page of the
 //! settings registry), scrolls each page from top to bottom, and checks each row at the normal
-//! window size and at the smallest one we support.
+//! window size, in a large window and at the smallest one we support.
 //!
 //! What it checks, per form row (`ui::widgets::form_row`): the row is not zero-sized; the label,
 //! hint and control stay inside their row and the row stays inside the dialog's content width; no
@@ -24,6 +24,9 @@ use std::collections::BTreeSet;
 
 /// The window Settings normally opens in.
 const NORMAL: (f32, f32) = (1000.0, 640.0);
+/// A large window: the dialog grows with it (most of the width, up to its cap), so the rows are
+/// held to a wide layout too.
+const WIDE: (f32, f32) = (1440.0, 900.0);
 /// The smallest window we support. `window_hub` enforces this minimum size; the layout is held to
 /// it (the dialog is 780 wide and shrinks to the window).
 const SMALLEST: (f32, f32) = (
@@ -424,9 +427,10 @@ fn show_quick_editor(d: &mut SettingsDialog) {
 }
 
 #[gpui::test]
-fn every_settings_page_is_laid_out_at_the_normal_and_the_smallest_size(cx: &mut TestAppContext) {
+fn every_settings_page_is_laid_out_at_the_normal_wide_and_smallest_size(cx: &mut TestAppContext) {
     let mut problems = Vec::new();
     sweep(cx, NORMAL, &mut problems);
+    sweep(cx, WIDE, &mut problems);
     sweep(cx, SMALLEST, &mut problems);
     problems.sort();
     problems.dedup();
