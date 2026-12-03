@@ -152,7 +152,10 @@ pub enum AutoDecision {
 pub struct AutoSyncGuard {
     pub generation: u64,
     pub paused_by_dialog: bool,
-    pub in_flight: bool,
+    /// True from the moment a background worker is spawned until its completion callback runs.
+    /// Tied to the worker's lifetime, never to the generation: bumping the generation discards the
+    /// worker's UI effects but the worker is still inside `apply_sync` until it finishes.
+    pub worker_running: bool,
     pub pending_rerun: bool,
     pub last_notified_conflict_rev: Option<u64>,
     pub last_notified_attention: Option<AutoSyncAttention>,
@@ -162,7 +165,7 @@ pub struct AutoSyncGuard {
     pub local_dirty_since: Option<Instant>,
 }
 
-fn same_sync_path_str(a: &str, b: &str) -> bool {
+pub fn same_sync_path_str(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
     if cfg!(windows) {
@@ -173,10 +176,23 @@ fn same_sync_path_str(a: &str, b: &str) -> bool {
 }
 
 impl AutoSyncGuard {
+    /// Mark a worker as started and return the epoch its result must match to count as current.
+    pub fn begin_worker(&mut self) -> u64 {
+        self.worker_running = true;
+        self.generation
+    }
+
+    /// Mark the worker finished (called for current and stale results alike). Returns whether its
+    /// result is still current, i.e. whether its UI effects may be applied.
+    pub fn finish_worker(&mut self, epoch: u64) -> bool {
+        self.worker_running = false;
+        self.generation == epoch
+    }
+
     /// Increment generation so any in-flight background task result is discarded on arrival.
+    /// A running worker is not affected: see `worker_running`.
     pub fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
-        self.in_flight = false;
         self.pending_rerun = false;
         self.pending_stamp = None;
         self.local_dirty_since = None;
@@ -511,14 +527,14 @@ mod tests {
     fn guard_debounce_generation_and_toast_deduplication() {
         let mut g = AutoSyncGuard::default();
         let t0 = Instant::now();
-        g.in_flight = true;
+        g.worker_running = true;
         g.mark_local_dirty(t0);
         assert!(!g.should_flush_local_dirty(t0 + Duration::from_secs(4)));
         assert!(g.should_flush_local_dirty(t0 + Duration::from_secs(5)));
 
         let gen1 = g.bump_generation();
         assert_eq!(gen1, 1);
-        assert!(!g.in_flight);
+        assert!(g.worker_running, "worker survives the bump");
         assert!(g.local_dirty_since.is_none());
 
         assert!(g.take_conflict_toast_needed(7));
@@ -530,6 +546,33 @@ mod tests {
         assert!(!g.take_attention_toast_needed(&AutoSyncAttention::WrongPassphrase));
         g.clear_notifications();
         assert!(g.take_attention_toast_needed(&AutoSyncAttention::WrongPassphrase));
+    }
+
+    #[test]
+    fn bump_generation_keeps_worker_alive_and_stale_finish_is_reported() {
+        let mut g = AutoSyncGuard::default();
+        let epoch = g.begin_worker();
+        g.bump_generation();
+        // A dialog or manual sync discards the result's effects, but the worker is still inside
+        // `apply_sync`: no second run may start and the worker must still be accounted for.
+        assert!(
+            g.worker_running,
+            "bump_generation must not forget a live worker"
+        );
+        assert!(!should_auto_sync(
+            true,
+            true,
+            false,
+            false,
+            true,
+            g.worker_running,
+            0
+        ));
+        assert!(!g.finish_worker(epoch), "result is stale");
+        assert!(!g.worker_running);
+
+        let epoch = g.begin_worker();
+        assert!(g.finish_worker(epoch), "no bump: result is current");
     }
 
     #[test]
