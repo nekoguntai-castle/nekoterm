@@ -43,6 +43,7 @@ mod drop_escape;
 mod drop_upload_dialog;
 mod editor;
 mod files;
+mod files_follow;
 mod files_toggle;
 mod find;
 mod forwards_dialog;

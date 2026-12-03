@@ -982,6 +982,14 @@ pub struct Root {
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The Files side the user chose (what is saved); `panel.side` may show more for now.
     panel_saved_side: crate::left_panel::FilesSide,
+    /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
+    /// the last terminal look acted on and the saves in flight (see `files_follow`).
+    follow_terminal: bool,
+    follow_pending_writes: u32,
+    follow_written_gen: Option<u64>,
+    /// The host each pane first reported (see `files_follow::accept_host`).
+    follow_hosts: HashMap<PaneId, String>,
+    follow_last: Option<crate::files_follow::Seen<PaneId>>,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
     /// Where the panel body (under the Show switch) and the browsers' area last painted:
@@ -1574,6 +1582,11 @@ impl Root {
             pending_drop_uploads: HashMap::new(),
             panel_saved_mode: Default::default(),
             panel_saved_side: Default::default(),
+            follow_terminal: false,
+            follow_pending_writes: 0,
+            follow_written_gen: None,
+            follow_hosts: HashMap::new(),
+            follow_last: None,
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
@@ -6398,6 +6411,7 @@ impl Root {
 
     /// Move gpui focus to whoever owns the keyboard, if it is not there already.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_terminal_check(cx);
         self.sync_focus_with(false, window, cx);
     }
 
@@ -7751,6 +7765,8 @@ impl Root {
             Action::OpenFiles => self.open_files(None, window, cx),
             Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
+            Action::FilesFollowTerminal => self.toggle_follow_terminal(cx),
+            Action::FilesGoTerminalFolder => self.go_terminal_folder(cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
