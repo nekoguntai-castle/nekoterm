@@ -5521,11 +5521,11 @@ impl Render for SettingsDialog {
         let header = self.render_header(&p, cx);
         let vp = window.viewport_size();
         let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-        let (dialog_w, dialog_h) = dialog_size::effective(
-            self.resize_to.or_else(|| dialog_size::chosen(&self.s)),
-            vw,
-            vh,
-        );
+        self.drop_stale_resize(cx);
+        let (dialog_w, dialog_h) = match self.resize_to {
+            Some(s) => dialog_size::fit(s, vw, vh),
+            None => dialog_size::effective(dialog_size::chosen(&self.s), vw, vh),
+        };
         let pane_h = dialog_size::pane_height(dialog_h);
         let body = div()
             .flex()

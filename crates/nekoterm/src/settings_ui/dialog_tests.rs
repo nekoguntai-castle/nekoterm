@@ -754,7 +754,9 @@ fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppCon
     assert!((dh - 80.0).abs() < 2.0, "height shrank by {dh}");
     // The size is kept for next time, and the page area followed the dialog.
     let kept = dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s));
-    let (w, h) = kept.expect("size kept");
+    let (Some(w), Some(h)) = kept else {
+        panic!("size kept: {kept:?}");
+    };
     assert!((w - f32::from(after.size.width)).abs() < 1.0);
     // The kept height is the dialog's height budget (`CHROME_HEIGHT` is a little more than the
     // title, search and footer take), so the frame is drawn at or a little inside it.
@@ -779,7 +781,10 @@ fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppCon
         click_count: 2,
     });
     redraw(cx);
-    assert_eq!(dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s)), None);
+    assert_eq!(
+        dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s)),
+        (None, None)
+    );
     let reset = cx.debug_bounds("settings-frame").expect("dialog drawn");
     assert!((reset.size.width - before.size.width).abs() < px(1.0));
 }
@@ -799,7 +804,9 @@ fn the_dialog_grows_with_the_window_and_a_kept_size_fits_a_smaller_one(cx: &mut 
         "{big:?}"
     );
     // A size kept from a large window is fitted to a small one.
-    dialog.update(cx, |d, _| dialog_size::store(&mut d.s, (1300.0, 850.0)));
+    dialog.update(cx, |d, _| {
+        dialog_size::store(&mut d.s, dialog_size::Grip::Corner, (1300.0, 850.0))
+    });
     cx.simulate_resize(size(px(1000.0), px(640.0)));
     redraw(cx);
     let fitted = cx.debug_bounds("settings-frame").expect("dialog drawn");
@@ -807,4 +814,40 @@ fn the_dialog_grows_with_the_window_and_a_kept_size_fits_a_smaller_one(cx: &mut 
         fitted.right() <= px(1000.0) && fitted.bottom() <= px(640.0),
         "{fitted:?}"
     );
+}
+
+#[gpui::test]
+fn a_drag_back_to_the_start_or_along_one_edge_keeps_the_rest_following_the_window(
+    cx: &mut TestAppContext,
+) {
+    let (dialog, cx) = open(cx, SettingsSection::General);
+    cx.simulate_resize(size(px(1400.0), px(900.0)));
+    redraw(cx);
+    let none = gpui::Modifiers::none;
+    let left = gpui::MouseButton::Left;
+    // Out and back to where it started: nothing is kept.
+    let corner = cx
+        .debug_bounds("settings-grip-corner")
+        .expect("corner grip");
+    let from = corner.center();
+    cx.simulate_mouse_down(from, left, none());
+    cx.simulate_mouse_move(gpui::point(from.x - px(30.0), from.y), Some(left), none());
+    cx.simulate_mouse_move(from, Some(left), none());
+    cx.simulate_mouse_up(from, left, none());
+    redraw(cx);
+    assert_eq!(
+        dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s)),
+        (None, None)
+    );
+    // The right edge keeps the width only.
+    let edge = cx.debug_bounds("settings-grip-right").expect("right grip");
+    let from = edge.center();
+    let to = gpui::point(from.x - px(50.0), from.y);
+    cx.simulate_mouse_down(from, left, none());
+    cx.simulate_mouse_move(gpui::point(from.x - px(10.0), from.y), Some(left), none());
+    cx.simulate_mouse_move(to, Some(left), none());
+    cx.simulate_mouse_up(to, left, none());
+    redraw(cx);
+    let (w, h) = dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s));
+    assert!(w.is_some() && h.is_none(), "{w:?} {h:?}");
 }
