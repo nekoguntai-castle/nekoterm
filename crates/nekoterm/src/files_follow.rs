@@ -8,8 +8,10 @@
 //! connected is waited for, not started.
 //!
 //! Decisions:
-//! * The browser moves only when the active tab or its reported folder differs from what was last
-//!   looked at, so the user can browse elsewhere until the shell's folder changes next.
+//! * The browser moves only when the active terminal's reported folder differs from what was last
+//!   looked at for that terminal (the caller keeps one look per pane), so the user can browse
+//!   elsewhere until the shell's folder changes next, and switching back to a terminal keeps the
+//!   place kept for it (`files_place`).
 //! * A pending listing does not hold the move back: the shell's newest folder wins, and the
 //!   ordinary navigation supersedes the listing in flight (history and the listing generation are
 //!   the navigation function's own).
