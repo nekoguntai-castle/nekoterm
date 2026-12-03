@@ -13,6 +13,7 @@ Left panel and files
 - Drag files from the Files view onto a terminal pane. Local files work like a drop from Explorer. Server files dropped on an SSH terminal of the same host paste their paths.
 - The docked remote browser can follow the active SSH terminal's folder ("Follow terminal folder" in its menu, off by default), or jump there once with "Go to terminal folder".
 - A drop on a terminal pane makes it the active pane, so typing goes there.
+- The Files button is gone from the tab bar. Open files from the rail's Files icon, Ctrl+Shift+Y, the palette, or the pane and bookmark menus.
 
 Settings and look
 - Settings is split into 13 shorter pages by topic, such as Appearance, Background, Terminal, Shell and Window.
