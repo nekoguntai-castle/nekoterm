@@ -3267,45 +3267,6 @@ impl Root {
 }
 
 impl Root {
-    /// Is the Files button of the tab bar drawn (see `files_toggle::chrome_button`)?
-    pub(super) fn files_button_in_chrome(&self, cx: &gpui::App) -> bool {
-        let Some((pane, ps)) = self.ws.active_pane() else {
-            return false;
-        };
-        let Pane::Ssh(v) = &ps.view else {
-            return false;
-        };
-        let v = v.read(cx);
-        let host = v.host_key();
-        let in_tab = self
-            .ws
-            .tab_index_of(pane)
-            .map(|tab| {
-                self.ws
-                    .panes_of(tab)
-                    .into_iter()
-                    .any(|(_, p)| match &p.view {
-                        Pane::Ssh(f) => {
-                            let f = f.read(cx);
-                            f.is_files() && !f.is_failed_or_ended() && f.host_key() == host
-                        }
-                        _ => false,
-                    })
-            })
-            .unwrap_or(false);
-        let docked = self.dock_visible()
-            && self.panel.side.shows_remote()
-            && self
-                .dock_at(&host)
-                .is_some_and(|i| match &self.docks[i].state.view {
-                    Pane::Ssh(d) => !d.read(cx).is_failed_or_ended(),
-                    _ => false,
-                });
-        files_toggle::chrome_button(v.files_available(), in_tab || docked)
-    }
-}
-
-impl Root {
     /// A file row's right-click menu. The browser gave the entries and takes the answer.
     pub(super) fn open_files_menu(
         &mut self,

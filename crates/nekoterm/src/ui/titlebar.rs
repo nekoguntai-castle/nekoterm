@@ -889,18 +889,6 @@ mod visual_tests {
                 )
                 .child(
                     div()
-                        .id("open-files")
-                        .debug_selector(|| "open-files".to_string())
-                        .px(px(8.0))
-                        .mx(px(2.0))
-                        .h(px(22.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .child("Files"),
-                )
-                .child(
-                    div()
                         .id("open-keyboard")
                         .debug_selector(|| "open-keyboard".to_string())
                         .px(px(8.0))
@@ -1014,7 +1002,6 @@ mod visual_tests {
                     "tab-strip-wrap",
                     "titlebar-drag-spacer",
                     "update-mark",
-                    "open-files",
                     "open-keyboard",
                     "open-palette",
                     "open-settings",
