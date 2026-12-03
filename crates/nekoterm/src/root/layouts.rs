@@ -6,7 +6,7 @@ use crate::layouts_ui::{
     template_to_quick_text,
 };
 use crate::session_restore::{
-    self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionSnapshot, StartupAction,
+    self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionWindow, StartupAction,
 };
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_store::Error as StoreError;
@@ -676,6 +676,26 @@ impl Root {
         true
     }
 
+    /// Open one saved window's tabs in this window and select the one that was active.
+    pub(super) fn restore_window_tabs(
+        &mut self,
+        saved: SessionWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let first_new = self.ws.tabs.len();
+        let mut opened_any = false;
+        for tab in saved.tabs {
+            if self.launch_restored_tab(tab, window, cx) {
+                opened_any = true;
+            }
+        }
+        if opened_any && self.ws.tabs.len() > first_new {
+            let active = (first_new + saved.active).min(self.ws.tabs.len() - 1);
+            self.select(active, window, cx);
+        }
+    }
+
     /// Opt-in startup restore (Decision D3): runs when `open_initial` opened neither CLI requests
     /// nor post-update `update-restore.json` tabs.
     pub(super) fn restore_on_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -718,16 +738,22 @@ impl Root {
                 }
             }
             StartupAction::RestoreSession(snapshot) => {
-                let target_active = snapshot.active;
-                let mut opened_any = false;
-                for tab in snapshot.tabs {
-                    if self.launch_restored_tab(tab, window, cx) {
-                        opened_any = true;
-                    }
+                // The first saved window opens here; every further one opens as its own window
+                // (after this update, so the new windows never touch this one mid-update).
+                let mut saved = snapshot.into_windows().into_iter();
+                if let Some(first) = saved.next() {
+                    self.restore_window_tabs(first, window, cx);
                 }
-                if opened_any && !self.ws.tabs.is_empty() {
-                    let active = target_active.min(self.ws.tabs.len() - 1);
-                    self.select(active, window, cx);
+                let rest: Vec<SessionWindow> = saved.collect();
+                if !rest.is_empty() {
+                    cx.defer(move |cx| {
+                        for w in rest {
+                            crate::window_hub::open_new_window(
+                                vec![Initial::RestoredWindow(Box::new(w))],
+                                cx,
+                            );
+                        }
+                    });
                 }
             }
             StartupAction::OpenLayout(layout) => {
@@ -762,8 +788,22 @@ impl Root {
         }
     }
 
-    /// Build the bounded `SessionSnapshot` of the current open tabs for `session-restore.json`.
-    pub(super) fn build_session_snapshot(&self, cx: &gpui::App) -> SessionSnapshot {
+    /// True when this window may take part in `session-restore.json`: its profile is persistent
+    /// and its startup has finished.
+    pub(crate) fn session_save_ready(&self) -> bool {
+        !self.temporary && matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn session_window_closing(&self) -> bool {
+        self.closing_window
+    }
+
+    /// This window's bounded tabs for `session-restore.json`. `None` while the window is closing,
+    /// so a closed window drops out of the saved session.
+    pub(crate) fn session_window(&self, cx: &gpui::App) -> Option<SessionWindow> {
+        if self.closing_window {
+            return None;
+        }
         let mut tabs = Vec::new();
         let mut active_out = 0usize;
         for (i, tab) in self.ws.tabs.iter().enumerate() {
@@ -788,31 +828,15 @@ impl Root {
             }
             tabs.push(restored);
         }
-        SessionSnapshot::build(tabs, active_out)
-    }
-
-    /// Write `session-restore.json` right away (used on app quit), or remove it if disabled.
-    pub(crate) fn write_session_snapshot_now(&mut self, cx: &gpui::App) {
-        if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
-            return;
-        }
-        let Ok(dir) = nekoterm_store::default_data_dir() else {
-            return;
-        };
-        self.session_save_gen = session_restore::next_save_gen();
-        let save_gen = self.session_save_gen;
-        if StartupRestoreMode::from_settings(&self.settings) != StartupRestoreMode::LastSession {
-            session_restore::remove_gen(&dir, save_gen);
-            return;
-        }
-        let snap = self.build_session_snapshot(cx);
-        if let Err(e) = session_restore::sync_file_gen(&dir, Some(&snap), save_gen) {
-            eprintln!("nekoterm: could not save session-restore snapshot: {e}");
-        }
+        Some(SessionWindow {
+            active: active_out,
+            tabs,
+        })
     }
 
     /// Schedule a debounced background save of `session-restore.json` when tabs or splits change.
-    pub(super) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
+    /// The file holds every open window (`window_hub::session_save_action`).
+    pub(crate) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
         if !self.startup_restored
             || self.temporary
             || app::is_temporary(cx)
@@ -829,27 +853,37 @@ impl Root {
         let save_gen = self.session_save_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SESSION_SAVE_DEBOUNCE).await;
-            let snap_opt = this
+            let still_wanted = this
                 .update(cx, |root, cx| {
-                    if root.session_save_gen != save_gen
-                        || crate::window_hub::is_quitting(cx)
-                        || root.closing_window
-                        || root.temporary
-                        || StartupRestoreMode::from_settings(&root.settings)
-                            != StartupRestoreMode::LastSession
-                    {
-                        return None;
-                    }
-                    Some(root.build_session_snapshot(cx))
+                    root.session_save_gen == save_gen
+                        && !crate::window_hub::is_quitting(cx)
+                        && !root.closing_window
+                        && !root.temporary
+                        && StartupRestoreMode::from_settings(&root.settings)
+                            == StartupRestoreMode::LastSession
                 })
+                .unwrap_or(false);
+            if !still_wanted {
+                return;
+            }
+            // Built from all windows, and numbered when built, so the newest snapshot wins.
+            let built = cx
+                .update(
+                    |cx| match crate::window_hub::session_save_action(false, cx) {
+                        session_restore::SaveAction::Write(snap) => {
+                            Some((snap, session_restore::next_save_gen()))
+                        }
+                        _ => None,
+                    },
+                )
                 .ok()
                 .flatten();
-            let Some(snap) = snap_opt else {
+            let Some((snap, snap_gen)) = built else {
                 return;
             };
             cx.background_spawn(async move {
                 if let Ok(dir) = nekoterm_store::default_data_dir() {
-                    let _ = session_restore::sync_file_gen(&dir, Some(&snap), save_gen);
+                    let _ = session_restore::sync_file_gen(&dir, Some(&snap), snap_gen);
                 }
             })
             .await;

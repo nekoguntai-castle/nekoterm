@@ -30,6 +30,8 @@ use std::sync::{Mutex, OnceLock};
 pub const FILE: &str = "session-restore.json";
 pub const FORMAT: u32 = 1;
 pub const MAX_TABS: usize = 30;
+/// Most windows a snapshot restores.
+pub const MAX_WINDOWS: usize = 8;
 pub const MAX_PANES_PER_TAB: usize = 32;
 pub const MAX_DEPTH: usize = 12;
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -80,12 +82,25 @@ pub struct RestoredTab {
     pub tree: RestoredNode,
 }
 
+/// One window's tabs in a snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionWindow {
+    #[serde(default)]
+    pub active: usize,
+    pub tabs: Vec<RestoredTab>,
+}
+
+/// `session-restore.json`. The first window is stored in `active` / `tabs` (the original
+/// one-window layout, so older builds and older files still read as one window); any further
+/// windows follow in `more_windows`, which is absent when there is only one window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub format: u32,
     #[serde(default)]
     pub active: usize,
     pub tabs: Vec<RestoredTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_windows: Vec<SessionWindow>,
 }
 
 /// What a live pane supplies for session snapshot capture.
@@ -354,7 +369,45 @@ impl SessionSnapshot {
             format: FORMAT,
             active,
             tabs,
+            more_windows: Vec::new(),
         }
+    }
+
+    /// Build one snapshot from every open window, in window order. Windows without tabs are
+    /// dropped; each window keeps at most `MAX_TABS` tabs and at most `MAX_WINDOWS` windows are kept.
+    pub fn build_windows(windows: Vec<SessionWindow>) -> Self {
+        let mut kept: Vec<SessionWindow> = Vec::new();
+        for w in windows {
+            if kept.len() >= MAX_WINDOWS {
+                break;
+            }
+            let tabs: Vec<RestoredTab> = w.tabs.into_iter().take(MAX_TABS).collect();
+            if tabs.is_empty() {
+                continue;
+            }
+            let active = w.active.min(tabs.len() - 1);
+            kept.push(SessionWindow { active, tabs });
+        }
+        let mut it = kept.into_iter();
+        let Some(first) = it.next() else {
+            return Self::build(Vec::new(), 0);
+        };
+        SessionSnapshot {
+            format: FORMAT,
+            active: first.active,
+            tabs: first.tabs,
+            more_windows: it.collect(),
+        }
+    }
+
+    /// Every window of the snapshot in order (the first window, then `more_windows`).
+    pub fn into_windows(self) -> Vec<SessionWindow> {
+        let mut out = vec![SessionWindow {
+            active: self.active,
+            tabs: self.tabs,
+        }];
+        out.extend(self.more_windows);
+        out
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -372,8 +425,73 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
     if raw.format != FORMAT {
         return None;
     }
+    let mut windows = vec![SessionWindow {
+        active: raw.active,
+        tabs: raw.tabs,
+    }];
+    windows.extend(raw.more_windows.into_iter().take(MAX_WINDOWS));
+    let cleaned: Vec<SessionWindow> = windows
+        .into_iter()
+        .map(|w| {
+            let tabs = clean_tabs(w.tabs);
+            SessionWindow {
+                active: w.active,
+                tabs,
+            }
+        })
+        .collect();
+    // Same rules as when writing: empty windows drop out, caps and `active` clamping apply.
+    let snap = SessionSnapshot::build_windows(cleaned);
+    (!snap.tabs.is_empty()).then_some(snap)
+}
+
+/// What a save should do with `session-restore.json`.
+#[derive(Debug, PartialEq)]
+pub enum SaveAction {
+    Skip,
+    Remove,
+    Write(SessionSnapshot),
+}
+
+/// Decide what a save does. `windows` is every ready window's tabs (`None` when no window is
+/// ready, e.g. still starting or a temporary profile).
+///
+/// * No ready window: leave the file alone.
+/// * Setting is not "restore last session": a quit removes the file, a debounced save leaves it
+///   (the settings change itself removes it), so a window holding stale settings cannot rewrite it.
+/// * Ready windows but no tabs at all: a quit removes the file (the user closed everything on
+///   purpose); a debounced save leaves it until the next real change or the quit.
+pub fn plan_save(
+    mode_last: bool,
+    windows: Option<Vec<SessionWindow>>,
+    final_write: bool,
+) -> SaveAction {
+    let Some(windows) = windows else {
+        return SaveAction::Skip;
+    };
+    let removal = if final_write {
+        SaveAction::Remove
+    } else {
+        SaveAction::Skip
+    };
+    if !mode_last {
+        return removal;
+    }
+    let snap = SessionSnapshot::build_windows(windows);
+    if snap.tabs.is_empty() {
+        return removal;
+    }
+    SaveAction::Write(snap)
+}
+
+/// Sanitize one window's saved tabs (at most `MAX_TABS`).
+fn clean_tabs(raw: Vec<RestoredTab>) -> Vec<RestoredTab> {
+    let mut budget = MAX_TABS;
     let mut tabs = Vec::new();
-    for t in raw.tabs.into_iter().take(MAX_TABS) {
+    for t in raw {
+        if budget == 0 {
+            break;
+        }
         let mut count = 0;
         let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count) else {
             continue;
@@ -388,16 +506,9 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
             name,
             tree,
         });
+        budget -= 1;
     }
-    if tabs.is_empty() {
-        return None;
-    }
-    let active = raw.active.min(tabs.len() - 1);
-    Some(SessionSnapshot {
-        format: FORMAT,
-        active,
-        tabs,
-    })
+    tabs
 }
 
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
@@ -859,5 +970,112 @@ mod tests {
         sync_file_gen(dir.path(), Some(&snap), g1).unwrap();
         assert!(!dir.path().join(FILE).exists());
         assert!(read(dir.path()).is_none());
+    }
+
+    fn tab(name: &str) -> RestoredTab {
+        RestoredTab {
+            title: name.into(),
+            name: Some(name.into()),
+            tree: RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }),
+        }
+    }
+
+    fn win(names: &[&str], active: usize) -> SessionWindow {
+        SessionWindow {
+            active,
+            tabs: names.iter().map(|n| tab(n)).collect(),
+        }
+    }
+
+    fn names(w: &SessionWindow) -> Vec<String> {
+        w.tabs.iter().map(|t| t.title.clone()).collect()
+    }
+
+    #[test]
+    fn combined_snapshot_keeps_every_window() {
+        let snap = SessionSnapshot::build_windows(vec![
+            win(&["a1", "a2"], 1),
+            win(&[], 0),
+            win(&["b1"], 0),
+        ]);
+        let ws = snap.into_windows();
+        assert_eq!(ws.len(), 2, "empty window dropped, both others kept");
+        assert_eq!(names(&ws[0]), ["a1", "a2"]);
+        assert_eq!(ws[0].active, 1);
+        assert_eq!(names(&ws[1]), ["b1"]);
+    }
+
+    #[test]
+    fn combined_snapshot_caps_tabs_per_window_and_windows() {
+        let many: Vec<String> = (0..MAX_TABS).map(|i| format!("t{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let snap = SessionSnapshot::build_windows(vec![win(&many, 5), win(&["x"], 0)]);
+        let ws = snap.into_windows();
+        assert_eq!(ws.len(), 2, "the tab cap is per window");
+        assert_eq!(ws[0].tabs.len(), MAX_TABS);
+        let over: Vec<&str> = (0..MAX_TABS + 5).map(|_| "o").collect();
+        let snap = SessionSnapshot::build_windows(vec![win(&over, 0)]);
+        assert_eq!(snap.tabs.len(), MAX_TABS);
+
+        let snap = SessionSnapshot::build_windows(vec![win(&["a", "b"], 9), win(&["c"], 0)]);
+        assert_eq!(snap.active, 1, "active clamped");
+        let wins: Vec<SessionWindow> = (0..MAX_WINDOWS + 3).map(|_| win(&["w"], 0)).collect();
+        let snap = SessionSnapshot::build_windows(wins);
+        assert_eq!(snap.into_windows().len(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn multi_window_snapshot_round_trips_and_old_format_reads_as_one_window() {
+        let snap = SessionSnapshot::build_windows(vec![win(&["a1"], 0), win(&["b1", "b2"], 1)]);
+        let back = parse(&snap.to_bytes()).expect("parses");
+        assert_eq!(back, snap);
+        let ws = back.into_windows();
+        assert_eq!(ws.len(), 2);
+        assert_eq!(names(&ws[1]), ["b1", "b2"]);
+        assert_eq!(ws[1].active, 1);
+
+        // A file written before multi-window support has no `more_windows`.
+        let old = br#"{"format":1,"active":0,"tabs":[{"title":"t","tree":{"node":"leaf","type":"local"}}]}"#;
+        let ws = parse(old).expect("old parses").into_windows();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].tabs.len(), 1);
+
+        // One window writes no `more_windows` key (older builds read it unchanged).
+        let one = SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes();
+        assert!(!String::from_utf8(one).unwrap().contains("more_windows"));
+    }
+
+    #[test]
+    fn parse_caps_tabs_per_window() {
+        let mut snap = SessionSnapshot::build(vec![tab("a")], 0);
+        snap.more_windows = (0..3)
+            .map(|_| win(&(0..20).map(|_| "z").collect::<Vec<_>>(), 0))
+            .collect();
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        let counts: Vec<usize> = back.into_windows().iter().map(|w| w.tabs.len()).collect();
+        assert_eq!(counts, [1, 20, 20, 20]);
+        let mut big = SessionSnapshot::build(vec![tab("a")], 0);
+        big.more_windows = vec![win(&(0..MAX_TABS + 9).map(|_| "z").collect::<Vec<_>>(), 0)];
+        let back = parse(&serde_json::to_vec(&big).unwrap()).expect("parses");
+        assert_eq!(back.more_windows[0].tabs.len(), MAX_TABS);
+    }
+
+    #[test]
+    fn plan_save_decides_write_remove_or_skip() {
+        let some = || Some(vec![win(&["a"], 0)]);
+        // Debounced save while the setting is off: never rewrites the file.
+        assert_eq!(plan_save(false, some(), false), SaveAction::Skip);
+        // App quit with the setting off: remove the file.
+        assert_eq!(plan_save(false, some(), true), SaveAction::Remove);
+        // No window is ready (still starting, temporary profile): leave the file alone.
+        assert_eq!(plan_save(true, None, true), SaveAction::Skip);
+        assert_eq!(plan_save(false, None, true), SaveAction::Skip);
+        // Ready windows but no tabs: a debounced save leaves the file; quit removes it.
+        let empty = || Some(vec![win(&[], 0)]);
+        assert_eq!(plan_save(true, empty(), false), SaveAction::Skip);
+        assert_eq!(plan_save(true, empty(), true), SaveAction::Remove);
+        // Normal case.
+        let expect = SessionSnapshot::build_windows(vec![win(&["a"], 0)]);
+        assert_eq!(plan_save(true, some(), false), SaveAction::Write(expect));
     }
 }

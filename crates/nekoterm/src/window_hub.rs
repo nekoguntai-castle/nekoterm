@@ -1477,6 +1477,78 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     }
 }
 
+/// What to do with `session-restore.json` given every live window: one snapshot of all of them,
+/// in window order. Windows that are closing, still starting or on a temporary profile are left
+/// out. The setting is read from the runtime (not one window's copy). `final_write` is the app
+/// quit, where "no tabs anywhere" or "setting off" removes the file; see `plan_save`.
+pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restore::SaveAction {
+    use crate::layouts_ui::StartupRestoreMode;
+    use crate::session_restore::{SaveAction, plan_save};
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return SaveAction::Skip;
+    };
+    if app::is_temporary(cx) {
+        return SaveAction::Skip;
+    }
+    let mut any_ready = false;
+    let mut windows = Vec::new();
+    for (_, _, root) in live_windows(cx) {
+        let Some(root) = root.upgrade() else {
+            continue;
+        };
+        let root = root.read(cx);
+        if !root.session_save_ready() {
+            continue;
+        }
+        any_ready = true;
+        windows.extend(root.session_window(cx));
+    }
+    plan_save(
+        StartupRestoreMode::from_settings(&rt.settings) == StartupRestoreMode::LastSession,
+        any_ready.then_some(windows),
+        final_write,
+    )
+}
+
+/// Write `session-restore.json` right away with every open window (app quit).
+fn write_session_snapshot_now(cx: &App) {
+    use crate::session_restore::{self as sr, SaveAction};
+    let action = session_save_action(true, cx);
+    if matches!(action, SaveAction::Skip) {
+        return;
+    }
+    let Ok(dir) = nekoterm_store::default_data_dir() else {
+        return;
+    };
+    let save_gen = sr::next_save_gen();
+    match action {
+        SaveAction::Skip => {}
+        SaveAction::Remove => sr::remove_gen(&dir, save_gen),
+        SaveAction::Write(snap) => {
+            if let Err(e) = sr::sync_file_gen(&dir, Some(&snap), save_gen) {
+                eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+            }
+        }
+    }
+}
+
+/// A window was closed while the app keeps running: have another open window save the session
+/// without it (a closing window is already left out of the snapshot).
+pub fn schedule_session_save_after_close(cx: &mut App) {
+    for (_, handle, root) in live_windows(cx) {
+        let Some(entity) = root.upgrade() else {
+            continue;
+        };
+        if !entity.read(cx).session_save_ready() || entity.read(cx).session_window_closing() {
+            continue;
+        }
+        let _ = handle.update(cx, |_, _, cx| {
+            entity.update(cx, |r, cx| r.schedule_session_save(cx));
+        });
+        return;
+    }
+}
+
 pub fn quit_now_all(install: bool, cx: &mut App) {
     if is_quitting(cx) {
         return;
@@ -1496,16 +1568,8 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         rt.quitting = true;
         std::mem::take(&mut rt.cleanups)
     });
-    // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
-    if let Some(handle) =
-        active_window_handle(cx).or_else(|| live_windows(cx).into_iter().next().map(|(_, h, _)| h))
-    {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.write_session_snapshot_now(cx));
-            }
-        });
-    }
+    // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
+    write_session_snapshot_now(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
