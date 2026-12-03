@@ -21,6 +21,9 @@ pub mod keys {
     pub const FILES_SPLIT: &str = "ui.files_split";
     pub const SBS_SPLIT: &str = "ui.files_split_side_by_side";
     pub const ARRANGE: &str = "ui.files_arrange";
+    /// The docked remote browser follows the active SSH terminal's folder (a plain bool, off by
+    /// default; kept apart from `PanelState` so a settings reload cannot disturb the panel).
+    pub const FOLLOW: &str = "ui.files_follow_terminal";
 }
 
 /// How Browse = Both lays the two browsers out.

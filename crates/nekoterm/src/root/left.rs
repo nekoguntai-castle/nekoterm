@@ -283,6 +283,23 @@ impl Root {
             self.panel_saved_side = saved_side;
             self.panel_loaded = true;
         }
+        // The follow switch is a plain key; a read that lands while its own save is in flight
+        // could be older than the choice, so it waits.
+        if crate::files_follow::reload_applies(
+            read_gen,
+            self.follow_written_gen,
+            self.follow_pending_writes,
+        ) {
+            let on = settings
+                .extra
+                .get(left_panel::keys::FOLLOW)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if on != self.follow_terminal {
+                self.follow_terminal = on;
+                self.follow_last = None;
+            }
+        }
         self.ensure_local(window, cx);
     }
 
@@ -751,7 +768,52 @@ impl Root {
         let files = ssh.read(cx).files_view()?;
         files.read(cx).cwd_str().map(str::to_string)
     }
+    /// The host of the SSH session whose Files view is `origin` (in a tab or docked).
+    fn host_of_files_view(
+        &self,
+        origin: &gpui::WeakEntity<crate::files::FilesView>,
+        cx: &gpui::App,
+    ) -> Option<files_toggle::HostKey> {
+        let origin = origin.upgrade()?;
+        let in_tabs = self.ws.panes().find_map(|(_, ps)| match &ps.view {
+            Pane::Ssh(v) if v.read(cx).files_view().as_ref() == Some(&origin) => {
+                Some(v.read(cx).host_key())
+            }
+            _ => None,
+        });
+        in_tabs.or_else(|| {
+            self.docks.iter().find_map(|d| match &d.state.view {
+                Pane::Ssh(v) if v.read(cx).files_view().as_ref() == Some(&origin) => {
+                    Some(v.read(cx).host_key())
+                }
+                _ => None,
+            })
+        })
+    }
 
+    /// Server files were dropped on the SSH terminal `pane_id`: paste their paths when the
+    /// browser they came from belongs to the same host, else say why not.
+    pub(super) fn ssh_remote_drop(
+        &mut self,
+        pane_id: PaneId,
+        origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(Pane::Ssh(v)) = self.ws.pane(pane_id).map(|ps| ps.view.clone()) else {
+            return;
+        };
+        let terminal_host = v.read(cx).host_key();
+        let browser_host = origin.and_then(|o| self.host_of_files_view(&o, cx));
+        match crate::term_drop::paste_allowed(&terminal_host, browser_host.as_ref()) {
+            Ok(()) => self.paste_in(pane_id, text, false, false, window, cx),
+            Err(notice) => self.toast(ToastLevel::Warning, notice.into(), cx),
+        }
+    }
     /// Handle OS file(s) dropped onto a running SSH terminal pane: always open the confirmation
     /// dialog so untrusted OSC 7 CWD text is verified before uploading (or offer pasting paths).
     pub(super) fn ssh_external_drop(
@@ -1193,6 +1255,7 @@ impl Root {
                     let dest = v.read(cx).files_destination();
                     self.drain_pending_ledger_resumes(&f, dest, cx);
                 }
+                self.follow_terminal_check(cx);
                 cx.notify();
             }
             SshEvent::TransfersChanged => {
@@ -1550,6 +1613,152 @@ impl Root {
         w - left_panel::metrics::GRIP < 2.0 * left_panel::metrics::MIN_LIST_W
     }
 
+    // ------------------------------------------------------------ follow the terminal's folder
+
+    /// What the active tab's terminal reports now, when the active pane is an SSH session. A
+    /// report from another host than the pane's own server (a nested `ssh`) counts as no folder.
+    fn terminal_look(&mut self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
+        let (id, ps) = self.ws.active_pane()?;
+        let dir = match &ps.view {
+            Pane::Ssh(v) => v.read(cx).terminal_reported_dir(cx),
+            _ => return None,
+        };
+        let folder = dir.and_then(|(host, path)| {
+            let mut home = self.follow_hosts.get(&id).cloned();
+            let ok = crate::files_follow::accept_host(&mut home, host.as_deref());
+            if let Some(h) = home {
+                self.follow_hosts.insert(id, h);
+            }
+            ok.then_some(path)
+        });
+        Some(crate::files_follow::Seen { pane: id, folder })
+    }
+
+    /// The facts about the docked remote browser of the active tab's host.
+    fn follow_browser_facts(
+        &self,
+        cx: &gpui::App,
+    ) -> (crate::files_follow::DockFacts<'static>, Option<String>) {
+        let host = self.active_host(cx).map(|a| a.0);
+        let dock = host.as_ref().and_then(|h| self.dock_at(h));
+        let view = dock.and_then(|i| match &self.docks[i].state.view {
+            Pane::Ssh(v) => v.read(cx).files_view(),
+            _ => None,
+        });
+        let (connected, editing, dialog, cwd) = match &view {
+            Some(f) => {
+                let v = f.read(cx);
+                (
+                    v.is_connected(),
+                    v.is_editing_path(),
+                    !v.open_dialog_entities().is_empty(),
+                    v.cwd_str().map(str::to_string),
+                )
+            }
+            None => (false, false, false, None),
+        };
+        (
+            crate::files_follow::DockFacts {
+                has_dock: dock.is_some(),
+                has_view: view.is_some(),
+                connected,
+                shown: self.dock_shown_sides().1,
+                dialog_open: dialog,
+                editing_path: editing,
+                cwd: None,
+            },
+            cwd,
+        )
+    }
+
+    /// Move the docked remote browser to the terminal's folder when "Follow terminal folder" is on
+    /// and `files_follow::decide` says so. Cheap and idempotent: it acts only on a change of the
+    /// active pane or of its reported folder (called from `sync_focus` and when a dock connects).
+    pub(super) fn follow_terminal_check(&mut self, cx: &mut Context<Self>) {
+        use crate::files_follow::Follow;
+        if !self.follow_terminal {
+            self.follow_last = None;
+            return;
+        }
+        let Some(now) = self.terminal_look(cx) else {
+            self.follow_last = None;
+            return;
+        };
+        let (mut facts, cwd) = self.follow_browser_facts(cx);
+        facts.cwd = cwd.as_deref();
+        let browser = crate::files_follow::browser_state(facts);
+        match crate::files_follow::decide(self.follow_last.as_ref(), &now, browser) {
+            Follow::Wait => {}
+            Follow::Idle => self.follow_last = Some(now),
+            Follow::Go(path) => {
+                self.follow_last = Some(now);
+                if let Some((_, f)) = self.shown_remote(cx) {
+                    f.update(cx, |v, cx| {
+                        v.go(
+                            nekoterm_core::ssh::sftp::RemotePath::new(path.into_bytes()),
+                            cx,
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    /// The "Follow terminal folder" switch (menu and palette). Turning it on goes to the
+    /// terminal's folder at once.
+    pub(super) fn toggle_follow_terminal(&mut self, cx: &mut Context<Self>) {
+        self.follow_terminal = !self.follow_terminal;
+        self.follow_last = None;
+        let on = self.follow_terminal;
+        self.follow_pending_writes = self.follow_pending_writes.saturating_add(1);
+        app::with_store(
+            cx,
+            move |s| {
+                let _ = s.store().update_settings(|st| {
+                    st.extra
+                        .insert(left_panel::keys::FOLLOW.to_string(), on.into());
+                });
+            },
+            |root: &mut Root, _, cx| {
+                root.follow_pending_writes = root.follow_pending_writes.saturating_sub(1);
+                root.follow_written_gen = Some(crate::window_hub::current_read_gen(cx));
+                cx.notify();
+            },
+        );
+        self.follow_terminal_check(cx);
+        cx.notify();
+    }
+
+    /// "Go to terminal folder": once, whether or not the switch is on.
+    pub(super) fn go_terminal_folder(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .terminal_look(cx)
+            .and_then(|l| crate::files_follow::one_shot(&l));
+        let Some(path) = target else {
+            self.toast(
+                ToastLevel::Info,
+                crate::files_follow::NOT_REPORTED.into(),
+                cx,
+            );
+            return;
+        };
+        match self.shown_remote(cx) {
+            Some((_, f)) if f.read(cx).is_connected() => {
+                f.update(cx, |v, cx| {
+                    v.go(
+                        nekoterm_core::ssh::sftp::RemotePath::new(path.into_bytes()),
+                        cx,
+                    )
+                });
+            }
+            _ => self.toast(
+                ToastLevel::Info,
+                "The file browser for this server is not open and connected.".into(),
+                cx,
+            ),
+        }
+    }
+
     /// Browse = Both: side by side or stacked (the "..." menu and the palette). In a panel too
     /// narrow for two lists the choice is kept and the user is told why it does not show yet.
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1812,6 +2021,32 @@ impl Root {
                 "Pin this folder"
             };
             items.push(MenuItem::new("bar-pin", pin_label).enabled(s.pin));
+            let reported = self
+                .terminal_look(cx)
+                .and_then(|l| crate::files_follow::one_shot(&l))
+                .is_some();
+            items.push(
+                MenuItem::new(
+                    "bar-follow",
+                    if self.follow_terminal {
+                        "\u{2713} Follow terminal folder"
+                    } else {
+                        "Follow terminal folder"
+                    },
+                )
+                .separator(),
+            );
+            items.push(
+                MenuItem::new(
+                    "bar-goto-terminal",
+                    if reported {
+                        "Go to terminal folder"
+                    } else {
+                        "Go to terminal folder (the shell does not report it)"
+                    },
+                )
+                .enabled(reported && s.refresh),
+            );
             if !s.pin_private
                 && let Some((_, f)) = self.shown_remote(cx)
             {
@@ -1935,6 +2170,8 @@ impl Root {
             "bar-filter" => BarAction::Filter,
             "bar-path" => BarAction::EditPath,
             "bar-arrange" => return self.toggle_arrangement(window, cx),
+            "bar-follow" => return self.toggle_follow_terminal(cx),
+            "bar-goto-terminal" => return self.go_terminal_folder(cx),
             "bar-close" => {
                 if let Some((i, _)) = self.shown_remote(cx) {
                     let host = self.docks[i].host.clone();
@@ -2018,7 +2255,7 @@ impl Root {
             id, axis, drag_id, &p, None, on_drag, on_end, on_nudge,
         )
         .debug_selector(move || format!("{id}-grip"))
-        .bg(hsla(p.panel))
+        .bg(p.chrome_inner(p.panel))
         .flex()
         .items_center()
         .justify_center();

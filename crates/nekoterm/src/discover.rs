@@ -91,6 +91,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ToggleTransfers
         | Action::PortForwards
         | Action::FilesArrangement
+        | Action::FilesFollowTerminal
+        | Action::FilesGoTerminalFolder
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
         | Action::SerialSendBreak
