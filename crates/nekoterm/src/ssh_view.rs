@@ -2745,6 +2745,11 @@ impl SshView {
         self.term.as_ref()?.read(cx).reported_cwd()
     }
 
+    /// The reported folder with the host the report named (untrusted).
+    pub fn terminal_reported_dir(&self, cx: &App) -> Option<(Option<String>, String)> {
+        self.term.as_ref()?.read(cx).reported_dir()
+    }
+
     /// Queue confirmed terminal-drop file upload(s) on this Files-mode view. Starts immediately if
     /// SFTP is already attached, or queues until `attach_files` runs.
     ///
