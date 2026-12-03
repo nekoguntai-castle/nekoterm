@@ -255,6 +255,32 @@ impl RememberOutcome {
     }
 }
 
+/// What the manual-sync completion handler does once the background apply has returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct CompletionEffects {
+    /// Tell the hub the write was ours (remote stamp, revision) so auto-sync does not see it as external.
+    pub notify_hub: bool,
+    /// Reload bookmarks, layouts and themes (sidebar).
+    pub refresh: bool,
+    /// Show the "synced" toast.
+    pub toast: bool,
+    /// Move the dialog to Done/Failed and update its remember state; needs the dialog to still be
+    /// the one that started the apply (the vault lock resets it).
+    pub update_dialog: bool,
+}
+
+/// `applied` is true when `apply_sync` returned Ok, `dialog_current` is false when the dialog's
+/// generation moved on while the apply ran (the vault was locked). What was written stays written,
+/// so the bookkeeping for it does not depend on the dialog; only the dialog update does.
+pub(crate) fn completion_effects(applied: bool, dialog_current: bool) -> CompletionEffects {
+    CompletionEffects {
+        notify_hub: applied,
+        refresh: applied,
+        toast: applied,
+        update_dialog: dialog_current,
+    }
+}
+
 /// Saves or removes the remembered sync passphrase according to the checkbox and says what happened.
 /// `store` is `None` when the secret store could not be opened, `key` is `None` when the profile id
 /// could not be read, `token_current` is false when the vault was locked since the apply began (the
@@ -970,33 +996,49 @@ impl SyncDialog {
                 .await;
             let _ = cx.update(crate::window_hub::on_manual_sync_finished);
             let _ = this.update(cx, |this, cx| {
-                if this.op_gen != op_gen {
-                    return;
-                }
+                let fx = completion_effects(res.is_ok(), this.op_gen == op_gen);
                 match res {
                     Ok((outcome, stamp, remembered)) => {
-                        this.clear_passphrases(cx);
-                        crate::window_hub::on_manual_sync_completed(
-                            &applied_path,
-                            outcome.revision,
-                            stamp,
-                            cx,
-                        );
-                        cx.emit(AppRequest::BookmarksChanged);
-                        cx.emit(AppRequest::LayoutsChanged);
-                        cx.emit(AppRequest::ThemesChanged);
-                        cx.emit(AppRequest::Toast(
-                            ToastLevel::Success,
-                            sync_toast_text(&outcome),
-                        ));
-                        match remembered {
-                            RememberOutcome::Saved => this.remembered_before = true,
-                            RememberOutcome::Forgotten => this.remembered_before = false,
-                            _ => {}
+                        // The write happened: record it and refresh whatever the dialog state is.
+                        if fx.notify_hub {
+                            crate::window_hub::on_manual_sync_completed(
+                                &applied_path,
+                                outcome.revision,
+                                stamp,
+                                cx,
+                            );
                         }
-                        this.stage = SyncStage::Done(outcome, remembered);
+                        if fx.refresh {
+                            cx.emit(AppRequest::BookmarksChanged);
+                            cx.emit(AppRequest::LayoutsChanged);
+                            cx.emit(AppRequest::ThemesChanged);
+                        }
+                        if fx.toast {
+                            let mut text = sync_toast_text(&outcome);
+                            // A lock during the apply reset the dialog, so the Done step will not
+                            // show the passphrase note; say it here.
+                            if !fx.update_dialog
+                                && let Some(note) = remembered.notice()
+                            {
+                                text.push(' ');
+                                text.push_str(&note);
+                            }
+                            cx.emit(AppRequest::Toast(ToastLevel::Success, text));
+                        }
+                        if fx.update_dialog {
+                            this.clear_passphrases(cx);
+                            match remembered {
+                                RememberOutcome::Saved => this.remembered_before = true,
+                                RememberOutcome::Forgotten => this.remembered_before = false,
+                                _ => {}
+                            }
+                            this.stage = SyncStage::Done(outcome, remembered);
+                        }
                     }
                     Err(e) => {
+                        if !fx.update_dialog {
+                            return;
+                        }
                         let (msg, locked, remote_changed) = describe_sync_error(&e);
                         if !remote_changed {
                             this.clear_passphrases(cx);
@@ -1835,6 +1877,36 @@ mod tests {
         );
         // Existing files don't use confirm field.
         assert!(validate_passphrase_inputs("/tmp/a.nekosync", false, "pw", "").is_ok());
+    }
+
+    #[test]
+    fn a_lock_during_the_apply_still_runs_the_bookkeeping_for_what_was_written() {
+        let e = completion_effects(true, false);
+        assert!(e.notify_hub, "hub must record our own write: {e:?}");
+        assert!(e.refresh, "sidebar must reload: {e:?}");
+        assert!(e.toast, "the sync must be announced: {e:?}");
+        assert!(
+            !e.update_dialog,
+            "the reset dialog must stay as it is: {e:?}"
+        );
+    }
+
+    #[test]
+    fn a_normal_completion_runs_everything_and_a_failure_only_updates_the_dialog() {
+        let ok = completion_effects(true, true);
+        assert!(ok.notify_hub && ok.refresh && ok.toast && ok.update_dialog);
+        let failed = completion_effects(false, true);
+        assert_eq!(
+            failed,
+            CompletionEffects {
+                update_dialog: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            completion_effects(false, false),
+            CompletionEffects::default()
+        );
     }
 
     #[test]
