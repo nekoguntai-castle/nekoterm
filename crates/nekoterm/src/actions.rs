@@ -295,7 +295,7 @@ pub enum Action {
     InbandSendFile,
     /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
     InbandReceiveFile,
-    /// Open or close the unified Transfers view (SFTP + in-band transfer ledger).
+    /// Show or hide the Transfers view of the left panel (SFTP + in-band transfers and the ledger).
     ToggleTransfers,
 }
 

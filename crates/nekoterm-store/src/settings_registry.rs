@@ -1767,7 +1767,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
         None,
         "Left panel views",
-        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, quick_commands, comma separated); the older Left panel view wins when it disagrees",
+        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, transfers, quick_commands, comma separated); the older Left panel view wins when it disagrees",
     ),
     row(
         "ui.left_split",

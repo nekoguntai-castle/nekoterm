@@ -828,6 +828,17 @@ impl PendingLedgerResumes {
         true
     }
 
+    /// Every ledger id waiting to be resumed in this window.
+    fn ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.in_flight.iter().cloned().collect();
+        out.extend(
+            self.by_host
+                .values()
+                .flat_map(|v| v.iter().map(|p| p.entry.id.clone())),
+        );
+        out
+    }
+
     fn clear_in_flight(&mut self, entry_id: &str) {
         self.in_flight.remove(entry_id);
     }
@@ -1129,6 +1140,11 @@ pub struct Root {
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
     /// The unified Transfers dialog while open, for live refresh notifications.
     transfers_dialog: Option<gpui::WeakEntity<crate::transfers_view::TransfersDialog>>,
+    /// The Transfers view of the left panel while the panel shows it (made on first show,
+    /// dropped when it is not shown any more so its refresh ticker stops).
+    transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
+    /// The half holding the Transfers view was folded to a bar at the last draw.
+    transfers_folded: bool,
     /// Persisted SFTP ledger rows waiting for a host's docked Files view to attach after Resume.
     pending_ledger_resumes: PendingLedgerResumes,
     /// True once this window has started closing (non-last window close or app-wide quit).
@@ -1658,6 +1674,8 @@ impl Root {
             update: update.clone(),
             update_dialog: None,
             transfers_dialog: None,
+            transfers_panel: None,
+            transfers_folded: false,
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
             shell_hint_task: None,
@@ -6189,6 +6207,9 @@ impl Root {
         if closing_dragged {
             self.cancel_pane_drag(window, cx);
         }
+        // The pane's transfers go with it: the Transfers views and the rail badge read again once
+        // this is done (the refresh is deferred).
+        self.notify_transfers_changed(cx);
         let old_active = self.ws.active;
         let was_active = self.ws.is_active(id);
         let Some((state, fate)) = self.ws.close_pane(id) else {
@@ -7829,7 +7850,7 @@ impl Root {
             Action::InbandReceiveFile => {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
             }
-            Action::ToggleTransfers => self.toggle_transfers_dialog(window, cx),
+            Action::ToggleTransfers => self.toggle_transfers_view(window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),
@@ -8429,6 +8450,14 @@ impl Root {
         self.transfers_dialog = Some(dialog);
     }
 
+    /// Open the Transfers window (the panel view's "Open in window"); one already open stays.
+    pub(crate) fn open_transfers_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modals.iter().any(|m| m.role == ModalRole::Transfers) {
+            return;
+        }
+        self.open_dialog(DialogKind::Transfers, window, cx);
+    }
+
     fn toggle_transfers_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self
             .modals
@@ -8462,9 +8491,11 @@ impl Root {
                 }
             });
         }
-        if crate::status_bar::enabled(&self.settings) || self.widgets_panel_visible {
-            cx.notify();
+        if let Some(panel) = self.transfers_panel.clone() {
+            cx.defer(move |cx| panel.update(cx, |p, cx| p.refresh_live(cx)));
         }
+        // The status bar, the Widgets panel and the rail's badge show the running count.
+        cx.notify();
     }
 
     pub(super) fn notify_transfers_changed(&mut self, cx: &mut Context<Self>) {
@@ -8541,7 +8572,20 @@ impl Root {
         rows
     }
 
+    /// Ledger ids this window is waiting to resume.
+    pub(crate) fn pending_resume_ids(&self) -> Vec<String> {
+        self.pending_ledger_resumes.ids()
+    }
+
+    /// Clear the finished transfers of every window's browsers (the Transfers views clear the
+    /// ledger, which is shared; a finished row of another window's browser is cleared there).
     pub(crate) fn clear_clean_finished_live_transfers(&mut self, cx: &mut Context<Self>) {
+        self.clear_finished_here(cx);
+        let win = self.window_id;
+        cx.defer(move |cx| crate::window_hub::clear_finished_in_other_windows(win, cx));
+    }
+
+    pub(crate) fn clear_finished_here(&mut self, cx: &mut Context<Self>) {
         let mut views = Vec::new();
         for (id, _) in self.ws.panes() {
             if let Some(f) = self.files_of_id(id, cx) {
@@ -8636,7 +8680,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let safe_name = crate::ui::display::display_text(&entry.name, 80);
-        if self.pending_ledger_resumes.contains_entry_id(&entry.id) {
+        // Another window may already be waiting to resume this one (the queues are per window).
+        let elsewhere = crate::window_hub::pending_resume_ids_in_other_windows(self.window_id, cx)
+            .contains(&entry.id);
+        if elsewhere || self.pending_ledger_resumes.contains_entry_id(&entry.id) {
             self.toast(
                 ToastLevel::Info,
                 format!("Already waiting to resume \"{safe_name}\"."),
@@ -10217,6 +10264,9 @@ impl Root {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
         }
+        // A collapsed panel draws nothing, so left_column() does not run: the Transfers view's
+        // refresh stops here.
+        self.sync_transfers_panel(cx);
         cx.notify();
     }
 
@@ -13912,6 +13962,13 @@ mod tests {
         pending.clear_all_bookmarks();
         assert!(!pending.contains_entry_id("sftp:4"));
         assert!(pending.contains_entry_id("sftp:5"));
+        // The ids the other windows see (queued and looking up) are the same ones.
+        assert!(pending.mark_in_flight("sftp:looking"));
+        let ids = pending.ids();
+        assert!(ids.contains(&"sftp:5".to_string()) && ids.contains(&"sftp:looking".to_string()));
+        assert!(!ids.contains(&"sftp:4".to_string()));
+        pending.clear_in_flight("sftp:looking");
+        assert!(!pending.ids().contains(&"sftp:looking".to_string()));
 
         // Cross-restart bookmark resume opens a standalone NewTab (never Dock, which would be
         // rejected by `install_dock` when no SSH terminal tab exists for that bookmark).
