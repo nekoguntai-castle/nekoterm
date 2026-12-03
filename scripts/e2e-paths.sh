@@ -4,7 +4,7 @@
 #
 #   scripts/e2e-paths.sh [output-dir]      (default: target/e2e-paths)
 #
-#   1. every Settings section (General, Terminal, Themes, Keybindings, Secrets)
+#   1. every Settings section (Appearance, Background, Terminal, Shell, Window, Connections, Keybindings, Logging, Security, Updates and sync, AI assistant)
 #   2. keybinding capture: a free chord, a conflict (Replace / Keep old), a chord terminal programs
 #      use (warning, Bind anyway), refusal to unbind Settings or the command palette
 #   3. quick connect: history suggestions, "Save as bookmark" prefilled editor, Private (nothing in the history, no bookmark)
@@ -81,16 +81,21 @@ stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/nu
 # --- 1. every Settings section (the search field and its row add 40 px above the section list and pane, so every click position inside Settings is 40 px lower than before)
 start_app
 key ctrl+comma 1.2
-shot 01-settings-general
-click 159 187; shot 02-settings-terminal
-click 161 222; shot 03-settings-logging
-click 161 257; shot 03b-settings-themes
-click 173 292; shot 04-settings-keybindings
-click 159 327; shot 05-settings-secrets
+shot 01-settings-appearance
+click 159 184; shot 02-settings-background
+click 159 217; shot 02b-settings-terminal
+click 159 250; shot 02c-settings-shell
+click 159 283; shot 02d-settings-window
+click 159 316; shot 02e-settings-connections
+click 173 349; shot 04-settings-keybindings
+click 161 448; shot 03-settings-logging
+click 159 481; shot 05-settings-secrets
+click 159 514; shot 05b-settings-updates
+click 159 547; shot 05c-settings-ai
 key Escape 0.8
 
 # --- 2. keybinding capture
-key ctrl+comma 1.0; click 173 292
+key ctrl+comma 1.0; click 173 349
 click 756 288 0.4; shot 06-capturing
 key ctrl+shift+w 0.6; shot 07-conflict
 click 577 223; shot 08-kept-old-binding
@@ -277,7 +282,7 @@ NEKOTERM_DATA_DIR="$OUT/notadir/sub" start_app
 shot 39-store-could-not-open
 click 352 434 1.5
 shot 40-temporary-profile-banner
-key ctrl+comma 1.0; click 159 327; shot 41-temporary-secrets-settings
+key ctrl+comma 1.0; click 159 481; shot 41-temporary-secrets-settings
 click 614 189 0.8; shot 42-backend-cannot-change
 key Escape 0.8
 stop_app

@@ -125,7 +125,7 @@ check "the import stored the shortcut as it was written" '[ "$(dbq "SELECT count
 start_app
 shot 03-start-after-import-toast
 key ctrl+comma 1.5
-click 159 292 1.0
+click 159 349 1.0
 shot 04-settings-keybindings
 # Remove the refused Ctrl+D entry for good; the other entries stay as stored.
 click 828 182 1.2
@@ -266,7 +266,7 @@ shot 19-start-with-unusable-essentials
 key ctrl+comma 1.5
 shot 20-ctrl-comma-still-opens-settings
 check "Ctrl+, still opens Settings (the app is alive and the dialog is up)" alive
-click 159 292 1.0
+click 159 349 1.0
 shot 21-keybindings-problem-rows
 key Escape 1.0
 key ctrl+shift+v 1.0
