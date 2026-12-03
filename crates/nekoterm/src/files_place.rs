@@ -13,12 +13,18 @@
 //!   no selection or filter ("Follow terminal folder" then moves it as before).
 //! * Focus inside the dock does not change the active pane, and a Files pane in a tab is not a
 //!   terminal: neither changes the owner.
-//! * The switch waits while the browser is not ready: not connected, not shown, a dialog of it
-//!   open, or a path being typed in it (the typed text belongs to the terminal it was started for;
-//!   Enter or Esc ends it, and so does a click elsewhere, as before). The owner stays until then.
+//! * The switch waits only while the browser is not connected or a dialog of it is open
+//!   (`browser_ready`); the owner stays until then, the check runs again when a dialog of it
+//!   closes and when it connects, and "Follow terminal folder" does not look meanwhile
+//!   (`follow_may_look`). A path being typed is ended by the switch (its text dropped, as a click
+//!   elsewhere drops it); a hidden browser switches too. The filter text is part of the place:
+//!   it is saved, and the box is emptied for the next terminal even with the keyboard in it.
+//! * A restored folder that can no longer be listed falls back to its parent, up to the root, then
+//!   the home folder once (`restore_fallback`), with the reason shown.
 //! * Records of panes that are gone are dropped when a pane or tab closes. Nothing is saved to
 //!   disk.
 
+use nekoterm_core::ssh::sftp::RemotePath;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -53,6 +59,51 @@ pub fn on_active<P: Copy + Eq>(
     Switch::Change {
         save_into: owner.filter(|_| owner_alive),
         restore: has_record,
+    }
+}
+
+/// What the switch looks at in the host's docked browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserFacts {
+    pub connected: bool,
+    /// One of its dialogs (permissions, compare, conflicts) is open.
+    pub dialog_open: bool,
+    /// The user is typing a path in it. Does not hold the switch: the edit ends only once focus
+    /// has left the field, after the check ran, and nothing would run it again. The switch ends
+    /// the edit (the typed text is dropped, as a click elsewhere drops it).
+    pub editing_path: bool,
+    /// The panel shows it. Does not hold the switch either (showing the view does not always run
+    /// the check; switching a hidden browser's place only lists a folder).
+    pub shown: bool,
+}
+
+/// Can the browser change places now? Not while it is not connected or a dialog of it is open
+/// (the root runs the check again when one of its dialogs closes and when it connects).
+pub fn browser_ready(f: BrowserFacts) -> bool {
+    f.connected && !f.dialog_open
+}
+
+/// May "Follow terminal folder" look at the active terminal now? Not while the switch to it
+/// waits: the browser still shows another terminal's place, and a look noted now would count as
+/// that terminal's first visit.
+pub fn follow_may_look<P>(s: &Switch<P>) -> bool {
+    !matches!(s, Switch::Wait)
+}
+
+/// Where to go when a restored folder could not be listed (it was removed, or is no longer
+/// readable): its parent, and from the root the home folder once (`home_tried`). None: give up
+/// (the folder shown stays, with the error).
+pub fn restore_fallback(
+    failed: &RemotePath,
+    home: Option<&RemotePath>,
+    home_tried: bool,
+) -> Option<RemotePath> {
+    if let Some(p) = failed.parent().filter(|p| p != failed) {
+        return Some(p);
+    }
+    match home {
+        Some(h) if !home_tried && h != failed => Some(h.clone()),
+        _ => None,
     }
 }
 
@@ -146,6 +197,87 @@ mod tests {
                 restore: false
             }
         );
+    }
+
+    fn facts() -> BrowserFacts {
+        BrowserFacts {
+            connected: true,
+            dialog_open: false,
+            editing_path: false,
+            shown: true,
+        }
+    }
+
+    #[test]
+    fn typing_a_path_or_a_hidden_view_does_not_hold_the_switch() {
+        // Review finding: the path edit ends only after focus has moved, and nothing ran the
+        // check again, so a switch made while typing waited until some later focus change.
+        assert!(browser_ready(BrowserFacts {
+            editing_path: true,
+            ..facts()
+        }));
+        // Showing the view again does not always run the check either: switch while hidden.
+        assert!(browser_ready(BrowserFacts {
+            shown: false,
+            ..facts()
+        }));
+        assert!(browser_ready(facts()));
+    }
+
+    #[test]
+    fn not_connected_or_a_dialog_holds_the_switch() {
+        assert!(!browser_ready(BrowserFacts {
+            connected: false,
+            ..facts()
+        }));
+        assert!(!browser_ready(BrowserFacts {
+            dialog_open: true,
+            ..facts()
+        }));
+    }
+
+    #[test]
+    fn following_does_not_look_while_the_switch_waits() {
+        // Review finding: a look noted while the browser still showed the old terminal's place
+        // made the new terminal's first visit never follow.
+        assert!(!follow_may_look(&Switch::<u32>::Wait));
+        assert!(follow_may_look(&Switch::<u32>::Same));
+        assert!(follow_may_look(&Switch::Change {
+            save_into: Some(1u32),
+            restore: true
+        }));
+    }
+
+    #[test]
+    fn a_failed_restore_falls_back_to_the_parent_then_home_once() {
+        let rp = |s: &str| RemotePath::from(s);
+        let home = rp("/home/u");
+        assert_eq!(
+            restore_fallback(&rp("/srv/gone/deeper"), Some(&home), false),
+            Some(rp("/srv/gone"))
+        );
+        assert_eq!(
+            restore_fallback(&rp("/srv"), Some(&home), false),
+            Some(rp("/"))
+        );
+        // The root failed: home, once.
+        assert_eq!(
+            restore_fallback(&rp("/"), Some(&home), false),
+            Some(home.clone())
+        );
+        assert_eq!(restore_fallback(&rp("/"), Some(&home), true), None);
+        assert_eq!(restore_fallback(&rp("/"), None, false), None);
+        // Home itself is not tried again as its own fallback.
+        assert_eq!(restore_fallback(&rp("/"), Some(&rp("/")), false), None);
+        // The whole chain ends: from a deep path every step goes up, then home, then stops.
+        let (mut p, mut tried, mut steps) = (rp("/a/b/c"), false, 0);
+        while let Some(next) = restore_fallback(&p, Some(&home), tried) {
+            tried |= next == home;
+            p = next;
+            steps += 1;
+            assert!(steps < 20, "the fallback chain must end");
+        }
+        assert!(tried);
     }
 
     #[test]
