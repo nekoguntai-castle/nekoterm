@@ -8,7 +8,7 @@ A local shell that sends no prompt marks gets a one-time hint (a toast with **Se
 
 * **Working directory per pane.** **Terminal output never chooses a directory NekoTerm acts on.** What a program prints (OSC 7
   `file://host/path`, OSC 9;9 a plain path) is only ever *shown*; where a new tab or split starts comes only from the operating system.
-  * *Where a new tab or split starts* (Settings, Terminal, "New tab and split open in the pane's working directory"; on by default;
+  * *Where a new tab or split starts* (Settings, Shell, "New tab and split open in the pane's working directory"; on by default;
     the stored key is `ui.shell_new_in_cwd`): the directory of the pane's foreground program (the shell at its prompt, or the
     program it started), read from the OS: the terminal's foreground process group (`/proc`) on Linux; on Windows the newest live
     program the shell started on the same console, with its current directory read from its PEB (details and limits in

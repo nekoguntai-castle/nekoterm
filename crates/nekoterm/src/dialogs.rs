@@ -243,12 +243,12 @@ mod tests {
     #[test]
     fn store_backed_dialogs_require_ready_services() {
         assert!(!can_open(
-            &DialogKind::Settings(SettingsSection::General),
+            &DialogKind::Settings(SettingsSection::Appearance),
             false,
             false
         ));
         assert!(can_open(
-            &DialogKind::Settings(SettingsSection::General),
+            &DialogKind::Settings(SettingsSection::Appearance),
             true,
             false
         ));

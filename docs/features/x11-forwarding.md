@@ -27,7 +27,7 @@ On Unix, without a local display (`DISPLAY` unset) nothing is forwarded, the ses
 
 **Trusted** asks before its first use for each host key (a danger dialog that starts on
 Cancel: cancel the connection / use restricted this time / allow trusted for this host); an allowed host key is remembered on this machine
-and listed in Settings, Secrets ("Trusted X11 hosts"), where it can be revoked; another host key asks again.
+and listed in Settings, Security ("Trusted X11 hosts"), where it can be revoked; another host key asks again.
 
 Order when several things wait: unlock,
 then the "bookmark changed" question (both before any connection exists), then the connection's own host key question, then the trusted question

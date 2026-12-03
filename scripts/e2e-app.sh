@@ -147,23 +147,24 @@ shot 19-font-bigger
 key ctrl+0 0.9
 shot 20-font-reset
 
-# --- settings: Themes section through the command palette, live preview on the open terminal
+# --- settings: the theme list (Appearance page) through the command palette, live preview on the open terminal
+# (the Import row sits at the bottom edge of the page; its top half is in view and takes the clicks)
 # Light of a pixel (0 to 255) in a screenshot.
 lum() { python3 -W ignore -c "from PIL import Image; p=Image.open('$1').convert('RGB').getpixel(($2, $3)); print(int(0.2126*p[0]+0.7152*p[1]+0.0722*p[2]))"; }
 key ctrl+shift+p 0.8; $XI type "themes"; sleep 0.4; key Return 1.2
 shot 21-settings-themes
 # Clicking "NekoTerm Light" only previews it: the terminal behind the dialog turns light (right of the dialog, dimmed by the
 # backdrop), the dialog and the window chrome around it stay dark until Apply.
-$XI click $((WX+320)) $((WY+180)); sleep 1.2
+$XI click $((WX+320)) $((WY+224)); sleep 1.2
 shot 22-light-theme-previewed
 check "a clicked theme is previewed on the terminal (light, even dimmed by the backdrop)" '[ "$(lum "$OUT/22-light-theme-previewed.png" 940 300)" -gt 90 ]'
 check "...but the dialog and the sidebar keep the saved dark theme until Apply" '[ "$(lum "$OUT/22-light-theme-previewed.png" 200 500)" -lt 80 ] && [ "$(lum "$OUT/22-light-theme-previewed.png" 50 300)" -lt 80 ]'
-$XI click $((WX+536)) $((WY+365)); sleep 1.2
+$XI click $((WX+536)) $((WY+400)); sleep 1.2
 shot 23-light-theme-applied
 check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
-$XI click $((WX+600)) $((WY+501)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
-$XI click $((WX+830)) $((WY+502)); sleep 1.8
+$XI click $((WX+600)) $((WY+529)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
+$XI click $((WX+830)) $((WY+529)); sleep 1.8
 shot 24-itermcolors-imported
 key Escape 0.8
 shot 25-settings-closed-light-theme

@@ -191,12 +191,17 @@ pub fn section_label(s: SettingsSection) -> &'static str {
 
 pub fn section_of(p: Page) -> SettingsSection {
     match p {
-        Page::General => SettingsSection::General,
+        Page::Appearance => SettingsSection::Appearance,
+        Page::Background => SettingsSection::Background,
         Page::Terminal => SettingsSection::Terminal,
-        Page::Logging => SettingsSection::Logging,
-        Page::Themes => SettingsSection::Themes,
+        Page::Shell => SettingsSection::Shell,
+        Page::Window => SettingsSection::Window,
+        Page::Connections => SettingsSection::Connections,
         Page::Keybindings => SettingsSection::Keybindings,
+        Page::Logging => SettingsSection::Logging,
         Page::Secrets => SettingsSection::Secrets,
+        Page::Updates => SettingsSection::Updates,
+        Page::Ai => SettingsSection::Ai,
     }
 }
 
@@ -1017,17 +1022,17 @@ mod tests {
         let hit = Hit::Setting(registry::find("copy_on_select").expect("a Terminal setting"));
         assert_eq!(hit.section(), Some(SettingsSection::Terminal));
         assert_eq!(
-            nav_marked(true, hit.section(), SettingsSection::General),
+            nav_marked(true, hit.section(), SettingsSection::Window),
             Some(SettingsSection::Terminal)
         );
         assert_eq!(
-            nav_marked(true, None, SettingsSection::General),
+            nav_marked(true, None, SettingsSection::Window),
             None,
             "no results"
         );
         assert_eq!(
-            nav_marked(false, hit.section(), SettingsSection::General),
-            Some(SettingsSection::General)
+            nav_marked(false, hit.section(), SettingsSection::Window),
+            Some(SettingsSection::Window)
         );
     }
 

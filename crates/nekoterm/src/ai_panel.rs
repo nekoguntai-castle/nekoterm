@@ -821,7 +821,7 @@ impl Render for AiPanel {
                         true,
                         &p,
                         cx.listener(|_t, _e, _w, cx| {
-                            cx.emit(AiPanelEvent::OpenSettings(SettingsSection::General))
+                            cx.emit(AiPanelEvent::OpenSettings(SettingsSection::Ai))
                         }),
                     )),
             );

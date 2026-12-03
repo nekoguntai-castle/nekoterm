@@ -291,7 +291,7 @@ mod tests {
         use crate::x11::{Answer, AskRequest};
 
         assert!(backdrop_dismisses(&DialogKind::Settings(
-            SettingsSection::General
+            SettingsSection::Appearance
         )));
         assert!(backdrop_dismisses(&DialogKind::SettingsQuickNew));
         assert!(backdrop_dismisses(&DialogKind::About));

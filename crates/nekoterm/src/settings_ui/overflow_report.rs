@@ -20,7 +20,7 @@ impl Render for Host {
 }
 
 const HEADINGS: &[&str] = &[
-    "General",
+    "Theme",
     "Connections",
     "Startup",
     "Updates",

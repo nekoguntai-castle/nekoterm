@@ -250,7 +250,7 @@ fresh m NEKOTERM_SEED_LOG_MODE=text
 chmod 755 "$LOGS"
 start_app
 key ctrl+comma 1.0
-$XI click $((WX+160)) $((WY+222)); sleep 1.5
+$XI click $((WX+160)) $((WY+469)); sleep 1.5
 shot m01-settings-readable-folder
 check "M: the folder keeps its mode while Settings looks at it" '[ "$(stat -c %a "$LOGS")" = 755 ]'
 key Escape 0.5
@@ -268,7 +268,7 @@ stop_app
 fresh g NEKOTERM_SEED_LOG_MODE=off
 start_app
 key ctrl+comma 1.0
-$XI click $((WX+160)) $((WY+222)); sleep 0.8
+$XI click $((WX+160)) $((WY+469)); sleep 0.8
 shot g06-settings-logging-section
 $XI click $((WX+560)) $((WY+222)); sleep 0.5   # the "Session logs" title row: blank, only gives the pane the keyboard
 $XI wheel down 6; sleep 0.5

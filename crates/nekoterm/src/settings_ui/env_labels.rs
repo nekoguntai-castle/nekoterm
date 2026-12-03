@@ -1,4 +1,4 @@
-//! "Environment labels" on the General page: the three built-in labels (only whether each shows
+//! "Environment labels" on the Connections page: the three built-in labels (only whether each shows
 //! its badge) and the user's own (name, badge text, colour, badge), added and removed here. The
 //! rows are written to `ui.env_labels` as they are typed; a row with a problem is marked and not
 //! saved until it is fixed. What a label looks like on a tab is `tab_mark`; what the setting holds

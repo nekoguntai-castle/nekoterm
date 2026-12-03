@@ -16,12 +16,25 @@ use crate::theme::DEFAULT_DARK_ID;
 /// The settings page a setting shows on today (the sections of the Settings window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    General,
+    /// Theme, font and cursor (and the theme list).
+    Appearance,
+    /// Window opacity and effect, background picture, contrast, dimming.
+    Background,
+    /// How the terminal behaves: scrollback, copy and paste, mouse, bell, notifications.
     Terminal,
-    Logging,
-    Themes,
+    /// Shell integration and the local shell.
+    Shell,
+    /// Tabs, title bar, status bar, toolbar, closing, start-up, language.
+    Window,
+    /// SSH defaults, reconnecting, history.
+    Connections,
     Keybindings,
+    Logging,
     Secrets,
+    /// Updates and settings sync.
+    Updates,
+    /// AI assistant and MCP servers.
+    Ai,
 }
 
 /// Where a value can be set. Only `Global` has a UI today; `Profile` marks the settings a named profile can
@@ -235,12 +248,17 @@ impl Page {
     /// The name the settings window shows for the page.
     pub fn label(self) -> &'static str {
         match self {
-            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Background => "Background",
             Page::Terminal => "Terminal",
-            Page::Logging => "Logging",
-            Page::Themes => "Themes",
+            Page::Shell => "Shell",
+            Page::Window => "Window",
+            Page::Connections => "Connections",
             Page::Keybindings => "Keybindings",
-            Page::Secrets => "Secrets",
+            Page::Logging => "Logging",
+            Page::Secrets => "Security",
+            Page::Updates => "Updates and sync",
+            Page::Ai => "AI assistant",
         }
     }
 }
@@ -861,12 +879,12 @@ impl SettingInfo {
 }
 
 static REGISTRY: &[SettingInfo] = &[
-    // General page
+    // Window, Connections, Updates and sync, AI assistant (once the one General page)
     row(
         "confirm_on_close",
         Kind::Bool,
         DefaultValue::Bool(true),
-        Some(Page::General),
+        Some(Page::Window),
         "Ask before closing tabs, panes or windows with running sessions",
         "",
     )
@@ -876,7 +894,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.locale",
         Kind::Choice(LOCALES),
         DefaultValue::Absent(&DefaultValue::Text("auto")),
-        Some(Page::General),
+        Some(Page::Window),
         "Language",
         "Interface language. Automatic follows your system locale",
     )
@@ -894,7 +912,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.tab_numbers",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::General),
+        Some(Page::Window),
         "Show tab numbers",
         "a small number at the start of each tab (the first eight, and 9 on the last tab once there are nine or more), the one Ctrl+Alt+1 to 9 switch to. Absent means on",
     )
@@ -903,7 +921,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.tab_activity",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::General),
+        Some(Page::Window),
         "Show activity on background tabs",
         "a small dot on a tab that is not on screen when it prints output, a small bell when a program rang the bell; it clears when the tab is shown. Absent means on",
     )
@@ -912,7 +930,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.custom_titlebar",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::General),
+        Some(Page::Window),
         "Custom title bar with tabs",
         "Shows tabs inside the title bar to save vertical space; turn off to use the system title bar. Applies to new windows; restart to take effect. Absent means on",
     )
@@ -929,7 +947,7 @@ static REGISTRY: &[SettingInfo] = &[
         crate::toolbar::SETTING_KEY,
         Kind::Toolbar,
         DefaultValue::Absent(&DefaultValue::Toolbar),
-        Some(Page::General),
+        Some(Page::Window),
         "Toolbar",
         "A bar of quick buttons, dropdown menus and live status widgets below the tab strip",
     )
@@ -947,7 +965,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.startup_restore",
         Kind::Choice(STARTUP_RESTORE_CHOICES),
         DefaultValue::Absent(&DefaultValue::Text("off")),
-        Some(Page::General),
+        Some(Page::Window),
         "Restore on start",
         "Opt-in: Off opens one fresh local shell; Last session restores your tabs and split layouts (remote panes return as Reconnect placeholders); Saved layout opens a chosen layout. Absent means off",
     )
@@ -964,7 +982,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.status_bar",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
-        Some(Page::General),
+        Some(Page::Window),
         "Show bottom status bar",
         "a slim bar along the bottom showing protocol, destination, terminal size, scrollback, recording, broadcast and active SFTP transfers. Absent means off",
     )
@@ -980,7 +998,7 @@ static REGISTRY: &[SettingInfo] = &[
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),
-        Some(Page::General),
+        Some(Page::Updates),
         "Check for updates automatically",
         "Checks the GitHub releases page for a newer version; nothing is downloaded or installed without your click.",
     )
@@ -989,7 +1007,7 @@ static REGISTRY: &[SettingInfo] = &[
         "update_channel",
         Kind::Choice(UPDATE_CHANNELS),
         DefaultValue::Text("follow"),
-        Some(Page::General),
+        Some(Page::Updates),
         "Update channel",
         "Stable offers final releases only. Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build and Stable otherwise. Only a newer version is ever offered.",
     )
@@ -998,7 +1016,7 @@ static REGISTRY: &[SettingInfo] = &[
         "reopen_tabs_after_update",
         Kind::Bool,
         DefaultValue::Bool(true),
-        Some(Page::General),
+        Some(Page::Updates),
         "After an update, reopen my tabs",
         "Only after an update you installed from inside NekoTerm, once: the tabs that were open come back as Reconnect tabs (nothing connects by itself, no password is kept) and a What's new tab opens. Quick connects made as Private are never reopened. This is not a general restore-on-start.",
     )
@@ -1007,7 +1025,7 @@ static REGISTRY: &[SettingInfo] = &[
         "history_enabled",
         Kind::Bool,
         DefaultValue::Bool(true),
-        Some(Page::General),
+        Some(Page::Connections),
         "Remember connections and quick-connect entries",
         "When off, nothing new is recorded as recent and the Recent list is hidden.",
     )
@@ -1020,7 +1038,7 @@ static REGISTRY: &[SettingInfo] = &[
             max: 100_000,
         },
         DefaultValue::Int(100),
-        Some(Page::General),
+        Some(Page::Connections),
         "Connections kept",
         "",
     )
@@ -1033,7 +1051,7 @@ static REGISTRY: &[SettingInfo] = &[
             max: 100_000,
         },
         DefaultValue::Int(50),
-        Some(Page::General),
+        Some(Page::Connections),
         "Quick-connect entries kept",
         "",
     )
@@ -1043,7 +1061,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.sync_path",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
-        Some(Page::General),
+        Some(Page::Updates),
         "Sync file",
         "Path to an encrypted .nekosync file in a synced folder (OneDrive, iCloud Drive, Dropbox, Syncthing, or Git). Stays on this computer",
     )
@@ -1053,7 +1071,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.sync_auto_check",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
-        Some(Page::General),
+        Some(Page::Updates),
         "Check for sync updates automatically",
         "Checks on startup and periodically whether the sync file has a newer revision, and notifies without overwriting local data",
     )
@@ -1062,7 +1080,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.sync_auto_sync",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
-        Some(Page::General),
+        Some(Page::Updates),
         "Automatically sync when files or settings change",
         "Watches the sync folder and pushes local changes automatically. Requires a remembered passphrase and unlocked secrets; pauses and asks to review on any conflict. Stays on this computer",
     )
@@ -1071,7 +1089,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ai_provider",
         Kind::Choice(AI_PROVIDERS),
         DefaultValue::Absent(&DefaultValue::Text("disabled")),
-        Some(Page::General),
+        Some(Page::Ai),
         "AI assistant provider",
         "Disabled by default; choose OpenAI-compatible or Anthropic when ready to use the AI panel. Machine-local",
     )
@@ -1081,7 +1099,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ai_endpoint",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
-        Some(Page::General),
+        Some(Page::Ai),
         "AI endpoint URL",
         "Base URL for the AI provider (https:// for remote hosts, or http://localhost for local models). Machine-local",
     )
@@ -1091,7 +1109,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ai_model",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
-        Some(Page::General),
+        Some(Page::Ai),
         "AI model",
         "Model identifier (e.g. llama3.2, gpt-4o-mini, claude-sonnet-4-5). Machine-local",
     )
@@ -1101,7 +1119,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ai_key_source",
         Kind::Choice(AI_KEY_SOURCES),
         DefaultValue::Absent(&DefaultValue::Text("none")),
-        Some(Page::General),
+        Some(Page::Ai),
         "AI API key source",
         "Where to read the AI API key from (encrypted storage / keychain, or NEKOTERM_AI_API_KEY env var). Machine-local",
     )
@@ -1111,7 +1129,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.mcp_servers",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("[]")),
-        Some(Page::General),
+        Some(Page::Ai),
         "MCP servers",
         "External stdio MCP servers (disabled and unconfirmed by default; machine-local, never exported)",
     )
@@ -1121,7 +1139,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.auto_reconnect",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
-        Some(Page::General),
+        Some(Page::Connections),
         "Automatically reconnect dropped SSH and telnet sessions",
         "When on, an established SSH or telnet session that drops unexpectedly retries with backoff (2s to 30s, up to 5 attempts). Private tabs, authentication failures, host-key rejections, and normal exits never auto-reconnect",
     )
@@ -1139,7 +1157,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ssh_connect_timeout_secs",
         Kind::Int { min: 5, max: 120 },
         DefaultValue::Absent(&DefaultValue::Int(15)),
-        Some(Page::General),
+        Some(Page::Connections),
         "SSH connect timeout (seconds)",
         "Default timeout for TCP connect and SSH handshake (5 to 120 seconds); ssh_config ConnectTimeout takes precedence",
     )
@@ -1148,7 +1166,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.ssh_keepalive_secs",
         Kind::Int { min: 0, max: 300 },
         DefaultValue::Absent(&DefaultValue::Int(30)),
-        Some(Page::General),
+        Some(Page::Connections),
         "SSH keepalive interval (seconds)",
         "Default keepalive interval in seconds (0 to 300; 0 disables keepalive); bookmark settings and ssh_config ServerAliveInterval take precedence",
     )
@@ -1157,18 +1175,18 @@ static REGISTRY: &[SettingInfo] = &[
         "ssh.connection_sharing",
         Kind::Bool,
         DefaultValue::Bool(true),
-        Some(Page::General),
+        Some(Page::Connections),
         "Share SSH connections across panes and Files",
         "Reuses an already-authenticated SSH transport for splits, matching tabs, and SFTP file browsing when all security and proxy settings match. Private tabs never share.",
     )
     .portable()
     .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
-    // Terminal page
+    // Appearance, Background, Terminal, Shell (once the one Terminal page)
     row(
         "font_family",
         Kind::Text,
         DefaultValue::Text("monospace"),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Font family",
         "Installed fonts are listed with monospace ones first",
     )
@@ -1182,7 +1200,7 @@ static REGISTRY: &[SettingInfo] = &[
             max: 200.0,
         },
         DefaultValue::Float(14.0),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Font size",
         "",
     )
@@ -1194,7 +1212,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.font_ligatures",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Font ligatures",
         "Render programming ligatures (such as -> and !=) when the chosen font supports them. Absent means off",
     )
@@ -1204,7 +1222,7 @@ static REGISTRY: &[SettingInfo] = &[
         "theme_id",
         Kind::Text,
         DefaultValue::Text(DEFAULT_DARK_ID),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Theme",
         "A theme you pick is previewed on the active terminal until you press Apply",
     )
@@ -1215,7 +1233,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.window_opacity",
         Kind::Int { min: 30, max: 100 },
         DefaultValue::Absent(&DefaultValue::Int(100)),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Window opacity",
         "100% keeps the window solid. Below 100% the GPU blends the window with what is behind it (more with blur), and the window effect turns on by itself",
     )
@@ -1233,7 +1251,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.window_backdrop",
         Kind::Choice(BACKDROPS),
         DefaultValue::Absent(&DefaultValue::Text("acrylic")),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Window effect",
         "What shows below 100% opacity: Frosted (blur), Tinted (desktop colour) or Clear (no blur). Remembered while the window is solid",
     )
@@ -1252,7 +1270,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.bg_image",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Picture",
         "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB). The path stays on this PC",
     )
@@ -1272,7 +1290,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.bg_image_fit",
         Kind::Choice(IMAGE_FITS),
         DefaultValue::Absent(&DefaultValue::Text("fill")),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Picture fit",
         "Fill covers the area (crops), Fit shows all of it, Center keeps its size, Tile repeats it",
     )
@@ -1282,7 +1300,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.bg_image_position",
         Kind::Choice(IMAGE_POSITIONS),
         DefaultValue::Absent(&DefaultValue::Text("center")),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Picture position",
         "Where the image sits when it does not fill the area",
     )
@@ -1292,7 +1310,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.bg_image_dim",
         Kind::Int { min: 0, max: 90 },
         DefaultValue::Absent(&DefaultValue::Int(60)),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Picture dimming",
         "How much of the terminal background colour is laid over the image so text stays readable",
     )
@@ -1302,7 +1320,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.min_contrast",
         Kind::Choice(MIN_CONTRASTS),
         DefaultValue::Absent(&DefaultValue::Text("auto")),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Minimum contrast",
         "Adjusts text colours that would be hard to read against their background. Automatic uses 4.5 : 1 when an image is set or the window is see-through, and otherwise leaves colours alone",
     )
@@ -1415,7 +1433,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.shell_new_in_cwd",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::Terminal),
+        Some(Page::Shell),
         "New tab and split open in the working directory",
         "a new local tab or split starts in the directory the active local pane is in, as the operating system reports it (Linux today; elsewhere the default directory). Absent means on",
     ),
@@ -1423,7 +1441,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.unfocused_pane_dim",
         Kind::Int { min: 0, max: 50 },
         DefaultValue::Absent(&DefaultValue::Int(0)),
-        Some(Page::Terminal),
+        Some(Page::Background),
         "Unfocused pane dimming",
         "Dim unfocused panes when a tab has two or more panes (0% turns dimming off; capped at 50% so dimmed panes stay readable)",
     )
@@ -1441,7 +1459,7 @@ static REGISTRY: &[SettingInfo] = &[
         "ui.sticky_prompt",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
-        Some(Page::Terminal),
+        Some(Page::Shell),
         "Show sticky prompt header",
         "Pin a compact bar at the top of the terminal showing the running or scrolled command when its prompt scrolls out of view. Absent means on",
     )
@@ -1486,7 +1504,7 @@ static REGISTRY: &[SettingInfo] = &[
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Cursor",
         "",
     )
@@ -1497,7 +1515,7 @@ static REGISTRY: &[SettingInfo] = &[
         "cursor_blink",
         Kind::Bool,
         DefaultValue::Bool(false),
-        Some(Page::Terminal),
+        Some(Page::Appearance),
         "Blinking cursor",
         "",
     )
@@ -1534,7 +1552,7 @@ static REGISTRY: &[SettingInfo] = &[
         "default_shell",
         Kind::Text,
         DefaultValue::Unset,
-        Some(Page::Terminal),
+        Some(Page::Shell),
         "Shell",
         "Leave empty to use the system default. Applies to this computer only",
     )
@@ -1543,7 +1561,7 @@ static REGISTRY: &[SettingInfo] = &[
         "default_shell_args",
         Kind::TextList,
         DefaultValue::EmptyList,
-        Some(Page::Terminal),
+        Some(Page::Shell),
         "Shell arguments",
         "Applies to this computer only",
     )
@@ -1634,7 +1652,7 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["shortcuts", "keys", "hotkeys", "chords", "bindings"]),
-    // Secrets page
+    // Security page
     row(
         "secret_backend",
         Kind::Choice(SECRET_BACKENDS),
@@ -1992,7 +2010,7 @@ mod tests {
     }
 
     #[test]
-    fn osc52_notifications_and_ligatures_are_registered_on_terminal_page() {
+    fn osc52_and_notifications_are_on_the_terminal_page_ligatures_on_appearance() {
         let osc = find("ui.osc52").expect("ui.osc52 registered");
         assert_eq!(osc.page, Some(Page::Terminal));
         assert!(osc.check_value(&json!("off")));
@@ -2007,7 +2025,7 @@ mod tests {
         assert!(!notif.check_value(&json!("never")));
 
         let lig = find("ui.font_ligatures").expect("ui.font_ligatures registered");
-        assert_eq!(lig.page, Some(Page::Terminal));
+        assert_eq!(lig.page, Some(Page::Appearance));
         assert!(lig.scopes.contains(&Scope::Profile));
         assert!(matches!(lig.kind, Kind::Bool));
         assert_eq!(lig.default.effective_json(), json!(false));
@@ -2475,14 +2493,14 @@ mod search_reset_tests {
         let ar = find("ui.auto_reconnect").expect("ui.auto_reconnect");
         assert!(matches!(ar.kind, Kind::Bool));
         assert_eq!(ar.default.effective_json(), json!(false));
-        assert_eq!(ar.page, Some(Page::General));
+        assert_eq!(ar.page, Some(Page::Connections));
         assert!(ar.check_value(&json!(true)));
         assert!(!ar.check_value(&json!(1)));
 
         let ct = find("ui.ssh_connect_timeout_secs").expect("ui.ssh_connect_timeout_secs");
         assert!(matches!(ct.kind, Kind::Int { min: 5, max: 120 }));
         assert_eq!(ct.default.effective_json(), json!(15));
-        assert_eq!(ct.page, Some(Page::General));
+        assert_eq!(ct.page, Some(Page::Connections));
         assert!(ct.check_value(&json!(5)));
         assert!(ct.check_value(&json!(120)));
         assert!(!ct.check_value(&json!(4)));
@@ -2491,7 +2509,7 @@ mod search_reset_tests {
         let ka = find("ui.ssh_keepalive_secs").expect("ui.ssh_keepalive_secs");
         assert!(matches!(ka.kind, Kind::Int { min: 0, max: 300 }));
         assert_eq!(ka.default.effective_json(), json!(30));
-        assert_eq!(ka.page, Some(Page::General));
+        assert_eq!(ka.page, Some(Page::Connections));
         assert!(ka.check_value(&json!(0)));
         assert!(ka.check_value(&json!(300)));
         assert!(!ka.check_value(&json!(-1)));

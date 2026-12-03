@@ -271,14 +271,28 @@ pub enum EditTarget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
-    General,
+    /// Theme (with the theme list), font and cursor.
+    Appearance,
+    /// Window opacity and effect, background picture, contrast, dimming.
+    Background,
+    /// How the terminal behaves.
     Terminal,
-    Logging,
-    Themes,
+    /// Shell integration and the local shell.
+    Shell,
+    /// Tabs, title bar, status bar, toolbar, closing, start-up, language.
+    Window,
+    /// SSH defaults, reconnecting, history, environment labels.
+    Connections,
     Keybindings,
-    Secrets,
     QuickCommands,
     Profiles,
+    Logging,
+    /// Saved passwords, keys, known hosts, trusted hosts ("Security" in the window).
+    Secrets,
+    /// Updates and settings sync.
+    Updates,
+    /// AI assistant and MCP servers.
+    Ai,
 }
 
 #[derive(Clone)]

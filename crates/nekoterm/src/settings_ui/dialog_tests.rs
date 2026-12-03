@@ -40,7 +40,7 @@ fn redraw(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn a_preview_the_root_drops_takes_the_chosen_theme_with_it(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
     dialog.update(cx, |d, cx| {
         d.preview_theme("builtin:neko-light".into(), cx);
         assert!(d.pick.pending(&d.s.theme_id), "a theme is chosen");
@@ -55,11 +55,15 @@ fn a_preview_the_root_drops_takes_the_chosen_theme_with_it(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_search_hit_on_the_window_effect_shows_its_row_until_the_page_is_left(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Window);
     let row = format!("setting-row:{}", crate::bg_effect::EFFECT_KEY);
     let row: &'static str = Box::leak(row.into_boxed_str());
     dialog.update(cx, |d, cx| {
-        d.show_row(SettingsSection::Terminal, crate::bg_effect::EFFECT_KEY, cx)
+        d.show_row(
+            SettingsSection::Background,
+            crate::bg_effect::EFFECT_KEY,
+            cx,
+        )
     });
     redraw(cx);
     // The page scrolls to the row; walk down until it is drawn.
@@ -84,7 +88,7 @@ fn a_search_hit_on_the_window_effect_shows_its_row_until_the_page_is_left(cx: &m
 
 #[gpui::test]
 fn a_reset_of_a_look_value_ends_what_a_search_hit_asked_to_see(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+    let (dialog, cx) = open(cx, SettingsSection::Background);
     dialog.update(cx, |d, cx| {
         d.bg.wanted = crate::bg_effect::Wanted {
             picture: true,
@@ -97,7 +101,7 @@ fn a_reset_of_a_look_value_ends_what_a_search_hit_asked_to_see(cx: &mut TestAppC
 
 #[gpui::test]
 fn a_reset_to_the_saved_theme_previews_nothing(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
     dialog.update(cx, |d, cx| {
         d.preview_theme("builtin:neko-light".into(), cx);
         d.sync_widgets(&["theme_id"], cx);
@@ -108,7 +112,7 @@ fn a_reset_to_the_saved_theme_previews_nothing(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sync_resync_updates_both_sync_path_and_sync_auto_check(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Updates);
     let mut updated = nekoterm_store::AppSettings::default();
     updated.extra.insert(
         crate::sync_ui::SYNC_PATH_KEY.to_string(),
@@ -155,7 +159,7 @@ fn rebinding_send_text_in_settings_does_not_auto_trust(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn resetting_toolbar_setting_prunes_stale_binding_trust_records(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Window);
     dialog.update(cx, |d, cx| {
         let mut cfg = nekoterm_store::toolbar::ToolbarConfig {
             position: nekoterm_store::toolbar::ToolbarPosition::Top,
@@ -193,8 +197,8 @@ fn resetting_toolbar_setting_prunes_stale_binding_trust_records(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn unfocused_pane_dim_row_appears_in_terminal_settings(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+fn unfocused_pane_dim_row_appears_on_the_background_page(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Background);
     let row = format!("setting-row:{}", crate::ui::tiles::UNFOCUSED_DIM_KEY);
     let row: &'static str = Box::leak(row.into_boxed_str());
     let mut seen = cx.debug_bounds(row).is_some();
@@ -211,7 +215,7 @@ fn unfocused_pane_dim_row_appears_in_terminal_settings(cx: &mut TestAppContext) 
     }
     assert!(
         seen,
-        "ui.unfocused_pane_dim row must render on Terminal page"
+        "ui.unfocused_pane_dim row must render on the Background page"
     );
     dialog.read_with(cx, |d, _| {
         assert_eq!(crate::ui::tiles::unfocused_dim_percent(&d.s), 0);
@@ -220,7 +224,7 @@ fn unfocused_pane_dim_row_appears_in_terminal_settings(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Ai);
     dialog.read_with(cx, |d, _| {
         assert!(crate::mcp_modal::load_servers(&d.s).is_empty());
     });
@@ -253,7 +257,7 @@ fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppC
 
 #[gpui::test]
 fn ssh_connection_settings_sync_and_reset_in_dialog(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Connections);
     dialog.update(cx, |d, cx| {
         crate::reconnect::set_enabled(&mut d.s, true);
         crate::connect::mapping::set_ssh_connect_timeout_secs(&mut d.s, 45);
@@ -515,7 +519,7 @@ fn unbind_deleted_quick_command_clears_noncanonical_entries_and_conflict_state(
 
 #[gpui::test]
 fn browse_export_writes_originally_selected_theme_after_switch(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
     let themes = nekoterm_store::theme::builtin_themes();
     let orig = themes[0].clone();
     let other_id = themes[1].id.clone();
@@ -638,7 +642,7 @@ fn leaving_keybindings_clears_capture_and_non_keybindings_on_key_ignores_capture
             action: crate::actions::Action::NewTab,
             chord: "alt-x".into(),
         };
-        d.switch_section(SettingsSection::General, cx);
+        d.switch_section(SettingsSection::Window, cx);
         assert_eq!(d.key_edit, KeyEdit::Idle);
 
         // Even if key_edit were set to Capturing outside Keybindings, on_key must ignore it.
@@ -653,14 +657,14 @@ fn leaving_keybindings_clears_capture_and_non_keybindings_on_key_ignores_capture
     dialog.read_with(cx, |d, _| {
         assert!(
             d.keymap.label(&crate::actions::Action::NewTab).is_some(),
-            "NewTab must not be unbound while on General section"
+            "NewTab must not be unbound while on the Window page"
         );
     });
 }
 
 #[gpui::test]
 fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::Themes);
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
     let closed = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let closed2 = closed.clone();
     let _sub = cx.update(|_, app| {
@@ -694,7 +698,7 @@ fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut Test
     );
 
     dialog.update(cx, |d, cx| {
-        d.switch_section(SettingsSection::General, cx);
+        d.switch_section(SettingsSection::Window, cx);
         assert!(d.te.draft.is_none());
         d.close_from_backdrop(cx);
     });
@@ -706,7 +710,7 @@ fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut Test
     );
 
     dialog.update(cx, |d, cx| {
-        d.switch_section(SettingsSection::Themes, cx);
+        d.switch_section(SettingsSection::Appearance, cx);
         d.te.draft = Some(make_dirty_draft());
         d.go_to(SettingsSection::Terminal, cx);
         assert!(d.te.draft.is_none());
@@ -791,7 +795,7 @@ fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppCon
 
 #[gpui::test]
 fn the_dialog_grows_with_the_window_and_a_kept_size_fits_a_smaller_one(cx: &mut TestAppContext) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Window);
     redraw(cx);
     let small = cx.debug_bounds("settings-frame").expect("dialog drawn");
     // The 1000 x 640 window of the end-to-end scripts: unchanged (their click positions hold).
@@ -820,7 +824,7 @@ fn the_dialog_grows_with_the_window_and_a_kept_size_fits_a_smaller_one(cx: &mut 
 fn a_drag_back_to_the_start_or_along_one_edge_keeps_the_rest_following_the_window(
     cx: &mut TestAppContext,
 ) {
-    let (dialog, cx) = open(cx, SettingsSection::General);
+    let (dialog, cx) = open(cx, SettingsSection::Window);
     cx.simulate_resize(size(px(1400.0), px(900.0)));
     redraw(cx);
     let none = gpui::Modifiers::none;
@@ -850,4 +854,63 @@ fn a_drag_back_to_the_start_or_along_one_edge_keeps_the_rest_following_the_windo
     redraw(cx);
     let (w, h) = dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s));
     assert!(w.is_some() && h.is_none(), "{w:?} {h:?}");
+}
+
+#[gpui::test]
+fn the_page_list_scrolls_to_the_open_page_in_a_short_window(cx: &mut TestAppContext) {
+    // Thirteen pages do not fit the list in the 1000 x 640 window: the last one starts hidden.
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    redraw(cx);
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    let last = cx
+        .debug_bounds("sec-AI assistant")
+        .expect("last page drawn");
+    assert!(
+        last.bottom() > nav.bottom(),
+        "the list is expected to overflow: {last:?} {nav:?}"
+    );
+    // Opening that page (from the AI panel, the arrow keys or a search hit) brings it into view.
+    dialog.update(cx, |d, cx| d.switch_section(SettingsSection::Ai, cx));
+    redraw(cx);
+    redraw(cx);
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    let last = cx
+        .debug_bounds("sec-AI assistant")
+        .expect("last page drawn");
+    assert!(
+        last.top() >= nav.top() - px(1.0) && last.bottom() <= nav.bottom() + px(1.0),
+        "the open page is in view: {last:?} {nav:?}"
+    );
+    // A page already in view does not move the list.
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::Appearance, cx)
+    });
+    redraw(cx);
+    redraw(cx);
+    let first = cx.debug_bounds("sec-Appearance").expect("first page drawn");
+    let nav = cx.debug_bounds("settings-nav").expect("page list drawn");
+    assert!(first.top() >= nav.top() - px(1.0), "{first:?} {nav:?}");
+}
+
+#[gpui::test]
+fn a_theme_tried_on_appearance_shows_in_its_preview(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    redraw(cx);
+    let saved = dialog.read_with(cx, |d, _| d.s.theme_id.clone());
+    let themes = nekoterm_store::theme::builtin_themes();
+    let other = themes
+        .iter()
+        .find(|t| t.id != saved)
+        .expect("a second built-in theme")
+        .clone();
+    dialog.update(cx, |d, cx| d.preview_theme(other.id.clone(), cx));
+    redraw(cx);
+    let shown = dialog.read_with(cx, |d, cx| d.sample_theme(cx).id);
+    assert_eq!(shown, other.id, "the sample follows the theme being tried");
+    // Leaving the page puts the saved theme back, in the sample too.
+    dialog.update(cx, |d, cx| {
+        d.switch_section(SettingsSection::Background, cx)
+    });
+    let shown = dialog.read_with(cx, |d, cx| d.sample_theme(cx).id);
+    assert_eq!(shown, saved);
 }
