@@ -772,6 +772,47 @@ pub enum Slot {
     Transfers,
 }
 
+/// The least width of a side, also for a width read from the settings.
+pub const MIN_SIDE_WIDTH: f32 = 180.0;
+
+/// A side's width as stored in the settings (`ui.sidebar_width`, `ui.right_width`): never less
+/// than [`MIN_SIDE_WIDTH`] (a 0 would draw no side while its views count as shown); nonsense is
+/// no value.
+pub fn stored_side_width(v: f64) -> Option<f32> {
+    let w = v as f32;
+    w.is_finite().then(|| w.max(MIN_SIDE_WIDTH))
+}
+
+/// A drag of a side's inner edge to `pointer_x`: the remembered widths (`left`, `right`; None
+/// for a side not drawn) it leaves. The other side keeps the width it is drawn at (so the
+/// two fit and nothing is shrunk behind the pointer).
+pub fn drag_side(
+    side: Side,
+    pointer_x: f32,
+    start: f32,
+    end: f32,
+    left: Option<f32>,
+    right: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    let (l, r) = fit_sides(end - start, left, right);
+    let other = match side {
+        Side::Left => right.map(|_| r),
+        Side::Right => left.map(|_| l),
+    };
+    let w = side_width_at(
+        side,
+        pointer_x,
+        start,
+        end,
+        other.unwrap_or(0.0),
+        MIN_SIDE_WIDTH,
+    );
+    match side {
+        Side::Left => (Some(w), other),
+        Side::Right => (other, Some(w)),
+    }
+}
+
 /// The width of a side when its inner edge is dragged to `pointer_x` (window coordinates). The
 /// sides lie between `start` (the icon rail's edge: the rail is not part of a width) and `end`
 /// (the window's right edge, less a drawer there); `other` is the width the other side takes now
@@ -1026,9 +1067,19 @@ impl RailState {
         }
     }
 
-    /// `mode` on `side` (see [`Sides::put`]), the sides open.
+    /// `mode` on `side` (see [`Sides::put`]), the sides open. On collapsed sides that hold none
+    /// of its views, `mode` is all that opens: what the collapsed sides kept (a view hidden by its
+    /// own icon, or the layout the toggle folded away) does not come back with it.
     fn show(self, side: Side, mode: PanelMode) -> RailState {
-        self.with(self.sides.put(side, mode))
+        let base = if !self.open && !mode.views().any(|v| self.sides.shows(v)) {
+            Sides {
+                left: None,
+                right: None,
+            }
+        } else {
+            self.sides
+        };
+        self.with(base.put(side, mode))
     }
 
     /// Take `v` off the screen: the other view of its side stays alone; a side left with nothing
@@ -1143,21 +1194,24 @@ pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)>
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
 /// is alone there.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
-/// * Shown alone: its side goes back to `prev` (less what is on the other side now; nothing
-///   left: the drawer is hidden as by its icon).
+/// * Shown alone: its side goes back to `prev` (less what is on the other side now; a side
+///   that showed nothing, or nothing left: the drawer is hidden as by its icon).
 /// * On a side but the sides collapsed: they open as they were (a pair comes back).
 /// * On no side: shown alone where it was last, and what that side showed is remembered as
-///   `prev`.
+///   `prev` (collapsed sides: it opens alone, so its side showed nothing).
 ///
 /// Returns the new state and the new `prev`.
-pub fn quick_toggle(s: RailState, prev: Option<PanelMode>) -> (RailState, Option<PanelMode>) {
+pub fn quick_toggle(s: RailState, prev: QuickBack) -> (RailState, QuickBack) {
     let qc = View::QuickCommands;
     let side = s.home(qc);
     if s.is_shown(qc) {
         if s.sides.get(side) == Some(PanelMode::QUICK_COMMANDS) {
-            let back = prev
-                .filter(|p| !p.shows_quick_commands())
-                .unwrap_or(PanelMode::BOOKMARKS);
+            let back = match prev {
+                // The side showed nothing: it shows nothing again.
+                QuickBack::Empty => return (s.hide(qc), prev),
+                QuickBack::Was(p) if !p.shows_quick_commands() => p,
+                _ => PanelMode::BOOKMARKS,
+            };
             match keep_off(back, s.sides.get(side.other())) {
                 Some(b) => (s.show(side, b), prev),
                 None => (s.hide(qc), prev),
@@ -1168,7 +1222,28 @@ pub fn quick_toggle(s: RailState, prev: Option<PanelMode>) -> (RailState, Option
     } else if s.sides.shows(qc) {
         (s.with(s.sides), prev)
     } else {
-        (s.show(side, PanelMode::QUICK_COMMANDS), s.sides.get(side))
+        (
+            s.show(side, PanelMode::QUICK_COMMANDS),
+            QuickBack::of(s.sides.get(side).filter(|_| s.open)),
+        )
+    }
+}
+
+/// What the Quick commands drawer's side showed before the shortcut put the drawer alone there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuickBack {
+    /// Nothing remembered (the drawer was shown another way): the bookmark list.
+    #[default]
+    Unknown,
+    /// The side showed nothing.
+    Empty,
+    Was(PanelMode),
+}
+
+impl QuickBack {
+    /// What a side shows now, as a value to go back to.
+    pub fn of(mode: Option<PanelMode>) -> QuickBack {
+        mode.map_or(QuickBack::Empty, QuickBack::Was)
     }
 }
 
@@ -2696,7 +2771,7 @@ mod tests {
         assert_eq!(
             quick_toggle(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
-                Some(PanelMode::BOOKMARKS)
+                QuickBack::Was(PanelMode::BOOKMARKS)
             )
             .0,
             local
@@ -2870,11 +2945,12 @@ mod tests {
             // Bookmarks and Recent (one list) are never on different sides.
             let (b, r) = (st.sides.side_of(Bookmarks), st.sides.side_of(Recent));
             assert!(b.is_none() || r.is_none() || b == r, "{st:?}");
-            assert!(
-                st.sides
-                    .get(Side::Left)
-                    .is_none_or(|m| m.views().count() <= 2)
-            );
+            for side in Side::BOTH {
+                assert!(
+                    st.sides.get(side).is_none_or(|m| m.views().count() <= 2),
+                    "{side:?}: {st:?}"
+                );
+            }
         }
     }
 
@@ -2912,6 +2988,159 @@ mod tests {
         assert_eq!(
             click(pair, LocalFiles).sides.left,
             Some(PanelMode::LOCAL_FILES)
+        );
+    }
+
+    #[test]
+    fn a_view_hidden_by_its_icon_does_not_come_back_with_another_one() {
+        use View::LocalFiles;
+        let empty = Sides {
+            left: None,
+            right: None,
+        };
+        // Transfers alone on the right, nothing on the left: its click hides it (the sides
+        // collapse); a click on Bookmarks then shows Bookmarks only.
+        let only = two(None, Some(PanelMode::alone(Transfers)));
+        let hidden = click(only, Transfers);
+        assert!(!hidden.open);
+        let b = click(hidden, Bookmarks);
+        assert!(b.open);
+        assert_eq!(b.sides, Sides::left_only(PanelMode::BOOKMARKS));
+        // The Transfers and Quick commands shortcuts and the menu the same.
+        let q = click(two(None, Some(PanelMode::FILES)), Files);
+        assert_eq!(
+            transfers_toggle(q).sides,
+            empty.put(Side::Left, PanelMode::alone(Transfers))
+        );
+        assert_eq!(
+            choose(q, LocalFiles, Choice::Dock(Side::Left)).sides,
+            Sides::left_only(PanelMode::LOCAL_FILES)
+        );
+        let (qs, _) = quick_toggle(q, QuickBack::Unknown);
+        assert_eq!(qs.sides, Sides::left_only(PanelMode::QUICK_COMMANDS));
+        assert_eq!(
+            place(q, Recent, Zone::Edge(Side::Left)).sides,
+            Sides::left_only(PanelMode::RECENT)
+        );
+        // Collapsed by the toggle (Ctrl+Shift+B) with the user's two sides: a view that is on a
+        // side opens them as they were; any other view opens alone.
+        let user = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
+        let toggled = RailState {
+            open: false,
+            ..user
+        };
+        assert_eq!(click(toggled, Files), user);
+        assert_eq!(click(toggled, Bookmarks), user);
+        assert_eq!(
+            click(toggled, Transfers).sides,
+            Sides::left_only(PanelMode::alone(Transfers))
+        );
+        // The hidden view's own icon still brings it back where it was.
+        assert_eq!(click(hidden, Transfers), only);
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_leaves_an_empty_side_empty() {
+        // Files on the left, nothing on the right, the drawer last on the right.
+        let s = two(Some(PanelMode::FILES), None);
+        let s = RailState {
+            last: s.last.record(Sides {
+                left: None,
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }),
+            ..s
+        };
+        let (on, was) = quick_toggle(s, QuickBack::Unknown);
+        assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
+        assert_eq!(was, QuickBack::Empty);
+        let (off, _) = quick_toggle(on, was);
+        assert!(off.open);
+        assert_eq!(off.sides, s.sides);
+        // Nothing remembered: the bookmark list, as before.
+        let (off, _) = quick_toggle(on, QuickBack::Unknown);
+        assert_eq!(off.sides.right, Some(PanelMode::BOOKMARKS));
+    }
+
+    #[test]
+    fn a_grip_drag_in_a_squeezed_layout_follows_the_pointer_both_ways() {
+        use crate::ui::split::{GRIP_WIDTH, MIN_CONTENT};
+        // Widths remembered from a wider window: drawn smaller than remembered.
+        let (start, end) = (metrics::RAIL_W, metrics::RAIL_W + 952.0);
+        let (mut l, mut r) = (Some(260.0), Some(600.0));
+        let drawn = fit_sides(end - start, l, r);
+        assert!(drawn.0 < 260.0 && drawn.1 < 600.0);
+        for want in [200.0, 190.0, 215.0, 200.0] {
+            (l, r) = drag_side(Side::Left, start + want, start, end, l, r);
+            let (dl, dr) = fit_sides(end - start, l, r);
+            assert!(
+                (dl - want).abs() < 0.5,
+                "left drawn {dl}, pointer at {want}"
+            );
+            assert!(dl + dr + 2.0 * GRIP_WIDTH + MIN_CONTENT <= end - start + 1e-3);
+        }
+        // The right grip the same.
+        for want in [300.0, 280.0, 320.0] {
+            (l, r) = drag_side(Side::Right, end - want, start, end, l, r);
+            let (_, dr) = fit_sides(end - start, l, r);
+            assert!(
+                (dr - want).abs() < 0.5,
+                "right drawn {dr}, pointer at {want}"
+            );
+        }
+        // A side not drawn stays not drawn.
+        assert_eq!(
+            drag_side(Side::Left, start + 250.0, start, end, Some(200.0), None).1,
+            None
+        );
+    }
+
+    #[test]
+    fn a_stored_side_width_is_never_below_the_least_width() {
+        assert_eq!(stored_side_width(300.0), Some(300.0));
+        assert_eq!(stored_side_width(0.0), Some(MIN_SIDE_WIDTH));
+        assert_eq!(stored_side_width(-50.0), Some(MIN_SIDE_WIDTH));
+        assert_eq!(stored_side_width(f64::NAN), None);
+        assert_eq!(stored_side_width(f64::INFINITY), None);
+        // As written by a grip drag and read back from the settings value.
+        let v = serde_json::json!(275.0_f32);
+        assert_eq!(v.as_f64().and_then(stored_side_width), Some(275.0));
+        assert_eq!(keys::RIGHT_WIDTH, "ui.right_width");
+    }
+
+    #[test]
+    fn the_bookmark_shortcuts_bring_the_list_up_beside_what_its_side_shows() {
+        use View::LocalFiles;
+        // Shown already: nothing to do.
+        assert_eq!(with_bookmarks(Sides::default(), Side::Right), None);
+        // On its home side, beside the browser there (Server first).
+        let s = Sides {
+            left: Some(PanelMode::alone(Transfers)),
+            right: Some(PanelMode::BOTH_BROWSERS),
+        };
+        assert_eq!(
+            with_bookmarks(s, Side::Right),
+            Some((Side::Right, PanelMode::BOOKMARKS_FILES))
+        );
+        assert_eq!(
+            with_bookmarks(s, Side::Left),
+            Some((Side::Left, PanelMode::BOOKMARKS))
+        );
+        let local = Sides {
+            left: Some(PanelMode::LOCAL_FILES),
+            right: None,
+        };
+        assert_eq!(
+            with_bookmarks(local, Side::Left),
+            Some((Side::Left, PanelMode::pair(Bookmarks, LocalFiles)))
+        );
+        // Recent shown: the list comes up on Recent's side, whatever the home.
+        let recent = Sides {
+            left: Some(PanelMode::FILES),
+            right: Some(PanelMode::RECENT),
+        };
+        assert_eq!(
+            with_bookmarks(recent, Side::Left),
+            Some((Side::Right, PanelMode::pair(Bookmarks, Recent)))
         );
     }
 
@@ -2995,14 +3224,14 @@ mod tests {
     #[test]
     fn the_quick_commands_shortcut_works_on_pairs_and_remembers_only_the_alone_case() {
         let qc = QuickCommands;
-        let prev = Some(PanelMode::BOOKMARKS);
+        let prev = QuickBack::Was(PanelMode::BOOKMARKS);
         // From another mode: the drawer alone, and that mode is remembered.
         let (s, p) = quick_toggle(rs(PanelMode::BOOKMARKS_FILES, true), prev);
         assert_eq!(
             (s, p),
             (
                 rs(PanelMode::QUICK_COMMANDS, true),
-                Some(PanelMode::BOOKMARKS_FILES)
+                QuickBack::Was(PanelMode::BOOKMARKS_FILES)
             )
         );
         // Alone: back to what it replaced.
@@ -3011,15 +3240,18 @@ mod tests {
         // Alone with a remembered mode that has it too: the bookmark list.
         let (s3, _) = quick_toggle(
             rs(PanelMode::QUICK_COMMANDS, true),
-            Some(PanelMode::QUICK_COMMANDS),
+            QuickBack::Was(PanelMode::QUICK_COMMANDS),
         );
         assert_eq!(s3.sides.left, Some(PanelMode::BOOKMARKS));
         // In a pair: only the drawer goes; the other view stays; the remembered mode is kept.
         let pair = rs(PanelMode::pair(Files, qc), true);
-        let (s4, p4) = quick_toggle(pair, Some(PanelMode::RECENT));
+        let (s4, p4) = quick_toggle(pair, QuickBack::Was(PanelMode::RECENT));
         assert_eq!(
             (s4, p4),
-            (rs(PanelMode::FILES, true), Some(PanelMode::RECENT))
+            (
+                rs(PanelMode::FILES, true),
+                QuickBack::Was(PanelMode::RECENT)
+            )
         );
         let pair2 = rs(PanelMode::pair(qc, Recent), true);
         assert_eq!(quick_toggle(pair2, prev).0, rs(PanelMode::RECENT, true));
@@ -3036,11 +3268,11 @@ mod tests {
             }),
             ..r
         };
-        let (on, was) = quick_toggle(r, None);
+        let (on, was) = quick_toggle(r, QuickBack::Unknown);
         assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
         assert_eq!(on.sides.left, Some(PanelMode::BOOKMARKS));
-        assert_eq!(was, Some(PanelMode::FILES));
-        let (off, _) = quick_toggle(on, Some(PanelMode::BOOKMARKS_FILES));
+        assert_eq!(was, QuickBack::Was(PanelMode::FILES));
+        let (off, _) = quick_toggle(on, QuickBack::Was(PanelMode::BOOKMARKS_FILES));
         assert_eq!(off.sides.right, Some(PanelMode::FILES));
         assert_eq!(off.sides.left, Some(PanelMode::BOOKMARKS));
     }
