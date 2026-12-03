@@ -394,11 +394,10 @@ pub fn check_local_name_for(name: &str, windows: bool) -> Result<(), &'static st
     if name.contains('\\') {
         return Err("A name cannot contain a backslash.");
     }
-    let mut comps = Path::new(name).components();
-    match (comps.next(), comps.next()) {
-        (Some(std::path::Component::Normal(_)), None) => {}
-        _ => return Err("That is not a valid single file or folder name."),
-    }
+    // `check_new_name` already refuses "", ".", ".." and slashes, and backslashes are refused
+    // above, so the name is a single segment. `Path` is not consulted: on a Windows host it reads
+    // "a:" as a drive prefix, which would make these rules depend on the host and hide the colon
+    // message below.
     if windows {
         if name
             .chars()
@@ -1978,6 +1977,26 @@ mod tests {
         // Unix allows colons/trailing dots (unless slash/NUL/control/dot-dot).
         assert!(check_local_name_for("a:b", false).is_ok());
         assert!(check_local_name_for("CON.txt", false).is_ok());
+    }
+
+    #[test]
+    fn local_name_rules_do_not_depend_on_the_host_path_parser() {
+        // On a Windows host `Path` reads "a:" as a drive prefix. The rules must still name the
+        // real problem (the colon), and the Unix rules must still accept it.
+        assert_eq!(
+            check_local_name_for("a:b", true),
+            Err("A Windows name cannot contain < > : \" | ? *.")
+        );
+        assert_eq!(
+            check_local_name_for("C:", true),
+            Err("A Windows name cannot contain < > : \" | ? *.")
+        );
+        assert!(check_local_name_for("a:b", false).is_ok());
+        assert!(check_local_name_for("C:", false).is_ok());
+        for bad in [".", "..", "a/b", "a\\b", "/", "\\"] {
+            assert!(check_local_name_for(bad, false).is_err(), "{bad:?}");
+            assert!(check_local_name_for(bad, true).is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(unix)]
