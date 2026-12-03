@@ -2430,15 +2430,14 @@ mod layout_tests {
         cx.debug_bounds(name)
     }
 
-    /// The height the plan gives the local browser in a window of `win` logical px, with Show
-    /// and Browse both set to Both.
+    /// The height the plan gives the local browser in a window of `win` logical px, with This
+    /// computer and Server shown together.
     fn planned(win: (f32, f32)) -> f32 {
         let p = left_panel::plan(&left_panel::DockInput {
             width: 260.0,
             height: win.1 - 30.0,
             state: left_panel::PanelState {
-                mode: left_panel::PanelMode::BOOKMARKS_FILES,
-                side: left_panel::FilesSide::Both,
+                mode: left_panel::PanelMode::BOTH_BROWSERS,
                 ..Default::default()
             },
             bookmarks_content: 214.0,
