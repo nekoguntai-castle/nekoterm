@@ -89,7 +89,7 @@ pub mod notes {
         "stacked",
         "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
     );
-    /// After the Local | Remote switch, when only one list fits.
+    /// After the This computer | Server switch, when only one list fits.
     pub const ONE_AT_A_TIME: (&str, &str) = (
         "one at a time",
         "Too little room for both lists: one is shown at a time. Use the switch to see the other, or make the window taller.",

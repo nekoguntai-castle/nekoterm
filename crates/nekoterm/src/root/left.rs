@@ -1751,12 +1751,13 @@ impl Root {
     }
 
     /// Server and This computer together: side by side or stacked (the "..." menu and the
-    /// palette). Without the two shown, they are shown (`left_panel::mode_for_arrange`). In a
-    /// panel too narrow for two lists the choice is kept and the user is told why it does not
-    /// show yet.
+    /// palette). Without the two shown, they are shown in the arrangement already chosen
+    /// (`left_panel::mode_for_arrange`), not flipped: the user asked to see both. In a panel too
+    /// narrow for two lists the choice is kept and the user is told why it does not show yet.
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panel.arrange = self.panel.arrange.toggled();
-        if !self.both_browsers() {
+        if self.both_browsers() {
+            self.panel.arrange = self.panel.arrange.toggled();
+        } else {
             let mode = left_panel::mode_for_arrange(self.panel.mode);
             self.set_panel_mode_inner(mode, false, window, cx);
         }
@@ -1808,7 +1809,7 @@ impl Root {
     }
 
     /// The one toolbar of the Files view. It acts on one side: that side's colour as its left
-    /// edge and its name as a label ("Local" or "Remote: server"), so which one is plain.
+    /// edge and its name as a label ("This computer" or "Server: name"), so which one is plain.
     fn files_toolbar(
         &mut self,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
@@ -1819,7 +1820,11 @@ impl Root {
         let side = self.acting_side();
         let s = self.bar_state_with(shown_remote, cx);
         let (colour, label, label_tooltip) = match side {
-            Which::Local => (p.side_local, "Local".to_string(), "Local".to_string()),
+            Which::Local => (
+                p.side_local,
+                "This computer".to_string(),
+                "This computer".to_string(),
+            ),
             Which::Remote => {
                 let host = self.active_host(cx);
                 let (name, private) = host.as_ref().map_or_else(
@@ -1827,7 +1832,7 @@ impl Root {
                     |a| (a.1.clone(), host_is_private(&a.0)),
                 );
                 let mark = if private { " (private)" } else { "" };
-                let label = format!("Remote: {name}{mark}");
+                let label = format!("Server: {name}{mark}");
                 let shared = host
                     .as_ref()
                     .and_then(|(k, _)| self.dock_at(k))
@@ -2989,10 +2994,14 @@ impl Root {
                     this.update(cx, |r, cx| r.set_files_active(w, window, cx))
                 })
             };
-            let items = vec![
-                ("Local".into(), shown_local, sw(Which::Local)),
-                ("Remote".into(), !shown_local, sw(Which::Remote)),
-            ];
+            // In the order of the two views, as the lists are when both fit.
+            let local_item = ("This computer".into(), shown_local, sw(Which::Local));
+            let server_item = ("Server".into(), !shown_local, sw(Which::Remote));
+            let items = if plan.local_first {
+                vec![local_item, server_item]
+            } else {
+                vec![server_item, local_item]
+            };
             area = area.child(
                 div()
                     .debug_selector(|| "files-short-switch".to_string())
@@ -3180,7 +3189,7 @@ impl Root {
                         |this, window, cx| this.show_local_instead(window, cx),
                     ));
                 }
-                frame("Remote".into())
+                frame("Server".into())
                     .child(note(
                         "The active tab is not an SSH session: no server to browse.".into(),
                     ))
