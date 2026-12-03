@@ -2483,6 +2483,7 @@ impl Root {
                     ViewEvent::InbandTransferChanged => {
                         this.notify_transfers_changed(cx);
                     }
+                    ViewEvent::Pointed => this.pane_clicked(id, window, cx),
                     ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
                 })
             }
@@ -2598,6 +2599,7 @@ impl Root {
                     } => {
                         this.ssh_external_drop(id, paths.clone(), reported_cwd.clone(), window, cx)
                     }
+                    SshEvent::Pointed => this.pane_clicked(id, window, cx),
                     SshEvent::RemoteDrop { origin, text } => {
                         this.ssh_remote_drop(id, origin.clone(), text.clone(), window, cx)
                     }
@@ -2663,6 +2665,7 @@ impl Root {
                     StreamEvent::TransfersChanged => {
                         this.notify_transfers_changed(cx);
                     }
+                    StreamEvent::Pointed => this.pane_clicked(id, window, cx),
                     StreamEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
                             this.intent = Some(Intent::ActivePane);

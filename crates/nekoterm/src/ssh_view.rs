@@ -680,6 +680,8 @@ pub enum SshEvent {
         paths: Vec<PathBuf>,
         reported_cwd: Option<String>,
     },
+    /// Something was dropped on the terminal (`ViewEvent::Pointed`): make this the active pane.
+    Pointed,
     /// Server file(s) were dropped onto the running SSH terminal pane: paste text and its browser.
     RemoteDrop {
         origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
@@ -3606,6 +3608,7 @@ impl SshView {
             }),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
+            ViewEvent::Pointed => cx.emit(SshEvent::Pointed),
             ViewEvent::RemoteDrop { origin, text } => {
                 if matches!(this.state, State::Running) && !this.files_mode && this.prompt.is_none()
                 {
