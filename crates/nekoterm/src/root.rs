@@ -73,7 +73,6 @@ mod tab_menu;
 mod toolbar;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
-const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 /// Frames `reveal_active_tab` may wait for the tab strip to be laid out for the current tabs.
 const TAB_REVEAL_FRAMES: u8 = 4;
 
@@ -997,7 +996,7 @@ pub struct Root {
     custom_titlebar: bool,
     sidebar: Entity<Sidebar>,
     quick_drawer: Entity<crate::quick_drawer::QuickDrawer>,
-    quick_drawer_prev_mode: Option<crate::left_panel::PanelMode>,
+    quick_drawer_prev_mode: crate::left_panel::QuickBack,
     /// True when `ToggleQuickCommands` revealed an otherwise-hidden sidebar so toggling it off
     /// hides the sidebar symmetrically without overwriting `SIDEBAR_VISIBLE`.
     quick_drawer_opened_sidebar: bool,
@@ -1626,7 +1625,7 @@ impl Root {
             custom_titlebar,
             sidebar: sidebar.clone(),
             quick_drawer: quick_drawer.clone(),
-            quick_drawer_prev_mode: None,
+            quick_drawer_prev_mode: Default::default(),
             quick_drawer_opened_sidebar: false,
             files_reveal_opened_sidebar: false,
             sidebar_visible: true,
@@ -3108,8 +3107,10 @@ impl Root {
         self.theme_cache.clear();
         self.retry_failed_images(window, cx);
         self.recheck_images(window, cx);
-        if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
-            self.sidebar_width = w as f32;
+        if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH)
+            .and_then(crate::left_panel::stored_side_width)
+        {
+            self.sidebar_width = w;
         }
         self.load_panel(&settings, read_gen, window, cx);
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
@@ -10373,7 +10374,8 @@ impl Root {
 
     /// Follow a drag of a side's inner edge: `x` is the pointer in window coordinates. The left
     /// side starts after the icon rail, the right one ends at the AI or widgets drawer; each
-    /// leaves the terminal its least width beside the other side as drawn.
+    /// leaves the terminal its least width beside the other side as drawn, and the other side
+    /// keeps the width it is drawn at (`left_panel::drag_side`).
     fn set_side_width(
         &mut self,
         side: crate::left_panel::Side,
@@ -10382,31 +10384,64 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::left_panel::Side;
-        let (l, r) = self.drawn_side_widths(window);
-        let end = f32::from(window.viewport_size().width) - self.active_right_drawer_width(window);
-        let other = match side {
-            Side::Left => r,
-            Side::Right => l,
+        let open = |s: Side, w: f32| {
+            (self.sidebar_visible && self.panel.sides.get(s).is_some()).then_some(w)
         };
-        let w = crate::left_panel::side_width_at(
+        let end = f32::from(window.viewport_size().width) - self.active_right_drawer_width(window);
+        let (l, r) = crate::left_panel::drag_side(
             side,
             x,
             crate::left_panel::metrics::RAIL_W,
             end,
-            other,
-            MIN_SIDEBAR_WIDTH,
+            open(Side::Left, self.sidebar_width),
+            open(Side::Right, self.right_width),
         );
-        let slot = match side {
-            Side::Left => &mut self.sidebar_width,
-            Side::Right => &mut self.right_width,
-        };
-        if (w - *slot).abs() > 0.5 {
-            *slot = w;
+        let (l, r) = (
+            l.unwrap_or(self.sidebar_width),
+            r.unwrap_or(self.right_width),
+        );
+        if (l - self.sidebar_width).abs() > 0.5 || (r - self.right_width).abs() > 0.5 {
+            self.sidebar_width = l;
+            self.right_width = r;
             self.resize_all(window, cx);
             cx.notify();
         }
     }
 
+    /// A side's grip moved by `dx` from where it is drawn (a keyboard nudge).
+    fn nudge_side_width(
+        &mut self,
+        side: crate::left_panel::Side,
+        dx: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::left_panel::Side;
+        let (l, r) = self.drawn_side_widths(window);
+        let x = match side {
+            Side::Left => crate::left_panel::metrics::RAIL_W + l + dx,
+            Side::Right => {
+                f32::from(window.viewport_size().width)
+                    - self.active_right_drawer_width(window)
+                    - (r - dx)
+            }
+        };
+        self.set_side_width(side, x, window, cx);
+        self.save_side_widths(cx);
+    }
+
+    /// Save both sides' widths (a drag of one can set the other to the width it is drawn at).
+    fn save_side_widths(&mut self, cx: &mut Context<Self>) {
+        // Never below the least width the settings accept (a tiny window can draw less).
+        let min = crate::left_panel::MIN_SIDE_WIDTH;
+        let (l, r) = (self.sidebar_width.max(min), self.right_width.max(min));
+        self.save_extra(app::ui_keys::SIDEBAR_WIDTH, serde_json::json!(l), cx);
+        self.save_extra(
+            crate::left_panel::keys::RIGHT_WIDTH,
+            serde_json::json!(r),
+            cx,
+        );
+    }
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_view = None;
         if let Some(h) = self.palette_prev.take() {
@@ -13615,31 +13650,15 @@ impl Render for Root {
                                     r.set_side_width(crate::left_panel::Side::Left, x, window, cx)
                                 })
                             },
-                            move |_w, cx| {
-                                d2.update(cx, |r, cx| {
-                                    let w = r.sidebar_width;
-                                    r.save_extra(
-                                        app::ui_keys::SIDEBAR_WIDTH,
-                                        serde_json::json!(w),
-                                        cx,
-                                    );
-                                })
-                            },
+                            move |_w, cx| d2.update(cx, |r, cx| r.save_side_widths(cx)),
                             move |dx, window, cx| {
                                 d3.update(cx, |r, cx| {
-                                    let w = r.sidebar_width + dx;
-                                    r.set_side_width(
+                                    r.nudge_side_width(
                                         crate::left_panel::Side::Left,
-                                        w + crate::left_panel::metrics::RAIL_W,
+                                        dx,
                                         window,
                                         cx,
-                                    );
-                                    let w = r.sidebar_width;
-                                    r.save_extra(
-                                        app::ui_keys::SIDEBAR_WIDTH,
-                                        serde_json::json!(w),
-                                        cx,
-                                    );
+                                    )
                                 })
                             },
                         ));
@@ -13659,29 +13678,15 @@ impl Render for Root {
                                     r.set_side_width(crate::left_panel::Side::Right, x, window, cx)
                                 })
                             },
-                            move |_w, cx| {
-                                d2.update(cx, |r, cx| {
-                                    let w = r.right_width;
-                                    r.save_extra(
-                                        crate::left_panel::keys::RIGHT_WIDTH,
-                                        serde_json::json!(w),
-                                        cx,
-                                    );
-                                })
-                            },
+                            move |_w, cx| d2.update(cx, |r, cx| r.save_side_widths(cx)),
                             move |dx, window, cx| {
                                 d3.update(cx, |r, cx| {
-                                    // The grip moving right makes the side narrower.
-                                    let end = f32::from(window.viewport_size().width)
-                                        - r.active_right_drawer_width(window);
-                                    let x = end - (r.right_width - dx);
-                                    r.set_side_width(crate::left_panel::Side::Right, x, window, cx);
-                                    let w = r.right_width;
-                                    r.save_extra(
-                                        crate::left_panel::keys::RIGHT_WIDTH,
-                                        serde_json::json!(w),
+                                    r.nudge_side_width(
+                                        crate::left_panel::Side::Right,
+                                        dx,
+                                        window,
                                         cx,
-                                    );
+                                    )
                                 })
                             },
                         ))
