@@ -554,7 +554,7 @@ that this process's own listener passes and a connection without a matching row 
 
 The app's GUI flow was then run on screen (release build of main, throwaway data folder, the same VcXsrv with cookie
 authentication, DISPLAY unset so the default localhost:0 applied, XAUTHORITY pointing at the cookie file, and an ssh_config
-that says ForwardX11 yes and ForwardX11Trusted yes for the host). Three bookmarks to the test host, key authentication:
+that says ForwardX11 yes and ForwardX11Trusted yes for the host). Three bookmarks to the test host (Restricted, Off, Trusted), key authentication; the steps in order:
 - Restricted: no question; on the host DISPLAY=localhost:10.0, xdpyinfo exit 0, no XTEST. xlogo opened a native window
   through VcXsrv (captured by its window handle) and the chip read "X11 restricted · 1 window"; the popover showed the setting's
   source, the local display, the window counts and what the mode lets the host do.
