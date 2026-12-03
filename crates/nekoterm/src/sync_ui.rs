@@ -255,6 +255,15 @@ impl RememberOutcome {
     }
 }
 
+/// Whether a passphrase is stored in the secret store after an apply, given what was before.
+pub(crate) fn next_remembered_before(prev: bool, outcome: RememberOutcome) -> bool {
+    match outcome {
+        RememberOutcome::Saved => true,
+        RememberOutcome::Forgotten => false,
+        _ => prev,
+    }
+}
+
 /// What the manual-sync completion handler does once the background apply has returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct CompletionEffects {
@@ -995,64 +1004,69 @@ impl SyncDialog {
                 })
                 .await;
             let _ = cx.update(crate::window_hub::on_manual_sync_finished);
-            let _ = this.update(cx, |this, cx| {
-                let fx = completion_effects(res.is_ok(), this.op_gen == op_gen);
-                match res {
-                    Ok((outcome, stamp, remembered)) => {
-                        // The write happened: record it and refresh whatever the dialog state is.
-                        if fx.notify_hub {
-                            crate::window_hub::on_manual_sync_completed(
-                                &applied_path,
-                                outcome.revision,
-                                stamp,
-                                cx,
-                            );
-                        }
-                        if fx.refresh {
-                            cx.emit(AppRequest::BookmarksChanged);
-                            cx.emit(AppRequest::LayoutsChanged);
-                            cx.emit(AppRequest::ThemesChanged);
-                        }
-                        if fx.toast {
-                            let mut text = sync_toast_text(&outcome);
-                            // A lock during the apply reset the dialog, so the Done step will not
-                            // show the passphrase note; say it here.
-                            if !fx.update_dialog
-                                && let Some(note) = remembered.notice()
-                            {
-                                text.push(' ');
-                                text.push_str(&note);
+            let applied = res.is_ok();
+            // The dialog only owns its own stage. Everything about the written data goes through
+            // app-level state below, so it runs even when the dialog was reset or closed meanwhile.
+            let dialog_current = this
+                .update(cx, |this, cx| {
+                    let current = this.op_gen == op_gen;
+                    match &res {
+                        Ok((outcome, _, remembered)) => {
+                            // Describes the secret store, not the dialog: always follows the outcome.
+                            this.remembered_before =
+                                next_remembered_before(this.remembered_before, *remembered);
+                            if current {
+                                this.clear_passphrases(cx);
+                                this.stage = SyncStage::Done(outcome.clone(), *remembered);
                             }
-                            cx.emit(AppRequest::Toast(ToastLevel::Success, text));
                         }
-                        if fx.update_dialog {
-                            this.clear_passphrases(cx);
-                            match remembered {
-                                RememberOutcome::Saved => this.remembered_before = true,
-                                RememberOutcome::Forgotten => this.remembered_before = false,
-                                _ => {}
+                        Err(e) if current => {
+                            let (msg, locked, remote_changed) = describe_sync_error(e);
+                            if !remote_changed {
+                                this.clear_passphrases(cx);
                             }
-                            this.stage = SyncStage::Done(outcome, remembered);
+                            this.stage = SyncStage::Failed {
+                                message: msg.clone(),
+                                locked,
+                                remote_changed,
+                            };
+                            this.error = Some((msg, locked));
                         }
+                        Err(_) => {}
                     }
-                    Err(e) => {
-                        if !fx.update_dialog {
-                            return;
-                        }
-                        let (msg, locked, remote_changed) = describe_sync_error(&e);
-                        if !remote_changed {
-                            this.clear_passphrases(cx);
-                        }
-                        this.stage = SyncStage::Failed {
-                            message: msg.clone(),
-                            locked,
-                            remote_changed,
-                        };
-                        this.error = Some((msg, locked));
+                    cx.notify();
+                    current
+                })
+                .unwrap_or(false);
+            let fx = completion_effects(applied, dialog_current);
+            if let Ok((outcome, stamp, remembered)) = res {
+                let _ = cx.update(|cx| {
+                    if fx.notify_hub {
+                        crate::window_hub::on_manual_sync_completed(
+                            &applied_path,
+                            outcome.revision,
+                            stamp,
+                            cx,
+                        );
                     }
-                }
-                cx.notify();
-            });
+                    if fx.refresh {
+                        crate::window_hub::broadcast_bookmarks_changed(cx);
+                        crate::window_hub::broadcast_layouts_changed(None, cx);
+                        crate::window_hub::reload_all(true, None, cx);
+                    }
+                    if fx.toast {
+                        let mut text = sync_toast_text(&outcome);
+                        // The Done step shows the passphrase note; without it, say it here.
+                        if !fx.update_dialog
+                            && let Some(note) = remembered.notice()
+                        {
+                            text.push(' ');
+                            text.push_str(&note);
+                        }
+                        crate::window_hub::toast_active(ToastLevel::Success, text, cx);
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -1907,6 +1921,17 @@ mod tests {
             completion_effects(false, false),
             CompletionEffects::default()
         );
+    }
+
+    #[test]
+    fn remembered_state_follows_the_outcome_even_for_a_reset_dialog() {
+        assert!(next_remembered_before(false, RememberOutcome::Saved));
+        assert!(!next_remembered_before(true, RememberOutcome::Forgotten));
+        assert!(next_remembered_before(true, RememberOutcome::Unchanged));
+        assert!(!next_remembered_before(
+            false,
+            RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)
+        ));
     }
 
     #[test]
