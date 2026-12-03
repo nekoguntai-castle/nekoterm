@@ -950,7 +950,7 @@ pub struct Root {
     /// A custom theme's colours as Settings is editing them, shown on the active tab's panes
     /// that use that theme (`appearance::edited_colours`). Dropped with the preview when Settings
     /// closes.
-    theme_edits: Option<nekoterm_store::Theme>,
+    theme_edits: Option<Box<nekoterm_store::Theme>>,
     /// Renderer themes made from `theme_edits`, per minimum contrast; emptied whenever it changes.
     edits_cache: HashMap<String, Arc<Theme>>,
     palette: Palette,
@@ -3175,7 +3175,7 @@ impl Root {
         s.log = log;
         let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
         let theme = if let Some(edited) =
-            appearance::edited_colours(self.theme_edits.as_ref(), &id, in_active_tab)
+            appearance::edited_colours(self.theme_edits.as_deref(), &id, in_active_tab)
         {
             Self::edited_theme(&mut self.edits_cache, edited, s.min_contrast)
         } else {
@@ -6924,7 +6924,7 @@ impl Root {
     /// Show a custom theme's colours as they are being edited (`None`: its stored colours).
     fn set_theme_edits(
         &mut self,
-        t: Option<nekoterm_store::Theme>,
+        t: Option<Box<nekoterm_store::Theme>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
