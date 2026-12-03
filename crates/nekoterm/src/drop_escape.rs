@@ -268,7 +268,7 @@ fn windows_path_to_wsl(raw: &str) -> String {
     raw.to_string()
 }
 
-fn normalize_remote_abs_dir(raw: &str) -> Option<String> {
+pub(crate) fn normalize_remote_abs_dir(raw: &str) -> Option<String> {
     if raw.is_empty()
         || raw.len() > MAX_REMOTE_DIR_BYTES
         || !raw.starts_with('/')
