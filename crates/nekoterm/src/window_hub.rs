@@ -43,17 +43,21 @@ pub fn min_window_size() -> gpui::Size<gpui::Pixels> {
     size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))
 }
 
-/// Clamp an initial or cascaded window size so it never falls below the minimum window size.
 /// Size of a window opened with no other window to copy: three quarters of the screen, at least 1000 x 640
 /// (the size the end-to-end scripts look for; their 1280 x 800 screen gives exactly that) and at
-/// most 1600 x 1000, and never larger than the screen. `screen` is the display size in logical
+/// most 1600 x 1000, never larger than the screen and, when the screen is short, leaving room for a
+/// taskbar or dock (`SCREEN_SLACK`). `screen` is the display size in logical
 /// pixels, when known.
 pub fn first_window_size(screen: Option<(f32, f32)>) -> gpui::Size<gpui::Pixels> {
     const SHARE: f32 = 0.75;
+    /// Height a taskbar or dock may take at the screen edge.
+    const SCREEN_SLACK: f32 = 48.0;
     let (w, h) = match screen {
         Some((sw, sh)) if sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0 => (
             (sw * SHARE).clamp(FIRST_WIDTH, 1600.0).min(sw),
-            (sh * SHARE).clamp(FIRST_HEIGHT, 1000.0).min(sh),
+            (sh * SHARE)
+                .clamp(FIRST_HEIGHT, 1000.0)
+                .min(sh - SCREEN_SLACK),
         ),
         _ => (FIRST_WIDTH, FIRST_HEIGHT),
     };
@@ -64,6 +68,7 @@ pub fn first_window_size(screen: Option<(f32, f32)>) -> gpui::Size<gpui::Pixels>
 const FIRST_WIDTH: f32 = 1000.0;
 const FIRST_HEIGHT: f32 = 640.0;
 
+/// Clamp an initial or cascaded window size so it never falls below the minimum window size.
 pub fn clamp_window_size(s: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
     let w = f32::from(s.width);
     let h = f32::from(s.height);
@@ -3121,12 +3126,17 @@ mod tests {
             (w - 1226.25).abs() < 0.01 && (h - 817.5).abs() < 0.01,
             "{w} x {h}"
         );
-        // Capped on a large screen, never larger than a small one, never below the minimum.
+        // Capped on a large screen, never below the minimum.
         assert_eq!(
             wh(first_window_size(Some((3840.0, 2160.0)))),
             (1600.0, 1000.0)
         );
-        assert_eq!(wh(first_window_size(Some((900.0, 600.0)))), (900.0, 600.0));
+        // A short screen keeps room for the taskbar.
+        assert_eq!(wh(first_window_size(Some((900.0, 600.0)))), (900.0, 552.0));
+        assert_eq!(
+            wh(first_window_size(Some((1024.0, 600.0)))),
+            (1000.0, 552.0)
+        );
         assert_eq!(
             wh(first_window_size(Some((500.0, 400.0)))),
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)

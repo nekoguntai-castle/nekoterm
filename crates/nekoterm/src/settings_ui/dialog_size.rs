@@ -34,7 +34,11 @@ fn max_height(vh: f32) -> f32 {
     crate::ui::modal::max_height_for(vh)
 }
 
+/// Widest the dialog may be. Falls back like `max_height` when the window has not been laid out.
 fn max_width(vw: f32) -> f32 {
+    if vw < 100.0 {
+        return DEFAULT_MIN_WIDTH;
+    }
     (vw - 2.0 * SIDE_MARGIN).max(0.0)
 }
 
@@ -57,8 +61,9 @@ pub fn fit(size: (f32, f32), vw: f32, vh: f32) -> (f32, f32) {
     )
 }
 
-/// The size the person dragged the dialog to, if any (both keys present, finite and positive).
-pub fn chosen(s: &AppSettings) -> Option<(f32, f32)> {
+/// The width and height the person dragged the dialog to, each if set (finite and positive). An
+/// edge grip sets one of them; the other keeps following the window.
+pub fn chosen(s: &AppSettings) -> (Option<f32>, Option<f32>) {
     let get = |k: &str| {
         s.extra
             .get(k)
@@ -66,15 +71,13 @@ pub fn chosen(s: &AppSettings) -> Option<(f32, f32)> {
             .map(|v| v as f32)
             .filter(|v| v.is_finite() && *v > 0.0)
     };
-    Some((get(WIDTH_KEY)?, get(HEIGHT_KEY)?))
+    (get(WIDTH_KEY), get(HEIGHT_KEY))
 }
 
-/// The size to draw: the dragged one or the default, fitted to the window.
-pub fn effective(chosen: Option<(f32, f32)>, vw: f32, vh: f32) -> (f32, f32) {
-    match chosen {
-        Some(c) => fit(c, vw, vh),
-        None => default_size(vw, vh),
-    }
+/// The size to draw: per axis the dragged value or the default, fitted to the window.
+pub fn effective(chosen: (Option<f32>, Option<f32>), vw: f32, vh: f32) -> (f32, f32) {
+    let d = default_size(vw, vh);
+    fit((chosen.0.unwrap_or(d.0), chosen.1.unwrap_or(d.1)), vw, vh)
 }
 
 /// Height of the page area (section list and page) in a dialog `dialog_h` tall.
@@ -122,12 +125,16 @@ impl Drag {
     }
 }
 
-/// Store `size` as the person's choice (rounded to whole pixels).
-pub fn store(s: &mut AppSettings, size: (f32, f32)) {
-    s.extra
-        .insert(WIDTH_KEY.into(), serde_json::json!(size.0.round() as f64));
-    s.extra
-        .insert(HEIGHT_KEY.into(), serde_json::json!(size.1.round() as f64));
+/// Store the axes `grip` moves as the person's choice (rounded to whole pixels).
+pub fn store(s: &mut AppSettings, grip: Grip, size: (f32, f32)) {
+    if grip.moves_width() {
+        s.extra
+            .insert(WIDTH_KEY.into(), serde_json::json!(size.0.round() as f64));
+    }
+    if grip.moves_height() {
+        s.extra
+            .insert(HEIGHT_KEY.into(), serde_json::json!(size.1.round() as f64));
+    }
 }
 
 /// Forget the person's choice: Settings opens at the default size again.
@@ -177,21 +184,28 @@ mod tests {
     #[test]
     fn a_dragged_size_is_kept_forgotten_and_ignored_when_broken() {
         let mut s = AppSettings::default();
-        assert_eq!(chosen(&s), None);
-        store(&mut s, (901.4, 700.6));
-        assert_eq!(chosen(&s), Some((901.0, 701.0)));
+        assert_eq!(chosen(&s), (None, None));
+        store(&mut s, Grip::Corner, (901.4, 700.6));
+        assert_eq!(chosen(&s), (Some(901.0), Some(701.0)));
         // Used next time, fitted to the window it opens in.
         assert!(close(effective(chosen(&s), 1600.0, 1000.0), (901.0, 701.0)));
         assert!(close(effective(chosen(&s), 1000.0, 640.0), (901.0, 588.8)));
         forget(&mut s);
-        assert_eq!(chosen(&s), None);
-        // Half a pair, a string or a negative number counts as no choice.
-        s.extra.insert(WIDTH_KEY.into(), serde_json::json!(900));
-        assert_eq!(chosen(&s), None);
-        s.extra.insert(HEIGHT_KEY.into(), serde_json::json!("tall"));
-        assert_eq!(chosen(&s), None);
+        assert_eq!(chosen(&s), (None, None));
+        // An edge grip keeps only its axis; the other one keeps following the window.
+        store(&mut s, Grip::Right, (900.0, 500.0));
+        assert_eq!(chosen(&s), (Some(900.0), None));
+        assert!(close(effective(chosen(&s), 1600.0, 1000.0), (900.0, 920.0)));
+        forget(&mut s);
+        store(&mut s, Grip::Bottom, (900.0, 500.0));
+        assert_eq!(chosen(&s), (None, Some(500.0)));
+        // A string or a negative number counts as no choice.
+        s.extra.insert(WIDTH_KEY.into(), serde_json::json!("wide"));
         s.extra.insert(HEIGHT_KEY.into(), serde_json::json!(-5));
-        assert_eq!(chosen(&s), None);
+        assert_eq!(chosen(&s), (None, None));
+        // A window not laid out yet (zero size) still gets a usable dialog.
+        let (w, h) = effective((None, None), 0.0, 0.0);
+        assert!(w >= DEFAULT_MIN_WIDTH && h > 0.0, "{w} x {h}");
     }
 
     #[test]
@@ -231,8 +245,9 @@ mod tests {
 use super::SettingsDialog;
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
-    AnyElement, AppContext, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, CursorStyle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 
 /// Payload of a resize drag (gpui needs one to report pointer moves outside the grip).
@@ -347,11 +362,24 @@ impl SettingsDialog {
 
     /// The button was released: keep the size the dialog was dragged to.
     fn end_resize(&mut self, cx: &mut Context<Self>) {
-        self.resize = None;
-        let Some(s) = self.resize_to.take() else {
+        let drag = self.resize.take();
+        let (Some(d), Some(s)) = (drag, self.resize_to.take()) else {
             return;
         };
-        self.queue("settings-size", move |st| store(st, s), cx);
+        // A drag that ended where it started changes nothing: the size keeps following the window.
+        if s == d.size {
+            return;
+        }
+        self.queue("settings-size", move |st| store(st, d.grip, s), cx);
         self.flush(cx);
+    }
+
+    /// A resize whose button release never arrived (focus lost mid-drag): drop the unsaved size, so
+    /// the dialog goes back to the kept or default size and follows the window again.
+    pub(super) fn drop_stale_resize(&mut self, cx: &App) {
+        if self.resize_to.is_some() && !cx.has_active_drag() {
+            self.resize = None;
+            self.resize_to = None;
+        }
     }
 }
