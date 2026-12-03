@@ -838,14 +838,35 @@ pub fn ctrl_click(s: RailState, v: View) -> RailState {
     s.with(PanelMode::pair(s.mode.first(), v))
 }
 
+/// The saved mode once the Quick Commands drawer is toggled off. `saved` is what the saved mode
+/// is while the drawer is up (the drawer alone is stored as the mode), `restored` what the panel
+/// shows now and `prev` the mode the drawer replaced. When only the drawer was saved, the saved
+/// choice goes back to `prev`, not to a transient reveal (Files after a drop) that is showing.
+pub fn quick_saved_after_toggle_off(
+    saved: PanelMode,
+    restored: PanelMode,
+    prev: PanelMode,
+) -> PanelMode {
+    if saved == PanelMode::QUICK_COMMANDS {
+        if prev.shows_quick_commands() {
+            PanelMode::BOOKMARKS
+        } else {
+            prev
+        }
+    } else {
+        restored
+    }
+}
+
 /// The Quick commands shortcut. `prev` is the mode to go back to when the drawer is alone.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
 /// * Shown alone: back to `prev`.
 /// * In the saved mode but the panel collapsed: the panel opens as it was (a pair comes back).
-/// * Not in the mode: shown alone, and the mode it replaced is remembered as `prev`.
+/// * Not in the mode: shown alone, and the user's saved mode (`saved`, not a
+///   transient reveal such as Files after a drop) is remembered as `prev`.
 ///
 /// Returns the new state and the new `prev`.
-pub fn quick_toggle(s: RailState, prev: PanelMode) -> (RailState, PanelMode) {
+pub fn quick_toggle(s: RailState, saved: PanelMode, prev: PanelMode) -> (RailState, PanelMode) {
     let qc = View::QuickCommands;
     if s.is_shown(qc) {
         if s.mode == PanelMode::QUICK_COMMANDS {
@@ -861,7 +882,14 @@ pub fn quick_toggle(s: RailState, prev: PanelMode) -> (RailState, PanelMode) {
     } else if s.mode.shows_quick_commands() {
         (s.with(s.mode), prev)
     } else {
-        (s.with(PanelMode::QUICK_COMMANDS), s.mode)
+        // A saved mode that already holds the drawer (it was stored when the drawer went up and
+        // a transient reveal hid it) is not the mode the drawer replaces: keep `prev`.
+        let replaced = if saved.shows_quick_commands() {
+            prev
+        } else {
+            saved
+        };
+        (s.with(PanelMode::QUICK_COMMANDS), replaced)
     }
 }
 
@@ -2216,6 +2244,7 @@ mod tests {
         assert_eq!(
             quick_toggle(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
+                PanelMode::pair(LocalFiles, QuickCommands),
                 PanelMode::BOOKMARKS
             )
             .0,
@@ -2382,7 +2411,11 @@ mod tests {
         let qc = QuickCommands;
         let prev = PanelMode::BOOKMARKS;
         // From another mode: the drawer alone, and that mode is remembered.
-        let (s, p) = quick_toggle(rs(PanelMode::BOOKMARKS_FILES, true), prev);
+        let (s, p) = quick_toggle(
+            rs(PanelMode::BOOKMARKS_FILES, true),
+            PanelMode::BOOKMARKS_FILES,
+            prev,
+        );
         assert_eq!(
             (s, p),
             (
@@ -2391,23 +2424,99 @@ mod tests {
             )
         );
         // Alone: back to what it replaced.
-        let (s2, _) = quick_toggle(s, p);
+        let (s2, _) = quick_toggle(s, PanelMode::BOOKMARKS_FILES, p);
         assert_eq!(s2, rs(PanelMode::BOOKMARKS_FILES, true));
         // Alone with a remembered mode that has it too: the bookmark list.
         let (s3, _) = quick_toggle(
             rs(PanelMode::QUICK_COMMANDS, true),
             PanelMode::QUICK_COMMANDS,
+            PanelMode::QUICK_COMMANDS,
         );
         assert_eq!(s3.mode, PanelMode::BOOKMARKS);
         // In a pair: only the drawer goes; the other view stays; the remembered mode is kept.
         let pair = rs(PanelMode::pair(Files, qc), true);
-        let (s4, p4) = quick_toggle(pair, PanelMode::RECENT);
+        let (s4, p4) = quick_toggle(pair, pair.mode, PanelMode::RECENT);
         assert_eq!((s4, p4), (rs(PanelMode::FILES, true), PanelMode::RECENT));
         let pair2 = rs(PanelMode::pair(qc, Recent), true);
-        assert_eq!(quick_toggle(pair2, prev).0, rs(PanelMode::RECENT, true));
+        assert_eq!(
+            quick_toggle(pair2, pair2.mode, prev).0,
+            rs(PanelMode::RECENT, true)
+        );
         // Collapsed with the drawer in a pair: the panel opens as it was.
-        let (s5, p5) = quick_toggle(rs(PanelMode::pair(Files, qc), false), prev);
+        let (s5, p5) = quick_toggle(
+            rs(PanelMode::pair(Files, qc), false),
+            PanelMode::pair(Files, qc),
+            prev,
+        );
         assert_eq!((s5, p5), (rs(PanelMode::pair(Files, qc), true), prev));
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_remembers_the_saved_mode_not_a_transient_reveal() {
+        // Saved: Bookmarks. A drop revealed Files for now, so the panel shows Bookmarks + Files.
+        let shown = PanelMode::BOOKMARKS_FILES;
+        let saved = PanelMode::BOOKMARKS;
+        let (s, p) = quick_toggle(rs(shown, true), saved, PanelMode::BOOKMARKS);
+        assert_eq!(s, rs(PanelMode::QUICK_COMMANDS, true));
+        assert_eq!(p, saved, "the mode to come back to is the saved one");
+        // Toggled off again: the saved choice is what is restored.
+        let (s2, _) = quick_toggle(s, saved, p);
+        assert_eq!(s2.mode, saved);
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_keeps_the_pick_made_before_the_drawer() {
+        // Saved: Recent. The drawer goes up (the drawer alone is stored as the mode).
+        let (s, prev) = quick_toggle(
+            rs(PanelMode::RECENT, true),
+            PanelMode::RECENT,
+            PanelMode::RECENT,
+        );
+        assert_eq!(
+            (s.mode, prev),
+            (PanelMode::QUICK_COMMANDS, PanelMode::RECENT)
+        );
+        let saved = PanelMode::QUICK_COMMANDS;
+        // A transient reveal hides the drawer for now (Bookmarks shown, saved still the drawer).
+        let shown = rs(PanelMode::BOOKMARKS, true);
+        // Toggled on: the mode it replaces is still the pick made before, not the stored drawer.
+        let (s, prev) = quick_toggle(shown, saved, prev);
+        assert_eq!(
+            (s.mode, prev),
+            (PanelMode::QUICK_COMMANDS, PanelMode::RECENT)
+        );
+        // Toggled off: back to Recent, and that is what is saved.
+        let (s, prev) = quick_toggle(s, saved, prev);
+        assert_eq!(s.mode, PanelMode::RECENT);
+        assert_eq!(
+            quick_saved_after_toggle_off(saved, s.mode, prev),
+            PanelMode::RECENT
+        );
+    }
+
+    #[test]
+    fn toggling_the_drawer_off_saves_the_pick_before_it_not_a_transient_reveal() {
+        let qc = QuickCommands;
+        let prev = PanelMode::RECENT;
+        // The drawer alone was saved; Files was revealed beside it, then the drawer is hidden.
+        assert_eq!(
+            quick_saved_after_toggle_off(PanelMode::QUICK_COMMANDS, PanelMode::FILES, prev),
+            prev
+        );
+        // A pair the user chose (Files + the drawer) keeps what is left of it.
+        assert_eq!(
+            quick_saved_after_toggle_off(PanelMode::pair(Files, qc), PanelMode::FILES, prev),
+            PanelMode::FILES
+        );
+        // Drawer alone with a remembered mode that has the drawer too: the bookmark list.
+        assert_eq!(
+            quick_saved_after_toggle_off(
+                PanelMode::QUICK_COMMANDS,
+                PanelMode::BOOKMARKS,
+                PanelMode::QUICK_COMMANDS
+            ),
+            PanelMode::BOOKMARKS
+        );
     }
 
     #[test]
