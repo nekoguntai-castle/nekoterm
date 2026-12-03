@@ -59,6 +59,19 @@ fn wait_written(log: &SessionLog, bytes: u64) -> LogStats {
     }
 }
 
+/// Wait until every chunk in `range` is on disk. The logger buffers its writes and flushes them
+/// within a second of going idle, so `bytes_written` can run ahead of what the files hold.
+fn wait_on_disk(p: &Path, keep: usize, range: std::ops::Range<usize>) -> usize {
+    let t0 = Instant::now();
+    loop {
+        let n = count_present(&all_text(p, keep), range.clone());
+        if n == range.len() || t0.elapsed() > Duration::from_secs(10) {
+            return n;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// No gap: a numbered file exists only if every lower number does.
 fn assert_no_gap(p: &Path, keep: usize) {
     let mut missing = false;
@@ -113,9 +126,8 @@ fn held_while_logging(hold_current: bool) {
     assert_eq!(st.rotations, rotations_before, "{st:?}");
     assert_no_gap(&p, keep);
     assert!(numbered(&p, 1).exists(), "name.log.1 vanished");
-    // Nothing logged while held is lost: it is all in the files.
-    let all = all_text(&p, keep);
-    assert_eq!(count_present(&all, first_held..sent), sent - first_held);
+    // Nothing logged while held is lost: it all reaches the files.
+    assert_eq!(wait_on_disk(&p, keep, first_held..sent), sent - first_held);
 
     // Released: rotation resumes on a later write.
     drop(holder);
