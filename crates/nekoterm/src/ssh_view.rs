@@ -680,6 +680,11 @@ pub enum SshEvent {
         paths: Vec<PathBuf>,
         reported_cwd: Option<String>,
     },
+    /// Server file(s) were dropped onto the running SSH terminal pane: paste text and its browser.
+    RemoteDrop {
+        origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
+        text: String,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -3601,6 +3606,15 @@ impl SshView {
             }),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
+            ViewEvent::RemoteDrop { origin, text } => {
+                if matches!(this.state, State::Running) && !this.files_mode && this.prompt.is_none()
+                {
+                    cx.emit(SshEvent::RemoteDrop {
+                        origin: origin.clone(),
+                        text: text.clone(),
+                    });
+                }
+            }
             ViewEvent::ExternalDrop(paths) => {
                 if matches!(this.state, State::Running) && !this.files_mode && this.prompt.is_none()
                 {
