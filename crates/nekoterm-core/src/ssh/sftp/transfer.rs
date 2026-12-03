@@ -1990,7 +1990,8 @@ async fn tail_matches(src: &Place, dst: &Dest, have: u64, n: usize) -> Result<bo
     let tail_off = have - tail as u64;
     // Head and tail touch or overlap: one read covers both.
     let ranges: Vec<(u64, usize)> = if tail == 0 || tail_off <= head as u64 {
-        // Here `have <= head + tail`, so the whole range is small.
+        // `tail == 0`: the head only. Otherwise the tail starts inside the head or right at its end, so
+        // `[0, have)` is one range (`have <= head + tail`).
         vec![(
             0,
             if tail == 0 {
