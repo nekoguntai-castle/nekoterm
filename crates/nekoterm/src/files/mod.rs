@@ -836,6 +836,11 @@ impl FilesView {
             .filter(|s| !s.is_empty())
     }
 
+    /// True while the user is typing a path in the path field.
+    pub fn is_editing_path(&self) -> bool {
+        self.editing_path
+    }
+
     /// True while an SFTP session is attached and active.
     pub fn is_connected(&self) -> bool {
         self.link == Link::Up

@@ -1784,6 +1784,14 @@ static REGISTRY: &[SettingInfo] = &[
         "With both browsers shown: local above remote, or side by side",
     ),
     row(
+        "ui.files_follow_terminal",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        None,
+        "Files view follows the terminal",
+        "The docked remote browser goes to the folder the active SSH terminal's shell reports",
+    ),
+    row(
         "ui.expanded_groups",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),
