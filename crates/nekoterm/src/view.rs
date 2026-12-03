@@ -1127,6 +1127,11 @@ impl TerminalView {
     /// Untrusted server text — only used as an editable, user-confirmed suggestion in the SSH
     /// drop-upload dialog, never acted upon silently.
     pub fn reported_cwd(&self) -> Option<String> {
+        self.reported_dir().map(|(_, p)| p)
+    }
+
+    /// Like [`Self::reported_cwd`], with the host the report named (untrusted too).
+    pub fn reported_dir(&self) -> Option<(Option<String>, String)> {
         let s = self.lifecycle.running()?;
         let g = s
             .terminal
@@ -1138,7 +1143,7 @@ impl TerminalView {
         if r.dir.altered {
             return None;
         }
-        Some(r.dir.path.clone())
+        Some((r.dir.host.clone(), r.dir.path.clone()))
     }
 
     fn effective_shell_kind(&self) -> ShellKind {
