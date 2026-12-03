@@ -162,7 +162,10 @@ impl Root {
                 &bg_effect::system_support,
             )
         });
-        let plan = tab_plan(active, &others);
+        let tab = tab_plan(active, &others);
+        self.terminal_see_through = tab.mode != Mode::Solid;
+        let chrome = bg_effect::chrome_opacity(&self.settings);
+        let plan = bg_effect::window_plan(tab, chrome, tab.wanted, &bg_effect::system_support);
         let before = (self.window.mode, self.window.alpha);
         if self.owns_window_globals(window, cx)
             && cx
@@ -175,6 +178,7 @@ impl Root {
             if plan.mode == self.window.mode {
                 self.window.alpha = plan.alpha();
             }
+            self.sync_chrome_alpha(chrome, window, cx);
             return before != (self.window.mode, self.window.alpha);
         }
         let step = frame_step(self.window.frame_extended, plan.mode);
@@ -223,7 +227,22 @@ impl Root {
                 self.backdrop_failure.clone(),
             ));
         }
+        self.sync_chrome_alpha(chrome, window, cx);
         before != (self.window.mode, self.window.alpha)
+    }
+
+    /// Draw the chrome at its own opacity while the window is see-through (`bg_effect::chrome_alpha`).
+    fn sync_chrome_alpha(&mut self, chrome: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let alpha = bg_effect::chrome_alpha(self.window.see_through(), chrome);
+        if self.palette.chrome_alpha == alpha {
+            return;
+        }
+        self.palette.chrome_alpha = alpha;
+        if self.owns_window_globals(window, cx) {
+            cx.set_global(self.palette);
+        }
+        // The sidebar and other views draw from the palette global: redraw them all.
+        cx.refresh_windows();
     }
 
     /// Start decoding the pictures the panes ask for (once per file) and say why the active one

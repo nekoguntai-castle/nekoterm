@@ -946,6 +946,8 @@ pub struct Root {
     last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     theme_cache: HashMap<String, Arc<Theme>>,
+    /// The shown tab's terminals are see-through (`tab_plan`), apart from the chrome's opacity.
+    terminal_see_through: bool,
     preview: Option<String>,
     /// A custom theme's colours as Settings is editing them, shown on the active tab's panes
     /// that use that theme (`appearance::edited_colours`). Dropped with the preview when Settings
@@ -988,6 +990,14 @@ pub struct Root {
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The Files side the user chose (what is saved); `panel.side` may show more for now.
     panel_saved_side: crate::left_panel::FilesSide,
+    /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
+    /// the last terminal look acted on and the saves in flight (see `files_follow`).
+    follow_terminal: bool,
+    follow_pending_writes: u32,
+    follow_written_gen: Option<u64>,
+    /// The host each pane first reported (see `files_follow::accept_host`).
+    follow_hosts: HashMap<PaneId, String>,
+    follow_last: Option<crate::files_follow::Seen<PaneId>>,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
     /// Where the panel body (under the Show switch) and the browsers' area last painted:
@@ -1551,6 +1561,7 @@ impl Root {
             backdrop_failed_for: None,
             themes,
             theme_cache: HashMap::new(),
+            terminal_see_through: false,
             profiles,
             look_gen: 0,
             seen_tree_gen: 0,
@@ -1582,6 +1593,11 @@ impl Root {
             pending_drop_uploads: HashMap::new(),
             panel_saved_mode: Default::default(),
             panel_saved_side: Default::default(),
+            follow_terminal: false,
+            follow_pending_writes: 0,
+            follow_written_gen: None,
+            follow_hosts: HashMap::new(),
+            follow_last: None,
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
@@ -3117,7 +3133,10 @@ impl Root {
         // The chrome follows the saved theme; a preview shows on the active terminal only.
         let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
+        // The chrome opacity follows the window, not the theme (`sync_chrome_alpha`).
+        let chrome_alpha = self.palette.chrome_alpha;
         self.palette = Palette::from_theme(t);
+        self.palette.chrome_alpha = chrome_alpha;
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
@@ -6426,6 +6445,7 @@ impl Root {
 
     /// Move gpui focus to whoever owns the keyboard, if it is not there already.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_terminal_check(cx);
         self.sync_focus_with(false, window, cx);
     }
 
@@ -7799,6 +7819,8 @@ impl Root {
             Action::OpenFiles => self.open_files(None, window, cx),
             Action::PortForwards => self.open_port_forwards(window, cx),
             Action::FilesArrangement => self.toggle_arrangement(window, cx),
+            Action::FilesFollowTerminal => self.toggle_follow_terminal(cx),
+            Action::FilesGoTerminalFolder => self.go_terminal_folder(cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
@@ -11751,6 +11773,12 @@ impl Root {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            // A window see-through only for its chrome keeps the terminal area solid: gaps between
+            // panes and an empty area do not show the desktop.
+            .when(
+                self.window.see_through() && !self.terminal_see_through,
+                |d| d.bg(hsla(self.palette.bg)),
+            )
             .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
@@ -13239,7 +13267,7 @@ impl Render for Root {
             .w_full()
             .h(px(TAB_BAR_HEIGHT))
             .flex_none()
-            .bg(hsla(p.panel))
+            .bg(p.chrome(p.panel))
             .children(crate::ui::titlebar::left_inset(titlebar_layout))
             .child(
                 div()
@@ -13448,7 +13476,7 @@ impl Render for Root {
                                 .w(px(self.sidebar_width))
                                 .flex_none()
                                 .h_full()
-                                .bg(hsla(p.panel))
+                                .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
                                 .child(self.left_column(window, cx)),
                         )

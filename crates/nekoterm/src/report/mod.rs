@@ -27,6 +27,7 @@ pub const LOG_LINES: usize = 200;
 /// one exists in the registry, is not marked secret-adjacent and is not a list or a map.
 pub const SETTINGS: &[&str] = &[
     "ui.window_opacity",
+    "ui.chrome_opacity",
     "ui.window_backdrop",
     "ui.right_click",
     "ui.bell",
