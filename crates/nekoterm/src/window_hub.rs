@@ -11,7 +11,6 @@ use crate::app::{
 };
 use crate::files::board;
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
-use crate::ssh_view::SshView;
 use crate::ui::broadcast::{self, Broadcast, Ended};
 use crate::ui::palette::Palette;
 use crate::ui::panes::{DetachedTab, Layout, PaneId};
@@ -2207,7 +2206,7 @@ pub fn run_quick_in_panes(
 pub type DetachedPayload = (
     DetachedTab<crate::root::PaneState>,
     Vec<(PaneId, crate::quick_save::TakenEntry)>,
-    Vec<(crate::x11::AskRequest, WeakEntity<SshView>)>,
+    crate::root::MovedAsks,
 );
 
 // ---------------------------------------------------------------- watch-folder auto-sync
