@@ -2443,7 +2443,7 @@ impl Root {
                     ViewEvent::InbandTransferChanged => {
                         this.notify_transfers_changed(cx);
                     }
-                    ViewEvent::ExternalDrop(_) => {}
+                    ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
                 })
             }
             Pane::Ssh(view) => {
@@ -2557,6 +2557,9 @@ impl Root {
                         reported_cwd,
                     } => {
                         this.ssh_external_drop(id, paths.clone(), reported_cwd.clone(), window, cx)
+                    }
+                    SshEvent::RemoteDrop { origin, text } => {
+                        this.ssh_remote_drop(id, origin.clone(), text.clone(), window, cx)
                     }
                     SshEvent::FilesLocalChanged(p) => {
                         this.refresh_local_if_affected(p, cx);

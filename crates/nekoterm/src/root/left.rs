@@ -738,6 +738,57 @@ impl Root {
         let files = ssh.read(cx).files_view()?;
         files.read(cx).cwd_str().map(str::to_string)
     }
+    /// The host of the SSH session whose Files view is `origin` (in a tab or docked).
+    fn host_of_files_view(
+        &self,
+        origin: &gpui::WeakEntity<crate::files::FilesView>,
+        cx: &gpui::App,
+    ) -> Option<files_toggle::HostKey> {
+        let origin = origin.upgrade()?;
+        let in_tabs = self.ws.panes().find_map(|(_, ps)| match &ps.view {
+            Pane::Ssh(v) if v.read(cx).files_view().as_ref() == Some(&origin) => {
+                Some(v.read(cx).host_key())
+            }
+            _ => None,
+        });
+        in_tabs.or_else(|| {
+            self.docks.iter().find_map(|d| match &d.state.view {
+                Pane::Ssh(v) if v.read(cx).files_view().as_ref() == Some(&origin) => {
+                    Some(v.read(cx).host_key())
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Server files were dropped on the SSH terminal `pane_id`: paste their paths when the
+    /// browser they came from belongs to the same host, else say why not.
+    pub(super) fn ssh_remote_drop(
+        &mut self,
+        pane_id: PaneId,
+        origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(Pane::Ssh(v)) = self.ws.pane(pane_id).map(|ps| ps.view.clone()) else {
+            return;
+        };
+        let terminal_host = v.read(cx).host_key();
+        let browser_host = origin.and_then(|o| self.host_of_files_view(&o, cx));
+        if crate::term_drop::same_host(&terminal_host, browser_host.as_ref()) {
+            self.paste_in(pane_id, text, false, false, window, cx);
+        } else {
+            self.toast(
+                ToastLevel::Warning,
+                crate::term_drop::OTHER_HOST_NOTICE.into(),
+                cx,
+            );
+        }
+    }
 
     /// Handle OS file(s) dropped onto a running SSH terminal pane: always open the confirmation
     /// dialog so untrusted OSC 7 CWD text is verified before uploading (or offer pasting paths).

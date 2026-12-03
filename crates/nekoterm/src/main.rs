@@ -110,6 +110,7 @@ mod tab_activity;
 mod tab_label;
 mod tab_mark;
 mod tab_tint;
+mod term_drop;
 mod term_menu;
 mod terminal;
 mod theme;
