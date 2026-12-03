@@ -153,7 +153,19 @@ impl Root {
 
     /// Is the dedicated Quick Commands drawer currently shown in the left panel?
     pub(super) fn quick_drawer_shown(&self) -> bool {
-        self.sidebar_visible && self.panel.mode.shows_quick_commands()
+        if !self.sidebar_visible || !self.panel.mode.shows_quick_commands() {
+            return false;
+        }
+        // Beside the Files view in a panel too short for both, it may be folded to a bar.
+        if self.panel.mode.shows_files()
+            && let Some((mut inp, _)) = self.last_plan.get()
+        {
+            inp.state = self.panel;
+            inp.prefer_bookmarks = self.prefer_bookmarks;
+            inp.active = self.files_active;
+            return left_panel::plan(&inp).bookmarks.is_shown();
+        }
+        true
     }
 
     /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
@@ -338,15 +350,15 @@ impl Root {
             .update(cx, |q, cx| q.set_active_bookmark(id, title, cx));
     }
 
-    /// Toggle the Quick Commands drawer in the left panel.
+    /// Toggle the Quick Commands drawer in the left panel (`left_panel::quick_toggle` decides:
+    /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
+    /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (next, prev) = left_panel::quick_toggle(self.rail_state(), self.quick_drawer_prev_mode);
+        self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
-            let restore = if self.quick_drawer_prev_mode.shows_quick_commands() {
-                PanelMode::BOOKMARKS
-            } else {
-                self.quick_drawer_prev_mode
-            };
+            let restore = next.mode;
             self.panel.mode = restore;
             self.panel_saved_mode = restore;
             self.save_panel(cx);
@@ -363,14 +375,11 @@ impl Root {
             cx.notify();
             return;
         }
-        if !self.panel.mode.shows_quick_commands() {
-            self.quick_drawer_prev_mode = self.panel.mode;
-        }
         if !self.sidebar_visible {
             self.quick_drawer_opened_sidebar = true;
             self.apply_sidebar_shown(window, cx);
         }
-        self.set_panel_mode_inner(PanelMode::QUICK_COMMANDS, true, window, cx);
+        self.set_panel_mode_inner(next.mode, true, window, cx);
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
@@ -425,10 +434,7 @@ impl Root {
             self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         }
         // The keyboard cannot stay in a view that is no longer drawn.
-        if (!mode.shows_files() && !mode.shows_quick_commands())
-            || (!mode.shows_bookmarks() && !mode.shows_quick_commands())
-            || (was_in_left && !self.left_has_focus(window, cx))
-        {
+        if was_in_left && !self.left_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
         }
         self.sync_focus(window, cx);
@@ -2211,7 +2217,7 @@ impl Root {
 
     /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
     /// does.
-    fn rail_tip(&self, v: View, shown: bool) -> String {
+    fn rail_tip(&self, v: View, shown: bool, attention: bool) -> String {
         let name = match v {
             View::Files => crate::discover::action_tip(&self.keymap, "Files", &Action::OpenFiles),
             View::Transfers => {
@@ -2233,8 +2239,13 @@ impl Root {
             "Ctrl"
         };
         let state = if shown { " - shown" } else { "" };
+        let note = if attention {
+            " A \"!\" means a server's file browser that is not on screen wants a look: a question to answer or a transfer that failed."
+        } else {
+            ""
+        };
         format!(
-            "{name}{state}. Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more."
+            "{name}{state}. Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{note}"
         )
     }
 
@@ -2279,7 +2290,7 @@ impl Root {
             };
             let color = hsla(if shown { p.selected_text } else { p.text_dim });
             let hover = p.hover;
-            let tip = self.rail_tip(v, shown);
+            let tip = self.rail_tip(v, shown, v == View::Files && attention);
             let mut item = div()
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
@@ -2450,7 +2461,7 @@ impl Root {
                             else {
                                 return;
                             };
-                            let f = left_panel::split_from_pointer(y, top, height);
+                            let f = left_panel::pair_split_at(y, top, height);
                             d1.update(cx, |r, cx| {
                                 r.panel.split = f;
                                 cx.notify();
@@ -2460,7 +2471,7 @@ impl Root {
                         move |dy, _w, cx| {
                             d3.update(cx, |r, cx| {
                                 r.panel.split = left_panel::clamp_split(f64::from(
-                                    r.panel.split + dy / h.max(1.0),
+                                    r.panel.split + dy / (h - left_panel::metrics::GRIP).max(1.0),
                                 ));
                                 r.save_panel(cx);
                                 cx.notify();
@@ -2516,7 +2527,7 @@ impl Root {
                         return;
                     };
                     let y = if files_first {
-                        2.0 * top + input.height - y
+                        left_panel::mirrored_pointer(y, top, input.height)
                     } else {
                         y
                     };
@@ -3027,6 +3038,23 @@ impl Root {
         self.active_menu = Some(ActiveMenu::Files { menu, _sub: sub });
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    /// The same for the rail's icon menu.
+    pub(super) fn check_rail_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_menu, Some(ActiveMenu::Rail { .. })) {
+            return;
+        }
+        if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
     }
 
     /// Close the menu when what it was for is gone: the window lost focus, a dialog or the
