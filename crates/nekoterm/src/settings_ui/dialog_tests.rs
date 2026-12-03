@@ -719,3 +719,89 @@ fn leaving_themes_clears_dirty_draft_and_unblocks_backdrop_dismiss(cx: &mut Test
         "leaving Themes via go_to must clear dirty draft and allow backdrop dismiss"
     );
 }
+
+#[gpui::test]
+fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+    cx.simulate_resize(size(px(1400.0), px(900.0)));
+    redraw(cx);
+    let before = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    let grip = cx
+        .debug_bounds("settings-grip-corner")
+        .expect("corner grip drawn");
+    // The grip sits in the dialog's bottom-right corner.
+    assert!((grip.right() - before.right()).abs() < px(1.0));
+    assert!((grip.bottom() - before.bottom()).abs() < px(1.0));
+    let from = grip.center();
+    let to = gpui::point(from.x - px(60.0), from.y - px(40.0));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(
+        gpui::point(from.x - px(10.0), from.y - px(10.0)),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_move(to, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    let after = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    // Centred, so it shrinks by twice the pointer's movement on each axis.
+    let dw = f32::from(before.size.width - after.size.width);
+    let dh = f32::from(before.size.height - after.size.height);
+    assert!((dw - 120.0).abs() < 2.0, "width shrank by {dw}");
+    assert!((dh - 80.0).abs() < 2.0, "height shrank by {dh}");
+    // The size is kept for next time, and the page area followed the dialog.
+    let kept = dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s));
+    let (w, h) = kept.expect("size kept");
+    assert!((w - f32::from(after.size.width)).abs() < 1.0);
+    // The kept height is the dialog's height budget (`CHROME_HEIGHT` is a little more than the
+    // title, search and footer take), so the frame is drawn at or a little inside it.
+    let slack = h - f32::from(after.size.height);
+    assert!((-1.0..=25.0).contains(&slack), "{h} vs {:?}", after.size);
+    // A double click on the corner goes back to the default.
+    let grip = cx
+        .debug_bounds("settings-grip-corner")
+        .expect("corner grip drawn");
+    cx.simulate_click(grip.center(), gpui::Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: grip.center(),
+        modifiers: gpui::Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: grip.center(),
+        modifiers: gpui::Modifiers::none(),
+        click_count: 2,
+    });
+    redraw(cx);
+    assert_eq!(dialog.read_with(cx, |d, _| dialog_size::chosen(&d.s)), None);
+    let reset = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    assert!((reset.size.width - before.size.width).abs() < px(1.0));
+}
+
+#[gpui::test]
+fn the_dialog_grows_with_the_window_and_a_kept_size_fits_a_smaller_one(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::General);
+    redraw(cx);
+    let small = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    // The 1000 x 640 window of the end-to-end scripts: unchanged (their click positions hold).
+    assert!((small.size.width - px(780.0)).abs() < px(1.0), "{small:?}");
+    cx.simulate_resize(size(px(1400.0), px(900.0)));
+    redraw(cx);
+    let big = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    assert!(
+        big.size.width > px(1000.0) && big.size.height > px(800.0),
+        "{big:?}"
+    );
+    // A size kept from a large window is fitted to a small one.
+    dialog.update(cx, |d, _| dialog_size::store(&mut d.s, (1300.0, 850.0)));
+    cx.simulate_resize(size(px(1000.0), px(640.0)));
+    redraw(cx);
+    let fitted = cx.debug_bounds("settings-frame").expect("dialog drawn");
+    assert!(
+        fitted.right() <= px(1000.0) && fitted.bottom() <= px(640.0),
+        "{fitted:?}"
+    );
+}

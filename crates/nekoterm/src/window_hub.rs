@@ -44,6 +44,26 @@ pub fn min_window_size() -> gpui::Size<gpui::Pixels> {
 }
 
 /// Clamp an initial or cascaded window size so it never falls below the minimum window size.
+/// Size of a window opened with no other window to copy: three quarters of the screen, at least 1000 x 640
+/// (the size the end-to-end scripts look for; their 1280 x 800 screen gives exactly that) and at
+/// most 1600 x 1000, and never larger than the screen. `screen` is the display size in logical
+/// pixels, when known.
+pub fn first_window_size(screen: Option<(f32, f32)>) -> gpui::Size<gpui::Pixels> {
+    const SHARE: f32 = 0.75;
+    let (w, h) = match screen {
+        Some((sw, sh)) if sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0 => (
+            (sw * SHARE).clamp(FIRST_WIDTH, 1600.0).min(sw),
+            (sh * SHARE).clamp(FIRST_HEIGHT, 1000.0).min(sh),
+        ),
+        _ => (FIRST_WIDTH, FIRST_HEIGHT),
+    };
+    clamp_window_size(size(px(w), px(h)))
+}
+
+/// Smallest first-window size (and the size used when the screen size is unknown).
+const FIRST_WIDTH: f32 = 1000.0;
+const FIRST_HEIGHT: f32 = 640.0;
+
 pub fn clamp_window_size(s: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
     let w = f32::from(s.width);
     let h = f32::from(s.height);
@@ -534,7 +554,11 @@ pub fn add_cleanups(cleanups: Vec<futures::channel::oneshot::Receiver<bool>>, cx
 /// Open a brand-new OS window running `Root`.
 pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHandle<Root>> {
     ensure_runtime(cx);
-    let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
+    let screen = cx.primary_display().map(|d| {
+        let s = d.bounds().size;
+        (f32::from(s.width), f32::from(s.height))
+    });
+    let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
     if let Some(active) = active_window_handle(cx) {
         let _ = active.update(cx, |_, window, _| {
             let b = window.bounds();
@@ -3076,6 +3100,37 @@ mod tests {
         let min = min_window_size();
         assert_eq!(f32::from(min.width), 640.0);
         assert_eq!(f32::from(min.height), 480.0);
+    }
+
+    #[test]
+    fn the_first_window_follows_the_screen_within_limits() {
+        let wh = |s: gpui::Size<gpui::Pixels>| (f32::from(s.width), f32::from(s.height));
+        // The end-to-end scripts' 1280 x 800 screen still gives the 1000 x 640 they look for.
+        assert_eq!(
+            wh(first_window_size(Some((1280.0, 800.0)))),
+            (1000.0, 640.0)
+        );
+        assert_eq!(wh(first_window_size(None)), (1000.0, 640.0));
+        assert_eq!(
+            wh(first_window_size(Some((f32::NAN, 0.0)))),
+            (1000.0, 640.0)
+        );
+        // A laptop screen of 1635 x 1090 logical pixels (200 % scale) gives three quarters.
+        let (w, h) = wh(first_window_size(Some((1635.0, 1090.0))));
+        assert!(
+            (w - 1226.25).abs() < 0.01 && (h - 817.5).abs() < 0.01,
+            "{w} x {h}"
+        );
+        // Capped on a large screen, never larger than a small one, never below the minimum.
+        assert_eq!(
+            wh(first_window_size(Some((3840.0, 2160.0)))),
+            (1600.0, 1000.0)
+        );
+        assert_eq!(wh(first_window_size(Some((900.0, 600.0)))), (900.0, 600.0));
+        assert_eq!(
+            wh(first_window_size(Some((500.0, 400.0)))),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        );
     }
 
     #[test]
