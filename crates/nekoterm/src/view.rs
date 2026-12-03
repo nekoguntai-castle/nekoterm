@@ -857,7 +857,7 @@ pub struct TerminalView {
     /// Shell kind for local path escaping (inferred from `local_launch` when `None`).
     shell_kind: Option<ShellKind>,
     /// True while an external OS file drag (`ExternalPaths`) is hovering over this pane.
-    external_drag_hover: bool,
+    external_drag_hover: crate::term_drop::Hover,
     /// Cached sticky prompt state keyed by `(content_gen, sticky_prompt_enabled)`.
     sticky_cache: Option<(u64, bool, Option<crate::shell_state::StickyPrompt>)>,
     /// Bumped whenever `settings.triggers` changes so cached `RowShape` entries re-shape.
@@ -960,7 +960,7 @@ impl TerminalView {
             local_launch: None,
             drop_kind: DropTargetKind::StreamPaste,
             shell_kind: None,
-            external_drag_hover: false,
+            external_drag_hover: crate::term_drop::Hover::NotOver,
             sticky_cache: None,
             triggers_gen: 0,
             trigger_alerts: TriggerRateLimiter::default(),
@@ -1158,7 +1158,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if std::mem::take(&mut self.external_drag_hover) {
+        if std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver {
             cx.notify();
         }
         if !crate::ui::focus::terminal_accepts_click(cx) {
@@ -1175,7 +1175,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         use crate::term_drop::{self, Outcome};
-        if std::mem::take(&mut self.external_drag_hover) {
+        if std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver {
             cx.notify();
         }
         if !crate::ui::focus::terminal_accepts_click(cx) {
@@ -2377,7 +2377,7 @@ impl TerminalView {
         self.scrollbar_recent = false;
         self.scrollbar_recent_task = None;
         self.hovered_link = None;
-        self.external_drag_hover = false;
+        self.external_drag_hover = crate::term_drop::Hover::NotOver;
         self.bell_gen = self.bell_gen.wrapping_add(1);
         self.bell_at = None;
         self.bell_task = None;
@@ -3062,7 +3062,7 @@ impl TerminalView {
         let changed = self.last_mouse_pos.take().is_some()
             | std::mem::take(&mut self.scrollbar_hover)
             | self.hovered_link.take().is_some()
-            | std::mem::take(&mut self.external_drag_hover);
+            | (std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver);
         if changed {
             cx.notify();
         }
@@ -3073,7 +3073,7 @@ impl TerminalView {
             | std::mem::take(&mut self.scrollbar_hover)
             | self.hovered_link.take().is_some()
             | self.last_mouse_pos.take().is_some()
-            | std::mem::take(&mut self.external_drag_hover);
+            | (std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver);
         if changed {
             cx.notify();
         }
@@ -3602,8 +3602,8 @@ impl Render for TerminalView {
         if !link_modifier_active(&window.modifiers()) {
             self.hovered_link = None;
         }
-        if self.external_drag_hover && !cx.has_active_drag() {
-            self.external_drag_hover = false;
+        if self.external_drag_hover != crate::term_drop::Hover::NotOver && !cx.has_active_drag() {
+            self.external_drag_hover = crate::term_drop::Hover::NotOver;
         }
         let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = self.lifecycle.error() {
@@ -3683,22 +3683,33 @@ impl Render for TerminalView {
             && !self.inband_blocks_input()
             && crate::ui::focus::terminal_accepts_click(cx);
         if !can_drop_external {
-            self.external_drag_hover = false;
+            self.external_drag_hover = crate::term_drop::Hover::NotOver;
         }
         if can_drop_external {
             let p = crate::ui::palette::current(cx);
             let accent = crate::ui::palette::hsla(p.accent);
+            let drop_kind = self.drop_kind;
             root = root
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
-                .drag_over::<crate::files::rows::DragData>(move |s, _, _, _| {
-                    s.border_2().border_color(accent)
+                .drag_over::<crate::files::rows::DragData>(move |s, d, _w, cx| {
+                    let h = hover_of_files_drag(d, cx);
+                    if crate::term_drop::badge(h, drop_kind).is_some() {
+                        s.border_2().border_color(accent)
+                    } else {
+                        s
+                    }
                 })
                 .on_drag_move::<crate::files::rows::DragData>(cx.listener(
                     |v, ev: &DragMoveEvent<crate::files::rows::DragData>, _w, cx| {
-                        let inside = crate::ui::focus::terminal_accepts_click(cx)
+                        let over = crate::ui::focus::terminal_accepts_click(cx)
                             && ev.bounds.contains(&ev.event.position);
-                        if v.external_drag_hover != inside {
-                            v.external_drag_hover = inside;
+                        let h = if over {
+                            hover_of_files_drag(ev.drag(cx), cx)
+                        } else {
+                            crate::term_drop::Hover::NotOver
+                        };
+                        if v.external_drag_hover != h {
+                            v.external_drag_hover = h;
                             cx.notify();
                         }
                     },
@@ -3707,19 +3718,20 @@ impl Render for TerminalView {
                     |v, ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
                         let inside = crate::ui::focus::terminal_accepts_click(cx)
                             && ev.bounds.contains(&ev.event.position);
-                        if v.external_drag_hover != inside {
-                            v.external_drag_hover = inside;
+                        let h = if inside {
+                            crate::term_drop::Hover::Desktop
+                        } else {
+                            crate::term_drop::Hover::NotOver
+                        };
+                        if v.external_drag_hover != h {
+                            v.external_drag_hover = h;
                             cx.notify();
                         }
                     },
                 ));
-            if self.external_drag_hover {
-                let badge_text = match self.drop_kind {
-                    DropTargetKind::SshRemote => "Drop to upload or paste",
-                    DropTargetKind::LocalShell | DropTargetKind::StreamPaste => {
-                        "Drop to paste path(s)"
-                    }
-                };
+            if let Some(badge_text) =
+                crate::term_drop::badge(self.external_drag_hover, self.drop_kind)
+            {
                 root = root.child(
                     div()
                         .absolute()
@@ -4779,6 +4791,16 @@ fn can_place_duration_badge(
         return None;
     }
     Some(start_col)
+}
+
+/// What dragging in-app files over a terminal means for the highlight (from the cached
+/// resolution of the drag, so it costs nothing per mouse move).
+fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::term_drop::Hover {
+    use crate::term_drop::Hover;
+    match d.resolve(cx).from {
+        crate::files::drag::Place::Local(_) => Hover::LocalItems,
+        crate::files::drag::Place::Remote(_) => Hover::RemoteItems,
+    }
 }
 
 #[cfg(test)]

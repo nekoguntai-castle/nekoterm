@@ -779,17 +779,11 @@ impl Root {
         };
         let terminal_host = v.read(cx).host_key();
         let browser_host = origin.and_then(|o| self.host_of_files_view(&o, cx));
-        if crate::term_drop::same_host(&terminal_host, browser_host.as_ref()) {
-            self.paste_in(pane_id, text, false, false, window, cx);
-        } else {
-            self.toast(
-                ToastLevel::Warning,
-                crate::term_drop::OTHER_HOST_NOTICE.into(),
-                cx,
-            );
+        match crate::term_drop::paste_allowed(&terminal_host, browser_host.as_ref()) {
+            Ok(()) => self.paste_in(pane_id, text, false, false, window, cx),
+            Err(notice) => self.toast(ToastLevel::Warning, notice.into(), cx),
         }
     }
-
     /// Handle OS file(s) dropped onto a running SSH terminal pane: always open the confirmation
     /// dialog so untrusted OSC 7 CWD text is verified before uploading (or offer pasting paths).
     pub(super) fn ssh_external_drop(
