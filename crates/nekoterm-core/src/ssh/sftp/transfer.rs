@@ -158,7 +158,8 @@ pub struct TransferOptions {
     /// walked tree). Set to `false` (for example in directory sync) to skip symlinks even at
     /// the top-level target.
     pub follow_top_level_symlink: bool,
-    /// Bytes at the end of our own temporary file compared with the source before it is continued (0: size only).
+    /// Bytes at the end of our own temporary file compared with the source before it is continued. The first
+    /// 64 KiB are always compared as well (so 0 means "head only", never "size only").
     pub resume_check_bytes: usize,
     /// Bandwidth limit in bytes per second.
     pub rate_limit: Option<u64>,
@@ -183,11 +184,13 @@ pub struct TransferOptions {
     /// local user cannot predict them. Empty (the default) keeps the names predictable, which
     /// the engine defends against (resumed temporary files must be plain, single-link files of
     /// ours) but cannot prevent: the GUI layer should keep one random key per installation and
-    /// pass it here. Changing the key abandons partial files made under the old one.
+    /// pass it here. Changing the key abandons partial files made under the old one. The GUI
+    /// (`files/mod.rs`, `files/edit.rs`) always sets one (the profile's stored key, or a random one in
+    /// private and temporary profiles); the empty default is reachable only from library callers.
     pub resume_key: Vec<u8>,
     /// Optional persisted checkpoint from an earlier interrupted run of this transfer. Verified
     /// against `identity(...)` (including `resume_key`), regular non-symlink status, local file
-    /// identity, size bound (`<= acked` and `<= source size`), and tail bytes before resuming;
+    /// identity, size bound (`<= acked` and `<= source size`), and head and tail bytes before resuming;
     /// falls back cleanly to a fresh temporary file without touching foreign files on any mismatch.
     pub resume_checkpoint: Option<ResumeCheckpoint>,
     /// Stop a transfer attempt that would move more than this many bytes (announced sizes of
@@ -1970,26 +1973,52 @@ fn stopped(s: Signal) -> FileOutcome {
     }
 }
 
-/// Is the last `n` bytes of `dst[..have]` equal to the same range of `src`? With `n == 0`
-/// only the size is trusted.
+/// Bytes at the start of a partial file compared with the source before it is continued, whatever
+/// `resume_check_bytes` says. Size, mtime and the tail alone cannot see a source that was rewritten
+/// in place (same size, same mtime) and differs only in the part the tail does not cover.
+const RESUME_HEAD_BYTES: usize = 64 * 1024;
+
+/// Do the first `RESUME_HEAD_BYTES` and the last `n` bytes of `dst[..have]` equal the same ranges of
+/// `src`? With `n == 0` the head is still compared (`have == 0`: nothing to compare, the copy
+/// starts from the beginning). One read of each file, or two when head and tail are apart.
 async fn tail_matches(src: &Place, dst: &Dest, have: u64, n: usize) -> Result<bool, SftpError> {
-    if n == 0 || have == 0 {
+    if have == 0 {
         return Ok(true);
     }
-    let n = usize::try_from(have).map_or(n, |h| h.min(n));
-    let off = have - n as u64;
-    let (a, b) = tokio::join!(src.read_range(off, n), dst.read_range(off, n));
-    // A read that failed because the session is gone says nothing about the file: the attempt
-    // fails and is retried, it does not decide that the file is not ours. (A file that cannot be
-    // opened or is too short does not match.)
-    for r in [&a, &b] {
-        if let Err(e) = r
-            && (e.lost_session() || e.is_transient())
-        {
-            return Err(e.clone());
+    let head = usize::try_from(have).map_or(RESUME_HEAD_BYTES, |h| h.min(RESUME_HEAD_BYTES));
+    let tail = usize::try_from(have).map_or(n, |h| h.min(n));
+    let tail_off = have - tail as u64;
+    // Head and tail touch or overlap: one read covers both.
+    let ranges: Vec<(u64, usize)> = if tail == 0 || tail_off <= head as u64 {
+        // Here `have <= head + tail`, so the whole range is small.
+        vec![(
+            0,
+            if tail == 0 {
+                head
+            } else {
+                head.max(usize::try_from(have).unwrap_or(head))
+            },
+        )]
+    } else {
+        vec![(0, head), (tail_off, tail)]
+    };
+    for (off, len) in ranges {
+        let (a, b) = tokio::join!(src.read_range(off, len), dst.read_range(off, len));
+        // A read that failed because the session is gone says nothing about the file: the attempt
+        // fails and is retried, it does not decide that the file is not ours. (A file that cannot be
+        // opened or is too short does not match.)
+        for r in [&a, &b] {
+            if let Err(e) = r
+                && (e.lost_session() || e.is_transient())
+            {
+                return Err(e.clone());
+            }
+        }
+        if !matches!((a, b), (Ok(a), Ok(b)) if a.len() == len && a == b) {
+            return Ok(false);
         }
     }
-    Ok(matches!((a, b), (Ok(a), Ok(b)) if a.len() == n && a == b))
+    Ok(true)
 }
 
 async fn open_reader(src: &Place, follow: bool) -> Result<Reader, SftpError> {
@@ -3667,5 +3696,45 @@ mod tests {
 
         drop(client);
         proxy_task.abort();
+    }
+}
+
+/// Not unix-only like `tests`: the resume check reads plain local files.
+#[cfg(test)]
+mod resume_head_tests {
+    use super::*;
+
+    /// A source rewritten in place (same size, same mtime) differs from the partial early on while
+    /// the last bytes are the same: the tail alone says "ours", the head says it is not.
+    #[tokio::test]
+    async fn resume_check_also_compares_the_head_of_the_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let (srcp, dstp) = (d.path().join("src"), d.path().join("part"));
+        let old: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let mut new = old.clone();
+        new[10] ^= 0xff;
+        std::fs::write(&srcp, &new).unwrap();
+        std::fs::write(&dstp, &old[..200_000]).unwrap();
+        let src = Place::Local(srcp);
+        let dst = Dest::for_place(&Place::Local(dstp.clone()), true, &Arc::default())
+            .await
+            .unwrap();
+        for n in [64 * 1024, 0] {
+            assert!(
+                !tail_matches(&src, &dst, 200_000, n).await.unwrap(),
+                "a partial whose head differs was trusted (check bytes {n})"
+            );
+        }
+        // The same bytes: trusted, with and without a tail check; a short partial (head and tail overlap) too.
+        std::fs::write(&dstp, &new[..200_000]).unwrap();
+        for n in [64 * 1024, 0, 1_000_000] {
+            assert!(tail_matches(&src, &dst, 200_000, n).await.unwrap(), "{n}");
+        }
+        std::fs::write(&dstp, &new[..1000]).unwrap();
+        assert!(tail_matches(&src, &dst, 1000, 64 * 1024).await.unwrap());
+        std::fs::write(&dstp, &old[..1000]).unwrap();
+        assert!(!tail_matches(&src, &dst, 1000, 64 * 1024).await.unwrap());
+        // Nothing there yet: nothing to compare, the copy starts from the beginning anyway.
+        assert!(tail_matches(&src, &dst, 0, 0).await.unwrap());
     }
 }
