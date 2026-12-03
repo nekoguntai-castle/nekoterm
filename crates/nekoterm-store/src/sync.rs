@@ -55,6 +55,10 @@ pub const SYNC_FORMAT: &str = "nekoterm-sync-v1";
 pub const SYNC_FORMAT_VERSION: u32 = 1;
 pub const MAX_SYNC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const SYNC_STATE_FILE: &str = "sync-state.json";
+/// Sidecar written when saving `sync-state.json` failed after a completed sync. It holds the
+/// state that should have been saved (or a rebuild marker) and wins over `sync-state.json`
+/// until a later save succeeds and removes it.
+pub const SYNC_STATE_PENDING_FILE: &str = "sync-state.pending.json";
 
 /// Reserved `SecretKey` owner/slot for optionally remembering the sync passphrase in `SecretStore`.
 pub const SYNC_SECRET_OWNER: &str = "meta:sync";
@@ -388,6 +392,11 @@ pub struct SyncState {
     pub last_synced_at_ms: i64,
     #[serde(default)]
     pub baseline: SyncBaseline,
+    /// Set when a finished sync could not compute or save its baseline. `baseline` is then
+    /// empty and the next prepare rebuilds it from the remote file, if that file still has
+    /// `last_synced_hash`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_rebuild: bool,
 }
 
 impl SyncState {
@@ -400,6 +409,7 @@ impl SyncState {
             last_synced_hash: String::new(),
             last_synced_at_ms: 0,
             baseline: SyncBaseline::default(),
+            baseline_rebuild: false,
         }
     }
 }
@@ -417,9 +427,12 @@ fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SYNC_STATE_FILE)
 }
 
-pub fn load_sync_state(state_dir: &Path) -> Result<Option<SyncState>> {
-    let p = state_file_path(state_dir);
-    let (bytes, _) = match sync_fs::read_regular_bounded(&p, MAX_SYNC_FILE_BYTES) {
+fn pending_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(SYNC_STATE_PENDING_FILE)
+}
+
+fn read_state_file(p: &Path) -> Result<Option<SyncState>> {
+    let (bytes, _) = match sync_fs::read_regular_bounded(p, MAX_SYNC_FILE_BYTES) {
         Ok(x) => x,
         Err(BoundedReadError::NotFound) => return Ok(None),
         Err(BoundedReadError::NotRegular(_)) => {
@@ -430,10 +443,18 @@ pub fn load_sync_state(state_dir: &Path) -> Result<Option<SyncState>> {
         Err(BoundedReadError::TooLarge) => {
             return Err(Error::Invalid("sync-state.json exceeds size cap".into()));
         }
-        Err(BoundedReadError::Io(e)) => return Err(Error::io(&p, e)),
+        Err(BoundedReadError::Io(e)) => return Err(Error::io(p, e)),
     };
-    let st: SyncState = serde_json::from_slice(&bytes)?;
-    Ok(Some(st))
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// Load the machine-local sync state. A pending sidecar (left by a failed state save after a
+/// completed sync) is newer than `sync-state.json` and wins; an unreadable sidecar is ignored.
+pub fn load_sync_state(state_dir: &Path) -> Result<Option<SyncState>> {
+    if let Ok(Some(st)) = read_state_file(&pending_state_path(state_dir)) {
+        return Ok(Some(st));
+    }
+    read_state_file(&state_file_path(state_dir))
 }
 
 pub fn load_sync_status(state_dir: &Path) -> Option<SyncStatus> {
@@ -451,7 +472,34 @@ fn save_sync_state(state_dir: &Path, state: &SyncState) -> Result<()> {
     restrict_dir(state_dir);
     let p = state_file_path(state_dir);
     let bytes = serde_json::to_vec_pretty(state)?;
-    sync_fs::write_atomic_private(&p, &bytes)
+    sync_fs::write_atomic_private(&p, &bytes)?;
+    // The saved state supersedes any pending sidecar. If the sidecar cannot be removed, make it
+    // carry the same state so it cannot resurrect an older one.
+    let pending = pending_state_path(state_dir);
+    match std::fs::remove_file(&pending) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => sync_fs::write_atomic_private(&pending, &bytes),
+    }
+}
+
+/// Persist the state of a finished sync without failing it: on a failed save, leave the pending
+/// sidecar so the next prepare still sees this state. Returns a warning when neither worked.
+fn save_sync_state_or_mark(state_dir: &Path, state: &SyncState) -> Option<String> {
+    let Err(first) = save_sync_state(state_dir, state) else {
+        return None;
+    };
+    let wrote = serde_json::to_vec_pretty(state)
+        .map_err(Error::from)
+        .and_then(|b| sync_fs::write_atomic_private(&pending_state_path(state_dir), &b));
+    match wrote {
+        Ok(()) => Some(format!(
+            "The sync finished, but its baseline could not be saved ({first}); a marker was left and the next sync will rebuild it"
+        )),
+        Err(_) => Some(format!(
+            "The sync finished, but its baseline could not be saved ({first}); the next sync may show changes that are already in sync"
+        )),
+    }
 }
 
 /// Clear baseline & last-synced metadata while keeping the machine's random `device_id`.
@@ -1443,7 +1491,7 @@ pub fn prepare_sync(
 
     let state = load_sync_state(opts.state_dir)?.unwrap_or_else(SyncState::new_fresh);
     let same_path = same_sync_path(state.sync_path.as_deref(), opts.sync_path);
-    let base = if same_path {
+    let mut base = if same_path {
         state.baseline.clone()
     } else {
         SyncBaseline::default()
@@ -1484,6 +1532,17 @@ pub fn prepare_sync(
         Err(e) => return Err(e),
     };
 
+    if same_path && state.baseline_rebuild {
+        // The last sync finished but its baseline was lost. If the remote file is still the one
+        // that sync left, it equals the synced state; anything else is a real change.
+        let remote_unchanged = expected_remote
+            .as_ref()
+            .is_some_and(|s| hex_digest(s.sha256) == state.last_synced_hash);
+        base = match (&remote_doc, remote_unchanged) {
+            (Some(d), true) => compute_baseline(d),
+            _ => SyncBaseline::default(),
+        };
+    }
     let local_doc = store.with_read_tx(|tx| export_doc_on(tx))?;
     let local_hashes = compute_baseline(&local_doc);
     let remote_hashes = remote_doc
@@ -3420,6 +3479,39 @@ fn check_local_unchanged(
     Ok(())
 }
 
+/// Serialises every `apply_sync` in this process. The background auto-sync worker and a manual
+/// sync both write the same database, sync file and `sync-state.json`; a second apply waits for
+/// the first and then fails its own optimistic checks (`*ChangedDuringReview`) if it was planned
+/// before the first one finished, instead of interleaving with it.
+static APPLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test-only fault injection for [`apply_sync`]: each fault fires once, on the thread that set it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyFault {
+    /// The local database transaction fails after the remote file was written.
+    LocalCommit,
+    /// Re-reading the local store for the new baseline fails after the commit.
+    PostCommitExport,
+}
+
+#[cfg(test)]
+thread_local! {
+    static APPLY_FAULT: std::cell::Cell<Option<ApplyFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn fault_hit(f: ApplyFault) -> bool {
+    APPLY_FAULT.with(|c| {
+        if c.get() == Some(f) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Apply the reviewed [`SyncPlan`]:
 /// 1. Pre-check optimistic concurrency stamp on the remote file and local DB baseline.
 /// 2. Dry-run validate all local database changes (and resolve deterministic copy names).
@@ -3435,6 +3527,9 @@ pub fn apply_sync(
     secret_store: Option<&dyn SecretStore>,
     lock_tok: Option<LockToken>,
 ) -> std::result::Result<SyncOutcome, SyncError> {
+    let _apply_guard = APPLY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::secrets::warm_resolver();
     if passphrase.is_empty() {
         return Err(SyncError::EmptyPassphrase);
@@ -3625,6 +3720,17 @@ pub fn apply_sync(
         check_local_unchanged(store, plan, secret_store)?;
         sync_fs::write_atomic_private(&plan.sync_path, bytes)?;
     }
+    // From here on a failure leaves the shared file updated but this computer not.
+    let remote_written = envelope_bytes.is_some();
+    let local_fail = |e: SyncError| -> SyncError {
+        if remote_written {
+            SyncError::Store(Error::RemoteUpdatedLocalFailed {
+                cause: e.to_string(),
+            })
+        } else {
+            e
+        }
+    };
 
     // 6. Write external keychain entries before committing SQLite (with rollback on error).
     check_lock(plan.include_secrets, lock_tok.as_ref())?;
@@ -3639,7 +3745,7 @@ pub fn apply_sync(
                 Ok(prev) => undo.push((k.clone(), prev)),
                 Err(e) => {
                     let _ = restore_external_secrets(sec, undo);
-                    return Err(SyncError::Store(e));
+                    return Err(local_fail(SyncError::Store(e)));
                 }
             }
         }
@@ -3653,6 +3759,10 @@ pub fn apply_sync(
         if let Err(se) = check_lock(plan.include_secrets, lock_tok.as_ref()) {
             tx_sync_err = Some(se);
             return Err(Error::VaultLocked);
+        }
+        #[cfg(test)]
+        if fault_hit(ApplyFault::LocalCommit) {
+            return Err(Error::Invalid("injected local commit failure".into()));
         }
         let cur_doc = export_doc_on(tx)?;
         if compute_baseline(&cur_doc) != plan.local_hashes {
@@ -3677,7 +3787,7 @@ pub fn apply_sync(
             if let Some(sec) = ext_store {
                 let _ = restore_external_secrets(sec, undo);
             }
-            return Err(tx_sync_err.unwrap_or(SyncError::Store(e)));
+            return Err(local_fail(tx_sync_err.unwrap_or(SyncError::Store(e))));
         }
     };
 
@@ -3712,9 +3822,9 @@ pub fn apply_sync(
         store.notify(&crate::settings::SettingsChange { keys });
     }
 
-    // 9. Update machine-local sync-state.json baseline from the final local store state.
-    let final_local_doc = store.with_read_tx(|tx| export_doc_on(tx))?;
-    let final_baseline = compute_baseline(&final_local_doc);
+    // 9. Update machine-local sync-state.json baseline from the final local store state. The
+    // local commit is done, so nothing below may turn the sync into an error: a failure leaves a
+    // marker (see `SyncState::baseline_rebuild`) and a warning.
     let final_revision = if envelope_bytes.is_some() {
         plan.next_revision
     } else {
@@ -3729,6 +3839,24 @@ pub fn apply_sync(
     } else {
         String::new()
     };
+    #[cfg(test)]
+    let export_fault = fault_hit(ApplyFault::PostCommitExport);
+    #[cfg(not(test))]
+    let export_fault = false;
+    let final_local_doc = if export_fault {
+        Err(Error::Invalid("injected export failure".into()))
+    } else {
+        store.with_read_tx(|tx| export_doc_on(tx))
+    };
+    let (final_baseline, baseline_rebuild) = match final_local_doc {
+        Ok(doc) => (compute_baseline(&doc), false),
+        Err(e) => {
+            warnings.push(format!(
+                "The sync finished, but this computer's baseline could not be computed ({e}); it will be rebuilt on the next sync"
+            ));
+            (SyncBaseline::default(), true)
+        }
+    };
     let new_state = SyncState {
         format_version: SYNC_FORMAT_VERSION,
         device_id: plan.device_id.clone(),
@@ -3741,8 +3869,11 @@ pub fn apply_sync(
         last_synced_hash: final_hash,
         last_synced_at_ms: now,
         baseline: final_baseline,
+        baseline_rebuild,
     };
-    save_sync_state(&plan.state_dir, &new_state)?;
+    if let Some(w) = save_sync_state_or_mark(&plan.state_dir, &new_state) {
+        warnings.push(w);
+    }
 
     Ok(SyncOutcome {
         revision: final_revision,
@@ -6153,5 +6284,124 @@ mod tests {
             !s.contains('\u{202e}'),
             "summary leaked bidi override: {s:?}"
         );
+    }
+
+    fn apply_opts<'a>(sync: &'a Path, dir: &'a Path) -> SyncOptions<'a> {
+        SyncOptions {
+            sync_path: sync,
+            state_dir: dir,
+            passphrase: "pw",
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        }
+    }
+
+    /// Store with one synced bookmark (rev 1) and one more unsynced bookmark, plus a prepared plan.
+    fn synced_store_with_pending_edit(sync: &Path, dir: &Path) -> (Store, SyncPlan) {
+        let store = open_test_store();
+        store
+            .create_bookmark(Bookmark::ssh("One", "one.example", "u"))
+            .unwrap();
+        let p = prepare_sync(&store, &apply_opts(sync, dir)).unwrap();
+        apply_sync(&store, &p, "pw", None, None).unwrap();
+        store
+            .create_bookmark(Bookmark::ssh("Two", "two.example", "u"))
+            .unwrap();
+        let p2 = prepare_sync(&store, &apply_opts(sync, dir)).unwrap();
+        (store, p2)
+    }
+
+    #[test]
+    fn baseline_save_failure_is_a_warning_and_next_prepare_has_no_phantom_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = tmp.path().join("s.nekosync");
+        let dir = tmp.path().join("state");
+        let (store, plan) = synced_store_with_pending_edit(&sync, &dir);
+
+        // Make the state file unwritable: a directory sits where sync-state.json must go.
+        let state_file = dir.join(SYNC_STATE_FILE);
+        std::fs::remove_file(&state_file).unwrap();
+        std::fs::create_dir(&state_file).unwrap();
+
+        let out = apply_sync(&store, &plan, "pw", None, None)
+            .expect("both writes succeeded; a failed baseline save must not be an error");
+        assert!(out.remote_written);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("baseline")),
+            "{:?}",
+            out.warnings
+        );
+
+        // The disk recovers; the next prepare must rebuild the baseline, not invent changes.
+        std::fs::remove_dir(&state_file).unwrap();
+        let next = prepare_sync(&store, &apply_opts(&sync, &dir)).unwrap();
+        assert!(!next.has_changes(), "phantom actions: {:?}", next.actions);
+        assert_eq!(next.baseline_revision, out.revision);
+    }
+
+    #[test]
+    fn post_commit_export_failure_is_a_warning_and_baseline_is_rebuilt_from_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = tmp.path().join("s.nekosync");
+        let dir = tmp.path().join("state");
+        let (store, plan) = synced_store_with_pending_edit(&sync, &dir);
+
+        APPLY_FAULT.with(|c| c.set(Some(ApplyFault::PostCommitExport)));
+        let out = apply_sync(&store, &plan, "pw", None, None)
+            .expect("local commit succeeded; later steps are warnings");
+        assert!(out.warnings.iter().any(|w| w.contains("baseline")));
+
+        let next = prepare_sync(&store, &apply_opts(&sync, &dir)).unwrap();
+        assert!(!next.has_changes(), "phantom actions: {:?}", next.actions);
+        // A real local edit after the failed baseline is still seen as a local change.
+        store
+            .create_bookmark(Bookmark::ssh("Three", "three.example", "u"))
+            .unwrap();
+        let after_edit = prepare_sync(&store, &apply_opts(&sync, &dir)).unwrap();
+        assert_eq!(after_edit.push_count(), 1);
+        assert_eq!(after_edit.conflict_count(), 0);
+    }
+
+    #[test]
+    fn local_commit_failure_after_remote_write_is_reported_distinctly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = tmp.path().join("s.nekosync");
+        let dir = tmp.path().join("state");
+        let (store, plan) = synced_store_with_pending_edit(&sync, &dir);
+        let before = std::fs::read(&sync).unwrap();
+
+        APPLY_FAULT.with(|c| c.set(Some(ApplyFault::LocalCommit)));
+        let err = apply_sync(&store, &plan, "pw", None, None).unwrap_err();
+        assert_ne!(std::fs::read(&sync).unwrap(), before, "remote was written");
+        let text = err.to_string();
+        assert!(
+            text.contains("sync again") && text.contains("this computer"),
+            "generic failure text: {text}"
+        );
+    }
+
+    #[test]
+    fn a_second_apply_waits_for_the_first_instead_of_interleaving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = tmp.path().join("s.nekosync");
+        let dir = tmp.path().join("state");
+        let (store, plan) = synced_store_with_pending_edit(&sync, &dir);
+
+        let held = APPLY_LOCK.lock().unwrap();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                apply_sync(&store, &plan, "pw", None, None).unwrap();
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                !finished.load(std::sync::atomic::Ordering::SeqCst),
+                "apply ran while another apply held the lock"
+            );
+            drop(held);
+        });
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
