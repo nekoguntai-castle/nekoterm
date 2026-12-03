@@ -729,9 +729,12 @@ fn dragging_the_corner_resizes_the_dialog_and_keeps_the_size(cx: &mut TestAppCon
     let grip = cx
         .debug_bounds("settings-grip-corner")
         .expect("corner grip drawn");
-    // The grip sits in the dialog's bottom-right corner.
-    assert!((grip.right() - before.right()).abs() < px(1.0));
-    assert!((grip.bottom() - before.bottom()).abs() < px(1.0));
+    // The grip sits in the dialog's bottom-right corner (inside its 1 px border).
+    assert!(
+        (grip.right() - before.right()).abs() <= px(2.0)
+            && (grip.bottom() - before.bottom()).abs() <= px(2.0),
+        "grip {grip:?}, dialog {before:?}"
+    );
     let from = grip.center();
     let to = gpui::point(from.x - px(60.0), from.y - px(40.0));
     cx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
