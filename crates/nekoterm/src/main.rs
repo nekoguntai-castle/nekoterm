@@ -117,6 +117,8 @@ mod terminal;
 mod theme;
 mod theme_edit;
 mod toolbar_editor;
+mod transfers_data;
+mod transfers_panel;
 mod transfers_view;
 mod triggers_ui;
 mod ui;
