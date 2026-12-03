@@ -43,7 +43,7 @@ pub const AI_PROVIDER_KEY: &str = "ui.ai_provider";
 pub const AI_ENDPOINT_KEY: &str = "ui.ai_endpoint";
 pub const AI_MODEL_KEY: &str = "ui.ai_model";
 pub const AI_KEY_SOURCE_KEY: &str = "ui.ai_key_source";
-pub const AI_ENV_VAR: &str = "NEKOTERM_AI_API_KEY";
+pub const AI_ENV_VAR: &str = nekoterm_core::AI_API_KEY_ENV;
 
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 const MAX_CHAT_HISTORY: usize = 40;
