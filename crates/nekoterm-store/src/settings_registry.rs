@@ -1741,7 +1741,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
         None,
         "Left panel view",
-        "What the left panel shows: bookmarks, files, or both stacked",
+        "The older form of Left panel views: bookmarks, files, both (stacked) or quick_commands. When the two disagree this one wins (it was changed last)",
     ),
     row(
         "ui.left_views",
@@ -1749,7 +1749,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
         None,
         "Left panel views",
-        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, quick_commands, comma separated); wins over the older Left panel view",
+        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, quick_commands, comma separated); the older Left panel view wins when it disagrees",
     ),
     row(
         "ui.left_split",

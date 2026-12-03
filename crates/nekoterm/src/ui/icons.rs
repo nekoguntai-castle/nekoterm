@@ -527,6 +527,8 @@ mod tests {
             ("compare sync", COMPARE_SYNC),
             ("more", MORE),
             ("quick_cmd", QUICK_CMD),
+            ("recent", RECENT),
+            ("transfers", TRANSFERS),
             ("new window", NEW_WINDOW),
             ("pane zoom", PANE_ZOOM),
             ("pane close", PANE_CLOSE),

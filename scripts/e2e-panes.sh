@@ -149,8 +149,8 @@ shot p04-clicked-pane-one
 
 # --- 3. a divider drag resizes both neighbours
 run "stty size > \"\$O/d1_before\"" 0.6
-# the vertical divider sits at about x = 265 + 365 in the window, the middle of the content area
-$XI drag $((WX+632)) $((WY+300)) $((WX+520)) $((WY+300)); sleep 0.8
+# the vertical divider sits at about x = 303 + 346 in the window (the 38 px rail and the 265 px panel), the middle of the content area
+$XI drag $((WX+651)) $((WY+300)) $((WX+539)) $((WY+300)); sleep 0.8
 run "stty size > \"\$O/d1_after\"" 0.6
 check "dragging the divider left made pane 1 narrower ($(cols "$OUT/d1_before") -> $(cols "$OUT/d1_after"))" '[ -n "$(cols "$OUT/d1_after")" ] && [ "$(cols "$OUT/d1_after")" -lt "$(cols "$OUT/d1_before")" ]'
 key alt+shift+Right 0.5

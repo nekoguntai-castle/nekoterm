@@ -42,7 +42,7 @@ use crate::ui::focus::{
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
-use crate::ui::split::{clamp_sidebar, splitter_handle};
+use crate::ui::split::splitter_handle;
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, next_tab, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
@@ -10196,11 +10196,11 @@ impl Root {
     }
 
     fn set_sidebar_width(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let w = clamp_sidebar(
+        // `x` is the pointer in window coordinates; the panel starts after the icon rail.
+        let w = crate::left_panel::panel_width_at(
             x,
             f32::from(window.viewport_size().width),
             MIN_SIDEBAR_WIDTH,
-            0.5,
         );
         if (w - self.sidebar_width).abs() > 0.5 {
             self.sidebar_width = w;
@@ -13024,6 +13024,7 @@ impl Render for Root {
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
         self.check_files_menu(window, cx);
+        self.check_rail_menu(window, cx);
         self.check_toolbar_menu(window, cx);
         self.check_snap_menu(window, cx);
         self.check_sidebar_menu(window, cx);
@@ -13433,7 +13434,11 @@ impl Render for Root {
                             move |dx, window, cx| {
                                 d3.update(cx, |r, cx| {
                                     let w = r.sidebar_width + dx;
-                                    r.set_sidebar_width(w, window, cx);
+                                    r.set_sidebar_width(
+                                        w + crate::left_panel::metrics::RAIL_W,
+                                        window,
+                                        cx,
+                                    );
                                     let w = r.sidebar_width;
                                     r.save_extra(
                                         app::ui_keys::SIDEBAR_WIDTH,
