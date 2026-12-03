@@ -5,6 +5,25 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.8
+
+Left panel and files
+- An icon rail at the left edge of the window switches the left panel between Bookmarks, Files, Recent, Transfers and Quick commands. Click a view to show it alone; Ctrl+click stacks a second view under the first. The rail stays visible when the panel is collapsed.
+- Transfers is now a left-panel view with running and recent transfers, and a badge on its icon counts running transfers. "Open in window" still opens the full Transfers window.
+- Drag files from the Files view onto a terminal pane. Local files work like a drop from Explorer. Server files dropped on an SSH terminal of the same host paste their paths.
+- The docked remote browser can follow the active SSH terminal's folder ("Follow terminal folder" in its menu, off by default), or jump there once with "Go to terminal folder".
+- A drop on a terminal pane makes it the active pane, so typing goes there.
+
+Settings and look
+- Settings is split into 13 shorter pages by topic, such as Appearance, Background, Terminal, Shell and Window.
+- The Settings dialog can be resized from its right and bottom edges, remembers its size, and is larger by default. The first window opens at three quarters of the screen.
+- Theme colour edits show on the active terminal while you type them.
+- The sidebar, tabs and toolbar can be see-through, with an opacity of their own (Background page).
+
+Fixes
+- Dropped paths are quoted safely for the fish shell too.
+- On Windows, a file name with a colon gets the right error message.
+
 ## 0.1.0-rc.7
 
 Files and transfers
