@@ -721,6 +721,19 @@ impl Selection {
         self.names.contains(name)
     }
 
+    /// Nothing selected and no cursor.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.anchor.is_none() && self.cursor.is_none()
+    }
+
+    /// A saved selection put back on a new listing of its folder: the names it no longer has are
+    /// simply not selected (also the anchor and the cursor).
+    pub fn restored_against(&self, list: &Listing) -> Selection {
+        let mut s = self.clone();
+        s.prune(list);
+        s
+    }
+
     #[cfg(test)]
     pub fn count(&self) -> usize {
         self.names.len()
@@ -1218,6 +1231,33 @@ mod tests {
         l.batch(gn, names.iter().map(|n| entry(n)).collect());
         l.finish(gn, 0);
         l
+    }
+
+    #[test]
+    fn a_restored_selection_keeps_only_names_the_new_listing_has() {
+        let old = listing_of(&["a", "b", "c", "d"]);
+        let mut s = Selection::default();
+        s.click(1, Mods::None, &old); // b
+        s.click(3, Mods::Ctrl, &old); // d, the cursor
+        assert_eq!(s.count(), 2);
+        // The folder changed meanwhile: d is gone, b is still there.
+        let new = listing_of(&["a", "b", "c", "e"]);
+        let r = s.restored_against(&new);
+        assert!(r.is_selected(b"b"));
+        assert!(!r.is_selected(b"d"));
+        assert_eq!(r.count(), 1);
+        assert_eq!(
+            r.cursor_name(),
+            None,
+            "a cursor on a vanished name is dropped"
+        );
+        assert!(!r.is_empty());
+        // Nothing left: an empty selection.
+        let gone = listing_of(&["x"]);
+        assert!(s.restored_against(&gone).is_empty());
+        // The saved one is not changed (it may be restored again later).
+        assert_eq!(s.count(), 2);
+        assert!(Selection::default().is_empty());
     }
 
     #[test]
