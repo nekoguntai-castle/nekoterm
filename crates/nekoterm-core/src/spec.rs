@@ -20,6 +20,10 @@ pub fn default_shell() -> String {
     crate::shell::default_profile().exec
 }
 
+/// Environment variable holding the optional AI API key. It is for the AI panel only: local
+/// shells, ProxyCommand children and external MCP servers must not inherit it.
+pub const AI_API_KEY_ENV: &str = "NEKOTERM_AI_API_KEY";
+
 /// Exact names of variables a parent terminal or multiplexer sets to describe
 /// itself. A shell started by NekoTerm must not inherit them: they would make
 /// programs believe they run inside tmux, kitty, a VTE terminal, ...
@@ -82,7 +86,8 @@ pub fn scrub_terminal_env_with(env: &mut Vec<(OsString, OsString)>, case_insensi
         } else {
             k
         };
-        !(TERMINAL_IDENTITY_VARS.contains(&k)
+        !(k == AI_API_KEY_ENV
+            || TERMINAL_IDENTITY_VARS.contains(&k)
             || TERMINAL_IDENTITY_PREFIXES.iter().any(|p| k.starts_with(p)))
     });
 }
@@ -176,6 +181,17 @@ mod tests {
         let mut e = env_of(&input);
         scrub_terminal_env_with(&mut e, true);
         assert_eq!(names(&e), ["Path", "MY_VAR"]);
+    }
+
+    #[test]
+    fn the_ai_api_key_is_not_passed_to_a_local_shell() {
+        let input = ["NEKOTERM_AI_API_KEY", "Nekoterm_Ai_Api_Key", "MY_VAR"];
+        let mut e = env_of(&input);
+        scrub_terminal_env_with(&mut e, false);
+        assert_eq!(names(&e), ["Nekoterm_Ai_Api_Key", "MY_VAR"]);
+        let mut e = env_of(&input);
+        scrub_terminal_env_with(&mut e, true);
+        assert_eq!(names(&e), ["MY_VAR"]);
     }
 
     #[test]
