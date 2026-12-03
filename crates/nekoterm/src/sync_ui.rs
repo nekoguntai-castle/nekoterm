@@ -206,6 +206,109 @@ pub fn validate_passphrase_inputs(
     Ok(())
 }
 
+/// Why "Remember passphrase" could not be carried out. Text only, never an error from the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RememberWhy {
+    VaultLocked,
+    VaultNotSetUp,
+    LockedDuringSync,
+    Unavailable,
+    Failed,
+}
+
+impl RememberWhy {
+    fn text(self) -> &'static str {
+        match self {
+            RememberWhy::VaultLocked => "the vault is locked",
+            RememberWhy::VaultNotSetUp => "the vault has not been set up",
+            RememberWhy::LockedDuringSync => "the vault was locked while syncing",
+            RememberWhy::Unavailable => "the secret store could not be opened",
+            RememberWhy::Failed => "the secret store reported an error",
+        }
+    }
+}
+
+/// What happened to the remembered sync passphrase after an apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RememberOutcome {
+    /// Nothing was stored before and none was asked for.
+    Unchanged,
+    Saved,
+    Forgotten,
+    NotSaved(RememberWhy),
+    NotForgotten(RememberWhy),
+}
+
+impl RememberOutcome {
+    /// The line the Done step shows when the choice did not take effect.
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            RememberOutcome::NotSaved(w) => {
+                Some(format!("The passphrase was not saved: {}.", w.text()))
+            }
+            RememberOutcome::NotForgotten(w) => Some(format!(
+                "The saved passphrase could not be removed: {}. Automatic sync may keep using it.",
+                w.text()
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Saves or removes the remembered sync passphrase according to the checkbox and says what happened.
+/// `store` is `None` when the secret store could not be opened, `key` is `None` when the profile id
+/// could not be read, `token_current` is false when the vault was locked since the apply began.
+pub(crate) fn apply_remember(
+    store: Option<&dyn SecretStore>,
+    token_current: bool,
+    key: Option<&nekoterm_store::SecretKey>,
+    remember: bool,
+    pass: &str,
+) -> RememberOutcome {
+    let fail = |why| {
+        if remember {
+            RememberOutcome::NotSaved(why)
+        } else {
+            RememberOutcome::NotForgotten(why)
+        }
+    };
+    let (Some(store), Some(key)) = (store, key) else {
+        return fail(RememberWhy::Unavailable);
+    };
+    match store.state() {
+        Ok(BackendState::Ready) => {}
+        Ok(BackendState::Locked) => return fail(RememberWhy::VaultLocked),
+        // No vault yet: nothing can be stored, so there is nothing to forget.
+        Ok(BackendState::NotInitialised) if !remember => return RememberOutcome::Unchanged,
+        Ok(BackendState::NotInitialised) => return fail(RememberWhy::VaultNotSetUp),
+        Err(_) => return fail(RememberWhy::Unavailable),
+    }
+    if !token_current {
+        return fail(RememberWhy::LockedDuringSync);
+    }
+    if remember {
+        match store.set(key, &SecretString::new(pass)) {
+            Ok(()) => RememberOutcome::Saved,
+            Err(_) => fail(RememberWhy::Failed),
+        }
+    } else {
+        match store.delete(key) {
+            Ok(true) => RememberOutcome::Forgotten,
+            Ok(false) => RememberOutcome::Unchanged,
+            Err(_) => fail(RememberWhy::Failed),
+        }
+    }
+}
+/// The auto-sync value to show once the settings write has finished: what the store holds when it
+/// could be read back, else the requested value if the write succeeded, else the old one.
+pub(crate) fn settled_auto_sync(
+    prev: bool,
+    next: bool,
+    write_ok: bool,
+    stored: Option<bool>,
+) -> bool {
+    stored.unwrap_or(if write_ok { next } else { prev })
+}
 pub fn sync_toast_text(o: &SyncOutcome) -> String {
     let mut parts = Vec::new();
     if o.pushed > 0 {
@@ -246,7 +349,7 @@ pub enum SyncStage {
     Checking,
     Preview,
     Applying,
-    Done(SyncOutcome),
+    Done(SyncOutcome, RememberOutcome),
     Failed {
         message: String,
         locked: bool,
@@ -827,22 +930,22 @@ impl SyncDialog {
                     });
                     // Optionally save or remove remembered sync passphrase in SecretStore.
                     let rem_tok = svc.store().lock_token();
-                    if let Some(store) = sec.as_deref()
-                        && store.state().ok() == Some(BackendState::Ready)
-                        && rem_tok.is_current()
-                        && let Ok(pid) = svc.store().profile_id()
-                    {
-                        let key = sync_passphrase_key(&pid);
-                        if remember {
-                            let _ = store.set(&key, &SecretString::new(pass.as_str()));
-                        } else {
-                            let _ = store.delete(&key);
-                        }
-                    }
+                    let key = svc
+                        .store()
+                        .profile_id()
+                        .ok()
+                        .map(|pid| sync_passphrase_key(&pid));
+                    let remembered = apply_remember(
+                        sec.as_deref(),
+                        rem_tok.is_current(),
+                        key.as_ref(),
+                        remember,
+                        pass.as_str(),
+                    );
                     let stamp = inspect_sync_header(Path::new(&path_str))
                         .ok()
                         .map(|(_, st)| (st.len, st.modified_ms));
-                    Ok::<_, SyncError>((outcome, stamp))
+                    Ok::<_, SyncError>((outcome, stamp, remembered))
                 })
                 .await;
             let _ = cx.update(crate::window_hub::on_manual_sync_finished);
@@ -851,7 +954,7 @@ impl SyncDialog {
                     return;
                 }
                 match res {
-                    Ok((outcome, stamp)) => {
+                    Ok((outcome, stamp, remembered)) => {
                         this.clear_passphrases(cx);
                         crate::window_hub::on_manual_sync_completed(
                             &applied_path,
@@ -866,7 +969,7 @@ impl SyncDialog {
                             ToastLevel::Success,
                             sync_toast_text(&outcome),
                         ));
-                        this.stage = SyncStage::Done(outcome);
+                        this.stage = SyncStage::Done(outcome, remembered);
                     }
                     Err(e) => {
                         let (msg, locked, remote_changed) = describe_sync_error(&e);
@@ -926,38 +1029,54 @@ impl SyncDialog {
     }
 
     fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
-        let next = !self.auto_sync;
+        let prev = self.auto_sync;
+        let next = !prev;
         self.auto_sync = next;
         cx.notify();
         let Some(svc) = services(cx) else {
+            self.auto_sync = prev;
+            self.error = Some(("The data store is not open.".into(), false));
+            cx.notify();
             return;
         };
         let op_gen = self.op_gen;
         crate::app::bg(
             cx,
             move || {
-                svc.store()
-                    .update_settings(|st| {
-                        if next {
-                            st.extra.insert(SYNC_AUTO_SYNC_KEY.to_string(), true.into());
-                        } else {
-                            st.extra.remove(SYNC_AUTO_SYNC_KEY);
-                        }
-                    })
-                    .and_then(|_| svc.store().settings())
+                let write = svc.store().update_settings(|st| {
+                    if next {
+                        st.extra.insert(SYNC_AUTO_SYNC_KEY.to_string(), true.into());
+                    } else {
+                        st.extra.remove(SYNC_AUTO_SYNC_KEY);
+                    }
+                });
+                let settings = svc.store().settings().ok();
+                (write.map(|_| ()), settings)
             },
-            move |this, res, cx| {
-                if this.op_gen != op_gen {
-                    return;
+            move |this, (write, settings), cx| {
+                // The shown value follows what the store holds, never the optimistic flip, even
+                // when the dialog moved on to another step meanwhile.
+                this.auto_sync = settled_auto_sync(
+                    prev,
+                    next,
+                    write.is_ok(),
+                    settings.as_ref().map(sync_auto_sync_of),
+                );
+                if let Err(e) = &write
+                    && this.op_gen == op_gen
+                {
+                    this.error = Some((describe_store_error(e), false));
                 }
-                if let Ok(settings) = res {
+                if let Some(settings) = settings {
                     crate::window_hub::update_settings_optimistic(Arc::new(settings), cx);
-                    crate::window_hub::on_sync_auto_settings_changed(cx);
+                    if write.is_ok() {
+                        crate::window_hub::on_sync_auto_settings_changed(cx);
+                    }
                 }
+                cx.notify();
             },
         );
     }
-
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.stage, SyncStage::Preview)
             && self.plan.as_ref().is_some_and(|p| p.is_dangerous())
@@ -1434,6 +1553,7 @@ impl SyncDialog {
     fn render_done_step(
         &self,
         outcome: &SyncOutcome,
+        remembered: &RememberOutcome,
         p: &Palette,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1461,6 +1581,9 @@ impl SyncDialog {
         }
         for w in &outcome.warnings {
             col = col.child(message(display_text(w, 200), p.warn));
+        }
+        if let Some(note) = remembered.notice() {
+            col = col.child(message(note, p.warn));
         }
         col.into_any_element()
     }
@@ -1522,7 +1645,9 @@ impl Render for SyncDialog {
         let step_body = match &self.stage {
             SyncStage::Passphrase | SyncStage::Checking => self.render_passphrase_step(&p, cx),
             SyncStage::Preview | SyncStage::Applying => self.render_preview_step(&p, cx),
-            SyncStage::Done(outcome) => self.render_done_step(outcome, &p, cx),
+            SyncStage::Done(outcome, remembered) => {
+                self.render_done_step(outcome, remembered, &p, cx)
+            }
             SyncStage::Failed {
                 message,
                 locked,
@@ -1614,7 +1739,7 @@ impl Render for SyncDialog {
                 f = f.child(right);
                 f.into_any_element()
             }
-            SyncStage::Done(_) => div()
+            SyncStage::Done(..) => div()
                 .debug_selector(|| "sync-modal-footer".to_string())
                 .flex()
                 .justify_end()
@@ -1692,6 +1817,159 @@ mod tests {
             locked: false,
             remote_changed: false,
         }));
+    }
+
+    // ---- "Remember passphrase" outcome ----
+
+    use nekoterm_store::secrets::{BackendKind, SecretKey};
+    use nekoterm_store::{Store, vault::Vault};
+
+    const PASS: &str = "sync-pass-never-shown-9f3";
+
+    fn vault_store() -> (Store, Vault, SecretKey) {
+        let s = Store::open_in_memory().unwrap();
+        let v = s.vault().with_params(KdfParams::weak_for_tests());
+        v.init("master-pw").unwrap();
+        let key = sync_passphrase_key("profile-test");
+        (s, v, key)
+    }
+
+    fn stored(v: &Vault, key: &SecretKey) -> Option<String> {
+        v.get(key).unwrap().map(|s| s.expose().to_string())
+    }
+
+    /// A store whose writes fail, to model a delete or save that errors.
+    #[derive(Debug)]
+    struct FailingStore;
+
+    impl SecretStore for FailingStore {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Keychain
+        }
+        fn state(&self) -> nekoterm_store::Result<BackendState> {
+            Ok(BackendState::Ready)
+        }
+        fn set(&self, _: &SecretKey, _: &SecretString) -> nekoterm_store::Result<()> {
+            Err(StoreError::Invalid("boom".into()))
+        }
+        fn get(&self, _: &SecretKey) -> nekoterm_store::Result<Option<SecretString>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &SecretKey) -> nekoterm_store::Result<bool> {
+            Err(StoreError::Invalid("boom".into()))
+        }
+    }
+
+    #[test]
+    fn remember_saves_and_forgets_when_the_vault_is_ready() {
+        let (_s, v, key) = vault_store();
+        assert_eq!(
+            apply_remember(Some(&v), true, Some(&key), true, PASS),
+            RememberOutcome::Saved
+        );
+        assert_eq!(stored(&v, &key).as_deref(), Some(PASS));
+        assert_eq!(
+            apply_remember(Some(&v), true, Some(&key), false, PASS),
+            RememberOutcome::Forgotten
+        );
+        assert_eq!(stored(&v, &key), None);
+        assert_eq!(
+            apply_remember(Some(&v), true, Some(&key), false, PASS),
+            RememberOutcome::Unchanged,
+            "nothing stored, nothing to forget"
+        );
+    }
+
+    #[test]
+    fn unticking_remember_on_a_locked_vault_reports_not_forgotten() {
+        let (_s, v, key) = vault_store();
+        v.set(&key, &SecretString::new(PASS)).unwrap();
+        v.lock();
+        let out = apply_remember(Some(&v), true, Some(&key), false, PASS);
+        assert_eq!(out, RememberOutcome::NotForgotten(RememberWhy::VaultLocked));
+        let note = out.notice().expect("a line for the Done step");
+        assert!(note.contains("could not be removed"), "{note}");
+        assert!(note.contains("vault is locked"), "{note}");
+        assert!(!note.contains(PASS));
+    }
+
+    #[test]
+    fn ticking_remember_on_a_locked_vault_reports_not_saved() {
+        let (_s, v, key) = vault_store();
+        v.lock();
+        let out = apply_remember(Some(&v), true, Some(&key), true, PASS);
+        assert_eq!(out, RememberOutcome::NotSaved(RememberWhy::VaultLocked));
+        assert_eq!(
+            out.notice().as_deref(),
+            Some("The passphrase was not saved: the vault is locked.")
+        );
+    }
+
+    #[test]
+    fn a_stale_lock_token_leaves_the_store_alone_and_says_so() {
+        let (_s, v, key) = vault_store();
+        v.set(&key, &SecretString::new(PASS)).unwrap();
+        let out = apply_remember(Some(&v), false, Some(&key), false, PASS);
+        assert_eq!(
+            out,
+            RememberOutcome::NotForgotten(RememberWhy::LockedDuringSync)
+        );
+        assert_eq!(stored(&v, &key).as_deref(), Some(PASS), "left untouched");
+        assert_eq!(
+            apply_remember(Some(&v), false, Some(&key), true, PASS),
+            RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)
+        );
+    }
+
+    #[test]
+    fn a_failing_save_or_delete_is_reported_without_the_error_text() {
+        let f = FailingStore;
+        let key = sync_passphrase_key("profile-test");
+        let del = apply_remember(Some(&f), true, Some(&key), false, PASS);
+        assert_eq!(del, RememberOutcome::NotForgotten(RememberWhy::Failed));
+        let save = apply_remember(Some(&f), true, Some(&key), true, PASS);
+        assert_eq!(save, RememberOutcome::NotSaved(RememberWhy::Failed));
+        for o in [del, save] {
+            let note = o.notice().unwrap();
+            assert!(!note.contains("boom") && !note.contains(PASS), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_missing_store_or_key_is_reported_not_skipped() {
+        let key = sync_passphrase_key("profile-test");
+        assert_eq!(
+            apply_remember(None, true, Some(&key), true, PASS),
+            RememberOutcome::NotSaved(RememberWhy::Unavailable)
+        );
+        let (_s, v, _) = vault_store();
+        assert_eq!(
+            apply_remember(Some(&v), true, None, false, PASS),
+            RememberOutcome::NotForgotten(RememberWhy::Unavailable)
+        );
+    }
+
+    #[test]
+    fn only_failed_outcomes_have_a_notice() {
+        assert_eq!(RememberOutcome::Unchanged.notice(), None);
+        assert_eq!(RememberOutcome::Saved.notice(), None);
+        assert_eq!(RememberOutcome::Forgotten.notice(), None);
+    }
+
+    // ---- auto-sync toggle ----
+
+    #[test]
+    fn failed_auto_sync_write_reverts_and_stored_value_wins() {
+        // Write failed, stored value unreadable: back to the old value.
+        assert!(!settled_auto_sync(false, true, false, None));
+        assert!(settled_auto_sync(true, false, false, None));
+        // Write failed but the store can be read: the store decides.
+        assert!(!settled_auto_sync(false, true, false, Some(false)));
+        // Write succeeded: stored value, else the requested one.
+        assert!(settled_auto_sync(false, true, true, Some(true)));
+        assert!(settled_auto_sync(false, true, true, None));
+        // Someone else changed it meanwhile: do not trust the optimistic flip.
+        assert!(!settled_auto_sync(false, true, true, Some(false)));
     }
 }
 
@@ -1879,20 +2157,23 @@ mod gpui_tests {
             SyncStage::Checking,
             SyncStage::Preview,
             SyncStage::Applying,
-            SyncStage::Done(SyncOutcome {
-                revision: 3,
-                pushed: 2,
-                pulled: 1,
-                deleted_local: 0,
-                deleted_remote: 0,
-                conflicts_resolved: 1,
-                duplicated: 0,
-                secrets_imported: 0,
-                secrets_exported: 0,
-                quick_unreviewed: 1,
-                remote_written: true,
-                warnings: vec!["one warning".into()],
-            }),
+            SyncStage::Done(
+                SyncOutcome {
+                    revision: 3,
+                    pushed: 2,
+                    pulled: 1,
+                    deleted_local: 0,
+                    deleted_remote: 0,
+                    conflicts_resolved: 1,
+                    duplicated: 0,
+                    secrets_imported: 0,
+                    secrets_exported: 0,
+                    quick_unreviewed: 1,
+                    remote_written: true,
+                    warnings: vec!["one warning".into()],
+                },
+                RememberOutcome::Unchanged,
+            ),
             SyncStage::Failed {
                 message: "Vault is locked.".into(),
                 locked: true,
