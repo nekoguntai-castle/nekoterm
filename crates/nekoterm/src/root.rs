@@ -16488,10 +16488,29 @@ mod gpui_tests {
             });
         });
         refresh(cx);
+        // The page list positions the end-to-end scripts click before the list is scrolled
+        // (e2e-paths, e2e-bindings, e2e-logging, e2e-quick-commands).
+        for (name, x, y) in [
+            ("Appearance", 159.0, 151.0),
+            ("Background", 159.0, 184.0),
+            ("Terminal", 159.0, 217.0),
+            ("Shell", 159.0, 250.0),
+            ("Window", 159.0, 283.0),
+            ("Connections", 159.0, 316.0),
+            ("Quick commands", 165.0, 392.0),
+            ("Profiles", 159.0, 436.0),
+            ("Logging", 161.0, 469.0),
+            ("Security", 159.0, 502.0),
+        ] {
+            let at = cx
+                .debug_bounds(Box::leak(format!("sec-{name}").into_boxed_str()))
+                .unwrap_or_else(|| panic!("sec-{name} drawn"));
+            assert!(at.contains(&point(px(x), px(y))), "sec-{name} {at:?}");
+        }
         let kb = cx.debug_bounds("sec-Keybindings").expect("sec-Keybindings");
-        assert!(kb.contains(&point(px(173.0), px(292.0))));
+        assert!(kb.contains(&point(px(173.0), px(349.0))));
 
-        cx.simulate_click(point(px(173.0), px(292.0)), gpui::Modifiers::none());
+        cx.simulate_click(point(px(173.0), px(349.0)), gpui::Modifiers::none());
         refresh(cx);
 
         let chg_new_tab = cx
