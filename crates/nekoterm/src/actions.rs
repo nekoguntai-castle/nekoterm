@@ -202,7 +202,8 @@ pub enum Action {
     OpenFiles,
     /// Manage live SSH port forwards (-L/-R/-D) on the active SSH session.
     PortForwards,
-    /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
+    /// The This computer and Server views together: side by side, or stacked (shows both when
+    /// they are not both shown).
     FilesArrangement,
     /// Docked remote browser: follow the active SSH terminal's current folder (switch).
     FilesFollowTerminal,
@@ -571,7 +572,7 @@ pub const KINDS: &[KindInfo] = &[
     },
     plain(
         "files_arrangement",
-        "Files: local and remote side by side or stacked",
+        "Files: This computer and Server side by side or stacked",
         &[],
     ),
     plain(

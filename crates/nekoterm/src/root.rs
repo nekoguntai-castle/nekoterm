@@ -1005,8 +1005,6 @@ pub struct Root {
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
     /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
     panel_saved_mode: crate::left_panel::PanelMode,
-    /// The Files side the user chose (what is saved); `panel.side` may show more for now.
-    panel_saved_side: crate::left_panel::FilesSide,
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1614,7 +1612,6 @@ impl Root {
             dock_opening: HashMap::new(),
             pending_drop_uploads: HashMap::new(),
             panel_saved_mode: Default::default(),
-            panel_saved_side: Default::default(),
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -15746,8 +15743,7 @@ mod cmd_f_routing_tests {
                         window,
                         cx,
                     );
-                    r.panel.mode = crate::left_panel::PanelMode::FILES;
-                    r.panel.side = crate::left_panel::FilesSide::Local;
+                    r.panel.mode = crate::left_panel::PanelMode::LOCAL_FILES;
                     r.sidebar_visible = true;
                     r.ensure_local(window, cx);
                     let local_view = r.local.as_ref().expect("local view").0.clone();
@@ -16383,10 +16379,12 @@ mod gpui_tests {
             root.update(app, |r, cx| {
                 r.sidebar_pref = false;
                 r.sidebar_visible = false;
-                r.panel.mode = crate::left_panel::PanelMode::BOOKMARKS;
-                r.panel_saved_mode = crate::left_panel::PanelMode::BOOKMARKS;
-                r.panel.side = crate::left_panel::FilesSide::Local;
-                r.panel_saved_side = crate::left_panel::FilesSide::Local;
+                let local_with_bookmarks = crate::left_panel::PanelMode::pair(
+                    crate::left_panel::View::Bookmarks,
+                    crate::left_panel::View::LocalFiles,
+                );
+                r.panel.mode = local_with_bookmarks;
+                r.panel_saved_mode = local_with_bookmarks;
                 r.prefer_bookmarks = true;
 
                 r.reveal_dock_files(window, cx);
@@ -16394,10 +16392,9 @@ mod gpui_tests {
                 assert!(r.sidebar_visible);
                 assert!(r.files_reveal_opened_sidebar);
                 assert!(!r.sidebar_pref, "saved sidebar_pref must stay false");
-                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::BOOKMARKS_FILES);
-                assert_eq!(r.panel_saved_mode, crate::left_panel::PanelMode::BOOKMARKS);
-                assert_eq!(r.panel.side, crate::left_panel::FilesSide::Both);
-                assert_eq!(r.panel_saved_side, crate::left_panel::FilesSide::Local);
+                // This computer stays on screen with Server under it, for now only.
+                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::BOTH_BROWSERS);
+                assert_eq!(r.panel_saved_mode, local_with_bookmarks);
                 assert!(
                     !r.prefer_bookmarks,
                     "Files must not be folded in short windows"
