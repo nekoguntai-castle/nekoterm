@@ -1767,7 +1767,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
         None,
         "Left panel views",
-        "The views the left panel shows, top to bottom (up to two of bookmarks, files, recent, transfers, quick_commands, comma separated); the older Left panel view wins when it disagrees",
+        "The views the left panel shows, top to bottom (up to two of bookmarks, files (the Server view), local_files (This computer), recent, transfers, quick_commands, comma separated); the older Left panel view wins when it disagrees",
     ),
     row(
         "ui.left_split",
@@ -1783,7 +1783,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("remote")),
         None,
         "Files view browsers",
-        "Which file browsers the left panel's Files view shows",
+        "Retired (the old Remote / Local / Both switch): read once at start to move an old layout to the Server and This computer views, then removed",
     ),
     row(
         "ui.files_split",
@@ -1791,7 +1791,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Float(0.5)),
         None,
         "Files view split",
-        "The local browser's share of the Files view's height when both browsers are stacked",
+        "The upper browser's share of the height when Server and This computer are stacked",
     ),
     row(
         "ui.files_split_side_by_side",
@@ -1799,7 +1799,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Float(0.5)),
         None,
         "Files view split side by side",
-        "The local browser's share of the width when both browsers are side by side",
+        "The left browser's share of the width when Server and This computer are side by side",
     ),
     row(
         "ui.files_arrange",
@@ -1807,7 +1807,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("stacked")),
         None,
         "Files view layout",
-        "With both browsers shown: local above remote, or side by side",
+        "With Server and This computer shown together: stacked (in the order of the views) or side by side",
     ),
     row(
         "ui.files_follow_terminal",
