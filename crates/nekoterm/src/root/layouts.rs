@@ -794,6 +794,10 @@ impl Root {
         !self.temporary && matches!(self.phase, Phase::Ready)
     }
 
+    pub(crate) fn session_window_closing(&self) -> bool {
+        self.closing_window
+    }
+
     /// This window's bounded tabs for `session-restore.json`. `None` while the window is closing,
     /// so a closed window drops out of the saved session.
     pub(crate) fn session_window(&self, cx: &gpui::App) -> Option<SessionWindow> {
@@ -831,8 +835,8 @@ impl Root {
     }
 
     /// Schedule a debounced background save of `session-restore.json` when tabs or splits change.
-    /// The file holds every open window (`window_hub::combined_session_snapshot`).
-    pub(super) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
+    /// The file holds every open window (`window_hub::session_save_action`).
+    pub(crate) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
         if !self.startup_restored
             || self.temporary
             || app::is_temporary(cx)
@@ -864,10 +868,14 @@ impl Root {
             }
             // Built from all windows, and numbered when built, so the newest snapshot wins.
             let built = cx
-                .update(|cx| {
-                    crate::window_hub::combined_session_snapshot(cx)
-                        .map(|snap| (snap, session_restore::next_save_gen()))
-                })
+                .update(
+                    |cx| match crate::window_hub::session_save_action(false, cx) {
+                        session_restore::SaveAction::Write(snap) => {
+                            Some((snap, session_restore::next_save_gen()))
+                        }
+                        _ => None,
+                    },
+                )
                 .ok()
                 .flatten();
             let Some((snap, snap_gen)) = built else {

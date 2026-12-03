@@ -1478,12 +1478,18 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     }
 }
 
-/// One `session-restore.json` snapshot of every live window, in window order. Windows that are
-/// closing, still starting or on a temporary profile are left out. `None` when no window can take
-/// part (temporary profile, or no window is ready), in which case the file must not be touched.
-pub fn combined_session_snapshot(cx: &App) -> Option<crate::session_restore::SessionSnapshot> {
+/// What to do with `session-restore.json` given every live window: one snapshot of all of them,
+/// in window order. Windows that are closing, still starting or on a temporary profile are left
+/// out. The setting is read from the runtime (not one window's copy). `final_write` is the app
+/// quit, where "no tabs anywhere" or "setting off" removes the file; see `plan_save`.
+pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restore::SaveAction {
+    use crate::layouts_ui::StartupRestoreMode;
+    use crate::session_restore::{SaveAction, plan_save};
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return SaveAction::Skip;
+    };
     if app::is_temporary(cx) {
-        return None;
+        return SaveAction::Skip;
     }
     let mut any_ready = false;
     let mut windows = Vec::new();
@@ -1498,29 +1504,49 @@ pub fn combined_session_snapshot(cx: &App) -> Option<crate::session_restore::Ses
         any_ready = true;
         windows.extend(root.session_window(cx));
     }
-    any_ready.then(|| crate::session_restore::SessionSnapshot::build_windows(windows))
+    plan_save(
+        StartupRestoreMode::from_settings(&rt.settings) == StartupRestoreMode::LastSession,
+        any_ready.then_some(windows),
+        final_write,
+    )
 }
 
-/// Write `session-restore.json` right away with every open window (app quit), or remove it when
-/// "restore last session" is not selected.
+/// Write `session-restore.json` right away with every open window (app quit).
 fn write_session_snapshot_now(cx: &App) {
-    use crate::layouts_ui::StartupRestoreMode;
-    let Some(rt) = cx.try_global::<AppRuntime>() else {
+    use crate::session_restore::{self as sr, SaveAction};
+    let action = session_save_action(true, cx);
+    if matches!(action, SaveAction::Skip) {
         return;
-    };
-    let Some(snap) = combined_session_snapshot(cx) else {
-        return;
-    };
+    }
     let Ok(dir) = nekoterm_store::default_data_dir() else {
         return;
     };
-    let save_gen = crate::session_restore::next_save_gen();
-    if StartupRestoreMode::from_settings(&rt.settings) != StartupRestoreMode::LastSession {
-        crate::session_restore::remove_gen(&dir, save_gen);
-        return;
+    let save_gen = sr::next_save_gen();
+    match action {
+        SaveAction::Skip => {}
+        SaveAction::Remove => sr::remove_gen(&dir, save_gen),
+        SaveAction::Write(snap) => {
+            if let Err(e) = sr::sync_file_gen(&dir, Some(&snap), save_gen) {
+                eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+            }
+        }
     }
-    if let Err(e) = crate::session_restore::sync_file_gen(&dir, Some(&snap), save_gen) {
-        eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+}
+
+/// A window was closed while the app keeps running: have another open window save the session
+/// without it (a closing window is already left out of the snapshot).
+pub fn schedule_session_save_after_close(cx: &mut App) {
+    for (_, handle, root) in live_windows(cx) {
+        let Some(entity) = root.upgrade() else {
+            continue;
+        };
+        if !entity.read(cx).session_save_ready() || entity.read(cx).session_window_closing() {
+            continue;
+        }
+        let _ = handle.update(cx, |_, _, cx| {
+            entity.update(cx, |r, cx| r.schedule_session_save(cx));
+        });
+        return;
     }
 }
 

@@ -2212,7 +2212,11 @@ impl Root {
         };
         // A start with a link, `--bookmark`, `--connect`, `--dir`, `ssh` ... opens what was asked
         // for instead of the default local shell (the shell was not prefetched either, see `main`).
-        let asked = !initial.is_empty();
+        // A window of the last session is not a request: if none of its tabs open, the window
+        // still gets a default tab below.
+        let asked = initial
+            .iter()
+            .any(|i| !matches!(i, Initial::RestoredWindow(_)));
         let only_dirs = asked
             && initial
                 .iter()
@@ -5605,6 +5609,8 @@ impl Root {
         let waits = self.begin_window_shutdown(cx);
         crate::window_hub::add_cleanups(waits, cx);
         window.remove_window();
+        // The closed window drops out of the saved session right away, not at the next change.
+        cx.defer(crate::window_hub::schedule_session_save_after_close);
     }
 
     pub(crate) fn is_workspace_empty(&self) -> bool {
