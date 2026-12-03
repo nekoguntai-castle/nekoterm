@@ -1,6 +1,6 @@
 //! The left panel's state and decisions, as plain data (the window side is `root/left.rs`).
 //!
-//! The panel under the tab bar shows the bookmark list, the Files view, or both stacked with a
+//! The panel under the tab bar shows the bookmark list, the Files .find(|v| v.key() == s)iew, or both stacked with a
 //! draggable divider. The Files view has a remote browser (for the host of the active SSH tab)
 //! and a local one (this computer's folders), shown one at a time or both stacked.
 //!
@@ -362,8 +362,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
     out
 }
 
-/// One entry of the icon rail. Four are views the panel can show; Transfers is on the rail but
-/// is not a panel view yet (its icon opens the Transfers dialog; phase 2 adds a panel view).
+/// One entry of the icon rail: a view the panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Bookmarks,
@@ -383,11 +382,6 @@ impl View {
         View::QuickCommands,
     ];
 
-    /// Can the panel show it? Transfers is not one yet (phase 1).
-    pub fn is_panel_view(self) -> bool {
-        self != View::Transfers
-    }
-
     /// The word in the settings and in the stored list of shown views.
     pub fn key(self) -> &'static str {
         match self {
@@ -401,9 +395,7 @@ impl View {
 
     /// A stored word; None for anything unknown or for a view the panel cannot show.
     pub fn parse_key(s: &str) -> Option<View> {
-        View::RAIL
-            .into_iter()
-            .find(|v| v.key() == s && v.is_panel_view())
+        View::RAIL.into_iter().find(|v| v.key() == s)
     }
 
     /// The name on the rail's tooltip, menu and accessible label.
@@ -419,7 +411,7 @@ impl View {
 }
 
 /// What the left panel shows: one view, or two stacked (the first above the second). Never more
-/// than two, never the same twice, never Transfers (not a panel view yet).
+/// than two, never the same twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PanelMode {
     first: View,
@@ -454,14 +446,8 @@ impl PanelMode {
     ];
 
     const fn one(v: View) -> PanelMode {
-        // Transfers cannot be shown: it would be the bookmark list.
-        let first = if matches!(v, View::Transfers) {
-            View::Bookmarks
-        } else {
-            v
-        };
         PanelMode {
-            first,
+            first: v,
             second: None,
         }
     }
@@ -471,16 +457,14 @@ impl PanelMode {
         PanelMode::one(v)
     }
 
-    /// `first` above `second`. When they cannot be two different panel views it is `first` alone
-    /// (or `second` alone when only that one can be shown).
+    /// `first` above `second`; the same view twice is that view alone.
     pub fn pair(first: View, second: View) -> PanelMode {
-        match (first.is_panel_view(), second.is_panel_view()) {
-            (true, true) if first != second => PanelMode {
-                first,
-                second: Some(second),
-            },
-            (false, true) => PanelMode::one(second),
-            _ => PanelMode::one(first),
+        if first == second {
+            return PanelMode::one(first);
+        }
+        PanelMode {
+            first,
+            second: Some(second),
         }
     }
 
@@ -585,10 +569,17 @@ impl PanelMode {
         self.shows(View::QuickCommands)
     }
 
+    pub fn shows_transfers(self) -> bool {
+        self.shows(View::Transfers)
+    }
+
     /// Does it show something that sits above or below the Files view (the "other half" of
     /// the docked plan): the bookmarks, the Recent list or the Quick commands drawer?
     pub fn shows_other(self) -> bool {
-        self.shows_bookmarks() || self.shows_recent() || self.shows_quick_commands()
+        self.shows_bookmarks()
+            || self.shows_recent()
+            || self.shows_quick_commands()
+            || self.shows_transfers()
     }
 
     /// What is on screen, as the window draws it (see [`Slot`]), top to bottom.
@@ -609,7 +600,7 @@ impl PanelMode {
                         out.push(Slot::Sidebar(part));
                     }
                 }
-                View::Transfers => {}
+                View::Transfers => out.push(Slot::Transfers),
             }
         }
         out
@@ -634,6 +625,7 @@ pub enum Slot {
     Sidebar(SidebarPart),
     Files,
     Quick,
+    Transfers,
 }
 
 /// The panel's width when its right edge is dragged to `pointer_x` (window coordinates): the panel
@@ -663,15 +655,6 @@ pub fn pair_sizes(height: f32, split: f32) -> (f32, f32) {
 pub struct RailState {
     pub mode: PanelMode,
     pub open: bool,
-}
-
-/// What a click on a rail icon does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pick {
-    /// The panel goes to this state.
-    Panel(RailState),
-    /// The icon is not a panel view (Transfers): open its dialog; the panel stays.
-    Transfers,
 }
 
 impl RailState {
@@ -707,33 +690,27 @@ impl RailState {
 /// A plain click on the icon of `v`: it is shown alone and the panel opens if it was collapsed;
 /// a click on the icon of the only shown view collapses the panel to the rail. On a collapsed
 /// panel, the icon of a view that was in the panel opens it again as it was (the pair comes back).
-pub fn click(s: RailState, v: View) -> Pick {
-    if !v.is_panel_view() {
-        return Pick::Transfers;
-    }
+pub fn click(s: RailState, v: View) -> RailState {
     if !s.open && s.mode.shows(v) {
-        return Pick::Panel(s.with(s.mode));
+        return s.with(s.mode);
     }
     if s.open && s.mode == PanelMode::alone(v) {
-        return Pick::Panel(s.collapsed());
+        return s.collapsed();
     }
-    Pick::Panel(s.with(PanelMode::alone(v)))
+    s.with(PanelMode::alone(v))
 }
 
 /// Ctrl+click: a view that is not shown joins the first shown one, stacked under it (with two
 /// shown, it takes the second one's place: never more than two); a shown view in a pair is
 /// hidden, alone it collapses the panel. With the panel collapsed it is a plain click.
-pub fn ctrl_click(s: RailState, v: View) -> Pick {
-    if !v.is_panel_view() {
-        return Pick::Transfers;
-    }
+pub fn ctrl_click(s: RailState, v: View) -> RailState {
     if !s.open {
         return click(s, v);
     }
     if s.mode.shows(v) {
-        return Pick::Panel(s.hide(v));
+        return s.hide(v);
     }
-    Pick::Panel(s.with(PanelMode::pair(s.mode.first(), v)))
+    s.with(PanelMode::pair(s.mode.first(), v))
 }
 
 /// The Quick commands shortcut. `prev` is the mode to go back to when the drawer is alone.
@@ -802,11 +779,8 @@ fn draws_as_one(a: View, b: View) -> bool {
     )
 }
 
-/// The entries of the menu of the icon of `v`, in order. Transfers has no menu yet.
+/// The entries of the menu of the icon of `v`, in order. Transfers has one like the others.
 pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
-    if !v.is_panel_view() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     if !(s.open && s.mode == PanelMode::alone(v)) {
         out.push(Choice::ShowAlone);
@@ -828,9 +802,6 @@ pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
 
 /// What a choice from that menu does (a choice that no longer applies changes nothing).
 pub fn choose(s: RailState, v: View, c: Choice) -> RailState {
-    if !v.is_panel_view() {
-        return s;
-    }
     match c {
         Choice::ShowAlone => s.with(PanelMode::alone(v)),
         Choice::ShowBelow(o) if s.is_shown(o) && o != v => s.with(PanelMode::pair(o, v)),
@@ -1860,28 +1831,25 @@ mod tests {
         RailState { mode, open }
     }
 
-    fn panel(p: Pick) -> RailState {
-        match p {
-            Pick::Panel(s) => s,
-            Pick::Transfers => panic!("expected a panel state"),
-        }
+    fn panel(p: RailState) -> RailState {
+        p
     }
 
     #[test]
-    fn the_rail_lists_the_five_icons_in_order_and_transfers_is_not_a_panel_view() {
+    fn the_rail_lists_the_five_icons_in_order_and_every_one_is_a_panel_view() {
         assert_eq!(
             View::RAIL,
             [Bookmarks, Files, Recent, Transfers, QuickCommands]
         );
-        assert!(!Transfers.is_panel_view());
-        for v in [Bookmarks, Files, Recent, QuickCommands] {
-            assert!(v.is_panel_view());
+        for v in View::RAIL {
             assert_eq!(View::parse_key(v.key()), Some(v));
         }
-        // It cannot be stored or shown either.
-        assert_eq!(View::parse_key("transfers"), None);
-        assert_eq!(PanelMode::alone(Transfers), PanelMode::BOOKMARKS);
-        assert_eq!(PanelMode::pair(Transfers, Files), PanelMode::FILES);
+        // It is stored and shown like the others.
+        assert_eq!(View::parse_key("transfers"), Some(Transfers));
+        assert_eq!(PanelMode::alone(Transfers).first(), Transfers);
+        assert_eq!(PanelMode::pair(Transfers, Files).second(), Some(Files));
+        assert_eq!(PanelMode::alone(Transfers).slots(), vec![Slot::Transfers]);
+        assert!(PanelMode::alone(Transfers).shows_other());
         assert_eq!(PanelMode::pair(Files, Files), PanelMode::FILES);
     }
 
@@ -1913,12 +1881,36 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_transfers_opens_its_dialog_and_leaves_the_panel() {
+    fn transfers_is_shown_clicked_stacked_and_hidden_like_any_other_view() {
         let s = rs(PanelMode::FILES, true);
-        assert_eq!(click(s, Transfers), Pick::Transfers);
-        assert_eq!(ctrl_click(s, Transfers), Pick::Transfers);
-        assert_eq!(menu_choices(s, Transfers), Vec::new());
-        assert_eq!(choose(s, Transfers, Choice::ShowAlone), s);
+        assert_eq!(click(s, Transfers), rs(PanelMode::alone(Transfers), true));
+        assert_eq!(
+            ctrl_click(s, Transfers),
+            rs(PanelMode::pair(Files, Transfers), true)
+        );
+        // Clicked while it is the only view: the panel collapses; again, it is back.
+        let only = rs(PanelMode::alone(Transfers), true);
+        assert_eq!(
+            click(only, Transfers),
+            rs(PanelMode::alone(Transfers), false)
+        );
+        assert_eq!(
+            click(rs(PanelMode::alone(Transfers), false), Transfers),
+            only
+        );
+        assert_eq!(
+            menu_choices(s, Transfers),
+            vec![Choice::ShowAlone, Choice::ShowBelow(Files)]
+        );
+        assert_eq!(
+            choose(s, Transfers, Choice::ShowAlone),
+            rs(PanelMode::alone(Transfers), true)
+        );
+        let both = rs(PanelMode::pair(Files, Transfers), true);
+        assert_eq!(
+            choose(both, Transfers, Choice::Hide),
+            rs(PanelMode::FILES, true)
+        );
     }
 
     #[test]
@@ -2297,12 +2289,24 @@ mod tests {
             read("files,files,recent,bookmarks", None),
             PanelMode::pair(Files, Recent)
         );
-        // Transfers is not storable.
-        assert_eq!(read("transfers,files", None), PanelMode::FILES);
+        // Transfers is storable.
+        assert_eq!(
+            read("transfers,files", None),
+            PanelMode::pair(Transfers, Files)
+        );
+        assert_eq!(
+            PanelMode::pair(Transfers, Files).to_list(),
+            "transfers,files"
+        );
         // Nothing usable in the list: the old value, then the bookmark list.
         assert_eq!(read("nonsense", Some("both")), PanelMode::BOOKMARKS_FILES);
         assert_eq!(read("", None), PanelMode::BOOKMARKS);
-        assert_eq!(read("transfers", None), PanelMode::BOOKMARKS);
+        assert_eq!(read("transfers", None), PanelMode::alone(Transfers));
+        // The old key is written with it as the bookmark list: the list still wins.
+        assert_eq!(
+            PanelMode::from_stored(Some("transfers"), Some("bookmarks")),
+            Some(PanelMode::alone(Transfers))
+        );
     }
 }
 

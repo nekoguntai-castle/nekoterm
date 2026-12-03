@@ -2131,15 +2131,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let s = self.rail_state();
-        let pick = if stack {
+        let next = if stack {
             left_panel::ctrl_click(s, v)
         } else {
             left_panel::click(s, v)
         };
-        match pick {
-            left_panel::Pick::Transfers => self.toggle_transfers_dialog(window, cx),
-            left_panel::Pick::Panel(next) => self.apply_rail(next, window, cx),
-        }
+        self.apply_rail(next, window, cx);
     }
 
     /// Put the panel in the state a rail click or menu choice decided.
@@ -2217,7 +2214,7 @@ impl Root {
 
     /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
     /// does.
-    fn rail_tip(&self, v: View, shown: bool, attention: bool) -> String {
+    fn rail_tip(&self, v: View, shown: bool, attention: bool, running: usize) -> String {
         let name = match v {
             View::Files => crate::discover::action_tip(&self.keymap, "Files", &Action::OpenFiles),
             View::Transfers => {
@@ -2230,22 +2227,23 @@ impl Root {
             ),
             View::Bookmarks | View::Recent => v.label().to_string(),
         };
-        if !v.is_panel_view() {
-            return format!("{name}: opens the Transfers window (not a view of the panel yet)");
-        }
         let key = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
             "Ctrl"
         };
         let state = if shown { " - shown" } else { "" };
+        let running_note = crate::transfers_view::badge_tip(running)
+            .filter(|_| v == View::Transfers)
+            .map(|t| format!(" {t}."))
+            .unwrap_or_default();
         let note = if attention {
             " A \"!\" means a server's file browser that is not on screen wants a look: a question to answer or a transfer that failed."
         } else {
             ""
         };
         format!(
-            "{name}{state}. Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{note}"
+            "{name}{state}.{running_note} Click: show alone, or collapse the panel if it is the only view. {key}+click: add or remove a second view under the first. Right-click: more.{note}"
         )
     }
 
@@ -2261,6 +2259,11 @@ impl Root {
         } else {
             None
         };
+        // Transfers running in every window: the number on the Transfers icon.
+        let running = crate::window_hub::active_transfers_across_windows_with_local(
+            Some((self.window_id, self.unified_active_transfers(cx))),
+            cx,
+        );
         let attention = self
             .docks_wanting_attention(cx)
             .iter()
@@ -2290,7 +2293,7 @@ impl Root {
             };
             let color = hsla(if shown { p.selected_text } else { p.text_dim });
             let hover = p.hover;
-            let tip = self.rail_tip(v, shown, v == View::Files && attention);
+            let tip = self.rail_tip(v, shown, v == View::Files && attention, running);
             let mut item = div()
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
@@ -2347,6 +2350,29 @@ impl Root {
                         .child("!"),
                 );
             }
+            // A number, not a colour alone: how many transfers run, in every window.
+            if v == View::Transfers
+                && let Some(text) = crate::transfers_view::badge_text(running)
+            {
+                item = item.child(
+                    div()
+                        .debug_selector(|| "rail-badge-transfers".to_string())
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(3.0))
+                        .min_w(px(14.0))
+                        .h(px(14.0))
+                        .px(px(3.0))
+                        .rounded(px(7.0))
+                        .bg(hsla(p.accent))
+                        .text_color(hsla(crate::ui::palette::text_on(p.accent)))
+                        .text_size(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(text),
+                );
+            }
             col = col.child(item);
         }
         col.into_any_element()
@@ -2359,6 +2385,10 @@ impl Root {
                 .debug_selector(|| "left-quick-commands-body".to_string())
                 .overflow_hidden()
                 .child(self.quick_drawer.clone()),
+            Slot::Transfers => div()
+                .debug_selector(|| "left-transfers".to_string())
+                .overflow_hidden()
+                .children(self.transfers_panel.clone()),
             _ => div()
                 .debug_selector(|| "left-bookmarks".to_string())
                 .overflow_hidden()
@@ -2391,6 +2421,18 @@ impl Root {
         }
         if slots.contains(&Slot::Quick) {
             self.sync_quick_drawer_bookmark(cx);
+        }
+        // The Transfers view is made when it first shows and dropped when it is not shown any
+        // more (its refresh ticker goes with it).
+        if slots.contains(&Slot::Transfers) {
+            if self.transfers_panel.is_none() {
+                let live = self.collect_all_live_transfers(cx);
+                let root = cx.weak_entity();
+                self.transfers_panel =
+                    Some(cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, cx)));
+            }
+        } else {
+            self.transfers_panel = None;
         }
 
         // The plan, from the size the panel body had when it last painted.
@@ -2488,6 +2530,7 @@ impl Root {
         // The Files view, alone or with one other view above or below it.
         let bar_text = match other_slot {
             Some(Slot::Quick) => "Quick commands",
+            Some(Slot::Transfers) => "Transfers",
             Some(Slot::Sidebar(left_panel::SidebarPart::Recent)) => "Recent",
             _ => "Bookmarks",
         };
