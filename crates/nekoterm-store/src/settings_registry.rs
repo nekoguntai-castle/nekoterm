@@ -1767,7 +1767,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
         None,
         "Left panel views",
-        "The views the left panel shows, top to bottom (up to two of bookmarks, files (the Server view), local_files (This computer), recent, transfers, quick_commands, comma separated); the older Left panel view wins when it disagrees",
+        "The views the left panel shows, top to bottom (up to two of bookmarks, files (the Server view), local_files (This computer), recent, transfers, quick_commands, comma separated); an empty list means nothing on the left; the older Left panel view wins when it disagrees",
     ),
     row(
         "ui.left_split",
@@ -1776,6 +1776,33 @@ static REGISTRY: &[SettingInfo] = &[
         None,
         "Left panel split",
         "The bookmarks' share of the left panel when both are shown",
+    ),
+    row(
+        "ui.right_views",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Right panel views",
+        "The views docked on the right side, top to bottom (up to two, the same names as Left panel views, comma separated); empty means nothing on the right; a view listed on both sides stays on the left",
+    ),
+    row(
+        "ui.right_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.4)),
+        None,
+        "Right panel split",
+        "The first view's share of the right side when two are stacked there",
+    ),
+    row(
+        "ui.right_width",
+        Kind::Float {
+            min: 0.0,
+            max: 100_000.0,
+        },
+        DefaultValue::Absent(&DefaultValue::Float(260.0)),
+        None,
+        "Right panel width",
+        "Width of the right side when views are docked there",
     ),
     row(
         "ui.files_side",

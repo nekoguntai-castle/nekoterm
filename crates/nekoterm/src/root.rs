@@ -997,7 +997,7 @@ pub struct Root {
     custom_titlebar: bool,
     sidebar: Entity<Sidebar>,
     quick_drawer: Entity<crate::quick_drawer::QuickDrawer>,
-    quick_drawer_prev_mode: crate::left_panel::PanelMode,
+    quick_drawer_prev_mode: Option<crate::left_panel::PanelMode>,
     /// True when `ToggleQuickCommands` revealed an otherwise-hidden sidebar so toggling it off
     /// hides the sidebar symmetrically without overwriting `SIDEBAR_VISIBLE`.
     quick_drawer_opened_sidebar: bool,
@@ -1010,20 +1010,27 @@ pub struct Root {
     /// The user opened the panel while the window was narrow.
     sidebar_forced: bool,
     sidebar_width: f32,
+    /// The right side's width (saved: `left_panel::keys::RIGHT_WIDTH`).
+    right_width: f32,
     ai_panel: Entity<crate::ai_panel::AiPanel>,
     ai_panel_visible: bool,
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
     widgets_panel_visible: bool,
-    /// What the left panel shows and how it is split (remembered in the settings).
-    panel: crate::left_panel::PanelState,
+    /// What each side shows and how it is split (remembered in the settings).
+    panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
     docks: Vec<left::Dock>,
     /// Hosts whose docked browser is being opened (a connect, a question), and since when.
     dock_opening: HashMap<files_toggle::HostKey, Instant>,
     /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
-    /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
-    panel_saved_mode: crate::left_panel::PanelMode,
+    /// The views the user chose for each side (what is saved); `panel.sides` may show more for
+    /// now.
+    panel_saved: crate::left_panel::Sides,
+    /// The side each view was on last (this session), for a rail click.
+    view_last: crate::left_panel::LastSides,
+    /// The view whose rail icon is being dragged (drop zones are drawn while it is).
+    rail_drag: Option<crate::left_panel::View>,
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1038,6 +1045,8 @@ pub struct Root {
     /// (x, y, width, height) in window coordinates, for the plan and the divider drags.
     left_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     files_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The right side's body, as `left_stack`.
+    right_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     /// The browser the Files view's toolbar acts on (the one clicked or typed in last).
     files_active: crate::left_panel::Which,
     /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
@@ -1052,7 +1061,9 @@ pub struct Root {
     /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
     focus_seen: Option<crate::left_panel::Which>,
     /// The panel's last plan and what it was made from (for the divider drags and nudges).
-    last_plan: Rc<Cell<Option<(crate::left_panel::DockInput, crate::left_panel::DockPlan)>>>,
+    last_plan: left::PlanCell,
+    /// The right side's, as `last_plan`.
+    right_last_plan: left::PlanCell,
     /// What the remote side draws besides its path line, header, list and count line, as last
     /// measured, and the measured height of that side and of its list.
     remote_extra: f32,
@@ -1615,13 +1626,14 @@ impl Root {
             custom_titlebar,
             sidebar: sidebar.clone(),
             quick_drawer: quick_drawer.clone(),
-            quick_drawer_prev_mode: crate::left_panel::PanelMode::BOOKMARKS,
+            quick_drawer_prev_mode: None,
             quick_drawer_opened_sidebar: false,
             files_reveal_opened_sidebar: false,
             sidebar_visible: true,
             sidebar_pref: true,
             sidebar_forced: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            right_width: DEFAULT_SIDEBAR_WIDTH,
             ai_panel: ai_panel.clone(),
             ai_panel_visible: false,
             widgets_panel: widgets_panel.clone(),
@@ -1630,7 +1642,9 @@ impl Root {
             docks: Vec::new(),
             dock_opening: HashMap::new(),
             pending_drop_uploads: HashMap::new(),
-            panel_saved_mode: Default::default(),
+            panel_saved: Default::default(),
+            view_last: Default::default(),
+            rail_drag: None,
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -1639,6 +1653,7 @@ impl Root {
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
+            right_stack: Rc::new(Cell::new(None)),
             files_active: Default::default(),
             prefer_bookmarks: false,
             panel_loaded: false,
@@ -1646,6 +1661,7 @@ impl Root {
             panel_pending_writes: 0,
             focus_seen: None,
             last_plan: Rc::new(Cell::new(None)),
+            right_last_plan: Rc::new(Cell::new(None)),
             remote_extra: 0.0,
             remote_side: Rc::new(Cell::new(None)),
             sidebar_h_seen: 0.0,
@@ -3377,15 +3393,28 @@ impl Root {
         }
     }
 
+    /// The widths the two sides are drawn at (0 for a side that is not drawn): the remembered
+    /// ones, shrunk together when they would not leave the terminal its least width.
+    pub(crate) fn drawn_side_widths(&self, window: &Window) -> (f32, f32) {
+        let room = f32::from(window.viewport_size().width)
+            - crate::left_panel::metrics::RAIL_W
+            - self.active_right_drawer_width(window);
+        let open = |side: crate::left_panel::Side, w: f32| {
+            (self.sidebar_visible && self.panel.sides.get(side).is_some()).then_some(w)
+        };
+        crate::left_panel::fit_sides(
+            room,
+            open(crate::left_panel::Side::Left, self.sidebar_width),
+            open(crate::left_panel::Side::Right, self.right_width),
+        )
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let vp = window.viewport_size();
-        // The icon rail is always there; the panel beside it only while it is open.
-        let side = crate::left_panel::metrics::RAIL_W
-            + if self.sidebar_visible {
-                self.sidebar_width + 5.0
-            } else {
-                0.0
-            };
+        // The icon rail is always there; each side (and its grip) only while it is drawn.
+        let (l, r) = self.drawn_side_widths(window);
+        let grip = |w: f32| if w > 0.0 { w + 5.0 } else { 0.0 };
+        let side = crate::left_panel::metrics::RAIL_W + grip(l) + grip(r);
         let right = self.active_right_drawer_width(window);
         gpui::size(
             (vp.width - px(side + right)).max(px(1.0)),
@@ -3494,12 +3523,8 @@ impl Root {
             return r;
         }
         let c = self.content_size(window);
-        let x = crate::left_panel::metrics::RAIL_W
-            + if self.sidebar_visible {
-                self.sidebar_width + tiles::DIVIDER
-            } else {
-                0.0
-            };
+        let (l, _) = self.drawn_side_widths(window);
+        let x = crate::left_panel::metrics::RAIL_W + if l > 0.0 { l + tiles::DIVIDER } else { 0.0 };
         Rect::new(
             x,
             TAB_BAR_HEIGHT + self.toolbar_height(),
@@ -10340,21 +10365,43 @@ impl Root {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
         }
-        // A collapsed panel draws nothing, so left_column() does not run: the Transfers view's
+        // A collapsed panel draws nothing, so side_column() does not run: the Transfers view's
         // refresh stops here.
         self.sync_transfers_panel(cx);
         cx.notify();
     }
 
-    fn set_sidebar_width(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        // `x` is the pointer in window coordinates; the panel starts after the icon rail.
-        let w = crate::left_panel::panel_width_at(
+    /// Follow a drag of a side's inner edge: `x` is the pointer in window coordinates. The left
+    /// side starts after the icon rail, the right one ends at the AI or widgets drawer; each
+    /// leaves the terminal its least width beside the other side as drawn.
+    fn set_side_width(
+        &mut self,
+        side: crate::left_panel::Side,
+        x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::left_panel::Side;
+        let (l, r) = self.drawn_side_widths(window);
+        let end = f32::from(window.viewport_size().width) - self.active_right_drawer_width(window);
+        let other = match side {
+            Side::Left => r,
+            Side::Right => l,
+        };
+        let w = crate::left_panel::side_width_at(
+            side,
             x,
-            f32::from(window.viewport_size().width),
+            crate::left_panel::metrics::RAIL_W,
+            end,
+            other,
             MIN_SIDEBAR_WIDTH,
         );
-        if (w - self.sidebar_width).abs() > 0.5 {
-            self.sidebar_width = w;
+        let slot = match side {
+            Side::Left => &mut self.sidebar_width,
+            Side::Right => &mut self.right_width,
+        };
+        if (w - *slot).abs() > 0.5 {
+            *slot = w;
             self.resize_all(window, cx);
             cx.notify();
         }
@@ -13531,19 +13578,31 @@ impl Render for Root {
             Phase::Failed(f) => self.error_screen(&f.clone(), cx),
             _ => {
                 let content = self.layout_view(window, cx);
-                let mut row = div().flex().flex_row().flex_1().min_h_0().w_full();
+                let mut row = div()
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full();
                 row = row.child(self.rail(cx));
-                if self.sidebar_visible {
+                // A rail icon dropped nowhere (or the drag cancelled): the zones go.
+                if self.rail_drag.is_some() && !cx.has_active_drag() {
+                    self.rail_drag = None;
+                }
+                let (left_w, right_w) = self.drawn_side_widths(window);
+                if left_w > 0.0 {
                     let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
                     row = row
                         .child(
                             div()
-                                .w(px(self.sidebar_width))
+                                .id("side-left")
+                                .w(px(left_w))
                                 .flex_none()
                                 .h_full()
                                 .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
-                                .child(self.left_column(window, cx)),
+                                .child(self.side_column(crate::left_panel::Side::Left, window, cx)),
                         )
                         .child(splitter_handle(
                             "sidebar-split",
@@ -13552,7 +13611,9 @@ impl Render for Root {
                             &p,
                             Some(&self.split_focus),
                             move |x, window, cx| {
-                                d1.update(cx, |r, cx| r.set_sidebar_width(x, window, cx))
+                                d1.update(cx, |r, cx| {
+                                    r.set_side_width(crate::left_panel::Side::Left, x, window, cx)
+                                })
                             },
                             move |_w, cx| {
                                 d2.update(cx, |r, cx| {
@@ -13567,7 +13628,8 @@ impl Render for Root {
                             move |dx, window, cx| {
                                 d3.update(cx, |r, cx| {
                                     let w = r.sidebar_width + dx;
-                                    r.set_sidebar_width(
+                                    r.set_side_width(
+                                        crate::left_panel::Side::Left,
                                         w + crate::left_panel::metrics::RAIL_W,
                                         window,
                                         cx,
@@ -13582,35 +13644,89 @@ impl Render for Root {
                             },
                         ));
                 }
-                row.child(content)
-                    .when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
-                        let drawer_w = self.active_right_drawer_width(window);
-                        let mut drawer =
-                            div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
-                        if self.widgets_panel_visible {
-                            let h_cls = if self.ai_panel_visible {
-                                drawer.child(
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .border_b_1()
-                                        .border_color(hsla(p.border))
-                                        .child(self.widgets_panel.clone()),
-                                )
-                            } else {
-                                drawer.child(
-                                    div().flex_1().min_h_0().child(self.widgets_panel.clone()),
-                                )
-                            };
-                            drawer = h_cls;
-                        }
-                        if self.ai_panel_visible {
-                            drawer =
-                                drawer.child(div().flex_1().min_h_0().child(self.ai_panel.clone()));
-                        }
-                        d.child(drawer)
-                    })
-                    .into_any_element()
+                row = row.child(content);
+                if right_w > 0.0 {
+                    let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
+                    row = row
+                        .child(splitter_handle(
+                            "right-side-split",
+                            Axis::Horizontal,
+                            1,
+                            &p,
+                            None,
+                            move |x, window, cx| {
+                                d1.update(cx, |r, cx| {
+                                    r.set_side_width(crate::left_panel::Side::Right, x, window, cx)
+                                })
+                            },
+                            move |_w, cx| {
+                                d2.update(cx, |r, cx| {
+                                    let w = r.right_width;
+                                    r.save_extra(
+                                        crate::left_panel::keys::RIGHT_WIDTH,
+                                        serde_json::json!(w),
+                                        cx,
+                                    );
+                                })
+                            },
+                            move |dx, window, cx| {
+                                d3.update(cx, |r, cx| {
+                                    // The grip moving right makes the side narrower.
+                                    let end = f32::from(window.viewport_size().width)
+                                        - r.active_right_drawer_width(window);
+                                    let x = end - (r.right_width - dx);
+                                    r.set_side_width(crate::left_panel::Side::Right, x, window, cx);
+                                    let w = r.right_width;
+                                    r.save_extra(
+                                        crate::left_panel::keys::RIGHT_WIDTH,
+                                        serde_json::json!(w),
+                                        cx,
+                                    );
+                                })
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("side-right")
+                                .w(px(right_w))
+                                .flex_none()
+                                .h_full()
+                                .bg(p.chrome(p.panel))
+                                .text_color(hsla(p.text))
+                                .child(self.side_column(
+                                    crate::left_panel::Side::Right,
+                                    window,
+                                    cx,
+                                )),
+                        );
+                }
+                let edges = self.dock_edge_zones(cx);
+                row.when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
+                    let drawer_w = self.active_right_drawer_width(window);
+                    let mut drawer = div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
+                    if self.widgets_panel_visible {
+                        let h_cls = if self.ai_panel_visible {
+                            drawer.child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .border_b_1()
+                                    .border_color(hsla(p.border))
+                                    .child(self.widgets_panel.clone()),
+                            )
+                        } else {
+                            drawer.child(div().flex_1().min_h_0().child(self.widgets_panel.clone()))
+                        };
+                        drawer = h_cls;
+                    }
+                    if self.ai_panel_visible {
+                        drawer =
+                            drawer.child(div().flex_1().min_h_0().child(self.ai_panel.clone()));
+                    }
+                    d.child(drawer)
+                })
+                .children(edges)
+                .into_any_element()
             }
         };
 
@@ -15851,7 +15967,10 @@ mod cmd_f_routing_tests {
                         window,
                         cx,
                     );
-                    r.panel.mode = crate::left_panel::PanelMode::LOCAL_FILES;
+                    r.panel.sides = crate::left_panel::Sides {
+                        left: Some(crate::left_panel::PanelMode::LOCAL_FILES),
+                        right: None,
+                    };
                     r.sidebar_visible = true;
                     r.ensure_local(window, cx);
                     let local_view = r.local.as_ref().expect("local view").0.clone();
@@ -16491,8 +16610,12 @@ mod gpui_tests {
                     crate::left_panel::View::Bookmarks,
                     crate::left_panel::View::LocalFiles,
                 );
-                r.panel.mode = local_with_bookmarks;
-                r.panel_saved_mode = local_with_bookmarks;
+                let saved = crate::left_panel::Sides {
+                    left: Some(local_with_bookmarks),
+                    right: None,
+                };
+                r.panel.sides = saved;
+                r.panel_saved = saved;
                 r.prefer_bookmarks = true;
 
                 r.reveal_dock_files(window, cx);
@@ -16501,8 +16624,11 @@ mod gpui_tests {
                 assert!(r.files_reveal_opened_sidebar);
                 assert!(!r.sidebar_pref, "saved sidebar_pref must stay false");
                 // This computer stays on screen with Server under it, for now only.
-                assert_eq!(r.panel.mode, crate::left_panel::PanelMode::BOTH_BROWSERS);
-                assert_eq!(r.panel_saved_mode, local_with_bookmarks);
+                assert_eq!(
+                    r.panel.sides.left,
+                    Some(crate::left_panel::PanelMode::BOTH_BROWSERS)
+                );
+                assert_eq!(r.panel_saved, saved);
                 assert!(
                     !r.prefer_bookmarks,
                     "Files must not be folded in short windows"
