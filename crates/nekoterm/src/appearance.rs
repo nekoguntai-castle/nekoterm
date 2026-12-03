@@ -191,6 +191,17 @@ pub fn theme_id_for(
     resolve(s, profile, ov).values.theme_id
 }
 
+/// The colours a pane draws for theme `id`: the copy being edited in Settings when it is that
+/// theme and the pane is in the active tab (the edits show where a preview would), otherwise
+/// `None`, meaning the stored theme.
+pub fn edited_colours<'a>(
+    edited: Option<&'a Theme>,
+    id: &str,
+    is_active: bool,
+) -> Option<&'a Theme> {
+    edited.filter(|t| is_active && t.id == id)
+}
+
 /// The theme the window chrome (tab bar, dialogs, sidebar) follows: the saved one. A theme
 /// preview shows on the active terminal only (`theme_id_for`), never on the chrome.
 pub fn chrome_theme_id(s: &AppSettings) -> String {
@@ -216,6 +227,16 @@ mod tests {
     use super::*;
     use nekoterm_store::settings::CursorStyle;
     use nekoterm_store::theme::builtin_themes;
+
+    #[test]
+    fn colours_being_edited_show_only_on_the_active_tab_and_only_for_that_theme() {
+        let mut t = builtin_themes().remove(0);
+        t.id = "custom:edited".into();
+        assert_eq!(edited_colours(Some(&t), "custom:edited", true), Some(&t));
+        assert_eq!(edited_colours(Some(&t), "custom:edited", false), None);
+        assert_eq!(edited_colours(Some(&t), "custom:other", true), None);
+        assert_eq!(edited_colours(None, "custom:edited", true), None);
+    }
 
     fn ovr(v: serde_json::Value) -> Values {
         v.as_object().cloned().unwrap_or_default()

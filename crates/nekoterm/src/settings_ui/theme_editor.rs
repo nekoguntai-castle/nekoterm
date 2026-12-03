@@ -21,6 +21,9 @@ pub struct ThemeEditUi {
     /// Bumped whenever the draft is opened or cleared, so a save completing after switching
     /// away and back to the same theme (`A -> B -> A`) cannot corrupt the reopened draft.
     pub draft_gen: crate::bg_image::Latest,
+    /// The colours last sent to the terminal (`AppRequest::ThemeEdits`), so each change is sent
+    /// once and the terminal goes back to the stored colours when the draft goes.
+    pub sent: Option<Theme>,
     pub _subs: Vec<Subscription>,
 }
 
@@ -48,6 +51,7 @@ impl SettingsDialog {
             if self.te.draft.is_some() {
                 self.te.clear_draft();
             }
+            self.te_push(cx);
             return;
         };
         match &self.te.draft {
@@ -64,6 +68,7 @@ impl SettingsDialog {
     fn te_open(&mut self, t: &Theme, cx: &mut Context<Self>) {
         let Ok(draft) = Draft::open(t) else {
             self.te.clear_draft();
+            self.te_push(cx);
             return;
         };
         let p = crate::ui::palette::current(cx);
@@ -87,6 +92,7 @@ impl SettingsDialog {
                             .as_mut()
                             .is_some_and(|d| d.set_hex(slot, &text).is_ok());
                         f.update(cx, |f, cx| f.set_invalid(!ok, cx));
+                        this.te_push(cx);
                         this.te.msg = None;
                         cx.notify();
                     }
@@ -101,6 +107,17 @@ impl SettingsDialog {
         self.te.fields = fields;
         self.te.msg = None;
         self.te._subs = subs;
+        self.te_push(cx);
+    }
+
+    /// Send the draft's colours to the terminal when they differ from what it was last sent
+    /// (none when there is no draft: the stored colours come back).
+    pub(super) fn te_push(&mut self, cx: &mut Context<Self>) {
+        let want = self.te.draft.as_ref().map(|d| d.theme().clone());
+        if want != self.te.sent {
+            self.te.sent = want.clone();
+            cx.emit(AppRequest::ThemeEdits(want.map(Box::new)));
+        }
     }
 
     /// The theme the page previews: the draft with its edits when there is one for it.
@@ -165,6 +182,7 @@ impl SettingsDialog {
                             }
                             this.te.msg = Some((true, "Colours saved.".into()));
                         }
+                        this.te_push(cx);
                         cx.emit(AppRequest::ThemesChanged);
                         this.toast(ToastLevel::Success, "Theme colours saved", cx);
                         cx.notify();
@@ -202,6 +220,7 @@ impl SettingsDialog {
                 });
             }
         }
+        self.te_push(cx);
         self.te.msg = None;
         cx.notify();
     }
