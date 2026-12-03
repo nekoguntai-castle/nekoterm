@@ -285,8 +285,13 @@ impl StreamView {
         }));
     }
 
+    /// The bookmark this tab was opened from; `None` once "Edit and retry" retargeted it.
     pub fn bookmark_id(&self) -> Option<&str> {
-        self.plan.bookmark_id.as_deref()
+        if self.edited {
+            None
+        } else {
+            self.plan.bookmark_id.as_deref()
+        }
     }
 
     pub fn kind(&self) -> StreamKind {
