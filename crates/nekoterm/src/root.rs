@@ -13284,29 +13284,6 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
-        let files_chrome = self.files_button_in_chrome(cx).then(|| {
-            let t_files = this.clone();
-            let hover = p.hover;
-            div()
-                .id("open-files")
-                .px(px(8.0))
-                .mx(px(2.0))
-                .h(px(22.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(hsla(p.border))
-                .text_size(px(12.0))
-                .text_color(hsla(p.text))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla(hover)))
-                .child("Files")
-                .on_click(move |_e, window, cx| {
-                    t_files.update(cx, |r, cx| r.run_action(Action::OpenFiles, window, cx))
-                })
-        });
         let (t_qc, t_keys, t_pal) = (this.clone(), this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
@@ -13410,7 +13387,6 @@ impl Render for Root {
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
-            .children(files_chrome)
             .child(
                 div()
                     .id("toggle-quick-commands")

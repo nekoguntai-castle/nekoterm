@@ -172,7 +172,7 @@ the key, for the button that has the keyboard; a key that was already down when 
 nothing. Questions about deleting, trusting or running something you did not write yourself (**Insert command into terminal?**
 for AI-written text included) start on Cancel.
 
-## Right-click menu and the Files button
+## Right-click menu and opening Files
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
 
@@ -183,7 +183,7 @@ Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it close
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
 * Settings, Terminal, **Right-click**: *Menu* (default): right click opens the menu above. *Copy / paste* (like Windows Terminal and the console's QuickEdit mode): with a selection, right click copies it and clears the selection; with none, it pastes. Either way, a full-screen program that uses the mouse gets the plain right click, and Shift+right-click is for NekoTerm.
 
-A running SSH shell has a **Files** button in the tab bar, next to the gear (it used to float over the terminal's first line; it is gone while the Files view for that host is open, as a pane or docked). It opens the Files pane for that host, or moves the keyboard to it when the tab already has one; pressing the key again inside the Files pane closes it and returns the keyboard to the terminal (the action `open_files`, Ctrl+Shift+Y by default, also in the command palette and in a bookmark's menu in the sidebar). Notices (failed forwards, a refused saved password) sit at the top right of the pane, over the terminal's first lines, and no longer share that corner with a button. Telnet, serial and local panes show no button. The left panel hides itself when the window is narrower than 900 logical pixels; open it with the ☰ button or Ctrl+Shift+B (in a wide window your show or hide is remembered; in a narrow one it only opens or closes the panel for now and the remembered choice stays as it was).
+The server's files are in the Files view of the left panel (its icon in the rail). The action `open_files` (Ctrl+Shift+Y by default, also in the command palette, the right-click menu and a bookmark's menu in the sidebar) opens the Files pane for the active SSH pane's host, or moves the keyboard to it when the tab already has one; pressing the key again inside the Files pane closes it and returns the keyboard to the terminal. The tab bar has no Files button (it did up to rc.7; the rail icon replaced it). Notices (failed forwards, a refused saved password) sit at the top right of the pane, over the terminal's first lines. The left panel hides itself when the window is narrower than 900 logical pixels; open it with the ☰ button or Ctrl+Shift+B (in a wide window your show or hide is remembered; in a narrow one it only opens or closes the panel for now and the remembered choice stays as it was).
 
 The pane that is active in a tab with several panes has a border; it is drawn in the accent colour only while the keyboard is in the panes, and in a quieter colour while the sidebar, a dialog, the palette or the quick-connect bar has the keyboard.
 
