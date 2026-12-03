@@ -103,6 +103,12 @@ fn is_posix_safe_bare(s: &str) -> bool {
         })
 }
 
+/// Escape a path that lives on a POSIX server (text, not a local path) for pasting into its shell.
+pub fn escape_posix_text(s: &str) -> Option<String> {
+    escape_posix(s)
+}
+
+/// Known limit: tcsh expands `!` (history) even inside single quotes; bash, zsh, fish and sh do not.
 fn escape_posix(s: &str) -> Option<String> {
     if s.is_empty() || s.contains('\0') {
         return None;
@@ -140,7 +146,10 @@ fn escape_posix(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
-        if c == '\'' {
+        if c == '\\' {
+            // Outside the quotes: fish reads `\\` and `\'` as escapes inside single quotes.
+            out.push_str("'\\\\'");
+        } else if c == '\'' {
             out.push_str("'\\''");
         } else {
             out.push(c);
@@ -409,6 +418,24 @@ mod tests {
         );
         assert_eq!(infer_shell_kind(""), ShellKind::Posix);
         assert_eq!(infer_shell_kind("docker"), ShellKind::Posix);
+    }
+
+    #[test]
+    fn posix_backslashes_stay_outside_single_quotes_so_fish_cannot_unquote() {
+        // In fish, `\'` and `\\` are escapes inside single quotes; a backslash is therefore always
+        // written outside the quotes, where every POSIX shell and fish read `\\` as one backslash.
+        assert_eq!(
+            escape_posix_text(r"/d/a\b").as_deref(),
+            Some(r"'/d/a'\\'b'")
+        );
+        assert_eq!(
+            escape_posix_text(r"/d/x\'; touch pwned #").as_deref(),
+            Some(r"'/d/x'\\''\''; touch pwned #'")
+        );
+        assert_eq!(
+            escape_posix_text(r"/d/it's").as_deref(),
+            Some(r"'/d/it'\''s'")
+        );
     }
 
     #[test]
