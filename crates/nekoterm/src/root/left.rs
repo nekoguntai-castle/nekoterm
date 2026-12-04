@@ -2861,8 +2861,57 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.rail_drag = None;
-        let next = left_panel::place(self.rail_state(), v, z);
+        let before = self.rail_state();
+        let next = left_panel::place(before, v, z);
+        let arrange = left_panel::drop_arrangement(before, v, z);
         self.apply_rail(next, window, cx);
+        // Server and This computer alongside each other (a drop on the edge next to the other)
+        // or stacked (on its upper or lower half), as the drop said.
+        // Only when the two are on one side as the drop decided (the sides applied may differ:
+        // a view another window just put in its own window leaves them).
+        let pair_side = self.panel.sides.browsers_side();
+        let applies = match (arrange, z) {
+            (Some(Arrange::SideBySide), Zone::Edge(side)) => pair_side == Some(side),
+            (Some(Arrange::Stacked), _) => pair_side.is_some(),
+            _ => false,
+        };
+        if let (true, Some(a), Some(side)) = (applies, arrange, pair_side) {
+            self.panel.arrange = a;
+            if a == Arrange::SideBySide {
+                self.widen_for_two(side, window, cx);
+            }
+            self.save_panel(cx);
+            cx.notify();
+        }
+    }
+
+    /// Make `side` wide enough for two lists side by side (as far as the window allows: the
+    /// layout shrinks sides that do not fit, and then the two are stacked with a note).
+    fn widen_for_two(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let need = left_panel::side_by_side_width();
+        let w = match side {
+            Side::Left => &mut self.sidebar_width,
+            Side::Right => &mut self.right_width,
+        };
+        if *w < need {
+            *w = need;
+            self.resize_all(window, cx);
+            self.save_side_widths(cx);
+        }
+        // A window too narrow to draw it that wide: stacked for now, and the user is told why
+        // (as the arrangement menu does).
+        let (l, r) = self.drawn_side_widths(window);
+        let drawn = match side {
+            Side::Left => l,
+            Side::Right => r,
+        };
+        if drawn < need {
+            self.toast(
+                ToastLevel::Info,
+                "Side by side needs a wider panel: widen the window or drag the panel's inner edge. Until then the two lists are stacked.".into(),
+                cx,
+            );
+        }
     }
 
     /// Put the sides in the state a rail click, drop or menu choice decided, and the views'
@@ -3964,12 +4013,17 @@ impl Root {
         const STRIP: f32 = left_panel::EDGE_STRIP;
         // Inside the toolbar when it is attached on that side (the strips are in the same row).
         let ins = self.rail_insets();
+        let state = self.rail_state();
+        let dragged = self.rail_drag;
         Side::BOTH
             .into_iter()
             .map(|side| {
-                let label = match side {
-                    Side::Left => "Dock left",
-                    Side::Right => "Dock right",
+                let adds = dragged.is_some_and(|v| left_panel::edge_adds(state, side, v));
+                let label = match (side, adds) {
+                    (Side::Left, false) => "Dock left",
+                    (Side::Right, false) => "Dock right",
+                    (Side::Left, true) => "Add to left side",
+                    (Side::Right, true) => "Add to right side",
                 };
                 let band = self
                     .zone_band(Zone::Edge(side), label.to_string(), cx)
