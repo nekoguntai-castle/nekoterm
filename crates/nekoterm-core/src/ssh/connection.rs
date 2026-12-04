@@ -23,9 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+static NEXT_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// An authenticated SSH connection. Cheap to share by reference; open as many
 /// shells, channels and forwards on it as needed.
 pub struct SshConnection {
+    /// Process-unique, never reused (unlike an address): see `SshConnection::id`.
+    id: u64,
     handle: Arc<Handle<ClientHandler>>,
     /// Earlier hops of a jump chain; they carry the transport of this connection.
     _hops: Vec<Handle<ClientHandler>>,
@@ -264,6 +268,7 @@ impl SshConnection {
                 }
                 agent_forward.watch(loss_rx.clone());
                 let conn = SshConnection {
+                    id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
                     handle,
                     _hops: handles,
                     loss: loss_rx,
@@ -534,6 +539,11 @@ impl SshConnection {
     /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.
     pub(crate) fn subscribe_loss(&self) -> watch::Receiver<Option<SshError>> {
         self.loss.clone()
+    }
+
+    /// Identity of this transport for the life of the process: unique, nonzero, never reused.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// True once the transport is gone.
