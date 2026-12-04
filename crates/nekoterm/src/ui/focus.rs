@@ -266,12 +266,14 @@ pub enum HandleSite {
     /// quick-connect bar, a pane question): a dialog opened over it must hand the keyboard back
     /// into it, field included.
     TopOverlay,
-    /// Nothing the root knows.
+    /// In no layer drawn now: a view that is gone, or a button its view does not draw this frame
+    /// (a dialog's Install while it shows its download progress). Kept: the restore checks it
+    /// again against what is drawn then, and a handle that is still nowhere is not used.
     Nowhere,
 }
 
-/// The place to save: `home`, with `focused` kept when it is in that layer or in the overlay that
-/// is on top (`site_of` says where a handle is).
+/// The place to save: `home`, with `focused` kept unless it is in another content layer (`site_of`
+/// says where a handle is). What is kept is checked again when the place is restored.
 pub fn saved_place<H>(
     home: Home,
     focused: Option<H>,
@@ -282,7 +284,7 @@ pub fn saved_place<H>(
         handle: focused.filter(|h| match site_of(h) {
             HandleSite::Layer(l) => l == home,
             HandleSite::TopOverlay => true,
-            HandleSite::Nowhere => false,
+            HandleSite::Nowhere => true,
         }),
     }
 }
@@ -1460,8 +1462,22 @@ mod tests {
             HandleSite::Layer(Home::Sidebar)
         });
         assert_eq!((p.home, p.handle), (Home::Sidebar, Some("row")));
-        let p = saved_place(Home::Panes, Some("x"), |_| HandleSite::Nowhere);
-        assert_eq!(p.handle, None, "a handle of no layer is not kept");
+    }
+
+    #[test]
+    fn a_saved_place_keeps_a_handle_that_no_layer_draws_now() {
+        // e2e-update F: Install starts a download, the dialog draws Cancel in its place, and the
+        // quit question opens in the same update that ends the download. The focused Install
+        // button is in no drawn layer at that moment; dropping it sent the keyboard to the
+        // dialog's frame on Escape, and the next Return did nothing. It is kept: the restore
+        // checks it again against the layer as drawn then (`Root::apply_intent`).
+        let p = saved_place(Home::Panes, Some("install"), |_| HandleSite::Nowhere);
+        assert_eq!(p.handle, Some("install"));
+        // A handle of another content layer is still not kept.
+        let p = saved_place(Home::Panes, Some("row"), |_| {
+            HandleSite::Layer(Home::AiPanel)
+        });
+        assert_eq!(p.handle, None);
     }
 
     #[test]
