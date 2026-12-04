@@ -315,6 +315,16 @@ impl Root {
             .as_deref()
             .map_or(left_panel::Floats::NONE, left_panel::Floats::parse_list);
         let in_memory = crate::view_window::list_for_read(disk_list, cx);
+        // Both sides' stored widths first: the sync below compares and restores widths, and
+        // must never see the right side's old width beside the left side's new one.
+        if let Some(w) = settings
+            .extra
+            .get(left_panel::keys::RIGHT_WIDTH)
+            .and_then(|v| v.as_f64())
+            .and_then(left_panel::stored_side_width)
+        {
+            self.right_width = w;
+        }
         let stored = Docking::from_settings_using(s, f, |_| in_memory);
         let floats_before = self.panel.floats;
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
@@ -332,7 +342,8 @@ impl Root {
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
-            self.restore_widths(window, cx);
+            // Read, not chosen: a narrow window is not announced at start.
+            self.sync_widths(false, window, cx);
             self.view_last = self.view_last.record(state.sides);
             // A layout of the old Remote / Local / Both switch was just moved to the two browser
             // views: write it back now, which removes the old key, so the next start does not
@@ -361,14 +372,6 @@ impl Root {
         crate::rail_window::on_settings(stored_place, read_gen, cx);
         let now = crate::rail_window::place(cx);
         self.rail_moved(now, window, cx);
-        if let Some(w) = settings
-            .extra
-            .get(left_panel::keys::RIGHT_WIDTH)
-            .and_then(|v| v.as_f64())
-            .and_then(left_panel::stored_side_width)
-        {
-            self.right_width = w;
-        }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
         if crate::files_follow::reload_applies(
@@ -395,6 +398,8 @@ impl Root {
     /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
     /// than it (see `load_panel`).
     fn save_panel(&mut self, cx: &mut Context<Self>) {
+        // The saved layout holds the browser pair: how it sits is the pair's preference.
+        self.panel = self.panel.with_pair_of(self.panel_saved);
         let mut kept = self.panel;
         kept.sides = self.panel_saved;
         // The app-wide list, not this window's copy: a view floated by another window a moment
@@ -496,9 +501,9 @@ impl Root {
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
             self.panel.sides = next.sides;
-            self.restore_widths(window, cx);
             // The pick made before the drawer, not a transient reveal that is on screen.
             self.panel_saved = saved;
+            self.sync_widths(true, window, cx);
             self.view_last = next.last;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
@@ -573,7 +578,7 @@ impl Root {
         }
         self.panel.sides = sides;
         self.panel_saved = saved;
-        self.restore_widths(window, cx);
+        self.sync_widths(true, window, cx);
         self.view_last = self.view_last.record(sides);
         // A view that comes onto a side leaves its own window: never in both places. The
         // app-wide list changes first, so the panel save below (which leaves the views in windows
@@ -654,7 +659,7 @@ impl Root {
         {
             // For now only: the user's saved choice (`panel_saved`) is not touched.
             self.panel.sides = self.panel.sides.put(side, mode);
-            self.restore_widths(window, cx);
+            self.sync_widths(true, window, cx);
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
@@ -857,7 +862,7 @@ impl Root {
             self.files_reveal_opened_sidebar,
         );
         self.panel = next_panel;
-        self.restore_widths(window, cx);
+        self.sync_widths(true, window, cx);
         self.prefer_bookmarks = prefer_bookmarks;
         if opened_sidebar != self.files_reveal_opened_sidebar {
             self.files_reveal_opened_sidebar = opened_sidebar;
@@ -1898,12 +1903,6 @@ impl Root {
         self.stack_cell(side).get().map_or(stored, |m| m.2)
     }
 
-    /// Is `side` too narrow for two lists side by side?
-    fn too_narrow_for_two(&self, side: Side) -> bool {
-        self.side_drawn_width(side) - left_panel::metrics::GRIP
-            < 2.0 * left_panel::metrics::MIN_LIST_W
-    }
-
     // ------------------------------------------------------------ each terminal's place
 
     /// The docked Server view keeps a place per SSH terminal (`files_place`): when the active pane
@@ -2151,16 +2150,15 @@ impl Root {
     }
 
     /// Server and This computer together: side by side or stacked (the "..." menu and the
-    /// palette). Without the two shown on one side, they are put together on one side, stacked
-    /// (`left_panel::arrange_sides`), not flipped: the user asked to see both. Side by side
-    /// widens the side to fit two lists (`widen_for_two`); in a window too narrow for that the
-    /// choice is kept and the user is told why it does not show yet.
+    /// palette). Without the two shown on one side, they are put together on one side
+    /// (`left_panel::arrange_sides`), as the pair's own preference says, not flipped: the user
+    /// asked to see both. Side by side widens the side to fit two lists (`sync_widths`, which
+    /// tells the user when the window is too narrow for that).
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.panel.sides;
         if let Some(side) = self.panel.sides.browsers_side() {
             // The arrangement is the side's (`PanelMode::arrange`): flipped on screen, and in the
             // saved choice where that holds the same pair there (a Server shown for now is not
-            // saved).
+            // saved). Either way it is the pair's preference from now on.
             let flip = |s: Sides| match s.get(side) {
                 Some(m) if s.browsers_side() == Some(side) => {
                     s.put(side, m.arranged(m.arrange().toggled()))
@@ -2168,29 +2166,24 @@ impl Root {
                 _ => s,
             };
             let (sides, saved) = (flip(self.panel.sides), flip(self.panel_saved));
+            let pair = sides
+                .get(side)
+                .map_or(Arrange::Stacked, left_panel::PanelMode::arrange);
+            let pref_changed = self.panel.pair_arrange != pair;
+            self.panel.pair_arrange = pair;
+            let saved_changed = saved != self.panel_saved;
             self.show_sides(sides, saved, true, window, cx);
+            if pref_changed && !saved_changed {
+                self.save_panel(cx);
+            }
         } else {
-            let sides =
-                left_panel::arrange_sides(self.panel.sides, self.view_last.get(View::Files));
+            let sides = left_panel::arrange_sides(
+                self.panel.sides,
+                self.view_last.get(View::Files),
+                self.panel.pair_arrange,
+            );
             self.set_sides_inner(sides, false, window, cx);
             self.save_panel(cx);
-        }
-        // Widened to fit the two (`widen_for_two` says so when the window cannot).
-        let newly = left_panel::newly_side_by_side(before, self.panel.sides);
-        for side in &newly {
-            self.widen_for_two(*side, window, cx);
-        }
-        let pair = self.panel.sides.browsers_side();
-        let narrow = pair.is_some_and(|s| self.too_narrow_for_two(s));
-        let sbs = pair
-            .and_then(|s| self.panel.sides.get(s))
-            .is_some_and(|m| m.arrange() == Arrange::SideBySide);
-        if sbs && narrow && newly.is_empty() {
-            self.toast(
-                ToastLevel::Info,
-                "Side by side needs a wider panel: drag the panel's inner edge to widen it. Until then the two lists are stacked.".into(),
-                cx,
-            );
         }
         cx.notify();
     }
@@ -2562,11 +2555,10 @@ impl Root {
                 .sides
                 .get(pair_side)
                 .map_or(Arrange::Stacked, |m| m.arrange());
+            // Side by side is always offered: choosing it widens the side (`sync_widths`, which
+            // says so when the window itself is too narrow).
             let item = match arrange {
                 Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack the two lists"),
-                Arrange::Stacked if self.too_narrow_for_two(pair_side) => {
-                    MenuItem::new("bar-arrange", "Side by side (widen the panel first)").disabled()
-                }
                 Arrange::Stacked => MenuItem::new("bar-arrange", "The two lists side by side"),
             };
             items.push(item.separator());
@@ -2892,6 +2884,8 @@ impl Root {
     }
 
     /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now).
+    /// Two places it puts side by side widen their side (`sync_widths`, as every change of the
+    /// sides does).
     pub(crate) fn rail_drop(
         &mut self,
         v: View,
@@ -2903,70 +2897,55 @@ impl Root {
         let before = self.rail_state();
         let next = left_panel::place(before, v, z);
         self.apply_rail(next, window, cx);
-        // Two places the drop put side by side (on a view's left or right quarter, or Server and
-        // This computer alongside each other on an edge strip): the side is widened to fit them.
-        // Read from the sides as applied (a view another window just put in its own window
-        // leaves them).
-        for side in left_panel::newly_side_by_side(before.sides, self.panel.sides) {
-            self.widen_for_two(side, window, cx);
-            cx.notify();
-        }
     }
 
-    /// Make `side` wide enough for two lists side by side (as far as the window allows: the
-    /// layout shrinks sides that do not fit, and then the two are stacked with a note). The
-    /// width it had is remembered and given back when the side no longer shows two places side
-    /// by side (`restore_widths`), unless the user sets a width in between.
-    fn widen_for_two(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
-        let need = left_panel::side_by_side_width();
-        let w = match side {
-            Side::Left => self.sidebar_width,
-            Side::Right => self.right_width,
-        };
-        let (widened, now) = self.widened.widen(side, w);
-        self.widened = widened;
-        if now > w {
-            match side {
-                Side::Left => self.sidebar_width = now,
-                Side::Right => self.right_width = now,
-            }
+    /// Keep the sides' widths in step with what they show (`left_panel::sync_widths`): a side
+    /// that becomes two places side by side (or side by side with other places) is made wide
+    /// enough for two lists, as far as the window allows; a side that no longer shows two places
+    /// side by side gets back the width it had, while it is still the width it was widened to.
+    /// Called wherever the sides on screen change. A width is saved only when the saved layout
+    /// agrees (a layout shown for now never saves one). `announce`: tell the user when the
+    /// window is too narrow to draw a new pair side by side (not when the settings are read).
+    pub(super) fn sync_widths(
+        &mut self,
+        announce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.widths_for.replace(self.panel.sides);
+        let widths = [self.sidebar_width, self.right_width];
+        let s = left_panel::sync_widths(
+            self.widened,
+            before,
+            self.panel.sides,
+            self.panel_saved,
+            widths,
+        );
+        self.widened = s.widened;
+        if s.widths != widths {
+            [self.sidebar_width, self.right_width] = s.widths;
             self.resize_all(window, cx);
-            self.save_side_widths(cx);
+            cx.notify();
         }
-        // A window too narrow to draw it that wide: stacked for now, and the user is told why
-        // (as the arrangement menu does).
+        if s.save.iter().any(|b| *b) {
+            self.save_side_widths_of(s.save, cx);
+        }
+        if !announce || s.announce.is_empty() {
+            return;
+        }
+        // A window too narrow to draw it that wide: stacked for now, and the user is told why.
+        let need = left_panel::side_by_side_width();
         let (l, r) = self.drawn_side_widths(window);
-        let drawn = match side {
-            Side::Left => l,
-            Side::Right => r,
-        };
-        if drawn < need {
+        let narrow = s.announce.iter().any(|side| match side {
+            Side::Left => l < need,
+            Side::Right => r < need,
+        });
+        if narrow {
             self.toast(
                 ToastLevel::Info,
                 "Side by side needs a wider panel: widen the window or drag the panel's inner edge. Until then the two lists are stacked.".into(),
                 cx,
             );
-        }
-    }
-
-    /// A side widened for two places side by side (`widen_for_two`) that no longer shows two
-    /// places side by side gets its width back (`left_panel::Widened::after`). Called wherever
-    /// the sides on screen change.
-    pub(super) fn restore_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (widened, back) = self.widened.after(self.panel.sides);
-        self.widened = widened;
-        let mut changed = false;
-        for (side, w) in Side::BOTH.into_iter().zip(back) {
-            let Some(w) = w else { continue };
-            match side {
-                Side::Left => self.sidebar_width = w,
-                Side::Right => self.right_width = w,
-            }
-            changed = true;
-        }
-        if changed {
-            self.resize_all(window, cx);
-            self.save_side_widths(cx);
         }
     }
 
@@ -2991,7 +2970,7 @@ impl Root {
                 self.panel_saved = next.sides;
                 self.save_panel(cx);
             }
-            self.restore_widths(window, cx);
+            self.sync_widths(true, window, cx);
             self.set_sidebar_visible(false, window, cx);
             cx.notify();
             return;
@@ -3046,7 +3025,7 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
-        self.restore_widths(window, cx);
+        self.sync_widths(true, window, cx);
         // A view that left the sides takes the keyboard home with it: stored now, not at this
         // window's next sync (a window in the background may not have one before the view comes
         // back, and the stale home would own the keyboard again).
@@ -3317,16 +3296,12 @@ impl Root {
         let Some((side, x0, sw)) = side else {
             return Some(Zone::OwnWindow);
         };
-        let mut cols = self.zone_bands[usize::from(side == Side::Right)]
+        let (drawn_for, mut cols) = self.zone_bands[usize::from(side == Side::Right)]
             .borrow()
             .clone();
         let shown = self.panel.sides.get(side);
-        let stale = cols.iter().flat_map(|c| c.1.iter()).any(|(z, _)| match z {
-            Some(
-                Zone::Above(v) | Zone::Middle(v) | Zone::Below(v) | Zone::Left(v) | Zone::Right(v),
-            ) => !shown.is_some_and(|m| m.shows(*v)),
-            _ => false,
-        });
+        // Drawn for another layout of the side (other views, tabs or arrangement): not used.
+        let stale = drawn_for != shown;
         if cols.is_empty() || stale {
             // Not drawn yet (or drawn before the side changed): the zones of an even split.
             cols = left_panel::even_columns(shown);
@@ -3760,6 +3735,7 @@ impl Root {
         let Some(state) = self.panel.side_state(side) else {
             self.zone_bands[usize::from(side == Side::Right)]
                 .borrow_mut()
+                .1
                 .clear();
             return div().into_any_element();
         };
@@ -3962,7 +3938,7 @@ impl Root {
         });
         let cols = left_panel::band_columns(&spans, widths);
         // Kept for an icon let go here from the floating toolbar (`zone_at`).
-        self.zone_bands[usize::from(side == Side::Right)].replace(cols.clone());
+        self.zone_bands[usize::from(side == Side::Right)].replace((Some(mode), cols.clone()));
         let zones = dragging.then(|| self.zone_overlay(cols, cx));
 
         let mut body = div()

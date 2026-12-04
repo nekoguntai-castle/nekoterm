@@ -73,6 +73,13 @@ mod tab_menu;
 mod toolbar;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
+
+/// A side's drop bands as last drawn and the layout they were drawn for (`Root::zone_bands`).
+type ZoneBands = (
+    Option<crate::left_panel::PanelMode>,
+    Vec<crate::left_panel::BandColumn>,
+);
+
 /// Frames `reveal_active_tab` may wait for the tab strip to be laid out for the current tabs.
 const TAB_REVEAL_FRAMES: u8 = 4;
 
@@ -1061,11 +1068,16 @@ pub struct Root {
     rail_grip: bool,
     /// Each side's drop bands as last drawn (left, right), in columns (one, or one per place side
     /// by side; heights in pixels, gaps for tab rows, `left_panel::band_columns`): where a rail
-    /// icon let go over it from the floating toolbar lands (`zone_at`).
-    zone_bands: [std::cell::RefCell<Vec<crate::left_panel::BandColumn>>; 2],
-    /// Each side's width before it was widened for two places side by side (given back when the
-    /// pair breaks or is stacked; `left_panel::Widened`, `restore_widths`).
+    /// icon let go over it from the floating toolbar lands (`zone_at`), with the side's layout
+    /// they were drawn for (bands drawn for another layout, another arrangement included, are
+    /// not used).
+    zone_bands: [std::cell::RefCell<ZoneBands>; 2],
+    /// Each side's width before it was widened for two places side by side, and the width it
+    /// was widened to (given back when the pair breaks or is stacked; `left_panel::Widened`,
+    /// `sync_widths`).
     widened: crate::left_panel::Widened,
+    /// The sides the widths were last kept in step with (`sync_widths`); None before the first.
+    widths_for: Option<crate::left_panel::Sides>,
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1691,6 +1703,7 @@ impl Root {
             rail_grip: false,
             zone_bands: Default::default(),
             widened: Default::default(),
+            widths_for: None,
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -11003,14 +11016,38 @@ impl Root {
 
     /// Save both sides' widths (a drag of one can set the other to the width it is drawn at).
     fn save_side_widths(&mut self, cx: &mut Context<Self>) {
+        self.save_side_widths_of([true, true], cx);
+    }
+
+    /// Save the widths of the sides `which` says (left, right), in one write.
+    fn save_side_widths_of(&mut self, which: [bool; 2], cx: &mut Context<Self>) {
         // Never below the least width the settings accept (a tiny window can draw less).
         let min = crate::left_panel::MIN_SIDE_WIDTH;
-        let (l, r) = (self.sidebar_width.max(min), self.right_width.max(min));
-        self.save_extra(app::ui_keys::SIDEBAR_WIDTH, serde_json::json!(l), cx);
-        self.save_extra(
-            crate::left_panel::keys::RIGHT_WIDTH,
-            serde_json::json!(r),
+        let values = [
+            (app::ui_keys::SIDEBAR_WIDTH, self.sidebar_width.max(min)),
+            (
+                crate::left_panel::keys::RIGHT_WIDTH,
+                self.right_width.max(min),
+            ),
+        ];
+        let values: Vec<(&'static str, f32)> = values
+            .into_iter()
+            .zip(which)
+            .filter_map(|(v, w)| w.then_some(v))
+            .collect();
+        if values.is_empty() {
+            return;
+        }
+        app::with_store(
             cx,
+            move |s| {
+                let _ = s.store().update_settings(|st| {
+                    for (k, w) in values {
+                        st.extra.insert(k.to_string(), serde_json::json!(w));
+                    }
+                });
+            },
+            |_, _, _| {},
         );
     }
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -14194,7 +14231,7 @@ impl Render for Root {
                 // A side not drawn keeps no drop bands (they would name views as last drawn).
                 for (i, w) in [left_w, right_w].into_iter().enumerate() {
                     if w <= 0.0 {
-                        self.zone_bands[i].borrow_mut().clear();
+                        self.zone_bands[i].borrow_mut().1.clear();
                     }
                 }
                 if left_w > 0.0 {
@@ -18224,6 +18261,43 @@ mod gpui_tests {
                 "the left side's width given back"
             );
             assert_eq!(r.panel.sides.get(Side::Right), None);
+        });
+        // The Quick commands shortcut (review finding 1): with a pair side by side on the left,
+        // the drawer comes up alone in its place and the side gets its width back; off again,
+        // the pair is back and the side is widened again.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides::left_only(
+                        PanelMode::pair(View::Bookmarks, View::Files).arranged(Arrange::SideBySide),
+                    ),
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert!(r.sidebar_width >= need, "widened ({})", r.sidebar_width);
+        });
+        let toggle = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| root.update(app, |r, cx| r.toggle_quick_commands(window, cx)));
+            refresh(cx);
+        };
+        toggle(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.left, Some(PanelMode::QUICK_COMMANDS));
+            assert_eq!(r.sidebar_width, left_before, "narrow again");
+        });
+        toggle(cx);
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.left.expect("left side");
+            assert_eq!(m.arrange(), Arrange::SideBySide, "the pair is back");
+            assert!(
+                r.sidebar_width >= need,
+                "widened again ({})",
+                r.sidebar_width
+            );
         });
     }
 
