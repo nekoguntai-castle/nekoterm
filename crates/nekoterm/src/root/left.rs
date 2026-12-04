@@ -35,6 +35,8 @@ pub(super) struct PendingDropUpload {
     pub expected_dest: nekoterm_store::Destination,
     pub target_dir: Option<String>,
     pub paths: Vec<std::path::PathBuf>,
+    /// The list it shows under: the Server list of the terminal it was dropped on.
+    pub route: crate::transfer_strip::StripRoute,
 }
 
 /// Pure TOCTOU check run when the user answers `DropUploadDialog`, before touching any Files view,
@@ -248,7 +250,7 @@ impl Root {
     }
 
     /// Index of the docked remote browser currently shown for the active tab, if any.
-    fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
+    pub(super) fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
         let active = self.active_host(cx).map(|a| a.0);
         match left_panel::remote_for_iter(active.as_ref(), self.docks.iter().map(|d| &d.host)) {
             Remote::Shown(i) => Some(i),
@@ -795,6 +797,7 @@ impl Root {
                             item.expected_dest,
                             item.target_dir,
                             item.paths,
+                            item.route,
                             cx,
                         );
                     }
@@ -828,8 +831,13 @@ impl Root {
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
-                    let _ =
-                        s.queue_drop_upload(item.expected_dest, item.target_dir, item.paths, cx);
+                    let _ = s.queue_drop_upload(
+                        item.expected_dest,
+                        item.target_dir,
+                        item.paths,
+                        item.route,
+                        cx,
+                    );
                 }
             });
         }
@@ -1129,6 +1137,8 @@ impl Root {
             }
         }
         let host = confirmed_host;
+        // Shown under the Server list while it shows this terminal (`transfer_strip`).
+        let route = crate::transfer_strip::StripRoute::Server(Some(pane_id));
 
         let items = if uploadable == 1 {
             "1 item".to_string()
@@ -1145,7 +1155,7 @@ impl Root {
         if let Some((files_ssh, is_docked)) = self.find_live_files_ssh_for_host(pane_id, &host, cx)
         {
             let queued = files_ssh.update(cx, |s, cx| {
-                s.queue_drop_upload(confirmed_dest, target_dir, paths, cx)
+                s.queue_drop_upload(confirmed_dest, target_dir, paths, route, cx)
             });
             if queued {
                 if is_docked {
@@ -1166,7 +1176,7 @@ impl Root {
             };
             let is_bookmark = dock_ssh.read(cx).bookmark_id().is_some();
             let queued = dock_ssh.update(cx, |s, cx| {
-                s.queue_drop_upload_for_reconnect(confirmed_dest, target_dir, paths, cx)
+                s.queue_drop_upload_for_reconnect(confirmed_dest, target_dir, paths, route, cx)
             });
             if !queued {
                 return;
@@ -1203,6 +1213,7 @@ impl Root {
                 expected_dest: confirmed_dest,
                 target_dir,
                 paths,
+                route,
             });
         self.reveal_dock_files(window, cx);
         self.open_dock_for_pane(pane_id, window, cx);
@@ -1958,9 +1969,14 @@ impl Root {
                 } else {
                     None
                 };
-                f.update(cx, |v, cx| match rec {
-                    Some(p) => v.restore_place(p, cx),
-                    None => v.fresh_place(cx),
+                // What the browser's own starts go to follows the terminal it shows.
+                let route = self.dock_list_route(i, &f);
+                f.update(cx, |v, cx| {
+                    v.set_list_route(route);
+                    match rec {
+                        Some(p) => v.restore_place(p, cx),
+                        None => v.fresh_place(cx),
+                    }
                 });
                 cx.notify();
             }
@@ -3451,6 +3467,8 @@ impl Root {
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
+        // Server transfers waiting for their terminal: the number on the Server icon.
+        let unfocused = self.strip_unfocused(cx);
         let attention = self
             .docks_wanting_attention(cx)
             .iter()
@@ -3504,7 +3522,13 @@ impl Root {
             };
             let color = hsla(if shown { p.selected_text } else { p.text_dim });
             let hover = p.hover;
-            let tip = self.rail_tip(v, shown, v == View::Files && attention, running);
+            let badge = (v == View::Files)
+                .then(|| self.server_badge(unfocused, &p))
+                .flatten();
+            let mut tip = self.rail_tip(v, shown, v == View::Files && attention, running);
+            if let Some((_, note)) = &badge {
+                tip.push_str(note);
+            }
             let mut item = div()
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
@@ -3624,6 +3648,9 @@ impl Root {
                         .justify_center()
                         .child(text),
                 );
+            }
+            if let Some((el, _)) = badge {
+                item = item.child(el);
             }
             col = col.child(item);
         }
@@ -4336,7 +4363,13 @@ impl Root {
             // Its height, for what it draws besides its list (`remote_extra` of the plan).
             el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
         }
-        el.child(inner).into_any_element()
+        // The running transfers of this list under it (no space when there are none).
+        let strip = self.strip_el(which, cx);
+        el.flex()
+            .flex_col()
+            .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
+            .child(strip)
+            .into_any_element()
     }
 
     /// The files area: the one toolbar, the note when side by side does not fit, and the
@@ -4592,9 +4625,11 @@ impl Root {
             let host = host.clone();
             this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
         });
+        let route = self.dock_list_route(i, f);
         f.update(cx, |v, _| {
             v.set_docked(Some(name), Some(close));
             v.set_marked(marked);
+            v.set_list_route(route);
         });
     }
 

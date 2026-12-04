@@ -3,6 +3,7 @@
 //! what closing a pane means) are tested directly.
 
 use super::model::{format_size, safe_text};
+use crate::transfer_strip::StripRoute;
 use nekoterm_core::ssh::sftp::{
     ConflictDecision, FileEvent, FileOutcome, QueueEvent, SftpError, SkipReason, StatusCode,
     TransferId, TransferInfo, TransferResult, TransferState,
@@ -115,6 +116,9 @@ pub struct Row {
     /// Files of this transfer that continued a partial file, and how many bytes were already there
     /// (not sent again). A resume is never invisible.
     pub resumed: std::collections::BTreeMap<String, u64>,
+    /// The file list the transfer shows under (its strip), recorded when it started
+    /// (`transfer_strip`). A retry keeps it.
+    pub route: StripRoute,
 }
 
 /// Why a finished row says "Skipped".
@@ -162,7 +166,14 @@ impl Row {
             leftover: None,
             skipped: None,
             resumed: std::collections::BTreeMap::new(),
+            route: StripRoute::FilesPane,
         }
+    }
+
+    /// The list the transfer shows under (see `route`).
+    pub fn with_route(mut self, route: StripRoute) -> Row {
+        self.route = route;
+        self
     }
 
     /// Where the item goes (for the notes about partial files and renamed copies).

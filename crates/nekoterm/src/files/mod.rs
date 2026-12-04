@@ -24,6 +24,7 @@ pub mod pins;
 pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
+use crate::transfer_strip::StripRoute;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -94,6 +95,8 @@ pub struct LiveSftpSnapshot {
     pub skipped: Option<board::SkipKind>,
     /// "Resumed from ..." when the transfer continued a partial file.
     pub resume_text: Option<String>,
+    /// The list it shows under (recorded when it started).
+    pub route: StripRoute,
     pub local_path: String,
     pub remote_path: String,
     pub created_at: i64,
@@ -467,6 +470,8 @@ struct PendingUpload {
     /// Confirmed remote directory, or `None` to upload into the SFTP home directory once resolved.
     into: Option<RemotePath>,
     paths: Vec<PathBuf>,
+    /// The list the upload shows under, decided when it was dropped.
+    route: StripRoute,
 }
 
 /// Where a docked browser was for one terminal: folder, scroll offset, selection (by name) and
@@ -525,6 +530,13 @@ pub struct FilesView {
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
+    /// The list each batch (one user action) shows under, recorded when the action started; its
+    /// transfers take it (`Row::route`). Kept while a row of the batch is on the board, and for
+    /// the newest batch (a question about it may still be open).
+    batch_routes: HashMap<u64, StripRoute>,
+    /// Where this browser's own starts go (its drop target, its buttons): the Server list for
+    /// the terminal it shows when docked (set by the root), its own transfer list in a Files pane.
+    list_route: StripRoute,
     answers: BatchAnswers,
     /// Where each transfer puts its item (to find its partial files when a failed row is cleared).
     dests: HashMap<TransferId, ops::DestInfo>,
@@ -728,6 +740,8 @@ impl FilesView {
             last_unfinished: 0,
             panel_open: false,
             batch_seq: 0,
+            batch_routes: HashMap::new(),
+            list_route: StripRoute::FilesPane,
             batch_of: HashMap::new(),
             answers: BatchAnswers::default(),
             dests: HashMap::new(),
@@ -897,6 +911,7 @@ impl FilesView {
         &mut self,
         into: Option<RemotePath>,
         paths: Vec<PathBuf>,
+        route: StripRoute,
         cx: &mut Context<Self>,
     ) -> bool {
         if paths.is_empty() {
@@ -906,12 +921,12 @@ impl FilesView {
         match &self.link {
             Link::Up => match target {
                 Some(dir) => {
-                    self.upload_paths(dir, paths, cx);
+                    self.upload_paths(dir, paths, route, cx);
                     true
                 }
                 None => {
                     if let Some(home) = self.home.clone() {
-                        self.upload_paths(home, paths, cx);
+                        self.upload_paths(home, paths, route, cx);
                         true
                     } else if self.pending_uploads.len()
                         >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS
@@ -923,8 +938,11 @@ impl FilesView {
                         );
                         false
                     } else {
-                        self.pending_uploads
-                            .push(PendingUpload { into: None, paths });
+                        self.pending_uploads.push(PendingUpload {
+                            into: None,
+                            paths,
+                            route,
+                        });
                         self.ensure_home_lookup(cx);
                         !self.pending_uploads.is_empty()
                     }
@@ -942,6 +960,7 @@ impl FilesView {
                 self.pending_uploads.push(PendingUpload {
                     into: target,
                     paths,
+                    route,
                 });
                 true
             }
@@ -999,10 +1018,10 @@ impl FilesView {
         let mut waiting_home = Vec::new();
         for item in pending {
             match item.into {
-                Some(dir) => self.upload_paths(dir, item.paths, cx),
+                Some(dir) => self.upload_paths(dir, item.paths, item.route, cx),
                 None => {
                     if let Some(home) = self.home.clone() {
-                        self.upload_paths(home, item.paths, cx);
+                        self.upload_paths(home, item.paths, item.route, cx);
                     } else {
                         waiting_home.push(item);
                     }
@@ -1020,6 +1039,21 @@ impl FilesView {
     pub fn set_docked(&mut self, label: Option<String>, close: Option<rows::CrumbFn>) {
         self.docked = label;
         self.dock_close = close;
+    }
+
+    /// Where this browser's own starts go from now on (see `list_route`).
+    pub fn set_list_route(&mut self, route: StripRoute) {
+        self.list_route = route;
+    }
+
+    /// The routes of the transfers that still run (for the count on the rail).
+    pub fn running_routes(&self) -> Vec<StripRoute> {
+        self.board
+            .rows
+            .iter()
+            .filter(|r| !r.state.is_finished())
+            .map(|r| r.route)
+            .collect()
     }
 
     /// The docked list's height as last painted (None before the first paint or in a pane).
@@ -1347,6 +1381,7 @@ impl FilesView {
                     error: r.error.clone(),
                     skipped: r.skipped,
                     resume_text: r.resume_text(),
+                    route: r.route,
                     local_path: meta.map(|m| m.local_path.clone()).unwrap_or_default(),
                     remote_path: meta.map(|m| m.remote_path.clone()).unwrap_or_default(),
                     created_at: meta.map(|m| m.created_at).unwrap_or(0),
@@ -1446,7 +1481,7 @@ impl FilesView {
             }
         };
         let checkpoint = resume_checkpoint_from_entry(&entry, is_dir);
-        let batch = self.new_batch();
+        let batch = self.new_batch(self.list_route);
         let label = entry.name.clone();
         self.enqueue_with_ledger(
             batch,
@@ -3196,7 +3231,7 @@ impl FilesView {
         if specs.is_empty() {
             return;
         }
-        let batch = self.new_batch();
+        let batch = self.new_batch(self.list_route);
         for spec in specs {
             let (direction, label, dest) = match (&spec.source, &spec.destination) {
                 (Location::Local(src), Location::Remote(_, dst)) => {
@@ -3233,7 +3268,7 @@ impl FilesView {
             };
             self.enqueue_spec(batch, direction, label, spec, dest, cx);
         }
-        self.panel_open = true;
+        self.open_panel_by_itself();
     }
 
     fn apply_compare_sync(
@@ -4058,9 +4093,39 @@ impl FilesView {
 
     // ------------------------------------------------------------ transfers
 
-    fn new_batch(&mut self) -> u64 {
+    /// Open the transfer list because something started or failed. A docked browser leaves it as
+    /// the user set it: its transfers are in the strip under the list they go to (the list's
+    /// header line, with Cancel all and Clear, stays).
+    fn open_panel_by_itself(&mut self) {
+        if self.docked.is_none() {
+            self.panel_open = true;
+        }
+    }
+
+    /// A new batch (one user action) whose transfers show under `route`.
+    fn new_batch(&mut self, route: StripRoute) -> u64 {
+        self.prune_batch_routes();
         self.batch_seq += 1;
+        self.batch_routes.insert(self.batch_seq, route);
         self.batch_seq
+    }
+
+    /// Forget the routes of batches with no row left (the newest is kept: a question about it
+    /// may still be open; an older one asked about carries its route along, `download_merge`).
+    fn prune_batch_routes(&mut self) {
+        let newest = self.batch_seq;
+        let rows = &self.board.rows;
+        self.batch_routes
+            .retain(|b, _| *b == newest || rows.iter().any(|r| r.batch == *b));
+    }
+
+    /// The list a transfer of `batch` shows under (this browser's own list for a batch it does
+    /// not know, which does not happen: every batch is made by `new_batch`).
+    fn route_of_batch(&self, batch: u64) -> StripRoute {
+        self.batch_routes
+            .get(&batch)
+            .copied()
+            .unwrap_or(self.list_route)
     }
 
     fn options(&self) -> TransferOptions {
@@ -4173,9 +4238,11 @@ impl FilesView {
         };
         match self.queue.enqueue(spec) {
             Ok(id) => {
+                let route = self.route_of_batch(batch);
                 self.board.add(
                     Row::new(id, batch, label, direction)
-                        .with_dest(dest.folder_text(), dest.name()),
+                        .with_dest(dest.folder_text(), dest.name())
+                        .with_route(route),
                 );
                 self.batch_of.insert(id, batch);
                 self.dests.insert(id, dest);
@@ -4204,7 +4271,7 @@ impl FilesView {
                     );
                     self.persist_ledger_row(id, true, cx);
                 }
-                self.panel_open = true;
+                self.open_panel_by_itself();
                 self.sync_transfers_event(cx);
                 Ok(())
             }
@@ -4310,12 +4377,14 @@ impl FilesView {
             return;
         }
         let from = self.cwd.clone();
+        // The list the button was pressed in, as it was then.
+        let route = self.list_route;
         self.pick_folder(
             "Download here",
             "Folder on this computer to save into:",
             Box::new(move |v, mut dirs, cx| {
                 if let Some(dir) = dirs.pop() {
-                    v.download_to(from, items, dir, cx)
+                    v.download_to(from, items, dir, route, cx)
                 }
             }),
             cx,
@@ -4325,11 +4394,12 @@ impl FilesView {
     /// Queue the downloads of one action. What is at each local name is looked at first (the link
     /// itself, never where it points): a link is refused, a folder that would be merged into is
     /// asked about once, anything else goes on to the engine (which asks about an existing file).
-    fn download_to(
+    pub(super) fn download_to(
         &mut self,
         from: RemotePath,
         items: Vec<(Vec<u8>, FileType)>,
         dir: PathBuf,
+        route: StripRoute,
         cx: &mut Context<Self>,
     ) {
         if !dir.is_dir() {
@@ -4341,7 +4411,7 @@ impl FilesView {
             return;
         }
         self.last_dir = Some(dir.clone());
-        let batch = self.new_batch();
+        let batch = self.new_batch(route);
         let mut merge: Vec<(Vec<u8>, FileType, PathBuf)> = Vec::new();
         for (raw, kind) in items {
             let label = safe_text(&raw);
@@ -4380,7 +4450,8 @@ impl FilesView {
                 details: Vec::new(),
                 then: Rc::new(move |_w, cx| {
                     let (from, merge) = (from.clone(), merge.clone());
-                    let _ = this.update(cx, |v, cx| v.download_merge(batch, from, merge, cx));
+                    let _ =
+                        this.update(cx, |v, cx| v.download_merge(batch, route, from, merge, cx));
                 }),
             };
             cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
@@ -4393,10 +4464,13 @@ impl FilesView {
     fn download_merge(
         &mut self,
         batch: u64,
+        route: StripRoute,
         from: RemotePath,
         items: Vec<(Vec<u8>, FileType, PathBuf)>,
         cx: &mut Context<Self>,
     ) {
+        // Its route may have been forgotten while the question was open.
+        self.batch_routes.entry(batch).or_insert(route);
         for (raw, kind, local) in items {
             let label = safe_text(&raw);
             match dest::plan_download(kind, &dest::inspect(&local), &label) {
@@ -4433,7 +4507,13 @@ impl FilesView {
         self.enqueue_spec(batch, Direction::Download, label, spec, info, cx);
     }
 
-    fn upload_paths(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn upload_paths(
+        &mut self,
+        into: RemotePath,
+        paths: Vec<PathBuf>,
+        route: StripRoute,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -4454,7 +4534,7 @@ impl FilesView {
             );
             return;
         }
-        let batch = self.new_batch();
+        let batch = self.new_batch(route);
         for p in paths {
             let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 self.toast(
@@ -4562,29 +4642,37 @@ impl FilesView {
 
     fn upload_files_picker(&mut self, cx: &mut Context<Self>) {
         let into = self.cwd.clone();
+        let route = self.list_route;
         self.pick(
             false,
             true,
             "Upload",
             "Path of a file on this computer to upload:",
-            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, route, cx)),
             cx,
         );
     }
 
     fn upload_folder_picker(&mut self, cx: &mut Context<Self>) {
         let into = self.cwd.clone();
+        let route = self.list_route;
         self.pick(
             true,
             false,
             "Upload",
             "Path of a folder on this computer to upload:",
-            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, route, cx)),
             cx,
         );
     }
 
-    fn upload_checked(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn upload_checked(
+        &mut self,
+        into: RemotePath,
+        paths: Vec<PathBuf>,
+        route: StripRoute,
+        cx: &mut Context<Self>,
+    ) {
         let mut ok = Vec::new();
         for p in paths {
             if p.exists() {
@@ -4600,7 +4688,7 @@ impl FilesView {
         if let Some(d) = ok.first().and_then(|p| p.parent()) {
             self.last_dir = Some(d.to_path_buf());
         }
-        self.upload_paths(into, ok, cx);
+        self.upload_paths(into, ok, route, cx);
     }
 
     /// What the user did to a transfer ends the attempt a "do the same for this batch" answer was
@@ -4644,9 +4732,10 @@ impl FilesView {
                 // A retry is a new run with its own questions: its own batch, so an answer given
                 // for the first run does not decide for it.
                 self.answers.end_batch(old.batch);
-                let batch = self.new_batch();
+                let batch = self.new_batch(old.route);
                 let row = Row::new(new, batch, old.name.clone(), old.direction)
-                    .with_dest(old.dest_dir.clone(), old.dest_name.clone());
+                    .with_dest(old.dest_dir.clone(), old.dest_name.clone())
+                    .with_route(old.route);
                 self.board.replace(id, row);
                 self.batch_of.remove(&id);
                 self.batch_of.insert(new, batch);
@@ -4887,7 +4976,7 @@ impl FilesView {
                 crate::stats::trace(&format!("files-transfer-failed id={}", id.0));
             }
             self.attention = true;
-            self.panel_open = true;
+            self.open_panel_by_itself();
             cx.emit(FilesEvent::Attention);
         }
         let may_finish_history = matches!(
@@ -4957,7 +5046,7 @@ impl FilesView {
         }
         if outcome.failed_now {
             self.attention = true;
-            self.panel_open = true;
+            self.open_panel_by_itself();
             cx.emit(FilesEvent::Attention);
         }
         let mut live = Vec::new();
@@ -5215,7 +5304,10 @@ impl FilesView {
     /// names are asked about exactly as for the buttons.
     fn dropped(&mut self, d: &rows::ResolvedDrag, onto: drag::Place, cx: &mut Context<Self>) {
         match drag::plan(&d.from, &d.items, &onto) {
-            drag::Plan::Upload { into, paths } => self.upload_checked(into, paths, cx),
+            drag::Plan::Upload { into, paths } => {
+                let route = self.list_route;
+                self.upload_checked(into, paths, route, cx)
+            }
             drag::Plan::Nothing(t) if !t.is_empty() => {
                 self.toast(ToastLevel::Info, t.to_string(), cx)
             }
@@ -6177,7 +6269,8 @@ impl Render for FilesView {
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 let into = this.cwd.clone();
-                this.upload_paths(into, paths.paths().to_vec(), cx)
+                let route = this.list_route;
+                this.upload_paths(into, paths.paths().to_vec(), route, cx)
             }))
             .child(measure);
         let pin_strip = if !self.private && !self.pin_state.pins().is_empty() {
@@ -7254,6 +7347,7 @@ mod focus_tests {
                     let ok = v.queue_or_upload_paths(
                         Some(RemotePath::from("/tmp")),
                         vec![PathBuf::from(format!("/local/f{i}.txt"))],
+                        StripRoute::FilesPane,
                         cx,
                     );
                     assert!(ok, "batch {i} should queue");
@@ -7262,6 +7356,7 @@ mod focus_tests {
                 assert!(!v.queue_or_upload_paths(
                     Some(RemotePath::from("/tmp")),
                     vec![PathBuf::from("/local/overflow.txt")],
+                    StripRoute::FilesPane,
                     cx,
                 ));
                 assert_eq!(
