@@ -337,6 +337,13 @@ pub fn home_after_pointer(current: Home, region: Region, overlay_blocks_content:
     }
 }
 
+/// Does a release over a region move the keyboard home there? Only the release of a drag of
+/// Files rows or OS files does (what the regions accept); a tab, float or splitter drag that
+/// ends over a panel does not.
+pub fn drop_accepted(files_drag: bool, drag_active: bool) -> bool {
+    files_drag && drag_active
+}
+
 /// The home a side panel can keep: one that is not shown has nothing to hold the keyboard, so it
 /// falls back to the panes (instead of waking up with the keyboard when the panel comes back).
 pub fn home_when_shown(home: Home, left_shown: bool, ai_shown: bool, widgets_shown: bool) -> Home {
@@ -1329,5 +1336,73 @@ mod tests {
             Layer::Sidebar,
             "closing the dialog gives it back"
         );
+    }
+
+    #[test]
+    fn a_question_waits_while_its_host_window_is_unknown_gone_or_has_a_dialog() {
+        let mut g = TestGates::default();
+        publish(&mut g, "a", Layer::Modal(1), true);
+        publish(&mut g, "b", Layer::Terminal, false);
+        assert!(
+            g.question_must_wait(None),
+            "not adopted or drawn yet: hold back"
+        );
+        assert!(
+            g.question_must_wait(Some(&"gone")),
+            "closed window: hold back"
+        );
+        assert!(g.question_must_wait(Some(&"a")), "own dialog: hold back");
+        assert!(
+            !g.question_must_wait(Some(&"b")),
+            "another window's dialog does not"
+        );
+    }
+
+    #[test]
+    fn a_saved_place_keeps_the_handle_only_inside_its_home_layer() {
+        // Rows dragged onto a terminal: home Panes, but the focused handle is a Files row of the
+        // sidebar. Closing the dialog must go back to the panes, not to the sidebar.
+        let p = saved_place(Home::Panes, Some("row"), |_| Some(Home::Sidebar));
+        assert_eq!(p.home, Home::Panes);
+        assert_eq!(p.handle, None);
+        let p = saved_place(Home::Sidebar, Some("row"), |_| Some(Home::Sidebar));
+        assert_eq!((p.home, p.handle), (Home::Sidebar, Some("row")));
+        let p = saved_place(Home::Panes, Some("x"), |_| None);
+        assert_eq!(p.handle, None, "a handle of no layer is not kept");
+    }
+
+    #[test]
+    fn a_press_in_the_panes_leaves_the_home_while_the_quick_connect_bar_owns_the_keyboard() {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            quick_connect_open: true,
+            ..FocusState::default()
+        };
+        s.set_home(Home::Sidebar);
+        assert!(s.pointer_blocks_panes());
+        assert_eq!(
+            home_after_pointer(Home::Sidebar, Region::Panes, s.pointer_blocks_panes()),
+            Home::Sidebar
+        );
+        s.quick_connect_open = false;
+        assert!(!s.pointer_blocks_panes());
+    }
+
+    #[test]
+    fn only_a_files_drag_released_over_a_region_moves_the_home() {
+        assert!(drop_accepted(true, true));
+        assert!(!drop_accepted(false, true), "a tab or float drag");
+        assert!(!drop_accepted(true, false), "no drag in flight");
+    }
+
+    #[test]
+    fn a_hidden_sidebar_cannot_own_the_keyboard_through_a_stale_home() {
+        let shown = home_when_shown(Home::Sidebar, false, true, true);
+        let mut s = FocusState {
+            sidebar_visible: false,
+            ..FocusState::default()
+        };
+        s.set_home(shown);
+        assert_eq!(s.owner(), Layer::Terminal);
     }
 }

@@ -6447,7 +6447,7 @@ impl Root {
     /// the home alone.
     fn drop_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
         let files = std::mem::take(&mut self.files_drag);
-        if cx.has_active_drag() && files {
+        if crate::ui::focus::drop_accepted(files, cx.has_active_drag()) {
             self.pointer_in(region, window, cx);
         }
     }
@@ -6522,7 +6522,7 @@ impl Root {
     }
 
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
-        FocusState {
+        let mut st = FocusState {
             menu_open: self.sidebar.read(cx).menu_open() || self.active_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
@@ -6533,13 +6533,15 @@ impl Root {
                 .active_pane()
                 .is_some_and(|(_, p)| p.view.has_prompt(cx)),
             quick_connect_open: self.quick.is_some(),
-            sidebar_active: self.key_home == Home::Sidebar,
-            sidebar_visible: self.sidebar_visible,
-            ai_panel_active: self.key_home == Home::AiPanel,
+            sidebar_active: false,
+            sidebar_visible: self.left_target_shown(),
+            ai_panel_active: false,
             ai_panel_visible: self.ai_panel_visible,
-            widgets_panel_active: self.key_home == Home::WidgetsPanel,
+            widgets_panel_active: false,
             widgets_panel_visible: self.widgets_panel_visible,
-        }
+        };
+        st.set_home(self.shown_key_home());
+        st
     }
 
     /// The handle `owner` should have focused (None: nothing to move, e.g. a context menu).
@@ -12081,9 +12083,9 @@ impl Root {
             .capture_any_mouse_down(
                 cx.listener(|this, _e, window, cx| this.pointer_in(Region::Panes, window, cx)),
             )
-            .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                this.drop_in(Region::Panes, window, cx)
-            }))
+            .capture_any_mouse_up(
+                cx.listener(|this, _e, window, cx| this.drop_in(Region::Panes, window, cx)),
+            )
             .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
@@ -13925,12 +13927,12 @@ impl Render for Root {
             // Remember that a drag of Files rows or OS files is in flight: only such a drop moves
             // the keyboard home to the panel it is released over (`drop_in`).
             .capture_any_mouse_down(cx.listener(|this, _e, _w, _cx| this.files_drag = false))
-            .on_drag_move::<crate::files::rows::DragData>(cx.listener(|this, _e, _w, _cx| {
-                this.files_drag = true
-            }))
-            .on_drag_move::<gpui::ExternalPaths>(cx.listener(|this, _e, _w, _cx| {
-                this.files_drag = true
-            }))
+            .on_drag_move::<crate::files::rows::DragData>(
+                cx.listener(|this, _e, _w, _cx| this.files_drag = true),
+            )
+            .on_drag_move::<gpui::ExternalPaths>(
+                cx.listener(|this, _e, _w, _cx| this.files_drag = true),
+            )
             .on_drag_move::<crate::ui::tab_drag::TabDrag>(cx.listener(
                 |this, ev: &gpui::DragMoveEvent<crate::ui::tab_drag::TabDrag>, window, cx| {
                     let drag = ev.drag(cx).clone();
@@ -16579,6 +16581,25 @@ mod gpui_regressions {
             r.pointer_in(Region::Panes, window, cx);
             assert_eq!(r.key_home, before, "the dialog keeps the keyboard");
             assert!(matches!(r.focus_state(window, cx).owner(), Layer::Modal(_)));
+        });
+    }
+
+    #[gpui::test]
+    fn focus_state_reads_the_shown_home_not_the_raw_one(cx: &mut gpui::TestAppContext) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.key_home = Home::Sidebar;
+            r.sidebar_visible = false;
+            assert_eq!(
+                r.focus_state(window, cx).owner(),
+                Layer::Terminal,
+                "a hidden sidebar cannot keep the keyboard"
+            );
+            r.ai_panel_visible = false;
+            r.key_home = Home::AiPanel;
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
         });
     }
 
