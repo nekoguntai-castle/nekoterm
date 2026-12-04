@@ -22,7 +22,7 @@
 //! * Where the window was is saved on its own (`ui.rail_window_bounds`, its top left corner) when
 //!   it stops moving, when it closes and when the app quits.
 
-use crate::left_panel::{View, Zone};
+use crate::left_panel::{Icon, Zone};
 use crate::rail_place::{self, Orientation, Place, keys};
 use crate::view_window::{self, Kind, Rect, Shareable, Shared};
 use crate::window_hub;
@@ -201,8 +201,8 @@ fn labels(cx: &App) -> bool {
 }
 
 /// The names on the toolbar, in order.
-pub fn names() -> [&'static str; 6] {
-    View::RAIL.map(|v| v.label())
+pub fn names() -> [&'static str; 4] {
+    Icon::RAIL.map(Icon::label)
 }
 
 /// The floating window's drawing area: the horizontal toolbar, as long as its buttons need.
@@ -324,8 +324,8 @@ pub(crate) struct RailGrip;
 /// What was being dragged when the button was let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dragged {
-    /// A rail icon (its view).
-    Icon(View),
+    /// A rail icon (one view, or the Files icon) or a panel tab.
+    Icon(Icon),
     /// The toolbar's grip.
     Grip,
 }

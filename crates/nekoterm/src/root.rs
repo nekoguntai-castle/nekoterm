@@ -1051,8 +1051,8 @@ pub struct Root {
     panel_saved: crate::left_panel::Sides,
     /// The side each view was on last (this session), for a rail click.
     view_last: crate::left_panel::LastSides,
-    /// The view whose rail icon is being dragged (drop zones are drawn while it is).
-    rail_drag: Option<crate::left_panel::View>,
+    /// The rail icon (or panel tab) being dragged (drop zones are drawn while it is).
+    rail_drag: Option<crate::left_panel::Icon>,
     /// This window's copy of where the toolbar is (set only from the app-wide place,
     /// `rail_window::place`, by `rail_moved`).
     rail: crate::rail_place::Place,
@@ -3543,8 +3543,10 @@ impl Root {
             &model,
             &self.palette,
             Some(move |window: &mut Window, cx: &mut gpui::App| {
+                // The running count opens History (the file views, History drawn), as the
+                // History shortcut does.
                 let _ = root_transfers.update(cx, |this, cx| {
-                    this.toggle_transfers_dialog(window, cx);
+                    this.toggle_transfers_view(window, cx);
                 });
             }),
             Some(move |window: &mut Window, cx: &mut gpui::App| {
@@ -4577,6 +4579,45 @@ impl Root {
             },
             cx,
         );
+    }
+
+    /// A History row's Show in folder: open `dir` in the system file manager, off the UI thread
+    /// (a folder on a network share can hang); a folder that is gone, or a manager that fails,
+    /// says so in a toast. Nothing is created or changed.
+    pub(crate) fn show_in_folder(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let shown = dir.clone();
+        // If the thread cannot start, `tx` is dropped with the closure and the receiver says so.
+        let _ = std::thread::Builder::new()
+            .name("show-in-folder".into())
+            .spawn(move || {
+                let r = if shown.is_dir() {
+                    nekoterm_core::platform::open_in_file_manager(&shown)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the folder is not there any more",
+                    ))
+                };
+                let _ = tx.send(r);
+            });
+        cx.spawn(async move |this, cx| {
+            let r = rx.await;
+            let _ = this.update(cx, |this, cx| match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}: {e}", dir.display()),
+                    cx,
+                ),
+                Err(_) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}", dir.display()),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     fn open_log_folder(&mut self, cx: &mut Context<Self>) {
@@ -9098,23 +9139,10 @@ impl Root {
         self.transfers_dialog = Some(dialog);
     }
 
-    /// Open the Transfers window (the panel view's "Open in window"); one already open stays.
+    /// Open the full history window (the History view's "Open history window"); one already
+    /// open stays.
     pub(crate) fn open_transfers_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modals.iter().any(|m| m.role == ModalRole::Transfers) {
-            return;
-        }
-        self.open_dialog(DialogKind::Transfers, window, cx);
-    }
-
-    fn toggle_transfers_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .modals
-            .iter()
-            .rev()
-            .find(|m| m.role == ModalRole::Transfers)
-            .map(|m| m.id)
-        {
-            self.remove_modal(id, window, cx);
             return;
         }
         self.open_dialog(DialogKind::Transfers, window, cx);
@@ -17856,18 +17884,37 @@ mod gpui_tests {
                 cx.simulate_mouse_up(to, MouseButton::Left, none());
                 refresh(cx);
             };
+        // The file views have no icon of their own (the Files icon stands for all three): one of
+        // them is dragged by its tab, from a place on the left where it has a sibling tab.
+        let file_view = |v: View| v.family() == crate::left_panel::Family::Files;
+        let left_of = |dragged: View, from_left: bool| {
+            if file_view(dragged) {
+                let sib = if dragged == View::Transfers {
+                    View::LocalFiles
+                } else {
+                    View::Transfers
+                };
+                Some(
+                    PanelMode::alone(sib)
+                        .with_tab(sib, dragged)
+                        .activate(dragged),
+                )
+            } else {
+                from_left.then(|| PanelMode::alone(dragged))
+            }
+        };
         for (alone, dragged, from_left) in [
-            (View::LocalFiles, View::Files, false),
             (View::LocalFiles, View::Files, true),
-            (View::Files, View::LocalFiles, false),
-            (View::Bookmarks, View::Transfers, false),
+            (View::Files, View::LocalFiles, true),
+            (View::Bookmarks, View::Transfers, true),
             (View::Bookmarks, View::QuickCommands, true),
+            (View::Bookmarks, View::QuickCommands, false),
         ] {
             cx.update(|window, app| {
                 root.update(app, |r, cx| {
                     r.set_sides(
                         Sides {
-                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            left: left_of(dragged, from_left),
                             right: Some(PanelMode::alone(alone)),
                         },
                         window,
@@ -17887,7 +17934,14 @@ mod gpui_tests {
             // tab or replaces), clear of the 56 px edge strip.
             let x = vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0;
             let y = top + h * 0.875;
-            let icon: &'static str = Box::leak(format!("rail-{}", dragged.key()).into_boxed_str());
+            let icon: &'static str = Box::leak(
+                if file_view(dragged) {
+                    format!("panel-tab-{}", dragged.key())
+                } else {
+                    format!("rail-{}", dragged.key())
+                }
+                .into_boxed_str(),
+            );
             drag(icon, point(px(x), px(y)), cx);
             let browsers = alone == View::LocalFiles || alone == View::Files;
             root.read_with(cx, |r, _| {
@@ -17920,7 +17974,7 @@ mod gpui_tests {
                 root.update(app, |r, cx| {
                     r.set_sides(
                         Sides {
-                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            left: left_of(dragged, from_left),
                             right: Some(PanelMode::alone(alone)),
                         },
                         window,
@@ -17979,7 +18033,13 @@ mod gpui_tests {
             root.update(app, |r, cx| {
                 r.set_sides(
                     Sides {
-                        left: None,
+                        // This computer is dragged by its tab (the Files icon stands for the
+                        // three file views; a tab moves one alone).
+                        left: Some(
+                            PanelMode::alone(View::Transfers)
+                                .with_tab(View::Transfers, View::LocalFiles)
+                                .activate(View::LocalFiles),
+                        ),
                         right: Some(PanelMode::alone(View::Files)),
                     },
                     window,
@@ -18001,8 +18061,8 @@ mod gpui_tests {
             px(top + h * 0.5),
         );
         let from = cx
-            .debug_bounds("rail-local_files")
-            .expect("icon drawn")
+            .debug_bounds("panel-tab-local_files")
+            .expect("This computer's tab drawn")
             .center();
         cx.simulate_mouse_down(from, MouseButton::Left, none());
         cx.simulate_mouse_move(
@@ -18063,6 +18123,110 @@ mod gpui_tests {
         });
     }
 
+    /// The Files icon (the owner's design, step 3a): a click opens This computer, Server and
+    /// History as tabs of one place, in that order; dragged to the right edge, the three move
+    /// there as that one place; a click hides them and the next brings them back there. Driven
+    /// with the mouse, as on screen. (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn the_files_icon_opens_the_three_file_tabs_and_drags_them_as_one_place(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(Sides::left_only(PanelMode::BOOKMARKS), window, cx)
+            })
+        });
+        refresh(cx);
+        let three = |active: View| {
+            PanelMode::alone(View::LocalFiles)
+                .with_tab(View::LocalFiles, View::Files)
+                .with_tab(View::LocalFiles, View::Transfers)
+                .activate(active)
+        };
+        // A click: the three as tabs on the left, This computer drawn.
+        let icon = cx.debug_bounds("rail-files").expect("Files icon").center();
+        cx.simulate_click(icon, none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.left, Some(three(View::LocalFiles)));
+            assert_eq!(r.panel.sides.right, None);
+        });
+        assert!(cx.debug_bounds("tab-row-local_files").is_some(), "tab row");
+        let tab = |k: &str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(Box::leak(format!("panel-tab-{k}").into_boxed_str()))
+                .unwrap_or_else(|| panic!("tab {k} drawn"))
+        };
+        let (l, s, h) = (
+            tab("local_files", cx),
+            tab("files", cx),
+            tab("transfers", cx),
+        );
+        assert!(
+            l.origin.x < s.origin.x && s.origin.x < h.origin.x,
+            "This computer, Server, History"
+        );
+        assert_eq!(
+            (l.origin.y, s.origin.y),
+            (h.origin.y, h.origin.y),
+            "one row"
+        );
+        // Dragged to the right edge strip: the three move there as one place.
+        let (vw, top, hgt) = cx.update(|window, app| {
+            let r = root.read(app);
+            let b = r.body_rect(window);
+            (f32::from(window.viewport_size().width), b.y, b.h)
+        });
+        let ins = cx.update(|_, app| root.read(app).rail_insets());
+        let to = point(
+            px(vw - ins.right - left_panel_strip() / 2.0),
+            px(top + hgt * 0.5),
+        );
+        cx.simulate_mouse_down(icon, MouseButton::Left, none());
+        cx.simulate_mouse_move(
+            point(icon.x + px(20.0), icon.y),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_move(
+            point((icon.x + to.x) / 2.0, to.y),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+        refresh(cx);
+        cx.simulate_mouse_up(to, MouseButton::Left, none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.right, Some(three(View::LocalFiles)));
+            assert_eq!(r.panel.sides.left, None, "nothing left behind");
+            assert!(r.sidebar_visible);
+        });
+        // Drawn on the right now: the tabs' latest bounds are there.
+        let h = tab("transfers", cx);
+        assert!(h.origin.x > px(vw / 2.0), "History's tab on the right");
+        // A click hides them (all the sides showed: they collapse and keep them); the next
+        // brings them back on the right.
+        cx.simulate_click(icon, none());
+        refresh(cx);
+        root.read_with(cx, |r, _| assert!(!r.sidebar_visible));
+        cx.simulate_click(icon, none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert!(r.sidebar_visible);
+            assert_eq!(r.panel.sides.right, Some(three(View::LocalFiles)));
+        });
+    }
+
     fn left_panel_strip() -> f32 {
         crate::left_panel::EDGE_STRIP
     }
@@ -18089,7 +18253,7 @@ mod gpui_tests {
         let qc = cx
             .debug_bounds("rail-quick_commands")
             .expect("quick commands icon");
-        assert_eq!(qc.origin.y, bm.origin.y + px(5.0 * 40.0));
+        assert_eq!(qc.origin.y, bm.origin.y + px(3.0 * 40.0));
         let grip = cx.debug_bounds("rail-grip").expect("grip");
         assert!(grip.origin.y >= qc.origin.y + qc.size.height);
         // An icon let go over the drop zones from the floating toolbar lands where they are
