@@ -1023,6 +1023,15 @@ pub struct Root {
     view_last: crate::left_panel::LastSides,
     /// The view whose rail icon is being dragged (drop zones are drawn while it is).
     rail_drag: Option<crate::left_panel::View>,
+    /// This window's copy of where the toolbar is (set only from the app-wide place,
+    /// `rail_window::place`, by `rail_moved`).
+    rail: crate::rail_place::Place,
+    /// The toolbar's grip is being dragged from this window's toolbar (or from the floating one,
+    /// which this root draws).
+    rail_grip: bool,
+    /// Each side's first view's share of its height as last drawn (left, right): where a rail icon
+    /// let go over it from the floating toolbar lands (`zone_at`).
+    zone_share: [Cell<f32>; 2],
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1647,6 +1656,9 @@ impl Root {
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
+            rail: Default::default(),
+            rail_grip: false,
+            zone_share: [Cell::new(0.5), Cell::new(0.5)],
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -2553,6 +2565,9 @@ impl Root {
                     SshEvent::LeaveFiles => {}
                     SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    SshEvent::SeparateConnection => {
+                        this.separate_connection_question(id, window, cx)
+                    }
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
@@ -3128,6 +3143,10 @@ impl Root {
             self.sidebar_width = w;
         }
         self.load_panel(&settings, read_gen, window, cx);
+        // Names on the toolbar turned on or off: an attached toolbar's size changed.
+        if crate::rail_window::labels_in(&old) != crate::rail_window::labels_in(&settings) {
+            self.resize_all(window, cx);
+        }
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
             self.sidebar_pref = v;
             self.apply_sidebar_shown(window, cx);
@@ -3140,20 +3159,6 @@ impl Root {
             && let Some(svc) = app::services(cx)
         {
             svc.ssh_pool().detach_all();
-        }
-        for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
-        }
-        for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
         }
         self.apply_to_panes(window, cx);
         self.apply_sizes(window, cx);
@@ -3439,8 +3444,11 @@ impl Root {
     /// The widths the two sides are drawn at (0 for a side that is not drawn): the remembered
     /// ones, shrunk together when they would not leave the terminal its least width.
     pub(crate) fn drawn_side_widths(&self, window: &Window) -> (f32, f32) {
+        // The attached toolbar on the left or the right is not part of the room.
+        let ins = self.rail_insets();
         let room = f32::from(window.viewport_size().width)
-            - crate::left_panel::metrics::RAIL_W
+            - ins.left
+            - ins.right
             - self.active_right_drawer_width(window);
         let open = |side: crate::left_panel::Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(side).is_some()).then_some(w)
@@ -3453,17 +3461,26 @@ impl Root {
     }
 
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let r = self.tile_rect(window);
+        gpui::size(px(r.w), px(r.h))
+    }
+
+    /// The tiled area from the window's size: the toolbar where it is attached, each side (and
+    /// its grip) only while it is drawn, the drawer, the bars (`rail_place::tile_rect`).
+    fn tile_rect(&self, window: &Window) -> Rect {
         let vp = window.viewport_size();
-        // The icon rail is always there; each side (and its grip) only while it is drawn.
         let (l, r) = self.drawn_side_widths(window);
-        let grip = |w: f32| if w > 0.0 { w + 5.0 } else { 0.0 };
-        let side = crate::left_panel::metrics::RAIL_W + grip(l) + grip(r);
-        let right = self.active_right_drawer_width(window);
-        gpui::size(
-            (vp.width - px(side + right)).max(px(1.0)),
-            (vp.height - px(TAB_BAR_HEIGHT + self.toolbar_height() + self.status_bar_height()))
-                .max(px(1.0)),
-        )
+        let t = crate::rail_place::tile_rect(
+            (f32::from(vp.width), f32::from(vp.height)),
+            TAB_BAR_HEIGHT + self.toolbar_height(),
+            self.status_bar_height(),
+            self.rail_insets(),
+            l,
+            r,
+            self.active_right_drawer_width(window),
+            tiles::DIVIDER,
+        );
+        Rect::new(t.x, t.y, t.w, t.h)
     }
 
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -3565,15 +3582,7 @@ impl Root {
         if let Some(r) = self.measured.get() {
             return r;
         }
-        let c = self.content_size(window);
-        let (l, _) = self.drawn_side_widths(window);
-        let x = crate::left_panel::metrics::RAIL_W + if l > 0.0 { l + tiles::DIVIDER } else { 0.0 };
-        Rect::new(
-            x,
-            TAB_BAR_HEIGHT + self.toolbar_height(),
-            f32::from(c.width),
-            f32::from(c.height),
-        )
+        self.tile_rect(window)
     }
 
     /// The same area with its own corner as the origin (what the panes are laid out in).
@@ -4939,6 +4948,92 @@ impl Root {
         self.connect_pane_with_mode(pane, false, auto, window, cx)
     }
 
+    /// One entry per SSH pane of this window that runs on a live connection: tabs' panes (labelled
+    /// with the tab) and docked Files panes (a tab number of their own).
+    fn collect_sharers(&self, cx: &gpui::App) -> Vec<crate::share_chip::Sharer> {
+        let wid = self.window_id.as_u64();
+        let mut out = Vec::new();
+        for t in &self.ws.tabs {
+            for id in t.all_panes() {
+                let Some(Pane::Ssh(v)) = self.ws.pane(id).map(|p| &p.view) else {
+                    continue;
+                };
+                if let Some(conn) = v.read(cx).share_conn_id() {
+                    out.push(crate::share_chip::Sharer {
+                        conn,
+                        window: wid,
+                        tab: t.id,
+                        view: v.entity_id().as_u64(),
+                        label: t.title.clone(),
+                    });
+                }
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view
+                && let Some(conn) = v.read(cx).share_conn_id()
+            {
+                out.push(crate::share_chip::Sharer {
+                    conn,
+                    window: wid,
+                    tab: (1 << 63) | v.entity_id().as_u64(),
+                    view: v.entity_id().as_u64(),
+                    label: "Files panel".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Publish this window's SSH panes for the Shared chips, and redraw the other windows when that
+    /// changed what anyone can see. Called from the events that change it (a pane's connection, a
+    /// tab or dock coming or going, a window closing); no draw code writes it.
+    fn sync_share_roster(&self, cx: &mut Context<Self>) {
+        // A closing window has forgotten its panes and must not list them again.
+        if self.closing_window {
+            return;
+        }
+        let list = self.collect_sharers(cx);
+        if crate::share_chip::publish(self.window_id.as_u64(), list, cx) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// "Use a separate connection" on the Shared chip of a pane: ask, then reconnect the pane on its
+    /// own connection (the other tabs keep theirs and the tunnels on it).
+    fn separate_connection_question(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.pane_any(id).map(|p| p.title.clone()) else {
+            return;
+        };
+        let siblings = match self.pane_any(id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => v.read(cx).share_conn_id().map_or(0, |c| {
+                crate::share_chip::siblings_for_view(c, v.entity_id().as_u64(), cx)
+            }),
+            _ => 0,
+        };
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "Use a separate connection?".into(),
+            message: crate::share_chip::separate_question(&title, siblings),
+            confirm_label: "Reconnect".into(),
+            danger: true,
+            starts_on_confirm: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |window, cx| {
+                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
     /// Connect a pane's session again on a brand-new independent SSH transport.
     fn connect_pane_again_fresh(
         &mut self,
@@ -5219,6 +5314,8 @@ impl Root {
     }
 
     fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
         // The window is named after the application and the active pane's working directory. A
         // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
         // and often noise.
@@ -5699,6 +5796,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        // Its panes leave the roster; the other windows' chips follow.
+        crate::share_chip::forget_window(self.window_id.as_u64(), cx);
+        cx.refresh_windows();
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
@@ -5824,6 +5924,7 @@ impl Root {
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
+        self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
         let moved_ssh: Vec<gpui::EntityId> = detached
             .panes
@@ -5921,6 +6022,7 @@ impl Root {
         self.select(idx, window, cx);
         self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
+        self.sync_share_roster(cx);
         self.pump_agent_fwd_asks(window, cx);
         cx.notify();
         inserted_tab_id
@@ -6283,6 +6385,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_share_roster(cx);
         if self.ws.is_empty() {
             if crate::window_hub::is_last_window(self.window_id, cx) {
                 cx.defer(move |cx| {
@@ -9276,7 +9379,9 @@ impl Root {
                 .pending_ledger_resumes
                 .queue(host_key.clone(), entry, expected_dest)
             {
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -9545,7 +9650,9 @@ impl Root {
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
                 let Some(v) = view else { return };
-                let start = v.read(cx).start_for_files();
+                let start = v
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 self.open_ssh_at(
                     start,
                     SavedSecrets::default(),
@@ -10723,11 +10830,16 @@ impl Root {
         let open = |s: Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(s).is_some()).then_some(w)
         };
-        let end = f32::from(window.viewport_size().width) - self.active_right_drawer_width(window);
+        // Between the toolbar when attached left and the drawer (and the toolbar when attached
+        // right).
+        let ins = self.rail_insets();
+        let end = f32::from(window.viewport_size().width)
+            - self.active_right_drawer_width(window)
+            - ins.right;
         let (l, r) = crate::left_panel::drag_side(
             side,
             x,
-            crate::left_panel::metrics::RAIL_W,
+            ins.left,
             end,
             open(Side::Left, self.sidebar_width),
             open(Side::Right, self.right_width),
@@ -10754,11 +10866,13 @@ impl Root {
     ) {
         use crate::left_panel::Side;
         let (l, r) = self.drawn_side_widths(window);
+        let ins = self.rail_insets();
         let x = match side {
-            Side::Left => crate::left_panel::metrics::RAIL_W + l + dx,
+            Side::Left => ins.left + l + dx,
             Side::Right => {
                 f32::from(window.viewport_size().width)
                     - self.active_right_drawer_width(window)
+                    - ins.right
                     - (r - dx)
             }
         };
@@ -13519,13 +13633,16 @@ impl Root {
                         );
                         let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
                             Pane::Ssh(v) => {
-                                let n = v.read(cx).shared_channels();
+                                let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                                 (n > 1).then_some(n)
                             }
                             _ => None,
                         });
                         match shared {
-                            Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                            Some(n) => format!(
+                                "{base}\n{}",
+                                crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                            ),
                             None => base,
                         }
                     },
@@ -13950,10 +14067,25 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .w_full();
-                row = row.child(self.rail(cx));
+                // The toolbar where it is attached: at the window's left or right edge in this row,
+                // or above or below it (taking height from the terminal area). Floating: in its
+                // own window (`rail_window`).
+                use crate::rail_place::Edge;
+                let rail = self.rail(cx);
+                let (mut rail_left, mut rail_right, mut rail_top, mut rail_bottom) =
+                    (None, None, None, None);
+                match self.rail.edge() {
+                    Some(Edge::Left) => rail_left = rail,
+                    Some(Edge::Right) => rail_right = rail,
+                    Some(Edge::Top) => rail_top = rail,
+                    Some(Edge::Bottom) => rail_bottom = rail,
+                    None => {}
+                }
+                row = row.children(rail_left);
                 // The drag cancelled (Esc): the zones go.
-                if self.rail_drag.is_some() && !cx.has_active_drag() {
+                if (self.rail_drag.is_some() || self.rail_grip) && !cx.has_active_drag() {
                     self.rail_drag = None;
+                    self.rail_grip = false;
                 }
                 let (left_w, right_w) = self.drawn_side_widths(window);
                 if left_w > 0.0 {
@@ -14052,59 +14184,83 @@ impl Render for Root {
                         );
                 }
                 let edges = self.dock_edge_zones(cx);
-                row.when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
-                    let drawer_w = self.active_right_drawer_width(window);
-                    let mut drawer = div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
-                    if self.widgets_panel_visible {
-                        let h_cls = if self.ai_panel_visible {
-                            drawer.child(
+                let row = row
+                    .when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
+                        let drawer_w = self.active_right_drawer_width(window);
+                        let mut drawer =
+                            div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
+                        if self.widgets_panel_visible {
+                            let h_cls = if self.ai_panel_visible {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .border_b_1()
+                                        .border_color(hsla(p.border))
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            } else {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            };
+                            drawer = h_cls;
+                        }
+                        if self.ai_panel_visible {
+                            drawer = drawer.child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
-                                    .border_b_1()
-                                    .border_color(hsla(p.border))
                                     .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
+                                        this.pointer_in(Region::AiPanel, window, cx)
                                     }))
                                     .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
+                                        this.drop_in(Region::AiPanel, window, cx)
                                     }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        } else {
-                            drawer.child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        };
-                        drawer = h_cls;
-                    }
-                    if self.ai_panel_visible {
-                        drawer = drawer.child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                    this.pointer_in(Region::AiPanel, window, cx)
-                                }))
-                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                    this.drop_in(Region::AiPanel, window, cx)
-                                }))
-                                .child(self.ai_panel.clone()),
-                        );
-                    }
-                    d.child(drawer)
-                })
-                .children(edges)
-                .into_any_element()
+                                    .child(self.ai_panel.clone()),
+                            );
+                        }
+                        d.child(drawer)
+                    })
+                    .children(rail_right)
+                    .children(edges);
+                if rail_top.is_some() || rail_bottom.is_some() {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .children(rail_top)
+                        .child(row)
+                        .children(rail_bottom)
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
             }
         };
 
@@ -14146,9 +14302,11 @@ impl Render for Root {
                         touch_scroll.update(cx, |r, cx| r.touch(cx));
                     }
                 });
-                // A rail icon released outside the window (the system still sends the release
-                // here while the button is held): the view in its own window. Inside the window
-                // the drop targets decide (`RailDrag`).
+                // A rail icon or the toolbar's grip released outside the window (the system
+                // still sends the release here while the button is held): decided where it was
+                // let go (`rail_window::let_go`: over another terminal window as there, elsewhere
+                // the view in its own window, or the toolbar floating there). Inside the window
+                // the drop targets decide (`RailDrag`, `RailGrip`).
                 let rail_out = touch_capture.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
                     if phase != gpui::DispatchPhase::Capture || !cx.has_active_drag() {
@@ -14158,9 +14316,16 @@ impl Render for Root {
                     let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                     let outside =
                         x < 0.0 || y < 0.0 || x >= f32::from(vp.width) || y >= f32::from(vp.height);
-                    if outside {
-                        rail_out.update(cx, |r, cx| r.rail_drop_outside(window, cx));
+                    if !outside {
+                        return;
                     }
+                    let Some(what) = rail_out.read(cx).dragging() else {
+                        return;
+                    };
+                    let b = window.bounds();
+                    let at = (f32::from(b.origin.x) + x, f32::from(b.origin.y) + y);
+                    let from = window.window_handle().window_id();
+                    cx.defer(move |cx| crate::rail_window::let_go(what, at, from, cx));
                 });
             },
         )
@@ -14180,6 +14345,14 @@ impl Render for Root {
             .on_drop(cx.listener(|this, d: &left::RailDrag, window, cx| {
                 this.rail_drop(d.0, crate::left_panel::Zone::OwnWindow, window, cx)
             }))
+            // The toolbar's grip let go anywhere in the window: attached to the edge it is near,
+            // else floating there (`rail_place::snap`).
+            .on_drop(
+                cx.listener(|this, _d: &crate::rail_window::RailGrip, window, cx| {
+                    let m = window.mouse_position();
+                    this.grip_let_go_at((f32::from(m.x), f32::from(m.y)), window, cx)
+                }),
+            )
             // With a window backdrop the material shows through where the terminal fill is translucent.
             .bg(if !self.window.see_through() {
                 hsla(p.bg)
@@ -14313,6 +14486,10 @@ impl Render for Root {
             );
         }
         root = root.child(workspace_area);
+        // While the toolbar's grip is dragged here: the edge it would attach to.
+        if let Some(band) = self.grip_preview(window, cx) {
+            root = root.child(band);
+        }
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
@@ -17488,6 +17665,110 @@ mod gpui_tests {
         assert!(qc_save.contains(&point(px(887.0), px(52.0))));
         assert!(qc_save.contains(&point(px(925.0), px(51.0))));
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+
+    #[gpui::test]
+    fn the_toolbar_keeps_its_first_place_and_moves_to_any_edge(cx: &mut TestAppContext) {
+        use crate::left_panel::{View, Zone};
+        use crate::rail_place::{Edge, Place};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        refresh(cx);
+        // Its first place: the 38 px rail at the left edge, icon for icon where the end-to-end
+        // scripts click it; the grip comes after the last icon.
+        let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
+        assert_eq!((rail.origin.x, rail.size.width), (px(0.0), px(38.0)));
+        let bm = cx.debug_bounds("rail-bookmarks").expect("bookmarks icon");
+        // Full width inside the rail's 1 px right border, as on main.
+        assert_eq!((bm.size.width, bm.size.height), (px(37.0), px(38.0)));
+        assert_eq!(bm.origin.y, rail.origin.y + px(4.0));
+        let qc = cx
+            .debug_bounds("rail-quick_commands")
+            .expect("quick commands icon");
+        assert_eq!(qc.origin.y, bm.origin.y + px(5.0 * 40.0));
+        let grip = cx.debug_bounds("rail-grip").expect("grip");
+        assert!(grip.origin.y >= qc.origin.y + qc.size.height);
+        // An icon let go over the drop zones from the floating toolbar lands where they are
+        // drawn: the left strip, the docked list, the terminal; on the toolbar nothing.
+        cx.update(|window, app| {
+            let r = root.read(app);
+            assert_eq!(
+                r.zone_at((60.0, 300.0), window),
+                Some(Zone::Edge(crate::left_panel::Side::Left))
+            );
+            assert_eq!(r.zone_at((10.0, 300.0), window), None);
+            assert_eq!(r.zone_at((700.0, 300.0), window), Some(Zone::OwnWindow));
+            // Over the docked list (when the left side is drawn at this size): one of its halves.
+            if r.drawn_side_widths(window).0 > 200.0 {
+                assert!(matches!(
+                    r.zone_at((200.0, 300.0), window),
+                    Some(Zone::Above(View::Bookmarks) | Zone::Below(View::Bookmarks))
+                ));
+            }
+        });
+        let tile =
+            |cx: &mut VisualTestContext| cx.update(|window, app| root.read(app).tile_rect(window));
+        let left_tile = tile(cx);
+        let put = |p: Place, cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                crate::rail_window::on_settings(p, None, app);
+                root.update(app, |r, cx| r.rail_moved(p, window, cx));
+            });
+            refresh(cx);
+        };
+        // Top: horizontal, across the window, height taken from the terminal.
+        put(Place::Attached(Edge::Top), cx);
+        let rail = cx.debug_bounds("left-rail").expect("toolbar on top");
+        assert_eq!((rail.origin.x, rail.size.height), (px(0.0), px(38.0)));
+        let (bm, srv) = (
+            cx.debug_bounds("rail-bookmarks").expect("bookmarks"),
+            cx.debug_bounds("rail-files").expect("server"),
+        );
+        assert_eq!(srv.origin.y, bm.origin.y);
+        assert!(srv.origin.x > bm.origin.x);
+        let top_tile = tile(cx);
+        assert_eq!(top_tile.y, left_tile.y + 38.0);
+        assert_eq!(top_tile.x, left_tile.x - 38.0);
+        // Right: vertical, at the window's right edge; the left side starts at the left edge.
+        put(Place::Attached(Edge::Right), cx);
+        let rail = cx.debug_bounds("left-rail").expect("toolbar on the right");
+        assert_eq!(rail.origin.x + rail.size.width, px(1000.0));
+        assert_eq!(tile(cx).x, left_tile.x - 38.0);
+        // Floating: not drawn in the terminal window, which gets the whole body.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| r.rail_moved(Place::Floating, window, cx))
+        });
+        refresh(cx);
+        // (gpui keeps an element's debug bounds after it stops being drawn, so this is checked
+        // by the layout: no inset, the terminal starts where the left toolbar's width was.)
+        cx.update(|_, app| {
+            let ins = root.read(app).rail_insets();
+            assert_eq!(
+                (ins.left, ins.right, ins.top, ins.bottom),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+        });
+        let float_tile = tile(cx);
+        assert_eq!(
+            (float_tile.x, float_tile.y),
+            (left_tile.x - 38.0, left_tile.y)
+        );
+        // The grip let go near the bottom edge attaches the toolbar there, app-wide.
+        put(Place::default(), cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| r.grip_let_go_at((500.0, 630.0), window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(
+                crate::rail_window::place(app),
+                Place::Attached(Edge::Bottom)
+            );
+        });
     }
 }
 

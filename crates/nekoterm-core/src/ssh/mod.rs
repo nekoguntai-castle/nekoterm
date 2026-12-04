@@ -44,7 +44,7 @@ pub use channel::SessionChannel;
 pub use config::{
     CachedConfig, HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked,
 };
-pub use connection::SshConnection;
+pub use connection::{PaneHold, PaneHolders, SshConnection};
 pub use error::SshError;
 pub use flow::ChannelIo;
 pub use forward::{

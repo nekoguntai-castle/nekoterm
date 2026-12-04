@@ -23,9 +23,52 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+/// How many panes of an application (a tab's shell, a split, a Files view, a docked browser) are
+/// on one connection right now. Pool leases and `Arc` counts include forwards, SFTP clients, X11
+/// and agent channels and pool tasks, so they cannot answer "is this pane the last one using the
+/// connection?"; this counts only what a pane takes with [`SshConnection::hold_for_pane`] and
+/// gives back by dropping the [`PaneHold`].
+#[derive(Debug, Clone, Default)]
+pub struct PaneHolders(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PaneHolders {
+    /// One more pane is on the connection until the returned guard drops.
+    pub fn hold(&self) -> PaneHold {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        PaneHold(self.0.clone())
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// A pane's claim on a connection (see [`PaneHolders`]); released on drop.
+#[derive(Debug)]
+pub struct PaneHold(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PaneHold {
+    /// No other pane holds the connection: letting go of it ends its tunnels' last user.
+    pub fn is_last(&self) -> bool {
+        self.0.load(Ordering::Acquire) <= 1
+    }
+}
+
+impl Drop for PaneHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static NEXT_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// An authenticated SSH connection. Cheap to share by reference; open as many
 /// shells, channels and forwards on it as needed.
 pub struct SshConnection {
+    /// Process-unique, never reused (unlike an address): see `SshConnection::id`.
+    id: u64,
+    /// Panes of the application on this connection (see `PaneHolders`).
+    pane_holders: PaneHolders,
     handle: Arc<Handle<ClientHandler>>,
     /// Earlier hops of a jump chain; they carry the transport of this connection.
     _hops: Vec<Handle<ClientHandler>>,
@@ -264,6 +307,8 @@ impl SshConnection {
                 }
                 agent_forward.watch(loss_rx.clone());
                 let conn = SshConnection {
+                    id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+                    pane_holders: PaneHolders::default(),
                     handle,
                     _hops: handles,
                     loss: loss_rx,
@@ -536,6 +581,16 @@ impl SshConnection {
         self.loss.clone()
     }
 
+    /// A pane of the application starts using this connection until the guard drops.
+    pub fn hold_for_pane(&self) -> PaneHold {
+        self.pane_holders.hold()
+    }
+
+    /// Identity of this transport for the life of the process: unique, nonzero, never reused.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// True once the transport is gone.
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed() || self.loss.borrow().is_some()
@@ -596,6 +651,31 @@ impl Drop for SshConnection {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_last_pane_to_let_go_is_last_and_a_neighbour_is_not() {
+        let h = PaneHolders::default();
+        let a = h.hold();
+        let b = h.hold();
+        assert_eq!(h.count(), 2);
+        assert!(!a.is_last() && !b.is_last(), "two panes: neither is last");
+        drop(a);
+        assert_eq!(h.count(), 1);
+        assert!(b.is_last(), "the other one is the last now");
+        drop(b);
+        assert_eq!(h.count(), 0);
+        // A pane that attaches again after everyone left is last again.
+        assert!(h.hold().is_last());
+    }
+
+    #[test]
+    fn holders_of_one_connection_are_counted_apart_from_another() {
+        let (x, y) = (PaneHolders::default(), PaneHolders::default());
+        let _a = x.hold();
+        let b = y.hold();
+        assert!(b.is_last());
+        assert_eq!(x.count(), 1);
+    }
+
     use super::*;
     use crate::ssh::{DenyPrompter, ForwardState, StrictHostKeyChecking};
     use russh::keys::PrivateKey;
