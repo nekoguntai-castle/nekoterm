@@ -14125,6 +14125,12 @@ impl Render for Root {
                     self.rail_grip = false;
                 }
                 let (left_w, right_w) = self.drawn_side_widths(window);
+                // A side not drawn keeps no drop bands (they would name views as last drawn).
+                for (i, w) in [left_w, right_w].into_iter().enumerate() {
+                    if w <= 0.0 {
+                        self.zone_bands[i].borrow_mut().clear();
+                    }
+                }
                 if left_w > 0.0 {
                     let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
                     row = row
