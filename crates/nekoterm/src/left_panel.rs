@@ -1278,6 +1278,35 @@ impl QuickBack {
     pub fn of(mode: Option<PanelMode>) -> QuickBack {
         mode.map_or(QuickBack::Empty, QuickBack::Was)
     }
+
+    /// The value after the settings were read again: `old` and `new` are the saved sides before
+    /// and after. The panel's own write read back keeps it; another layout (an import, an edit
+    /// of the settings file) is not the one it was remembered for.
+    pub fn after_load(self, old: Sides, new: Sides) -> QuickBack {
+        if old == new { self } else { QuickBack::Unknown }
+    }
+}
+
+/// The saved layout after the Quick commands shortcut, from the rail state `s` it acts on, the
+/// saved layout `saved` and the remembered `prev` (as given to [`quick_toggle`]). It is derived
+/// from `saved` only, so a view on screen for the moment (Server after a file drop) is never
+/// saved, on either side:
+/// * the drawer on screen: hidden as [`quick_saved_after_toggle_off`] says;
+/// * collapsed sides that hold it: they open as they were, nothing new is chosen;
+/// * collapsed sides without it: it opens alone, and that is saved;
+/// * a saved drawer hidden for now by a reveal: shown again, already saved;
+/// * else: the drawer alone on its side of the saved layout.
+pub fn quick_saved_after_toggle(s: RailState, saved: Sides, prev: QuickBack) -> Sides {
+    let qc = View::QuickCommands;
+    if s.is_shown(qc) {
+        quick_saved_after_toggle_off(saved, prev)
+    } else if s.sides.shows(qc) || (s.open && saved.shows(qc)) {
+        saved
+    } else if !s.open {
+        quick_toggle(s, saved, prev).0.sides
+    } else {
+        saved.put(s.home(qc), PanelMode::QUICK_COMMANDS)
+    }
 }
 
 /// The first view's share of a panel `height` high when two views that are not the Files view
@@ -3110,8 +3139,120 @@ mod tests {
             }),
             ..shown
         };
-        let (_, p) = quick_toggle(shown, saved.sides, QuickBack::Unknown);
+        let (on, p) = quick_toggle(shown, saved.sides, QuickBack::Unknown);
         assert_eq!(p, QuickBack::Was(PanelMode::RECENT));
+        // Shown: the drawer on the right, the left as it is; saved: the drawer in Recent's place.
+        assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
+        let saved_on = quick_saved_after_toggle(shown, saved.sides, QuickBack::Unknown);
+        assert_eq!(
+            saved_on,
+            Sides {
+                left: Some(PanelMode::FILES),
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }
+        );
+        assert_eq!(quick_saved_after_toggle(on, saved_on, p), saved.sides);
+    }
+
+    #[test]
+    fn turning_the_drawer_on_never_saves_a_reveal_on_the_other_side() {
+        let qc_right = LastSides::default().record(Sides {
+            left: None,
+            right: Some(PanelMode::QUICK_COMMANDS),
+        });
+        // Saved: Bookmarks on the left, nothing on the right; the drawer was last on the right.
+        // A file drop revealed Server beside the bookmarks for now.
+        let saved = Sides::left_only(PanelMode::BOOKMARKS);
+        let shown = RailState {
+            sides: Sides::left_only(PanelMode::BOOKMARKS_FILES),
+            open: true,
+            last: qc_right,
+        };
+        let (on, p) = quick_toggle(shown, saved, QuickBack::Unknown);
+        // On screen the reveal stays; saved is the user's layout with the drawer added.
+        assert_eq!(
+            on.sides,
+            Sides {
+                left: Some(PanelMode::BOOKMARKS_FILES),
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }
+        );
+        let saved_on = quick_saved_after_toggle(shown, saved, QuickBack::Unknown);
+        assert_eq!(
+            saved_on,
+            Sides {
+                left: Some(PanelMode::BOOKMARKS),
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }
+        );
+        // Off again: the saved layout is the one before, Server not in it.
+        assert_eq!(quick_saved_after_toggle(on, saved_on, p), saved);
+        // The mirror: the reveal on the right, the drawer on the left.
+        let saved = Sides {
+            left: Some(PanelMode::RECENT),
+            right: Some(PanelMode::alone(Transfers)),
+        };
+        let shown = RailState {
+            sides: Sides {
+                left: Some(PanelMode::RECENT),
+                right: Some(PanelMode::pair(Transfers, Files)),
+            },
+            open: true,
+            last: LastSides::default(),
+        };
+        let (on, p) = quick_toggle(shown, saved, QuickBack::Unknown);
+        assert_eq!(on.sides.right, Some(PanelMode::pair(Transfers, Files)));
+        let saved_on = quick_saved_after_toggle(shown, saved, QuickBack::Unknown);
+        assert_eq!(
+            saved_on,
+            Sides {
+                left: Some(PanelMode::QUICK_COMMANDS),
+                right: Some(PanelMode::alone(Transfers)),
+            }
+        );
+        assert_eq!(quick_saved_after_toggle(on, saved_on, p), saved);
+    }
+
+    #[test]
+    fn reopening_collapsed_sides_with_the_drawer_never_saves_the_reveal() {
+        // Saved: the drawer alone. A reveal put Server beside it, then the sides were
+        // collapsed (Ctrl+Shift+B); the shortcut opens them as they were, the saved layout stays.
+        let saved = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        let shown = rs(PanelMode::pair(Files, QuickCommands), false);
+        let p = QuickBack::Was(PanelMode::RECENT);
+        let (open, p2) = quick_toggle(shown, saved, p);
+        assert!(open.open);
+        assert_eq!(open.sides, shown.sides);
+        assert_eq!(p2, p);
+        assert_eq!(quick_saved_after_toggle(shown, saved, p), saved);
+        // Collapsed with the drawer on no side: it opens alone (what the collapsed sides held
+        // does not come back), and that is what is saved.
+        let user = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
+        let collapsed = RailState {
+            open: false,
+            ..user
+        };
+        let (on, _) = quick_toggle(collapsed, user.sides, QuickBack::Unknown);
+        assert_eq!(on.sides, Sides::left_only(PanelMode::QUICK_COMMANDS));
+        assert_eq!(
+            quick_saved_after_toggle(collapsed, user.sides, QuickBack::Unknown),
+            on.sides
+        );
+        // A reveal hid the saved drawer: shown again, the saved layout already has it.
+        let hidden = rs(PanelMode::BOOKMARKS_FILES, true);
+        assert_eq!(quick_saved_after_toggle(hidden, saved, p), saved);
+    }
+
+    #[test]
+    fn a_reload_that_changes_the_saved_sides_forgets_what_the_drawer_replaced() {
+        let a = Sides::left_only(PanelMode::BOOKMARKS);
+        let b = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        let p = QuickBack::Was(PanelMode::RECENT);
+        // The panel's own write read back: the same saved sides, the value stays.
+        assert_eq!(p.after_load(a, a), p);
+        // Another layout (an import, an edit of the settings file): it no longer applies.
+        assert_eq!(p.after_load(a, b), QuickBack::Unknown);
+        assert_eq!(QuickBack::Empty.after_load(b, a), QuickBack::Unknown);
     }
 
     #[test]

@@ -304,6 +304,9 @@ impl Root {
             self.panel_written_gen,
             self.panel_pending_writes,
         ) {
+            self.quick_drawer_prev_mode = self
+                .quick_drawer_prev_mode
+                .after_load(self.panel_saved, saved);
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
@@ -419,6 +422,13 @@ impl Root {
     /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
     /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is saved comes from the saved sides only (`quick_saved_after_toggle`): a view on
+        // screen for the moment is never saved, on either side.
+        let saved = left_panel::quick_saved_after_toggle(
+            self.rail_state(),
+            self.panel_saved,
+            self.quick_drawer_prev_mode,
+        );
         let (next, prev) = left_panel::quick_toggle(
             self.rail_state(),
             self.panel_saved,
@@ -429,7 +439,7 @@ impl Root {
             let had_left_focus = self.left_has_focus(window, cx);
             self.panel.sides = next.sides;
             // The pick made before the drawer, not a transient reveal that is on screen.
-            self.panel_saved = left_panel::quick_saved_after_toggle_off(self.panel_saved, prev);
+            self.panel_saved = saved;
             self.view_last = next.last;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
@@ -450,7 +460,7 @@ impl Root {
             self.quick_drawer_opened_sidebar = true;
             self.apply_sidebar_shown(window, cx);
         }
-        self.set_sides_inner(next.sides, true, window, cx);
+        self.show_sides(next.sides, saved, true, window, cx);
         // What `quick_toggle` decided the drawer replaces stands.
         self.quick_drawer_prev_mode = prev;
         self.intent = Some(Intent::Sidebar);
@@ -470,8 +480,21 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_sides(sides, sides, save, window, cx);
+    }
+
+    /// Show `sides` and save `saved` (the same, except where a view on screen for the moment
+    /// must not become the user's choice).
+    fn show_sides(
+        &mut self,
+        sides: Sides,
+        saved: Sides,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let was_in_left = self.left_has_focus(window, cx);
-        let changed = self.panel_saved != sides;
+        let changed = self.panel_saved != saved;
         // What the drawer's side goes back to when the drawer alone is toggled off
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
@@ -490,7 +513,7 @@ impl Root {
             };
         }
         self.panel.sides = sides;
-        self.panel_saved = sides;
+        self.panel_saved = saved;
         self.view_last = self.view_last.record(sides);
         if save && changed {
             self.save_panel(cx);
