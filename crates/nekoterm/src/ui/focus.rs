@@ -257,15 +257,33 @@ pub struct SavedPlace<H> {
     pub handle: Option<H>,
 }
 
-/// The place to save: `home`, with `focused` kept only when `layer_of` says it is in that layer.
+/// Where a focused handle lives, for deciding what to save when a dialog opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleSite {
+    /// In a content layer (panes, sidebar, drawers).
+    Layer(Home),
+    /// Inside the overlay that is on top right now (a dialog, the palette, the toolbar editor, the
+    /// quick-connect bar, a pane question): a dialog opened over it must hand the keyboard back
+    /// into it, field included.
+    TopOverlay,
+    /// Nothing the root knows.
+    Nowhere,
+}
+
+/// The place to save: `home`, with `focused` kept when it is in that layer or in the overlay that
+/// is on top (`site_of` says where a handle is).
 pub fn saved_place<H>(
     home: Home,
     focused: Option<H>,
-    layer_of: impl Fn(&H) -> Option<Home>,
+    site_of: impl Fn(&H) -> HandleSite,
 ) -> SavedPlace<H> {
     SavedPlace {
         home,
-        handle: focused.filter(|h| layer_of(h) == Some(home)),
+        handle: focused.filter(|h| match site_of(h) {
+            HandleSite::Layer(l) => l == home,
+            HandleSite::TopOverlay => true,
+            HandleSite::Nowhere => false,
+        }),
     }
 }
 
@@ -1362,12 +1380,16 @@ mod tests {
     fn a_saved_place_keeps_the_handle_only_inside_its_home_layer() {
         // Rows dragged onto a terminal: home Panes, but the focused handle is a Files row of the
         // sidebar. Closing the dialog must go back to the panes, not to the sidebar.
-        let p = saved_place(Home::Panes, Some("row"), |_| Some(Home::Sidebar));
+        let p = saved_place(Home::Panes, Some("row"), |_| {
+            HandleSite::Layer(Home::Sidebar)
+        });
         assert_eq!(p.home, Home::Panes);
         assert_eq!(p.handle, None);
-        let p = saved_place(Home::Sidebar, Some("row"), |_| Some(Home::Sidebar));
+        let p = saved_place(Home::Sidebar, Some("row"), |_| {
+            HandleSite::Layer(Home::Sidebar)
+        });
         assert_eq!((p.home, p.handle), (Home::Sidebar, Some("row")));
-        let p = saved_place(Home::Panes, Some("x"), |_| None);
+        let p = saved_place(Home::Panes, Some("x"), |_| HandleSite::Nowhere);
         assert_eq!(p.handle, None, "a handle of no layer is not kept");
     }
 
@@ -1404,5 +1426,30 @@ mod tests {
         };
         s.set_home(shown);
         assert_eq!(s.owner(), Layer::Terminal);
+    }
+
+    #[test]
+    fn a_dialog_over_a_dialog_saves_the_field_focused_in_the_one_below() {
+        // Dialog A has a field focused (a handle of no content layer). B opens over A: B saves
+        // that field, so closing B lands in the field and not on A's default target.
+        let p = saved_place(Home::Panes, Some("a-field"), |_| HandleSite::TopOverlay);
+        assert_eq!(p.handle, Some("a-field"));
+        // And the hand-up when A closes first keeps what A saved, not B's.
+        let mut s = SavedFocus::<SavedPlace<&str>>::default();
+        s.push(
+            1,
+            Some(saved_place(Home::Panes, Some("term"), |_| {
+                HandleSite::Layer(Home::Panes)
+            })),
+        );
+        s.push(
+            2,
+            Some(saved_place(Home::Panes, Some("a-field"), |_| {
+                HandleSite::TopOverlay
+            })),
+        );
+        assert_eq!(s.close(1).map(|p| p.handle), None);
+        let back = s.close(2).unwrap();
+        assert_eq!(back.handle, Some("term"));
     }
 }

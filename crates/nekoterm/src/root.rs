@@ -2493,11 +2493,9 @@ impl Root {
     ) -> Subscription {
         // The pane now belongs to this window (new, or moved here from another): its Files view
         // waits for this window's dialogs, not the old window's.
-        if let Pane::Ssh(v) = pane
-            && let Some(f) = v.read(cx).files_view()
-        {
+        if let Pane::Ssh(v) = pane {
             let id = window.window_handle().window_id();
-            f.update(cx, |f, _| f.set_host_window(id));
+            v.update(cx, |v, cx| v.set_host_window(id, cx));
         }
         match pane {
             Pane::Local(view) => {
@@ -6464,6 +6462,23 @@ impl Root {
 
     /// The place to give the keyboard back to when an overlay that opens now closes: the home
     /// (as far as its panel is drawn) and, of what gpui focus is on, only a handle of that layer.
+    /// Is `h` inside the overlay that owns the keyboard now (dialog, palette, toolbar editor,
+    /// quick-connect bar, pane question)?
+    fn top_overlay_holds(&self, h: &FocusHandle, window: &Window, cx: &gpui::App) -> bool {
+        let owner = self.focus_state(window, cx).owner();
+        match owner {
+            Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
+                .focus_target(owner, cx)
+                .is_some_and(|c| c.contains(h, window)),
+            Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == *h),
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .is_some_and(|(_, p)| p.view.question_handles(cx).contains(h)),
+            _ => false,
+        }
+    }
+
     fn saved_place_now(
         &self,
         focused: Option<FocusHandle>,
@@ -6471,7 +6486,14 @@ impl Root {
         cx: &gpui::App,
     ) -> crate::ui::focus::SavedPlace<FocusHandle> {
         crate::ui::focus::saved_place(self.shown_key_home(), focused, |h| {
-            self.home_of_handle(h, window, cx)
+            if self.top_overlay_holds(h, window, cx) {
+                crate::ui::focus::HandleSite::TopOverlay
+            } else {
+                self.home_of_handle(h, window, cx)
+                    .map_or(crate::ui::focus::HandleSite::Nowhere, |l| {
+                        crate::ui::focus::HandleSite::Layer(l)
+                    })
+            }
         })
     }
 
@@ -13922,7 +13944,22 @@ impl Render for Root {
                 gpui::MouseButton::Right,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
             )
-            .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            .on_mouse_move(cx.listener(|this, _e, _w, cx| {
+                // A flag left by a drag of another window, or one that ended elsewhere, goes
+                // with the first move that has no drag in flight.
+                if !cx.has_active_drag() {
+                    this.files_drag = false;
+                }
+                this.touch(cx)
+            }))
+            // Whatever the release does, the flag is gone after this event (the region captures
+            // below have read it by then).
+            .capture_any_mouse_up(cx.listener(|_this, _e, window, cx| {
+                let this = cx.entity();
+                window.defer(cx, move |_w, cx| {
+                    this.update(cx, |r, _| r.files_drag = false)
+                });
+            }))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             // Remember that a drag of Files rows or OS files is in flight: only such a drop moves
             // the keyboard home to the panel it is released over (`drop_in`).
