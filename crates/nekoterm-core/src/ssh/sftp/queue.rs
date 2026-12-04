@@ -93,9 +93,14 @@ impl ClientProvider for FixedClient {
     }
 }
 
+/// An attempt that got at least this many bytes further than any attempt before it gets the retry budget back
+/// (1 MiB: more than a stall's worth of window, small enough that a slow link earns it quickly).
+pub const PROGRESS_RESETS_RETRIES: u64 = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
-    /// Attempts including the first (1 = never retry). Counts failures, not pauses.
+    /// Attempts including the first (1 = never retry). Counts failures in a row without progress
+    /// (see [`PROGRESS_RESETS_RETRIES`]), not pauses; a resume also starts the count again.
     pub max_attempts: u32,
     pub base_delay: Duration,
     pub max_delay: Duration,
@@ -466,8 +471,19 @@ struct Entry {
     state: TransferState,
     /// Times this transfer was started (shown in events).
     attempt: u32,
-    /// Failures that were retried: the only thing that uses up the retry budget.
+    /// Failures that were retried since the last sign of life: the only thing that uses up the
+    /// retry budget. Reset to 0 when an attempt got at least [`PROGRESS_RESETS_RETRIES`] bytes
+    /// further than any attempt before it (a link that keeps dropping but keeps moving data is
+    /// not a lost cause; one that starts again from nothing and drops at the same places is) and
+    /// when the user resumes a paused transfer.
     retries: u32,
+    /// The largest `bytes_done` any attempt has reported.
+    high_water: u64,
+    /// `high_water` when the budget was last handed back, raised to the first report of every
+    /// attempt (what a resumed attempt found already there is not progress it made).
+    credited: u64,
+    /// The running attempt has reported at least once.
+    attempt_reported: bool,
     seq: u64,
     priority: i32,
     ctl: Option<ControlToken>,
@@ -984,6 +1000,9 @@ impl TransferQueue {
                 state: TransferState::Queued,
                 attempt: 0,
                 retries: 0,
+                high_water: 0,
+                credited: 0,
+                attempt_reported: false,
                 seq: id.0,
                 ctl: None,
                 want_paused: false,
@@ -1075,21 +1094,33 @@ impl TransferQueue {
         if e.cancel_requested {
             return false;
         }
-        e.want_paused = false;
+        // A user who resumes starts over with the whole budget and no waiting: the back-off was
+        // for the link as it was, not for what the user decides now. (Finished transfers are not
+        // touched.)
         match e.state {
             TransferState::Paused => {
+                e.want_paused = false;
+                e.retries = 0;
+                e.not_before = None;
                 let ok = g.set_state(&self.sh.bus, id, TransferState::Queued);
                 drop(g);
                 self.schedule();
                 ok
             }
             TransferState::Running => {
+                if e.want_paused {
+                    e.retries = 0;
+                }
+                e.want_paused = false;
                 if let Some(c) = &e.ctl {
                     c.resume();
                 }
                 true
             }
-            TransferState::Queued => true,
+            TransferState::Queued => {
+                e.want_paused = false;
+                true
+            }
             _ => false,
         }
     }
@@ -1457,6 +1488,7 @@ impl TransferQueue {
                     attempt = e.attempt;
                     e.ctl = Some(ctl.clone());
                     e.not_before = None;
+                    e.attempt_reported = false;
                 }
                 g.set_state(&self.sh.bus, id, TransferState::Running);
                 // The guard exists before the task does: if the runtime has shut down and the
@@ -1542,7 +1574,7 @@ impl TransferQueue {
                         && e.attempt == attempt
                         && e.state == TransferState::Running
                     {
-                        e.last_progress = Some(p.clone());
+                        e.note_progress(&p);
                         me.sh.bus.progress(id, attempt, &p);
                     }
                 }),
@@ -1601,8 +1633,12 @@ impl TransferQueue {
                 ),
                 None => return,
             };
+            let mut retries = retries;
             if let Some(e) = g.entries.get_mut(&id) {
                 e.ctl = None;
+                if e.earned_budget() {
+                    retries = 0;
+                }
             }
             let bus = &self.sh.bus;
             let to = match outcome {
@@ -1666,7 +1702,7 @@ impl TransferQueue {
                         });
                         if let Some(en) = g.entries.get_mut(&id) {
                             en.not_before = Some(Instant::now() + d);
-                            en.retries += 1;
+                            en.retries = retries + 1;
                         }
                         TransferState::Queued
                     } else if want_paused && e.is_transient() {
@@ -1695,6 +1731,30 @@ impl TransferQueue {
             self.spawn_cleanup(id, t);
         }
         self.schedule();
+    }
+}
+
+impl Entry {
+    /// File a report of the running attempt.
+    fn note_progress(&mut self, p: &ProgressSnapshot) {
+        if !self.attempt_reported {
+            // What a resumed attempt found already there is not progress it made.
+            self.attempt_reported = true;
+            self.credited = self.credited.max(p.bytes_done);
+        }
+        self.high_water = self.high_water.max(p.bytes_done);
+        self.last_progress = Some(p.clone());
+    }
+
+    /// Did the attempt that just ended get [`PROGRESS_RESETS_RETRIES`] bytes further than any
+    /// attempt before it? Counts once per such stretch.
+    fn earned_budget(&mut self) -> bool {
+        if self.high_water >= self.credited.saturating_add(PROGRESS_RESETS_RETRIES) {
+            self.credited = self.high_water;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2256,6 +2316,173 @@ mod tests {
         std::fs::write(&a, b"hi").unwrap();
         let id2 = q.enqueue(spec(&a, &d.path().join("b"))).unwrap();
         assert_eq!(q.wait(id2).await, Some(TransferState::Completed));
+    }
+
+    /// A provider whose client never arrives: the transfer stays `Running` until the test ends it.
+    struct Hang;
+    impl ClientProvider for Hang {
+        fn client(&self) -> BoxFuture<'_, Result<SftpClient, SftpError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn snap(bytes_done: u64) -> ProgressSnapshot {
+        ProgressSnapshot {
+            bytes_done,
+            bytes_total: None,
+            files_done: 0,
+            files_total: None,
+            rate: 0.0,
+            eta: None,
+            elapsed: Duration::ZERO,
+            current: None,
+        }
+    }
+
+    fn only_state(q: &TransferQueue) -> (TransferState, u32) {
+        let t = q.transfers();
+        (t[0].state.clone(), t[0].attempt)
+    }
+
+    async fn wait_attempt_running(q: &TransferQueue, attempt: u32) {
+        let t0 = Instant::now();
+        while only_state(q) != (TransferState::Running, attempt) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "attempt {attempt} never started: {:?}",
+                only_state(q)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A progress report of the running attempt, as `on_progress` files it.
+    fn report(q: &TransferQueue, id: TransferId, bytes_done: u64) {
+        let mut g = lock(&q.sh.inner);
+        g.entries
+            .get_mut(&id)
+            .expect("entry")
+            .note_progress(&snap(bytes_done));
+    }
+
+    /// Ends the running `attempt` with a dropped connection. It started at `start` (what was
+    /// already there when it resumed, or 0 when it began again) and got as far as `end`.
+    fn drop_link(q: &TransferQueue, id: TransferId, attempt: u32, start: u64, end: u64) {
+        report(q, id, start);
+        report(q, id, end);
+        q.finish(
+            id,
+            attempt,
+            &ControlToken::new(),
+            Err(SftpError::ConnectionLost("test".into())),
+        );
+    }
+
+    fn hanging_queue(base: Duration) -> (TransferQueue, TransferId) {
+        let d = std::env::temp_dir();
+        let q = TransferQueue::new(QueueConfig {
+            retry: RetryPolicy {
+                max_attempts: 3,
+                base_delay: base,
+                max_delay: base,
+            },
+            ..QueueConfig::default()
+        })
+        .unwrap();
+        let ep = q.add_endpoint(Arc::new(Hang), 2);
+        let id = q
+            .enqueue(TransferSpec {
+                source: Location::Remote(ep, RemotePath::from("/x")),
+                destination: Location::Local(d.join("nekoterm-retry-budget-test")),
+                options: TransferOptions::default(),
+                priority: 0,
+            })
+            .unwrap();
+        (q, id)
+    }
+
+    /// The retry budget counts failures in a row without progress: a transfer that moves data
+    /// before every drop is never given up on, one that moves nothing still is.
+    #[tokio::test]
+    async fn an_attempt_that_made_progress_gets_the_retry_budget_back() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        const MIB: u64 = 1024 * 1024;
+        for attempt in 1..=6u32 {
+            wait_attempt_running(&q, attempt).await;
+            drop_link(
+                &q,
+                id,
+                attempt,
+                u64::from(attempt - 1) * 2 * MIB,
+                u64::from(attempt) * 2 * MIB,
+            );
+            let (state, _) = only_state(&q);
+            assert!(
+                !matches!(state, TransferState::Failed { .. }),
+                "failed after {attempt} drops although every attempt moved 2 MiB: {state:?}"
+            );
+        }
+        // Drops without progress still use the budget up: two retries, then the failure.
+        wait_attempt_running(&q, 7).await;
+        drop_link(&q, id, 7, 12 * MIB, 12 * MIB);
+        wait_attempt_running(&q, 8).await;
+        drop_link(&q, id, 8, 12 * MIB, 12 * MIB);
+        assert!(matches!(only_state(&q).0, TransferState::Failed { .. }));
+        // A trickle below the threshold does not count as progress.
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        for attempt in 1..=2u32 {
+            wait_attempt_running(&q, attempt).await;
+            drop_link(
+                &q,
+                id,
+                attempt,
+                u64::from(attempt - 1) * 1000,
+                u64::from(attempt) * 1000,
+            );
+        }
+        wait_attempt_running(&q, 3).await;
+        drop_link(&q, id, 3, 2000, 3000);
+        assert!(matches!(only_state(&q).0, TransferState::Failed { .. }));
+    }
+
+    /// Attempts that start again from nothing (no partial file to continue) and drop at varying
+    /// points: only getting further than ever before counts as progress, so the budget is not
+    /// handed back again and again for the same first 50 MiB.
+    #[tokio::test]
+    async fn restarts_from_zero_do_not_earn_the_budget_back_twice() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        const MIB: u64 = 1024 * 1024;
+        for (attempt, end) in [
+            (1u32, 50 * MIB),
+            (2, 10 * MIB),
+            (3, 50 * MIB),
+            (4, 10 * MIB),
+        ] {
+            if matches!(only_state(&q).0, TransferState::Failed { .. }) {
+                break;
+            }
+            wait_attempt_running(&q, attempt).await;
+            drop_link(&q, id, attempt, 0, end);
+        }
+        let (state, attempts) = only_state(&q);
+        assert!(
+            matches!(state, TransferState::Failed { .. }) && attempts <= 3,
+            "{state:?} after {attempts} attempts without any net progress"
+        );
+    }
+
+    /// A user who resumes starts again with the whole budget and without the back-off wait.
+    #[tokio::test]
+    async fn resume_clears_the_retry_count_and_the_backoff() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        drop_link(&q, id, 1, 0, 0);
+        assert_eq!(only_state(&q).0, TransferState::Queued);
+        assert!(lock(&q.sh.inner).entries[&id].not_before.is_some());
+        assert!(q.pause(id));
+        assert!(q.resume(id));
+        assert_eq!(lock(&q.sh.inner).entries[&id].retries, 0, "retries kept");
+        wait_attempt_running(&q, 2).await;
     }
 
     #[tokio::test]

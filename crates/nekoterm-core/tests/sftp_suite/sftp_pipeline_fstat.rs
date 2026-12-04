@@ -444,9 +444,9 @@ async fn short_read_invalidates_speculative_end_fstat() {
     );
 }
 
-/// Resuming a paused download (`start > 0`) skips the offset-0 prefetch entirely (sending zero
-/// reads at offset 0 on the resumed attempt) and resumes accurately from `start`, producing
-/// byte-exact output.
+/// Resuming a paused download (`start > 0`) skips the offset-0 prefetch entirely (the only
+/// offset-0 read on the resumed attempt is the resume check's head comparison) and resumes
+/// accurately from `start`, producing byte-exact output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
     let mem = Mem::new();
@@ -550,10 +550,12 @@ async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
         }
         other => panic!("expected Completed, got {other:?}"),
     }
+    // The resume check reads the head of the source once (offset 0) to compare it with the
+    // partial file; a prefetch of chunk 0 by the pipeline would be a second offset-0 read.
     assert_eq!(
         resume_offset_zero_reads.load(Ordering::SeqCst),
-        0,
-        "resumed attempt must not issue an offset-0 prefetch read"
+        1,
+        "resumed attempt must read offset 0 only for the resume head check, never as a prefetch"
     );
     assert_eq!(std::fs::read(&dst).unwrap(), payload);
     assert_eq!(count_partials(tmp.path()), 0);
