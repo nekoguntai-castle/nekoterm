@@ -193,10 +193,14 @@ if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
   export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
 fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
-# The binary must be the normal build: the update test hooks (a local server, an extra trusted key) must never
-# be in what the scripts run (scripts/ci/check-no-test-hooks.sh is the gate for that).
+# The binary must be the e2e build (cargo feature `test-hooks`: the NEKOTERM_FILES_RATE_LIMIT,
+# NEKOTERM_OFFER_SECONDS and NEKOTERM_NO_SHELL_HINT overrides the scripts rely on) and must not be the
+# update-hooks build (a local server, an extra trusted key; scripts/ci/check-no-test-hooks.sh gates that
+# a normal build has neither).
 case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
-  *"test hooks"*) echo "e2e-run: target/release/nekoterm says it has the update test hooks; refusing to run" >&2; exit 1 ;;
+  *"update test hooks"*) echo "e2e-run: target/release/nekoterm says it has the update test hooks; refusing to run" >&2; exit 1 ;;
+  *"test hooks"*) ;;
+  *) echo "e2e-run: target/release/nekoterm was built without the cargo feature test-hooks (cargo build --release -p nekoterm --features test-hooks); the scripts need its overrides" >&2; exit 1 ;;
 esac
 
 run_script_cmd() {

@@ -24,6 +24,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-keychain-wait}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 for t in dbus-daemon python3 openssl Xvfb; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
 DATA="$OUT/data"

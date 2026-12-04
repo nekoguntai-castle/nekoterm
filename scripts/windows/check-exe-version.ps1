@@ -56,9 +56,11 @@ $exeArch = Get-PeMachineName $bytes $Exe
 # 1. Static: a hooks build names its test environment variables, a normal build does not.
 $text = [System.Text.Encoding]::Latin1.GetString($bytes)
 $found = @(@('BASE', 'KEY', 'TARGET', 'DELAY_MS', 'INSTALLER_LOG', 'INSTALLER_FAIL') | Where-Object { $text.Contains("NEKOTERM_UPDATE_TEST_$_") })
+$other = @('NEKOTERM_FILES_RATE_LIMIT', 'NEKOTERM_OFFER_SECONDS', 'NEKOTERM_NO_SHELL_HINT') | Where-Object { $text.Contains($_) }
+$found = @($found) + @($other)
 $hook = $found.Count -gt 0 -or $text.Contains('NEKOTERM_UPDATE_TEST_')
 if (-not $SkipStaticScan -and $hook) {
-    throw "check-exe-version.ps1: REFUSING to package ${Exe}: it contains the test-hook names NEKOTERM_UPDATE_TEST_* ($($found -join ', ')), which only a build with the update test hooks has. Build without --features update-test-hooks."
+    throw "check-exe-version.ps1: REFUSING to package ${Exe}: it contains the test-hook names NEKOTERM_UPDATE_TEST_* ($($found -join ', ')), which only a build with the update test hooks has. Build without --features update-test-hooks or test-hooks."
 }
 $text = $null
 
@@ -79,7 +81,7 @@ $code = $LASTEXITCODE
 $out = $out.Trim()
 if ($code -ne 0) { throw "check-exe-version.ps1: '$Exe --version' exited $code (output: $out)" }
 if ($out -match 'test hooks') {
-    throw "check-exe-version.ps1: REFUSING to package ${Exe}: it was built with the update test hooks (--version says: $out). Build without --features update-test-hooks."
+    throw "check-exe-version.ps1: REFUSING to package ${Exe}: it was built with the update test hooks (--version says: $out). Build without --features update-test-hooks or test-hooks."
 }
 if (-not $SkipVersionEquality -and $out -cne "nekoterm $Version") {
     throw "check-exe-version.ps1: REFUSING to package ${Exe}: --version says '$out', expected 'nekoterm $Version'."
