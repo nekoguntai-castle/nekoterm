@@ -4,7 +4,7 @@
 //! sequence the invariants of the engine are checked from the outside:
 //!
 //! * the checker knows the conflict policy and the answers given: under Skip (and an Ask that was
-//!   answered Skip) the user's file is byte for byte unchanged; under Rename the user's file is
+//!   answered Skip; a question nobody answers makes the transfer wait, it is never a skip) the user's file is byte for byte unchanged; under Rename the user's file is
 //!   unchanged *and* a complete copy exists beside it, once per fresh start; only Overwrite
 //!   (policy or answer) may replace a user's file, and then only by the complete copy;
 //! * the user acts during pauses (delete a file, replace it with a file of the same or another
@@ -892,7 +892,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                         ];
                         let a = choices[r.next(choices.len() as u64) as usize];
                         if r.chance(15) {
-                            // Leave this one open for a while (it times out to skip).
+                            // Leave this one open: after the timeout the transfer waits for an answer (never a skip) and the settle loop resumes it, which asks again.
                             keep.push(request);
                         } else {
                             request.answer(ConflictDecision {
@@ -1146,7 +1146,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 let mut paused = false;
                 for _ in 0..40 {
                     match q.state(id) {
-                        Some(TransferState::Paused | TransferState::WaitingForAnswer { .. }) => {
+                        Some(TransferState::Paused) => {
                             paused = true;
                             break;
                         }

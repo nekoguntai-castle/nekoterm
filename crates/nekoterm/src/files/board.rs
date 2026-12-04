@@ -114,8 +114,7 @@ pub struct Row {
     pub skipped: Option<SkipKind>,
     /// Files of this transfer that continued a partial file, and how many bytes were already there
     /// (not sent again). A resume is never invisible.
-    pub resumed_files: u32,
-    pub resumed_bytes: u64,
+    pub resumed: std::collections::BTreeMap<String, u64>,
 }
 
 /// Why a finished row says "Skipped".
@@ -162,8 +161,7 @@ impl Row {
             dest_name: Vec::new(),
             leftover: None,
             skipped: None,
-            resumed_files: 0,
-            resumed_bytes: 0,
+            resumed: std::collections::BTreeMap::new(),
         }
     }
 
@@ -212,13 +210,21 @@ impl Row {
     /// Says that (and from where) the transfer continued a partial file, or nothing if it started
     /// from the beginning.
     pub fn resume_text(&self) -> Option<String> {
-        match self.resumed_files {
+        let bytes: u64 = self.resumed.values().fold(0, |a, b| a.saturating_add(*b));
+        match self.resumed.len() {
             0 => None,
-            1 => Some(format!("Resumed from {}", format_size(self.resumed_bytes))),
+            1 => Some(format!("Resumed from {}", format_size(bytes))),
             n => Some(format!(
                 "{n} files resumed ({} already there)",
-                format_size(self.resumed_bytes)
+                format_size(bytes)
             )),
+        }
+    }
+
+    /// The waiting reason belongs to the waiting state only: it goes when the row leaves it.
+    fn leaving(&mut self, next_is_waiting: bool) {
+        if self.state == RowState::WaitingForAnswer && !next_is_waiting {
+            self.error = None;
         }
     }
 
@@ -417,6 +423,7 @@ impl Board {
                     return out;
                 }
                 r.attempt = r.attempt.max(*attempt);
+                r.leaving(matches!(state, TransferState::WaitingForAnswer { .. }));
                 match state {
                     TransferState::Queued => {
                         // A retry waits in the queue; keep saying why until it runs.
@@ -533,13 +540,12 @@ impl Board {
                         out.changed = true;
                     }
                     FileEvent::Resumed { path, from } => {
-                        r.resumed_files = r.resumed_files.saturating_add(1);
-                        r.resumed_bytes = r.resumed_bytes.saturating_add(*from);
-                        r.note(format!(
-                            "{}: continued from {}",
-                            safe_text(path.as_str().as_bytes()),
-                            format_size(*from)
-                        ));
+                        // One entry per file: a file resumed again (paused twice) keeps its latest offset.
+                        let shown = safe_text(path.as_str().as_bytes());
+                        r.resumed.insert(shown.clone(), *from);
+                        let prefix = format!("{shown}: continued from ");
+                        r.notes.retain(|n| !n.starts_with(&prefix));
+                        r.note(format!("{prefix}{}", format_size(*from)));
                         out.changed = true;
                     }
                     FileEvent::Started { .. } | FileEvent::Completed { .. } => {}
@@ -579,6 +585,7 @@ impl Board {
                 out.changed = true;
             }
             if !was_finished {
+                r.leaving(matches!(info.state, TransferState::WaitingForAnswer { .. }));
                 match &info.state {
                     TransferState::Queued => {
                         if !matches!(r.state, RowState::Queued | RowState::Retrying) {
@@ -677,10 +684,9 @@ impl Board {
         // The outcome knows where a single file continued from, even if its event was dropped.
         if let TransferResult::File(FileOutcome::Completed { resumed_from, .. }) = result
             && *resumed_from > 0
-            && r.resumed_files == 0
+            && r.resumed.is_empty()
         {
-            r.resumed_files = 1;
-            r.resumed_bytes = *resumed_from;
+            r.resumed.insert(r.name.clone(), *resumed_from);
         }
         if let TransferResult::File(out) = result {
             match out {
@@ -814,6 +820,8 @@ pub enum CloseDecision {
         running: usize,
         queued: usize,
         paused: usize,
+        /// Stopped because a file is already there and nobody answered: not paused by the user.
+        waiting: usize,
         /// Failed transfers whose partial files are still to be removed.
         failed: usize,
         /// Active or pending remote-edit sessions open in a local editor.
@@ -824,13 +832,14 @@ pub enum CloseDecision {
 }
 
 pub fn close_decision(rows: &[Row]) -> CloseDecision {
-    let (mut running, mut queued, mut paused, mut failed) = (0, 0, 0, 0);
+    let (mut running, mut queued, mut paused, mut waiting, mut failed) = (0, 0, 0, 0, 0);
     let mut places: Vec<String> = Vec::new();
     for r in rows {
         match r.state {
             RowState::Running => running += 1,
             RowState::Queued | RowState::Retrying => queued += 1,
-            RowState::Paused | RowState::WaitingForAnswer => paused += 1,
+            RowState::Paused => paused += 1,
+            RowState::WaitingForAnswer => waiting += 1,
             RowState::Failed if r.has_partial_files() => failed += 1,
             RowState::Completed | RowState::Failed | RowState::Cancelled => continue,
         }
@@ -838,13 +847,14 @@ pub fn close_decision(rows: &[Row]) -> CloseDecision {
             places.push(r.dest_dir.clone());
         }
     }
-    if running + queued + paused + failed == 0 {
+    if running + queued + paused + waiting + failed == 0 {
         CloseDecision::Close
     } else {
         CloseDecision::Ask {
             running,
             queued,
             paused,
+            waiting,
             failed,
             edits: 0,
             places,
@@ -860,20 +870,22 @@ impl CloseDecision {
                 running,
                 queued,
                 paused,
+                waiting,
                 ..
-            } => running + queued + paused,
+            } => running + queued + paused + waiting,
         }
     }
 
     /// Several panes together (the quit question).
     pub fn merge(all: impl IntoIterator<Item = CloseDecision>) -> CloseDecision {
-        let (mut ru, mut qu, mut pa, mut fa, mut ed) = (0, 0, 0, 0, 0);
+        let (mut ru, mut qu, mut pa, mut wa, mut fa, mut ed) = (0, 0, 0, 0, 0, 0);
         let mut places: Vec<String> = Vec::new();
         for d in all {
             if let CloseDecision::Ask {
                 running,
                 queued,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places: p,
@@ -882,6 +894,7 @@ impl CloseDecision {
                 ru += running;
                 qu += queued;
                 pa += paused;
+                wa += waiting;
                 fa += failed;
                 ed += edits;
                 for x in p {
@@ -891,13 +904,14 @@ impl CloseDecision {
                 }
             }
         }
-        if ru + qu + pa + fa + ed == 0 {
+        if ru + qu + pa + wa + fa + ed == 0 {
             CloseDecision::Close
         } else {
             CloseDecision::Ask {
                 running: ru,
                 queued: qu,
                 paused: pa,
+                waiting: wa,
                 failed: fa,
                 edits: ed,
                 places,
@@ -916,6 +930,7 @@ impl CloseDecision {
                 running: 0,
                 queued: extra,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: Vec::new(),
@@ -924,6 +939,7 @@ impl CloseDecision {
                 running,
                 queued,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places,
@@ -931,6 +947,7 @@ impl CloseDecision {
                 running,
                 queued: queued + extra,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places,
@@ -944,6 +961,7 @@ impl CloseDecision {
             running,
             queued,
             paused,
+            waiting,
             failed,
             edits,
             places,
@@ -969,6 +987,9 @@ impl CloseDecision {
             }
             if *paused > 0 {
                 parts.push(format!("{paused} paused"));
+            }
+            if *waiting > 0 {
+                parts.push(format!("{waiting} waiting for your answer"));
             }
             out.push(format!(
                 "{n} transfer{} not finished ({}). Closing cancels {} and removes the partly copied files.",
@@ -1504,6 +1525,119 @@ mod tests {
             b.row(TransferId(1)).unwrap().state_text(true),
             "Skipped (no answer)"
         );
+    }
+
+    fn resumed(id: u64, path: &str, from: u64) -> QueueEvent {
+        QueueEvent::File {
+            id: TransferId(id),
+            attempt: 1,
+            event: FileEvent::Resumed {
+                path: Untrusted::line(path, 50),
+                from,
+            },
+        }
+    }
+
+    /// Pausing and resuming a file twice is still one resumed file, at its latest offset: the
+    /// counts do not grow with the attempts.
+    #[test]
+    fn a_file_resumed_twice_counts_once_at_its_latest_offset() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&resumed(1, "big.iso", 1_000_000));
+        b.apply(&resumed(1, "big.iso", 3_000_000));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(
+            r.resume_text(),
+            Some(format!("Resumed from {}", format_size(3_000_000)))
+        );
+        assert_eq!(
+            r.notes
+                .iter()
+                .filter(|n| n.contains("continued from"))
+                .count(),
+            1,
+            "{:?}",
+            r.notes
+        );
+        // A second file is a second file.
+        b.apply(&resumed(1, "other.iso", 500_000));
+        assert_eq!(
+            b.row(TransferId(1)).unwrap().resume_text(),
+            Some(format!(
+                "2 files resumed ({} already there)",
+                format_size(3_500_000)
+            ))
+        );
+    }
+
+    fn waiting_row(b: &mut Board, id: u64) {
+        b.add(row(id));
+        b.apply(&state(id, TransferState::Running, 1));
+        b.apply(&state(
+            id,
+            TransferState::WaitingForAnswer {
+                name: Untrusted::line("/d/a.txt", 50),
+            },
+            1,
+        ));
+        assert!(b.row(TransferId(id)).unwrap().error.is_some());
+    }
+
+    /// The waiting reason belongs to the waiting state: whichever way the row leaves it (cancel,
+    /// pause, a resync), the reason goes and never reaches a Cancelled ledger row.
+    #[test]
+    fn leaving_the_wait_clears_its_reason() {
+        let mut b = Board::default();
+        waiting_row(&mut b, 1);
+        b.apply(&state(1, TransferState::Cancelled, 1));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.state, RowState::Cancelled);
+        assert_eq!(r.error, None);
+
+        waiting_row(&mut b, 2);
+        b.apply(&state(2, TransferState::Paused, 1));
+        assert_eq!(b.row(TransferId(2)).unwrap().error, None);
+
+        waiting_row(&mut b, 3);
+        let info = |state| TransferInfo {
+            id: TransferId(3),
+            state,
+            attempt: 1,
+            priority: 0,
+            source: Untrusted::line("s", 10),
+            destination: Untrusted::line("/d/a.txt", 50),
+            progress: None,
+        };
+        b.resync(&[info(TransferState::Paused)], |_| false);
+        let r = b.row(TransferId(3)).unwrap();
+        assert_eq!(r.state, RowState::Paused);
+        assert_eq!(r.error, None);
+
+        waiting_row(&mut b, 4);
+        let mut cancelled = info(TransferState::Cancelled);
+        cancelled.id = TransferId(4);
+        b.resync(&[cancelled], |_| false);
+        assert_eq!(b.row(TransferId(4)).unwrap().error, None);
+    }
+
+    /// Closing the pane says what waits for an answer as that, not as paused.
+    #[test]
+    fn the_close_question_names_transfers_that_wait_for_an_answer() {
+        let mut b = Board::default();
+        waiting_row(&mut b, 1);
+        let d = close_decision(&b.rows);
+        let CloseDecision::Ask {
+            paused, waiting, ..
+        } = &d
+        else {
+            panic!("a waiting transfer is unfinished");
+        };
+        assert_eq!((*paused, *waiting), (0, 1));
+        assert_eq!(d.unfinished(), 1);
+        let text = d.describe(5);
+        assert!(text.contains("1 waiting for your answer"), "{text}");
+        assert!(!text.contains("paused"), "{text}");
     }
 
     #[test]

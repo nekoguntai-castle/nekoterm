@@ -517,6 +517,8 @@ impl Store {
     }
 
     /// Transition any rows still marked `'active'` or `'paused'` to `'interrupted'`.
+    /// Their reason text ("Waiting for your answer about ...", a retry note) described a state
+    /// that no longer exists after a restart, so it is cleared.
     /// Intended to be called once at app startup when opening the real profile database.
     pub fn mark_interrupted_transfers(&self) -> Result<usize> {
         let now = now_ms();
@@ -524,7 +526,7 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "UPDATE transfer_ledger
-                     SET status = 'interrupted', updated_at = ?1
+                     SET status = 'interrupted', updated_at = ?1, error_text = ''
                      WHERE status IN ('active', 'paused')",
                 )?
                 .execute([now])?;
@@ -916,5 +918,24 @@ mod tests {
             .unwrap();
         assert_eq!(again.status, TransferStatus::Skipped);
         assert_eq!(s.clear_finished_transfers().unwrap(), 1);
+    }
+
+    /// After a restart a row that was waiting for an answer is just interrupted: the old reason
+    /// is gone with the state it described.
+    #[test]
+    fn interrupting_clears_the_reason_of_the_old_state() {
+        let s = Store::open_in_memory().unwrap();
+        let mut e = sample_entry("sftp:wait", TransferStatus::Paused, 5);
+        e.error_text = "Waiting for your answer about \"a.txt\" already existing".into();
+        s.upsert_transfer(&e).unwrap();
+        let mut failed = sample_entry("sftp:failed", TransferStatus::Failed, 6);
+        failed.error_text = "permission denied".into();
+        s.upsert_transfer(&failed).unwrap();
+        assert_eq!(s.mark_interrupted_transfers().unwrap(), 1);
+        let rows = s.list_transfers(100).unwrap();
+        let get = |id: &str| rows.iter().find(|r| r.id == id).unwrap().clone();
+        assert_eq!(get("sftp:wait").status, TransferStatus::Interrupted);
+        assert_eq!(get("sftp:wait").error_text, "");
+        assert_eq!(get("sftp:failed").error_text, "permission denied");
     }
 }

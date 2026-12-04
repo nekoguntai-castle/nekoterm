@@ -210,7 +210,10 @@ pub fn transition_allowed(from: &TransferState, to: &TransferState) -> bool {
                 | S::Cancelled
                 | S::Queued
         ) | (S::Paused, S::Queued | S::Cancelled)
-            | (S::WaitingForAnswer { .. }, S::Queued | S::Cancelled)
+            | (
+                S::WaitingForAnswer { .. },
+                S::Queued | S::Paused | S::Cancelled
+            )
     )
 }
 
@@ -421,6 +424,8 @@ impl Consumer {
 #[derive(Default)]
 struct Bus {
     consumers: Mutex<Vec<Weak<Consumer>>>,
+    /// Counts subscriptions, bumped after the consumer is visible.
+    epoch: AtomicU64,
 }
 
 impl Bus {
@@ -432,7 +437,13 @@ impl Bus {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.retain(|w| w.strong_count() > 0);
         g.push(Arc::downgrade(&c));
+        drop(g);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         c
+    }
+    /// How many consumers have ever attached (read before looking for live ones).
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
     fn live(&self) -> Vec<Arc<Consumer>> {
         self.consumers
@@ -479,6 +490,11 @@ impl QueueEvents {
     pub fn try_recv(&self) -> Option<QueueEvent> {
         self.c.take()
     }
+}
+
+/// Did a consumer attach after a question found nobody to ask (`wait_epoch`, `now` from [`Bus::epoch`])?
+fn consumer_attached_since(wait_epoch: Option<u64>, now: u64) -> bool {
+    wait_epoch.is_some_and(|e| e != now)
 }
 
 /// What the user wants done with a transfer. One value per entry, so "paused and cancelled"
@@ -529,6 +545,9 @@ struct Entry {
     /// Set by the running attempt when it stops itself because a conflict has nobody to answer it;
     /// `finish` turns it into [`TransferState::WaitingForAnswer`].
     awaiting: Option<Untrusted>,
+    /// The consumer epoch ([`Bus::epoch`]) at which the question found nobody to ask; `None` when it
+    /// was asked and not answered. A consumer that attached since means the question can be asked now.
+    wait_epoch: Option<u64>,
     not_before: Option<Instant>,
     result: Option<TransferResult>,
     last_progress: Option<ProgressSnapshot>,
@@ -821,7 +840,9 @@ impl ConflictResolver for EventResolver {
                 action: ConflictAction::Wait,
                 apply_to_all: false,
             };
+            let epoch = self.q.sh.bus.epoch();
             if self.q.sh.bus.live().is_empty() {
+                self.q.note_nobody_to_ask(self.id, self.attempt, epoch);
                 // Nobody to ask: the transfer waits until somebody can answer; it is not skipped.
                 return wait;
             }
@@ -1077,6 +1098,7 @@ impl TransferQueue {
                 ctl: None,
                 intent: Intent::Run,
                 awaiting: None,
+                wait_epoch: None,
                 not_before: None,
                 result: None,
                 last_progress: None,
@@ -1117,7 +1139,13 @@ impl TransferQueue {
                 e.set_intent(Intent::Pause);
                 true
             }
-            TransferState::Paused | TransferState::WaitingForAnswer { .. } => true,
+            TransferState::WaitingForAnswer { .. } => {
+                // The user parks it: it stays put (attaching a consumer does not ask again) until
+                // they resume it.
+                e.set_intent(Intent::Pause);
+                g.set_state(&self.sh.bus, id, TransferState::Paused)
+            }
+            TransferState::Paused => true,
             _ => false,
         }
     }
@@ -1178,6 +1206,10 @@ impl TransferQueue {
                 if e.intent == Intent::Pause {
                     e.retries = 0;
                 }
+                // Resumed while the attempt is stopping to wait for an answer: carry on and ask
+                // again (finish queues it) instead of parking it.
+                e.awaiting = None;
+                e.wait_epoch = None;
                 e.set_intent(Intent::Run);
                 true
             }
@@ -1199,6 +1231,17 @@ impl TransferQueue {
             && e.state == TransferState::Running
         {
             e.set_intent(Intent::Cancel);
+        }
+    }
+
+    /// The question of the running `attempt` found no consumer at `epoch`.
+    fn note_nobody_to_ask(&self, id: TransferId, attempt: u32, epoch: u64) {
+        let mut g = lock(&self.sh.inner);
+        if let Some(e) = g.entries.get_mut(&id)
+            && e.attempt == attempt
+            && e.state == TransferState::Running
+        {
+            e.wait_epoch = Some(epoch);
         }
     }
 
@@ -1723,7 +1766,10 @@ impl TransferQueue {
                 ),
                 None => return,
             };
-            let awaiting = g.entries.get_mut(&id).and_then(|e| e.awaiting.take());
+            let (awaiting, wait_epoch) = match g.entries.get_mut(&id) {
+                Some(e) => (e.awaiting.take(), e.wait_epoch.take()),
+                None => (None, None),
+            };
             let mut retries = retries;
             if let Some(e) = g.entries.get_mut(&id) {
                 e.ctl = None;
@@ -1809,6 +1855,7 @@ impl TransferQueue {
                 // Reserve the destination before the terminal event can be seen.
                 cleanup = begin_cleanup(&mut g, id);
             }
+            let waits = matches!(to, TransferState::WaitingForAnswer { .. });
             if !g.set_state(bus, id, to) {
                 // The machine refused (cannot happen from Running); never leave it Running.
                 g.set_state(
@@ -1818,6 +1865,11 @@ impl TransferQueue {
                         error: SftpError::Protocol("internal: illegal state change".into()),
                     },
                 );
+            }
+            // Somebody attached between the check that found nobody and now: ask again at once
+            // (`events` could not do it, the entry was still running).
+            if waits && consumer_attached_since(wait_epoch, bus.epoch()) {
+                g.set_state(bus, id, TransferState::Queued);
             }
         }
         if let Some(t) = cleanup {
@@ -1986,6 +2038,7 @@ mod tests {
         assert!(transition_allowed(&S::Running, &waiting));
         assert!(transition_allowed(&waiting, &S::Queued));
         assert!(transition_allowed(&waiting, &S::Cancelled));
+        assert!(transition_allowed(&waiting, &S::Paused));
         assert!(!transition_allowed(&waiting, &S::Completed));
         assert!(!transition_allowed(&waiting, &S::Running));
         assert!(!transition_allowed(&S::Queued, &waiting));
@@ -3117,6 +3170,142 @@ mod tests {
                 assert_eq!(resumed_from, resumed[0]);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Puts the running attempt of the only transfer in the state a wait leaves it in, as the
+    /// attempt itself does before it ends.
+    fn mark_waiting(q: &TransferQueue, id: TransferId, no_consumer_at: Option<u64>) {
+        let mut g = lock(&q.sh.inner);
+        let e = g.entries.get_mut(&id).unwrap();
+        e.awaiting = Some(Untrusted::line("/d/a.txt", 50));
+        e.wait_epoch = no_consumer_at;
+    }
+
+    #[test]
+    fn a_consumer_that_attached_after_the_check_is_noticed() {
+        assert!(
+            !consumer_attached_since(None, 5),
+            "it was asked, not skipped"
+        );
+        assert!(!consumer_attached_since(Some(5), 5));
+        assert!(consumer_attached_since(Some(5), 6));
+    }
+
+    /// A consumer that attaches after the question found nobody, but before the attempt has
+    /// ended, is not left out: the transfer is asked again instead of waiting for ever.
+    #[tokio::test]
+    async fn attaching_while_the_attempt_stops_asks_again() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        let at = q.sh.bus.epoch();
+        mark_waiting(&q, id, Some(at));
+        let _ev = q.events(); // nobody was there at `at`; somebody is now
+        end_attempt(&q, id, 1, stopped());
+        assert_ne!(
+            only_state(&q).0,
+            TransferState::WaitingForAnswer {
+                name: Untrusted::line("/d/a.txt", 50)
+            },
+            "somebody is attached: it must ask, not wait"
+        );
+        wait_attempt_running(&q, 2).await;
+    }
+
+    #[tokio::test]
+    async fn without_a_new_consumer_the_attempt_ends_waiting() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        let at = q.sh.bus.epoch();
+        mark_waiting(&q, id, Some(at));
+        end_attempt(&q, id, 1, stopped());
+        assert!(matches!(
+            only_state(&q).0,
+            TransferState::WaitingForAnswer { .. }
+        ));
+    }
+
+    /// The user's pause is a real move out of the wait: attaching a consumer does not ask again,
+    /// and a resume does.
+    #[tokio::test]
+    async fn pausing_a_waiting_transfer_parks_it_until_resumed() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        mark_waiting(&q, id, None);
+        end_attempt(&q, id, 1, stopped());
+        assert!(matches!(
+            only_state(&q).0,
+            TransferState::WaitingForAnswer { .. }
+        ));
+        assert!(q.pause(id));
+        assert_eq!(only_state(&q).0, TransferState::Paused);
+        let _ev = q.events();
+        assert_eq!(only_state(&q).0, TransferState::Paused, "left alone");
+        assert!(q.resume(id));
+        wait_attempt_running(&q, 2).await;
+    }
+
+    /// A resume that arrives while the attempt is stopping to wait carries on and asks again.
+    #[tokio::test]
+    async fn resuming_while_the_attempt_stops_to_wait_asks_again() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        mark_waiting(&q, id, None);
+        assert!(q.resume(id));
+        end_attempt(&q, id, 1, stopped());
+        wait_attempt_running(&q, 2).await;
+    }
+
+    /// A wait inside a tree stops the whole transfer (every file of it), keeps what is there, and
+    /// the questions come back, one file at a time, when somebody attaches.
+    #[tokio::test]
+    async fn a_wait_inside_a_tree_stops_the_transfer_and_asks_again_on_attach() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(src.join(n), format!("new-{n}")).unwrap();
+            std::fs::write(dst.join(n), format!("old-{n}")).unwrap();
+        }
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        wait_for_waiting(&q, id).await;
+        assert_eq!(lock(&q.sh.inner).running_total, 0);
+        for n in ["a", "b", "c"] {
+            assert_eq!(
+                std::fs::read_to_string(dst.join(n)).unwrap(),
+                format!("old-{n}"),
+                "nothing was replaced or skipped"
+            );
+        }
+        let ev = q.events();
+        let mut answered = 0;
+        let end = loop {
+            match tokio::time::timeout(Duration::from_secs(10), ev.recv())
+                .await
+                .expect("event")
+            {
+                QueueEvent::Conflict { request, .. } => {
+                    answered += 1;
+                    request.answer(ConflictDecision {
+                        action: ConflictAction::Overwrite,
+                        apply_to_all: false,
+                    });
+                }
+                QueueEvent::State { state, .. } if state.is_terminal() => break state,
+                _ => {}
+            }
+        };
+        assert_eq!(end, TransferState::Completed);
+        assert!(answered >= 1);
+        for n in ["a", "b", "c"] {
+            assert_eq!(
+                std::fs::read_to_string(dst.join(n)).unwrap(),
+                format!("new-{n}")
+            );
         }
     }
 }
