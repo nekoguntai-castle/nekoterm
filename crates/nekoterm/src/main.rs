@@ -32,6 +32,7 @@ mod cli;
 mod clock;
 mod close_ask;
 mod confirm;
+mod conn_mode;
 mod connect;
 mod containers_ui;
 mod deep_link;
@@ -64,6 +65,7 @@ mod mark_cache;
 mod mcp_modal;
 mod mcp_server;
 mod mouse;
+mod native_window;
 mod notice_view;
 mod notifications;
 mod osc52;
@@ -125,6 +127,7 @@ mod triggers_ui;
 mod ui;
 mod update;
 mod view;
+mod view_window;
 mod whats_new;
 mod widgets_panel;
 mod window_hub;
@@ -366,9 +369,7 @@ fn main() -> std::process::ExitCode {
     });
     gpui_app.on_reopen(|cx| {
         cx.activate(true);
-        if let Some(w) =
-            window_hub::active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
-        {
+        if let Some(w) = window_hub::target_terminal_window(cx) {
             let _ = w.update(cx, |_, window, _| window.activate_window());
         } else {
             window_hub::open_new_window(Vec::new(), cx);
@@ -407,11 +408,9 @@ fn main() -> std::process::ExitCode {
                 while let Some(batch) = url_rx.next().await {
                     let overflow = url_dropped.swap(0, std::sync::atomic::Ordering::AcqRel);
                     let res = cx.update(|cx| {
-                        let target = window_hub::active_window_handle(cx)
-                            .or_else(|| cx.windows().into_iter().next())
-                            .or_else(|| {
-                                window_hub::open_new_window(Vec::new(), cx).map(Into::into)
-                            });
+                        let target = window_hub::target_terminal_window(cx).or_else(|| {
+                            window_hub::open_new_window(Vec::new(), cx).map(Into::into)
+                        });
                         if let Some(handle) = target {
                             let _ = handle.update(cx, |view, window, cx| {
                                 if let Ok(root) = view.downcast::<root::Root>() {
