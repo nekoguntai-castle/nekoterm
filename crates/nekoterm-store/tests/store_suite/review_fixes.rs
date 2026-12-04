@@ -221,8 +221,9 @@ fn f3_stale_handle_errors_after_backend_change_and_secrets_migrate() {
     let handle = s.secret_store().unwrap();
     assert_eq!(handle.kind(), BackendKind::Vault);
     let b = s.create_bookmark(Bookmark::ssh("t", "h", "u")).unwrap();
-    handle
-        .set(&SecretKey::password(&b.id), &"pw".into())
+    // Saved through the store so the secret is recorded as this profile's (a move deletes only
+    // what is proven to be).
+    s.save_secret(&*handle, &SecretKey::password(&b.id), &"pw".into(), None)
         .unwrap();
 
     s.update_settings(|c| c.secret_backend = SecretBackendChoice::Keychain)

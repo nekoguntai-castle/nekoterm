@@ -775,10 +775,16 @@ pub struct SettingsDialog {
     /// The storage choice was changed here and the write has not finished: read where the
     /// passwords are once it has.
     secrets_stale: bool,
+    /// A look in the system keychain is running (the Check button waits for it).
+    keychain_checking: bool,
+    /// The keychain result no longer describes the storage (a move or a storage change).
+    keychain_check_stale: bool,
     /// Numbers the reads of where the passwords are, so a slow older read cannot replace a newer.
     secrets_gen: u64,
-    /// Settings edited a moment ago: a change from elsewhere does not replace them yet.
-    recent: resync::RecentEdits,
+    /// The setting whose widget has the keyboard (set on focus in, cleared on focus out).
+    focused_key: Option<&'static str>,
+    /// Keys that changed elsewhere while their widget had the keyboard: set when it lets go.
+    held_changed: std::collections::HashSet<&'static str>,
     /// A settings change arrived while a write was running and was not looked at.
     resync_deferred: bool,
     log_ui: logging::LogUi,
@@ -1375,6 +1381,74 @@ impl SettingsDialog {
         let quick = quick_commands::QuickUi::new(p, cx);
         let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
         let bg = background::BgUi::new(&s, cx);
+        // The widget with the keyboard keeps what is typed in it while the stored value changes
+        // elsewhere; it is set from the settings when focus leaves.
+        {
+            let fields: Vec<(&'static str, FocusHandle)> = vec![
+                ("font_family", font.read(cx).focus_handle(cx)),
+                ("font_size", size.read(cx).focus_handle(cx)),
+                ("scrollback_lines", scrollback.read(cx).focus_handle(cx)),
+                (
+                    "history_max_connections",
+                    hist_conn.read(cx).focus_handle(cx),
+                ),
+                (
+                    "history_max_quick_connect",
+                    hist_quick.read(cx).focus_handle(cx),
+                ),
+                ("auto_lock_minutes", auto_lock.read(cx).focus_handle(cx)),
+                (
+                    crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
+                    ssh_connect_timeout.read(cx).focus_handle(cx),
+                ),
+                (
+                    crate::connect::mapping::SSH_KEEPALIVE_KEY,
+                    ssh_keepalive.read(cx).focus_handle(cx),
+                ),
+                ("default_shell", shell.read(cx).focus_handle(cx)),
+                ("default_shell_args", shell_args.read(cx).focus_handle(cx)),
+                (
+                    crate::sync_ui::SYNC_PATH_KEY,
+                    sync_path.read(cx).focus_handle(cx),
+                ),
+                (
+                    crate::ai_panel::AI_ENDPOINT_KEY,
+                    ai_endpoint.read(cx).focus_handle(cx),
+                ),
+                (
+                    crate::ai_panel::AI_MODEL_KEY,
+                    ai_model.read(cx).focus_handle(cx),
+                ),
+                (
+                    "session_log.directory",
+                    log_ui.directory.read(cx).focus_handle(cx),
+                ),
+                (
+                    "session_log.pattern",
+                    log_ui.pattern.read(cx).focus_handle(cx),
+                ),
+                (
+                    "session_log.rotate_mib",
+                    log_ui.rotate.read(cx).focus_handle(cx),
+                ),
+                ("session_log.keep", log_ui.keep.read(cx).focus_handle(cx)),
+                (crate::bg_image::KEY, bg.path.read(cx).focus_handle(cx)),
+            ];
+            for (key, handle) in fields {
+                subs.push(cx.on_focus_in(&handle, window, move |this, _w, _cx| {
+                    this.focused_key = Some(key);
+                }));
+                subs.push(cx.on_focus_out(&handle, window, move |this, _ev, _w, cx| {
+                    if this.focused_key == Some(key) {
+                        this.focused_key = None;
+                    }
+                    // The font field commits what was typed in its own handler.
+                    if key != "font_family" && this.held_changed.remove(key) {
+                        this.sync_widgets(&[key], cx);
+                    }
+                }));
+            }
+        }
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -1427,9 +1501,12 @@ impl SettingsDialog {
             secrets_where: None,
             move_op: Default::default(),
             secrets_stale: false,
+            keychain_checking: false,
+            keychain_check_stale: false,
             secrets_gen: 0,
-            recent: Default::default(),
             resync_deferred: false,
+            focused_key: None,
+            held_changed: Default::default(),
             log_ui,
             quick,
             pf,
@@ -1469,12 +1546,31 @@ impl SettingsDialog {
 
     /// Read where the saved passwords are. The vault is read by name (it need not be unlocked).
     /// The system keychain is read only when `check_keychain` is set, which only a click on
-    /// "Check the system keychain" or a move does: reading it can ask the user to unlock it, and
-    /// nothing may do that on its own when Settings opens or a setting changes. A later read that
+    /// "Check the system keychain" or a successful move does: reading it can ask the user to
+    /// unlock it, and nothing may do that on its own when Settings opens or a setting changes.
+    /// A keychain result is kept across page re-entry and reloads until a move or a storage
+    /// change makes it stale. The temporary profile never reaches the keychain. A read that
     /// finishes after a newer one was started is dropped.
     fn load_secrets_where(&mut self, check_keychain: bool, cx: &mut Context<Self>) {
+        let check_keychain = check_keychain && !crate::app::is_temporary(cx);
+        if !check_keychain
+            && secrets_where::keychain_result_stands(
+                self.secrets_where
+                    .as_ref()
+                    .is_some_and(|w| w.locations.is_ok()),
+                self.secrets_where
+                    .as_ref()
+                    .is_some_and(|w| w.keychain_checked),
+                self.keychain_check_stale,
+            )
+        {
+            return;
+        }
         self.secrets_gen += 1;
         let generation = self.secrets_gen;
+        if check_keychain {
+            self.keychain_checking = true;
+        }
         with_store(
             cx,
             move |svc| {
@@ -1493,14 +1589,27 @@ impl SettingsDialog {
                 }
             },
             move |this, r, cx| {
+                if check_keychain {
+                    this.keychain_checking = false;
+                }
                 if let Some(w) = r
                     && generation == this.secrets_gen
                 {
+                    if check_keychain {
+                        this.keychain_check_stale = false;
+                    }
                     this.secrets_where = Some(w);
-                    cx.notify();
                 }
+                cx.notify();
             },
         );
+    }
+
+    /// The keychain result (if any) no longer describes the storage: forget it and look again at
+    /// the vault only.
+    fn secrets_changed(&mut self, cx: &mut Context<Self>) {
+        self.keychain_check_stale = true;
+        self.load_secrets_where(false, cx);
     }
 
     /// Move the saved passwords that are not in `target` into it. `target` is the storage the
@@ -1512,6 +1621,17 @@ impl SettingsDialog {
         target: nekoterm_store::secrets::BackendKind,
         cx: &mut Context<Self>,
     ) {
+        if crate::app::is_temporary(cx) {
+            return;
+        }
+        if self.writes.is_busy() || self.pending.contains_key("secret_backend") {
+            self.toast(
+                ToastLevel::Info,
+                "Wait for the storage change to finish, then move the saved passwords.",
+                cx,
+            );
+            return;
+        }
         if !self.move_op.begin() {
             return;
         }
@@ -1551,8 +1671,15 @@ impl SettingsDialog {
                                 report.differ
                             ));
                         }
+                        if report.unproven > 0 {
+                            text.push_str(&format!(
+                                " {} could not be shown to belong to this profile and were left where they are.",
+                                report.unproven
+                            ));
+                        }
+                        let warn = report.differ > 0 || report.unproven > 0;
                         this.toast(
-                            if report.differ > 0 {
+                            if warn {
                                 ToastLevel::Warning
                             } else {
                                 ToastLevel::Info
@@ -1560,16 +1687,24 @@ impl SettingsDialog {
                             text,
                             cx,
                         );
+                        // The move read the keychain (and it was unlocked for it): look again.
+                        this.keychain_check_stale = true;
+                        this.load_secrets_where(true, cx);
                     }
-                    Some(Err(msg)) => this.toast(
-                        ToastLevel::Error,
-                        format!("Could not move the saved passwords: {msg}"),
-                        cx,
-                    ),
-                    None => {}
+                    Some(Err(msg)) => {
+                        // A failed move says nothing new about the keychain: it is not read again
+                        // (that could ask for an unlock a second time). What was seen is just no
+                        // longer trusted.
+                        this.secrets_changed(cx);
+                        this.toast(
+                            ToastLevel::Error,
+                            format!("Could not move the saved passwords: {msg}"),
+                            cx,
+                        );
+                    }
+                    // Cancelled: nothing ran to completion; no second keychain read.
+                    None => this.secrets_changed(cx),
                 }
-                // A move touched the keychain; look at both places again.
-                this.load_secrets_where(true, cx);
             },
         );
     }
@@ -1632,15 +1767,32 @@ impl SettingsDialog {
             self.resync_deferred = true;
             return;
         }
-        let fresh = (*crate::app::settings(cx)).clone();
-        self.apply_resync(&fresh, cx);
+        self.resync_from_store(cx);
+    }
+
+    /// Read the stored settings now and take them over. The app-wide copy is not used: it can
+    /// predate this dialog's own write, and applying it would put the old value back. If a write
+    /// starts while the read runs, its completion looks again.
+    fn resync_from_store(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().settings().ok(),
+            |this, r, cx| {
+                if this.writes.is_busy() {
+                    this.resync_deferred = true;
+                    return;
+                }
+                if let Some(Some(fresh)) = r {
+                    this.apply_resync(&fresh, cx);
+                }
+            },
+        );
     }
 
     /// Lay the edits that are still queued over `fresh`, make that the dialog's copy and move the
     /// widgets whose value changed (see [`resync::resync`]).
     fn apply_resync(&mut self, fresh: &AppSettings, cx: &mut Context<Self>) {
-        let mut pending: Vec<Write> = self.pending.values().cloned().collect();
-        pending.extend(self.recent.live(std::time::Instant::now()));
+        let pending: Vec<Write> = self.pending.values().cloned().collect();
         let r = resync::resync(&self.s, fresh, &pending);
         if r.changed.is_empty() && r.settings == self.s {
             return;
@@ -1660,15 +1812,17 @@ impl SettingsDialog {
                 self.key_msg = None;
             }
         }
-        let keys: Vec<&str> = r
+        let changed: Vec<&'static str> = r
             .changed
             .iter()
             .copied()
             .filter(|k| *k != "keybindings")
             .collect();
-        self.sync_widgets(&keys, cx);
+        let (now, held) = resync::split_held(&changed, self.focused_key);
+        self.held_changed.extend(held);
+        self.sync_widgets(&now, cx);
         if storage_changed {
-            self.load_secrets_where(false, cx);
+            self.secrets_changed(cx);
         }
     }
 
@@ -1902,7 +2056,6 @@ impl SettingsDialog {
     ) {
         let w: Write = Arc::new(f);
         w(&mut self.s);
-        self.recent.note(key, w.clone(), std::time::Instant::now());
         self.pending.insert(key, w);
         self.flush_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1975,14 +2128,13 @@ impl SettingsDialog {
                     self.env_settle_after_write(&saved, cx);
                 }
                 if std::mem::take(&mut self.secrets_stale) {
-                    self.load_secrets_where(false, cx);
+                    self.secrets_changed(cx);
                 }
                 // What other windows or a sync pull changed while this write ran.
                 if std::mem::take(&mut self.resync_deferred) {
                     // Something else changed while this ran: the newest stored settings are the
                     // answer, not this write's own snapshot.
-                    let fresh = (*crate::app::settings(cx)).clone();
-                    self.apply_resync(&fresh, cx);
+                    self.resync_from_store(cx);
                 } else {
                     self.apply_resync(&saved, cx);
                 }
@@ -5412,17 +5564,22 @@ impl SettingsDialog {
                     secrets_where::describe_locations(l, chosen, checked),
                     if away { p.warn } else { p.text_dim },
                 ));
-                if !checked {
+                let temporary = crate::app::is_temporary(cx);
+                if !checked && !temporary {
                     col = col.child(div().child(button(
                         "check-keychain",
                         "Check the system keychain",
                         ButtonKind::Secondary,
-                        !self.move_op.is_running(),
+                        !self.move_op.is_running() && !self.keychain_checking,
                         p,
-                        cx.listener(|this, _e, _w, cx| this.load_secrets_where(true, cx)),
+                        cx.listener(|this, _e, _w, cx| {
+                            if !this.keychain_checking {
+                                this.load_secrets_where(true, cx);
+                            }
+                        }),
                     )));
                 }
-                if let Some((target, n)) = offer {
+                if let Some((target, n)) = offer.filter(|_| !temporary) {
                     let busy = self.move_op.is_running();
                     col = col.child(div().child(button(
                         "move-secrets",
