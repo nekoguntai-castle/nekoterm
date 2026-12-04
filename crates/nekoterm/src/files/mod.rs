@@ -7266,6 +7266,7 @@ mod focus_tests {
                         running: 0,
                         queued: crate::drop_escape::MAX_PENDING_DROP_UPLOADS,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
