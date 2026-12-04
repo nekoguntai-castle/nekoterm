@@ -13,6 +13,7 @@ use crate::connect::{
     PlanDefaults, SavedSecrets, TestReport, describe_failure, load_saved_secrets,
     plan_from_bookmark, start_test,
 };
+use crate::edit_merge::{Pick, merge_bookmark};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -297,10 +298,24 @@ type TestPrep = (
     Option<(Store, LockToken)>,
 );
 
+#[derive(Debug)]
 struct SaveErr {
     saved: Option<Bookmark>,
     message: String,
     unlock: bool,
+    /// Fields changed both in this editor and in the stored bookmark since it opened (labels).
+    /// Non-empty: nothing was saved, the user is asked which to keep.
+    conflicts: Vec<String>,
+}
+
+/// What a save needs to lay the user's edits over the bookmark as stored now (see
+/// `crate::edit_merge`): the bookmark as it was when the editor opened, what the untouched form
+/// would have saved, and how to settle a field changed on both sides.
+#[derive(Clone)]
+struct Stale {
+    opened: Bookmark,
+    seen: Bookmark,
+    pick: Pick,
 }
 
 /// Typed secrets, zeroised on drop.
@@ -358,11 +373,13 @@ fn profile_id_on_save(
 /// The blocking part of a bookmark save: the database write, then the saved-password updates
 /// through `secret`. Runs on the background executor. When the secret store does not answer
 /// (a hung system keychain), the bookmark stays saved and the error says the passwords were not.
+#[allow(clippy::too_many_arguments)]
 fn save_blocking(
     svc: Option<crate::app::Services>,
     mut bookmark: Bookmark,
     existing: bool,
     opened_profile: Option<String>,
+    stale: Option<Stale>,
     typed: TypedSecrets,
     (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
     secret: SecretFor<'_>,
@@ -371,13 +388,41 @@ fn save_blocking(
         saved: None,
         message: "The data store is not open.".into(),
         unlock: false,
+        conflicts: Vec::new(),
     })?;
     let st = svc.store();
     let plain = |e: nekoterm_store::Error| SaveErr {
         saved: None,
         message: describe_store_error(&e),
         unlock: false,
+        conflicts: Vec::new(),
     };
+    if let (true, Some(stale)) = (existing, stale) {
+        // Lay the user's edits over the bookmark as it is stored now: a field they did not touch
+        // keeps its stored value (a folder it was moved to, a sort order, a title sync changed),
+        // one they changed is theirs, and one changed on both sides is a question. A bookmark
+        // that cannot be read now goes on to the update below, which reports it.
+        if let Ok(stored) = st.get_bookmark(&bookmark.id) {
+            let m = merge_bookmark(&stale.opened, &stale.seen, &bookmark, &stored, stale.pick)
+                .map_err(|e| SaveErr {
+                    saved: None,
+                    message: format!(
+                        "The bookmark could not be merged with its stored version: {e}"
+                    ),
+                    unlock: false,
+                    conflicts: Vec::new(),
+                })?;
+            if stale.pick == Pick::Ask && !m.conflicts.is_empty() {
+                return Err(SaveErr {
+                    saved: None,
+                    message: String::new(),
+                    unlock: false,
+                    conflicts: m.conflicts,
+                });
+            }
+            bookmark = m.value;
+        }
+    }
     bookmark.profile_id = profile_id_on_save(
         st,
         &bookmark.id,
@@ -425,6 +470,7 @@ fn save_blocking(
             .any(|(k, v)| v.is_some() && *k == SecretKey::password(&saved.id));
     let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
         saved: Some(saved.clone()),
+        conflicts: Vec::new(),
         message: if keychain_wait_ended(&e) {
             // One coherent message for a cancelled wait (the describe text for it says "nothing
             // was changed", which is not true of a save that wrote the bookmark).
@@ -1412,14 +1458,23 @@ impl BookmarkEditor {
             cx.notify();
             return;
         }
-        self.save(connect, window, cx);
+        self.save(connect, Pick::Ask, window, cx);
     }
 
-    fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, connect: bool, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
         let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
         let opened_profile = self.initial.profile_id.clone();
+        let stale = self.base.as_ref().map(|opened| {
+            let mut seen = opened.clone();
+            self.initial.apply_to(&mut seen);
+            Stale {
+                opened: opened.clone(),
+                seen,
+                pick,
+            }
+        });
         let typed = self.typed_secrets(cx);
         let (rm_pw, rm_pp, rm_proxy) = (
             self.remove_password,
@@ -1440,6 +1495,7 @@ impl BookmarkEditor {
                     bookmark,
                     existing,
                     opened_profile,
+                    stale,
                     typed,
                     (rm_pw, rm_pp, rm_proxy),
                     &|svc| svc.secret_store(),
@@ -1489,6 +1545,11 @@ impl BookmarkEditor {
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
+                        if !e.conflicts.is_empty() {
+                            this.ask_stale(e.conflicts, connect, cx);
+                            cx.notify();
+                            return;
+                        }
                         if let Some(saved) = e.saved {
                             // The bookmark exists now: a retry updates it instead of creating a second one,
                             // and `initial` reflects what is actually persisted.
@@ -1514,6 +1575,59 @@ impl BookmarkEditor {
                 cx.notify();
             },
         );
+    }
+
+    /// The bookmark changed elsewhere while this editor was open, in fields this editor also
+    /// changed. Nothing was saved. Ask which version of those fields to keep; every other field
+    /// is merged either way (the ones changed only elsewhere are kept as they are now).
+    fn ask_stale(&mut self, fields: Vec<String>, connect: bool, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        let alt_me = me.clone();
+        let list = fields
+            .iter()
+            .map(|f| crate::ui::display::display_text(f, 60))
+            .collect::<Vec<_>>()
+            .join(", ");
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Changed elsewhere".into(),
+            message: format!(
+                "This bookmark was changed somewhere else while you were editing it: {list}. \
+                 Keep your values for these, or take the ones stored now? Everything else you \
+                 did not change stays as it is stored."
+            ),
+            confirm_label: "Keep mine".into(),
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: Some(app::ConfirmAlt {
+                label: "Use the stored ones".into(),
+                then: Rc::new(move |window, cx| {
+                    alt_me.update(cx, |ed, cx| {
+                        ed.try_save_picked(connect, Pick::Stored, window, cx)
+                    });
+                }),
+            }),
+            details: Vec::new(),
+            then: Rc::new(move |window, cx| {
+                me.update(cx, |ed, cx| {
+                    ed.try_save_picked(connect, Pick::Mine, window, cx)
+                });
+            }),
+        })));
+    }
+
+    fn try_save_picked(
+        &mut self,
+        connect: bool,
+        pick: Pick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.loading {
+            return;
+        }
+        self.save(connect, pick, window, cx);
     }
 
     fn unlock(&mut self, cx: &mut Context<Self>) {
@@ -3445,6 +3559,7 @@ mod tests {
             b,
             false,
             None,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainNotAnswering),
@@ -3473,6 +3588,7 @@ mod tests {
             b,
             false,
             None,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainCancelled),
@@ -3492,6 +3608,111 @@ mod tests {
         assert!(e.saved.is_some());
     }
 
+    fn stale_setup() -> (crate::app::Services, nekoterm_store::Bookmark, String) {
+        let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
+        let st = svc.store();
+        let opened = st
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        let g = st.create_group("prod", None).unwrap();
+        (svc.clone(), opened, g.id)
+    }
+
+    fn stale_for(opened: &Bookmark, pick: Pick) -> Stale {
+        // The editor's form is untouched except for what the test changes in `mine`.
+        Stale {
+            opened: opened.clone(),
+            seen: opened.clone(),
+            pick,
+        }
+    }
+
+    fn save_edit(
+        svc: &crate::app::Services,
+        mine: Bookmark,
+        stale: Option<Stale>,
+    ) -> Result<(Bookmark, usize, bool), SaveErr> {
+        save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            stale,
+            TypedSecrets::default(),
+            (false, false, false),
+            &|svc| svc.secret_store(),
+        )
+    }
+
+    #[test]
+    fn save_does_not_move_a_bookmark_back_from_the_folder_it_was_moved_to() {
+        let (svc, opened, group) = stale_setup();
+        let st = svc.store();
+        // The editor opened; the bookmark is then moved to a folder.
+        let mut moved = opened.clone();
+        moved.group_id = Some(group.clone());
+        st.update_bookmark(&moved).unwrap();
+        // The user edits the title and saves what the editor holds (the old folder).
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let (saved, _, _) = save_edit(&svc, mine, Some(stale_for(&opened, Pick::Ask))).unwrap();
+        assert_eq!(saved.title, "web (edited)");
+        assert_eq!(saved.group_id.as_deref(), Some(group.as_str()));
+        assert_eq!(
+            st.get_bookmark(&opened.id).unwrap().group_id.as_deref(),
+            Some(group.as_str())
+        );
+    }
+
+    #[test]
+    fn save_without_the_merge_moves_it_back() {
+        // What the editor did before: the open-time snapshot is written whole.
+        let (svc, opened, group) = stale_setup();
+        let st = svc.store();
+        let mut moved = opened.clone();
+        moved.group_id = Some(group);
+        st.update_bookmark(&moved).unwrap();
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let (saved, _, _) = save_edit(&svc, mine, None).unwrap();
+        assert_eq!(saved.group_id, None, "the old path undoes the move");
+    }
+
+    #[test]
+    fn save_asks_about_a_field_changed_both_here_and_elsewhere_and_writes_nothing() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut theirs = opened.clone();
+        theirs.title = "renamed elsewhere".into();
+        st.update_bookmark(&theirs).unwrap();
+        let mut mine = opened.clone();
+        mine.title = "renamed here".into();
+        let Err(e) = save_edit(&svc, mine.clone(), Some(stale_for(&opened, Pick::Ask))) else {
+            panic!("a conflict must ask");
+        };
+        assert_eq!(e.conflicts, vec!["Name".to_string()]);
+        assert_eq!(
+            st.get_bookmark(&opened.id).unwrap().title,
+            "renamed elsewhere"
+        );
+        // The user's choice settles it.
+        let (kept, _, _) =
+            save_edit(&svc, mine.clone(), Some(stale_for(&opened, Pick::Mine))).unwrap();
+        assert_eq!(kept.title, "renamed here");
+        st.update_bookmark(&{
+            let mut b = st.get_bookmark(&opened.id).unwrap();
+            b.title = "third".into();
+            b
+        })
+        .unwrap();
+        let (taken, _, _) = save_edit(&svc, mine, Some(stale_for(&opened, Pick::Stored))).unwrap();
+        assert_eq!(taken.title, "third");
+    }
+
     #[test]
     fn a_keychain_still_waiting_for_its_dialog_says_so_not_cancelled() {
         let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
@@ -3504,6 +3725,7 @@ mod tests {
             Some(svc.clone()),
             b,
             false,
+            None,
             None,
             typed,
             (false, false, false),

@@ -890,6 +890,9 @@ pub struct SshView {
     /// The file browser and the exact destination it was created for; stays through reconnects to
     /// the same destination and is dropped if the pane retargets to a different destination.
     files: Option<(Destination, Entity<crate::files::FilesView>)>,
+    /// The road the browser's current session took; a reconnect over another road does not
+    /// carry the browser (and its queue) over. See `route_identity`.
+    files_route: Option<crate::route_identity::RouteIdentity>,
     /// The window hosting this pane, as told by the root (see `set_host_window`).
     host_window: Option<gpui::WindowId>,
     /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
@@ -1461,6 +1464,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            files_route: None,
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1552,6 +1556,7 @@ impl SshView {
             quick_secret: None,
             files_mode,
             files: None,
+            files_route: None,
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1634,6 +1639,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            files_route: None,
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1764,6 +1770,7 @@ impl SshView {
             quick_secret: None,
             files_mode: true,
             files: Some((dest, files_view)),
+            files_route: None,
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1892,6 +1899,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            files_route: None,
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -4048,6 +4056,38 @@ impl SshView {
             self.files = None;
             self._files_sub = None;
         }
+        // The same target over another road (a different jump chain, proxy or host key) is not
+        // the machine the browser was attached to: its queued uploads and deletes must not run
+        // on it. The browser and its queue are dropped (the browser's close cancels the transfers
+        // and records them as cancelled in the ledger, where they stay for a deliberate resume),
+        // and the user is told why.
+        let route = crate::route_identity::RouteIdentity::of_options(
+            &self.start.opts,
+            conn.host_key_fingerprint(),
+        );
+        if let Some((_, f)) = &self.files {
+            let change = match &self.files_route {
+                Some(old) => crate::route_identity::route_change(old, &route),
+                None => crate::route_identity::RouteChange {
+                    jumps: true,
+                    proxy: true,
+                    host_key: true,
+                },
+            };
+            if change.any() {
+                let had_work =
+                    f.read(cx).has_unfinished_work() || !self.pending_drop_uploads.is_empty();
+                self.files = None;
+                self._files_sub = None;
+                self.pending_drop_uploads.clear();
+                if had_work {
+                    cx.emit(SshEvent::Notice(
+                        crate::route_identity::route_changed_notice(change),
+                    ));
+                }
+            }
+        }
+        self.files_route = Some(route);
         if self.files.is_none() {
             let host = self.start.opts.target.host.clone();
             let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());
