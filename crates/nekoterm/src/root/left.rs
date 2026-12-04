@@ -360,7 +360,7 @@ impl Root {
     pub(super) fn sync_quick_drawer_bookmark(&self, cx: &mut Context<Self>) {
         let (id, title) = match self.ws.active_pane() {
             Some((_, ps)) => {
-                let id = ps.bookmark_id.clone();
+                let id = ps.live_bookmark_id(cx).map(str::to_string);
                 let title = id
                     .as_ref()
                     .map(|_| crate::ui::display::title_text(&ps.open_label, "this host"));
