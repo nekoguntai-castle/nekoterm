@@ -100,11 +100,11 @@ impl TransfersPanel {
                         div()
                             .text_size(px(12.0))
                             .text_color(hsla(p.text))
-                            .child("Transfers"),
+                            .child("History"),
                     )
                     .child(small_btn(
                         ("tp-window", 0),
-                        "Open in window",
+                        "Open history window",
                         false,
                         p,
                         cx.listener(move |_this, _e, window, cx| {
