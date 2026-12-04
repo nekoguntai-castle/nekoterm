@@ -306,6 +306,8 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 
 If a newer version is known, a small arrow icon appears in the tab bar next to the gear (tooltip "NekoTerm X is available"); click it for the details and Install. Settings, Updates and sync shows the same icon, when the last check ran, and a **Check now** button. The update channel decides how often NekoTerm checks: about every 4 hours on the release-candidate channel (the default in a release-candidate build), once a day on Stable.
 
+Settings, Updates and sync also says when automatic checks are off and why (the setting, `NEKOTERM_DATA_DIR`, a temporary session). If you chose **Skip this version**, a **Skipped version** row shows which one, with **Reset** to be told about it again.
+
 ## After an update
 
 The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+W). A fresh install shows nothing.

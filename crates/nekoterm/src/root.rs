@@ -1211,7 +1211,6 @@ pub struct Root {
     sync_check_task: Option<Task<()>>,
     /// The one-time shell integration hint's checks (`shell_hint`); ends once it is shown.
     shell_hint_task: Option<Task<()>>,
-    sync_noticed: Option<(u64, [u8; 32])>,
     sync_check_gen: u64,
     /// Shared update controller (`AppRuntime`).
     update: Entity<crate::update::UpdateController>,
@@ -1773,7 +1772,6 @@ impl Root {
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
             shell_hint_task: None,
-            sync_noticed: None,
             sync_check_gen: 0,
             closing_window: false,
             _subs: Vec::new(),
@@ -3202,12 +3200,19 @@ impl Root {
         if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
             self.resize_all(window, cx);
         }
+        if crate::lasting_status::backend_change_clears(
+            (old.secret_backend, old.secret_backend_resolved),
+            (settings.secret_backend, settings.secret_backend_resolved),
+        ) {
+            // A real change of the secret backend: what was said about the old one no longer holds.
+            crate::lasting_status::keychain_ok();
+        }
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
             != crate::sync_ui::sync_auto_check_of(&settings);
         if path_changed {
-            self.sync_noticed = None;
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
         }
         if path_changed
             || auto_changed
@@ -3520,10 +3525,25 @@ impl Root {
         Rect::new(t.x, t.y, t.w, t.h)
     }
 
+    /// The logging (or casting) mark of one pane: `REC` while it records, a failure, or "log off"
+    /// for a pane the user stopped logging that the settings would otherwise log
+    /// (`streams::logging::tab_badge`).
+    fn pane_log_badge(&self, id: PaneId, cx: &gpui::App) -> Option<&'static str> {
+        let ps = self.ws.pane(id)?;
+        let v = ps.view.terminal(cx)?;
+        let vr = v.read(cx);
+        crate::streams::logging::tab_badge(
+            &vr.log_status(),
+            vr.is_casting(),
+            ps.log.excluded(&self.settings.session_log),
+        )
+    }
+
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let model = self.status_bar_model(cx)?;
         let root_transfers = cx.weak_entity();
         let root_sync = cx.weak_entity();
+        let root_log = cx.weak_entity();
         Some(crate::status_bar::render_status_bar(
             &model,
             &self.palette,
@@ -3535,6 +3555,11 @@ impl Root {
             Some(move |window: &mut Window, cx: &mut gpui::App| {
                 let _ = root_sync.update(cx, |this, cx| {
                     this.open_dialog(DialogKind::Sync, window, cx);
+                });
+            }),
+            Some(move |_window: &mut Window, cx: &mut gpui::App| {
+                let _ = root_log.update(cx, |this, cx| {
+                    this.toggle_logging(cx);
                 });
             }),
         ))
@@ -3589,6 +3614,14 @@ impl Root {
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
+        let logging_stopped = self.ws.active_pane().is_some_and(|(_, ps)| {
+            ps.view.terminal(cx).is_some() && ps.log.excluded(&self.settings.session_log)
+        });
+        let casting = self
+            .ws
+            .active_pane()
+            .and_then(|(_, ps)| ps.view.terminal(cx))
+            .is_some_and(|v| v.read(cx).is_casting());
         let sync_indicator = if self.is_temporary_session(cx) {
             None
         } else {
@@ -3598,7 +3631,10 @@ impl Root {
                 .try_global::<crate::sync_auto::SyncAutoGlobal>()
                 .map(|g| g.state.clone())
                 .unwrap_or_default();
-            crate::sync_auto::status_badge(&auto_state, auto_on, has_path)
+            let waiting = cx
+                .try_global::<crate::sync_auto::SyncAutoGlobal>()
+                .and_then(|g| g.waiting.badge());
+            crate::sync_auto::status_badge(&auto_state, auto_on, has_path).or(waiting)
         };
         Some(crate::status_bar::StatusBarModel::build(
             crate::status_bar::StatusBarInput {
@@ -3607,6 +3643,8 @@ impl Root {
                 grid,
                 scrollback,
                 logging,
+                logging_stopped,
+                casting,
                 broadcast: self.effective_broadcast(cx).scope(),
                 active_transfers,
                 sync_indicator,
@@ -7178,6 +7216,15 @@ impl Root {
     fn schedule_sync_check(&mut self, cx: &mut Context<Self>) {
         self.sync_check_gen = self.sync_check_gen.wrapping_add(1);
         self.sync_check_task = None;
+        if matches!(self.phase, Phase::Ready)
+            && !self.is_temporary_session(cx)
+            && (!crate::sync_ui::sync_auto_check_of(&self.settings)
+                || crate::sync_ui::sync_auto_sync_of(&self.settings)
+                || crate::sync_ui::sync_path_of(&self.settings).is_empty())
+        {
+            // No check will run: a status left from an earlier one would never be corrected.
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
+        }
         if !matches!(self.phase, Phase::Ready)
             || self.is_temporary_session(cx)
             || !crate::sync_ui::sync_auto_check_of(&self.settings)
@@ -7213,19 +7260,26 @@ impl Root {
                         if root.sync_check_gen != check_gen {
                             return false;
                         }
-                        if let Ok(Some(notice)) = res {
-                            let stamp = (notice.revision, notice.sha256);
-                            if root.sync_noticed != Some(stamp) {
-                                root.sync_noticed = Some(stamp);
-                                root.toast(
-                                    ToastLevel::Info,
-                                    format!(
-                                        "Sync updates available (revision {}). Open Sync to review.",
-                                        notice.revision
-                                    ),
-                                    cx,
-                                );
+                        match res {
+                            Ok(Some(notice)) => {
+                                // Kept for every window until applied or dismissed; the toast is
+                                // only for a file nobody was told about yet.
+                                let stamp = (notice.revision, notice.sha256);
+                                if crate::sync_auto::update_waiting(cx, |w| w.note(stamp)) {
+                                    root.toast(
+                                        ToastLevel::Info,
+                                        format!(
+                                            "Sync updates available (revision {}). Open Sync to review.",
+                                            notice.revision
+                                        ),
+                                        cx,
+                                    );
+                                }
                             }
+                            // Nothing newer than what this computer applied.
+                            Ok(None) => crate::sync_auto::update_waiting(cx, |w| w.clear()),
+                            // The file could not be read now: what was known stays.
+                            Err(_) => {}
                         }
                         true
                     })
@@ -13731,32 +13785,14 @@ impl Root {
                         }),
                     modified: false,
                     // The active pane's badge, else any pane's: a tab with a pane being logged or cast shows it.
-                    kind_icon: self
-                        .ws
-                        .pane(t.active)
-                        .and_then(|p| p.view.terminal(cx))
-                        .and_then(|v| {
-                            let vr = v.read(cx);
-                            vr.log_status()
-                                .badge()
-                                .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
+                    kind_icon: self.pane_log_badge(t.active, cx).or_else(|| {
+                        t.find_pane(|id| {
+                            if id == t.active {
+                                return None;
+                            }
+                            self.pane_log_badge(id, cx)
                         })
-                        .or_else(|| {
-                            t.find_pane(|id| {
-                                if id == t.active {
-                                    return None;
-                                }
-                                self.ws
-                                    .pane(id)
-                                    .and_then(|p| p.view.terminal(cx))
-                                    .and_then(|v| {
-                                        let vr = v.read(cx);
-                                        vr.log_status()
-                                            .badge()
-                                            .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
-                                    })
-                            })
-                        }),
+                    }),
                     zoomed: t.zoom_indicator().is_some(),
                     activity: {
                         let mut max = crate::tab_activity::Activity::None;
@@ -17509,6 +17545,7 @@ mod gpui_tests {
                         running: 0,
                         queued: 1,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
@@ -17561,6 +17598,7 @@ mod gpui_tests {
                         running: 0,
                         queued: 1,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
@@ -17796,6 +17834,143 @@ mod gpui_tests {
         assert!(qc_save.contains(&point(px(887.0), px(52.0))));
         assert!(qc_save.contains(&point(px(925.0), px(51.0))));
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+
+    /// The owner's report: on the right side, an icon dragged onto the lower half of the view
+    /// there replaced it instead of stacking below it. Dragged with the mouse, as on screen.
+    #[gpui::test]
+    fn an_icon_dropped_on_the_lower_half_of_a_right_view_stacks_below_it(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        let drag =
+            |icon: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+                let from = cx.debug_bounds(icon).expect("icon drawn").center();
+                cx.simulate_mouse_down(from, MouseButton::Left, none());
+                cx.simulate_mouse_move(
+                    point(from.x + px(20.0), from.y),
+                    Some(MouseButton::Left),
+                    none(),
+                );
+                refresh(cx);
+                let mid = point((from.x + to.x) / 2.0, to.y);
+                cx.simulate_mouse_move(mid, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_up(to, MouseButton::Left, none());
+                refresh(cx);
+            };
+        for (alone, dragged, from_left) in [
+            (View::LocalFiles, View::Files, false),
+            (View::LocalFiles, View::Files, true),
+            (View::Files, View::LocalFiles, false),
+            (View::Bookmarks, View::Transfers, false),
+            (View::Bookmarks, View::QuickCommands, true),
+        ] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let (vw, top, h) = cx.update(|window, app| {
+                let r = root.read(app);
+                let b = r.body_rect(window);
+                (f32::from(window.viewport_size().width), b.y, b.h)
+            });
+            let (_, rw) = cx.update(|window, app| root.read(app).drawn_side_widths(window));
+            assert!(rw > 150.0, "right side drawn ({rw})");
+            // The middle of the right side's lower half, clear of the 56 px edge strip.
+            let x = vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0;
+            let y = top + h * 0.75;
+            let icon: &'static str = Box::leak(format!("rail-{}", dragged.key()).into_boxed_str());
+            drag(icon, point(px(x), px(y)), cx);
+            let browsers = alone == View::LocalFiles || alone == View::Files;
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped below {alone:?} on the right (from the left: {from_left})"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::Stacked);
+                }
+            });
+            // Both browsers drawn, one above the other (not one at a time behind a switch).
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert!(
+                    cx.debug_bounds("files-short-switch").is_none(),
+                    "one at a time"
+                );
+                assert!(local.size.height > px(100.0) && remote.size.height > px(100.0));
+                assert_eq!(local.origin.x, remote.origin.x, "stacked");
+                assert!(local.origin.y != remote.origin.y, "stacked");
+            }
+            // The owner's steps: the same view let go on the right edge strip (which overlaps
+            // the side) is added alongside instead of replacing.
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let ins = cx.update(|_, app| root.read(app).rail_insets());
+            let strip_x = vw - ins.right - left_panel_strip() / 2.0;
+            drag(icon, point(px(strip_x), px(y)), cx);
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped on the right edge strip next to {alone:?}"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::SideBySide);
+                    assert!(r.right_width >= crate::left_panel::side_by_side_width());
+                }
+            });
+            // Side by side: the dropped one to the right of the other, both drawn.
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert_eq!(local.origin.y, remote.origin.y, "side by side");
+                let (outer, inner) = if dragged == View::Files {
+                    (remote, local)
+                } else {
+                    (local, remote)
+                };
+                assert!(outer.origin.x > inner.origin.x, "the dropped one outermost");
+            }
+        }
+    }
+
+    fn left_panel_strip() -> f32 {
+        crate::left_panel::EDGE_STRIP
     }
 
     #[gpui::test]

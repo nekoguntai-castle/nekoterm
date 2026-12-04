@@ -19,6 +19,7 @@ use nekoterm_store::{TransferDirection, TransferLedgerEntry, TransferProtocol, T
 
 use crate::app::AppRequest;
 use crate::files::board::RowState;
+use crate::files::board::SkipKind;
 use crate::files::model::{format_eta, format_rate, format_size};
 use crate::files::{FilesView, LiveSftpSnapshot};
 use crate::inband_ui::LiveInbandSnapshot;
@@ -32,6 +33,8 @@ use crate::ui::tooltip::chrome_tooltip;
 use crate::ui::widgets::{ButtonKind, button};
 use crate::view::TerminalView;
 
+/// What a ledger row says about a file that was kept because nobody could be asked.
+pub const NO_ANSWER_TEXT: &str = "Nobody answered; the file that was there was kept";
 const REMOVE_LABEL: &str = "\u{00d7}";
 const DIALOG_W: f32 = 600.0;
 const ROW_H: f32 = 58.0;
@@ -74,7 +77,9 @@ impl TransferFilter {
                 matches!(status, TransferStatus::Active | TransferStatus::Paused)
             }
             TransferFilter::Interrupted => status == TransferStatus::Interrupted,
-            TransferFilter::Completed => status == TransferStatus::Completed,
+            TransferFilter::Completed => {
+                matches!(status, TransferStatus::Completed | TransferStatus::Skipped)
+            }
             TransferFilter::Failed => {
                 matches!(status, TransferStatus::Failed | TransferStatus::Cancelled)
             }
@@ -90,6 +95,10 @@ pub enum LiveSource {
         id: SftpTransferId,
         row_state: RowState,
         online: bool,
+        /// A single file that finished without being copied.
+        skipped: Option<SkipKind>,
+        /// "Resumed from ..." when it continued a partial file.
+        resume_text: Option<String>,
     },
     Inband {
         term: WeakEntity<TerminalView>,
@@ -233,7 +242,8 @@ pub fn row_from_sftp(
 ) -> UnifiedTransferRow {
     let status = match snap.state {
         RowState::Queued | RowState::Running | RowState::Retrying => TransferStatus::Active,
-        RowState::Paused => TransferStatus::Paused,
+        RowState::Paused | RowState::WaitingForAnswer => TransferStatus::Paused,
+        RowState::Completed if snap.skipped.is_some() => TransferStatus::Skipped,
         RowState::Completed => TransferStatus::Completed,
         RowState::Failed => TransferStatus::Failed,
         RowState::Cancelled => TransferStatus::Cancelled,
@@ -254,11 +264,11 @@ pub fn row_from_sftp(
         rate_bps: snap.rate,
         eta: snap.eta,
         status,
-        error_text: snap
-            .error
-            .as_deref()
-            .map(|e| display_text(e, 160))
-            .unwrap_or_default(),
+        error_text: match (&snap.error, snap.skipped) {
+            (Some(e), _) => display_text(e, 160),
+            (None, Some(SkipKind::NoAnswer)) => NO_ANSWER_TEXT.to_string(),
+            _ => String::new(),
+        },
         partial_name: String::new(),
         local_dev: None,
         local_ino: None,
@@ -270,6 +280,8 @@ pub fn row_from_sftp(
             id: snap.transfer_id,
             row_state: snap.state.clone(),
             online: snap.online,
+            skipped: snap.skipped,
+            resume_text: snap.resume_text.clone(),
         }),
     }
 }
@@ -313,7 +325,10 @@ fn status_sort_rank(status: TransferStatus) -> u8 {
     match status {
         TransferStatus::Active | TransferStatus::Paused => 0,
         TransferStatus::Interrupted => 1,
-        TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled => 2,
+        TransferStatus::Completed
+        | TransferStatus::Skipped
+        | TransferStatus::Failed
+        | TransferStatus::Cancelled => 2,
     }
 }
 
@@ -372,7 +387,10 @@ pub fn summarize_rows(rows: &[UnifiedTransferRow]) -> TransferSummary {
         match r.status {
             TransferStatus::Active | TransferStatus::Paused => out.active += 1,
             TransferStatus::Interrupted => out.interrupted += 1,
-            TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled => {
+            TransferStatus::Completed
+            | TransferStatus::Skipped
+            | TransferStatus::Failed
+            | TransferStatus::Cancelled => {
                 out.history += 1;
             }
         }
@@ -396,15 +414,25 @@ pub fn detail_line(row: &UnifiedTransferRow) -> String {
     let mut parts: Vec<String> = Vec::new();
     match &row.live {
         Some(LiveSource::Sftp {
-            row_state, online, ..
+            row_state,
+            online,
+            skipped,
+            resume_text,
+            ..
         }) => {
             let st = match row_state {
                 RowState::Queued | RowState::Running | RowState::Retrying if !*online => {
                     "Waiting for connection"
                 }
+                RowState::Completed if skipped.is_some() => {
+                    skipped.map_or("Skipped", SkipKind::word)
+                }
                 _ => row_state.word(),
             };
             parts.push(st.to_string());
+            if let Some(t) = resume_text {
+                parts.push(t.clone());
+            }
         }
         Some(LiveSource::Inband { cancelling, .. }) => {
             parts.push(if *cancelling {
@@ -449,7 +477,7 @@ pub fn has_clearable(rows: &[UnifiedTransferRow]) -> bool {
     rows.iter().any(|r| {
         matches!(
             r.status,
-            TransferStatus::Completed | TransferStatus::Cancelled
+            TransferStatus::Completed | TransferStatus::Skipped | TransferStatus::Cancelled
         )
     })
 }
@@ -680,6 +708,17 @@ pub fn panel_detail_line(row: &UnifiedTransferRow) -> String {
             parts.push("Cancelling...".to_string());
         }
         (_, TransferStatus::Active) => {}
+        (
+            Some(LiveSource::Sftp {
+                row_state, skipped, ..
+            }),
+            _,
+        ) if *row_state == RowState::WaitingForAnswer || skipped.is_some() => {
+            parts.push(match skipped {
+                Some(k) => k.word().to_string(),
+                None => row_state.word().to_string(),
+            });
+        }
         (_, other) => parts.push(other.label().to_string()),
     }
     match row.total_bytes {
@@ -712,6 +751,7 @@ pub fn status_color(status: TransferStatus, p: &Palette) -> nekoterm_store::Colo
         TransferStatus::Active => p.accent,
         TransferStatus::Paused | TransferStatus::Interrupted => p.warn,
         TransferStatus::Completed => p.ok,
+        TransferStatus::Skipped => p.warn,
         TransferStatus::Failed => p.danger,
         TransferStatus::Cancelled => p.text_dim,
     }
@@ -1691,5 +1731,25 @@ mod tests {
         let rows = vec![row_of("x", TransferStatus::Active, 1)];
         let s = summarize_rows(&rows);
         assert_eq!((s.active, s.running), (1, 0));
+    }
+
+    /// A skipped transfer is its own finished outcome: it is history (not active), it can be
+    /// cleared, the Completed filter finds it, and its row says "Skipped", not a success.
+    #[test]
+    fn a_skipped_transfer_is_finished_history_that_says_skipped() {
+        let rows = vec![row_of("s", TransferStatus::Skipped, 1)];
+        let s = summarize_rows(&rows);
+        assert_eq!((s.active, s.history), (0, 1));
+        assert!(has_clearable(&rows));
+        assert!(TransferFilter::Completed.matches(TransferStatus::Skipped));
+        assert!(!TransferFilter::Active.matches(TransferStatus::Skipped));
+        assert!(can_remove_persisted_row(TransferStatus::Skipped));
+        assert_eq!(TransferStatus::Skipped.label(), "Skipped");
+        assert!(TransferStatus::Skipped.is_terminal());
+        assert!(detail_line(&rows[0]).starts_with("Skipped"));
+        // What was kept because nobody answered says so in the ledger.
+        let mut r = row_of("n", TransferStatus::Skipped, 1);
+        r.error_text = NO_ANSWER_TEXT.into();
+        assert!(detail_line(&r).contains("Nobody answered"));
     }
 }
