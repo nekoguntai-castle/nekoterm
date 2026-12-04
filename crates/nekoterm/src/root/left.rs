@@ -2927,6 +2927,9 @@ impl Root {
             self.sync_quick_drawer_bookmark(cx);
             self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         }
+        // The gate follows the stored home with it (its owner was Sidebar), and gpui focus follows
+        // the gate: this window is its own here (`apply` runs each root in its window).
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
