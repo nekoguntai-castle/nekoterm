@@ -92,6 +92,7 @@ mod runs;
 mod secrets_ui;
 mod selftest;
 mod session;
+mod session_down;
 mod session_restore;
 mod settings_ui;
 mod shell_hint;
