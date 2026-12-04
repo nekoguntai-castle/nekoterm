@@ -41,10 +41,51 @@ const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct CacheEntry {
     path: PathBuf,
+    snap: CachedConfig,
+}
+
+/// A parsed config together with what it was built from: the stamps of every file and directory it
+/// depends on, taken right after the parse. The cache keeps one, and [`SshConfig::cached_snapshot`]
+/// hands it out without touching the disk, so the holder can tell how far to trust it.
+///
+/// Policy: a caller that may do I/O and needs current data calls [`SshConfig::load_cached`] (it
+/// checks the stamps itself and parses again when they differ). A caller that must not do I/O
+/// (it holds a lock) takes the snapshot and, if [`is_fresh`](Self::is_fresh) is not something it
+/// can afford to ask, uses it as it is: the last parse stands, and whoever can do I/O refreshes it
+/// before the lock is taken.
+#[derive(Clone)]
+pub struct CachedConfig {
+    cfg: Arc<SshConfig>,
     stamps: Vec<Stamp>,
     /// False when a dependency was modified within [`RACY_WINDOW`] of being stamped.
     settled: bool,
-    cfg: Arc<SshConfig>,
+}
+
+impl CachedConfig {
+    /// Stamp the dependencies of a config that was just parsed.
+    fn new(cfg: Arc<SshConfig>) -> CachedConfig {
+        // Stamped after the parse: a write that landed during the parse is then either seen as
+        // recent (not settled, so parsed again next time) or changes a stamp on the next call.
+        let stamps = stamps(&cfg.deps);
+        let settled = settled(&stamps, std::time::SystemTime::now());
+        CachedConfig {
+            cfg,
+            stamps,
+            settled,
+        }
+    }
+
+    /// The parsed config, as of when it was parsed.
+    pub fn config(&self) -> &Arc<SshConfig> {
+        &self.cfg
+    }
+
+    /// Does the parse still match the disk? Looks at the files (a few `stat`s: do not call it where
+    /// I/O is not allowed). False also for a parse of files modified so recently that their
+    /// timestamps cannot be trusted yet.
+    pub fn is_fresh(&self) -> bool {
+        self.settled && self.stamps == stamps(&self.cfg.deps)
+    }
 }
 
 static CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
@@ -426,35 +467,33 @@ impl SshConfig {
         let path = path.to_path_buf();
         {
             let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = g
-                .as_ref()
-                .filter(|e| e.settled && e.path == path && e.stamps == stamps(&e.cfg.deps))
-            {
-                return Ok(e.cfg.clone());
+            if let Some(e) = g.as_ref().filter(|e| e.path == path && e.snap.is_fresh()) {
+                return Ok(e.snap.cfg.clone());
             }
         }
         // Parse outside the cache lock; two threads may both parse, the result is the same.
         let cfg = Arc::new(SshConfig::load(&path)?);
-        // Stamped after the parse: a write that landed during the parse is then either seen as
-        // recent (not settled, so parsed again next time) or changes a stamp on the next call.
-        let stamps = stamps(&cfg.deps);
-        let settled = settled(&stamps, std::time::SystemTime::now());
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CacheEntry {
             path,
-            stamps,
-            settled,
-            cfg: cfg.clone(),
+            snap: CachedConfig::new(cfg.clone()),
         });
         Ok(cfg)
     }
 
-    /// The config the cache holds for the current default path, **without looking at the disk**
-    /// (no `stat`, no parse): for callers that must not do I/O (they hold a lock). `None` when
-    /// nothing was cached yet.
-    pub fn cached_snapshot() -> Option<Arc<SshConfig>> {
-        let path = SshConfig::default_path();
+    /// What the cache holds for the current default path, **without looking at the disk** (no
+    /// `stat`, no parse): for callers that must not do I/O (they hold a lock). `None` when nothing
+    /// was cached yet. The answer says how it was built ([`CachedConfig::is_fresh`]); see there for
+    /// the policy on stale data.
+    pub fn cached_snapshot() -> Option<CachedConfig> {
+        SshConfig::cached_snapshot_of(&SshConfig::default_path())
+    }
+
+    /// [`SshConfig::cached_snapshot`] for an explicit path.
+    pub fn cached_snapshot_of(path: &Path) -> Option<CachedConfig> {
         let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().filter(|e| e.path == path).map(|e| e.cfg.clone())
+        g.as_ref()
+            .filter(|e| e.path == path)
+            .map(|e| e.snap.clone())
     }
 
     fn read(
@@ -1675,6 +1714,35 @@ mod tests {
                 .target
                 .port,
             2200
+        );
+
+        // The snapshot answers without looking at the disk, and says how far it can be trusted.
+        for p in [&inc.join("a.conf"), &inc.join("b.conf"), &main, &inc] {
+            age(p, 60);
+        }
+        let loaded = SshConfig::load_cached(&main).expect("g");
+        let snap = SshConfig::cached_snapshot_of(&main).expect("snapshot after a load");
+        assert!(Arc::ptr_eq(snap.config(), &loaded));
+        assert!(snap.is_fresh(), "settled and unchanged");
+        assert!(SshConfig::cached_snapshot_of(&d.path().join("other")).is_none());
+        std::fs::write(&main, "Include conf.d/*.conf\nHost *\n  Port 2300\n").expect("w");
+        let stale = SshConfig::cached_snapshot_of(&main).expect("snapshot");
+        assert!(
+            Arc::ptr_eq(stale.config(), &loaded),
+            "the snapshot never reads the disk: the old parse is returned"
+        );
+        assert!(!stale.is_fresh(), "but it knows the file changed under it");
+        assert!(
+            !snap.is_fresh(),
+            "an older copy of the snapshot is stale too"
+        );
+        let reloaded = SshConfig::load_cached(&main).expect("h");
+        assert!(!Arc::ptr_eq(&reloaded, &loaded));
+        let now = SshConfig::cached_snapshot_of(&main).expect("snapshot");
+        assert!(Arc::ptr_eq(now.config(), &reloaded));
+        assert!(
+            !now.is_fresh(),
+            "a file modified a moment ago is not trusted yet"
         );
     }
 
