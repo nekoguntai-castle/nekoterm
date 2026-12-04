@@ -4063,9 +4063,7 @@ impl FilesView {
             conflict: ConflictPolicy::Ask,
             resume_key: self.resume_key.clone(),
             // For the end-to-end scripts: a transfer slow enough to be paused and cancelled.
-            rate_limit: std::env::var("NEKOTERM_FILES_RATE_LIMIT")
-                .ok()
-                .and_then(|v| v.parse().ok()),
+            rate_limit: crate::update::hooks::files_rate_limit(),
             ..TransferOptions::default()
         }
     }
