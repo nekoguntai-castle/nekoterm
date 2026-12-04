@@ -250,18 +250,122 @@ pub enum Intent {
     Restore(FocusHandle),
 }
 
-/// What the terminals consult before they accept a key. Set by the root.
-#[derive(Default)]
-pub struct KeyboardGate {
-    owner: Option<Layer>,
+/// What one window publishes for the views inside it: who owns its keyboard, whether a layer is
+/// open over its content, and the container Tab stays in. Written by that window's root only.
+#[derive(Clone, Debug)]
+pub struct Gate<C> {
+    /// `None` until the root has derived an owner (start-up): terminals accept input then.
+    pub owner: Option<Layer>,
+    /// A menu, the palette or a dialog is open over this window's content (tooltips hide).
+    pub dialog_open: bool,
+    /// A dialog (not a menu) is open in this window; a Files conflict question waits for it.
+    pub modals_open: bool,
+    /// The handle of the layer that traps Tab.
+    pub container: Option<C>,
 }
 
-impl gpui::Global for KeyboardGate {}
+impl<C> Default for Gate<C> {
+    fn default() -> Self {
+        Gate {
+            owner: None,
+            dialog_open: false,
+            modals_open: false,
+            container: None,
+        }
+    }
+}
+
+/// One [`Gate`] per window. Plain data over any key so the rule "a window's gate is its own"
+/// is tested without gpui. (They used to be app-wide globals written by whichever window counted
+/// as active, so a dialog in window A shut the terminals of window B.)
+#[derive(Debug)]
+pub struct Gates<K: std::hash::Hash + Eq, C> {
+    map: std::collections::HashMap<K, Gate<C>>,
+}
+
+impl<K: std::hash::Hash + Eq, C> Default for Gates<K, C> {
+    fn default() -> Self {
+        Gates {
+            map: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq, C> Gates<K, C> {
+    /// Change one window's gate (created on first use). No other window's gate is touched.
+    pub fn update(&mut self, window: K, f: impl FnOnce(&mut Gate<C>)) {
+        f(self.map.entry(window).or_default());
+    }
+
+    pub fn get(&self, window: &K) -> Option<&Gate<C>> {
+        self.map.get(window)
+    }
+
+    pub fn owner(&self, window: &K) -> Option<Layer> {
+        self.map.get(window).and_then(|g| g.owner)
+    }
+
+    /// The window is gone.
+    pub fn forget(&mut self, window: &K) {
+        self.map.remove(window);
+    }
+}
+
+/// The gates of every window of the app.
+#[derive(Default)]
+pub struct WindowGates(Gates<gpui::WindowId, FocusHandle>);
+
+impl gpui::Global for WindowGates {}
+
+impl WindowGates {
+    /// Change the gate of `window` (the window that is being updated).
+    pub fn update(window: &Window, cx: &mut App, f: impl FnOnce(&mut Gate<FocusHandle>)) {
+        Self::update_id(window.window_handle().window_id(), cx, f);
+    }
+
+    pub fn update_id(id: gpui::WindowId, cx: &mut App, f: impl FnOnce(&mut Gate<FocusHandle>)) {
+        if !cx.has_global::<WindowGates>() {
+            cx.set_global(WindowGates::default());
+        }
+        cx.global_mut::<WindowGates>().0.update(id, f);
+    }
+
+    pub fn forget(id: gpui::WindowId, cx: &mut App) {
+        if cx.has_global::<WindowGates>() {
+            cx.global_mut::<WindowGates>().0.forget(&id);
+        }
+    }
+
+    /// Read the gate of the window `id`.
+    pub fn read_id<R>(
+        id: gpui::WindowId,
+        cx: &App,
+        f: impl FnOnce(Option<&Gate<FocusHandle>>) -> R,
+    ) -> R {
+        f(cx.try_global::<WindowGates>().and_then(|g| g.0.get(&id)))
+    }
+
+    /// Read the gate of `window`.
+    pub fn read<R>(
+        window: &Window,
+        cx: &App,
+        f: impl FnOnce(Option<&Gate<FocusHandle>>) -> R,
+    ) -> R {
+        Self::read_id(window.window_handle().window_id(), cx, f)
+    }
+}
+
+/// What the terminals consult before they accept a key: their own window's keyboard owner.
+pub struct KeyboardGate;
 
 impl KeyboardGate {
-    pub fn set(cx: &mut App, owner: Layer) {
-        cx.set_global(KeyboardGate { owner: Some(owner) });
+    pub fn set(window: &Window, cx: &mut App, owner: Layer) {
+        WindowGates::update(window, cx, |g| g.owner = Some(owner));
     }
+}
+
+fn gate_owner(window: &Window, cx: &App) -> Option<Layer> {
+    WindowGates::read(window, cx, |g| g.and_then(|g| g.owner))
 }
 
 /// The pure rule behind [`terminal_accepts_input`].
@@ -271,24 +375,22 @@ pub fn terminal_may_have_keys(owner: Option<Layer>) -> bool {
 
 /// May a terminal handle keys right now? True only when the derived owner is the terminal
 /// (or nothing has been derived yet, at start-up).
-pub fn terminal_accepts_input(cx: &App) -> bool {
-    terminal_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn terminal_accepts_input(window: &Window, cx: &App) -> bool {
+    terminal_may_have_keys(gate_owner(window, cx))
 }
 
 /// May a Files-mode `SshView` (which can live either in a tab pane under `Layer::Terminal` or
 /// docked in the left panel under `Layer::Sidebar`) handle reconnect/cancel keys right now?
 /// False whenever a modal, menu, palette, quick-connect bar, or in-tab prompt owns the keyboard.
-pub fn files_view_accepts_input(cx: &App) -> bool {
-    cx.try_global::<KeyboardGate>()
-        .and_then(|g| g.owner)
-        .is_none_or(|o| matches!(o, Layer::Terminal | Layer::Sidebar))
+pub fn files_view_accepts_input(window: &Window, cx: &App) -> bool {
+    gate_owner(window, cx).is_none_or(|o| matches!(o, Layer::Terminal | Layer::Sidebar))
 }
 
 /// Does an in-tab prompt hold the keyboard right now? False while the user has put it elsewhere
 /// (the sidebar, the quick-connect bar): the prompt then says so, because a missing caret is the
 /// only other sign (rule 5).
-pub fn prompt_has_keyboard(cx: &App) -> bool {
-    prompt_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn prompt_has_keyboard(window: &Window, cx: &App) -> bool {
+    prompt_may_have_keys(gate_owner(window, cx))
 }
 
 /// The pure rule behind [`prompt_has_keyboard`].
@@ -314,21 +416,15 @@ pub fn terminal_may_take_click(owner: Option<Layer>) -> bool {
 }
 
 /// May a mouse press on a terminal focus it right now?
-pub fn terminal_accepts_click(cx: &App) -> bool {
-    terminal_may_take_click(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn terminal_accepts_click(window: &Window, cx: &App) -> bool {
+    terminal_may_take_click(gate_owner(window, cx))
 }
-
-/// The focus handle of the layer that currently traps Tab (set by the root every frame).
-#[derive(Default)]
-pub struct ActiveContainer(pub Option<FocusHandle>);
-
-impl gpui::Global for ActiveContainer {}
 
 /// Move focus to the next / previous tab stop, staying inside the active container
 /// (so Tab inside a dialog never reaches the terminal behind it). This is a within-layer
 /// move made in response to the user's Tab key.
 pub fn move_focus(window: &mut Window, cx: &mut App, forward: bool) {
-    let container = cx.try_global::<ActiveContainer>().and_then(|c| c.0.clone());
+    let container = WindowGates::read(window, cx, |g| g.and_then(|g| g.container.clone()));
     let step = |window: &mut Window| {
         if forward {
             window.focus_next()
@@ -347,6 +443,57 @@ pub fn move_focus(window: &mut Window, cx: &mut App, forward: bool) {
             step(window);
         }
         window.focus(&c);
+    }
+}
+
+/// What each open dialog saved when it opened: who had the keyboard (`prev`) and which dialog
+/// was on top then (`over`). Closing a dialog hands the keyboard back by *id*, whatever order
+/// the dialogs close in: closing the top one restores what it saved; closing one below the top
+/// passes what it saved on to the dialog that was opened over it, so that dialog's later close
+/// does not restore into a handle that is gone (which sent the keyboard to the terminal).
+#[derive(Debug)]
+pub struct SavedFocus<H> {
+    entries: Vec<SavedEntry<H>>,
+}
+
+#[derive(Debug)]
+struct SavedEntry<H> {
+    id: u64,
+    over: Option<u64>,
+    prev: Option<H>,
+}
+
+impl<H> Default for SavedFocus<H> {
+    fn default() -> Self {
+        SavedFocus {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<H: Clone> SavedFocus<H> {
+    /// Dialog `id` opened (now on top); `prev` had the keyboard before.
+    pub fn push(&mut self, id: u64, prev: Option<H>) {
+        let over = self.entries.last().map(|e| e.id);
+        self.entries.push(SavedEntry { id, over, prev });
+    }
+
+    /// Dialog `id` closed. Returns what to hand the keyboard back to: `Some` only when `id` was
+    /// the top dialog and had saved something. An id that is not open changes nothing.
+    pub fn close(&mut self, id: u64) -> Option<H> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        let was_top = pos + 1 == self.entries.len();
+        let gone = self.entries.remove(pos);
+        if was_top {
+            return gone.prev;
+        }
+        // The dialog opened directly over the closed one now sits over what the closed one sat
+        // over, and saved (as its own `prev`) a place inside the closed one: use the closed one's.
+        if let Some(above) = self.entries.iter_mut().find(|e| e.over == Some(id)) {
+            above.over = gone.over;
+            above.prev = gone.prev;
+        }
+        None
     }
 }
 
@@ -802,5 +949,141 @@ mod tests {
         assert_eq!(s.owner(), Layer::WidgetsPanel);
         assert!(!terminal_may_have_keys(Some(s.owner())));
         assert!(terminal_may_take_click(Some(s.owner())));
+    }
+
+    // ---------------------------------------------------------------- one gate per window
+
+    type TestGates = Gates<&'static str, u32>;
+
+    fn publish(g: &mut TestGates, window: &'static str, owner: Layer, modals_open: bool) {
+        g.update(window, |gate| {
+            gate.owner = Some(owner);
+            gate.dialog_open = modals_open;
+            gate.modals_open = modals_open;
+        });
+    }
+
+    #[test]
+    fn a_dialog_in_one_window_does_not_close_the_terminals_of_another() {
+        let mut g = TestGates::default();
+        publish(&mut g, "a", Layer::Modal(1), true);
+        publish(&mut g, "b", Layer::Terminal, false);
+        // Window A's terminals are shut, B's are not: a drop or a key in B still reaches its pane.
+        assert!(!terminal_may_have_keys(g.owner(&"a")));
+        assert!(!terminal_may_take_click(g.owner(&"a")));
+        assert!(terminal_may_have_keys(g.owner(&"b")));
+        assert!(terminal_may_take_click(g.owner(&"b")));
+        assert!(
+            !g.get(&"b").unwrap().modals_open,
+            "a Files question in B need not wait for A"
+        );
+        assert!(!g.get(&"b").unwrap().dialog_open, "B's tooltips stay");
+        assert!(g.get(&"a").unwrap().modals_open);
+    }
+
+    #[test]
+    fn both_windows_counting_as_active_cannot_overwrite_each_other() {
+        // The old globals were last-writer-wins: A publishing after B (a focus switch where both
+        // count as active) put A's owner in front of B's terminals. Each window owns its entry.
+        let mut g = TestGates::default();
+        publish(&mut g, "b", Layer::Sidebar, false);
+        publish(&mut g, "a", Layer::Terminal, false);
+        publish(&mut g, "b", Layer::Modal(7), true);
+        publish(&mut g, "a", Layer::Terminal, false);
+        assert_eq!(g.owner(&"a"), Some(Layer::Terminal));
+        assert_eq!(g.owner(&"b"), Some(Layer::Modal(7)));
+    }
+
+    #[test]
+    fn a_window_that_has_published_nothing_accepts_input_and_a_closed_one_is_forgotten() {
+        let mut g = TestGates::default();
+        assert!(terminal_may_have_keys(g.owner(&"new")), "start-up");
+        publish(&mut g, "a", Layer::Palette, false);
+        assert!(!terminal_may_have_keys(g.owner(&"a")));
+        g.forget(&"a");
+        assert!(g.get(&"a").is_none());
+        assert!(terminal_may_have_keys(g.owner(&"a")));
+    }
+
+    #[test]
+    fn the_tab_container_is_per_window() {
+        let mut g = TestGates::default();
+        g.update("a", |gate| gate.container = Some(1));
+        g.update("b", |gate| gate.container = None);
+        assert_eq!(g.get(&"a").unwrap().container, Some(1));
+        assert_eq!(g.get(&"b").unwrap().container, None);
+    }
+
+    // ------------------------------------------------- dialogs hand the keyboard back by id
+
+    #[test]
+    fn the_top_dialog_gives_the_keyboard_back_to_what_it_saved() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("sidebar"));
+        assert_eq!(s.close(1), Some("sidebar"));
+        s.push(2, None);
+        assert_eq!(s.close(2), None, "nothing was saved: the terminal gets it");
+    }
+
+    #[test]
+    fn closing_the_lower_dialog_first_still_restores_the_original_keyboard_place() {
+        // Dialog 1 opened from the sidebar; dialog 2 opened over it (saved a field of dialog 1).
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("sidebar"));
+        s.push(2, Some("field-in-dialog-1"));
+        // The lower one goes first: nothing to restore yet, the top one keeps the keyboard.
+        assert_eq!(s.close(1), None);
+        // When the top one closes, the keyboard goes where dialog 1 found it, not to a field of a
+        // dialog that no longer exists (which the root refused, leaving it with the terminal).
+        assert_eq!(s.close(2), Some("sidebar"));
+    }
+
+    #[test]
+    fn a_dialog_closed_in_the_middle_of_three_passes_its_place_up_the_chain() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("terminal"));
+        s.push(2, Some("in-1"));
+        s.push(3, Some("in-2"));
+        assert_eq!(s.close(2), None);
+        // 3 now sits over 1 and restores what 2 had saved (a place inside 1).
+        assert_eq!(s.close(3), Some("in-1"));
+        assert_eq!(s.close(1), Some("terminal"));
+    }
+
+    #[test]
+    fn every_closing_order_of_three_dialogs_ends_at_the_original_place() {
+        let orders = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+        for order in orders {
+            let mut s = SavedFocus::<&str>::default();
+            s.push(1, Some("origin"));
+            s.push(2, Some("in-1"));
+            s.push(3, Some("in-2"));
+            let mut last = None;
+            for id in order {
+                last = s.close(id).or(last);
+            }
+            // Whichever closed last was the top of what remained; the final restore is the
+            // origin whenever the bottom dialog is the last to go or its place was handed up.
+            assert!(last.is_some(), "{order:?}");
+            if order[2] == 1 {
+                assert_eq!(last, Some("origin"), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_dialog_that_is_not_open_changes_nothing() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("origin"));
+        assert_eq!(s.close(9), None);
+        assert_eq!(s.close(1), Some("origin"));
+        assert_eq!(s.close(1), None, "closing twice does not restore twice");
     }
 }

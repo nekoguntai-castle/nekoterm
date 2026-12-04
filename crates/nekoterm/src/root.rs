@@ -37,8 +37,8 @@ use crate::theme::Theme;
 use crate::ui::broadcast::{self, Broadcast};
 use crate::ui::floating::{FloatRect, ResizeEdge, SnapZone};
 use crate::ui::focus::{
-    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus,
-    needs_move, pane_mark,
+    FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus, needs_move,
+    pane_mark,
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
@@ -492,8 +492,6 @@ struct ModalEntry {
     role: ModalRole,
     view: AnyView,
     focus: FocusHandle,
-    /// What had the keyboard before this dialog opened (restored when it closes, if still valid).
-    prev: Option<FocusHandle>,
     /// Called when the vault was locked (dialogs that show secrets drop them).
     on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
     /// Called when the vault was unlocked (dialogs that list secrets reload).
@@ -1094,6 +1092,8 @@ pub struct Root {
     /// A post-frame focus check is scheduled.
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
+    /// What each open dialog saved when it opened; closing one hands the keyboard back by id.
+    modal_focus: crate::ui::focus::SavedFocus<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
     known_bookmarks: std::collections::HashSet<String>,
@@ -1558,9 +1558,8 @@ impl Root {
                     .expect("AppRuntime initializes UpdateController"),
             )
         };
+        KeyboardGate::set(window, cx, Layer::Terminal);
         if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
-            cx.set_global(ActiveContainer::default());
-            KeyboardGate::set(cx, Layer::Terminal);
             let vp = window.viewport_size();
             cx.set_global(ContentArea(gpui::size(
                 vp.width - px(DEFAULT_SIDEBAR_WIDTH),
@@ -1581,6 +1580,9 @@ impl Root {
         let toasts = cx.new(|_| ToastHost::new(palette));
         cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         let window_id = window.window_handle().window_id();
+        // The window's gate goes with it (ui/focus.rs `WindowGates`).
+        cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
+            .detach();
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -1664,6 +1666,7 @@ impl Root {
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
+            modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
             known_bookmarks: std::collections::HashSet::new(),
@@ -3288,18 +3291,40 @@ impl Root {
         crate::window_hub::is_active_window_for_globals(window, cx)
     }
 
+    /// Publish this window's own gate: the keyboard owner the terminals of this window consult,
+    /// the container Tab stays in, and whether a layer / dialog is open (tooltips, Files
+    /// questions). Per window, so a dialog here never closes another window's terminals. Called
+    /// from the event paths (`sync_focus_with`, each key), never from render.
+    fn publish_gate(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let owner = self.focus_state(window, cx).owner();
+        let container = self.active_container_for(owner, cx);
+        let layers = self.layers_open(cx);
+        let modals_open = !self.modals.is_empty();
+        crate::ui::focus::WindowGates::update(window, cx, |g| {
+            g.owner = Some(owner);
+            g.container = container;
+            g.dialog_open = layers > 0;
+            g.modals_open = modals_open;
+        });
+    }
+
+    /// How many layers are open over the content: dialogs, the palette, menus, the toolbar editor.
+    fn layers_open(&self, cx: &gpui::App) -> usize {
+        self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.active_menu.is_some())
+            + usize::from(self.sidebar.read(cx).menu_open())
+            + usize::from(self.toolbar_editor.is_some())
+    }
+
     /// Re-apply this window's single-instance globals when this window becomes active so
-    /// background windows cannot leave stale `DialogOpen`/`WindowStatus`/`KeyboardGate` values.
+    /// background windows cannot leave stale `WindowStatus`/palette values. (The keyboard gate is
+    /// not one of them: every window has its own, `publish_gate`.)
     fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish_gate(window, cx);
         if !self.owns_window_globals(window, cx) {
             return;
         }
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open());
-        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
-        cx.set_global(crate::files::ModalsOpen(!self.modals.is_empty()));
         cx.set_global(self.palette);
         cx.set_global(app::ToastHostGlobal(self.toasts.downgrade()));
         self.publish_tab_theme(window, cx);
@@ -6530,26 +6555,12 @@ impl Root {
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
         let owner = self.focus_state(window, cx).owner();
-        let owns_globals = self.owns_window_globals(window, cx);
-        if owns_globals {
-            KeyboardGate::set(cx, owner);
-            let container = self.active_container_for(owner, cx);
-            cx.set_global(ActiveContainer(container));
-        }
+        self.publish_gate(window, cx);
         if let Some(intent) = self.intent.take()
             && self.apply_intent(intent, owner, window, cx)
         {
-            if owns_globals {
-                let owner = self.focus_state(window, cx).owner();
-                KeyboardGate::set(cx, owner);
-                let container = self.active_container_for(owner, cx);
-                cx.set_global(ActiveContainer(container));
-            }
+            self.publish_gate(window, cx);
             return;
-        }
-        let container = self.active_container_for(owner, cx);
-        if owns_globals {
-            cx.set_global(ActiveContainer(container));
         }
         let Some(target) = self.focus_target(owner, cx) else {
             return;
@@ -6680,11 +6691,23 @@ impl Root {
         }
     }
 
-    /// Cheap check used by `render`: is the focus somewhere the owner does not accept?
+    /// Cheap check used by `render`: is the focus somewhere the owner does not accept, or does
+    /// this window's published gate differ from what its state says? Render only *detects*; the
+    /// fix is made by `sync_focus_with` from the deferred callback, never by render itself.
     fn focus_needs_attention(&self, window: &Window, cx: &gpui::App) -> bool {
         let owner = self.focus_state(window, cx).owner();
-        self.focus_target(owner, cx).is_some()
-            && self.focus_place(owner, window, cx) != Place::Owner
+        let layers = self.layers_open(cx);
+        let modals_open = !self.modals.is_empty();
+        let gate_stale = crate::ui::focus::WindowGates::read(window, cx, |g| {
+            g.is_none_or(|g| {
+                g.owner != Some(owner)
+                    || g.dialog_open != (layers > 0)
+                    || g.modals_open != modals_open
+            })
+        });
+        gate_stale
+            || (self.focus_target(owner, cx).is_some()
+                && self.focus_place(owner, window, cx) != Place::Owner)
     }
 
     /// The user did something (key, click, scroll, mouse move, window activation).
@@ -7022,7 +7045,6 @@ impl Root {
             return;
         };
         self.quick_editor_closed(id, window, cx);
-        let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
         let closed_role = entry.role.clone();
         match &closed_role {
@@ -7039,7 +7061,9 @@ impl Root {
             | ModalRole::PortForwards
             | ModalRole::ShortcutTrust(_) => {}
         }
-        if was_top && let Some(h) = entry.prev.clone() {
+        // By id: the top dialog gives the keyboard back to what it saved; one closed below the top
+        // hands what it saved to the dialog over it (ui/focus.rs `SavedFocus`).
+        if let Some(h) = self.modal_focus.close(id) {
             self.intent = Some(Intent::Restore(h));
         }
         drop(entry);
@@ -7372,7 +7396,8 @@ impl Root {
         Some(id)
     }
 
-    /// Show `dialog` as the topmost modal (called by `dialogs::open`).
+    /// Show `dialog` as the topmost modal (called by `dialogs::open`). Returns its id: everything
+    /// attached to the dialog afterwards (callbacks, backdrop) is attached by that id.
     pub(crate) fn push_modal<T>(
         &mut self,
         dialog: Entity<T>,
@@ -7380,7 +7405,8 @@ impl Root {
         prev: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) where
+    ) -> u64
+    where
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
         let id = self.next_modal;
@@ -7395,55 +7421,62 @@ impl Root {
                 other => this.handle_request(other.clone(), Some(id), window, cx),
             },
         );
+        self.modal_focus.push(id, prev);
         self.modals.push(ModalEntry {
             id,
             role,
             view: dialog.into(),
             focus,
-            prev,
             on_lock: None,
             on_unlock: None,
             dismiss: None,
             _sub: Some(sub),
         });
+        id
     }
 
-    /// Register what the topmost modal does when the vault gets unlocked.
-    pub(crate) fn on_unlock_for_top(
+    fn modal_mut(&mut self, id: u64) -> Option<&mut ModalEntry> {
+        self.modals.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Register what dialog `id` does when the vault gets unlocked.
+    pub(crate) fn on_unlock_for(
         &mut self,
+        id: u64,
         f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     ) {
-        if let Some(m) = self.modals.last_mut() {
+        if let Some(m) = self.modal_mut(id) {
             m.on_unlock = Some(f);
         }
     }
 
-    /// Register what the topmost modal does when the vault gets locked (drop revealed secrets).
-    pub(crate) fn on_lock_for_top(&mut self, f: std::rc::Rc<dyn Fn(&mut gpui::App)>) {
-        if let Some(m) = self.modals.last_mut() {
+    /// Register what dialog `id` does when the vault gets locked (drop revealed secrets).
+    pub(crate) fn on_lock_for(&mut self, id: u64, f: std::rc::Rc<dyn Fn(&mut gpui::App)>) {
+        if let Some(m) = self.modal_mut(id) {
             m.on_lock = Some(f);
         }
     }
 
-    /// Register what happens when the dimmed backdrop outside the topmost modal is clicked.
-    pub(crate) fn on_backdrop_dismiss_for_top(
+    /// Register what happens when the dimmed backdrop outside dialog `id` is clicked.
+    pub(crate) fn on_backdrop_dismiss_for(
         &mut self,
+        id: u64,
         f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     ) {
-        if let Some(m) = self.modals.last_mut() {
+        if let Some(m) = self.modal_mut(id) {
             m.dismiss = Some(f);
         }
     }
 
-    /// Allow clicking the dimmed backdrop outside the topmost modal to close it.
-    pub(crate) fn allow_backdrop_dismiss_for_top(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.modals.last().map(|m| m.id) else {
-            return;
-        };
+    /// Allow clicking the dimmed backdrop outside dialog `id` to close it.
+    pub(crate) fn allow_backdrop_dismiss_for(&mut self, id: u64, cx: &mut Context<Self>) {
         let me = cx.entity();
-        self.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |window, cx| {
-            me.update(cx, |r, cx| r.remove_modal(id, window, cx));
-        }));
+        self.on_backdrop_dismiss_for(
+            id,
+            std::rc::Rc::new(move |window, cx| {
+                me.update(cx, |r, cx| r.remove_modal(id, window, cx));
+            }),
+        );
     }
 
     /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
@@ -7452,20 +7485,21 @@ impl Root {
         view: AnyView,
         focus: FocusHandle,
         prev: Option<FocusHandle>,
-    ) {
+    ) -> u64 {
         let id = self.next_modal;
         self.next_modal += 1;
+        self.modal_focus.push(id, prev);
         self.modals.push(ModalEntry {
             id,
             role: ModalRole::General,
             view,
             focus,
-            prev,
             on_lock: None,
             on_unlock: None,
             dismiss: None,
             _sub: None,
         });
+        id
     }
 
     /// What the About dialog shows, read now.
@@ -11656,9 +11690,7 @@ impl Root {
         let state = self.focus_state(window, cx);
         let owner = state.owner();
         // Refresh the gate before any terminal sees this key (ui/focus.rs rule 3).
-        if self.owns_window_globals(window, cx) {
-            KeyboardGate::set(cx, owner);
-        }
+        self.publish_gate(window, cx);
         // The keyboard is on a view that is not the owner (a terminal or the sidebar under a
         // dialog, a tab that is not shown): never let the key reach it. Fix the focus now and
         // drop this key. (Replaying it from here would re-enter the root and panic.)
@@ -13186,11 +13218,6 @@ impl Render for Root {
         self.check_snap_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         self.track_window_question(window, cx);
-        let gate_owner = self.focus_state(window, cx).owner();
-        let owns_globals = self.owns_window_globals(window, cx);
-        if owns_globals {
-            KeyboardGate::set(cx, gate_owner);
-        }
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
@@ -13215,33 +13242,13 @@ impl Render for Root {
                 });
             });
         }
-        let modal_open = !self.modals.is_empty();
         // A dialog, the palette or a menu that opened since the last frame drops the tooltips
         // that were showing (their element is now covered, and gpui keeps such a tooltip).
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open())
-            + usize::from(self.toolbar_editor.is_some());
+        let layers = self.layers_open(cx);
         if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
-        if owns_globals {
-            let dialog_open = layers > 0;
-            if cx
-                .try_global::<crate::ui::tooltip::DialogOpen>()
-                .is_none_or(|d| d.0 != dialog_open)
-            {
-                cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
-            }
-            if cx
-                .try_global::<crate::files::ModalsOpen>()
-                .is_none_or(|m| m.0 != modal_open)
-            {
-                cx.set_global(crate::files::ModalsOpen(modal_open));
-            }
-        }
         let keychain_waiting = crate::window_hub::keychain_waiting(cx);
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
@@ -16217,9 +16224,9 @@ mod gpui_regressions {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
-            assert!(crate::ui::focus::terminal_accepts_input(cx));
-            assert!(crate::ui::focus::terminal_accepts_click(cx));
+        vcx.update(|window, cx| {
+            assert!(crate::ui::focus::terminal_accepts_input(window, cx));
+            assert!(crate::ui::focus::terminal_accepts_click(window, cx));
         });
 
         root.update_in(vcx, |r, window, cx| {
@@ -16229,9 +16236,9 @@ mod gpui_regressions {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
+        vcx.update(|window, cx| {
             assert!(
-                !crate::ui::focus::terminal_accepts_click(cx),
+                !crate::ui::focus::terminal_accepts_click(window, cx),
                 "terminal must not accept clicks while tab picker is open"
             );
         });
@@ -16239,13 +16246,13 @@ mod gpui_regressions {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
+        vcx.update(|window, cx| {
             assert!(
-                crate::ui::focus::terminal_accepts_input(cx),
+                crate::ui::focus::terminal_accepts_input(window, cx),
                 "terminal must accept input immediately after Escape closes tab picker"
             );
             assert!(
-                crate::ui::focus::terminal_accepts_click(cx),
+                crate::ui::focus::terminal_accepts_click(window, cx),
                 "terminal must accept clicks immediately after Escape closes tab picker"
             );
         });

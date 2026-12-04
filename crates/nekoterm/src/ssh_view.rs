@@ -4117,9 +4117,9 @@ impl SshView {
         // banner only apply while the keyboard belongs to this layer (not while a modal, menu,
         // palette, or quick-connect bar is open).
         let accepts = if self.files_mode {
-            crate::ui::focus::files_view_accepts_input(cx)
+            crate::ui::focus::files_view_accepts_input(window, cx)
         } else {
-            crate::ui::focus::terminal_accepts_input(cx)
+            crate::ui::focus::terminal_accepts_input(window, cx)
         };
         if !accepts {
             return;
@@ -4517,8 +4517,14 @@ impl SshView {
     }
 
     /// The question inside the pane, centred over it.
-    fn prompt_box(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let has_keyboard = crate::ui::focus::prompt_has_keyboard(cx);
+    fn prompt_box(
+        &self,
+        p: &Prompt,
+        pal: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_keyboard = crate::ui::focus::prompt_has_keyboard(window, cx);
         let col = self.prompt_card(p, pal, cx);
         let mut stack = div().flex().flex_col().gap_2().w(px(640.0)).max_w_full();
         if has_keyboard {
@@ -5462,7 +5468,7 @@ impl Render for SshView {
             }
             let b = match too_small {
                 Some(k) => self.question_mark(k, &pal, cx),
-                None => self.prompt_box(p, &pal, cx),
+                None => self.prompt_box(p, &pal, window, cx),
             };
             root = root.child(b);
         } else if let Some(k) = too_small {

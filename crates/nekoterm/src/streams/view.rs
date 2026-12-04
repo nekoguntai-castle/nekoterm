@@ -929,7 +929,7 @@ impl StreamView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if !self.down() || !crate::ui::focus::terminal_accepts_input(cx) {
+        if !self.down() || !crate::ui::focus::terminal_accepts_input(window, cx) {
             return;
         }
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
