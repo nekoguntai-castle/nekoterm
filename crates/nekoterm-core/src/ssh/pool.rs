@@ -3262,6 +3262,38 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
     }
 
     #[tokio::test]
+    async fn a_connection_reports_that_it_carries_forwarding_to_whoever_borrows_it() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let a = acquire_with(&pool, &srv, &plain).await;
+        assert!(!a.lease.conn().carries_forwarding());
+
+        let mut x11 = plain.clone();
+        x11.forward_x11 = true;
+        let b = acquire_with(&pool, &srv, &x11).await;
+        assert!(b.lease.conn().carries_forwarding());
+
+        // The agent is granted after connecting; it counts from the moment it is reserved.
+        let c = SharedSshLease::unpooled(Arc::new(
+            SshConnection::connect(
+                &plain,
+                Arc::new(AcceptHostAndPassword {
+                    expected_fp: srv.host_fp.clone(),
+                    password: "good",
+                    prompts: Arc::new(AtomicU32::new(0)),
+                }),
+            )
+            .await
+            .unwrap(),
+        ));
+        assert!(!c.conn().carries_forwarding());
+        c.conn().reserve_forwarding();
+        assert!(c.conn().carries_forwarding());
+    }
+
+    #[tokio::test]
     async fn a_pooled_connection_refuses_forwarding_grants_made_after_connecting() {
         let srv = spawn_mini_server(false, None).await;
         let dir = tempfile::tempdir().unwrap();

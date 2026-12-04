@@ -43,6 +43,9 @@ pub struct SshConnection {
     /// Set once the connection is registered in the share pool. A pooled connection is shared with
     /// tabs that did not ask for forwarding, so it takes no forwarding grant after connecting.
     pooled: AtomicBool,
+    /// The app has said this connection will carry the agent (the grant itself comes later, after
+    /// the user answers).
+    forwarding_reserved: AtomicBool,
 }
 
 fn default_known_hosts_path() -> PathBuf {
@@ -282,6 +285,7 @@ impl SshConnection {
                         command: opts.startup_command.clone(),
                     },
                     pooled: AtomicBool::new(false),
+                    forwarding_reserved: AtomicBool::new(false),
                 };
                 prompter.progress(Progress::Connected);
                 for spec in &opts.forwards {
@@ -506,6 +510,21 @@ impl SshConnection {
     /// forwarding grant: the grant would reach tabs that never asked for it.
     pub(crate) fn mark_pooled(&self) {
         self.pooled.store(true, Ordering::SeqCst);
+    }
+
+    /// Say that this connection is, or is about to be, granted agent forwarding, so that
+    /// [`carries_forwarding`](Self::carries_forwarding) already tells borrowers.
+    pub fn reserve_forwarding(&self) {
+        self.forwarding_reserved.store(true, Ordering::SeqCst);
+    }
+
+    /// Does this connection carry, or is it set up to carry, X11 or agent forwarding? Whoever
+    /// borrows it (a Files pane, say) holds a lease on a connection with a grant on it, and must
+    /// not lend it to a plain split.
+    pub fn carries_forwarding(&self) -> bool {
+        self.x11.is_some()
+            || self.agent_forward.is_enabled()
+            || self.forwarding_reserved.load(Ordering::SeqCst)
     }
 
     fn is_pooled(&self) -> bool {

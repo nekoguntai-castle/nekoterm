@@ -4,8 +4,8 @@
 //! cross-tab pool, lending to a split or a Files pane, whether Files opened from the tab must dial
 //! their own). Before this, the same question was answered in four places from six flags
 //! (`independent`, `edited`, `force_new_connection`, `private`, `temporary_profile`,
-//! `degraded_secrets`, plus the forwarding decisions), and "Reconnect fresh" was forgotten by the
-//! next plain reconnect.
+//! `degraded_secrets`, plus the forwarding decisions). "Fresh" is still per attempt: the request
+//! is taken when the attempt starts, so the next plain reconnect pools again.
 //!
 //! The safety rule behind [`OwnReason::Forwarding`]: a tab that forwards the agent or X11 never
 //! shares its connection with a tab that did not ask for it. The pool key also separates them
@@ -62,12 +62,15 @@ impl ConnMode {
     pub(crate) fn decide(i: &ModeInputs) -> ConnMode {
         if i.temporary_profile || i.private_session || i.degraded_secrets {
             ConnMode::Private
-        } else if !i.sharing_enabled {
-            ConnMode::Independent(OwnReason::SharingOff)
         } else if i.fresh {
+            // Before `SharingOff`: the fact that the user chose a separate connection must stay
+            // visible (Files panes opened from this tab dial their own) even if sharing is later
+            // switched on.
             ConnMode::Independent(OwnReason::Fresh)
         } else if i.edited {
             ConnMode::Independent(OwnReason::Edited)
+        } else if !i.sharing_enabled {
+            ConnMode::Independent(OwnReason::SharingOff)
         } else if i.stale_secrets {
             ConnMode::Independent(OwnReason::StaleSecrets)
         } else if i.forwarding {
@@ -159,6 +162,15 @@ mod tests {
             d(|i| i.forwarding = true),
             ConnMode::Independent(OwnReason::Forwarding)
         );
+        // Fresh and edited stay visible with sharing off.
+        assert_eq!(
+            d(|i| {
+                i.sharing_enabled = false;
+                i.fresh = true;
+            }),
+            ConnMode::Independent(OwnReason::Fresh)
+        );
+        assert!(ConnMode::Independent(OwnReason::Fresh).files_dial_own());
         // Private beats everything; fresh beats forwarding.
         assert_eq!(
             d(|i| {
