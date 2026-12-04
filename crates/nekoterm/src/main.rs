@@ -32,6 +32,7 @@ mod cli;
 mod clock;
 mod close_ask;
 mod confirm;
+mod conn_mode;
 mod connect;
 mod containers_ui;
 mod deep_link;
