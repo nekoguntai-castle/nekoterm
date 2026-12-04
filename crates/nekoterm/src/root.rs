@@ -5962,6 +5962,12 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn pane_broadcast_flag_for_test(&self, id: PaneId, cx: &gpui::App) -> Option<bool> {
+        let tv = self.ws.pane(id)?.view.terminal(cx)?;
+        Some(tv.read(cx).broadcast_flag())
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn broadcast_seen_by_this_window_is_on_for_test(&self, cx: &gpui::App) -> bool {
         self.effective_broadcast(cx).is_on()
     }
