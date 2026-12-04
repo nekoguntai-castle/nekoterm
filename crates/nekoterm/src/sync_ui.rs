@@ -962,7 +962,7 @@ impl SyncDialog {
         let op_gen = self.op_gen;
         self.stage = SyncStage::Applying;
         self.error = None;
-        crate::window_hub::on_manual_sync_started(cx);
+        let run_seq = crate::window_hub::on_manual_sync_started(cx);
         let remember = self.remember_passphrase;
         let was_remembered = self.remembered_before;
         let path_str = plan.sync_path.to_string_lossy().to_string();
@@ -1050,6 +1050,7 @@ impl SyncDialog {
                     if fx.notify_hub {
                         crate::window_hub::on_manual_sync_completed(
                             &applied_path,
+                            run_seq,
                             outcome.revision,
                             stamp,
                             cx,
