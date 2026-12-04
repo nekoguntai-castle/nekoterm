@@ -2097,7 +2097,7 @@ impl SshView {
             let handle = cx.update(|app| {
                 win_id
                     .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
-                    .or_else(|| app.windows().into_iter().next())
+                    .or_else(|| crate::window_hub::target_terminal_window(app))
             });
             if let Ok(Some(w)) = handle {
                 let _ = w.update(cx, |_, window, cx| {
