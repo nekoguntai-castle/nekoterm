@@ -19,6 +19,7 @@ use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session::SessionEnd;
+use crate::session_down::StartKind;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::FieldEvent;
@@ -167,31 +168,16 @@ pub struct StreamView {
     /// Every notice this tab has shown (oldest first, capped), reachable from the bar after the
     /// visible ones were dismissed.
     history: Vec<String>,
-    /// Enter reconnects from this moment on (set when the session ends).
-    retry_at: Option<Instant>,
-    /// Attempts in a row that ended without ever connecting.
-    failures: u32,
     /// A reconnect would send the saved login password again.
     resends_password: bool,
     /// Which requests may restart a live session (shared rule, see `streams::restart`).
     restart_guard: super::restart::RestartGuard,
-    /// The "edit and retry" form of the disconnect banner; only meaningful while down.
-    edit: Option<EditForm>,
-    /// The quiet rule for the banner's letters; made when the banner first shows, dropped by a new attempt.
-    gate: Option<disconnect::LetterGate>,
-    /// A reconnect was asked of the root at this time and has not started yet: the letters are inert.
-    asked: Option<Instant>,
-    /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
-    edited: bool,
+    /// The down period: banner, edit form, retarget, back-off clock and failure count; one reset for
+    /// every start path (`session_down`).
+    down_state: crate::session_down::Down<EditForm>,
     /// The window's dialog handle while the banner is shown there (`pane_question`, rc.5 #2).
     dialog_focus: FocusHandle,
     _dialog_focus_in: Option<Subscription>,
-    /// The banner's question id for the current down period (dropped by a new attempt).
-    down_q: std::cell::Cell<Option<QuestionId>>,
-    /// The user set the banner aside with Esc in the window's dialog (dropped by a new attempt).
-    banner_aside: bool,
-    /// The last banner the user acted on (Reconnect, retry, Close).
-    answered: Option<QuestionId>,
     /// Bounded opt-in auto-reconnect state and countdown task (Telnet only).
     auto_reconnect: crate::reconnect::AutoReconnect,
     _auto_reconnect_task: Option<gpui::Task<()>>,
@@ -207,6 +193,7 @@ impl Focusable for StreamView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -237,15 +224,10 @@ impl StreamView {
                 .map(|n| crate::ui::display::message_text(n))
                 .collect(),
             history: Vec::new(),
-            retry_at: None,
-            failures: 0,
             resends_password: false,
             kept: None,
             restart_guard: Default::default(),
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             plan,
             settings,
             theme,
@@ -259,9 +241,6 @@ impl StreamView {
             popover: None,
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             bound_window: None,
@@ -271,7 +250,7 @@ impl StreamView {
         for n in first {
             v.note(n, false, cx);
         }
-        v.start(window, cx);
+        v.start(StartKind::Fresh, window, cx);
         v
     }
 
@@ -287,7 +266,7 @@ impl StreamView {
 
     /// The bookmark this tab was opened from; `None` once "Edit and retry" retargeted it.
     pub fn bookmark_id(&self) -> Option<&str> {
-        if self.edited {
+        if self.down_state.edited() {
             None
         } else {
             self.plan.bookmark_id.as_deref()
@@ -325,19 +304,11 @@ impl StreamView {
             notices: Vec::new(),
             popover: None,
             history: Vec::new(),
-            retry_at: None,
-            failures: 0,
             resends_password: false,
             restart_guard: Default::default(),
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             bound_window: None,
@@ -353,7 +324,7 @@ impl StreamView {
 
     /// This tab was retargeted by "Edit and retry" (see `SshView::is_edited`).
     pub fn is_edited(&self) -> bool {
-        self.edited
+        self.down_state.edited()
     }
 
     /// The host or port this tab is pointed at now, as a label.
@@ -410,7 +381,7 @@ impl StreamView {
         if let Some(t) = &self.term {
             v.extend(t.read(cx).handles(cx));
         }
-        if let Some(e) = &self.edit {
+        if let Some(e) = &self.down_state.edit {
             v.extend(e.handles(cx));
         }
         v
@@ -482,18 +453,14 @@ impl StreamView {
             plan.release_password();
             return;
         }
-        if stream_target_changed(&self.plan, self.edited, &plan) {
-            self.auto_reconnect.reset_for_new_target();
-            self._auto_reconnect_task = None;
-        }
+        let target_changed = stream_target_changed(&self.plan, self.down_state.edited(), &plan);
         self.plan.release_password();
         self.plan = plan;
-        self.edited = false;
         let fresh: Vec<String> = self.plan.notices.clone();
         for n in fresh {
             self.note(n, false, cx);
         }
-        self.start(window, cx);
+        self.start(StartKind::Reconnect { target_changed }, window, cx);
     }
 
     /// Connect again with the same plan (a quick-connect tab has no saved password). Ignored while
@@ -502,7 +469,7 @@ impl StreamView {
         if !self.restart_allowed() {
             return;
         }
-        self.start(window, cx);
+        self.start(StartKind::RestartSame, window, cx);
     }
 
     /// The Reconnect action asked for a new session in place of this live one (the user confirmed).
@@ -519,7 +486,7 @@ impl StreamView {
 
     /// Enter may reconnect now: the banner has been up long enough and any back-off has passed.
     pub fn may_retry(&self) -> bool {
-        self.ended.is_some() && self.retry_at.is_none_or(|t| Instant::now() >= t)
+        self.ended.is_some() && self.down_state.may_retry(Instant::now())
     }
 
     /// Show a message from NekoTerm in the notice bar (and keep it in the history); `toast` also raises a toast.
@@ -567,13 +534,13 @@ impl StreamView {
         cx.notify();
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start(&mut self, kind: StartKind, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the previous terminal closes its session and flushes its log.
         // Its text is kept for the new session (nothing is kept from a session that never printed).
         self._auto_reconnect_task = None;
-        if self.auto_reconnect.is_counting_down() {
-            self.auto_reconnect.on_manual_reconnect();
-        }
+        // The one reset of the down period (and of the auto-reconnect history with it).
+        self.down_state
+            .reset_for(kind, Some(&mut self.auto_reconnect));
         if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
             self.kept = Some(old);
         }
@@ -587,16 +554,9 @@ impl StreamView {
         self._sub = None;
         self._obs = None;
         self.ended = None;
-        self.edit = None;
-        self.gate = None;
-        self.asked = None;
-        // The banner's question ends with the down period.
-        self.down_q.set(None);
-        self.banner_aside = false;
         self.last_login = None;
         self.established = false;
         self.popover = None;
-        self.retry_at = None;
         self.restart_guard.new_attempt();
         self.resends_password =
             self.plan.telnet().is_some_and(|t| t.login.is_some()) && self.plan.password().is_some();
@@ -794,7 +754,8 @@ impl StreamView {
         let enabled = crate::reconnect::enabled(&crate::app::settings(cx));
         let now = Instant::now();
         let min_delay = self
-            .retry_at
+            .down_state
+            .retry_at()
             .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
         let Some((generation, delay)) = self.auto_reconnect.on_disconnect_at(
             self.transport(),
@@ -882,17 +843,13 @@ impl StreamView {
         // delivers `on_term_changed`.
         let st = self.live_status(cx);
         // Back-off: an attempt that never connected makes the next one wait longer.
-        if st.was_connected() {
-            self.failures = 0;
-            if !self.established {
-                self.established = true;
-                self.auto_reconnect.on_connected();
-            }
-        } else {
-            self.failures = self.failures.saturating_add(1);
+        if st.was_connected() && !self.established {
+            self.established = true;
+            self.auto_reconnect.on_connected();
         }
-        let wait = retry_delay(self.failures);
-        self.retry_at = Some(Instant::now() + wait);
+        self.down_state
+            .attempt_ended(st.was_connected(), Instant::now());
+        let wait = retry_delay(self.down_state.failures());
         let reason = Reason::from_end(self.transport(), &end, st.was_connected());
         let retryable =
             !end.is_clean() && crate::reconnect::is_retryable_end(self.transport(), &end, &reason);
@@ -934,7 +891,7 @@ impl StreamView {
         }
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
         // (review F2).
-        if crate::pane_question::pane_key(self.banner_aside, &ks.key)
+        if crate::pane_question::pane_key(self.down_state.banner_aside, &ks.key)
             == crate::pane_question::PaneKey::BringBack
         {
             cx.stop_propagation();
@@ -1082,7 +1039,7 @@ impl StreamView {
 
     /// The edit form is open: only while down, so a new attempt can never leave a form behind.
     fn edit_open(&self) -> bool {
-        self.down() && self.edit.is_some()
+        self.down() && self.down_state.edit.is_some()
     }
 
     /// An open form holds the keyboard like a prompt does.
@@ -1121,11 +1078,7 @@ impl StreamView {
         if !self.down() {
             return false;
         }
-        let now = Instant::now();
-        let gate = self
-            .gate
-            .get_or_insert_with(|| disconnect::LetterGate::new(now));
-        let ok = gate.press(now);
+        let ok = self.down_state.press(true, Instant::now());
         if !ok {
             self.repaint_after(Duration::from_millis(1500), cx);
             cx.notify();
@@ -1148,7 +1101,7 @@ impl StreamView {
     /// opened): the dialog is modal, so the wait ends here and a cancelled question gives the banner back
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
-        self.asked = None;
+        self.down_state.asked = None;
         if self.auto_reconnect.is_attempting() || self.auto_reconnect.is_counting_down() {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
@@ -1158,7 +1111,7 @@ impl StreamView {
 
     /// The banner letters are inert while a reconnect asked of the root has not started.
     fn reconnecting(&self) -> bool {
-        disconnect::reconnect_pending(self.asked, Instant::now())
+        self.down_state.reconnecting(Instant::now())
     }
 
     /// Reconnect (R, Enter, the button): an edited tab retries what was edited; any other asks the
@@ -1172,12 +1125,12 @@ impl StreamView {
     }
 
     fn trigger_reconnect(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.answered = self.banner_id();
-        if self.edited {
-            self.start(window, cx);
+        self.down_state.answer_banner(self.down());
+        if self.down_state.edited() {
+            self.start(StartKind::RestartSame, window, cx);
             return;
         }
-        self.asked = Some(Instant::now());
+        self.down_state.ask(Instant::now());
         cx.emit(StreamEvent::ReconnectRequested { auto });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
@@ -1200,7 +1153,7 @@ impl StreamView {
             Action::Close => {
                 self.auto_reconnect.cancel();
                 self._auto_reconnect_task = None;
-                self.answered = self.banner_id();
+                self.down_state.answer_banner(self.down());
                 cx.emit(StreamEvent::Close)
             }
         }
@@ -1212,7 +1165,7 @@ impl StreamView {
         }
         self.auto_reconnect.cancel();
         self._auto_reconnect_task = None;
-        self.banner_aside = false;
+        self.down_state.banner_aside = false;
         let kind = self.form_kind();
         let initial: Vec<String> = match &self.plan.target {
             StreamTarget::Telnet { session: t, .. } => vec![
@@ -1222,7 +1175,7 @@ impl StreamView {
             ],
             StreamTarget::Serial(s) => vec![s.port.clone()],
         };
-        self.edit = Some(EditForm::open(
+        self.down_state.edit = Some(EditForm::open(
             kind,
             &initial,
             opener,
@@ -1239,7 +1192,7 @@ impl StreamView {
             FieldEvent::Submit => self.submit_edit(window, cx),
             FieldEvent::Cancel => self.close_edit(cx),
             FieldEvent::Changed => {
-                if let Some(e) = self.edit.as_mut() {
+                if let Some(e) = self.down_state.edit.as_mut() {
                     e.undo_opening_echo(cx);
                     e.mark_error(None, cx);
                 }
@@ -1248,7 +1201,7 @@ impl StreamView {
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.edit.take().is_some() {
+        if self.down_state.edit.take().is_some() {
             cx.emit(StreamEvent::WantsFocus);
             cx.notify();
         }
@@ -1258,13 +1211,18 @@ impl StreamView {
         if !self.edit_open() {
             return;
         }
-        let Some((kind, values)) = self.edit.as_ref().map(|e| (e.kind(), e.values(cx))) else {
+        let Some((kind, values)) = self
+            .down_state
+            .edit
+            .as_ref()
+            .map(|e| (e.kind(), e.values(cx)))
+        else {
             return;
         };
         match disconnect::validate(kind, &values) {
             Ok(t) => self.retry_edited(t, window, cx),
             Err(e) => {
-                if let Some(f) = self.edit.as_mut() {
+                if let Some(f) = self.down_state.edit.as_mut() {
                     f.mark_error(Some(e), cx);
                 }
                 cx.notify();
@@ -1278,9 +1236,8 @@ impl StreamView {
         if !self.down() {
             return;
         }
-        self.auto_reconnect.reset_for_new_target();
         self._auto_reconnect_task = None;
-        self.answered = self.banner_id();
+        self.down_state.answer_banner(self.down());
         self.plan.release_password();
         self.plan.set_password(None);
         match &mut self.plan.target {
@@ -1297,14 +1254,13 @@ impl StreamView {
         }
         let host = self.plan.host();
         self.plan.label = host.clone();
-        self.edited = true;
         cx.emit(StreamEvent::TitleChanged);
         // The log of this attempt describes the edited target.
         if let Some(l) = self.settings.log.as_mut() {
             l.host = host;
             l.title = self.plan.label.clone();
         }
-        self.start(window, cx);
+        self.start(StartKind::Edited, window, cx);
     }
 
     /// Test hook: retarget this tab as "Edit and retry" does (marks the tab down first).
@@ -1356,18 +1312,13 @@ impl StreamView {
     /// The banner is shown to the user again (moved into the window's dialog, or back from "not
     /// now"): its quiet rule counts from now (review F3).
     fn banner_shown_again(&mut self) {
-        if !self.down() {
-            return;
-        }
-        match self.gate.as_mut() {
-            Some(g) => g.restart(Instant::now()),
-            None => self.gate = Some(disconnect::LetterGate::new(Instant::now())),
-        }
+        self.down_state
+            .banner_shown_again(self.down(), Instant::now());
     }
 
     /// Bring a banner set aside with "not now" back.
     fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
-        self.banner_aside = false;
+        self.down_state.banner_aside = false;
         self.banner_shown_again();
         cx.emit(StreamEvent::ClaimKeyboard);
         cx.notify();
@@ -1375,19 +1326,12 @@ impl StreamView {
 
     /// The banner comes up now (in the pane or the window): the quiet rule counts from here.
     fn banner_shown(&mut self) {
-        if self.down() && self.gate.is_none() {
-            self.gate = Some(disconnect::LetterGate::new(Instant::now()));
-        }
+        self.down_state.banner_shown(self.down(), Instant::now());
     }
 
     /// The banner's question id while the session is down (one per down period).
     fn banner_id(&self) -> Option<QuestionId> {
-        if !self.down() {
-            return None;
-        }
-        let id = self.down_q.get().unwrap_or_else(QuestionId::alloc);
-        self.down_q.set(Some(id));
-        Some(id)
+        self.down_state.banner_id(self.down())
     }
 
     /// The banner as a question (`pane_question`): it fits when the pane below the bar is big
@@ -1408,7 +1352,7 @@ impl StreamView {
             id,
             kind: Kind::Disconnected,
             fits,
-            set_aside: self.banner_aside && !self.edit_open(),
+            set_aside: self.down_state.banner_aside && !self.edit_open(),
         })
     }
 
@@ -1421,6 +1365,7 @@ impl StreamView {
     pub fn question_focus(&self, cx: &App) -> FocusHandle {
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -1434,7 +1379,7 @@ impl StreamView {
     pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.dialog_focus.clone()];
         if self.edit_open()
-            && let Some(e) = &self.edit
+            && let Some(e) = &self.down_state.edit
         {
             v.extend(e.handles(cx));
         }
@@ -1443,7 +1388,7 @@ impl StreamView {
 
     /// The last banner the user acted on.
     pub fn answered(&self) -> Option<QuestionId> {
-        self.answered
+        self.down_state.answered
     }
 
     /// The dialog's body for banner `id`, or None when that banner is not up any more.
@@ -1501,7 +1446,7 @@ impl StreamView {
             return;
         }
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
-            self.banner_aside = true;
+            self.down_state.banner_aside = true;
             cx.emit(StreamEvent::WantsFocus);
             cx.notify();
             return;
@@ -1534,18 +1479,23 @@ impl StreamView {
     fn with_banner<R>(&self, reason: Reason, f: impl FnOnce(DownBanner<'_>) -> R) -> R {
         let shown = reason.shown();
         let wait = self
-            .retry_at
+            .down_state
+            .retry_at()
             .map(|r| r.saturating_duration_since(Instant::now()))
             .filter(|d| !d.is_zero())
             .map(|d| d.as_secs() + 1);
         let mut notes = Vec::new();
-        if self.failures >= 2 {
-            notes.push(format!("{} attempts in a row failed.", self.failures));
+        if self.down_state.failures() >= 2 {
+            notes.push(format!(
+                "{} attempts in a row failed.",
+                self.down_state.failures()
+            ));
         }
         if self.resends_password {
             notes.push("Reconnecting sends the saved password again.".into());
         }
         if self
+            .down_state
             .gate
             .as_ref()
             .is_some_and(|g| g.note_visible(Instant::now()))
@@ -1559,7 +1509,7 @@ impl StreamView {
             StreamTarget::Telnet { session: t, .. } => disconnect::target_label(&t.host, t.port),
             StreamTarget::Serial(s) => disconnect::target_label(&s.port, 0),
         };
-        let form = self.edit.as_ref().filter(|_| self.edit_open());
+        let form = self.down_state.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.plan.bookmark_id.is_some(), self.plan.private);
         f(DownBanner {
             shown: &shown,
@@ -1601,7 +1551,7 @@ impl StreamView {
                         Kind::Disconnected.short()
                     ))
                     .on_click(cx.listener(|this, _e, _w, cx| {
-                        if this.banner_aside {
+                        if this.down_state.banner_aside {
                             this.bring_banner_back(cx);
                         } else {
                             cx.emit(StreamEvent::ClaimKeyboard);
@@ -2160,7 +2110,8 @@ mod tests {
         // 1. Respects may_retry(): when retry_at is in the future, fire_auto_reconnect does not fire.
         let gen_id = view.update(cx, |v, _| {
             v.auto_reconnect.on_connected();
-            v.retry_at = Some(Instant::now() + Duration::from_secs(30));
+            v.down_state
+                .set_retry_at_for_test(Some(Instant::now() + Duration::from_secs(30)));
             let (g, _) = v
                 .auto_reconnect
                 .on_disconnect(
