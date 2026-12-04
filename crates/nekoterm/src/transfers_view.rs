@@ -496,6 +496,9 @@ pub enum RowAction {
     RetrySaved,
     /// Take a finished row out of the ledger.
     Remove,
+    /// A finished transfer whose local path is known: open its folder in the system file
+    /// manager ([`folder_to_show`]).
+    ShowInFolder,
 }
 
 impl RowAction {
@@ -506,6 +509,7 @@ impl RowAction {
             RowAction::Cancel => "Cancel",
             RowAction::Retry | RowAction::RetrySaved => "Retry",
             RowAction::Remove => REMOVE_LABEL,
+            RowAction::ShowInFolder => "Show in folder",
         }
     }
 
@@ -586,14 +590,40 @@ pub fn actions_for(
     out
 }
 
-/// The buttons of `row`.
+/// The buttons of `row`: those of [`actions_for`], with Show in folder first on a finished
+/// transfer whose local path is known ([`folder_to_show`]).
 pub fn row_actions(row: &UnifiedTransferRow) -> Vec<RowAction> {
-    actions_for(
+    let mut out = actions_for(
         ActionSource::of(row),
         row.protocol,
         row.status,
         !row.local_path.is_empty() && !row.remote_path.is_empty(),
-    )
+    );
+    if folder_to_show(row).is_some() {
+        out.insert(0, RowAction::ShowInFolder);
+    }
+    out
+}
+
+/// The local folder Show in folder opens for `row`: for a finished download or upload with a
+/// local path, the folder that holds the file (a folder transfer: that folder itself). None for
+/// a transfer that did not finish or has no usable local path. Whether it is still there is
+/// checked when it is opened, off the UI thread.
+pub fn folder_to_show(row: &UnifiedTransferRow) -> Option<std::path::PathBuf> {
+    if row.status != TransferStatus::Completed || row.local_path.trim().is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(&row.local_path);
+    // A relative path names a folder of whatever the working directory is: not offered.
+    if !p.is_absolute() {
+        return None;
+    }
+    if row.is_dir {
+        return Some(p.to_path_buf());
+    }
+    p.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
 }
 
 /// A key for the button of `action` on the row `row_id`, for the element id: the row's own identity,
@@ -670,10 +700,11 @@ pub fn panel_items(rows: &[UnifiedTransferRow]) -> Vec<PanelItem> {
 }
 
 pub fn more_text(n: usize) -> String {
-    format!("{n} more in the Transfers window")
+    format!("{n} more in the History window")
 }
 
-/// The count on the rail's Transfers icon: a number while something runs, "9+" past nine.
+/// The count on the rail's Files icon (History is its tab): a number while something runs,
+/// "9+" past nine.
 pub fn badge_text(running: usize) -> Option<String> {
     match running {
         0 => None,
@@ -1182,7 +1213,7 @@ impl Render for TransfersDialog {
             .child(modal_frame(
                 &p,
                 window,
-                "Transfers",
+                "History",
                 DIALOG_W,
                 body,
                 Some(footer),
@@ -1549,8 +1580,8 @@ mod tests {
         assert!(items.contains(&PanelItem::More(4)));
         // The header counts are of the whole group, not of what is drawn.
         assert!(items.contains(&header("Running", PANEL_LIVE_MAX + 2)));
-        assert_eq!(more_text(4), "4 more in the Transfers window");
-        assert_eq!(more_text(1), "1 more in the Transfers window");
+        assert_eq!(more_text(4), "4 more in the History window");
+        assert_eq!(more_text(1), "1 more in the History window");
     }
 
     #[test]
@@ -1638,6 +1669,84 @@ mod tests {
         );
         e.local_path.clear();
         assert_eq!(row_actions(&row_from_ledger(&e)), vec![RowAction::Remove]);
+    }
+
+    #[test]
+    fn a_finished_transfer_with_a_local_path_offers_show_in_folder() {
+        // An absolute path on this system (a drive on Windows).
+        let abs = |p: &str| {
+            if cfg!(windows) {
+                format!("C:{p}")
+            } else {
+                p.to_string()
+            }
+        };
+        let mut r = live_row(
+            "a",
+            TransferProtocol::Sftp,
+            TransferStatus::Completed,
+            1000,
+            1,
+        );
+        r.local_path = abs("/tmp/a.bin");
+        assert_eq!(
+            folder_to_show(&r),
+            Some(std::path::PathBuf::from(abs("/tmp"))),
+            "the folder that holds the file"
+        );
+        assert_eq!(row_actions(&r).first(), Some(&RowAction::ShowInFolder));
+        assert_eq!(RowAction::ShowInFolder.label(), "Show in folder");
+        assert!(!RowAction::ShowInFolder.is_primary());
+        // A folder transfer: the folder itself.
+        r.is_dir = true;
+        r.local_path = abs("/tmp/photos");
+        assert_eq!(
+            folder_to_show(&r),
+            Some(std::path::PathBuf::from(abs("/tmp/photos")))
+        );
+        // Not finished, or no local path (or only a bare name): not offered.
+        for st in [
+            TransferStatus::Active,
+            TransferStatus::Failed,
+            TransferStatus::Interrupted,
+            TransferStatus::Cancelled,
+        ] {
+            let mut x = r.clone();
+            x.status = st;
+            assert_eq!(folder_to_show(&x), None, "{st:?}");
+            assert!(!row_actions(&x).contains(&RowAction::ShowInFolder));
+        }
+        let mut x = r.clone();
+        x.local_path = "  ".into();
+        assert_eq!(folder_to_show(&x), None);
+        x.is_dir = false;
+        x.local_path = "a.bin".into();
+        assert_eq!(folder_to_show(&x), None);
+        // A relative path (a folder of whatever the working directory is): not offered.
+        for (p, dir) in [("dl/a.bin", false), ("dl", true), ("./a.bin", false)] {
+            x.local_path = p.into();
+            x.is_dir = dir;
+            assert_eq!(folder_to_show(&x), None, "{p}");
+        }
+        if cfg!(windows) {
+            // Rooted but without a drive: relative to the current drive.
+            x.local_path = "/tmp/a.bin".into();
+            x.is_dir = false;
+            assert_eq!(folder_to_show(&x), None);
+        }
+        // A finished saved row: Show in folder, then Remove.
+        let mut e = ledger_entry(
+            "sftp:y",
+            TransferProtocol::Sftp,
+            TransferDirection::Download,
+            TransferStatus::Completed,
+            1,
+        );
+        e.local_path = abs("/home/u/Downloads/y.bin");
+        assert_eq!(
+            row_actions(&row_from_ledger(&e)),
+            vec![RowAction::ShowInFolder, RowAction::Remove]
+        );
     }
 
     #[test]

@@ -229,38 +229,42 @@ impl Root {
         cx.defer(move |cx| data.update(cx, |d, cx| d.refresh(cx)));
     }
 
-    /// The count drawn on the Server rail icon, with the sentence for its tooltip.
-    pub(super) fn server_badge(
+    /// The one badge on the Files icon: the transfers running in every window (History's count),
+    /// in the failure colour and ending in "!" while a Server transfer of a terminal that is not
+    /// focused failed and was not dismissed (`transfer_strip::files_badge_text`). The transfers
+    /// waiting for their terminal are told in the tooltip (`transfer_strip::badge_note`), not as
+    /// a second number.
+    pub(super) fn files_badge(
         &self,
+        running: usize,
         unfocused: Unfocused,
         p: &crate::ui::palette::Palette,
-    ) -> Option<(gpui::AnyElement, String)> {
-        let text = crate::transfer_strip::badge_text(unfocused)?;
-        let note = crate::transfer_strip::badge_note(unfocused).unwrap_or_default();
-        // A failure waiting for its terminal: the failure color, so it is not taken for a count.
+    ) -> Option<gpui::AnyElement> {
+        let text = crate::transfer_strip::files_badge_text(running, unfocused)?;
         let bg = if unfocused.failed > 0 {
             p.danger
         } else {
             p.accent
         };
-        let el = div()
-            .debug_selector(|| "rail-badge-files".to_string())
-            .absolute()
-            .bottom(px(2.0))
-            .right(px(3.0))
-            .min_w(px(14.0))
-            .h(px(14.0))
-            .px(px(3.0))
-            .rounded(px(7.0))
-            .bg(hsla(bg))
-            .text_color(hsla(crate::ui::palette::text_on(bg)))
-            .text_size(px(10.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(text)
-            .into_any_element();
-        Some((el, note))
+        Some(
+            div()
+                .debug_selector(|| "rail-badge-transfers".to_string())
+                .absolute()
+                .top(px(2.0))
+                .right(px(3.0))
+                .min_w(px(14.0))
+                .h(px(14.0))
+                .px(px(3.0))
+                .rounded(px(7.0))
+                .bg(hsla(bg))
+                .text_color(hsla(crate::ui::palette::text_on(bg)))
+                .text_size(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(text)
+                .into_any_element(),
+        )
     }
 }
 

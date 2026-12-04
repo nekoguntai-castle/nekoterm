@@ -158,7 +158,7 @@ pub fn route_change(old: &RouteIdentity, new: &RouteIdentity) -> RouteChange {
 /// can be resumed from Transfers on purpose.
 pub fn route_changed_notice(change: RouteChange, recorded: bool) -> String {
     let tail = if recorded {
-        "Uploads, downloads and deletes that had not started were dropped; transfers that had started are listed as cancelled in Transfers, where you can resume them."
+        "Uploads, downloads and deletes that had not started were dropped; transfers that had started are listed as cancelled in History, where you can resume them."
     } else {
         "Queued transfers were dropped (this private connection keeps no record of them)."
     };

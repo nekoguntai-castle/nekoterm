@@ -156,26 +156,36 @@ pub fn badge_text(u: Unfocused) -> Option<String> {
     }
 }
 
-/// The sentence added to the Server icon's tooltip for that count.
+/// The badge of the Files icon: `running` (the transfers running in every window, History.s
+/// count) and, from `u`, only whether a failure waits (the transfers of unfocused terminals that
+/// run are among `running`; one badge, never two numbers).
+pub fn files_badge_text(running: usize, u: Unfocused) -> Option<String> {
+    badge_text(Unfocused {
+        running,
+        failed: u.failed,
+    })
+}
+
+/// The sentence added to the Files icon's tooltip for the transfers of unfocused terminals.
 pub fn badge_note(u: Unfocused) -> Option<String> {
     let running = match u.running {
         0 => None,
         1 => Some(
-            " 1 transfer runs for a terminal that is not focused; it shows here when that terminal is."
+            " 1 transfer runs for a terminal that is not focused; it shows in the Server list when that terminal is focused."
                 .to_string(),
         ),
         n => Some(format!(
-            " {n} transfers run for terminals that are not focused; each shows here when its terminal is."
+            " {n} transfers run for terminals that are not focused; each shows in the Server list when its terminal is focused."
         )),
     };
     let failed = match u.failed {
         0 => None,
         1 => Some(
-            " 1 transfer failed for a terminal that is not focused; it shows here when that terminal is."
+            " 1 transfer failed for a terminal that is not focused; it shows in the Server list when that terminal is focused."
                 .to_string(),
         ),
         n => Some(format!(
-            " {n} transfers failed for terminals that are not focused; each shows here when its terminal is."
+            " {n} transfers failed for terminals that are not focused; each shows in the Server list when its terminal is focused."
         )),
     };
     match (running, failed) {
@@ -1246,5 +1256,17 @@ mod tests {
         // This computer hidden (or folded to a bar) and the Server list drawn.
         assert_eq!(local_strip_at(false, true), LocalStripAt::Server);
         assert_eq!(local_strip_at(false, false), LocalStripAt::Nowhere);
+    }
+
+    #[test]
+    fn the_files_icon_has_one_badge_the_running_count_marked_when_a_failure_waits() {
+        let u = |running, failed| Unfocused { running, failed };
+        // The waiting transfers are among the ones running in every window: no second number.
+        assert_eq!(files_badge_text(3, u(2, 0)).as_deref(), Some("3"));
+        assert_eq!(files_badge_text(0, u(0, 0)), None);
+        // A failure of an unfocused terminal marks it.
+        assert_eq!(files_badge_text(3, u(2, 1)).as_deref(), Some("3!"));
+        assert_eq!(files_badge_text(0, u(0, 2)).as_deref(), Some("!"));
+        assert_eq!(files_badge_text(12, u(0, 1)).as_deref(), Some("9+!"));
     }
 }

@@ -1,6 +1,6 @@
 //! The transfer strip drawn at the bottom of a docked file list (This computer, Server): the
 //! window's transfers whose recorded route is that list (`transfer_strip`), one or two lines a
-//! row with Pause / Resume / Cancel / Retry (the Transfers view's row actions) and an x on a row
+//! row with Pause / Resume / Cancel / Retry (the History view's row actions) and an x on a row
 //! that does not run any more. It takes no space when it has nothing to show.
 //!
 //! [`StripData`] is the window's one copy of what the strips hold. It looks at the window's live
@@ -508,7 +508,7 @@ impl Render for TransferStrip {
                     .text_size(px(11.0))
                     .text_color(hsla(p.accent_fg))
                     .cursor_pointer()
-                    .tooltip(chrome_tooltip("Open the Transfers window", p))
+                    .tooltip(chrome_tooltip("Open the History window", p))
                     .on_click(move |_e, window, cx| {
                         if let Some(r) = root.upgrade() {
                             r.update(cx, |r, cx| r.open_transfers_window(window, cx));

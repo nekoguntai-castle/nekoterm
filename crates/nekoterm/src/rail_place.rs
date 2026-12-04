@@ -1,8 +1,8 @@
 //! Where the toolbar is (step 4 of the movable toolbar and panel views), as plain data.
 //!
-//! The toolbar is the strip of view icons (Bookmarks, Server, This computer, Recent, Transfers,
-//! Quick commands; called the rail in the code). It is attached to an edge of the terminal window
-//! ([`Place::Attached`], the left one by default, which is the look it always had) or floats in a
+//! The toolbar is the strip of view icons (Bookmarks, Files for This computer, Server and
+//! History, Recent, Quick commands; called the rail in the code). It is attached to an edge of
+//! the terminal window ([`Place::Attached`], the left one by default, which is the look it always had) or floats in a
 //! small window of its own ([`Place::Floating`]). It runs along its edge: vertical on the left and
 //! right, horizontal on the top and bottom, horizontal when floating ([`Place::orientation`]).
 //!
