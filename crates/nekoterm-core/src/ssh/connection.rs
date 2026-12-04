@@ -40,6 +40,8 @@ pub struct SshConnection {
     user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
     host_key: Option<String>,
+    /// That key was already in `known_hosts` for the host when this connection was made.
+    host_key_known: bool,
     /// Set once the connection is registered in the share pool. A pooled connection is shared with
     /// tabs that did not ask for forwarding, so it takes no forwarding grant after connecting.
     pooled: AtomicBool,
@@ -175,6 +177,7 @@ impl SshConnection {
             };
             let known = known_hosts::known_algorithms(&known_path, &key_host, key_port);
             let seen_key = Arc::new(Mutex::new(None));
+            let seen_known = Arc::new(AtomicBool::new(false));
             let handler = ClientHandler {
                 prompter: prompter.clone(),
                 hop: hop.clone(),
@@ -193,6 +196,7 @@ impl SshConnection {
                 banner_bytes: 0,
                 banners: 0,
                 seen_key: seen_key.clone(),
+                seen_known: seen_known.clone(),
                 session_trust: opts.session_trust.clone(),
             };
             prompter.progress(Progress::Handshake {
@@ -275,6 +279,7 @@ impl SshConnection {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                     x11,
+                    host_key_known: seen_known.load(Ordering::Relaxed),
                     agent_forward,
                     defaults: ShellOptions {
                         pty: true,
@@ -334,6 +339,12 @@ impl SshConnection {
     /// to it.
     pub fn host_key_fingerprint(&self) -> Option<&str> {
         self.host_key.as_deref()
+    }
+
+    /// Whether the presented host key was already trusted (in `known_hosts`) before this
+    /// connection, as opposed to accepted by the user or the policy just now.
+    pub fn host_key_was_known(&self) -> bool {
+        self.host_key_known
     }
 
     /// Defaults for [`SshConnection::open_shell`] taken from the connect options.

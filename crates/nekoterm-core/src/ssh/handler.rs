@@ -180,6 +180,8 @@ pub(crate) struct ClientHandler {
     /// The fingerprint of the host key this hop's server presented (set before the key is
     /// judged; the connection only goes on when the key was accepted).
     pub seen_key: Arc<Mutex<Option<String>>>,
+    /// Set when that key was already in `known_hosts` for the host (not accepted just now).
+    pub seen_known: Arc<std::sync::atomic::AtomicBool>,
     /// Private connection: accepted keys stay in memory (see `session_trust`).
     pub session_trust: Option<Arc<super::SessionHostKeys>>,
 }
@@ -229,7 +231,11 @@ impl ClientHandler {
         }
         let session_only = self.session_trust.is_some();
         match checked.status {
-            HostKeyStatus::Known => Ok(true),
+            HostKeyStatus::Known => {
+                self.seen_known
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(true)
+            }
             HostKeyStatus::Revoked => Err(SshError::HostKeyRevoked { host, port }),
             HostKeyStatus::Unknown { other_types } => {
                 let rejected = || SshError::HostKeyRejected {
