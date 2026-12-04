@@ -97,6 +97,7 @@ mod selftest;
 mod session;
 mod session_restore;
 mod settings_ui;
+mod share_chip;
 mod shell_hint;
 mod shell_picker;
 mod shell_state;

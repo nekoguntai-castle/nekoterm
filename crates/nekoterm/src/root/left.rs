@@ -716,7 +716,9 @@ impl Root {
             Some(b) => self.connect_bookmark(b, Dest::Files(Placement::Dock), window, cx),
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -815,6 +817,7 @@ impl Root {
             host,
             state,
         });
+        self.sync_share_roster(cx);
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1305,6 +1308,7 @@ impl Root {
     /// A browser leaves the panel: its transfers are cancelled and the clean-up of partial files
     /// is waited for when the app quits.
     fn retire_dock(&mut self, old: Dock, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_share_roster(cx);
         self.track_cleanup(&old.state.view, window, cx);
         self.pending.drop_pane(old.id);
         self.sync_unlock_dialog(window, cx);
@@ -1405,7 +1409,12 @@ impl Root {
                 }
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
-            SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
+            SshEvent::SeparateConnection => self.separate_connection_question(id, window, cx),
+            SshEvent::TitleChanged => {
+                self.sync_share_roster(cx);
+                cx.notify();
+            }
+            SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
                 if let Some(v) = self.dock_view(id)
                     && let Some(f) = v.read(cx).files_view()
@@ -2223,13 +2232,16 @@ impl Root {
                     .and_then(|(k, _)| self.dock_at(k))
                     .and_then(|i| match &self.docks[i].state.view {
                         Pane::Ssh(v) => {
-                            let n = v.read(cx).shared_channels();
+                            let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                             (n > 1).then_some(n)
                         }
                         _ => None,
                     });
                 let tip = match shared {
-                    Some(n) => format!("{label}\nShared SSH connection ({n} channels)"),
+                    Some(n) => format!(
+                        "{label}\n{}",
+                        crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                    ),
                     None => label.clone(),
                 };
                 (p.side_remote, label, tip)
