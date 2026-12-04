@@ -1146,7 +1146,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 let mut paused = false;
                 for _ in 0..40 {
                     match q.state(id) {
-                        Some(TransferState::Paused) => {
+                        Some(TransferState::Paused | TransferState::WaitingForAnswer { .. }) => {
                             paused = true;
                             break;
                         }
@@ -1177,7 +1177,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             let st = tokio::time::timeout(Duration::from_secs(90), async {
                 loop {
                     match q.state(id) {
-                        Some(TransferState::Paused) => {
+                        Some(TransferState::Paused | TransferState::WaitingForAnswer { .. }) => {
                             q.resume(id);
                         }
                         Some(s) if s.is_terminal() => return s,
