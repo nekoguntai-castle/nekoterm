@@ -49,6 +49,12 @@ pub fn interval_for(channel: Channel) -> u64 {
     }
 }
 
+/// A skipped version that is not newer than the running build means nothing: the update to it (or to
+/// something newer) was installed. The Updates page does not show it, and it is cleared.
+pub fn skip_is_stale(skipped: Option<Version>, running: Option<Version>) -> bool {
+    matches!((skipped, running), (Some(s), Some(r)) if s <= r)
+}
+
 /// The version this build runs, parsed strictly. `None` (never a fallback such as `0.0.0`, which
 /// would offer every release forever) turns updating off.
 pub fn parse_running(cargo_pkg_version: &str) -> Option<Version> {
@@ -1719,6 +1725,30 @@ mod tests {
                 Channel::ReleaseCandidates
             ),
             Duration::from_secs(1200)
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_skip_tests {
+    use super::*;
+
+    #[test]
+    fn a_skip_at_or_below_the_running_version_is_stale() {
+        let v = |a, b, c| Version::new(a, b, c);
+        assert!(!skip_is_stale(None, Some(v(0, 1, 0))));
+        assert!(
+            !skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 1, 0))),
+            "still ahead"
+        );
+        assert!(
+            skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 2, 0))),
+            "installed"
+        );
+        assert!(skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 3, 0))), "passed");
+        assert!(
+            !skip_is_stale(Some(v(0, 2, 0)), None),
+            "no running version: nothing to compare"
         );
     }
 }

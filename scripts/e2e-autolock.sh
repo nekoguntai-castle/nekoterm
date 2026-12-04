@@ -14,6 +14,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-autolock}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
 DATA="$OUT/data"

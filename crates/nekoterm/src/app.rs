@@ -118,6 +118,11 @@ impl Services {
         // everything else that wants the handle (or forgets it) must not queue behind it.
         let generation = self.secret_generation.load(Ordering::SeqCst);
         let s = self.store.secret_store()?;
+        if s.kind() == nekoterm_store::secrets::BackendKind::Keychain {
+            // The keychain answered (a first probe, or the breaker closed): what was said about it
+            // no longer holds, whoever asked and whether or not anything was stored.
+            crate::lasting_status::keychain_ok();
+        }
         let mut g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
         if self.secret_generation.load(Ordering::SeqCst) == generation {
             *g = Some(CachedSecretStore {

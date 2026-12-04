@@ -4265,7 +4265,12 @@ impl SshView {
     /// the *server* talking: it gets a yellow "SERVER" badge, a thick yellow border and a
     /// warning, every server line is prefixed with `| ` and its prompt with `> `, and the server's
     /// name is never used as the title. Nothing the server writes can look like our own dialogs.
-    fn prompt_text(req: Option<&PromptReq>, cur: usize, pal: &Palette) -> PromptText {
+    fn prompt_text(
+        req: Option<&PromptReq>,
+        cur: usize,
+        keychain: Option<&str>,
+        pal: &Palette,
+    ) -> PromptText {
         let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
         let mut title = String::new();
         let mut hint = String::from("Enter to confirm, Esc to cancel");
@@ -4273,9 +4278,7 @@ impl SshView {
         let mut danger = false;
         // Why no saved password was offered (a lasting status of the session, not a one-time note).
         let keychain_line = |lines: &mut Vec<(String, nekoterm_store::Color)>| {
-            if let Some(l) = crate::lasting_status::keychain_prompt_line(
-                crate::lasting_status::keychain_reason().as_deref(),
-            ) {
+            if let Some(l) = crate::lasting_status::keychain_prompt_line(keychain) {
                 lines.push((l, pal.warn));
             }
         };
@@ -4316,6 +4319,9 @@ impl SshView {
                         .map(|l| (format!("| {l}"), pal.server_text)),
                 );
                 hint = "Enter to send your answer to the server, Esc to cancel".into();
+                if crate::connect::prompter::is_single_password_prompt(req) {
+                    keychain_line(&mut lines);
+                }
             }
             Some(PromptReq::Unknown { info, .. }) => {
                 title = format!("Unknown host {}", info.hop.describe());
@@ -4424,6 +4430,7 @@ impl SshView {
             p.fields.get(p.cur).is_some(),
             p.note.as_deref(),
             p.keys.is_some(),
+            crate::lasting_status::keychain_reason().as_deref(),
             pal,
         )
     }
@@ -4445,7 +4452,8 @@ impl SshView {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Vec<AnyElement>, Option<AnyElement>) {
-        let t = Self::prompt_text(p.req.as_ref(), p.cur, pal);
+        let keychain = crate::lasting_status::keychain_reason();
+        let t = Self::prompt_text(p.req.as_ref(), p.cur, keychain.as_deref(), pal);
         let id = p.id;
         let server = t.server_hop.is_some();
         let border = if t.danger {
@@ -5366,9 +5374,10 @@ fn prompt_shape_of(
     has_field: bool,
     note: Option<&str>,
     yes_no: bool,
+    keychain: Option<&str>,
     pal: &Palette,
 ) -> Shape {
-    let t = SshView::prompt_text(req, cur, pal);
+    let t = SshView::prompt_text(req, cur, keychain, pal);
     let mut rows = Vec::new();
     rows.push(match &t.server_hop {
         Some(h) => Row::text(&format!("SERVER  {h} asks:")),
@@ -6586,7 +6595,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn new_host_key() -> Shape {
@@ -6601,7 +6610,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, false, None, true, &pal())
+        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
     }
 
     fn user_name() -> Shape {
@@ -6613,7 +6622,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn changed_host_key() -> Shape {
@@ -6634,7 +6643,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn banner() -> Shape {
@@ -6687,6 +6696,56 @@ mod question_shape_tests {
         assert!(
             min_width(&new_host_key(), FS) >= 50.0 * cw,
             "fingerprint on one line"
+        );
+    }
+
+    #[test]
+    fn the_password_question_with_the_keychain_line_still_fits_a_quarter_pane() {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Password {
+            req: PasswordRequest {
+                hop: hop(),
+                attempt: 2,
+            },
+            reply,
+        };
+        // The worst case: the longest reason the line can carry (it is cut at 160 characters).
+        let long = "The system keychain did not answer, so saved passwords are not used and you will be asked for them. ".repeat(5);
+        let with = prompt_shape_of(Some(&req), 0, true, None, false, Some(&long), &pal());
+        let without = prompt_shape_of(Some(&req), 0, true, None, false, None, &pal());
+        assert_eq!(with.rows.len(), without.rows.len() + 1, "one more row");
+        for size in [FULL, HALF_W, HALF_H, QUARTER] {
+            assert!(fits_with_margin(&with, size), "with the line at {size:?}");
+        }
+    }
+
+    #[test]
+    fn a_keyboard_interactive_password_round_gets_the_keychain_line_and_other_rounds_do_not() {
+        let mk = |text: &str| {
+            let (reply, _rx) = oneshot::channel();
+            PromptReq::Kbd {
+                req: nekoterm_core::ssh::KbdIntRequest {
+                    hop: hop(),
+                    name: nekoterm_core::ssh::Untrusted::line("", 80),
+                    instructions: nekoterm_core::ssh::Untrusted::line("", 80),
+                    prompts: vec![nekoterm_core::ssh::KbdPrompt {
+                        text: nekoterm_core::ssh::Untrusted::line(text, 200),
+                        echo: false,
+                    }],
+                },
+                reply,
+            }
+        };
+        let has_line = |r: &PromptReq| {
+            SshView::prompt_text(Some(r), 0, Some("keychain down"), &pal())
+                .lines
+                .iter()
+                .any(|(l, _)| l.starts_with("Saved passwords are not being used"))
+        };
+        assert!(has_line(&mk("Password: ")));
+        assert!(
+            !has_line(&mk("Verification code: ")),
+            "a one-time code is not a saved password"
         );
     }
 

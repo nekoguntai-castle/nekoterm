@@ -79,13 +79,30 @@ pub fn reset_keychain_note() {
 /// itself is made once. Any other error is specific to this connection and always shown.
 fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<String> {
     let text = crate::app::describe_store_error_for(services, e);
+    // A probe started for the keychain can answer after the person chose the vault: not news.
+    let vault = services
+        .store()
+        .settings()
+        .map(|s| crate::lasting_status::vault_chosen(s.secret_backend))
+        .unwrap_or(false);
+    crate::lasting_status::with_global(|k| note_for(k, what, &text, e, vault))
+}
+
+/// The decision of [`keychain_note`] on a given status (pure, so it is tested without the global).
+fn note_for(
+    status: &mut crate::lasting_status::KeychainStatus,
+    what: &str,
+    text: &str,
+    e: &StoreError,
+    vault_chosen: bool,
+) -> Option<String> {
     if matches!(
         e,
         StoreError::KeychainNotAnswering
             | StoreError::KeychainCancelled
             | StoreError::KeychainStillWaiting
             | StoreError::KeychainNotRunning
-    ) && !crate::lasting_status::keychain_failed(&text)
+    ) && !status.note(text, vault_chosen)
     {
         return None;
     }
@@ -456,44 +473,103 @@ mod tests {
 
     #[test]
     fn the_keychain_note_is_shown_once_per_session_but_other_errors_always() {
-        let (svc, _store) = services_with_vault();
-        reset_keychain_note();
-        let first = keychain_note(
+        // A local status, not the process-wide one: other tests read that one.
+        use crate::lasting_status::KeychainStatus;
+        let mut st = KeychainStatus::default();
+        let did_not_answer = "The system keychain did not answer.";
+        let first = note_for(
+            &mut st,
             "Saved passwords are unavailable",
-            &svc,
+            did_not_answer,
             &StoreError::KeychainNotAnswering,
+            false,
         );
         assert!(first.is_some_and(|n| n.contains("did not answer")));
         for _ in 0..3 {
             assert!(
-                keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_none(),
+                note_for(
+                    &mut st,
+                    "x",
+                    did_not_answer,
+                    &StoreError::KeychainNotAnswering,
+                    false
+                )
+                .is_none(),
                 "not again on every connection"
             );
-            assert!(keychain_note("x", &svc, &StoreError::KeychainCancelled).is_none());
+            assert!(
+                note_for(
+                    &mut st,
+                    "x",
+                    "cancelled",
+                    &StoreError::KeychainCancelled,
+                    false
+                )
+                .is_none()
+            );
         }
         // The toast is made once, but the reason stays for every later tab's password prompt.
-        let line = crate::lasting_status::keychain_prompt_line(
-            crate::lasting_status::keychain_reason().as_deref(),
-        );
+        let line = crate::lasting_status::keychain_prompt_line(st.reason());
         assert!(
             line.is_some_and(|l| l.starts_with("Saved passwords are not being used: ")
                 && l.contains("cancelled")),
             "the lasting status stays after the one-time note"
         );
         assert!(
-            keychain_note("x", &svc, &StoreError::Keychain("boom".into())).is_some(),
+            note_for(
+                &mut st,
+                "x",
+                "boom",
+                &StoreError::Keychain("boom".into()),
+                false
+            )
+            .is_some(),
             "an error specific to this connection is always shown"
         );
         // A successful "Try again" makes the next failure news again.
-        reset_keychain_note();
-        assert_eq!(
-            crate::lasting_status::keychain_reason(),
-            None,
-            "cleared when it answers"
+        st.clear();
+        assert_eq!(st.reason(), None, "cleared when it answers");
+        assert!(
+            note_for(
+                &mut st,
+                "x",
+                did_not_answer,
+                &StoreError::KeychainNotAnswering,
+                false
+            )
+            .is_some()
         );
-        assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_some());
-        assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_none());
-        reset_keychain_note();
+        assert!(
+            note_for(
+                &mut st,
+                "x",
+                did_not_answer,
+                &StoreError::KeychainNotAnswering,
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_keychain_error_after_choosing_the_vault_records_nothing() {
+        use crate::lasting_status::KeychainStatus;
+        let mut st = KeychainStatus::default();
+        assert!(
+            note_for(
+                &mut st,
+                "x",
+                "late",
+                &StoreError::KeychainNotAnswering,
+                true
+            )
+            .is_none()
+        );
+        assert_eq!(
+            st.reason(),
+            None,
+            "the line would never go away in Vault mode"
+        );
     }
 
     fn weak_vault(store: &Store) -> nekoterm_store::Vault {

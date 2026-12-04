@@ -1043,7 +1043,7 @@ impl SyncDialog {
                 let _ = cx.update(|cx| {
                     // Applied: the updates the status bar and Settings were waiting on are in.
                     // (The next check says so again if the file is still newer.)
-                    crate::sync_auto::update_waiting(cx, |w| w.clear());
+                    crate::sync_auto::update_waiting(cx, |w| w.applied(outcome.revision));
                     // The hub's helpers need the app runtime; without it (a dialog hosted
                     // outside the app, as in the gpui tests) there is nothing to record or
                     // refresh.

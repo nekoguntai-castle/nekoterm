@@ -133,12 +133,18 @@ pub type NoticeStamp = (u64, [u8; 32]);
 pub struct SyncWaiting {
     seen: Option<NoticeStamp>,
     dismissed: Option<NoticeStamp>,
+    /// The newest revision this computer applied (a Sync dialog apply). A check that was already
+    /// running in another window may report an older or equal revision afterwards: it is not news.
+    applied: Option<u64>,
 }
 
 impl SyncWaiting {
     /// A check found updates. True when this is a file not noticed before (the caller may toast
     /// once); the status itself stays either way.
     pub fn note(&mut self, stamp: NoticeStamp) -> bool {
+        if self.applied.is_some_and(|a| stamp.0 <= a) {
+            return false;
+        }
         let new = self.seen != Some(stamp);
         self.seen = Some(stamp);
         new
@@ -151,7 +157,23 @@ impl SyncWaiting {
         self.dismissed = None;
     }
 
-    /// "Dismiss": hide the status for the file as it is now.
+    /// The updates up to `revision` were applied here (the Sync dialog): the status goes at once,
+    /// and a check that was already running and reports `revision` or older cannot bring it back.
+    pub fn applied(&mut self, revision: u64) {
+        self.applied = Some(self.applied.map_or(revision, |a| a.max(revision)));
+        if self.seen.is_some_and(|(r, _)| r <= revision) {
+            self.clear();
+        }
+    }
+
+    /// Everything is forgotten (another sync file, or the check was turned off): what was applied
+    /// to the old file says nothing about the new one.
+    pub fn forget(&mut self) {
+        *self = SyncWaiting::default();
+    }
+
+    /// "Dismiss": hide the status for the file as it is now. It lasts until the app is restarted
+    /// (it is not stored): a restart finds the waiting updates again and says so again.
     pub fn dismiss(&mut self) {
         self.dismissed = self.seen;
     }
@@ -1039,5 +1061,39 @@ mod waiting_tests {
         w.dismiss();
         w.note(A);
         assert_eq!(w.revision(), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod applied_tests {
+    use super::*;
+
+    #[test]
+    fn a_check_that_was_running_during_an_apply_cannot_bring_the_status_back() {
+        let mut w = SyncWaiting::default();
+        w.note((5, [1; 32]));
+        w.applied(5);
+        assert_eq!(w.badge(), None, "gone at once");
+        // The other window's check read the file before the apply and reports it afterwards.
+        assert!(!w.note((5, [1; 32])), "not news");
+        assert_eq!(w.badge(), None, "and not shown");
+        assert!(!w.note((4, [0; 32])), "older still");
+        assert_eq!(w.badge(), None);
+        // A file that really is newer than what was applied shows.
+        assert!(w.note((6, [2; 32])));
+        assert_eq!(w.revision(), Some(6));
+    }
+
+    #[test]
+    fn another_sync_file_forgets_what_was_applied_to_the_old_one() {
+        let mut w = SyncWaiting::default();
+        w.applied(9);
+        w.forget();
+        assert!(w.note((2, [3; 32])), "revision 2 of a new file is news");
+        assert_eq!(w.revision(), Some(2));
+        // A check that finds nothing newer clears the status but keeps what was applied.
+        w.applied(2);
+        w.clear();
+        assert!(!w.note((2, [3; 32])));
     }
 }
