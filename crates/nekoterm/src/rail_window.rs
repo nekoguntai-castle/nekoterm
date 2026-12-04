@@ -65,12 +65,72 @@ struct PlaceGlobal(Shared<Place>);
 
 impl Global for PlaceGlobal {}
 
-/// Where the floating window was last, as known in memory (newer than the setting while its
-/// write is on the way).
+/// Where the floating window was last (`ui.rail_window_bounds`): its top left corner as
+/// `open_window` takes it (`view_window::saved_rect`), None when never saved. A [`Shared`] value
+/// like the place: one writer, so an older corner never lands after a newer one, and a newer
+/// settings read (an import, an edit of the file) replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Origin(pub Option<(f32, f32)>);
+
+impl Shareable for Origin {
+    const KEY: &'static str = keys::WINDOW_BOUNDS;
+    const UNSAVED: &'static str = "Where the toolbar's window is could not be saved:";
+
+    fn rebase(self, before: Origin, after: Origin) -> Origin {
+        if before == after { self } else { after }
+    }
+
+    fn to_text(self) -> String {
+        self.0
+            .map_or_else(String::new, |(x, y)| rail_place::origin_text(x, y))
+    }
+
+    fn state(cx: &App) -> Shared<Origin> {
+        cx.try_global::<OriginGlobal>()
+            .map(|g| g.0)
+            .unwrap_or_default()
+    }
+
+    fn set_state(s: Shared<Origin>, cx: &mut App) {
+        cx.set_global(OriginGlobal(s));
+    }
+
+    /// Read only when the window opens: nothing to follow.
+    fn follow(_: &mut App) {}
+}
+
 #[derive(Default)]
-struct OriginGlobal(Option<(f32, f32)>);
+struct OriginGlobal(Shared<Origin>);
 
 impl Global for OriginGlobal {}
+
+/// The floating window's frame, as last measured on it (`rail_place::frame_of`): turns a place
+/// under the pointer into the origin the window is opened with. Measured on the toolbar's own
+/// window only (a terminal window may have a title bar of its own drawing, so another frame).
+#[derive(Default)]
+struct FrameGlobal(Option<(f32, f32)>);
+
+impl Global for FrameGlobal {}
+
+/// A float asked for before the frame was known: where the window was meant to draw. Taken once
+/// when the window opens; if it draws elsewhere it opens once more, corrected.
+#[derive(Default)]
+struct AimGlobal(Option<(f32, f32)>);
+
+impl Global for AimGlobal {}
+
+fn frame(cx: &App) -> Option<(f32, f32)> {
+    cx.try_global::<FrameGlobal>().and_then(|g| g.0)
+}
+
+/// Measure the floating window's frame (it opened or moved).
+fn measure_frame(window: &Window, cx: &mut App) {
+    let drawn = window.bounds().origin;
+    let at = view_window::saved_rect(window);
+    if let Some(f) = rail_place::frame_of((f32::from(drawn.x), f32::from(drawn.y)), (at.x, at.y)) {
+        cx.set_global(FrameGlobal(Some(f)));
+    }
+}
 
 /// Where the toolbar is now (the app-wide place).
 pub fn place(cx: &App) -> Place {
@@ -104,15 +164,20 @@ pub fn back_to_edge(cx: &mut App) {
     set(Place::default(), cx);
 }
 
-/// Float the toolbar with its window's top left corner at `origin` (screen coordinates; None:
-/// where it was last). A toolbar floating already moves there: its window closes and opens
-/// again at the new place (gpui has no call that moves a window).
-pub fn float_at(origin: Option<(f32, f32)>, cx: &mut App) {
-    if let Some((x, y)) = origin {
+/// Float the toolbar with its window's drawing area starting at `drawn` (screen coordinates, as
+/// pointer points count; None: where it was last). It is turned into the origin the window opens
+/// with by the window's frame ([`FrameGlobal`]; not measured yet: the window is measured when it
+/// opens and, if it draws elsewhere, opens once more). A toolbar floating already moves there:
+/// its window closes and opens again at the new place (gpui has no call that moves a window).
+pub fn float_at(drawn: Option<(f32, f32)>, cx: &mut App) {
+    if let Some(d) = drawn {
+        let f = frame(cx);
+        cx.set_global(AimGlobal(f.is_none().then_some(d)));
+        let (x, y) = rail_place::windowed_origin(d, f);
         remember_origin(x, y, cx);
     }
     if floating(cx) {
-        if origin.is_some() {
+        if drawn.is_some() {
             view_window::close_toolbar_window(cx);
             view_window::later(view_window::reconcile, cx);
         }
@@ -166,21 +231,14 @@ fn apply(cx: &mut App) {
     view_window::reconcile(cx);
 }
 
+/// The floating window's corner is now `(x, y)`: kept app-wide and written by the one writer of
+/// [`Origin`] (the latest corner only, in order).
 fn remember_origin(x: f32, y: f32, cx: &mut App) {
-    cx.set_global(OriginGlobal(Some((x, y))));
-    let Some(svc) = crate::app::services(cx) else {
-        return;
-    };
-    cx.background_executor()
-        .spawn(async move {
-            let _ = svc.store().update_settings(|st| {
-                st.extra.insert(
-                    keys::WINDOW_BOUNDS.to_string(),
-                    rail_place::origin_text(x, y).into(),
-                );
-            });
-        })
-        .detach();
+    let cur = <Origin as Shareable>::state(cx).value;
+    let next = Origin(Some((x, y)));
+    if cur != next {
+        view_window::change_of(cur, next, cx);
+    }
 }
 
 /// Save where the floating window is (`r` as `view_window::saved_rect` gives it).
@@ -188,17 +246,14 @@ pub(crate) fn save_origin(r: Rect, cx: &mut App) {
     remember_origin(r.x, r.y, cx);
 }
 
+/// A terminal window read the settings: the window's corner in them (None: absent or not two
+/// numbers) is taken when it is newer than the one held ([`Shared::on_read`]).
+pub fn on_origin_settings(stored: Option<(f32, f32)>, read_gen: Option<u64>, cx: &mut App) {
+    view_window::on_settings_of(Origin(stored), read_gen, cx);
+}
+
 fn stored_origin(cx: &App) -> Option<(f32, f32)> {
-    cx.try_global::<OriginGlobal>()
-        .and_then(|g| g.0)
-        .or_else(|| {
-            cx.try_global::<crate::app::SettingsGlobal>().and_then(|s| {
-                s.0.extra
-                    .get(keys::WINDOW_BOUNDS)
-                    .and_then(|v| v.as_str())
-                    .and_then(rail_place::parse_origin)
-            })
-        })
+    <Origin as Shareable>::state(cx).value.0
 }
 
 /// Open the floating toolbar's window (from `view_window::reconcile`, outside any update).
@@ -232,7 +287,28 @@ pub(crate) fn open(cx: &mut App) {
         |window, cx| cx.new(|cx| RailWindow::new(window, cx)),
     );
     match opened {
-        Ok(handle) => view_window::register(Kind::Toolbar, handle.into(), r, owner, cx),
+        Ok(handle) => {
+            let drawn = handle
+                .update(cx, |_, window, cx| {
+                    measure_frame(window, cx);
+                    let b = window.bounds().origin;
+                    (f32::from(b.x), f32::from(b.y))
+                })
+                .ok();
+            view_window::register(Kind::Toolbar, handle.into(), r, owner, cx);
+            // Floated before its frame was known: if it draws elsewhere than meant, once more
+            // at the corrected place (the aim is taken, so never more than once).
+            let aim = cx.try_global::<AimGlobal>().and_then(|g| g.0);
+            cx.set_global(AimGlobal(None));
+            if let (Some(aim), Some(drawn), Some(f)) = (aim, drawn, frame(cx))
+                && rail_place::off_target(aim, drawn)
+            {
+                let (x, y) = rail_place::windowed_origin(aim, Some(f));
+                remember_origin(x, y, cx);
+                view_window::close_toolbar_window(cx);
+                view_window::later(view_window::reconcile, cx);
+            }
+        }
         Err(err) => {
             eprintln!("nekoterm: could not open the toolbar's window: {err}");
             // Never a floating toolbar with no window: back on the edge.
@@ -341,6 +417,7 @@ impl RailWindow {
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let r = view_window::saved_rect(window);
         view_window::note_moved(window, cx);
+        measure_frame(window, cx);
         self.save = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(600))
@@ -480,6 +557,36 @@ mod tests {
         let s = loaded(Place::Attached(Edge::Right));
         assert_eq!(s.value, Place::Attached(Edge::Right));
         assert_eq!(s.start_write(), None);
+    }
+
+    #[test]
+    fn the_window_corner_is_written_in_order_and_a_newer_read_replaces_it() {
+        let a = Origin(Some((100.0, 50.0)));
+        let s = Shared::<Origin>::default().on_read(a, Some(1)).unwrap();
+        assert_eq!(s.value, a);
+        // Moved twice while the first write is in flight: one write at a time, the latest last.
+        let b = Origin(Some((300.0, 60.0)));
+        let s = s.change(a, b);
+        let (s, first) = s.start_write().unwrap();
+        assert_eq!(first, b);
+        let c = Origin(Some((500.0, 70.0)));
+        let s = s.change(b, c);
+        assert_eq!(s.start_write(), None, "the second waits for the first");
+        let s = s.write_done(true, 3);
+        let (s, second) = s.start_write().unwrap();
+        assert_eq!(second, c);
+        assert_eq!(c.to_text(), "500,70");
+        // A read older than the last write never puts an old corner back.
+        let s = s.write_done(true, 4);
+        assert_eq!(s.on_read(a, Some(4)), None);
+        // A newer read (an import, the file edited) is taken: the next open uses it.
+        let d = Origin(Some((20.0, 30.0)));
+        assert_eq!(s.on_read(d, Some(9)).map(|s| s.value), Some(d));
+        // Removed from the settings: none, the window opens by the terminal window.
+        assert_eq!(
+            s.on_read(Origin(None), Some(9)).map(|s| s.value),
+            Some(Origin(None))
+        );
     }
 
     #[test]

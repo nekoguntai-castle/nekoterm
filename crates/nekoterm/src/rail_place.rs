@@ -288,6 +288,36 @@ pub fn snap(p: (f32, f32), win: (f32, f32), body: Rect) -> Place {
     best.map_or(Place::Floating, |(e, _)| Place::Attached(e))
 }
 
+/// The edge band to show while the toolbar's grip is dragged over a terminal window whose copy of
+/// the place is `now`, with the pointer at `p` (that window's coordinates): the edge it would
+/// attach to there, or None. A floating toolbar's grip is dragged in its own window, so the
+/// terminal window's pointer is stale (where it last was): no band then.
+pub fn preview_edge(now: Place, p: (f32, f32), win: (f32, f32), body: Rect) -> Option<Edge> {
+    now.edge()?;
+    snap(p, win, body).edge()
+}
+
+/// How far a window's drawing area (gpui `Window::bounds`, where its pointer points count from)
+/// is from the origin `open_window` takes (`Window::window_bounds`; on Windows gpui counts half
+/// the frame there, not the title bar): `drawn` minus `windowed`. None when the two are too far
+/// apart to be a frame (a window not placed yet, or minimized) or not numbers.
+pub fn frame_of(drawn: (f32, f32), windowed: (f32, f32)) -> Option<(f32, f32)> {
+    let f = (drawn.0 - windowed.0, drawn.1 - windowed.1);
+    (f.0.is_finite() && f.1.is_finite() && f.0.abs() <= 64.0 && f.1.abs() <= 64.0).then_some(f)
+}
+
+/// The origin to open a window with so that it draws at `drawn` (screen coordinates), given its
+/// frame ([`frame_of`]); not known: `drawn` as it is.
+pub fn windowed_origin(drawn: (f32, f32), frame: Option<(f32, f32)>) -> (f32, f32) {
+    let (fx, fy) = frame.unwrap_or((0.0, 0.0));
+    (drawn.0 - fx, drawn.1 - fy)
+}
+
+/// A window meant to draw at `aim` draws at `drawn`: more than 2 px off on either axis.
+pub fn off_target(aim: (f32, f32), drawn: (f32, f32)) -> bool {
+    (aim.0 - drawn.0).abs() > 2.0 || (aim.1 - drawn.1).abs() > 2.0
+}
+
 /// The floating toolbar's window, screen coordinates. `stored` is where it was last (its top left
 /// corner); used when it is still on one of `displays` (no display known: taken as it is). Else
 /// inside `owner` (the terminal window used last), near its top left below the tab bar; else at a
@@ -567,5 +597,45 @@ mod tests {
         // Let go at a screen point: the grip (the right end) stays under the pointer.
         let (x, y) = floating_at((600.0, 300.0), 250.0, 38.0);
         assert_eq!((x, y), (600.0 - 250.0 + 4.0 + 7.0, 281.0));
+    }
+
+    #[test]
+    fn the_edge_band_shows_only_for_a_grip_dragged_in_the_same_window() {
+        let (win, body) = ((1000.0, 640.0), r(0.0, 36.0, 1000.0, 580.0));
+        // Attached here: the grip is in this window, its pointer is live.
+        let left = Place::Attached(Edge::Left);
+        assert_eq!(
+            preview_edge(left, (10.0, 300.0), win, body),
+            Some(Edge::Left)
+        );
+        assert_eq!(
+            preview_edge(left, (500.0, 610.0), win, body),
+            Some(Edge::Bottom)
+        );
+        assert_eq!(preview_edge(left, (500.0, 300.0), win, body), None);
+        // Floating: the grip is in the toolbar's own window, so this window's pointer is where it
+        // last was (stale), not where the grip is: no band, wherever that stale point is.
+        for p in [(10.0, 300.0), (500.0, 40.0), (500.0, 300.0)] {
+            assert_eq!(preview_edge(Place::Floating, p, win, body), None, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_place_becomes_the_origin_the_window_is_opened_with() {
+        // Windows: the drawing area starts 8 px right and 12 px down of the origin `open_window`
+        // takes. A window meant to draw at (300, 200) is opened at (292, 188).
+        let frame = frame_of((308.0, 212.0), (300.0, 200.0)).expect("a plausible frame");
+        assert_eq!(frame, (8.0, 12.0));
+        assert_eq!(windowed_origin((300.0, 200.0), Some(frame)), (292.0, 188.0));
+        // Elsewhere the two are the same.
+        assert_eq!(frame_of((40.0, 50.0), (40.0, 50.0)), Some((0.0, 0.0)));
+        // Not known yet: taken as it is (corrected once the window is measured).
+        assert_eq!(windowed_origin((300.0, 200.0), None), (300.0, 200.0));
+        // A measure that is no frame (a window not placed yet, or minimized): ignored.
+        assert_eq!(frame_of((0.0, 0.0), (-32000.0, -32000.0)), None);
+        assert_eq!(frame_of((f32::NAN, 0.0), (0.0, 0.0)), None);
+        // Drawn where it was meant to (within 2 px): kept; else opened again.
+        assert!(!off_target((300.0, 200.0), (301.5, 198.5)));
+        assert!(off_target((300.0, 200.0), (300.0, 212.0)));
     }
 }
