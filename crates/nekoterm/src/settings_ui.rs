@@ -11,7 +11,9 @@ mod logging;
 mod preview;
 mod profiles;
 mod quick_commands;
+mod resync;
 mod search;
+mod secrets_where;
 mod theme_editor;
 mod theme_pick;
 
@@ -707,6 +709,13 @@ impl WriteTracker {
     }
 }
 
+/// What the Secrets page knows about where saved passwords are.
+struct SecretsWhere {
+    /// The counts, or why they could not be read (never a value).
+    locations: Result<nekoterm_store::secrets::SecretLocations, String>,
+    vault_exists: bool,
+}
+
 pub struct SettingsDialog {
     section: SettingsSection,
     s: AppSettings,
@@ -755,6 +764,14 @@ pub struct SettingsDialog {
     focus_now: Option<FocusHandle>,
     /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
     theme_op: crate::ui::in_flight::InFlight,
+    /// Where the saved passwords are (read when the dialog opens, after a storage change and after
+    /// a move); `None` until the first read arrives.
+    secrets_where: Option<SecretsWhere>,
+    /// A move of saved passwords is running: a second click must not start another.
+    move_op: crate::ui::in_flight::InFlight,
+    /// The storage choice was changed here and the write has not finished: read where the
+    /// passwords are once it has.
+    secrets_stale: bool,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
@@ -893,8 +910,17 @@ impl SettingsDialog {
             )
         });
         let al = f64::from(s.auto_lock_minutes);
-        let auto_lock =
-            cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
+        let auto_lock = cx.new(|cx| {
+            NumberField::new(
+                "settings-autolock",
+                al,
+                0.0,
+                f64::from(nekoterm_store::settings::MAX_AUTO_LOCK_MINUTES),
+                1.0,
+                true,
+                cx,
+            )
+        });
         let locale_options: Vec<SelectOption> = crate::i18n::Locale::ALL
             .iter()
             .map(|l| SelectOption::new(l.as_setting_str(), l.label()))
@@ -1313,7 +1339,6 @@ impl SettingsDialog {
             |this: &mut SettingsDialog, cx| {
                 this.env_resync(cx);
                 this.sync_resync(cx);
-                this.sync_mcp_servers_from_global(cx);
             },
         ));
         // The stored themes changed (sync, an import, another window): redraw, so a theme being
@@ -1390,6 +1415,9 @@ impl SettingsDialog {
             theme_rows: HashMap::new(),
             focus_now: None,
             theme_op: Default::default(),
+            secrets_where: None,
+            move_op: Default::default(),
+            secrets_stale: false,
             log_ui,
             quick,
             pf,
@@ -1421,9 +1449,91 @@ impl SettingsDialog {
         };
         dialog.load_bookmark_info(cx);
         dialog.load_sync_status(cx);
+        dialog.load_secrets_where(cx);
         dialog.load_quick_command_info(cx);
         dialog.reload_startup_layouts(cx);
         dialog
+    }
+
+    /// Read where the saved passwords are. The vault is read by name (it need not be unlocked); the
+    /// keychain is asked only when this profile has used it, so opening Settings never wakes or
+    /// prompts a keychain that was never in play (and tests never reach one).
+    fn load_secrets_where(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| {
+                use nekoterm_store::secrets::BackendKind;
+                use nekoterm_store::settings::SecretBackendChoice;
+                let store = svc.store();
+                let uses_keychain = !cfg!(test)
+                    && store.settings().is_ok_and(|s| {
+                        s.secret_backend == SecretBackendChoice::Keychain
+                            || s.secret_backend_resolved == Some(BackendKind::Keychain)
+                    });
+                let kc = nekoterm_store::keychain::Keychain::new();
+                let locations = store
+                    .secret_locations(
+                        uses_keychain.then_some(&kc as &dyn nekoterm_store::SecretStore),
+                    )
+                    .map_err(|e| crate::app::describe_store_error_for(svc, &e));
+                SecretsWhere {
+                    locations,
+                    vault_exists: store.vault().is_initialised().unwrap_or(false),
+                }
+            },
+            |this, r, cx| {
+                if let Some(w) = r {
+                    this.secrets_where = Some(w);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Move every saved password to the chosen storage (and remove the other copies). The store
+    /// does the work through its migration: nothing is written in the clear and no value is
+    /// logged or shown; a locked vault or an unreachable keychain refuses before anything moves.
+    fn move_saved_passwords(&mut self, cx: &mut Context<Self>) {
+        if !self.move_op.begin() {
+            return;
+        }
+        cx.notify();
+        with_store(
+            cx,
+            |svc| {
+                let run = || -> nekoterm_store::Result<_> {
+                    let target = svc.secret_store()?.kind();
+                    let kc = nekoterm_store::keychain::Keychain::new();
+                    let vault = svc.store().vault();
+                    let report = svc.store().move_secrets_to(target, &kc, &vault)?;
+                    Ok((target, report))
+                };
+                run().map_err(|e| crate::app::describe_store_error_for(svc, &e))
+            },
+            |this, r, cx| {
+                this.move_op.finish();
+                match r {
+                    Some(Ok((target, report))) => {
+                        let to = match target {
+                            nekoterm_store::secrets::BackendKind::Keychain => "the system keychain",
+                            nekoterm_store::secrets::BackendKind::Vault => "the encrypted vault",
+                        };
+                        this.toast(
+                            ToastLevel::Info,
+                            format!("Moved {} saved password(s) to {to}.", report.copied),
+                            cx,
+                        );
+                    }
+                    Some(Err(msg)) => this.toast(
+                        ToastLevel::Error,
+                        format!("Could not move the saved passwords: {msg}"),
+                        cx,
+                    ),
+                    None => {}
+                }
+                this.load_secrets_where(cx);
+            },
+        );
     }
 
     fn load_sync_status(&mut self, cx: &mut Context<Self>) {
@@ -1475,75 +1585,47 @@ impl SettingsDialog {
         );
     }
 
+    /// The stored settings changed under the open dialog (another window, a sync pull, an
+    /// import): take over every key except those with an edit still waiting to be written.
     fn sync_resync(&mut self, cx: &mut Context<Self>) {
         self.load_sync_status(cx);
         if self.writes.is_busy() {
+            // The write's own completion settles against what it saved.
             return;
         }
-        let mut changed = false;
-        if !self.pending.contains_key(crate::sync_ui::SYNC_PATH_KEY) {
-            let fresh = crate::app::settings(cx)
-                .extra
-                .get(crate::sync_ui::SYNC_PATH_KEY)
-                .cloned();
-            let fresh_str = fresh
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let cur_str = crate::sync_ui::sync_path_of(&self.s);
-            if fresh_str != cur_str {
-                match fresh {
-                    Some(v) => {
-                        self.s
-                            .extra
-                            .insert(crate::sync_ui::SYNC_PATH_KEY.to_string(), v);
-                    }
-                    None => {
-                        self.s.extra.remove(crate::sync_ui::SYNC_PATH_KEY);
-                    }
-                }
-                self.sync_path
-                    .update(cx, |f, cx| f.set_text(&fresh_str, cx));
-                changed = true;
-            }
+        let fresh = (*crate::app::settings(cx)).clone();
+        self.apply_resync(&fresh, cx);
+    }
+
+    /// Lay the edits that are still queued over `fresh`, make that the dialog's copy and move the
+    /// widgets whose value changed (see [`resync::resync`]).
+    fn apply_resync(&mut self, fresh: &AppSettings, cx: &mut Context<Self>) {
+        let pending: Vec<Write> = self.pending.values().cloned().collect();
+        let r = resync::resync(&self.s, fresh, &pending);
+        if r.changed.is_empty() && r.settings == self.s {
+            return;
         }
-        if !self
-            .pending
-            .contains_key(crate::sync_ui::SYNC_AUTO_CHECK_KEY)
-        {
-            let fresh_auto = crate::sync_ui::sync_auto_check_of(&crate::app::settings(cx));
-            let cur_auto = crate::sync_ui::sync_auto_check_of(&self.s);
-            if fresh_auto != cur_auto {
-                if fresh_auto {
-                    self.s
-                        .extra
-                        .insert(crate::sync_ui::SYNC_AUTO_CHECK_KEY.to_string(), true.into());
-                } else {
-                    self.s.extra.remove(crate::sync_ui::SYNC_AUTO_CHECK_KEY);
-                }
-                changed = true;
-            }
+        let keybindings_changed = r.changed.contains(&"keybindings");
+        let storage_changed = r
+            .changed
+            .iter()
+            .any(|k| matches!(*k, "secret_backend" | "secret_backend_resolved"));
+        self.s = r.settings;
+        if keybindings_changed {
+            self.keymap = Keymap::from_overrides(&self.s.keybindings);
+            self.kb_base = self.s.keybindings.clone();
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
         }
-        if !self
-            .pending
-            .contains_key(crate::sync_ui::SYNC_AUTO_SYNC_KEY)
-        {
-            let fresh_auto_sync = crate::sync_ui::sync_auto_sync_of(&crate::app::settings(cx));
-            let cur_auto_sync = crate::sync_ui::sync_auto_sync_of(&self.s);
-            if fresh_auto_sync != cur_auto_sync {
-                if fresh_auto_sync {
-                    self.s
-                        .extra
-                        .insert(crate::sync_ui::SYNC_AUTO_SYNC_KEY.to_string(), true.into());
-                } else {
-                    self.s.extra.remove(crate::sync_ui::SYNC_AUTO_SYNC_KEY);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            cx.notify();
+        let keys: Vec<&str> = r
+            .changed
+            .iter()
+            .copied()
+            .filter(|k| *k != "keybindings")
+            .collect();
+        self.sync_widgets(&keys, cx);
+        if storage_changed {
+            self.load_secrets_where(cx);
         }
     }
 
@@ -1848,6 +1930,11 @@ impl SettingsDialog {
                 {
                     self.env_settle_after_write(&saved, cx);
                 }
+                if std::mem::take(&mut self.secrets_stale) {
+                    self.load_secrets_where(cx);
+                }
+                // What other windows or a sync pull changed while this write ran.
+                self.apply_resync(&saved, cx);
             }
             WriteFinish::Settle(None) => {}
             WriteFinish::Reconcile(current) => {
@@ -3268,30 +3355,6 @@ impl SettingsDialog {
             ))
                 .child(self.render_sync_section(p, cx)),
             _ => page.child(self.render_ai_mcp(p, cx)),
-        }
-    }
-
-    fn sync_mcp_servers_from_global(&mut self, cx: &mut Context<Self>) {
-        if self.pending.contains_key(crate::mcp_modal::MCP_SERVERS_KEY) {
-            return;
-        }
-        let fresh = crate::app::settings(cx)
-            .extra
-            .get(crate::mcp_modal::MCP_SERVERS_KEY)
-            .cloned();
-        let changed = self.s.extra.get(crate::mcp_modal::MCP_SERVERS_KEY) != fresh.as_ref();
-        match fresh {
-            Some(v) => {
-                self.s
-                    .extra
-                    .insert(crate::mcp_modal::MCP_SERVERS_KEY.to_string(), v);
-            }
-            None => {
-                self.s.extra.remove(crate::mcp_modal::MCP_SERVERS_KEY);
-            }
-        }
-        if changed {
-            cx.notify();
         }
     }
 
@@ -5262,6 +5325,47 @@ impl SettingsDialog {
         col
     }
 
+    /// Where the saved passwords are, and a button to move them to the chosen storage.
+    fn render_secrets_where(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let chosen =
+            secrets_where::chosen_backend(self.s.secret_backend, self.s.secret_backend_resolved);
+        let mut col = div().flex().flex_col().gap(px(6.0));
+        match &self.secrets_where {
+            None => col = col.child(message("Looking for saved passwords...", p.text_dim)),
+            Some(SecretsWhere {
+                locations: Err(why),
+                ..
+            }) => {
+                col = col.child(message(
+                    format!("Could not tell where the saved passwords are: {why}"),
+                    p.warn,
+                ))
+            }
+            Some(SecretsWhere {
+                locations: Ok(l), ..
+            }) => {
+                let offer = secrets_where::move_offer(l, chosen);
+                let away = chosen.is_some_and(|c| l.outside(c) > 0);
+                col = col.child(message(
+                    secrets_where::describe_locations(l, chosen),
+                    if away { p.warn } else { p.text_dim },
+                ));
+                if let Some((target, n)) = offer {
+                    let busy = self.move_op.is_running();
+                    col = col.child(div().child(button(
+                        "move-secrets",
+                        secrets_where::move_label(target, n),
+                        ButtonKind::Secondary,
+                        !busy,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.move_saved_passwords(cx)),
+                    )));
+                }
+            }
+        }
+        col
+    }
+
     fn render_secrets(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let cur = self.s.secret_backend;
         let seg = |id: &'static str,
@@ -5276,7 +5380,7 @@ impl SettingsDialog {
                 }
                 this.queue("secret_backend", move |s| s.secret_backend = v, cx);
                 this.flush(cx);
-                this.toast(ToastLevel::Warning, "Existing saved passwords are not moved to the new storage automatically.", cx);
+                this.secrets_stale = true;
             }))
         };
         let segs = vec![
@@ -5397,8 +5501,8 @@ impl SettingsDialog {
             .child(agent_hosts)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
-            .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
-            .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
+            .child(self.render_secrets_where(p, cx))
+            .children(secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().map(|w| w.vault_exists)).then(|| self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx)))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
             .child(section_title(t(locale, Msg::SshKeysSection), p))
             .child(form_row(

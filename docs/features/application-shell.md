@@ -163,7 +163,7 @@ behaviour of the window itself.
   inside the tab (never focused, Enter does nothing to it, gone after two minutes). It stays until the password is saved: Save
   with a locked or missing vault goes through the Unlock dialog and completes afterwards (the two minutes do not run while that dialog
   is open); it is withdrawn when the bookmark is retargeted, when the vault locks or when the tab closes. The vault locks itself after 15 idle
-  minutes unless Settings says otherwise. Masked fields hold at most 512 characters in storage
+  minutes unless Settings says otherwise (one clamp, `settings::clamp_auto_lock_minutes`: at most 1440, used by the lock timer, the Settings field and the registry range; the setting is hidden while no vault exists or is in use). Masked fields hold at most 512 characters in storage
   reserved up front (typing never leaves a freed copy), show no word boundaries, do not take part in IME composition and never give their text to the
   platform. Limit: while a revealed secret is shown, gpui keeps its text in the shaped-line caches for a few frames, and the text
   was a `String` copy made for drawing; reveal lasts ten seconds. With the OS keychain backend there is no password to re-enter,
