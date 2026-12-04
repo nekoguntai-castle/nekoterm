@@ -3031,6 +3031,33 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::rail_place::keys::LABELS,
+                checkbox(
+                    "rail-labels",
+                    "Show names on the view toolbar",
+                    crate::rail_window::labels_in(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::rail_window::labels_in(&this.s);
+                        this.queue(
+                            crate::rail_place::keys::LABELS,
+                            move |s| {
+                                if on {
+                                    s.extra
+                                        .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
+                                } else {
+                                    s.extra.remove(crate::rail_place::keys::LABELS);
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.toolbar_row(p, cx))
             .child(section_title("Startup", p))
             .child(self.setting_row_stacked(

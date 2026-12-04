@@ -5,7 +5,10 @@
 //! through [`change`] (their change applied to the list, never their whole copy, which may lag
 //! behind); a settings read updates it only when newer than its last write. This module keeps
 //! the OS windows in line with it: [`reconcile`] opens a window for each view in the list and
-//! closes the others. There is one window per view in the whole app.
+//! closes the others. There is one window per view in the whole app. The floating toolbar's
+//! window (`rail_window`) is kept in the same list ([`Kind::Toolbar`]), so it is owned, re-owned
+//! and handed on by the same code; the list's state code is generic ([`Shared`]) and also keeps
+//! where the toolbar is.
 //! * Dialogs and menus asked for from a view window are made in the terminal window
 //!   (`Root::foreign`, `Root::in_own_window`), never bound to the view window.
 //!
@@ -35,7 +38,7 @@ use crate::window_hub;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Global, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Styled, Task, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions, div, point, px, size,
+    WindowBounds, WindowId, WindowKind, WindowOptions, div, point, px, size,
 };
 use std::time::Duration;
 
@@ -81,7 +84,7 @@ impl Rect {
         })
     }
 
-    fn meets(self, o: Rect) -> bool {
+    pub(crate) fn meets(self, o: Rect) -> bool {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
     }
 }
@@ -201,20 +204,39 @@ pub fn next_owner<T: Copy + PartialEq>(
         .or_else(|| open.iter().rev().copied().find(|t| stays(t)))
 }
 
-/// Which views are in windows, app-wide: the one list (`ui.view_windows`). Terminal windows keep
-/// a copy (`Root::panel.floats`) that is only ever set from it, and change it only through
-/// [`change`], which applies their change to this list (never their whole copy, which may lag
-/// behind). The list has one writer ([`pump`]): one write at a time, always of the latest list,
-/// so writes never land out of order; while the list in memory is not on disk yet (`dirty`, or a
-/// write in flight) it is the newer word, and a settings read never replaces it.
+/// A value every terminal window shares and that is saved under one key of its own: which views
+/// are in windows (`ui.view_windows`, [`FloatsState`]) and where the toolbar is
+/// (`ui.rail_place`, `rail_window`). Terminal windows keep a copy that is only ever set from it,
+/// and change it only through [`change_of`], which applies their change to the value (never their
+/// whole copy, which may lag behind). It has one writer ([`pump`]): one write at a time, always
+/// of the latest value, so writes never land out of order; while the value in memory is not on
+/// disk yet (`dirty`, or a write in flight) it is the newer word, and a settings read never
+/// replaces it.
+pub trait Shareable: Copy + PartialEq + Default + Send + 'static {
+    /// The settings key it is saved under (in `extra`).
+    const KEY: &'static str;
+    /// What the user is told when it could not be saved, before the reason.
+    const UNSAVED: &'static str;
+    /// The change a terminal window made from `before` to `after` in its copy, applied to the
+    /// value held.
+    fn rebase(self, before: Self, after: Self) -> Self;
+    fn to_text(self) -> String;
+    fn state(cx: &App) -> Shared<Self>;
+    fn set_state(s: Shared<Self>, cx: &mut App);
+    /// The value changed: every terminal window's copy and the windows follow it (on a later
+    /// turn: this may run inside a window's update).
+    fn follow(cx: &mut App);
+}
+
+/// The app-wide state of a [`Shareable`] value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct FloatsState {
-    pub floats: Floats,
+pub struct Shared<T> {
+    pub value: T,
     /// A settings read was taken.
     loaded: bool,
-    /// A write of the list is in flight.
+    /// A write of the value is in flight.
     writing: bool,
-    /// The list in memory differs from what was last written (changed since, or a write failed).
+    /// The value in memory differs from what was last written (changed since, or a write failed).
     dirty: bool,
     /// The settings generation current when the last write landed: reads up to it are older.
     written_gen: u64,
@@ -222,90 +244,118 @@ pub struct FloatsState {
     failures: u8,
 }
 
-/// Writes of the list retried after a failure before the user is told it is not saved (the list
-/// stays in memory and is written with the next change).
+/// Which views are in windows, app-wide: the one list (`ui.view_windows`), a [`Shared`] value.
+pub type FloatsState = Shared<Floats>;
+
+/// Writes retried after a failure before the user is told it is not saved (the value stays in
+/// memory and is written with the next change).
 const WRITE_TRIES: u8 = 3;
 
-impl FloatsState {
-    /// A settings read (`read_gen` None: one that is not older than anything) carrying the list
+impl<T: Shareable> Shared<T> {
+    /// A settings read (`read_gen` None: one that is not older than anything) carrying the value
     /// `stored`: the state after it, or None when it changes nothing. The first read is merged
     /// with changes made before it (they are kept, and written). Later reads are taken only when
     /// nothing is waiting to be written and they are newer than the last write.
-    pub fn on_read(self, stored: Floats, read_gen: Option<u64>) -> Option<FloatsState> {
+    pub fn on_read(self, stored: T, read_gen: Option<u64>) -> Option<Shared<T>> {
         if !self.loaded {
-            let floats = stored.rebase(Floats::NONE, self.floats);
-            return Some(FloatsState {
-                floats,
+            let value = stored.rebase(T::default(), self.value);
+            return Some(Shared {
+                value,
                 loaded: true,
-                dirty: self.dirty && floats != stored,
+                dirty: self.dirty && value != stored,
                 ..self
             });
         }
         if self.unsaved() || read_gen.is_some_and(|g| g <= self.written_gen) {
             return None;
         }
-        (stored != self.floats).then_some(FloatsState {
-            floats: stored,
+        (stored != self.value).then_some(Shared {
+            value: stored,
             ..self
         })
     }
 
     /// The change a terminal window made from `before` to `after` in its copy, applied.
-    pub fn change(self, before: Floats, after: Floats) -> FloatsState {
-        let floats = self.floats.rebase(before, after);
-        FloatsState {
-            floats,
-            dirty: self.dirty || floats != self.floats,
+    pub fn change(self, before: T, after: T) -> Shared<T> {
+        let value = self.value.rebase(before, after);
+        Shared {
+            value,
+            dirty: self.dirty || value != self.value,
             ..self
         }
     }
 
-    /// The list in memory is not on disk yet (a read then carries an older one).
+    /// The value in memory is not on disk yet (a read then carries an older one).
     fn unsaved(self) -> bool {
         self.loaded && (self.writing || self.dirty)
     }
 
-    /// The list a settings read should be taken with: the one in memory while it is not on disk
+    /// The value a settings read should be taken with: the one in memory while it is not on disk
     /// yet, else `disk` (a panel reload then never strips or keeps a view by an old list).
-    pub fn list_for_read(self, disk: Floats) -> Floats {
-        if self.unsaved() { self.floats } else { disk }
+    pub fn list_for_read(self, disk: T) -> T {
+        if self.unsaved() { self.value } else { disk }
     }
 
-    /// Start a write: the state with it in flight and the list to write; None when a write is in
-    /// flight already (the next one starts when it lands), nothing waits, or the stored list was
-    /// not read yet (writing first would drop the windows it lists).
-    pub fn start_write(self) -> Option<(FloatsState, Floats)> {
+    /// Start a write: the state with it in flight and the value to write; None when a write is
+    /// in flight already (the next one starts when it lands), nothing waits, or the stored value
+    /// was not read yet (writing first would drop what it holds).
+    pub fn start_write(self) -> Option<(Shared<T>, T)> {
         if self.writing || !self.dirty || !self.loaded {
             return None;
         }
         Some((
-            FloatsState {
+            Shared {
                 writing: true,
                 dirty: false,
                 ..self
             },
-            self.floats,
+            self.value,
         ))
     }
 
     /// The write in flight landed (`ok`) at settings generation `read_gen`, or failed: then the
-    /// list waits to be written again, and the generation is not moved on.
-    pub fn write_done(self, ok: bool, read_gen: u64) -> FloatsState {
+    /// value waits to be written again, and the generation is not moved on.
+    pub fn write_done(self, ok: bool, read_gen: u64) -> Shared<T> {
         if ok {
-            FloatsState {
+            Shared {
                 writing: false,
                 written_gen: self.written_gen.max(read_gen),
                 failures: 0,
                 ..self
             }
         } else {
-            FloatsState {
+            Shared {
                 writing: false,
                 dirty: true,
                 failures: self.failures.saturating_add(1),
                 ..self
             }
         }
+    }
+}
+
+impl Shareable for Floats {
+    const KEY: &'static str = keys::VIEW_WINDOWS;
+    const UNSAVED: &'static str = "Which views are in their own windows could not be saved:";
+
+    fn rebase(self, before: Floats, after: Floats) -> Floats {
+        Floats::rebase(self, before, after)
+    }
+
+    fn to_text(self) -> String {
+        self.to_list()
+    }
+
+    fn state(cx: &App) -> FloatsState {
+        floats_state(cx)
+    }
+
+    fn set_state(s: FloatsState, cx: &mut App) {
+        set_floats_state(s, cx)
+    }
+
+    fn follow(cx: &mut App) {
+        later(apply, cx);
     }
 }
 
@@ -326,10 +376,10 @@ fn set_floats_state(s: FloatsState, cx: &mut App) {
 
 /// The views in windows now (the app-wide list).
 pub fn floats(cx: &App) -> Floats {
-    floats_state(cx).floats
+    floats_state(cx).value
 }
 
-/// The list a settings read is taken with ([`FloatsState::list_for_read`]).
+/// The list a settings read is taken with ([`Shared::list_for_read`]).
 pub fn list_for_read(disk: Floats, cx: &App) -> Floats {
     floats_state(cx).list_for_read(disk)
 }
@@ -337,14 +387,7 @@ pub fn list_for_read(disk: Floats, cx: &App) -> Floats {
 /// A terminal window read the settings: the list in them is taken when it is newer than the one
 /// held; the windows and every terminal window's copy then follow it.
 pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
-    let cur = floats_state(cx);
-    if let Some(next) = cur.on_read(stored, read_gen) {
-        set_floats_state(next, cx);
-        if next.floats != cur.floats {
-            later(apply, cx);
-        }
-        pump(cx);
-    }
+    on_settings_of(stored, read_gen, cx);
 }
 
 /// A terminal window changed its copy from `before` to `after` (a rail click, drop or menu
@@ -352,28 +395,45 @@ pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
 /// windows and every terminal window's copy follow (deferred: this may run inside a window's
 /// update).
 pub fn change(before: Floats, after: Floats, cx: &mut App) {
-    let next = floats_state(cx).change(before, after);
-    set_floats_state(next, cx);
-    later(apply, cx);
-    pump(cx);
+    change_of(before, after, cx);
 }
 
-/// The one writer of the list: start a write of the latest list when none is in flight; when it
-/// lands, the next one (a change made meanwhile) starts. A failed write is tried again a few
-/// times; then the user is told, and the list waits for the next change.
-fn pump(cx: &mut App) {
+/// [`on_settings`] for any shared value.
+pub fn on_settings_of<T: Shareable>(stored: T, read_gen: Option<u64>, cx: &mut App) {
+    let cur = T::state(cx);
+    if let Some(next) = cur.on_read(stored, read_gen) {
+        T::set_state(next, cx);
+        if next.value != cur.value {
+            T::follow(cx);
+        }
+        pump::<T>(cx);
+    }
+}
+
+/// [`change`] for any shared value.
+pub fn change_of<T: Shareable>(before: T, after: T, cx: &mut App) {
+    let next = T::state(cx).change(before, after);
+    T::set_state(next, cx);
+    T::follow(cx);
+    pump::<T>(cx);
+}
+
+/// The one writer of a shared value: start a write of the latest value when none is in flight;
+/// when it lands, the next one (a change made meanwhile) starts. A failed write is tried again a
+/// few times; then the user is told, and the value waits for the next change.
+fn pump<T: Shareable>(cx: &mut App) {
     let Some(svc) = crate::app::services(cx) else {
         return;
     };
-    let Some((next, list)) = floats_state(cx).start_write() else {
+    let Some((next, value)) = T::state(cx).start_write() else {
         return;
     };
-    set_floats_state(next, cx);
-    let text = list.to_list();
+    T::set_state(next, cx);
+    let text = value.to_text();
     let write = cx.background_executor().spawn(async move {
         svc.store()
             .update_settings(|st| {
-                st.extra.insert(keys::VIEW_WINDOWS.to_string(), text.into());
+                st.extra.insert(T::KEY.to_string(), text.into());
             })
             .map(|_| ())
             .map_err(|e| crate::app::describe_store_error(&e))
@@ -381,24 +441,21 @@ fn pump(cx: &mut App) {
     cx.spawn(async move |cx| {
         let res = write.await;
         let _ = cx.update(|cx| {
-            let s = floats_state(cx).write_done(res.is_ok(), window_hub::current_read_gen(cx));
-            set_floats_state(s, cx);
+            let s = T::state(cx).write_done(res.is_ok(), window_hub::current_read_gen(cx));
+            T::set_state(s, cx);
             match res {
-                Ok(()) => pump(cx),
+                Ok(()) => pump::<T>(cx),
                 Err(why) if s.failures < WRITE_TRIES => {
-                    eprintln!("nekoterm: could not save the views in windows: {why}");
+                    eprintln!("nekoterm: could not save {}: {why}", T::KEY);
                     cx.spawn(async move |cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
-                        let _ = cx.update(pump);
+                        let _ = cx.update(pump::<T>);
                     })
                     .detach();
                 }
                 Err(why) => window_hub::toast_active(
                     crate::ui::toast::ToastLevel::Warning,
-                    format!(
-                        "Which views are in their own windows could not be saved: {why} It is \
-                         saved with the next change."
-                    ),
+                    format!("{} {why} It is saved with the next change.", T::UNSAVED),
                     cx,
                 ),
             }
@@ -424,23 +481,46 @@ fn apply(cx: &mut App) {
 
 // ---------------------------------------------------------------- the windows
 
+/// What one of these windows holds: a view, or the floating toolbar (`rail_window`). Both kinds
+/// are owned, re-owned and handed on by the same code ([`follow_active`], [`owner_closing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A view's window (Bookmarks or Recent: the bookmark list's window).
+    View(View),
+    Toolbar,
+}
+
+impl Kind {
+    fn view(self) -> Option<View> {
+        match self {
+            Kind::View(v) => Some(v),
+            Kind::Toolbar => None,
+        }
+    }
+
+    /// Is this the window that draws `v`?
+    fn draws(self, v: View) -> bool {
+        self.view().is_some_and(|w| Floats::NONE.with(w).holds(v))
+    }
+}
+
 struct Entry {
-    /// The view the window is for (Bookmarks or Recent: the bookmark list's window).
-    view: View,
-    handle: WindowHandle<ViewWindow>,
+    kind: Kind,
+    handle: AnyWindowHandle,
     /// The terminal window that owns it (Windows), or None while it has none.
     owner: Option<WindowId>,
     /// Where it is on screen (kept as it moves).
     rect: Rect,
 }
 
-/// The open view windows (app-global).
+/// The open view windows and the floating toolbar's window (app-global).
 #[derive(Default)]
 struct ViewWindows {
     open: Vec<Entry>,
-    /// The view window that is the active OS window, as its own activation events said
-    /// ([`note_activation`]). Never asked of the platform (`App::active_window`): that re-enters
-    /// the X11 client, which is borrowed while gpui runs a window's close handler.
+    /// The view window (or the toolbar window) that is the active OS window, as its own
+    /// activation events said ([`note_activation`]). Never asked of the platform
+    /// (`App::active_window`): that re-enters the X11 client, which is borrowed while gpui runs a
+    /// window's close handler.
     active: Option<WindowId>,
 }
 
@@ -454,38 +534,51 @@ fn entries(cx: &mut App) -> &mut ViewWindows {
 }
 
 /// The window of `v` (Bookmarks and Recent share the list's window).
-fn find(v: View, cx: &App) -> Option<WindowHandle<ViewWindow>> {
+fn find(v: View, cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<ViewWindows>()?
         .open
         .iter()
-        .find(|e| Floats::NONE.with(e.view).holds(v))
+        .find(|e| e.kind.draws(v))
         .map(|e| e.handle)
 }
 
-/// Forget entries whose OS window is gone; returns their views.
-fn drop_stale(cx: &mut App) -> Vec<View> {
+/// The floating toolbar's window, while it is open.
+pub(crate) fn toolbar_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<ViewWindows>()?
+        .open
+        .iter()
+        .find(|e| e.kind == Kind::Toolbar)
+        .map(|e| e.handle)
+}
+
+/// Forget entries whose OS window is gone; returns what they held.
+fn drop_stale(cx: &mut App) -> Vec<Kind> {
     let live: Vec<gpui::WindowId> = cx.windows().iter().map(|h| h.window_id()).collect();
     let all = entries(cx);
     let (keep, gone): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut all.open)
         .into_iter()
         .partition(|e| live.contains(&e.handle.window_id()));
     all.open = keep;
-    gone.into_iter().map(|e| e.view).collect()
+    gone.into_iter().map(|e| e.kind).collect()
 }
 
 /// Open a window for each view in the app-wide list ([`floats`]) that has none and close the
-/// windows of views that are no longer in it (saving where they were). Call it outside any
-/// window's update (deferred).
+/// windows of views that are no longer in it (saving where they were); the same for the floating
+/// toolbar (`rail_window::floating`). Call it outside any window's update (deferred).
 pub fn reconcile(cx: &mut App) {
     if window_hub::is_quitting(cx) {
         return;
     }
     let floats = floats(cx);
+    let toolbar = crate::rail_window::floating(cx);
     drop_stale(cx);
     let all = entries(cx);
     let (keep, gone): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut all.open)
         .into_iter()
-        .partition(|e| floats.views().any(|v| v == e.view));
+        .partition(|e| match e.kind {
+            Kind::View(v) => floats.views().any(|w| w == v),
+            Kind::Toolbar => toolbar,
+        });
     all.open = keep;
     for e in gone {
         remove_saving_place(e, cx);
@@ -494,6 +587,9 @@ pub fn reconcile(cx: &mut App) {
         if find(v, cx).is_none() {
             open(v, cx);
         }
+    }
+    if toolbar && toolbar_window(cx).is_none() {
+        crate::rail_window::open(cx);
     }
 }
 
@@ -509,7 +605,7 @@ pub fn title_of(v: View) -> &'static str {
 /// bounds): saved and given back to `open_window`, so a window opens where it was. On Windows
 /// `Window::bounds` counts from the client area's origin instead, which would move the window by
 /// part of its title bar at each reopen.
-fn saved_rect(w: &Window) -> Rect {
+pub(crate) fn saved_rect(w: &Window) -> Rect {
     rect_of(w.window_bounds().get_bounds())
 }
 
@@ -533,10 +629,47 @@ fn remembered(cx: &App) -> Remembered {
         .unwrap_or_default()
 }
 
-fn open(v: View, cx: &mut App) {
+/// The terminal window that owns a window opened now (the one used last), with where it is.
+pub(crate) fn opening_owner(cx: &mut App) -> (Option<(WindowId, AnyWindowHandle)>, Option<Rect>) {
     let owner = window_hub::active_root(cx).map(|(id, h, _)| (id, h));
     let owner_rect = owner.and_then(|(_, h)| h.update(cx, |_, w, _| rect_of(w.bounds())).ok());
-    let displays: Vec<Rect> = cx.displays().iter().map(|d| rect_of(d.bounds())).collect();
+    (owner, owner_rect)
+}
+
+/// The screens, as rectangles.
+pub(crate) fn display_rects(cx: &App) -> Vec<Rect> {
+    cx.displays().iter().map(|d| rect_of(d.bounds())).collect()
+}
+
+/// A window just opened for `kind`: owned by `owner` (Windows) and kept in the list, so it is
+/// re-owned and handed on with the others.
+pub(crate) fn register(
+    kind: Kind,
+    handle: AnyWindowHandle,
+    asked: Rect,
+    owner: Option<(WindowId, AnyWindowHandle)>,
+    cx: &mut App,
+) {
+    let mut e = Entry {
+        kind,
+        handle,
+        owner: None,
+        // Its drawing area (where its points count from), kept as it moves.
+        rect: handle
+            .update(cx, |_, w, _| rect_of(w.bounds()))
+            .unwrap_or(asked),
+    };
+    if let Some((id, oh)) = owner
+        && own(handle, oh, cx)
+    {
+        e.owner = Some(id);
+    }
+    entries(cx).open.push(e);
+}
+
+fn open(v: View, cx: &mut App) {
+    let (owner, owner_rect) = opening_owner(cx);
+    let displays = display_rects(cx);
     let r = opening_bounds(remembered(cx).get(v), owner_rect, &displays);
     let opened = cx.open_window(
         WindowOptions {
@@ -560,23 +693,7 @@ fn open(v: View, cx: &mut App) {
         move |window, cx| cx.new(|cx| ViewWindow::new(v, window, cx)),
     );
     match opened {
-        Ok(handle) => {
-            let mut e = Entry {
-                view: v,
-                handle,
-                owner: None,
-                // Its drawing area (where its points count from), kept as it moves.
-                rect: handle
-                    .update(cx, |_, w, _| rect_of(w.bounds()))
-                    .unwrap_or(r),
-            };
-            if let Some((id, oh)) = owner
-                && own(handle.into(), oh, cx)
-            {
-                e.owner = Some(id);
-            }
-            entries(cx).open.push(e);
-        }
+        Ok(handle) => register(Kind::View(v), handle.into(), r, owner, cx),
         Err(err) => {
             eprintln!("nekoterm: could not open a window for {}: {err}", v.label());
             // Never a view that is "in a window" with no window: back to the rail.
@@ -585,8 +702,8 @@ fn open(v: View, cx: &mut App) {
     }
 }
 
-/// Make the terminal window `owner` the owner of the view window `view` (Windows; elsewhere
-/// nothing to do). False when it could not be done.
+/// Make the terminal window `owner` the owner of the window `view` (a view's or the toolbar's;
+/// Windows; elsewhere nothing to do). False when it could not be done.
 fn own(view: AnyWindowHandle, owner: AnyWindowHandle, cx: &mut App) -> bool {
     use nekoterm_core::platform::owned_window;
     if !owned_window::SUPPORTED {
@@ -614,13 +731,13 @@ fn own(view: AnyWindowHandle, owner: AnyWindowHandle, cx: &mut App) -> bool {
 }
 
 /// Another terminal window was used: the view windows show its views and, on Windows, it owns
-/// them (so they stay above the window in use).
+/// them and the floating toolbar (so they stay above the window in use). One path for both.
 pub fn follow_active(cx: &mut App) {
     drop_stale(cx);
     let Some((id, oh, _)) = window_hub::active_root(cx) else {
         return;
     };
-    let list: Vec<(usize, WindowHandle<ViewWindow>, Option<WindowId>)> = entries(cx)
+    let list: Vec<(usize, AnyWindowHandle, Option<WindowId>)> = entries(cx)
         .open
         .iter()
         .enumerate()
@@ -628,66 +745,81 @@ pub fn follow_active(cx: &mut App) {
         .collect();
     for (i, h, owner) in list {
         if owner != Some(id)
-            && own(h.into(), oh, cx)
+            && own(h, oh, cx)
             && let Some(e) = entries(cx).open.get_mut(i)
         {
             e.owner = Some(id);
         }
-        let _ = h.update(cx, |_, _, cx| cx.notify());
+        let _ = h.update(cx, |_, w, _| w.refresh());
+    }
+}
+
+/// A window of `kind` could not be kept (its owner is going and it could not be moved, or the
+/// system closed it): a view goes back to the rail, the toolbar back to the window's edge.
+fn give_up(kind: Kind, cx: &mut App) {
+    match kind {
+        Kind::View(v) => close_by_user(v, cx),
+        Kind::Toolbar => crate::rail_window::back_to_edge(cx),
     }
 }
 
 /// The terminal window `closing` is about to close (called before its OS window goes, which
-/// on Windows would take the windows it owns with it): its view windows move to the terminal
-/// window that stays ([`next_owner`]). With none staying, the app is quitting: the windows close
-/// and keep their place for the next start.
+/// on Windows would take the windows it owns with it): its view windows and the floating toolbar
+/// move to the terminal window that stays ([`next_owner`]). With none staying, the app is
+/// quitting: the windows close and keep their place for the next start.
 pub fn owner_closing(closing: WindowId, cx: &mut App) {
     drop_stale(cx);
     let ids = window_hub::terminal_window_ids(cx);
     let next = next_owner(Some(closing), window_hub::active_window_id(cx), &ids)
         .and_then(|id| window_hub::handle_of(id, cx).map(|h| (id, h)));
-    let list: Vec<(usize, WindowHandle<ViewWindow>, View, Option<WindowId>)> = entries(cx)
+    let list: Vec<(usize, AnyWindowHandle, Kind, Option<WindowId>)> = entries(cx)
         .open
         .iter()
         .enumerate()
-        .map(|(i, e)| (i, e.handle, e.view, e.owner))
+        .map(|(i, e)| (i, e.handle, e.kind, e.owner))
         .collect();
     if next.is_none() {
         // The app is going: saved now, a write in the background could be cut off.
         save_all_bounds_now(cx);
     }
-    for (i, h, v, owner) in list {
+    for (i, h, kind, owner) in list {
         match next {
-            None => close_keeping_place(v, cx),
+            None => close_keeping_place(kind, cx),
             Some(_) if owner != Some(closing) => {}
-            Some((id, nh)) if own(h.into(), nh, cx) => {
+            Some((id, nh)) if own(h, nh, cx) => {
                 if let Some(e) = entries(cx).open.get_mut(i) {
                     e.owner = Some(id);
                 }
-                let _ = h.update(cx, |_, _, cx| cx.notify());
+                let _ = h.update(cx, |_, w, _| w.refresh());
             }
-            // Could not move it: it would go with the closing window. Back to the rail.
-            Some(_) => cx.defer(move |cx| close_by_user(v, cx)),
+            // Could not move it: it would go with the closing window.
+            Some(_) => cx.defer(move |cx| give_up(kind, cx)),
         }
     }
 }
 
-/// The window of `v` closed without changing the saved list (the app is quitting, or no
+/// The window of `kind` closed without changing what is saved (the app is quitting, or no
 /// terminal window is left): it opens again at the next start. Where it was is saved by the
 /// caller first ([`save_all_bounds_now`]).
-fn close_keeping_place(v: View, cx: &mut App) {
+fn close_keeping_place(kind: Kind, cx: &mut App) {
     let all = entries(cx);
-    let Some(i) = all.open.iter().position(|e| e.view == v) else {
+    let Some(i) = all.open.iter().position(|e| e.kind == kind) else {
         return;
     };
     let e = all.open.remove(i);
     let _ = e.handle.update(cx, |_, w, _| w.remove_window());
 }
 
+/// Close the floating toolbar's window without saving where it is (it is about to open again at
+/// a place just saved: its grip was let go elsewhere).
+pub(crate) fn close_toolbar_window(cx: &mut App) {
+    close_keeping_place(Kind::Toolbar, cx);
+}
+
 /// Close the OS window of `e`, saving where it is first (a move less than the save delay ago
 /// would be lost with the window).
 fn remove_saving_place(e: Entry, cx: &mut App) {
-    let v = e.view;
+    let kind = e.kind;
     let at = e
         .handle
         .update(cx, |_, w, _| {
@@ -697,7 +829,15 @@ fn remove_saving_place(e: Entry, cx: &mut App) {
         })
         .ok();
     if let Some(r) = at {
-        save_bounds(v, r, cx);
+        save_place(kind, r, cx);
+    }
+}
+
+/// Save where the window of `kind` is now (its own key, read only when a window opens).
+fn save_place(kind: Kind, r: Rect, cx: &mut App) {
+    match kind {
+        Kind::View(v) => save_bounds(v, r, cx),
+        Kind::Toolbar => crate::rail_window::save_origin(r, cx),
     }
 }
 
@@ -715,16 +855,16 @@ pub fn focus_in(v: View, target: FocusHandle, cx: &mut App) -> bool {
     let Some(h) = find(v, cx) else {
         return false;
     };
-    h.update(cx, |_, w, cx| {
+    h.update(cx, |_, w, _| {
         w.activate_window();
         w.focus(&target);
-        cx.notify();
+        w.refresh();
     })
     .is_ok()
 }
 
-/// Is a view window the active OS window (a dialog asked for now came from it)? From the view
-/// windows' own activation events, so it is safe inside any platform callback.
+/// Is a view window (or the floating toolbar) the active OS window (a dialog asked for now came
+/// from it)? From the windows' own activation events, so it is safe inside any platform callback.
 pub fn view_window_active(cx: &App) -> bool {
     cx.try_global::<ViewWindows>().is_some_and(|w| {
         w.active
@@ -745,10 +885,33 @@ pub fn note_activation<T: Copy + PartialEq>(cur: Option<T>, id: T, active: bool)
     }
 }
 
+/// Record an activation event of one of these windows (its `observe_window_activation`).
+pub(crate) fn activation_changed(window: &Window, cx: &mut App) {
+    let (id, on) = (
+        window.window_handle().window_id(),
+        window.is_window_active(),
+    );
+    let all = entries(cx);
+    all.active = note_activation(all.active, id, on);
+}
+
+/// One of these windows moved: where it is drawn now is kept (for points mapped out of it).
+pub(crate) fn note_moved(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let drawn = rect_of(window.bounds());
+    if let Some(e) = entries(cx)
+        .open
+        .iter_mut()
+        .find(|e| e.handle.window_id() == id)
+    {
+        e.rect = drawn;
+    }
+}
+
 /// Run `f` on a later turn of the main loop: never inside the update or platform callback that
 /// asked for it (gpui's `defer` can still run inside a window's close handler, where opening a
 /// window or asking for the screens re-enters the platform client).
-fn later(f: fn(&mut App), cx: &mut App) {
+pub(crate) fn later(f: fn(&mut App), cx: &mut App) {
     cx.spawn(async move |cx| {
         let _ = cx.update(f);
     })
@@ -763,39 +926,60 @@ pub fn view_rect(v: View, cx: &App) -> Option<Rect> {
     cx.try_global::<ViewWindows>()?
         .open
         .iter()
-        .find(|e| Floats::NONE.with(e.view).holds(v))
+        .find(|e| e.kind.draws(v))
         .map(|e| e.rect)
 }
 
-/// Save where every view window is now, at once (the app is quitting: a move less than the save
-/// delay ago would be lost).
+/// Where the floating toolbar's window is drawn (as [`view_rect`]).
+pub(crate) fn toolbar_rect(cx: &App) -> Option<Rect> {
+    cx.try_global::<ViewWindows>()?
+        .open
+        .iter()
+        .find(|e| e.kind == Kind::Toolbar)
+        .map(|e| e.rect)
+}
+
+/// Save where every view window and the floating toolbar are now, at once (the app is quitting:
+/// a move less than the save delay ago would be lost).
 pub fn save_all_bounds_now(cx: &mut App) {
     let Some(svc) = crate::app::services(cx) else {
         return;
     };
-    let handles: Vec<(View, WindowHandle<ViewWindow>)> =
+    let handles: Vec<(Kind, AnyWindowHandle)> =
         cx.try_global::<ViewWindows>().map_or_else(Vec::new, |w| {
-            w.open.iter().map(|e| (e.view, e.handle)).collect()
+            w.open.iter().map(|e| (e.kind, e.handle)).collect()
         });
     let mut at = Vec::new();
-    for (v, h) in handles {
+    let mut toolbar = None;
+    for (kind, h) in handles {
         if let Ok(r) = h.update(cx, |_, w, _| saved_rect(w)) {
-            at.push((v, r));
+            match kind {
+                Kind::View(v) => at.push((v, r)),
+                Kind::Toolbar => toolbar = Some(r),
+            }
         }
     }
-    if at.is_empty() {
+    if at.is_empty() && toolbar.is_none() {
         return;
     }
     let _ = svc.store().update_settings(|st| {
-        let cur = st
-            .extra
-            .get(keys::VIEW_WINDOW_BOUNDS)
-            .and_then(|v| v.as_str())
-            .map(Remembered::parse)
-            .unwrap_or_default();
-        let next = at.iter().fold(cur, |m, (v, r)| m.set(*v, *r));
-        st.extra
-            .insert(keys::VIEW_WINDOW_BOUNDS.to_string(), next.to_text().into());
+        if !at.is_empty() {
+            let cur = st
+                .extra
+                .get(keys::VIEW_WINDOW_BOUNDS)
+                .and_then(|v| v.as_str())
+                .map(Remembered::parse)
+                .unwrap_or_default();
+            let next = at.iter().fold(cur, |m, (v, r)| m.set(*v, *r));
+            st.extra
+                .insert(keys::VIEW_WINDOW_BOUNDS.to_string(), next.to_text().into());
+        }
+        if let Some(r) = toolbar {
+            st.extra.insert(
+                crate::rail_place::keys::WINDOW_BOUNDS.to_string(),
+                crate::rail_place::origin_text(r.x, r.y).into(),
+            );
+        }
     });
 }
 
@@ -813,29 +997,29 @@ pub fn focus(v: View, cx: &mut App) -> bool {
 }
 
 /// After windows closed: a view window the system closed (not through [`close_by_user`] or
-/// [`reconcile`]) puts its view back on the rail; with no terminal window left the rest close
-/// keeping their place.
+/// [`reconcile`]) puts its view back on the rail (the toolbar's window: the toolbar back on the
+/// edge); with no terminal window left the rest close keeping their place.
 pub fn prune(cx: &mut App) {
     let gone = drop_stale(cx);
     if window_hub::is_quitting(cx) {
         return;
     }
     if window_hub::terminal_window_ids(cx).is_empty() {
-        let views: Vec<View> = cx
+        let kinds: Vec<Kind> = cx
             .try_global::<ViewWindows>()
-            .map_or_else(Vec::new, |w| w.open.iter().map(|e| e.view).collect());
+            .map_or_else(Vec::new, |w| w.open.iter().map(|e| e.kind).collect());
         cx.defer(move |cx| {
             save_all_bounds_now(cx);
-            for v in views {
-                close_keeping_place(v, cx);
+            for k in kinds {
+                close_keeping_place(k, cx);
             }
         });
         return;
     }
     if !gone.is_empty() {
         cx.defer(move |cx| {
-            for v in gone {
-                close_by_user(v, cx);
+            for k in gone {
+                give_up(k, cx);
             }
         });
     }
@@ -884,14 +1068,7 @@ impl ViewWindow {
     fn new(view: View, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             cx.observe_window_bounds(window, |this, window, cx| this.moved(window, cx)),
-            cx.observe_window_activation(window, |_, window, cx| {
-                let (id, on) = (
-                    window.window_handle().window_id(),
-                    window.is_window_active(),
-                );
-                let all = entries(cx);
-                all.active = note_activation(all.active, id, on);
-            }),
+            cx.observe_window_activation(window, |_, window, cx| activation_changed(window, cx)),
         ];
         // The system close button: the view goes back to the rail (the window is closed then).
         window.on_window_should_close(cx, move |_, cx| {
@@ -909,15 +1086,7 @@ impl ViewWindow {
     /// Saved once it stops moving, not on every step of a drag.
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (v, r) = (self.view, saved_rect(window));
-        let id = window.window_handle().window_id();
-        let drawn = rect_of(window.bounds());
-        if let Some(e) = entries(cx)
-            .open
-            .iter_mut()
-            .find(|e| e.handle.window_id() == id)
-        {
-            e.rect = drawn;
-        }
+        note_moved(window, cx);
         self.save = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(600))
@@ -1064,11 +1233,11 @@ mod tests {
     fn the_first_read_is_taken_and_a_read_older_than_a_write_never_puts_an_old_list_back() {
         let a = Floats::NONE.with(Files);
         let s = loaded(a);
-        assert_eq!(s.floats, a);
+        assert_eq!(s.value, a);
         // Window A puts Transfers in a window: the list is written on its own.
         let s = s.change(a, a.with(Transfers));
         let newer = a.with(Transfers);
-        assert_eq!(s.floats, newer);
+        assert_eq!(s.value, newer);
         // Not written yet: a read carries an older list, ignored.
         assert_eq!(s.on_read(a, None), None);
         let (s, list) = s.start_write().unwrap();
@@ -1086,11 +1255,11 @@ mod tests {
         assert_eq!(s.on_read(newer, Some(8)), None);
         // A newer read (an import, another process) is taken.
         assert_eq!(
-            s.on_read(Floats::NONE, Some(8)).map(|s| s.floats),
+            s.on_read(Floats::NONE, Some(8)).map(|s| s.value),
             Some(Floats::NONE)
         );
         assert_eq!(
-            s.on_read(Floats::NONE, None).map(|s| s.floats),
+            s.on_read(Floats::NONE, None).map(|s| s.value),
             Some(Floats::NONE)
         );
     }
@@ -1120,7 +1289,7 @@ mod tests {
         let s = s.write_done(false, 9);
         assert_eq!(s.written_gen, 0);
         assert_eq!(s.on_read(a, Some(12)), None);
-        assert_eq!(s.floats, a.with(Transfers));
+        assert_eq!(s.value, a.with(Transfers));
         assert_eq!(s.list_for_read(a), a.with(Transfers));
         // Tried again: the same (latest) list.
         let (s, list) = s.start_write().unwrap();
@@ -1140,7 +1309,7 @@ mod tests {
         // Two more changes while the first write is in flight: no second write starts (it could
         // land before the first).
         let s = s
-            .change(s.floats, s.floats.without(Files))
+            .change(s.value, s.value.without(Files))
             .change(Floats::NONE, Floats::NONE.with(QuickCommands));
         assert_eq!(s.start_write(), None);
         // The first one lands: the next write carries the latest list, once.
@@ -1160,9 +1329,9 @@ mod tests {
         assert_eq!(s.start_write(), None);
         // ... and the first read keeps both: the stored windows and the change, then writes.
         let s = s.on_read(Floats::NONE.with(Files), Some(3)).unwrap();
-        assert_eq!(s.floats, Floats::NONE.with(Files).with(QuickCommands));
+        assert_eq!(s.value, Floats::NONE.with(Files).with(QuickCommands));
         let (_, list) = s.start_write().unwrap();
-        assert_eq!(list, s.floats);
+        assert_eq!(list, s.value);
         // With no change before it, the first read is taken as it is and nothing is written.
         let s = loaded(Floats::NONE.with(Files));
         assert_eq!(s.start_write(), None);
@@ -1175,17 +1344,17 @@ mod tests {
         let s = loaded(Floats::NONE.with(Files).with(Transfers));
         let stale = Floats::NONE.with(Files);
         assert_eq!(
-            s.change(stale, Floats::NONE).floats,
+            s.change(stale, Floats::NONE).value,
             Floats::NONE.with(Transfers)
         );
         assert_eq!(
-            s.change(stale, stale.with(QuickCommands)).floats,
-            s.floats.with(QuickCommands)
+            s.change(stale, stale.with(QuickCommands)).value,
+            s.value.with(QuickCommands)
         );
         // Closing by the user works on the app-wide list (`close_by_user`), whatever a window's
         // copy holds.
         assert_eq!(
-            s.change(s.floats, s.floats.without(Transfers)).floats,
+            s.change(s.value, s.value.without(Transfers)).value,
             Floats::NONE.with(Files)
         );
     }
