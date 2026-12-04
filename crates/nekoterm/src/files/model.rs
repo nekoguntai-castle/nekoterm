@@ -1460,10 +1460,10 @@ mod tests {
         // time is compared with `linear_reference` (the same hash pass, written out here) timed
         // in the same conditions, not with a smaller listing. Measured on the CI runner, the cost
         // per name of both grows from about 70 ns at 3,000 names to 770-910 ns at 30,000 and
-        // 100,000 (the hash sets stop fitting in the caches; flat from 30,000 on, so not a search
-        // per name), which put a linear prune at 90-130 times the 10,000-name run; the old
-        // 40-times bound failed on it. Prune over the reference was 0.9-1.4 there and 0.8-1.1 on
-        // a laptop; a search of the listing per name was 1,470 times the reference (9.5 s).
+        // 100,000 (most likely the hash sets no longer fitting in the caches; flat from 30,000 on,
+        // so not a search per name), which put a linear prune at 90-135 times the 10,000-name run;
+        // the old 40-times bound failed on it. Prune over the reference was 0.9-1.4 there and
+        // 0.8-1.1 on a laptop; a search of the listing per name was 1,470 times the reference.
         let n = MAX_LISTED;
         let l = numbered_listing(n);
         let mut prune_best = Duration::MAX;
