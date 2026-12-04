@@ -1756,6 +1756,7 @@ impl SshView {
             quick_secret: None,
             files_mode: true,
             files: Some((dest, files_view)),
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
