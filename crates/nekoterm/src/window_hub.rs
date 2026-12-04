@@ -2442,9 +2442,9 @@ pub fn on_sync_dialog_closed(window_id: WindowId, cx: &mut App) {
     }
 }
 
-pub fn on_manual_sync_started(cx: &mut App) {
+pub fn on_manual_sync_started(cx: &mut App) -> u64 {
     if cx.try_global::<AppRuntime>().is_none() {
-        return;
+        return 0;
     }
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.manual_apply_in_flight = rt.manual_apply_in_flight.saturating_add(1);
@@ -2452,7 +2452,8 @@ pub fn on_manual_sync_started(cx: &mut App) {
         rt.sync_auto_poll_task = None;
         rt.sync_auto_debounce_task = None;
         rt.sync_auto_settle_task = None;
-    });
+        rt.sync_auto.start_run()
+    })
 }
 
 pub fn on_manual_sync_finished(cx: &mut App) {
@@ -2470,6 +2471,7 @@ pub fn on_manual_sync_finished(cx: &mut App) {
 
 pub fn on_manual_sync_completed(
     path: &str,
+    seq: u64,
     revision: u64,
     stamp: Option<RemoteStampPair>,
     cx: &mut App,
@@ -2482,9 +2484,9 @@ pub fn on_manual_sync_completed(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
-        // A completion older than one already recorded for this file (overlapping manual syncs)
-        // must not move the tracked stamp or revision backwards.
-        if !rt.sync_auto.accept_completion(path, revision, stamp) {
+        // A run that started earlier than one that already completed for this file (overlapping
+        // manual syncs) must not move the tracked stamp or revision backwards.
+        if !rt.sync_auto.accept_completion(path, seq, Some(revision)) {
             return false;
         }
         rt.sync_auto.bump_generation();
@@ -2838,10 +2840,10 @@ fn trigger_auto_sync_run(cx: &mut App) {
     ) {
         return;
     }
-    let epoch = cx.update_global::<AppRuntime, _>(|rt, _| {
+    let (epoch, seq) = cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.sync_auto.local_dirty_since = None;
         rt.sync_auto.pending_rerun = false;
-        rt.sync_auto.begin_worker()
+        (rt.sync_auto.begin_worker(), rt.sync_auto.start_run())
     });
     set_sync_auto_state(crate::sync_auto::AutoSyncState::Syncing, cx);
 
@@ -2863,9 +2865,9 @@ fn trigger_auto_sync_run(cx: &mut App) {
             let current = cx.try_global::<AppRuntime>().is_some()
                 && cx.update_global::<AppRuntime, _>(|rt, _| rt.sync_auto.finish_worker(epoch));
             if current {
-                finish_auto_sync_run(&path, out, cx);
+                finish_auto_sync_run(&path, seq, out, cx);
             } else {
-                finish_stale_auto_sync_run(&path, out, cx);
+                finish_stale_auto_sync_run(&path, seq, out, cx);
             }
         });
     })
@@ -2875,7 +2877,7 @@ fn trigger_auto_sync_run(cx: &mut App) {
 /// A worker finished after its generation was bumped (dialog opened, manual sync started, settings
 /// changed). Its UI effects (state, toasts, retries) are dropped, but `apply_sync` already changed
 /// the store and the remote file, so the bookkeeping that keeps both consistent still runs.
-fn finish_stale_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
+fn finish_stale_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App) {
     if let AutoRunOutcome::Applied {
         outcome,
         remote_stamp,
@@ -2888,7 +2890,7 @@ fn finish_stale_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             cx.update_global::<AppRuntime, _>(|rt, _| {
                 if rt
                     .sync_auto
-                    .accept_completion(path, outcome.revision, remote_stamp)
+                    .accept_completion(path, seq, Some(outcome.revision))
                 {
                     rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
                 }
@@ -3041,7 +3043,21 @@ fn map_auto_sync_error(err: nekoterm_store::sync::SyncError) -> AutoRunOutcome {
     }
 }
 
-fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
+/// The current worker's completion was rejected because a run that started later already
+/// completed for this file. That run set the visible state; the worker only put `Syncing` there,
+/// so put back `Synced` from the record (or `Idle` when the newest completion was a conflict).
+fn restore_state_after_rejected_run(at_ms: i64, cx: &mut App) {
+    let rev = cx
+        .try_global::<AppRuntime>()
+        .and_then(|rt| rt.sync_auto.recorded_revision());
+    let state = match rev {
+        Some(revision) => crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+        None => crate::sync_auto::AutoSyncState::Idle,
+    };
+    set_sync_auto_state(state, cx);
+}
+
+fn finish_auto_sync_run(path: &str, seq: u64, out: AutoRunOutcome, cx: &mut App) {
     let at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -3058,7 +3074,7 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             remote_stamp,
         } => {
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
-                if !rt.sync_auto.accept_completion(path, revision, remote_stamp) {
+                if !rt.sync_auto.accept_completion(path, seq, Some(revision)) {
                     return false;
                 }
                 rt.sync_auto.clear_notifications();
@@ -3070,6 +3086,8 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
                     crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
                     cx,
                 );
+            } else {
+                restore_state_after_rejected_run(at_ms, cx);
             }
         }
         AutoRunOutcome::Applied {
@@ -3082,7 +3100,7 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
                 if !rt
                     .sync_auto
-                    .accept_completion(path, outcome.revision, remote_stamp)
+                    .accept_completion(path, seq, Some(outcome.revision))
                 {
                     return false;
                 }
@@ -3098,6 +3116,8 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
                     },
                     cx,
                 );
+            } else {
+                restore_state_after_rejected_run(at_ms, cx);
             }
         }
         AutoRunOutcome::Conflict {
@@ -3107,16 +3127,25 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         } => {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
                 rt.sync_auto.pending_rerun = false;
+                // A conflict completion is a completion like any other for ordering purposes.
+                if !rt.sync_auto.accept_completion(path, seq, None) {
+                    return None;
+                }
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
-                rt.sync_auto.take_conflict_toast_needed(remote_revision)
+                Some(rt.sync_auto.take_conflict_toast_needed(remote_revision))
             });
-            set_sync_auto_state(
-                crate::sync_auto::AutoSyncState::Conflict {
-                    remote_revision,
-                    conflict_count,
-                },
-                cx,
-            );
+            if should_toast.is_none() {
+                restore_state_after_rejected_run(at_ms, cx);
+            } else {
+                set_sync_auto_state(
+                    crate::sync_auto::AutoSyncState::Conflict {
+                        remote_revision,
+                        conflict_count,
+                    },
+                    cx,
+                );
+            }
+            let should_toast = should_toast == Some(true);
             if should_toast {
                 let s = if conflict_count == 1 { "" } else { "s" };
                 conflict_toast = Some(format!(
