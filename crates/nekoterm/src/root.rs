@@ -2560,6 +2560,9 @@ impl Root {
                     SshEvent::LeaveFiles => {}
                     SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    SshEvent::SeparateConnection => {
+                        this.separate_connection_question(id, window, cx)
+                    }
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
@@ -3147,20 +3150,6 @@ impl Root {
             && let Some(svc) = app::services(cx)
         {
             svc.ssh_pool().detach_all();
-        }
-        for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
-        }
-        for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
         }
         self.apply_to_panes(window, cx);
         self.apply_sizes(window, cx);
@@ -4944,6 +4933,61 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.connect_pane_with_mode(pane, false, auto, window, cx)
+    }
+
+    /// Tell the SSH panes which tabs share a connection (read by their Shared chips as they draw,
+    /// in this same frame): one entry per SSH pane that runs on a live connection.
+    fn publish_share_roster(&self, window: &Window, cx: &mut Context<Self>) {
+        let wid = window.window_handle().window_id().as_u64();
+        let mut out = Vec::new();
+        for t in &self.ws.tabs {
+            for id in t.all_panes() {
+                let Some(Pane::Ssh(v)) = self.ws.pane(id).map(|p| &p.view) else {
+                    continue;
+                };
+                if let Some(conn) = v.read(cx).share_conn_id() {
+                    out.push(crate::share_chip::Sharer {
+                        conn,
+                        window: wid,
+                        tab: t.id,
+                        view: v.entity_id().as_u64(),
+                        label: t.title.clone(),
+                    });
+                }
+            }
+        }
+        crate::share_chip::publish(wid, out, cx);
+    }
+
+    /// "Use a separate connection" on the Shared chip of a pane: ask, then reconnect the pane on its
+    /// own connection (the other tabs keep theirs and the tunnels on it).
+    fn separate_connection_question(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.pane_any(id).map(|p| p.title.clone()) else {
+            return;
+        };
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "Use a separate connection?".into(),
+            message: format!(
+                "\"{title}\" will end its session and reconnect on its own SSH connection. The other tabs keep the shared connection and the tunnels on it."
+            ),
+            confirm_label: "Reconnect".into(),
+            danger: true,
+            starts_on_confirm: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |window, cx| {
+                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
     }
 
     /// Connect a pane's session again on a brand-new independent SSH transport.
@@ -9299,7 +9343,9 @@ impl Root {
                 .pending_ledger_resumes
                 .queue(host_key.clone(), entry, expected_dest)
             {
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -9568,7 +9614,9 @@ impl Root {
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
                 let Some(v) = view else { return };
-                let start = v.read(cx).start_for_files();
+                let start = v
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 self.open_ssh_at(
                     start,
                     SavedSecrets::default(),
@@ -13569,13 +13617,16 @@ impl Root {
                         );
                         let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
                             Pane::Ssh(v) => {
-                                let n = v.read(cx).shared_channels();
+                                let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                                 (n > 1).then_some(n)
                             }
                             _ => None,
                         });
                         match shared {
-                            Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                            Some(n) => format!(
+                                "{base}\n{}",
+                                crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                            ),
                             None => base,
                         }
                     },
@@ -13655,6 +13706,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
+        self.publish_share_roster(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
         self.check_files_menu(window, cx);
