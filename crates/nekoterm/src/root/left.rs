@@ -701,7 +701,9 @@ impl Root {
             Some(b) => self.connect_bookmark(b, Dest::Files(Placement::Dock), window, cx),
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -1390,6 +1392,7 @@ impl Root {
                 }
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
+            SshEvent::SeparateConnection => self.separate_connection_question(id, window, cx),
             SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
                 if let Some(v) = self.dock_view(id)
@@ -2208,13 +2211,16 @@ impl Root {
                     .and_then(|(k, _)| self.dock_at(k))
                     .and_then(|i| match &self.docks[i].state.view {
                         Pane::Ssh(v) => {
-                            let n = v.read(cx).shared_channels();
+                            let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                             (n > 1).then_some(n)
                         }
                         _ => None,
                     });
                 let tip = match shared {
-                    Some(n) => format!("{label}\nShared SSH connection ({n} channels)"),
+                    Some(n) => format!(
+                        "{label}\n{}",
+                        crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                    ),
                     None => label.clone(),
                 };
                 (p.side_remote, label, tip)
