@@ -17202,7 +17202,8 @@ mod gpui_tests {
         let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
         assert_eq!((rail.origin.x, rail.size.width), (px(0.0), px(38.0)));
         let bm = cx.debug_bounds("rail-bookmarks").expect("bookmarks icon");
-        assert_eq!((bm.size.width, bm.size.height), (px(38.0), px(38.0)));
+        // Full width inside the rail's 1 px right border, as on main.
+        assert_eq!((bm.size.width, bm.size.height), (px(37.0), px(38.0)));
         assert_eq!(bm.origin.y, rail.origin.y + px(4.0));
         let qc = cx
             .debug_bounds("rail-quick_commands")
@@ -17261,7 +17262,20 @@ mod gpui_tests {
             root.update(app, |r, cx| r.rail_moved(Place::Floating, window, cx))
         });
         refresh(cx);
-        assert!(cx.debug_bounds("left-rail").is_none());
+        // (gpui keeps an element's debug bounds after it stops being drawn, so this is checked
+        // by the layout: no inset, the terminal starts where the left toolbar's width was.)
+        cx.update(|_, app| {
+            let ins = root.read(app).rail_insets();
+            assert_eq!(
+                (ins.left, ins.right, ins.top, ins.bottom),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+        });
+        let float_tile = tile(cx);
+        assert_eq!(
+            (float_tile.x, float_tile.y),
+            (left_tile.x - 38.0, left_tile.y)
+        );
         // The grip let go near the bottom edge attaches the toolbar there, app-wide.
         put(Place::default(), cx);
         cx.update(|window, app| {
