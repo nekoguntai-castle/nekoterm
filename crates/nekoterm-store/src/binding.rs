@@ -536,6 +536,11 @@ impl Store {
         value: &SecretString,
         expected: &Bookmark,
     ) -> Result<()> {
+        // A hop the saved bookmark no longer has: its password belongs nowhere, and a write
+        // under the "gone" binding would only leave an orphan.
+        if binding_for(expected, key).as_deref() == Some(canonical(&["hop", "gone"]).as_str()) {
+            return Ok(());
+        }
         let expect = binding_for(expected, key)
             .map(|b| (b, describe_session_destination(&expected.session)));
         self.save_secret_expecting(secrets, key, value, expect)
@@ -587,6 +592,27 @@ impl Store {
             }
             write_row(tx, key, &want, Some(&mac))
         })
+    }
+
+    /// [`Store::delete_secret`] for a caller that saved `expected`: when the stored bookmark no
+    /// longer binds `key` the way `expected` does, the secret now there may be one another window
+    /// just saved for the new destination, so nothing is deleted (`Ok(false)`).
+    pub fn delete_secret_for(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        expected: &Bookmark,
+    ) -> Result<bool> {
+        let same = self.with_tx(|tx| {
+            Ok(match get_raw(tx, &key.owner)? {
+                Some(b) => binding_for(&b, key) == binding_for(expected, key),
+                None => true,
+            })
+        })?;
+        if !same {
+            return Ok(false);
+        }
+        self.delete_secret(secrets, key)
     }
 
     /// Delete a secret through any backend and forget its binding.
@@ -860,6 +886,39 @@ mod tests {
             SecretRead::Unbound | SecretRead::Unrecorded
         ));
         assert!(val(s.read_secret(&ext, &k, Some(&b)).expect("read")).is_some());
+    }
+
+    #[test]
+    fn saving_for_a_saved_bookmark_skips_a_hop_it_no_longer_has() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        // The saved bookmark has no jump host `h1`: its password is not written under a dead
+        // binding, whatever the stored bookmark says now.
+        let k = SecretKey::new(&b.id, "hop.h1.password");
+        s.save_secret_for(&ext, &k, &SecretString::new("pw"), &b)
+            .expect("skipped, not an error");
+        assert!(ext.get(&k).expect("get").is_none());
+        assert!(s.secret_binding(&k).expect("binding").is_none());
+    }
+
+    #[test]
+    fn deleting_for_a_saved_bookmark_leaves_what_another_window_saved_for_the_new_place() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        // This save left a.example; another window moved the bookmark and saved a password for
+        // the new place before the cleanup ran.
+        let moved = retarget(&s, &b, "b.example");
+        s.save_secret(&ext, &k, &SecretString::new("for-b"), None)
+            .expect("other window");
+        assert!(
+            !s.delete_secret_for(&ext, &k, &b).expect("skipped"),
+            "the bookmark is not where this save left it"
+        );
+        assert!(val(s.read_secret(&ext, &k, Some(&moved)).expect("read")).is_some());
+        // Still where the caller left it: deleted as before.
+        assert!(s.delete_secret_for(&ext, &k, &moved).expect("deleted"));
+        assert!(ext.get(&k).expect("get").is_none());
     }
 
     #[test]
