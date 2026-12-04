@@ -13,7 +13,7 @@ use super::*;
 use crate::files::local::{LocalEvent, LocalView};
 use crate::files::{BarAction, BarState};
 use crate::left_panel::{
-    self, Arrange, Docking, FilesKey, Part, Remote, Side, Sides, Slot, View, Which, Zone,
+    self, Arrange, Docking, FilesKey, Icon, Part, Remote, Side, Sides, Slot, View, Which, Zone,
 };
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::widgets::SegPick;
@@ -113,9 +113,10 @@ const DRAG_RIGHT_BESIDE: u64 = 7006;
 /// A side's last plan and what it was made from (for the divider drags and nudges).
 pub(super) type PlanCell = Rc<Cell<Option<(left_panel::DockInput, left_panel::DockPlan)>>>;
 
-/// The payload of a rail icon dragged to dock its view somewhere.
+/// The payload of a rail icon (or a panel tab: its view's icon of one) dragged to dock its view,
+/// or with the Files icon the file views as one place, somewhere.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RailDrag(pub View);
+pub(super) struct RailDrag(pub Icon);
 
 impl Root {
     // ------------------------------------------------------------ facts
@@ -339,12 +340,16 @@ impl Root {
             self.quick_drawer_prev_mode = self
                 .quick_drawer_prev_mode
                 .after_load(self.panel_saved, saved);
+            // Where the Files icon hid the file views is kept only for the panel's own write.
+            self.view_last = self
+                .view_last
+                .after_load(self.panel_saved, saved)
+                .record(state.sides);
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
             // Read, not chosen: a narrow window is not announced at start.
             self.sync_widths(false, window, cx);
-            self.view_last = self.view_last.record(state.sides);
             // A layout of the old Remote / Local / Both switch was just moved to the two browser
             // views: write it back now, which removes the old key, so the next start does not
             // move a later choice again.
@@ -2834,12 +2839,24 @@ impl Root {
         }
     }
 
-    /// The Transfers shortcut: show the view, or hide it.
+    /// The History shortcut (the old Transfers one, also the status bar's transfer count): the
+    /// file views with History the drawn tab, or hidden when it is drawn already
+    /// (`left_panel::history_toggle`). In its own window: that window comes up.
     pub(super) fn toggle_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bring_up_view_window(View::Transfers, cx) {
             return;
         }
-        let next = left_panel::transfers_toggle(self.rail_state());
+        let next = left_panel::history_toggle(self.rail_state());
+        self.apply_rail(next, window, cx);
+    }
+
+    /// The running transfers count of the status bar: History comes up (its window, else the
+    /// file views with History drawn, `left_panel::history_show`); never hides it.
+    pub(crate) fn show_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bring_up_view_window(View::Transfers, cx) {
+            return;
+        }
+        let next = left_panel::history_show(self.rail_state());
         self.apply_rail(next, window, cx);
     }
 
@@ -2854,18 +2871,25 @@ impl Root {
         }
     }
 
-    /// A click on the icon of `v`. In its own window: that window comes up.
-    pub(super) fn rail_pick(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click on the icon `icon`. A view in its own window: that window comes up. The Files
+    /// icon shows or hides the docked file views (`left_panel::files_click`); the ones in their
+    /// own windows are not touched.
+    pub(super) fn rail_pick(&mut self, icon: Icon, window: &mut Window, cx: &mut Context<Self>) {
         // Clicked on the floating toolbar: the sides are this root's window's, and the keyboard
         // goes back to it (the toolbar takes none).
         if self.foreign(window) {
-            self.in_own_window(true, cx, move |r, w, cx| r.rail_pick(v, w, cx));
+            self.in_own_window(true, cx, move |r, w, cx| r.rail_pick(icon, w, cx));
             return;
         }
-        if self.bring_up_view_window(v, cx) {
-            return;
-        }
-        let next = left_panel::click(self.rail_state(), v);
+        let next = match icon {
+            Icon::One(v) => {
+                if self.bring_up_view_window(v, cx) {
+                    return;
+                }
+                left_panel::click(self.rail_state(), v)
+            }
+            Icon::Files => left_panel::files_click(self.rail_state()),
+        };
         self.apply_rail(next, window, cx);
     }
 
@@ -2883,18 +2907,26 @@ impl Root {
         true
     }
 
-    /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now).
-    /// Two places it puts side by side widen their side (`sync_widths`, as every change of the
-    /// sides does).
+    /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now;
+    /// the Files icon: `left_panel::files_place`, the file views as one place). Two places it
+    /// puts side by side widen their side (`sync_widths`, as every change of the sides does).
     pub(crate) fn rail_drop(
         &mut self,
-        v: View,
+        icon: Icon,
         z: Zone,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.rail_drag = None;
         let before = self.rail_state();
+        let v = match icon {
+            Icon::One(v) => v,
+            Icon::Files => {
+                let next = left_panel::files_place(before, z);
+                self.apply_rail(next, window, cx);
+                return;
+            }
+        };
         let next = left_panel::place(before, v, z);
         self.apply_rail(next, window, cx);
     }
@@ -3049,7 +3081,7 @@ impl Root {
     /// view, Hide.
     pub(super) fn open_rail_menu(
         &mut self,
-        v: View,
+        icon: Icon,
         at: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3060,12 +3092,17 @@ impl Root {
             let from = crate::view_window::toolbar_rect(cx);
             self.in_own_window(true, cx, move |r, w, cx| {
                 let at = Root::point_in_own_window(at, from, w);
-                r.open_rail_menu(v, at, w, cx)
+                r.open_rail_menu(icon, at, w, cx)
             });
             return;
         }
         let s = self.rail_state();
-        let choices = left_panel::menu_choices(s, v);
+        let choices = match icon {
+            Icon::One(v) => left_panel::menu_choices(s, v),
+            Icon::Files => left_panel::files_menu_choices(s),
+        };
+        // Only a view in its own window has a window to close (the Files icon never does).
+        let floated = matches!(icon, Icon::One(v) if s.floats.holds(v));
         if choices.is_empty() {
             return;
         }
@@ -3077,8 +3114,11 @@ impl Root {
                     left_panel::Choice::Dock(Side::Left) => "Dock left".to_string(),
                     left_panel::Choice::Dock(Side::Right) => "Dock right".to_string(),
                     left_panel::Choice::StackWith(o) => format!("Stack with {}", o.label()),
+                    left_panel::Choice::OwnWindow if icon == Icon::Files => {
+                        "Own windows".to_string()
+                    }
                     left_panel::Choice::OwnWindow => "Own window".to_string(),
-                    left_panel::Choice::Hide if s.floats.holds(v) => "Close window".to_string(),
+                    left_panel::Choice::Hide if floated => "Close window".to_string(),
                     left_panel::Choice::Hide => "Hide".to_string(),
                 };
                 MenuItem::new(format!("rail-{i}"), label)
@@ -3100,7 +3140,10 @@ impl Root {
                 {
                     // Decided again from what is on screen now: a menu left open while the panel
                     // changed never acts on a stale picture.
-                    let next = left_panel::choose(this.rail_state(), v, c);
+                    let next = match icon {
+                        Icon::One(v) => left_panel::choose(this.rail_state(), v, c),
+                        Icon::Files => left_panel::files_choose(this.rail_state(), c),
+                    };
                     this.apply_rail(next, window, cx);
                 }
                 this.sync_focus(window, cx);
@@ -3114,19 +3157,22 @@ impl Root {
 
     /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
     /// does.
-    fn rail_tip(&self, v: View, shown: bool, attention: bool, running: usize) -> String {
+    fn rail_tip(&self, icon: Icon, shown: bool, attention: bool, running: usize) -> String {
+        match icon {
+            Icon::One(v) => self.view_tip(v, shown),
+            Icon::Files => self.files_tip(shown, attention, running),
+        }
+    }
+
+    /// The tooltip of the icon of one view.
+    fn view_tip(&self, v: View, shown: bool) -> String {
         let name = match v {
-            View::Files => crate::discover::action_tip(&self.keymap, v.label(), &Action::OpenFiles),
-            View::LocalFiles => v.label().to_string(),
-            View::Transfers => {
-                crate::discover::action_tip(&self.keymap, "Transfers", &Action::ToggleTransfers)
-            }
             View::QuickCommands => crate::discover::action_tip(
                 &self.keymap,
                 "Quick commands",
                 &Action::ToggleQuickCommands,
             ),
-            View::Bookmarks | View::Recent => v.label().to_string(),
+            _ => v.label().to_string(),
         };
         let state = match (shown, self.panel.sides.side_of(v)) {
             _ if self.panel.floats.holds(v) => " - in its own window (click: bring it up)",
@@ -3136,8 +3182,25 @@ impl Root {
             (false, Some(_)) if self.sidebar_visible => " - a tab behind another (click: show it)",
             (false, _) => "",
         };
+        format!(
+            "{name}{state}. Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more."
+        )
+    }
+
+    /// The tooltip of the Files icon: the views it stands for with their shortcuts, whether
+    /// they are shown, the running transfers, and what a click and a drag do.
+    fn files_tip(&self, shown: bool, attention: bool, running: usize) -> String {
+        let server = crate::discover::action_tip(&self.keymap, "Server", &Action::OpenFiles);
+        let history =
+            crate::discover::action_tip(&self.keymap, "History", &Action::ToggleTransfers);
+        let state = if shown {
+            " - shown"
+        } else if View::FILES.into_iter().any(|v| self.panel.floats.holds(v)) {
+            " - some in their own windows (their windows stay)"
+        } else {
+            ""
+        };
         let running_note = crate::transfers_view::badge_tip(running)
-            .filter(|_| v == View::Transfers)
             .map(|t| format!(" {t}."))
             .unwrap_or_default();
         let note = if attention {
@@ -3145,13 +3208,8 @@ impl Root {
         } else {
             ""
         };
-        let pair_note = if v.is_browser() {
-            " Server and This computer can be docked on opposite sides, or stacked on one side with one toolbar: drag files between them."
-        } else {
-            ""
-        };
         format!(
-            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more.{pair_note}{note}"
+            "Files: This computer, {server}, {history}{state}.{running_note} Click: show them as tabs where they were last, or hide them. Drag: move them together as one place (an edge, above or below a shown view, a view's middle, or their own windows); drag one tab to move it alone. Right-click: more. Server and This computer can also be docked on opposite sides, or stacked on one side with one toolbar: drag files between them.{note}"
         )
     }
 
@@ -3217,13 +3275,13 @@ impl Root {
     /// as if it had been dropped there; over this window's own toolbar nothing happens.
     pub(crate) fn icon_let_go_at(
         &mut self,
-        v: View,
+        icon: Icon,
         p: (f32, f32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self.zone_at(p, window) {
-            Some(z) => self.rail_drop(v, z, window, cx),
+            Some(z) => self.rail_drop(icon, z, window, cx),
             None => self.drag_ended(cx),
         }
     }
@@ -3442,14 +3500,15 @@ impl Root {
         Some(band.into_any_element())
     }
 
-    /// The toolbar: one button per [`View`], always shown (also with the sides collapsed), then
-    /// its grip. `edge` is where it is attached (None: in its own window); it runs along its edge
+    /// The toolbar: one button per [`Icon`] (one Files icon for the three file views), always
+    /// shown (also with the sides collapsed), then its grip. `edge` is where it is attached (None: in its own window); it runs along its edge
     /// (vertical on the left and right, horizontal on the top and bottom and when floating). A
     /// shown view has a filled background and a bar on the toolbar's outer side, so it never
     /// reads from colour alone. Icons only, or with their names (`ui.rail_labels`): under the
     /// icon when vertical, beside it when horizontal. The grip and the empty rest of the toolbar
     /// move it (drag) and say where to put it (right-click). Attached left with icons only it is
-    /// the 38 px rail it always was, icon for icon (the end-to-end scripts click by position).
+    /// the 38 px rail it always was (the end-to-end scripts click by position; none clicks the
+    /// icons below Bookmarks, which moved up with the Files icon).
     fn rail_el(
         &self,
         edge: Option<crate::rail_place::Edge>,
@@ -3468,7 +3527,7 @@ impl Root {
         } else {
             None
         };
-        // Transfers running in every window: the number on the Transfers icon.
+        // Transfers running in every window: the number on the Files icon (History is its tab).
         let running = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
@@ -3513,20 +3572,26 @@ impl Root {
             Some(Edge::Bottom) => col.border_t_1(),
             None => col,
         };
-        for (i, v) in View::RAIL.into_iter().enumerate() {
-            // In its own window it counts as shown (the mark), the tooltip says where.
-            let shown = state.is_shown(v) || state.floats.holds(v);
+        for (i, v) in Icon::RAIL.into_iter().enumerate() {
+            let files = v == Icon::Files;
+            // In its own window it counts as shown (the mark), the tooltip says where. The Files
+            // icon: shown while a file view is docked on screen (the ones in their own windows
+            // do not count; a click would not touch them).
+            let shown = match v {
+                Icon::One(v) => state.is_shown(v) || state.floats.holds(v),
+                Icon::Files => left_panel::files_docked(state),
+            };
             let segs = match v {
-                View::Bookmarks => icons::BOOKMARK,
-                View::Files => icons::FILES,
-                View::LocalFiles => icons::LOCAL_COMPUTER,
-                View::Recent => icons::RECENT,
-                View::Transfers => icons::TRANSFERS,
-                View::QuickCommands => icons::QUICK_CMD,
+                Icon::One(View::Bookmarks) => icons::BOOKMARK,
+                Icon::One(View::Recent) => icons::RECENT,
+                Icon::One(View::QuickCommands) => icons::QUICK_CMD,
+                Icon::One(View::LocalFiles) => icons::LOCAL_COMPUTER,
+                Icon::One(View::Transfers) => icons::TRANSFERS,
+                Icon::Files | Icon::One(View::Files) => icons::FILES,
             };
             let color = hsla(if shown { p.selected_text } else { p.text_dim });
             let hover = p.hover;
-            let tip = self.rail_tip(v, shown, v == View::Files && attention, running);
+            let tip = self.rail_tip(v, shown, files && attention, running);
             let mut item = div()
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
@@ -3613,21 +3678,21 @@ impl Root {
                 };
                 item = item.bg(hsla(p.selected)).child(mark);
             }
-            if v == View::Files && attention {
+            // On the left of the Files icon: the running count sits on its right.
+            if files && attention {
                 item = item.child(
                     div()
                         .absolute()
                         .top(px(3.0))
-                        .right(px(5.0))
+                        .left(px(5.0))
                         .text_size(px(11.0))
                         .text_color(hsla(p.accent))
                         .child("!"),
                 );
             }
-            // A number, not a colour alone: how many transfers run, in every window.
-            if v == View::Transfers
-                && let Some(text) = crate::transfers_view::badge_text(running)
-            {
+            // A number, not a colour alone: how many transfers run, in every window (History is
+            // a tab of the Files icon).
+            if files && let Some(text) = crate::transfers_view::badge_text(running) {
                 item = item.child(
                     div()
                         .debug_selector(|| "rail-badge-transfers".to_string())
@@ -4096,7 +4161,7 @@ impl Root {
         // The Files view, alone or with one other view above or below it.
         let bar_text = match other_slot {
             Some(Slot::Quick) => "Quick commands",
-            Some(Slot::Transfers) => "Transfers",
+            Some(Slot::Transfers) => "History",
             Some(Slot::Sidebar(left_panel::SidebarPart::Recent)) => "Recent",
             _ => "Bookmarks",
         };
@@ -4233,6 +4298,8 @@ impl Root {
             .flex_row();
         let dragged = self.rail_drag;
         let q = left_panel::BESIDE_SHARE;
+        let state = self.rail_state();
+        let files_drag = dragged == Some(Icon::Files);
         for (width, bands) in cols {
             let total: f32 = bands.iter().map(|b| b.1).sum::<f32>().max(1.0);
             let mut column = div()
@@ -4255,14 +4322,32 @@ impl Root {
                         continue;
                     };
                     // Bookmarks and Recent are one list: beside each other they stack.
-                    let one_list =
-                        |v: View| dragged.is_some_and(|d| left_panel::draws_as_one(d, v));
+                    let one_list = |v: View| matches!(dragged, Some(Icon::One(d)) if left_panel::draws_as_one(d, v));
+                    // A Files drag over a file view's quarter: the file views gather against
+                    // the side's other place (`left_panel::files_place`).
+                    let file_quarter =
+                        |v: View| files_drag && v.family() == left_panel::Family::Files;
+                    let partner = |v: View| left_panel::files_stack_partner(state, v);
                     let label = match z {
+                        Zone::Above(v) | Zone::Below(v) | Zone::Left(v) | Zone::Right(v)
+                            if file_quarter(v) =>
+                        {
+                            match (partner(v), z) {
+                                (Some(o), Zone::Above(_)) => format!("Stack above {}", o.label()),
+                                (Some(o), Zone::Below(_)) => format!("Stack below {}", o.label()),
+                                (Some(o), Zone::Left(_)) => format!("Put left of {}", o.label()),
+                                (Some(o), _) => format!("Put right of {}", o.label()),
+                                (None, _) => "Gather files here".to_string(),
+                            }
+                        }
                         Zone::Above(v) => format!("Stack above {}", v.label()),
                         // The same family joins as a tab, another takes its place
                         // (`left_panel::place`).
                         Zone::Middle(v)
-                            if dragged.is_none_or(|d| left_panel::middle_joins(d, v)) =>
+                            if dragged.is_none_or(|d| match d {
+                                Icon::One(d) => left_panel::middle_joins(d, v),
+                                Icon::Files => v.family() == left_panel::Family::Files,
+                            }) =>
                         {
                             format!("Tab with {}", v.label())
                         }
@@ -4393,7 +4478,7 @@ impl Root {
                     }
                     this.tab_pick(v, window, cx);
                 }))
-                .on_drag(RailDrag(v), {
+                .on_drag(RailDrag(Icon::One(v)), {
                     let me = me.clone();
                     move |d: &RailDrag, _at, _w, cx| {
                         me.update(cx, |r, cx| {
@@ -4455,7 +4540,10 @@ impl Root {
         Side::BOTH
             .into_iter()
             .map(|side| {
-                let adds = dragged.is_some_and(|v| left_panel::edge_adds(state, side, v));
+                let adds = dragged.is_some_and(|d| match d {
+                    Icon::One(v) => left_panel::edge_adds(state, side, v),
+                    Icon::Files => left_panel::files_edge_adds(state, side),
+                });
                 let label = match (side, adds) {
                     (Side::Left, false) => "Dock left",
                     (Side::Right, false) => "Dock right",

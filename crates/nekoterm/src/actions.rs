@@ -296,7 +296,8 @@ pub enum Action {
     InbandSendFile,
     /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
     InbandReceiveFile,
-    /// Show or hide the Transfers view of the left panel (SFTP + in-band transfers and the ledger).
+    /// Show the file views with History (the old Transfers view: SFTP + in-band transfers and the
+    /// ledger) drawn, or hide the file views of its place (`left_panel::history_toggle`).
     ToggleTransfers,
 }
 
@@ -1092,7 +1093,7 @@ pub const KINDS: &[KindInfo] = &[
         "Receive file (XMODEM / YMODEM)\u{2026}",
         &[],
     ),
-    plain("toggle_transfers", "Transfers", &[]),
+    plain("toggle_transfers", "History", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
