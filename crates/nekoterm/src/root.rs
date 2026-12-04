@@ -5271,7 +5271,7 @@ impl Root {
 
     /// The one place a pane's broadcast flag is computed: member of the broadcast this window
     /// sees. Called by the hub after every change of the owner, by every path that adds or moves
-    /// a pane into this window, and at every draw, so a flag cannot stay wrong.
+    /// a pane into this window; nothing writes it at draw time.
     pub(crate) fn derive_broadcast_flags(&mut self, cx: &mut Context<Self>) {
         let bc = self.effective_broadcast(cx);
         let views: Vec<_> = self
@@ -5880,7 +5880,9 @@ impl Root {
                 self.toast(ToastLevel::Info, msg, cx);
             }
         } else {
-            self.broadcast_reconcile(false, cx);
+            // Its panes are in no window until the other window adopts them: the hub must not
+            // take them for closed (it checks again when the move is done).
+            crate::window_hub::broadcast_transfer_begin(&moved_ids, cx);
         }
 
         if !self.ws.is_empty() {
@@ -5960,7 +5962,7 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
-    pub(crate) fn local_broadcast_is_on_for_test(&self, cx: &gpui::App) -> bool {
+    pub(crate) fn broadcast_seen_by_this_window_is_on_for_test(&self, cx: &gpui::App) -> bool {
         self.effective_broadcast(cx).is_on()
     }
 
@@ -10258,7 +10260,7 @@ impl Root {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
-        let res = crate::window_hub::toggle_broadcast(
+        let (res, ended) = crate::window_hub::toggle_broadcast(
             self.window_id,
             scope,
             tab,
@@ -10276,6 +10278,9 @@ impl Root {
                 "Broadcast needs at least two panes at their terminal in the window."
             };
             self.toast(ToastLevel::Info, why.into(), cx);
+        }
+        if let Some(e) = ended {
+            self.toast(ToastLevel::Info, e.message().into(), cx);
         }
         self.derive_broadcast_flags(cx);
         cx.notify();
@@ -12236,8 +12241,6 @@ impl Root {
     /// border when the tab has several. The area measures itself while it paints, so sizes follow
     /// the real window; see `Root::measured`.
     fn layout_view(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        // A pane that joined this window by any path gets its broadcast flag from the owner here.
-        self.derive_broadcast_flags(cx);
         let p = self.palette;
         let this = cx.entity();
         let (measured, measure_this) = (self.measured.clone(), this.clone());

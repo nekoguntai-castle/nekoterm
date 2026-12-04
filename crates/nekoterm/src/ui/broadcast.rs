@@ -1,6 +1,7 @@
 //! Broadcast typing: what you type in the active pane also goes to other panes.
 //!
-//! One value, [`Broadcast`], per window (the root keeps it next to the [`Workspace`]); pure
+//! One value, [`Broadcast`], for the whole app, held with the window that started it by [`Owner`]
+//! (the window hub keeps the owner; windows and panes keep no copy); pure
 //! functions decide who receives a keystroke ([`targets`]), what happens to a receiver when the
 //! typing is a secret ([`plan_delivery`]) and what the bar says ([`summary`], [`bar_text`]).
 //!
@@ -325,11 +326,13 @@ pub fn reconcile_workspace<S>(
 
 /// A broadcast that ended by itself or was replaced, and the window whose broadcast it was: that
 /// window shows `why` in a toast. `window` is `None` when it has none left open (the toast goes
-/// to the window in front).
+/// to the window in front). `scope` is the scope it had: a scope `All` broadcast belongs to the
+/// whole app, so unless it was replaced the window where the cause happened says why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stopped<W> {
     pub window: Option<W>,
     pub why: Ended,
+    pub scope: Scope,
 }
 
 /// The one broadcast of the app and the window that started it (`W`: a window id). Every change
@@ -340,6 +343,9 @@ pub struct Stopped<W> {
 pub struct Owner<W> {
     bc: Broadcast,
     origin: Option<W>,
+    /// Panes of a tab that is being moved between windows: in no window for a moment, so
+    /// [`Owner::reconcile`] must not take them for closed.
+    in_flight: Vec<PaneId>,
 }
 
 impl<W> Default for Owner<W> {
@@ -347,6 +353,7 @@ impl<W> Default for Owner<W> {
         Owner {
             bc: Broadcast::default(),
             origin: None,
+            in_flight: Vec::new(),
         }
     }
 }
@@ -362,11 +369,19 @@ impl<W: Copy + PartialEq> Owner<W> {
         self.origin
     }
 
+    /// Name the stop of the running broadcast and clear it. Call only when `bc` is on.
+    fn end(&mut self, window: Option<W>, why: Ended) -> Stopped<W> {
+        let scope = self.bc.scope().unwrap_or(Scope::Tab);
+        self.stop();
+        Stopped { window, why, scope }
+    }
+
     /// The toggle actions from `window`. The same scope stops it when it is yours (scope `All`
     /// belongs to the whole app: any window stops it); anything else starts afresh and replaces
-    /// the running one, whose window is returned to be told. `tab` / `shown_tab`: the shown tab of
-    /// `window` and its panes; `all` / `eligible`: the panes in reach of the new broadcast
-    /// (every window's for scope `All`, the window's for scope `Tab`).
+    /// the running one, whose window is returned to be told (`window` `None`: it had no window
+    /// left, the caller says it). `tab` / `shown_tab`: the shown tab of `window` and its panes;
+    /// `all` / `eligible`: the panes in reach of the new broadcast (every window's for scope
+    /// `All`, the window's for scope `Tab`).
     pub fn toggle(
         &mut self,
         scope: Scope,
@@ -391,22 +406,48 @@ impl<W: Copy + PartialEq> Owner<W> {
             }
             return (res, None);
         }
-        let replaced = match (self.bc.is_on(), self.origin) {
-            (true, Some(o)) if o != window => Some(Stopped {
-                window: Some(o),
+        let replaced = match (self.bc.scope(), self.origin) {
+            (Some(old), o) if o != Some(window) => Some(Stopped {
+                window: o,
                 why: Ended::StartedElsewhere,
+                scope: old,
             }),
             _ => None,
         };
         self.bc = next;
         self.origin = Some(window);
+        self.in_flight.clear();
         (res, replaced)
     }
 
     /// The stop action and the Stop button, from any window. True when it was on.
     pub fn stop(&mut self) -> bool {
         self.origin = None;
+        self.in_flight.clear();
         self.bc.stop()
+    }
+
+    /// The stop action asked in `window`: a broadcast of one tab belongs to the window that
+    /// started it, so it is not stopped from another window (which does not even show it); one
+    /// of all tabs is stopped from anywhere. True when it stopped.
+    pub fn stop_from(&mut self, window: W) -> bool {
+        if self.bc.scope() == Some(Scope::Tab) && self.origin != Some(window) {
+            return false;
+        }
+        self.stop()
+    }
+
+    /// A tab with these panes is being taken out of a window to go into another. Until
+    /// [`Owner::end_transfer`] they count as existing. Nothing is recorded while broadcast is off.
+    pub fn begin_transfer(&mut self, panes: &[PaneId]) {
+        if self.bc.is_on() {
+            self.in_flight.extend_from_slice(panes);
+        }
+    }
+
+    /// The moved tab has a window again.
+    pub fn end_transfer(&mut self) {
+        self.in_flight.clear();
     }
 
     /// [`Broadcast::reconcile`] against the panes that exist now in every window (`live`,
@@ -426,33 +467,46 @@ impl<W: Copy + PartialEq> Owner<W> {
         } else {
             None
         };
-        let why = self.bc.reconcile(live, eligible, shown)?;
-        self.origin = None;
+        let scope = self.bc.scope();
+        let (live, eligible) = if self.in_flight.is_empty() {
+            (live.to_vec(), eligible.to_vec())
+        } else {
+            let mut l = live.to_vec();
+            l.extend_from_slice(&self.in_flight);
+            let mut e = eligible.to_vec();
+            e.extend_from_slice(&self.in_flight);
+            (l, e)
+        };
+        let why = self.bc.reconcile(&live, &eligible, shown)?;
+        self.stop();
         Some(Stopped {
             window: origin,
             why,
+            scope: scope.unwrap_or(Scope::Tab),
         })
     }
 
     /// Members whose input gate disagreed with the source's leave now.
     pub fn leave(&mut self, ids: &[PaneId]) -> Option<Stopped<W>> {
-        let origin = self.origin;
+        let (origin, scope) = (self.origin, self.bc.scope());
         let why = self.bc.leave(ids)?;
-        self.origin = None;
+        self.stop();
         Some(Stopped {
             window: origin,
             why,
+            scope: scope.unwrap_or(Scope::Tab),
         })
     }
 
     /// The pane `id` closed while it was the one being typed in.
     pub fn active_closed(&mut self, id: PaneId) -> Option<Stopped<W>> {
-        let origin = self.origin;
+        let (origin, scope) = (self.origin, self.bc.scope());
         let why = self.bc.active_closed(id)?;
-        self.origin = None;
+        self.stop();
         Some(Stopped {
             window: origin,
             why,
+            scope: scope.unwrap_or(Scope::Tab),
         })
     }
 
@@ -460,11 +514,7 @@ impl<W: Copy + PartialEq> Owner<W> {
     /// it ends; scope `All` goes on (the panes are still there).
     pub fn tab_moved(&mut self, window: W, tab: u64) -> Option<Stopped<W>> {
         if self.origin == Some(window) && self.bc.active_scope_tab() == Some(tab) {
-            self.stop();
-            return Some(Stopped {
-                window: Some(window),
-                why: Ended::TabMoved,
-            });
+            return Some(self.end(Some(window), Ended::TabMoved));
         }
         None
     }
@@ -476,11 +526,7 @@ impl<W: Copy + PartialEq> Owner<W> {
             return None;
         }
         if self.bc.scope() == Some(Scope::Tab) {
-            self.stop();
-            return Some(Stopped {
-                window: None,
-                why: Ended::WindowClosed,
-            });
+            return Some(self.end(None, Ended::WindowClosed));
         }
         self.origin = None;
         None
@@ -1295,7 +1341,8 @@ mod tests {
             all.reconcile(None, &p[1..], &p[1..], None),
             Some(Stopped {
                 window: None,
-                why: Ended::TooFew
+                why: Ended::TooFew,
+                scope: Scope::All
             })
         );
     }
@@ -1343,5 +1390,82 @@ mod tests {
         let s = o.active_closed(p[0]).expect("ends");
         assert_eq!((s.window, s.why), (Some(B), Ended::ActivePaneClosed));
         assert_eq!(o.origin(), None);
+    }
+
+    #[test]
+    fn panes_of_a_tab_in_flight_between_windows_are_not_taken_for_closed() {
+        // "All tabs" over A1, A2 (one tab of window A) and B1. The tab is taken out of A to go
+        // into B: for a moment it is in no window.
+        let p = ids(3);
+        let mut o = Owner::default();
+        o.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        o.begin_transfer(&p[..2]);
+        assert_eq!(o.reconcile(Some(A), &p[2..], &p[2..], None), None);
+        assert_eq!(o.current().members(), &p[..]);
+        // It lands in B: every pane exists again.
+        o.end_transfer();
+        assert_eq!(o.reconcile(Some(B), &p, &p, None), None);
+        assert_eq!(o.current().members(), &p[..]);
+        // Without the mark the same reconcile would drop them and end it (the old behaviour).
+        let mut o = Owner::default();
+        o.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        let s = o.reconcile(Some(A), &p[2..], &p[2..], None).expect("ends");
+        assert_eq!(s.why, Ended::TooFew);
+    }
+
+    #[test]
+    fn the_in_flight_mark_is_not_kept_when_nothing_runs_or_a_new_broadcast_starts() {
+        let p = ids(4);
+        let mut o: Owner<u32> = Owner::default();
+        o.begin_transfer(&p[..2]);
+        // Off: nothing recorded, so a broadcast started later does not inherit them.
+        o.toggle(Scope::All, A, 1, &p[2..], &p[2..], &p[2..]);
+        assert_eq!(o.reconcile(Some(A), &p[2..], &p[2..], None), None);
+        assert_eq!(o.current().members(), &p[2..]);
+    }
+
+    #[test]
+    fn a_stop_in_another_window_does_not_end_a_tab_broadcast_it_cannot_see() {
+        let p = ids(4);
+        let mut o = owner_tab_in_a(&p);
+        assert!(!o.stop_from(B));
+        assert!(o.current().is_on());
+        assert_eq!(o.origin(), Some(A));
+        assert!(o.stop_from(A));
+        assert!(!o.current().is_on());
+        // "All tabs" is stopped from anywhere.
+        let mut all = Owner::default();
+        all.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        assert!(all.stop_from(B));
+        assert!(!all.current().is_on());
+    }
+
+    #[test]
+    fn starting_over_an_all_tabs_broadcast_whose_window_closed_still_says_why() {
+        let p = ids(4);
+        let mut all = Owner::default();
+        all.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        assert_eq!(all.window_closed(A), None);
+        let (t, stopped) = all.toggle(Scope::Tab, B, 9, &p[2..], &p, &p[2..]);
+        assert_eq!(t, Toggled::Started(Scope::Tab));
+        // No window of its own to tell: the caller (B) says it.
+        assert_eq!(
+            stopped,
+            Some(Stopped {
+                window: None,
+                why: Ended::StartedElsewhere,
+                scope: Scope::All
+            })
+        );
+    }
+
+    #[test]
+    fn a_stop_names_the_scope_it_had() {
+        let p = ids(4);
+        let mut o = owner_tab_in_a(&p);
+        let (_, s) = o.toggle(Scope::All, B, 9, &p[2..], &p, &p);
+        assert_eq!(s.map(|s| s.scope), Some(Scope::Tab));
+        let s = o.reconcile(Some(B), &p[..1], &p[..1], None).expect("ends");
+        assert_eq!(s.scope, Scope::All);
     }
 }
