@@ -492,6 +492,19 @@ impl QueueEvents {
     }
 }
 
+/// How the running attempt came to stop for want of an answer, in the order it happens: the
+/// resolver notes that the question could not be answered (`Seen`, with the consumer epoch it
+/// found nobody at, or `None` when it was asked and went unanswered), then the engine names the
+/// file (`Named`). A user resume in between withdraws it (`Withdrawn`), which the engine's naming
+/// respects, so the attempt ends queued, not waiting.
+#[derive(Debug, Clone, PartialEq)]
+enum WaitNote {
+    None,
+    Seen { epoch: Option<u64> },
+    Named { name: Untrusted, epoch: Option<u64> },
+    Withdrawn,
+}
+
 /// Did a consumer attach after a question found nobody to ask (`wait_epoch`, `now` from [`Bus::epoch`])?
 fn consumer_attached_since(wait_epoch: Option<u64>, now: u64) -> bool {
     wait_epoch.is_some_and(|e| e != now)
@@ -542,12 +555,9 @@ struct Entry {
     ctl: Option<ControlToken>,
     /// What the user asked for: the one copy of the pause/cancel request.
     intent: Intent,
-    /// Set by the running attempt when it stops itself because a conflict has nobody to answer it;
-    /// `finish` turns it into [`TransferState::WaitingForAnswer`].
-    awaiting: Option<Untrusted>,
-    /// The consumer epoch ([`Bus::epoch`]) at which the question found nobody to ask; `None` when it
-    /// was asked and not answered. A consumer that attached since means the question can be asked now.
-    wait_epoch: Option<u64>,
+    /// The running attempt's stop to wait for an answer, one value so its parts cannot disagree
+    /// (see [`WaitNote`]); `finish` turns it into [`TransferState::WaitingForAnswer`].
+    wait: WaitNote,
     not_before: Option<Instant>,
     result: Option<TransferResult>,
     last_progress: Option<ProgressSnapshot>,
@@ -842,7 +852,7 @@ impl ConflictResolver for EventResolver {
             };
             let epoch = self.q.sh.bus.epoch();
             if self.q.sh.bus.live().is_empty() {
-                self.q.note_nobody_to_ask(self.id, self.attempt, epoch);
+                self.q.note_unanswered(self.id, self.attempt, Some(epoch));
                 // Nobody to ask: the transfer waits until somebody can answer; it is not skipped.
                 return wait;
             }
@@ -881,9 +891,15 @@ impl ConflictResolver for EventResolver {
                     d
                 }
                 // Every handle was dropped without an answer: nobody answered.
-                Ok(Err(_)) => wait,
+                Ok(Err(_)) => {
+                    // (The pane may be closed and opened again before the attempt ends: the epoch
+                    // tells `finish` somebody is there now.)
+                    self.q.note_unanswered(self.id, self.attempt, Some(epoch));
+                    wait
+                }
                 Err(_) => {
                     guard.reason = ConflictClosed::TimedOut;
+                    self.q.note_unanswered(self.id, self.attempt, None);
                     wait
                 }
             }
@@ -1097,8 +1113,7 @@ impl TransferQueue {
                 seq: id.0,
                 ctl: None,
                 intent: Intent::Run,
-                awaiting: None,
-                wait_epoch: None,
+                wait: WaitNote::None,
                 not_before: None,
                 result: None,
                 last_progress: None,
@@ -1208,8 +1223,9 @@ impl TransferQueue {
                 }
                 // Resumed while the attempt is stopping to wait for an answer: carry on and ask
                 // again (finish queues it) instead of parking it.
-                e.awaiting = None;
-                e.wait_epoch = None;
+                if matches!(e.wait, WaitNote::Seen { .. } | WaitNote::Named { .. }) {
+                    e.wait = WaitNote::Withdrawn;
+                }
                 e.set_intent(Intent::Run);
                 true
             }
@@ -1234,14 +1250,16 @@ impl TransferQueue {
         }
     }
 
-    /// The question of the running `attempt` found no consumer at `epoch`.
-    fn note_nobody_to_ask(&self, id: TransferId, attempt: u32, epoch: u64) {
+    /// The question of the running `attempt` cannot be answered now: it found no consumer at
+    /// `epoch`, or every answer handle was dropped (`Some`), or it timed out (`None`).
+    fn note_unanswered(&self, id: TransferId, attempt: u32, epoch: Option<u64>) {
         let mut g = lock(&self.sh.inner);
         if let Some(e) = g.entries.get_mut(&id)
             && e.attempt == attempt
             && e.state == TransferState::Running
+            && e.wait != WaitNote::Withdrawn
         {
-            e.wait_epoch = Some(epoch);
+            e.wait = WaitNote::Seen { epoch };
         }
     }
 
@@ -1253,7 +1271,13 @@ impl TransferQueue {
             && e.attempt == attempt
             && e.state == TransferState::Running
         {
-            e.awaiting = Some(name);
+            e.wait = match std::mem::replace(&mut e.wait, WaitNote::None) {
+                WaitNote::Withdrawn => WaitNote::Withdrawn,
+                WaitNote::Seen { epoch } | WaitNote::Named { epoch, .. } => {
+                    WaitNote::Named { name, epoch }
+                }
+                WaitNote::None => WaitNote::Named { name, epoch: None },
+            };
         }
     }
 
@@ -1766,9 +1790,13 @@ impl TransferQueue {
                 ),
                 None => return,
             };
-            let (awaiting, wait_epoch) = match g.entries.get_mut(&id) {
-                Some(e) => (e.awaiting.take(), e.wait_epoch.take()),
-                None => (None, None),
+            let (awaiting, wait_epoch) = match g
+                .entries
+                .get_mut(&id)
+                .map(|e| std::mem::replace(&mut e.wait, WaitNote::None))
+            {
+                Some(WaitNote::Named { name, epoch }) => (Some(name), epoch),
+                _ => (None, None),
             };
             let mut retries = retries;
             if let Some(e) = g.entries.get_mut(&id) {
@@ -3178,8 +3206,10 @@ mod tests {
     fn mark_waiting(q: &TransferQueue, id: TransferId, no_consumer_at: Option<u64>) {
         let mut g = lock(&q.sh.inner);
         let e = g.entries.get_mut(&id).unwrap();
-        e.awaiting = Some(Untrusted::line("/d/a.txt", 50));
-        e.wait_epoch = no_consumer_at;
+        e.wait = WaitNote::Named {
+            name: Untrusted::line("/d/a.txt", 50),
+            epoch: no_consumer_at,
+        };
     }
 
     #[test]
@@ -3307,5 +3337,45 @@ mod tests {
                 format!("new-{n}")
             );
         }
+    }
+
+    /// The pane that showed the question is closed (the answer handle dropped) and opened again
+    /// before the attempt has ended: the transfer asks again, it does not wait with somebody there.
+    #[tokio::test]
+    async fn a_pane_reopened_after_the_question_was_dropped_is_asked_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let first = q.events();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        let request = next_conflict(&first).await;
+        // No await between the two: the attempt cannot end in between (current-thread runtime).
+        drop(request);
+        let second = q.events();
+        let again = next_conflict(&second).await;
+        again.answer(ConflictDecision {
+            action: ConflictAction::Overwrite,
+            apply_to_all: false,
+        });
+        assert_eq!(q.wait(id).await, Some(TransferState::Completed));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    /// A resume that lands between "the question could not be answered" and the engine naming the
+    /// file withdraws the wait as a whole: the pieces cannot disagree.
+    #[tokio::test]
+    async fn a_resume_between_the_two_halves_of_a_wait_withdraws_all_of_it() {
+        let (q, id) = hanging_queue(Duration::from_secs(3600));
+        wait_attempt_running(&q, 1).await;
+        q.note_unanswered(id, 1, Some(q.sh.bus.epoch()));
+        assert!(q.resume(id));
+        q.attempt_waiting(id, 1, Untrusted::line("/d/a.txt", 50));
+        assert_eq!(lock(&q.sh.inner).entries[&id].wait, WaitNote::Withdrawn);
+        end_attempt(&q, id, 1, stopped());
+        wait_attempt_running(&q, 2).await;
     }
 }
