@@ -207,6 +207,18 @@ impl Vault {
         Ok(Some(SecretString::new(text)))
     }
 
+    /// Is something stored under `key`? By name only: nothing is decrypted, so the vault may be
+    /// locked.
+    pub fn contains(&self, key: &SecretKey) -> Result<bool> {
+        self.store.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_secrets WHERE owner = ?1 AND slot = ?2)",
+                params![key.owner, key.slot],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+    }
+
     pub fn is_initialised(&self) -> Result<bool> {
         Ok(self.store.with_conn(read_meta_on)?.is_some())
     }

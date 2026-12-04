@@ -42,30 +42,19 @@ pub(super) fn resync(current: &AppSettings, fresh: &AppSettings, pending: &[Writ
     Resynced { settings, changed }
 }
 
-/// How long after the last edit of a setting a change from elsewhere does not replace the
-/// user's value. A field being typed in is saved a third of a second after each keystroke, so
-/// without this a change arriving between two bursts of typing would overwrite the field under
-/// the user's hands. (The dialog cannot ask which field has the keyboard from where it hears of a
-/// settings change, so recency of the edit stands in for it.)
-pub(super) const EDIT_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The last edit of each setting and when it was made.
-#[derive(Default)]
-pub(super) struct RecentEdits {
-    last: std::collections::HashMap<&'static str, (std::time::Instant, Write)>,
-}
-
-impl RecentEdits {
-    pub(super) fn note(&mut self, key: &'static str, w: Write, now: std::time::Instant) {
-        self.last.insert(key, (now, w));
-    }
-
-    /// The edits made within [`EDIT_HOLD`] of `now`; older ones are forgotten.
-    pub(super) fn live(&mut self, now: std::time::Instant) -> Vec<Write> {
-        self.last
-            .retain(|_, (at, _)| now.saturating_duration_since(*at) < EDIT_HOLD);
-        self.last.values().map(|(_, w)| w.clone()).collect()
-    }
+/// Which of the keys that changed may have their widgets set now. The widget with the keyboard
+/// keeps what the user is typing; its key is held back (second list) and set when focus leaves.
+/// (Only the widget is held: the dialog's copy of the settings follows the store, and an edit
+/// not written yet is kept through the pending writes.)
+pub(super) fn split_held(
+    changed: &[&'static str],
+    focused: Option<&str>,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (held, now): (Vec<_>, Vec<_>) = changed.iter().partition(|k| Some(**k) == focused);
+    (
+        now.into_iter().copied().collect(),
+        held.into_iter().copied().collect(),
+    )
 }
 
 #[cfg(test)]
@@ -117,38 +106,31 @@ mod tests {
     }
 
     #[test]
-    fn a_recent_edit_keeps_the_users_value_and_an_old_one_does_not() {
-        use std::time::{Duration, Instant};
-        let t0 = Instant::now();
-        let mut recent = RecentEdits::default();
-        recent.note("font_size", w(|s| s.font_size = 20.0), t0);
-        recent.note("scrollback_lines", w(|s| s.scrollback_lines = 5), t0);
-        // Later, only the second is touched again.
-        recent.note(
-            "scrollback_lines",
-            w(|s| s.scrollback_lines = 6),
-            t0 + Duration::from_secs(2),
-        );
-        let now = t0 + Duration::from_millis(3500);
-        let live = recent.live(now);
-        assert_eq!(live.len(), 1, "the first edit is old enough to give way");
-        let current = AppSettings {
-            font_size: 20.0,
-            scrollback_lines: 6,
-            ..AppSettings::default()
-        };
+    fn the_focused_widget_is_held_back_and_the_rest_follow() {
+        let changed = ["font_size", "auto_lock_minutes", "scrollback_lines"];
+        let (now, held) = split_held(&changed, Some("auto_lock_minutes"));
+        assert_eq!(now, vec!["font_size", "scrollback_lines"]);
+        assert_eq!(held, vec!["auto_lock_minutes"]);
+        let (now, held) = split_held(&changed, None);
+        assert_eq!(now.len(), 3);
+        assert!(held.is_empty());
+        // A focused widget whose key did not change is not in the way.
+        let (now, held) = split_held(&changed, Some("default_shell"));
+        assert_eq!(now.len(), 3);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_copy_follows_the_store_even_for_the_focused_key() {
+        // Only the widget is held; `resync` itself takes the other window's value into the copy.
+        let current = AppSettings::default();
         let fresh = AppSettings {
-            font_size: 11.0,
-            scrollback_lines: 99,
+            auto_lock_minutes: 7,
             ..AppSettings::default()
         };
-        let r = resync(&current, &fresh, &live);
-        assert_eq!(r.settings.scrollback_lines, 6, "still being typed");
-        assert_eq!(
-            r.settings.font_size, 11.0,
-            "the other window's change lands"
-        );
-        assert!(recent.live(t0 + Duration::from_secs(10)).is_empty());
+        let r = resync(&current, &fresh, &[]);
+        assert_eq!(r.settings.auto_lock_minutes, 7);
+        assert!(r.changed.contains(&"auto_lock_minutes"));
     }
 
     #[test]

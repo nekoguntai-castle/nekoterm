@@ -79,8 +79,8 @@ pub fn describe_locations(
     text
 }
 
-/// The move to offer: where to, and how many passwords it touches (those not yet there, and
-/// stale second copies). `None` when everything is in the chosen backend already or no backend
+/// The move to offer: where to, and how many passwords it brings over (those the chosen storage
+/// lacks). `None` when nothing is missing from the chosen backend or no backend
 /// is chosen yet.
 pub fn move_offer(
     l: &SecretLocations,
@@ -93,7 +93,10 @@ pub fn move_offer(
     if target == BackendKind::Vault && !keychain_checked {
         return None;
     }
-    let n = l.outside(target) + l.duplicated();
+    // Only what the chosen storage lacks is offered: a password held in both places has
+    // nothing a move would bring over, and the move is not offered to settle what it leaves
+    // alone (differing copies, copies not proven to be this profile's).
+    let n = l.outside(target);
     (n > 0).then_some((target, n))
 }
 
@@ -127,6 +130,13 @@ pub fn auto_lock_applies(
     }
 }
 
+/// Whether a look at the system keychain made earlier still stands, so a plain reload (page
+/// re-entry, a settings change) keeps it instead of forgetting it. It stands until a move or a
+/// storage change makes it stale. A result that is an error, or was never a keychain read, does
+/// not stand.
+pub fn keychain_result_stands(readable: bool, keychain_checked: bool, stale: bool) -> bool {
+    readable && keychain_checked && !stale
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,8 +216,8 @@ mod tests {
         );
         assert_eq!(
             move_offer(&l(0, 3, 1), Some(BackendKind::Keychain), true),
-            Some((BackendKind::Keychain, 4)),
-            "the vault's three come over and one stale copy goes"
+            Some((BackendKind::Keychain, 3)),
+            "the vault's three come over; the one held in both is not offered"
         );
         assert_eq!(move_offer(&l(2, 0, 0), None, true), None);
         assert_eq!(
@@ -239,6 +249,20 @@ mod tests {
         assert!(
             auto_lock_applies(Keychain, None, None),
             "not read yet: stay shown"
+        );
+    }
+
+    #[test]
+    fn a_keychain_look_is_kept_until_something_changes_the_storage() {
+        assert!(keychain_result_stands(true, true, false));
+        assert!(
+            !keychain_result_stands(true, true, true),
+            "stale after a move"
+        );
+        assert!(!keychain_result_stands(true, false, false), "never read");
+        assert!(
+            !keychain_result_stands(false, true, false),
+            "an error is not a result"
         );
     }
 }
