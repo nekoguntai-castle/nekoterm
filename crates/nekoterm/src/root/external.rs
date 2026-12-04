@@ -524,6 +524,18 @@ impl Root {
                 this.update(cx, |r_, cx| r_.open_resolved(&t, r, window, cx))
             }),
         };
+        // From a view window the open is deferred and has no result yet: the whole question moves
+        // to this root's window (a `None` below would read as a refusal and end the request).
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                if r.open_dialog_with_role(DialogKind::Confirm(spec), ModalRole::Link, window, cx)
+                    .is_none()
+                {
+                    r.link_modal_closed(window, cx);
+                }
+            });
+            return;
+        }
         if self
             .open_dialog_with_role(DialogKind::Confirm(spec), ModalRole::Link, window, cx)
             .is_none()
