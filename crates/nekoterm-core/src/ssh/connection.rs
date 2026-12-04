@@ -73,6 +73,9 @@ pub struct SshConnection {
     /// Earlier hops of a jump chain; they carry the transport of this connection.
     _hops: Vec<Handle<ClientHandler>>,
     loss: watch::Receiver<Option<SshError>>,
+    /// This side took the connection down on purpose (`disconnect`). A shell that ends because of
+    /// it is a local close, never a lost link: no peer close arrives and no loss is signalled.
+    torn_down: Arc<AtomicBool>,
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
     agent_forward: Arc<AgentForward>,
@@ -312,6 +315,7 @@ impl SshConnection {
                     handle,
                     _hops: handles,
                     loss: loss_rx,
+                    torn_down: Arc::new(AtomicBool::new(false)),
                     forwards,
                     peer: format!("{}:{}", ep.host, ep.port),
                     user: ep.user.clone(),
@@ -400,6 +404,7 @@ impl SshConnection {
             ch,
             opts,
             self.loss.clone(),
+            self.torn_down.clone(),
             self.x11.as_deref(),
             Some(&self.agent_forward),
         )
@@ -627,6 +632,8 @@ impl SshConnection {
 
     /// Disconnect politely and stop all forwards.
     pub async fn disconnect(&self) {
+        // First, so a shell that ends because of this is classed as our own close.
+        self.torn_down.store(true, Ordering::SeqCst);
         self.forwards.shutdown();
         if let Some(x) = &self.x11 {
             x.shutdown();
