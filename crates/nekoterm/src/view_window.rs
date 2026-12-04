@@ -170,7 +170,10 @@ pub fn opening_bounds(stored: Option<Rect>, owner: Option<Rect>, displays: &[Rec
 
 /// A point `p` in the window at `from` (screen rectangles), as a point in the window at `to`:
 /// the same place on screen, kept inside `to` (a menu asked for in a view window opens in the
-/// terminal window, as near to where it was asked for as that window allows).
+/// terminal window, as near to where it was asked for as that window allows). Both rectangles
+/// are drawing areas as `Window::bounds` gives them (on Windows the client area, from
+/// `WM_MOVE`), the origin mouse positions count from. Logical pixels: two windows on screens with
+/// different scales are off by the difference (not handled).
 pub fn map_point(p: (f32, f32), from: Rect, to: Rect) -> (f32, f32) {
     let x = from.x + p.0 - to.x;
     let y = from.y + p.1 - to.y;
@@ -201,31 +204,44 @@ pub fn next_owner<T: Copy + PartialEq>(
 /// Which views are in windows, app-wide: the one list (`ui.view_windows`). Terminal windows keep
 /// a copy (`Root::panel.floats`) that is only ever set from it, and change it only through
 /// [`change`], which applies their change to this list (never their whole copy, which may lag
-/// behind) and writes the list on its own.
+/// behind). The list has one writer ([`pump`]): one write at a time, always of the latest list,
+/// so writes never land out of order; while the list in memory is not on disk yet (`dirty`, or a
+/// write in flight) it is the newer word, and a settings read never replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FloatsState {
     pub floats: Floats,
-    /// A settings read was taken (the first one always is).
+    /// A settings read was taken.
     loaded: bool,
-    /// Writes of the list not landed yet: a read meanwhile may be older than the list.
-    pending: u32,
+    /// A write of the list is in flight.
+    writing: bool,
+    /// The list in memory differs from what was last written (changed since, or a write failed).
+    dirty: bool,
     /// The settings generation current when the last write landed: reads up to it are older.
     written_gen: u64,
+    /// Writes that failed in a row.
+    failures: u8,
 }
+
+/// Writes of the list retried after a failure before the user is told it is not saved (the list
+/// stays in memory and is written with the next change).
+const WRITE_TRIES: u8 = 3;
 
 impl FloatsState {
     /// A settings read (`read_gen` None: one that is not older than anything) carrying the list
-    /// `stored`: the state after it, or None when it changes nothing (older than the list held,
-    /// or the same list).
+    /// `stored`: the state after it, or None when it changes nothing. The first read is merged
+    /// with changes made before it (they are kept, and written). Later reads are taken only when
+    /// nothing is waiting to be written and they are newer than the last write.
     pub fn on_read(self, stored: Floats, read_gen: Option<u64>) -> Option<FloatsState> {
         if !self.loaded {
+            let floats = stored.rebase(Floats::NONE, self.floats);
             return Some(FloatsState {
-                floats: stored,
+                floats,
                 loaded: true,
+                dirty: self.dirty && floats != stored,
                 ..self
             });
         }
-        if self.pending > 0 || read_gen.is_some_and(|g| g <= self.written_gen) {
+        if self.unsaved() || read_gen.is_some_and(|g| g <= self.written_gen) {
             return None;
         }
         (stored != self.floats).then_some(FloatsState {
@@ -236,25 +252,59 @@ impl FloatsState {
 
     /// The change a terminal window made from `before` to `after` in its copy, applied.
     pub fn change(self, before: Floats, after: Floats) -> FloatsState {
+        let floats = self.floats.rebase(before, after);
         FloatsState {
-            floats: self.floats.rebase(before, after),
-            loaded: true,
+            floats,
+            dirty: self.dirty || floats != self.floats,
             ..self
         }
     }
 
-    fn writing(self) -> FloatsState {
-        FloatsState {
-            pending: self.pending.saturating_add(1),
-            ..self
-        }
+    /// The list in memory is not on disk yet (a read then carries an older one).
+    fn unsaved(self) -> bool {
+        self.loaded && (self.writing || self.dirty)
     }
 
-    fn written(self, read_gen: u64) -> FloatsState {
-        FloatsState {
-            pending: self.pending.saturating_sub(1),
-            written_gen: self.written_gen.max(read_gen),
-            ..self
+    /// The list a settings read should be taken with: the one in memory while it is not on disk
+    /// yet, else `disk` (a panel reload then never strips or keeps a view by an old list).
+    pub fn list_for_read(self, disk: Floats) -> Floats {
+        if self.unsaved() { self.floats } else { disk }
+    }
+
+    /// Start a write: the state with it in flight and the list to write; None when a write is in
+    /// flight already (the next one starts when it lands), nothing waits, or the stored list was
+    /// not read yet (writing first would drop the windows it lists).
+    pub fn start_write(self) -> Option<(FloatsState, Floats)> {
+        if self.writing || !self.dirty || !self.loaded {
+            return None;
+        }
+        Some((
+            FloatsState {
+                writing: true,
+                dirty: false,
+                ..self
+            },
+            self.floats,
+        ))
+    }
+
+    /// The write in flight landed (`ok`) at settings generation `read_gen`, or failed: then the
+    /// list waits to be written again, and the generation is not moved on.
+    pub fn write_done(self, ok: bool, read_gen: u64) -> FloatsState {
+        if ok {
+            FloatsState {
+                writing: false,
+                written_gen: self.written_gen.max(read_gen),
+                failures: 0,
+                ..self
+            }
+        } else {
+            FloatsState {
+                writing: false,
+                dirty: true,
+                failures: self.failures.saturating_add(1),
+                ..self
+            }
         }
     }
 }
@@ -279,6 +329,11 @@ pub fn floats(cx: &App) -> Floats {
     floats_state(cx).floats
 }
 
+/// The list a settings read is taken with ([`FloatsState::list_for_read`]).
+pub fn list_for_read(disk: Floats, cx: &App) -> Floats {
+    floats_state(cx).list_for_read(disk)
+}
+
 /// A terminal window read the settings: the list in them is taken when it is newer than the one
 /// held; the windows and every terminal window's copy then follow it.
 pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
@@ -288,6 +343,7 @@ pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
         if next.floats != cur.floats {
             cx.defer(apply);
         }
+        pump(cx);
     }
 }
 
@@ -296,30 +352,56 @@ pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
 /// windows and every terminal window's copy follow (deferred: this may run inside a window's
 /// update).
 pub fn change(before: Floats, after: Floats, cx: &mut App) {
-    let cur = floats_state(cx);
-    let next = cur.change(before, after);
-    if next.floats == cur.floats {
-        set_floats_state(next, cx);
-        cx.defer(apply);
-        return;
-    }
-    let svc = crate::app::services(cx);
-    set_floats_state(if svc.is_some() { next.writing() } else { next }, cx);
+    let next = floats_state(cx).change(before, after);
+    set_floats_state(next, cx);
     cx.defer(apply);
-    let Some(svc) = svc else {
+    pump(cx);
+}
+
+/// The one writer of the list: start a write of the latest list when none is in flight; when it
+/// lands, the next one (a change made meanwhile) starts. A failed write is tried again a few
+/// times; then the user is told, and the list waits for the next change.
+fn pump(cx: &mut App) {
+    let Some(svc) = crate::app::services(cx) else {
         return;
     };
-    let list = next.floats.to_list();
+    let Some((next, list)) = floats_state(cx).start_write() else {
+        return;
+    };
+    set_floats_state(next, cx);
+    let text = list.to_list();
     let write = cx.background_executor().spawn(async move {
-        let _ = svc.store().update_settings(|st| {
-            st.extra.insert(keys::VIEW_WINDOWS.to_string(), list.into());
-        });
+        svc.store()
+            .update_settings(|st| {
+                st.extra.insert(keys::VIEW_WINDOWS.to_string(), text.into());
+            })
+            .map(|_| ())
+            .map_err(|e| crate::app::describe_store_error(&e))
     });
     cx.spawn(async move |cx| {
-        write.await;
+        let res = write.await;
         let _ = cx.update(|cx| {
-            let s = floats_state(cx).written(window_hub::current_read_gen(cx));
+            let s = floats_state(cx).write_done(res.is_ok(), window_hub::current_read_gen(cx));
             set_floats_state(s, cx);
+            match res {
+                Ok(()) => pump(cx),
+                Err(why) if s.failures < WRITE_TRIES => {
+                    eprintln!("nekoterm: could not save the views in windows: {why}");
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = cx.update(pump);
+                    })
+                    .detach();
+                }
+                Err(why) => window_hub::toast_active(
+                    crate::ui::toast::ToastLevel::Warning,
+                    format!(
+                        "Which views are in their own windows could not be saved: {why} It is \
+                         saved with the next change."
+                    ),
+                    cx,
+                ),
+            }
         });
     })
     .detach();
@@ -419,6 +501,14 @@ pub fn title_of(v: View) -> &'static str {
     }
 }
 
+/// Where a window is, as gpui opens a window with it (`Window::window_bounds`, the restore
+/// bounds): saved and given back to `open_window`, so a window opens where it was. On Windows
+/// `Window::bounds` counts from the client area's origin instead, which would move the window by
+/// part of its title bar at each reopen.
+fn saved_rect(w: &Window) -> Rect {
+    rect_of(w.window_bounds().get_bounds())
+}
+
 pub fn rect_of(b: Bounds<gpui::Pixels>) -> Rect {
     Rect {
         x: f32::from(b.origin.x),
@@ -471,7 +561,10 @@ fn open(v: View, cx: &mut App) {
                 view: v,
                 handle,
                 owner: None,
-                rect: r,
+                // Its drawing area (where its points count from), kept as it moves.
+                rect: handle
+                    .update(cx, |_, w, _| rect_of(w.bounds()))
+                    .unwrap_or(r),
             };
             if let Some((id, oh)) = owner
                 && own(handle.into(), oh, cx)
@@ -594,7 +687,7 @@ fn remove_saving_place(e: Entry, cx: &mut App) {
     let at = e
         .handle
         .update(cx, |_, w, _| {
-            let r = rect_of(w.bounds());
+            let r = saved_rect(w);
             w.remove_window();
             r
         })
@@ -626,15 +719,24 @@ pub fn focus_in(v: View, target: FocusHandle, cx: &mut App) -> bool {
     .is_ok()
 }
 
-/// Where the active OS window is, when it is a view window: a request that reaches a terminal
-/// window through a subscription (a browser's row menu) came from it, and its menu is placed
-/// from it.
-pub fn active_view_rect(cx: &App) -> Option<Rect> {
-    let active = cx.active_window()?.window_id();
+/// Is a view window the active OS window (a dialog asked for now came from it)?
+pub fn view_window_active(cx: &App) -> bool {
+    let Some(active) = cx.active_window().map(|w| w.window_id()) else {
+        return false;
+    };
+    cx.try_global::<ViewWindows>()
+        .is_some_and(|w| w.open.iter().any(|e| e.handle.window_id() == active))
+}
+
+/// Where the window that draws `v` is, its drawing area in screen coordinates (gpui's
+/// `Window::bounds`: on Windows the client area's origin from `WM_MOVE`, the same origin the
+/// points in its mouse events count from). A browser's menu request reaches the terminal window
+/// through a subscription with a point in this window.
+pub fn view_rect(v: View, cx: &App) -> Option<Rect> {
     cx.try_global::<ViewWindows>()?
         .open
         .iter()
-        .find(|e| e.handle.window_id() == active)
+        .find(|e| Floats::NONE.with(e.view).holds(v))
         .map(|e| e.rect)
 }
 
@@ -650,7 +752,7 @@ pub fn save_all_bounds_now(cx: &mut App) {
         });
     let mut at = Vec::new();
     for (v, h) in handles {
-        if let Ok(r) = h.update(cx, |_, w, _| rect_of(w.bounds())) {
+        if let Ok(r) = h.update(cx, |_, w, _| saved_rect(w)) {
             at.push((v, r));
         }
     }
@@ -770,14 +872,15 @@ impl ViewWindow {
 
     /// Saved once it stops moving, not on every step of a drag.
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (v, r) = (self.view, rect_of(window.bounds()));
+        let (v, r) = (self.view, saved_rect(window));
         let id = window.window_handle().window_id();
+        let drawn = rect_of(window.bounds());
         if let Some(e) = entries(cx)
             .open
             .iter_mut()
             .find(|e| e.handle.window_id() == id)
         {
-            e.rect = r;
+            e.rect = drawn;
         }
         self.save = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
@@ -792,13 +895,22 @@ impl Render for ViewWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view;
         let p = cx.try_global::<crate::ui::palette::Palette>().copied();
+        let mut blocked = false;
         let body = match window_hub::active_root(cx) {
-            Some((_, _, root)) => root.update(cx, |r, cx| r.view_window_content(view, window, cx)),
+            Some((_, _, root)) => root.update(cx, |r, cx| {
+                blocked = r.has_modal();
+                r.view_window_content(view, window, cx)
+            }),
             None => div()
                 .p(px(12.0))
                 .child("No terminal window is open.")
                 .into_any_element(),
         };
+        // A question is open in the terminal window: the keyboard leaves the view (its keys, a
+        // browser's Delete for one, must not act behind the question).
+        if blocked && !self.focus.is_focused(window) {
+            window.focus(&self.focus);
+        }
         let mut el = div()
             .id("view-window")
             .key_context("ViewWindow")
@@ -918,15 +1030,20 @@ mod tests {
         let s = loaded(a);
         assert_eq!(s.floats, a);
         // Window A puts Transfers in a window: the list is written on its own.
-        let s = s.change(a, a.with(Transfers)).writing();
+        let s = s.change(a, a.with(Transfers));
         let newer = a.with(Transfers);
         assert_eq!(s.floats, newer);
+        // Not written yet: a read carries an older list, ignored.
+        assert_eq!(s.on_read(a, None), None);
+        let (s, list) = s.start_write().unwrap();
+        assert_eq!(list, newer);
         // While the write is in flight, any read (another window's panel write landing) may be
         // older than it: ignored.
         assert_eq!(s.on_read(a, Some(7)), None);
         assert_eq!(s.on_read(a, None), None);
         // The write landed at generation 7: reads up to 7 are older, ignored.
-        let s = s.written(7);
+        let s = s.write_done(true, 7);
+        assert_eq!(s.start_write(), None);
         assert_eq!(s.on_read(a, Some(7)), None);
         assert_eq!(s.on_read(a, Some(5)), None);
         // The same list: nothing changes.
@@ -940,6 +1057,65 @@ mod tests {
             s.on_read(Floats::NONE, None).map(|s| s.floats),
             Some(Floats::NONE)
         );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_list_and_a_later_reload_never_puts_the_old_one_back() {
+        let a = Floats::NONE.with(Files);
+        let s = loaded(a).change(a, a.with(Transfers));
+        let (s, _) = s.start_write().unwrap();
+        // The write failed (the database was busy): the generation does not move on, the list
+        // waits to be written again, and a later unrelated reload (still the old list on disk)
+        // is not taken.
+        let s = s.write_done(false, 9);
+        assert_eq!(s.written_gen, 0);
+        assert_eq!(s.on_read(a, Some(12)), None);
+        assert_eq!(s.floats, a.with(Transfers));
+        assert_eq!(s.list_for_read(a), a.with(Transfers));
+        // Tried again: the same (latest) list.
+        let (s, list) = s.start_write().unwrap();
+        assert_eq!(list, a.with(Transfers));
+        let s = s.write_done(true, 13);
+        assert_eq!(s.failures, 0);
+        // On disk now: reads are taken again when newer.
+        assert_eq!(s.list_for_read(a), a);
+        assert!(s.on_read(a, Some(14)).is_some());
+    }
+
+    #[test]
+    fn one_write_at_a_time_and_always_the_latest_list() {
+        let a = Floats::NONE.with(Files);
+        let s = loaded(a).change(a, a.with(Transfers));
+        let (s, first) = s.start_write().unwrap();
+        // Two more changes while the first write is in flight: no second write starts (it could
+        // land before the first).
+        let s = s
+            .change(s.floats, s.floats.without(Files))
+            .change(Floats::NONE, Floats::NONE.with(QuickCommands));
+        assert_eq!(s.start_write(), None);
+        // The first one lands: the next write carries the latest list, once.
+        let s = s.write_done(true, 4);
+        let (s, second) = s.start_write().unwrap();
+        assert_eq!(first, a.with(Transfers));
+        assert_eq!(second, Floats::NONE.with(Transfers).with(QuickCommands));
+        let s = s.write_done(true, 5);
+        assert_eq!(s.start_write(), None);
+    }
+
+    #[test]
+    fn a_change_made_before_the_first_read_is_merged_with_the_stored_list() {
+        // A rail choice before the settings were read: nothing is written yet (it would drop
+        // the stored windows) ...
+        let s = FloatsState::default().change(Floats::NONE, Floats::NONE.with(QuickCommands));
+        assert_eq!(s.start_write(), None);
+        // ... and the first read keeps both: the stored windows and the change, then writes.
+        let s = s.on_read(Floats::NONE.with(Files), Some(3)).unwrap();
+        assert_eq!(s.floats, Floats::NONE.with(Files).with(QuickCommands));
+        let (_, list) = s.start_write().unwrap();
+        assert_eq!(list, s.floats);
+        // With no change before it, the first read is taken as it is and nothing is written.
+        let s = loaded(Floats::NONE.with(Files));
+        assert_eq!(s.start_write(), None);
     }
 
     #[test]

@@ -298,7 +298,14 @@ impl Root {
         // Every settings write (the panel's own included) reloads the settings. A read that
         // started before the panel's last write landed is older than the panel's own state and
         // is dropped (it put an old Show mode back); a newer one (an import) applies.
-        let stored = Docking::from_settings(s, f);
+        // The views in windows on disk; the panel is read with the list in memory while that one
+        // is not written yet (`view_window::list_for_read`), so a panel reload that lands before
+        // the list write never strips a view just docked, nor keeps one just put in a window.
+        let disk_list = s(left_panel::keys::VIEW_WINDOWS)
+            .as_deref()
+            .map_or(left_panel::Floats::NONE, left_panel::Floats::parse_list);
+        let in_memory = crate::view_window::list_for_read(disk_list, cx);
+        let stored = Docking::from_settings_using(s, f, |_| in_memory);
         let floats_before = self.panel.floats;
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
         let read = read_gen.unwrap_or(u64::MAX);
@@ -326,7 +333,7 @@ impl Root {
         // The views in their own windows: the list read goes to the app-wide state, which takes
         // it only when it is newer than what it holds (`view_window::FloatsState::on_read`); this
         // window's copy is then set from that state, never from the read itself.
-        crate::view_window::on_settings(stored.floats, read_gen, cx);
+        crate::view_window::on_settings(disk_list, read_gen, cx);
         self.mirror_floats(floats_before, window, cx);
         if let Some(w) = settings
             .extra
@@ -408,8 +415,10 @@ impl Root {
         let view = cx.new(LocalView::new);
         let sub = cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
             LocalEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
-            LocalEvent::Leave => this.leave_dock(window, cx),
-            LocalEvent::Menu(m) => this.open_files_menu(m.clone(), window, cx),
+            LocalEvent::Leave => this.leave_browser(View::LocalFiles, window, cx),
+            LocalEvent::Menu(m) => {
+                this.open_files_menu(m.clone(), Some(View::LocalFiles), window, cx)
+            }
         });
         self.local = Some((view, sub));
     }
@@ -1371,8 +1380,10 @@ impl Root {
                 self.pending.drop_offer(id);
                 self.sync_unlock_dialog(window, cx);
             }
-            SshEvent::LeaveFiles => self.leave_dock(window, cx),
-            SshEvent::FilesMenu(m) => self.open_files_menu(m.clone(), window, cx),
+            SshEvent::LeaveFiles => self.leave_browser(View::Files, window, cx),
+            SshEvent::FilesMenu(m) => {
+                self.open_files_menu(m.clone(), Some(View::Files), window, cx)
+            }
             SshEvent::PortForwards => {
                 if let Some(v) = self.dock_view(id) {
                     self.open_port_forwards_for(&v, window, cx);
@@ -1501,10 +1512,28 @@ impl Root {
         cx.notify();
     }
 
-    /// Give the keyboard back to the active tab. From a browser in its own window (Esc there):
-    /// the terminal window comes up with it.
+    /// Esc in the browser of `view` (Server or This computer) with nothing to clear: the keyboard
+    /// goes back to the active tab. A browser in its own window is drawn only there, so that is
+    /// where the Esc came from: the terminal window comes up with the keyboard.
+    pub(super) fn leave_browser(
+        &mut self,
+        view: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel.floats.holds(view) {
+            self.in_own_window(true, cx, |r, window, cx| {
+                r.intent = Some(Intent::ActivePane);
+                r.sync_focus(window, cx);
+            });
+            return;
+        }
+        self.leave_dock(window, cx);
+    }
+
+    /// Give the keyboard back to the active tab.
     pub(super) fn leave_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.foreign(window) || crate::view_window::active_view_rect(cx).is_some() {
+        if self.foreign(window) {
             self.in_own_window(true, cx, |r, window, cx| {
                 r.intent = Some(Intent::ActivePane);
                 r.sync_focus(window, cx);
@@ -2563,7 +2592,7 @@ impl Root {
                 // In a view window: done in this root's own window (what it opens lives there).
                 if this.foreign(window) {
                     let on = on.clone();
-                    this.in_own_window(false, cx, move |r, window, cx| on(r, window, cx));
+                    this.in_own_window(true, cx, move |r, window, cx| on(r, window, cx));
                 } else {
                     on(this, window, cx)
                 }
@@ -3834,13 +3863,42 @@ impl Root {
                     .into_any_element()
             }
         };
-        div()
+        let mut el = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .child(header)
-            .child(body)
-            .into_any_element()
+            .child(body);
+        // A question is open in the terminal window: the view waits for it, as the docked side
+        // does behind the dialog (no more Deletes asking again). A click brings that window up.
+        if !self.modals.is_empty() {
+            let id = self.window_id;
+            el = el.child(
+                div()
+                    .id("view-window-blocked")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(p.panel).opacity(0.85))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text))
+                    .child("Answer the question in the terminal window first.")
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        if let Some(h) = crate::window_hub::handle_of(id, cx) {
+                            cx.defer(move |cx| {
+                                let _ = h.update(cx, |_, w, _| w.activate_window());
+                            });
+                        }
+                    }),
+            );
+        }
+        el.into_any_element()
     }
 
     fn local_body(&self) -> gpui::AnyElement {
@@ -3989,30 +4047,32 @@ impl Root {
 }
 
 impl Root {
-    /// A file row's right-click menu. The browser gave the entries and takes the answer.
+    /// A file row's right-click menu. The browser gave the entries and takes the answer. `from`:
+    /// the view whose browser asked (None: a Files pane in a tab).
     pub(super) fn open_files_menu(
         &mut self,
         req: crate::files::menu::MenuRequest,
+        from: Option<View>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::ui::menu::{ContextMenu, MenuEvent};
-        // A browser in a view window: its request reaches this root through a subscription bound
-        // to this root's window, with a point in the view window. The menu opens here at the
-        // same place on screen, this window brought up.
-        if self.foreign(window) {
-            let from = Some(crate::view_window::rect_of(window.bounds()));
+        // A browser in a view window (it is drawn only there): the request has a point in that
+        // window. The menu opens in this root's window at the same place on screen, this window
+        // brought up.
+        let source = if self.foreign(window) {
+            Some(crate::view_window::rect_of(window.bounds()))
+        } else {
+            from.filter(|v| self.panel.floats.holds(*v))
+                .and_then(|v| crate::view_window::view_rect(v, cx))
+        };
+        if let Some(src) = source {
             self.in_own_window(true, cx, move |r, window, cx| {
                 let mut req = req;
-                req.at = Root::point_in_own_window(req.at, from, window);
-                r.open_files_menu(req, window, cx)
+                req.at = Root::point_in_own_window(req.at, Some(src), window);
+                r.open_files_menu(req, None, window, cx)
             });
             return;
-        }
-        let mut req = req;
-        if let Some(from) = crate::view_window::active_view_rect(cx) {
-            req.at = Root::point_in_own_window(req.at, Some(from), window);
-            window.activate_window();
         }
         if self.focus_state(window, cx).blocks_content() {
             return;
