@@ -191,15 +191,46 @@ pub(super) fn dir_is_shared(_path: &Path) -> bool {
     false
 }
 
+/// The one argument Explorer gets for `dir`: the absolute path in double quotes (so a space does
+/// not split it), passed as is (`raw_arg`). Explorer reads a comma as a separator between its
+/// own switches even inside a path, so a path with one is refused, as is a relative path
+/// (Explorer would resolve it against its own folder) and one with a double quote. Trailing
+/// separators are dropped; a drive root goes unquoted (`C:\`), as a quote right after its
+/// backslash would read as an escaped quote.
+fn explorer_arg(dir: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let refuse = |why: &str| Err(Error::new(ErrorKind::InvalidInput, why.to_string()));
+    if !dir.is_absolute() {
+        return refuse("not an absolute path");
+    }
+    let Some(s) = dir.to_str() else {
+        return refuse("the path is not valid Unicode");
+    };
+    if s.contains(',') {
+        return refuse("Explorer cannot open a folder whose path has a comma");
+    }
+    if s.contains('"') {
+        return refuse("the path has a double quote");
+    }
+    let s = s.replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.ends_with(':') && !trimmed.contains('\\') {
+        return Ok(format!("{trimmed}\\"));
+    }
+    Ok(format!("\"{trimmed}\""))
+}
+
 /// Show a folder in Explorer.
-fn file_manager_command(dir: &Path) -> std::process::Command {
+fn file_manager_command(dir: &Path) -> std::io::Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let arg = explorer_arg(dir)?;
     let mut cmd = std::process::Command::new("explorer");
-    cmd.arg(dir).env_remove(crate::spec::AI_API_KEY_ENV);
-    cmd
+    cmd.raw_arg(arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    Ok(cmd)
 }
 
 pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
-    file_manager_command(dir)
+    file_manager_command(dir)?
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -727,13 +758,37 @@ mod tests {
     #[test]
     fn helper_programs_do_not_inherit_the_ai_api_key() {
         let p = std::path::Path::new("C:\\x");
-        for cmd in [super::file_manager_command(p), super::editor_command(p)] {
+        for cmd in [
+            super::file_manager_command(p).expect("an absolute path"),
+            super::editor_command(p),
+        ] {
             assert!(
                 cmd.get_envs()
                     .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
                 "{:?} must not inherit the AI API key",
                 cmd.get_program()
             );
+        }
+    }
+
+    #[test]
+    fn explorer_gets_one_quoted_folder_and_refuses_what_it_would_split() {
+        use std::path::Path;
+        let arg = |p: &str| super::explorer_arg(Path::new(p)).ok();
+        assert_eq!(
+            arg(r"C:\Users\u\My Downloads").as_deref(),
+            Some(r#""C:\Users\u\My Downloads""#)
+        );
+        assert_eq!(arg(r"C:\a\b\").as_deref(), Some(r#""C:\a\b""#));
+        assert_eq!(arg("C:/a/b").as_deref(), Some(r#""C:\a\b""#));
+        assert_eq!(arg(r"C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(
+            arg(r"\\server\share\x").as_deref(),
+            Some(r#""\\server\share\x""#)
+        );
+        // A comma Explorer would split on, a relative path, a rooted one without a drive.
+        for p in [r"C:\a,b", r"C:\x\,", "dl", r"\tmp", "./x"] {
+            assert!(super::explorer_arg(Path::new(p)).is_err(), "{p}");
         }
     }
 

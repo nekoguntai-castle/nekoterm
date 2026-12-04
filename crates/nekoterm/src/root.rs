@@ -3544,9 +3544,9 @@ impl Root {
             &self.palette,
             Some(move |window: &mut Window, cx: &mut gpui::App| {
                 // The running count opens History (the file views, History drawn), as the
-                // History shortcut does.
+                // History shortcut does; a second click never hides it.
                 let _ = root_transfers.update(cx, |this, cx| {
-                    this.toggle_transfers_view(window, cx);
+                    this.show_transfers_view(window, cx);
                 });
             }),
             Some(move |window: &mut Window, cx: &mut gpui::App| {

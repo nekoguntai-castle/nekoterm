@@ -297,7 +297,7 @@ pub enum Action {
     /// Open the in-pane file receiver for XMODEM / YMODEM (manual start).
     InbandReceiveFile,
     /// Show the file views with History (the old Transfers view: SFTP + in-band transfers and the
-    /// ledger) drawn, or hide them when it is (`left_panel::history_toggle`).
+    /// ledger) drawn, or hide the file views of its place (`left_panel::history_toggle`).
     ToggleTransfers,
 }
 
