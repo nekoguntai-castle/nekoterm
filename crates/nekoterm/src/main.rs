@@ -368,9 +368,7 @@ fn main() -> std::process::ExitCode {
     });
     gpui_app.on_reopen(|cx| {
         cx.activate(true);
-        if let Some(w) =
-            window_hub::active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
-        {
+        if let Some(w) = window_hub::target_terminal_window(cx) {
             let _ = w.update(cx, |_, window, _| window.activate_window());
         } else {
             window_hub::open_new_window(Vec::new(), cx);
@@ -409,11 +407,9 @@ fn main() -> std::process::ExitCode {
                 while let Some(batch) = url_rx.next().await {
                     let overflow = url_dropped.swap(0, std::sync::atomic::Ordering::AcqRel);
                     let res = cx.update(|cx| {
-                        let target = window_hub::active_window_handle(cx)
-                            .or_else(|| cx.windows().into_iter().next())
-                            .or_else(|| {
-                                window_hub::open_new_window(Vec::new(), cx).map(Into::into)
-                            });
+                        let target = window_hub::target_terminal_window(cx).or_else(|| {
+                            window_hub::open_new_window(Vec::new(), cx).map(Into::into)
+                        });
                         if let Some(handle) = target {
                             let _ = handle.update(cx, |view, window, cx| {
                                 if let Ok(root) = view.downcast::<root::Root>() {
