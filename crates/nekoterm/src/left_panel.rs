@@ -442,6 +442,57 @@ pub fn plan(i: &DockInput) -> DockPlan {
     out
 }
 
+/// Is the place whose drawn view is `v` laid out by `p` for `mode`: not folded to a bar nor
+/// hidden? Only a side with a browser folds (two views without one share the height).
+pub fn drawn_in(p: &DockPlan, mode: PanelMode, v: View) -> bool {
+    if !mode.shows(v) {
+        return false;
+    }
+    if !mode.shows_files() {
+        return true;
+    }
+    match v {
+        View::LocalFiles => p.files.is_shown() && p.local.is_shown(),
+        View::Files => p.files.is_shown() && p.remote.is_shown(),
+        _ => p.bookmarks.is_shown(),
+    }
+}
+
+/// The plan of a side whose places may draw tab rows. `i.height` is the side's whole height;
+/// each row ([`metrics::TAB_ROW`]) comes off it before [`plan`] lays the views out. A row above a
+/// place the plan folds to a bar or hides is not drawn (nothing of that place is), and its height
+/// is given back, unless the extra room would change what is folded (then the plan made with
+/// every row stands; the parts that take the rest absorb it). Returns the input and plan used and
+/// the drawn views whose places draw a row.
+pub fn plan_with_tabs(i: &DockInput) -> (DockInput, DockPlan, Vec<View>) {
+    let mode = i.state.mode;
+    let rows: Vec<View> = mode.views().filter(|v| mode.tabs(*v).len() > 1).collect();
+    let with = |n: usize| DockInput {
+        height: (i.height - n as f32 * metrics::TAB_ROW).max(0.0),
+        ..*i
+    };
+    let i1 = with(rows.len());
+    let p1 = plan(&i1);
+    let kept: Vec<View> = rows
+        .iter()
+        .copied()
+        .filter(|v| drawn_in(&p1, mode, *v))
+        .collect();
+    if kept.len() == rows.len() {
+        return (i1, p1, kept);
+    }
+    let i2 = with(kept.len());
+    let p2 = plan(&i2);
+    if mode
+        .views()
+        .all(|v| drawn_in(&p2, mode, v) == drawn_in(&p1, mode, v))
+    {
+        (i2, p2, kept)
+    } else {
+        (i1, p1, kept)
+    }
+}
+
 /// One entry of the icon rail: a view the panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -1737,7 +1788,8 @@ pub fn middle_joins(v: View, o: View) -> bool {
 /// A rail icon dropped on a zone: the view moves there and leaves where it was. On a docked
 /// view's upper or lower quarter it is stacked with that view's place (the place keeps its tabs);
 /// the side's other place gives way (never more than two). On its middle half it joins that
-/// place as the active tab ([`middle_joins`]), or takes the place, whose views are hidden. A zone
+/// place as the active tab ([`middle_joins`]), or takes the place, whose views are hidden (the
+/// view drawn as one with it, Bookmarks with Recent, comes along as a tab of that place). A zone
 /// that no longer applies (the view under it is gone) changes nothing. The dragged view itself:
 /// its middle (or the middle of a place it is a tab of) makes it the active tab; its upper or
 /// lower quarter takes it out of its place, stacked above or below the rest of it, when that
@@ -1759,7 +1811,19 @@ pub fn place(s: RailState, v: View, z: Zone) -> RailState {
             let next = match z {
                 Zone::Middle(_) if mode.cell_of(o) == mode.cell_of(v) => mode.activate(v),
                 Zone::Middle(_) if middle_joins(v, o) => mode.with_tab(o, v),
-                Zone::Middle(_) => mode.replacing_cell(o, v),
+                // In that place instead. The view drawn as one with it (Bookmarks with Recent)
+                // comes along as a tab of the new place, wherever it was on the sides: the two
+                // are never on different sides, and moving one never hides the other.
+                Zone::Middle(_) => {
+                    let m = mode.replacing_cell(o, v);
+                    match View::RAIL
+                        .into_iter()
+                        .find(|p| draws_as_one(v, *p) && s.sides.holds(*p))
+                    {
+                        Some(p) => m.with_tab(v, p).activate(v),
+                        None => m,
+                    }
+                }
                 _ => mode.beside(o, v, matches!(z, Zone::Above(_))),
             };
             if next == mode && o == v {
@@ -1866,6 +1930,7 @@ pub fn edge_at(x: f32, start: f32, end: f32) -> Option<Side> {
 
 /// The zone at `frac` of a side's height (0 at its top) among `zones` as [`side_zones`] gives
 /// them (each with its share, top to bottom). None for a side that offers none.
+#[cfg(test)]
 pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
     let frac = if frac.is_finite() { frac } else { 0.0 };
     let mut top = 0.0;
@@ -1876,6 +1941,93 @@ pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
         }
     }
     zones.last().map(|(z, _)| *z)
+}
+
+/// One drawn place's stretch of a side, top to bottom, in pixels: `height` high, with its tab
+/// rows `rows` high starting `rows_at` from its top (`rows` 0: no tab row).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceSpan {
+    /// The place's drawn view.
+    pub view: View,
+    pub height: f32,
+    pub rows_at: f32,
+    pub rows: f32,
+}
+
+/// The drop bands of a side while an icon (or a tab) is dragged, top to bottom, each with its
+/// height in pixels. For each place: the upper quarter, the middle half and the lower quarter of
+/// its height less its tab rows ([`side_zones`]); the tab rows themselves are a gap (None). A tab
+/// let go on its own row (a click that moved a few pixels) lands on the row, which cancels the
+/// drag, never on a zone that would split its place.
+pub fn side_bands(spans: &[PlaceSpan]) -> Vec<(Option<Zone>, f32)> {
+    let mut out: Vec<(Option<Zone>, f32)> = Vec::new();
+    for s in spans {
+        let h = if s.height.is_finite() {
+            s.height.max(0.0)
+        } else {
+            0.0
+        };
+        let rows = if s.rows.is_finite() {
+            s.rows.clamp(0.0, h)
+        } else {
+            0.0
+        };
+        let at = if s.rows_at.is_finite() {
+            s.rows_at.clamp(0.0, h - rows)
+        } else {
+            0.0
+        };
+        let rest = h - rows;
+        let zones = [
+            (Zone::Above(s.view), rest / 4.0),
+            (Zone::Middle(s.view), rest / 2.0),
+            (Zone::Below(s.view), rest / 4.0),
+        ];
+        // The zones laid over the place with the gap put in at `at` (a zone it falls in is cut
+        // in two around it).
+        let mut top = 0.0;
+        let mut gap_done = rows <= 0.0;
+        for (z, len) in zones {
+            if !gap_done && at < top + len {
+                let before = (at - top).max(0.0);
+                if before > 0.0 {
+                    out.push((Some(z), before));
+                }
+                out.push((None, rows));
+                gap_done = true;
+                let after = len - before;
+                if after > 0.0 {
+                    out.push((Some(z), after));
+                }
+            } else if len > 0.0 {
+                out.push((Some(z), len));
+            }
+            top += len;
+        }
+        if !gap_done {
+            out.push((None, rows));
+        }
+    }
+    out
+}
+
+/// The band at `frac` of a side's height (0 at its top) among `bands` (heights in any unit,
+/// [`side_bands`]): Some(Some(zone)), Some(None) over a tab row (nothing happens), None for a
+/// side that offers none.
+pub fn band_at_share(bands: &[(Option<Zone>, f32)], frac: f32) -> Option<Option<Zone>> {
+    let total: f32 = bands.iter().map(|b| b.1).sum();
+    if bands.is_empty() || total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let y = if frac.is_finite() { frac } else { 0.0 } * total;
+    let mut top = 0.0;
+    for (z, len) in bands {
+        top += len;
+        if y < top {
+            return Some(*z);
+        }
+    }
+    bands.last().map(|(z, _)| *z)
 }
 
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
@@ -1894,6 +2046,7 @@ pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
 /// Returns the new state and the new `prev`.
 pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, QuickBack) {
     let qc = View::QuickCommands;
+    let prev = prev.off_windows(s.floats);
     let side = s.home(qc);
     // In its own window: it stays there (the root brings the window up).
     if s.floats.holds(qc) {
@@ -1977,6 +2130,20 @@ impl QuickBack {
     pub fn after_load(self, old: Sides, new: Sides) -> QuickBack {
         if old == new { self } else { QuickBack::Unknown }
     }
+
+    /// The value less every view now in a window of its own: going back to it never docks a
+    /// view that was moved to its window after it was remembered (nor closes that window). A
+    /// mode left with nothing is a side that showed nothing.
+    pub fn off_windows(self, floats: Floats) -> QuickBack {
+        match self {
+            QuickBack::Was(p) => View::RAIL
+                .into_iter()
+                .filter(|v| floats.holds(*v))
+                .try_fold(p, |m, v| m.without(v))
+                .map_or(QuickBack::Empty, QuickBack::Was),
+            other => other,
+        }
+    }
 }
 
 /// The saved layout after the Quick commands shortcut, from the rail state `s` it acts on, the
@@ -1990,6 +2157,7 @@ impl QuickBack {
 /// * else: the drawer alone on its side of the saved layout.
 pub fn quick_saved_after_toggle(s: RailState, saved: Sides, prev: QuickBack) -> Sides {
     let qc = View::QuickCommands;
+    let prev = prev.off_windows(s.floats);
     if s.floats.holds(qc) {
         saved
     } else if s.is_shown(qc) {
@@ -2131,16 +2299,22 @@ pub fn dock_focus_target(remote: bool, local: bool) -> Option<Which> {
 /// The views the arrangement (stacked or side by side) needs: Server and This computer
 /// together on one side. A side that shows them already keeps its order; otherwise This computer
 /// above Server (the order Browse = Both had) takes the side of the Server view, else of This
-/// computer, else where Server was last (`server_home`), and leaves the other side.
+/// computer, else where Server was last (`server_home`), and leaves the other side. The pair is
+/// made from the place already there: the browser that is not in it is stacked beside it, out of
+/// it when it was a tab there ([`PanelMode::beside`]), so the place's other tabs (Transfers)
+/// stay; the side's other place gives way (two places at most).
 pub fn arrange_sides(sides: Sides, server_home: Side) -> Sides {
     if sides.browsers_side().is_some() {
         return sides;
     }
-    let side = sides
-        .side_of(View::Files)
-        .or(sides.side_of(View::LocalFiles))
-        .unwrap_or(server_home);
-    sides.put(side, PanelMode::BOTH_BROWSERS)
+    let (f, l) = (View::Files, View::LocalFiles);
+    let side = sides.side_of(f).or(sides.side_of(l)).unwrap_or(server_home);
+    let mode = match sides.get(side) {
+        Some(m) if m.holds(f) => m.beside(f, l, true),
+        Some(m) if m.holds(l) => m.beside(l, f, false),
+        _ => PanelMode::BOTH_BROWSERS,
+    };
+    sides.put(side, mode.activate(f).activate(l))
 }
 
 /// Least and most of the height one half of a stacked pair keeps.
@@ -5237,10 +5411,11 @@ mod tests {
         assert!(b.is_none() || r.is_none() || b == r, "{st:?}");
         for m in Side::BOTH.into_iter().filter_map(|sd| st.sides.get(sd)) {
             assert!(m.views().count() <= 2, "{m:?}");
-            assert_eq!(
-                m.members().count(),
-                m.tabs[0].count_ones() as usize + m.tabs[1].count_ones() as usize
-            );
+            // No second place, no second set of members; each place's drawn view is one of
+            // its members.
+            assert_eq!(m.second().is_none(), m.tabs[1] == 0, "{m:?}");
+            assert!(m.tabs[0] & m.first().bit() != 0, "{m:?}");
+            assert!(m.second().is_none_or(|b| m.tabs[1] & b.bit() != 0), "{m:?}");
             assert_eq!(m.tabs[0] & m.tabs[1], 0, "a view in two places: {m:?}");
             for v in m.views() {
                 let tabs = m.tabs(v);
@@ -5490,11 +5665,31 @@ mod tests {
             with_bookmarks(t.sides, Side::Right),
             Some((Side::Left, left.activate(Bookmarks)))
         );
-        // Recent dropped in place of a view on the other side: the list follows it there.
+        // Recent dropped in place of a view on the other side: the list follows it there, as a
+        // tab of the new place (never hidden by the move).
         let s2 = two(Some(PanelMode::FILES), Some(PanelMode::BOOKMARKS));
         let r = place(s2, Recent, Zone::Middle(Files));
-        assert_eq!(r.sides.left, Some(PanelMode::alone(Recent)));
+        assert_eq!(
+            r.sides.left,
+            Some(
+                PanelMode::alone(Recent)
+                    .with_tab(Recent, Bookmarks)
+                    .activate(Recent)
+            )
+        );
         assert_eq!(r.sides.right, None);
+        assert!(r.present(Bookmarks) && r.is_shown(Recent));
+        // The same from the other place of its own side.
+        let s3 = rs(PanelMode::pair(Bookmarks, Files), true);
+        let r3 = place(s3, Recent, Zone::Middle(Files));
+        assert_eq!(
+            r3.sides.left,
+            Some(
+                PanelMode::alone(Recent)
+                    .with_tab(Recent, Bookmarks)
+                    .activate(Recent)
+            )
+        );
         // The list's window takes both tabs.
         let w = t.own_window(Recent);
         assert!(w.floats.holds(Bookmarks) && w.floats.holds(Recent));
@@ -5637,6 +5832,218 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_let_go_on_its_own_row_lands_on_the_row_not_on_a_zone() {
+        use View::LocalFiles;
+        let one = side_bands(&[PlaceSpan {
+            view: LocalFiles,
+            height: 400.0,
+            rows_at: 0.0,
+            rows: metrics::TAB_ROW,
+        }]);
+        assert_eq!(
+            one,
+            vec![
+                (None, 24.0),
+                (Some(Zone::Above(LocalFiles)), 94.0),
+                (Some(Zone::Middle(LocalFiles)), 188.0),
+                (Some(Zone::Below(LocalFiles)), 94.0),
+            ]
+        );
+        // A press, a 3 px jitter and a release on the tab: the row, which cancels.
+        assert_eq!(band_at_share(&one, 12.0 / 400.0), Some(None));
+        assert_eq!(band_at_share(&one, 15.0 / 400.0), Some(None));
+        assert_eq!(
+            band_at_share(&one, 30.0 / 400.0),
+            Some(Some(Zone::Above(LocalFiles)))
+        );
+        // A row lower in its place (below a toolbar, or under a divider) cuts the zone it is in.
+        let two = side_bands(&[
+            PlaceSpan {
+                view: Bookmarks,
+                height: 200.0,
+                rows_at: 0.0,
+                rows: 0.0,
+            },
+            PlaceSpan {
+                view: Files,
+                height: 200.0,
+                rows_at: metrics::GRIP,
+                rows: metrics::TAB_ROW,
+            },
+        ]);
+        let total: f32 = two.iter().map(|b| b.1).sum();
+        assert!((total - 400.0).abs() < 1e-3);
+        assert_eq!(
+            two[3..],
+            [
+                (Some(Zone::Above(Files)), 6.0),
+                (None, 24.0),
+                (Some(Zone::Above(Files)), 38.0),
+                (Some(Zone::Middle(Files)), 88.0),
+                (Some(Zone::Below(Files)), 44.0),
+            ]
+        );
+        assert_eq!(
+            band_at_share(&two, (200.0 + 6.0 + 12.0) / 400.0),
+            Some(None)
+        );
+        // Without rows the bands are the zones of `side_zones`.
+        let plain = side_bands(&[PlaceSpan {
+            view: Files,
+            height: 100.0,
+            rows_at: 0.0,
+            rows: 0.0,
+        }]);
+        let zs: Vec<(Zone, f32)> = plain
+            .iter()
+            .map(|(z, h)| (z.expect("a zone"), h / 100.0))
+            .collect();
+        assert_eq!(zs, side_zones(Some(PanelMode::FILES), 1.0));
+        // Nothing offered, or nonsense: no band.
+        assert_eq!(band_at_share(&[], 0.5), None);
+        assert!(
+            side_bands(&[PlaceSpan {
+                view: Files,
+                height: f32::NAN,
+                rows_at: f32::NAN,
+                rows: f32::NAN,
+            }])
+            .iter()
+            .all(|b| b.1 == 0.0)
+        );
+    }
+
+    #[test]
+    fn a_folded_place_draws_no_tab_row_and_gives_its_height_back() {
+        use View::LocalFiles;
+        let modes = [
+            // Server above This computer with Transfers drawn: Transfers is the other half.
+            PanelMode::pair(Files, LocalFiles).with_tab(LocalFiles, Transfers),
+            // The bookmark list (Recent drawn) above Server.
+            PanelMode::pair(Bookmarks, Files)
+                .with_tab(Bookmarks, Recent)
+                .activate(Recent),
+            // Server and This computer as tabs, with the list.
+            PanelMode::pair(Bookmarks, Files).with_tab(Files, LocalFiles),
+        ];
+        let mut folded_seen = 0;
+        for mode in modes {
+            let rows: Vec<View> = mode.views().filter(|v| mode.tabs(*v).len() > 1).collect();
+            assert_eq!(rows.len(), 1, "{mode:?}");
+            for h in (60..900).step_by(10) {
+                let full = DockInput {
+                    height: h as f32,
+                    ..input((1200.0, 800.0), mode)
+                };
+                let (used, p, kept) = plan_with_tabs(&full);
+                assert_eq!(p, plan(&used));
+                for v in &kept {
+                    assert!(
+                        drawn_in(&p, mode, *v),
+                        "{mode:?} {h}: a row over a folded {v:?}"
+                    );
+                }
+                for v in rows.iter().filter(|v| !kept.contains(v)) {
+                    assert!(!drawn_in(&p, mode, *v), "{mode:?} {h}: {v:?} drawn, no row");
+                }
+                let given = used.height == full.height - kept.len() as f32 * metrics::TAB_ROW;
+                let all_off =
+                    used.height == (full.height - rows.len() as f32 * metrics::TAB_ROW).max(0.0);
+                assert!(given || all_off, "{mode:?} {h}: {}", used.height);
+                if kept.len() < rows.len() {
+                    folded_seen += 1;
+                }
+            }
+        }
+        assert!(folded_seen > 0, "a short side folds a place with tabs");
+        // A tall side keeps every row.
+        let m = modes[0];
+        let (used, _, kept) = plan_with_tabs(&input((1200.0, 1000.0), m));
+        assert_eq!(kept, vec![Transfers]);
+        assert_eq!(
+            used.height,
+            input((1200.0, 1000.0), m).height - metrics::TAB_ROW
+        );
+        // Without a browser nothing folds: every row stays.
+        let plain = PanelMode::pair(Bookmarks, QuickCommands).with_tab(Bookmarks, Recent);
+        let (_, _, kept) = plan_with_tabs(&DockInput {
+            height: 80.0,
+            ..input((1200.0, 800.0), plain)
+        });
+        assert_eq!(kept, vec![Recent]);
+    }
+
+    #[test]
+    fn arranging_the_browsers_keeps_the_other_tabs_of_their_place() {
+        use View::LocalFiles;
+        let three = browser_tabs()
+            .with_tab(LocalFiles, Transfers)
+            .activate(LocalFiles);
+        let a = arrange_sides(Sides::left_only(three), Side::Right);
+        assert_eq!(a.browsers_side(), Some(Side::Left));
+        let m = a.left.expect("left");
+        assert!(m.holds(Transfers), "{m:?}");
+        assert_eq!(m.first(), LocalFiles);
+        assert_eq!(m.tabs(Files), vec![Files, Transfers]);
+        // Server's place keeps its tabs; This computer comes from the other side, above it.
+        let s = Sides {
+            left: Some(PanelMode::alone(Transfers).with_tab(Transfers, Files)),
+            right: Some(PanelMode::LOCAL_FILES),
+        };
+        let a = arrange_sides(s, Side::Right);
+        assert_eq!(a.right, None);
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert_eq!(m.tabs(Files), vec![Files, Transfers]);
+        // This computer's place, Server from nowhere: below it.
+        let a = arrange_sides(
+            Sides::left_only(PanelMode::LOCAL_FILES.with_tab(LocalFiles, Transfers)),
+            Side::Right,
+        );
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert_eq!(m.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        // Nothing of either: the pair where Server was last.
+        let a = arrange_sides(Sides::left_only(PanelMode::BOOKMARKS), Side::Right);
+        assert_eq!(a.right, Some(PanelMode::BOTH_BROWSERS));
+        whole(two(a.left, a.right));
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_never_docks_a_view_that_went_to_its_window() {
+        use View::LocalFiles;
+        // The drawer replaced Server with This computer as tabs; Server then went to its window.
+        let before = Some(browser_tabs());
+        let s = rs(PanelMode::QUICK_COMMANDS, true).own_window(Files);
+        let s = RailState {
+            sides: Sides::left_only(PanelMode::QUICK_COMMANDS),
+            open: true,
+            ..s
+        };
+        let prev = QuickBack::of(before);
+        let (next, _) = qt(s, prev);
+        assert!(next.floats.holds(Files), "its window stays open");
+        assert_eq!(next.sides.left, Some(PanelMode::LOCAL_FILES));
+        one_place(next);
+        assert_eq!(
+            quick_saved_after_toggle(s, s.sides, prev).left,
+            Some(PanelMode::LOCAL_FILES)
+        );
+        // Everything it replaced is in windows now: the drawer is hidden as by its icon.
+        let s2 = RailState {
+            floats: s.floats.with(LocalFiles),
+            ..s
+        };
+        let (next, _) = qt(s2, prev);
+        assert!(next.floats.holds(Files) && next.floats.holds(LocalFiles));
+        assert!(!next.sides.holds(Files) && !next.sides.holds(LocalFiles));
+        assert_eq!(
+            QuickBack::of(before).off_windows(s2.floats),
+            QuickBack::Empty
+        );
+    }
+
+    #[test]
     fn every_view_is_in_one_place_over_tabs_whatever_is_dropped() {
         use View::LocalFiles;
         let zones = |s: RailState| {
@@ -5696,7 +6103,7 @@ mod tests {
                 |_| None,
                 |_| st.floats,
             );
-            assert_eq!(back.sides, d.floats.strip(d.sides).normalized(), "{st:?}");
+            assert_eq!(back.sides, st.sides, "{st:?}");
         }
     }
 
