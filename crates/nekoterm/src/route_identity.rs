@@ -153,12 +153,12 @@ pub fn route_change(old: &RouteIdentity, new: &RouteIdentity) -> RouteChange {
 }
 
 /// The notice shown when unfinished work was not carried over. What happens to it is what it
-/// says: uploads that had not started are gone; transfers that had started are recorded as
+/// says: uploads, downloads and deletes that had not started are gone; transfers that had started are recorded as
 /// cancelled in the ledger (`recorded`: not for a private connection, which keeps no ledger) and
 /// can be resumed from Transfers on purpose.
 pub fn route_changed_notice(change: RouteChange, recorded: bool) -> String {
     let tail = if recorded {
-        "Uploads that had not started were dropped; transfers that had started are listed as cancelled in Transfers, where you can resume them."
+        "Uploads, downloads and deletes that had not started were dropped; transfers that had started are listed as cancelled in Transfers, where you can resume them."
     } else {
         "Queued transfers were dropped (this private connection keeps no record of them)."
     };
@@ -300,7 +300,10 @@ mod tests {
         assert!(n.starts_with(
             "The connection route changed (the jump hosts and the server's host key), so queued transfers were not resumed."
         ));
-        assert!(n.contains("not started were dropped") && n.contains("listed as cancelled"));
+        assert!(
+            n.contains("Uploads, downloads and deletes that had not started were dropped")
+                && n.contains("listed as cancelled")
+        );
         let p = route_changed_notice(c, false);
         assert!(p.contains("private") && !p.contains("listed as cancelled"));
     }
