@@ -1225,7 +1225,7 @@ pub fn schedule_auto_lock(cx: &mut App) {
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
     };
-    let minutes = rt.settings.auto_lock_minutes.min(1440);
+    let minutes = nekoterm_store::settings::clamp_auto_lock_minutes(rt.settings.auto_lock_minutes);
     let ready = matches!(rt.store_phase, StorePhase::Ready { .. });
     let idle_locked = rt.idle_locked;
     if minutes == 0 || !ready || idle_locked {

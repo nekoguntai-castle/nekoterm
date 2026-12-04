@@ -346,6 +346,10 @@ enum Accept {
 }
 
 fn accept(info: &SettingInfo, v: &Value) -> Accept {
+    // Null is "not set at this layer", as an absent key is.
+    if v.is_null() {
+        return Accept::Blank;
+    }
     if matches!(info.key, "font_family" | "theme_id")
         && v.as_str().is_some_and(|s| s.trim().is_empty())
     {
@@ -398,10 +402,17 @@ pub fn why_invalid(info: &SettingInfo, v: &Value) -> String {
 /// logging. What Settings shows next to the field, so the page and the resolver cannot disagree:
 /// both decide through [`accept`].
 pub fn skipped_in_profile(profile: &Profile) -> Vec<SkippedValue> {
-    resolve_quiet(&AppSettings::default(), Some(profile), &Values::default())
-        .skipped
-        .into_iter()
-        .filter(|s| s.layer == Layer::Profile)
+    registry::all()
+        .iter()
+        .filter(|info| info.scopes.contains(&Scope::Profile))
+        .filter_map(|info| {
+            let v = profile.values.get(info.key)?;
+            matches!(accept(info, v), Accept::Bad).then(|| SkippedValue {
+                layer: Layer::Profile,
+                key: info.key,
+                reason: why_invalid(info, v),
+            })
+        })
         .collect()
 }
 

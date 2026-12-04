@@ -1,0 +1,204 @@
+//! The Secrets page's account of where saved passwords are, and the decisions around it: the
+//! text, whether to offer a move, and whether the auto-lock setting means anything. All pure; the
+//! reads and the move itself are the store's (`Store::secret_locations`, `move_secrets_to`).
+
+use nekoterm_store::secrets::{BackendKind, SecretLocations};
+use nekoterm_store::settings::SecretBackendChoice;
+
+/// The backend saved passwords go to now: the explicit choice, or what `Auto` settled on (`None`
+/// while `Auto` has not settled).
+pub fn chosen_backend(
+    choice: SecretBackendChoice,
+    resolved: Option<BackendKind>,
+) -> Option<BackendKind> {
+    match choice {
+        SecretBackendChoice::Keychain => Some(BackendKind::Keychain),
+        SecretBackendChoice::Vault => Some(BackendKind::Vault),
+        SecretBackendChoice::Auto => resolved,
+    }
+}
+
+fn backend_name(k: BackendKind) -> &'static str {
+    match k {
+        BackendKind::Keychain => "the system keychain",
+        BackendKind::Vault => "the encrypted vault",
+    }
+}
+
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 saved password".to_string()
+    } else {
+        format!("{n} saved passwords")
+    }
+}
+
+/// Where the saved passwords are, in words. Includes a warning when some are not where new ones
+/// are saved (they are not found until moved).
+pub fn describe_locations(l: &SecretLocations, chosen: Option<BackendKind>) -> String {
+    let mut text = match (l.only_keychain, l.only_vault, l.both) {
+        (0, 0, 0) => "No passwords are saved yet.".to_string(),
+        (_, 0, 0) => format!("{} in the system keychain.", count(l.total())),
+        (0, _, 0) => format!("{} in the encrypted vault.", count(l.total())),
+        (k, v, b) => {
+            let mut s = format!(
+                "{} in all: {k} only in the system keychain, {v} only in the vault",
+                count(l.total())
+            );
+            if b > 0 {
+                s.push_str(&format!(", {b} in both"));
+            }
+            s.push('.');
+            s
+        }
+    };
+    if let Some(target) = chosen {
+        let away = l.outside(target);
+        if away > 0 {
+            text.push_str(&format!(
+                " {} not in {}, where new ones are saved, so {} not found until moved.",
+                if away == 1 {
+                    "1 is".to_string()
+                } else {
+                    format!("{away} are")
+                },
+                backend_name(target),
+                if away == 1 { "it is" } else { "they are" },
+            ));
+        }
+    }
+    text
+}
+
+/// The move to offer: where to, and how many passwords it touches (those not yet there, and
+/// stale second copies). `None` when everything is in the chosen backend already or no backend
+/// is chosen yet.
+pub fn move_offer(
+    l: &SecretLocations,
+    chosen: Option<BackendKind>,
+) -> Option<(BackendKind, usize)> {
+    let target = chosen?;
+    let n = l.outside(target) + l.duplicated();
+    (n > 0).then_some((target, n))
+}
+
+/// The button's label for a [`move_offer`].
+pub fn move_label(target: BackendKind, n: usize) -> String {
+    format!(
+        "Move {} to {}",
+        if n == 1 {
+            "1 saved password".to_string()
+        } else {
+            format!("{n} saved passwords")
+        },
+        backend_name(target)
+    )
+}
+
+/// Whether the auto-lock setting does anything: only a vault locks. It matters when the vault is
+/// where passwords go, or when one exists (it holds passwords that auto-lock still protects).
+/// `vault_exists` is `None` until it has been read; then the control stays shown rather than
+/// vanishing on a guess.
+pub fn auto_lock_applies(
+    choice: SecretBackendChoice,
+    resolved: Option<BackendKind>,
+    vault_exists: Option<bool>,
+) -> bool {
+    match chosen_backend(choice, resolved) {
+        Some(BackendKind::Vault) => true,
+        // `Auto` that has not settled may settle on the vault.
+        None => true,
+        Some(BackendKind::Keychain) => vault_exists.unwrap_or(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(k: usize, v: usize, b: usize) -> SecretLocations {
+        SecretLocations {
+            only_keychain: k,
+            only_vault: v,
+            both: b,
+        }
+    }
+
+    #[test]
+    fn the_summary_says_where_the_passwords_are() {
+        let vault = Some(BackendKind::Vault);
+        assert_eq!(
+            describe_locations(&l(0, 0, 0), vault),
+            "No passwords are saved yet."
+        );
+        assert_eq!(
+            describe_locations(&l(0, 3, 0), vault),
+            "3 saved passwords in the encrypted vault."
+        );
+        assert_eq!(
+            describe_locations(&l(1, 0, 0), None),
+            "1 saved password in the system keychain."
+        );
+        let mixed = describe_locations(&l(2, 1, 1), vault);
+        assert!(mixed.contains("4 saved passwords in all"), "{mixed}");
+        assert!(mixed.contains("2 only in the system keychain"), "{mixed}");
+        assert!(mixed.contains("1 only in the vault"), "{mixed}");
+        assert!(mixed.contains("1 in both"), "{mixed}");
+    }
+
+    #[test]
+    fn passwords_left_behind_by_a_switch_are_named() {
+        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault));
+        assert!(t.contains("2 are not in the encrypted vault"), "{t}");
+        assert!(t.contains("not found until moved"), "{t}");
+        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault));
+        assert!(!ok.contains("moved"), "{ok}");
+        // No backend chosen yet: nothing is said to be misplaced.
+        assert!(!describe_locations(&l(2, 0, 0), None).contains("moved"));
+    }
+
+    #[test]
+    fn a_move_is_offered_only_when_something_is_elsewhere() {
+        assert_eq!(move_offer(&l(0, 3, 0), Some(BackendKind::Vault)), None);
+        assert_eq!(
+            move_offer(&l(2, 3, 0), Some(BackendKind::Vault)),
+            Some((BackendKind::Vault, 2))
+        );
+        assert_eq!(
+            move_offer(&l(0, 3, 1), Some(BackendKind::Keychain)),
+            Some((BackendKind::Keychain, 4)),
+            "the vault's three come over and one stale copy goes"
+        );
+        assert_eq!(move_offer(&l(2, 0, 0), None), None);
+        assert_eq!(
+            move_label(BackendKind::Vault, 1),
+            "Move 1 saved password to the encrypted vault"
+        );
+    }
+
+    #[test]
+    fn auto_lock_is_hidden_only_when_nothing_can_lock() {
+        use SecretBackendChoice::*;
+        let kc = Some(BackendKind::Keychain);
+        assert!(auto_lock_applies(Vault, None, Some(false)));
+        assert!(auto_lock_applies(
+            Auto,
+            Some(BackendKind::Vault),
+            Some(false)
+        ));
+        assert!(
+            auto_lock_applies(Auto, None, Some(false)),
+            "may settle on the vault"
+        );
+        assert!(!auto_lock_applies(Keychain, None, Some(false)));
+        assert!(!auto_lock_applies(Auto, kc, Some(false)));
+        assert!(
+            auto_lock_applies(Keychain, None, Some(true)),
+            "a vault still holds passwords"
+        );
+        assert!(
+            auto_lock_applies(Keychain, None, None),
+            "not read yet: stay shown"
+        );
+    }
+}

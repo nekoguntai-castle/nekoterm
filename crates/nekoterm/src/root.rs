@@ -1208,12 +1208,6 @@ pub struct Root {
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
 }
 
-/// The idle minutes after which the vault locks (0 = never).
-#[allow(dead_code)]
-fn auto_lock_minutes(settings: &AppSettings) -> u32 {
-    settings.auto_lock_minutes.min(1440)
-}
-
 /// The short name of the shell a plain local tab starts (`tab_label::shell_short_name`): the
 /// configured default shell, else the system's.
 fn shell_name(settings: &AppSettings) -> String {
@@ -15310,20 +15304,6 @@ mod tests {
         );
         q.drop_pane(pid(4));
         assert_eq!(q.len(), 0, "closing the tab drops both");
-    }
-
-    #[test]
-    fn auto_lock_minutes_is_clamped() {
-        let mut s = AppSettings::default();
-        assert_eq!(
-            auto_lock_minutes(&s),
-            15,
-            "a vault holding passwords locks when idle unless the user says otherwise"
-        );
-        s.auto_lock_minutes = 15;
-        assert_eq!(auto_lock_minutes(&s), 15);
-        s.auto_lock_minutes = 100_000;
-        assert_eq!(auto_lock_minutes(&s), 1440);
     }
 
     #[test]
