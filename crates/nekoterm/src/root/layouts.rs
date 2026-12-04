@@ -50,9 +50,9 @@ impl Root {
             Pane::Notice(_) => CaptureSource::Notice,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => CaptureSource::Files,
             Pane::Local(v) => {
-                if let Some(id) = &ps.bookmark_id {
+                if let Some(id) = ps.live_bookmark_id(cx) {
                     CaptureSource::Bookmark {
-                        bookmark_id: id.clone(),
+                        bookmark_id: id.to_string(),
                         fallback_label: ps.open_label.clone(),
                     }
                 } else {
@@ -64,12 +64,12 @@ impl Root {
                 }
             }
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
-                if let Some(id) = &ps.bookmark_id {
+                if let Some(id) = ps.live_bookmark_id(cx) {
                     CaptureSource::Bookmark {
-                        bookmark_id: id.clone(),
+                        bookmark_id: id.to_string(),
                         fallback_label: ps.open_label.clone(),
                     }
-                } else if let Some(text) = &ps.quick_text {
+                } else if let Some(text) = ps.live_quick_text(cx) {
                     if let Some(kind) = layouts_ui::template_from_quick_text(text) {
                         match kind {
                             PaneTemplateKind::SshQuick { host, port, user } => {
@@ -119,14 +119,14 @@ impl Root {
                 SessionLeafSource::Local { cwd }
             }
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
-                if let Some(id) = &ps.bookmark_id {
+                if let Some(id) = ps.live_bookmark_id(cx) {
                     SessionLeafSource::Bookmark {
-                        id: id.clone(),
+                        id: id.to_string(),
                         label: ps.open_label.clone(),
                     }
-                } else if let Some(text) = &ps.quick_text {
+                } else if let Some(text) = ps.live_quick_text(cx) {
                     SessionLeafSource::Quick {
-                        text: text.clone(),
+                        text: text.to_string(),
                         label: ps.open_label.clone(),
                     }
                 } else {
