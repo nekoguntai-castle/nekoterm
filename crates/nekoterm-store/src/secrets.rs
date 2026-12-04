@@ -455,6 +455,9 @@ fn vault_exists_on(conn: &rusqlite::Connection) -> Result<bool> {
 pub struct MigrationReport {
     pub copied: usize,
     pub deleted_from_source: usize,
+    /// Secrets whose copies in the two backends differ: left where they are, in both, because
+    /// nothing says which is newer.
+    pub differ: usize,
 }
 
 /// How many saved secrets (of the bookmarks) sit in each backend. A secret kept in both is
@@ -536,11 +539,12 @@ impl Store {
     }
 
     /// Bring every saved secret into the `target` backend and remove the copies from the other
-    /// one (`keychain` and `vault` are the two backends' handles). A secret the target already
-    /// holds keeps the target's value (that backend has taken every save since the switch), and
-    /// the other copy is removed. Both must be usable, else nothing is touched
-    /// ([`Error::VaultLocked`]). Moves go through [`Store::migrate_secrets`], so the destination
-    /// digests are re-vouched; nothing is written in the clear and no value is logged.
+    /// one (`keychain` and `vault` are the two backends' handles). Only a secret that is missing
+    /// from the target moves; a copy equal to the target's is simply dropped from the other
+    /// backend; a secret whose two copies differ stays in both (nothing records which was saved
+    /// last) and is counted in `differ`. The vault must be ready (`Error::VaultLocked`). The
+    /// keychain has no non-prompting readiness check, so a keychain that fails or is cancelled
+    /// aborts the move on its first error, and every copy is made before any is deleted.
     pub fn move_secrets_to(
         &self,
         target: BackendKind,
@@ -554,17 +558,6 @@ impl Store {
         for s in [from, to] {
             if s.state()? != BackendState::Ready {
                 return Err(Error::VaultLocked);
-            }
-        }
-        let mut keys = Vec::new();
-        for b in self.list_bookmarks()? {
-            keys.extend(secret_keys_for_bookmark(&b));
-        }
-        // A copy the target has already wins; drop the older one so the migration cannot
-        // overwrite it.
-        for k in &keys {
-            if to.get(k)?.is_some() {
-                from.delete(k)?;
             }
         }
         self.migrate_secrets(from, to, true)
@@ -783,21 +776,35 @@ impl Store {
             _ => false,
         };
         let mut bound_keys: Vec<SecretKey> = Vec::new();
+        // Written to the target, and the same in both (the source copy is then redundant).
+        let mut written = 0usize;
+        let mut differ = 0usize;
         for k in keys {
             if let Some(v) = from.get(&k)? {
-                let proven = !same_key
-                    && matches!(
-                        self.read_secret(from, &k, None)?,
-                        crate::binding::SecretRead::Value(_)
-                    );
-                to.set(&k, &v)?;
-                if proven {
-                    if let Some(tk) = &tgt_key {
-                        self.rebind_secret(&k, &v, tk)?;
-                    }
-                }
                 if k.slot != slots::PASSPHRASE {
                     bound_keys.push(k.clone());
+                }
+                match to.get(&k)? {
+                    // Nothing says which copy is newer: both stay, and the caller is told.
+                    Some(t) if t != v => {
+                        differ += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let proven = !same_key
+                            && matches!(
+                                self.read_secret(from, &k, None)?,
+                                crate::binding::SecretRead::Value(_)
+                            );
+                        to.set(&k, &v)?;
+                        written += 1;
+                        if proven {
+                            if let Some(tk) = &tgt_key {
+                                self.rebind_secret(&k, &v, tk)?;
+                            }
+                        }
+                    }
                 }
                 copied.push(k);
             }
@@ -805,12 +812,20 @@ impl Store {
         let ai_key_id = self.ai_api_key_id()?;
         let mut ai_copied = false;
         if let Some(v) = from.get(&ai_key_id)? {
-            to.set(&ai_key_id, &v)?;
-            ai_copied = true;
+            match to.get(&ai_key_id)? {
+                Some(t) if t != v => differ += 1,
+                Some(_) => ai_copied = true,
+                None => {
+                    to.set(&ai_key_id, &v)?;
+                    written += 1;
+                    ai_copied = true;
+                }
+            }
         }
         let mut report = MigrationReport {
-            copied: copied.len() + usize::from(ai_copied),
+            copied: written,
             deleted_from_source: 0,
+            differ,
         };
         if delete_source {
             for k in &copied {

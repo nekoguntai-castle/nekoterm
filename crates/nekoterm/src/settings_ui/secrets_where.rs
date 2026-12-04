@@ -35,8 +35,14 @@ fn count(n: usize) -> String {
 
 /// Where the saved passwords are, in words. Includes a warning when some are not where new ones
 /// are saved (they are not found until moved).
-pub fn describe_locations(l: &SecretLocations, chosen: Option<BackendKind>) -> String {
+pub fn describe_locations(
+    l: &SecretLocations,
+    chosen: Option<BackendKind>,
+    keychain_checked: bool,
+) -> String {
     let mut text = match (l.only_keychain, l.only_vault, l.both) {
+        (0, 0, 0) if !keychain_checked => "No passwords are saved in the vault.".to_string(),
+        (0, v, 0) if !keychain_checked => format!("{} in the encrypted vault.", count(v)),
         (0, 0, 0) => "No passwords are saved yet.".to_string(),
         (_, 0, 0) => format!("{} in the system keychain.", count(l.total())),
         (0, _, 0) => format!("{} in the encrypted vault.", count(l.total())),
@@ -67,6 +73,9 @@ pub fn describe_locations(l: &SecretLocations, chosen: Option<BackendKind>) -> S
             ));
         }
     }
+    if !keychain_checked {
+        text.push_str(" The system keychain has not been read (it can ask you to unlock it).");
+    }
     text
 }
 
@@ -76,8 +85,14 @@ pub fn describe_locations(l: &SecretLocations, chosen: Option<BackendKind>) -> S
 pub fn move_offer(
     l: &SecretLocations,
     chosen: Option<BackendKind>,
+    keychain_checked: bool,
 ) -> Option<(BackendKind, usize)> {
     let target = chosen?;
+    // Until the keychain has been read nothing is known about what it holds, so a move into the
+    // vault is not offered.
+    if target == BackendKind::Vault && !keychain_checked {
+        return None;
+    }
     let n = l.outside(target) + l.duplicated();
     (n > 0).then_some((target, n))
 }
@@ -128,18 +143,18 @@ mod tests {
     fn the_summary_says_where_the_passwords_are() {
         let vault = Some(BackendKind::Vault);
         assert_eq!(
-            describe_locations(&l(0, 0, 0), vault),
+            describe_locations(&l(0, 0, 0), vault, true),
             "No passwords are saved yet."
         );
         assert_eq!(
-            describe_locations(&l(0, 3, 0), vault),
+            describe_locations(&l(0, 3, 0), vault, true),
             "3 saved passwords in the encrypted vault."
         );
         assert_eq!(
-            describe_locations(&l(1, 0, 0), None),
+            describe_locations(&l(1, 0, 0), None, true),
             "1 saved password in the system keychain."
         );
-        let mixed = describe_locations(&l(2, 1, 1), vault);
+        let mixed = describe_locations(&l(2, 1, 1), vault, true);
         assert!(mixed.contains("4 saved passwords in all"), "{mixed}");
         assert!(mixed.contains("2 only in the system keychain"), "{mixed}");
         assert!(mixed.contains("1 only in the vault"), "{mixed}");
@@ -148,28 +163,53 @@ mod tests {
 
     #[test]
     fn passwords_left_behind_by_a_switch_are_named() {
-        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault));
+        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault), true);
         assert!(t.contains("2 are not in the encrypted vault"), "{t}");
         assert!(t.contains("not found until moved"), "{t}");
-        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault));
+        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault), true);
         assert!(!ok.contains("moved"), "{ok}");
         // No backend chosen yet: nothing is said to be misplaced.
-        assert!(!describe_locations(&l(2, 0, 0), None).contains("moved"));
+        assert!(!describe_locations(&l(2, 0, 0), None, true).contains("moved"));
+    }
+
+    #[test]
+    fn until_the_keychain_is_read_nothing_is_claimed_about_it() {
+        let t = describe_locations(&l(0, 3, 0), Some(BackendKind::Keychain), false);
+        assert!(
+            t.contains("3 saved passwords in the encrypted vault"),
+            "{t}"
+        );
+        assert!(t.contains("not been read"), "{t}");
+        assert!(t.contains("3 are not in the system keychain"), "{t}");
+        assert!(describe_locations(&l(0, 0, 0), None, false).contains("not been read"));
+        // A move into the keychain needs only the vault's names; one into the vault needs the
+        // keychain looked at first.
+        assert_eq!(
+            move_offer(&l(0, 3, 0), Some(BackendKind::Keychain), false),
+            Some((BackendKind::Keychain, 3))
+        );
+        assert_eq!(
+            move_offer(&l(0, 0, 0), Some(BackendKind::Vault), false),
+            None
+        );
     }
 
     #[test]
     fn a_move_is_offered_only_when_something_is_elsewhere() {
-        assert_eq!(move_offer(&l(0, 3, 0), Some(BackendKind::Vault)), None);
         assert_eq!(
-            move_offer(&l(2, 3, 0), Some(BackendKind::Vault)),
+            move_offer(&l(0, 3, 0), Some(BackendKind::Vault), true),
+            None
+        );
+        assert_eq!(
+            move_offer(&l(2, 3, 0), Some(BackendKind::Vault), true),
             Some((BackendKind::Vault, 2))
         );
         assert_eq!(
-            move_offer(&l(0, 3, 1), Some(BackendKind::Keychain)),
+            move_offer(&l(0, 3, 1), Some(BackendKind::Keychain), true),
             Some((BackendKind::Keychain, 4)),
             "the vault's three come over and one stale copy goes"
         );
-        assert_eq!(move_offer(&l(2, 0, 0), None), None);
+        assert_eq!(move_offer(&l(2, 0, 0), None, true), None);
         assert_eq!(
             move_label(BackendKind::Vault, 1),
             "Move 1 saved password to the encrypted vault"

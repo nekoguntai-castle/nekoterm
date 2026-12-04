@@ -376,6 +376,9 @@ pub fn why_invalid(info: &SettingInfo, v: &Value) -> String {
     }
     match info.kind {
         Kind::Bool => "it must be on or off".to_string(),
+        Kind::Int { .. } if v.is_number() && v.as_i64().is_none() => {
+            "it must be a whole number".to_string()
+        }
         Kind::Int { min, max } if v.is_number() => format!("it must be from {min} to {max}"),
         Kind::Float { min, max } if v.is_number() => {
             format!("it must be from {} to {}", num(min), num(max))
@@ -1232,6 +1235,15 @@ mod tests {
         b.sort();
         assert_eq!(a, b);
         assert!(skipped_in_profile(&profile_with(json!({"font_size": 14.0}))).is_empty());
+    }
+
+    #[test]
+    fn a_fractional_number_for_a_whole_number_setting_says_so() {
+        let p = profile_with(json!({"scrollback_lines": 5.5, "font_size": 1e9}));
+        let got = skipped_in_profile(&p);
+        let why = |k: &str| got.iter().find(|s| s.key == k).unwrap().reason.clone();
+        assert_eq!(why("scrollback_lines"), "it must be a whole number");
+        assert!(why("font_size").starts_with("it must be from"));
     }
 
     #[test]
