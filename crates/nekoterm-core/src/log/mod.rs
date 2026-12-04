@@ -63,7 +63,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strip::{Stripper, Utf8Clean};
@@ -198,8 +198,45 @@ struct Counters {
     unreported: AtomicU64,
     rotations: AtomicU64,
     overlong: AtomicU64,
-    stopped: AtomicBool,
-    trouble: AtomicBool,
+    /// The one record of how healthy the log is; see [`Phase`].
+    phase: AtomicPhase,
+}
+
+/// How healthy a log is. The single source for every "is it dead / in trouble" question: logging
+/// is stopped exactly when the phase is `Failed` (output is dropped, notes ignored, the state is
+/// [`LogState::Failed`] and [`LogStats::error`] is set), and [`SessionLog::has_trouble`] is true
+/// from `Degraded` on. The phase only moves forward: a drop, a failed rotation or an error is
+/// never forgotten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    /// Nothing has gone wrong.
+    Healthy = 0,
+    /// Output was dropped (queue full) or a rotation failed; logging goes on.
+    Degraded = 1,
+    /// An I/O error stopped logging for good.
+    Failed = 2,
+}
+
+struct AtomicPhase(AtomicU8);
+
+impl Default for AtomicPhase {
+    fn default() -> Self {
+        AtomicPhase(AtomicU8::new(Phase::Healthy as u8))
+    }
+}
+
+impl AtomicPhase {
+    fn get(&self) -> Phase {
+        match self.0.load(Ordering::Acquire) {
+            0 => Phase::Healthy,
+            1 => Phase::Degraded,
+            _ => Phase::Failed,
+        }
+    }
+    /// Move to `to` unless the phase is already at or past it.
+    fn advance(&self, to: Phase) {
+        self.0.fetch_max(to as u8, Ordering::AcqRel);
+    }
 }
 
 enum Item {
@@ -220,7 +257,14 @@ struct Queue {
 }
 
 struct LogStatus {
-    state: LogState,
+    /// The file is open and being written (or was, before a failure).
+    opened: bool,
+    /// Why logging failed; set just before the phase turns `Failed`.
+    reason: Option<String>,
+    /// A change from `Opening` has been announced (the listener is called, or was not set yet and
+    /// will find this when it is set). Taken together with fetching the listener, under one lock,
+    /// so the listener is never called twice for the same change.
+    announced: bool,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -228,8 +272,9 @@ struct Inner {
     q: Mutex<Queue>,
     cv: Condvar,
     c: Counters,
-    /// State (`Opening` / `Running` / `Failed`) and change listener kept under one mutex so
-    /// `on_change` can never race with `adopt`/`fail` and fire twice.
+    /// Whether the file is open, why logging failed, and the change listener, kept under one
+    /// mutex so `on_change` can never race with `adopt`/`fail` and fire twice. Whether the log is
+    /// failed is not kept here: that is `c.phase`; [`Inner::state`] derives the public state.
     status: Mutex<LogStatus>,
     /// The last failed rotation (logging goes on); see [`LogStats::rotation_error`].
     rotation_error: Mutex<Option<String>>,
@@ -278,7 +323,9 @@ impl SessionLog {
             cv: Condvar::new(),
             c: Counters::default(),
             status: Mutex::new(LogStatus {
-                state: LogState::Opening,
+                opened: false,
+                reason: None,
+                announced: false,
                 on_change: None,
             }),
             rotation_error: Mutex::new(None),
@@ -328,10 +375,9 @@ impl SessionLog {
                 i2.done_cv.notify_all();
             });
         if let Err(e) = spawned {
-            lock(&inner.status).state =
-                LogState::Failed(format!("could not start the log writer: {e}"));
-            inner.c.stopped.store(true, Ordering::Release);
-            inner.c.trouble.store(true, Ordering::Release);
+            inner.set_failed(format!("could not start the log writer: {e}"));
+            // No listener can have been set yet; one set later finds the failure at once.
+            lock(&inner.status).announced = true;
             *lock(&inner.done) = true;
         }
         SessionLog { inner, log_input }
@@ -349,7 +395,7 @@ impl SessionLog {
         let already_changed = {
             let mut st = lock(&self.inner.status);
             st.on_change = Some(f.clone());
-            st.state != LogState::Opening
+            st.announced
         };
         if already_changed {
             f();
@@ -362,7 +408,7 @@ impl SessionLog {
     }
 
     pub fn state(&self) -> LogState {
-        lock(&self.inner.status).state.clone()
+        self.inner.state()
     }
 
     /// Write `text` on a line of its own (control characters removed), in order with the data
@@ -370,7 +416,7 @@ impl SessionLog {
     pub fn note(&self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
         let mut q = lock(&self.inner.q);
-        if q.closed || self.inner.c.stopped.load(Ordering::Acquire) {
+        if q.closed || self.inner.c.phase.get() == Phase::Failed {
             return;
         }
         q.items.push_back(Item::Note(clean));
@@ -388,14 +434,14 @@ impl SessionLog {
         if q.closed {
             return;
         }
-        if c.stopped.load(Ordering::Acquire) || q.bytes + bytes.len() > self.inner.cap {
+        if c.phase.get() == Phase::Failed || q.bytes + bytes.len() > self.inner.cap {
             c.dropped_chunks.fetch_add(1, Ordering::Relaxed);
             c.dropped_bytes
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             c.unreported
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            c.trouble.store(true, Ordering::Release);
-            if !q.marker_queued && !c.stopped.load(Ordering::Acquire) {
+            c.phase.advance(Phase::Degraded);
+            if !q.marker_queued && c.phase.get() != Phase::Failed {
                 q.marker_queued = true;
                 q.items.push_back(Item::Marker);
                 drop(q);
@@ -412,7 +458,7 @@ impl SessionLog {
 
     /// Lock-free check for whether any drop, write error, or rotation error has been recorded.
     pub fn has_trouble(&self) -> bool {
-        self.inner.c.trouble.load(Ordering::Acquire)
+        self.inner.c.phase.get() >= Phase::Degraded
     }
 
     /// Session output (what the terminal shows). Never blocks.
@@ -450,8 +496,8 @@ impl SessionLog {
             dropped_bytes: c.dropped_bytes.load(Ordering::Relaxed),
             rotations: c.rotations.load(Ordering::Relaxed),
             overlong_sequences: c.overlong.load(Ordering::Relaxed),
-            error: match &lock(&self.inner.status).state {
-                LogState::Failed(e) => Some(e.clone()),
+            error: match self.inner.state() {
+                LogState::Failed(e) => Some(e),
                 _ => None,
             },
             rotation_error: lock(&self.inner.rotation_error).clone(),
@@ -516,14 +562,39 @@ impl Drop for SessionLog {
 // Files
 // ---------------------------------------------------------------------------
 
-fn transition(inner: &Inner, state: LogState) {
-    let f = {
-        let mut st = lock(&inner.status);
-        st.state = state;
-        st.on_change.clone()
-    };
-    if let Some(f) = f {
-        f();
+impl Inner {
+    /// The state as seen from outside, derived from the phase (the one record of failure) and
+    /// whether the file has been opened. The reason is stored before the phase turns `Failed`.
+    fn state(&self) -> LogState {
+        let st = lock(&self.status);
+        if self.c.phase.get() == Phase::Failed {
+            LogState::Failed(st.reason.clone().unwrap_or_default())
+        } else if st.opened {
+            LogState::Running
+        } else {
+            LogState::Opening
+        }
+    }
+
+    /// Stop logging for `reason`. The reason goes in first so that nobody who sees the `Failed`
+    /// phase finds it missing.
+    fn set_failed(&self, reason: String) {
+        lock(&self.status).reason = Some(reason);
+        self.c.phase.advance(Phase::Failed);
+    }
+
+    /// Record that the state moved on from `Opening` (`opened`: the file is now open) and tell
+    /// the listener, once.
+    fn announce(&self, opened: bool) {
+        let f = {
+            let mut st = lock(&self.status);
+            st.opened |= opened;
+            st.announced = true;
+            st.on_change.clone()
+        };
+        if let Some(f) = f {
+            f();
+        }
     }
 }
 
@@ -904,8 +975,8 @@ impl Writer {
     }
 
     fn fail(&mut self, e: io::Error, inner: &Inner) {
-        let msg = e.to_string();
-        inner.c.stopped.store(true, Ordering::Release);
+        // Before anything else: from here on output is dropped and counted, not queued.
+        inner.set_failed(e.to_string());
         self.file = None;
         self.clear_dirty();
         self.line.buf.clear();
@@ -922,9 +993,8 @@ impl Writer {
         q.bytes = 0;
         q.marker_queued = false;
         inner.c.dropped_bytes.fetch_add(lost, Ordering::Relaxed);
-        inner.c.trouble.store(true, Ordering::Release);
         drop(q);
-        transition(inner, LogState::Failed(msg));
+        inner.announce(false);
     }
 
     /// Take over a file that is open.
@@ -934,7 +1004,7 @@ impl Writer {
         self.clear_dirty();
         *lock(&inner.path) = path.clone();
         self.cfg.path = path;
-        transition(inner, LogState::Running);
+        inner.announce(true);
     }
 
     /// Create the folder and open the file (on the writer thread).
@@ -1215,7 +1285,7 @@ impl Writer {
                     // The files could not be shifted: keep appending to the current file and
                     // try again later.
                     *lock(&inner.rotation_error) = Some(e.to_string());
-                    inner.c.trouble.store(true, Ordering::Release);
+                    inner.c.phase.advance(Phase::Degraded);
                     self.rotation_failed = Some((self.size, Instant::now()));
                 }
                 Err(e) => {
@@ -1506,6 +1576,73 @@ mod tests {
         assert_eq!(st.bytes_written, 12);
         assert_eq!(std::fs::read(&path).unwrap(), b"hello world\n");
         assert_eq!(st.dropped_bytes, 0);
+    }
+
+    fn wait_state_change(log: &SessionLog) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.state() == LogState::Opening && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Every query about "is the log dead" says the same thing after a failed open: the state,
+    /// the trouble flag, the error in the stats, and what happens to later output and notes.
+    #[test]
+    fn a_failed_log_answers_every_query_the_same_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("a-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let cfg =
+            LogConfig::new(blocker.join("x.log")).debug_open_stall(Duration::from_millis(100));
+        let log = SessionLog::open_background(cfg);
+        assert_eq!(log.state(), LogState::Opening);
+        assert!(!log.has_trouble());
+        assert_eq!(log.stats().error, None);
+        log.output(b"queued while opening");
+        wait_state_change(&log);
+        let LogState::Failed(why) = log.state() else {
+            panic!("expected a failure, got {:?}", log.state());
+        };
+        assert!(!why.is_empty());
+        assert!(log.has_trouble());
+        assert_eq!(log.stats().error, Some(why));
+        let before = log.stats();
+        assert!(before.dropped_bytes >= 20, "{before:?}");
+        // Later output is dropped and counted, notes are ignored, nothing is queued.
+        log.output(b"later");
+        log.note("ignored");
+        let after = log.stats();
+        assert_eq!(after.dropped_bytes, before.dropped_bytes + 5);
+        assert_eq!(after.dropped_chunks, before.dropped_chunks + 1);
+        assert_eq!(after.bytes_in, before.bytes_in);
+        assert!(lock(&log.inner.q).items.is_empty());
+        let fin = log.finish();
+        assert!(fin.error.is_some());
+    }
+
+    /// Dropping output because the queue is full is trouble that stays flagged, but the log is
+    /// not dead: its state is still `Running`, there is no error, and it keeps writing.
+    #[test]
+    fn a_degraded_log_is_not_a_failed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deg.log");
+        let mut cfg = LogConfig::new(&path).debug_stall(Duration::from_millis(80));
+        cfg.queue_bytes = 16;
+        let log = SessionLog::open(cfg).unwrap();
+        assert_eq!(log.state(), LogState::Running);
+        log.output(b"12345678");
+        log.output(&[b'x'; 32]);
+        assert!(log.has_trouble());
+        assert_eq!(log.state(), LogState::Running);
+        assert_eq!(log.stats().error, None);
+        std::thread::sleep(Duration::from_millis(300));
+        log.output(b"more");
+        assert!(log.has_trouble(), "the flag is sticky");
+        let st = log.finish();
+        assert_eq!(st.error, None);
+        assert_eq!(st.dropped_bytes, 32);
+        let got = std::fs::read(&path).unwrap();
+        assert!(got.starts_with(b"12345678") && got.ends_with(b"more"));
     }
 
     #[test]

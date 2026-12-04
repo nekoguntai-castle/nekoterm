@@ -238,7 +238,7 @@ pub fn resolved_destination(host: &str, port: u16, user: &str) -> (String, u16, 
     // stands (the store refreshes it just before it takes the mutex). Outside, the cache checks
     // the file's and its includes' mtime and size, so thousands of lookups parse once.
     let cfg = if nekoterm_store::secrets::store_lock_held() {
-        SshConfig::cached_snapshot()
+        SshConfig::cached_snapshot().map(|c| c.config().clone())
     } else {
         SshConfig::load_default_cached().ok()
     };
