@@ -1197,11 +1197,14 @@ pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)>
 /// * Shown alone: its side goes back to `prev` (less what is on the other side now; a side
 ///   that showed nothing, or nothing left: the drawer is hidden as by its icon).
 /// * On a side but the sides collapsed: they open as they were (a pair comes back).
-/// * On no side: shown alone where it was last, and what that side showed is remembered as
-///   `prev` (collapsed sides: it opens alone, so its side showed nothing).
+/// * On no side: shown alone where it was last, and what the user's saved layout (`saved`, not a
+///   transient reveal such as Server after a file drop) has on that side is remembered as `prev`
+///   (collapsed sides: it opens alone, so its side showed nothing). A saved layout that holds the
+///   drawer already (stored when it went up, then hidden for now by a reveal) is not what it
+///   replaces: `prev` stays.
 ///
 /// Returns the new state and the new `prev`.
-pub fn quick_toggle(s: RailState, prev: QuickBack) -> (RailState, QuickBack) {
+pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, QuickBack) {
     let qc = View::QuickCommands;
     let side = s.home(qc);
     if s.is_shown(qc) {
@@ -1222,11 +1225,41 @@ pub fn quick_toggle(s: RailState, prev: QuickBack) -> (RailState, QuickBack) {
     } else if s.sides.shows(qc) {
         (s.with(s.sides), prev)
     } else {
-        (
-            s.show(side, PanelMode::QUICK_COMMANDS),
-            QuickBack::of(s.sides.get(side).filter(|_| s.open)),
-        )
+        let replaced = if !s.open {
+            QuickBack::Empty
+        } else if saved.shows(qc) {
+            prev
+        } else {
+            QuickBack::of(saved.get(side))
+        };
+        (s.show(side, PanelMode::QUICK_COMMANDS), replaced)
     }
+}
+
+/// The saved layout once the Quick commands drawer is toggled off by its shortcut. `saved` is
+/// the saved layout while the drawer is up and `prev` what its side showed before it. The drawer
+/// leaves the saved layout; where it was alone on its side, that side goes back to `prev` (as
+/// [`quick_toggle`] draws it), never to a transient reveal that is on screen. A layout that would
+/// be left with nothing stays as it was (the sides collapse and keep the drawer).
+pub fn quick_saved_after_toggle_off(saved: Sides, prev: QuickBack) -> Sides {
+    let qc = View::QuickCommands;
+    let Some(side) = saved.side_of(qc) else {
+        return saved;
+    };
+    let next = if saved.get(side) == Some(PanelMode::QUICK_COMMANDS) {
+        let back = match prev {
+            QuickBack::Empty => None,
+            QuickBack::Was(p) if !p.shows_quick_commands() => Some(p),
+            _ => Some(PanelMode::BOOKMARKS),
+        };
+        saved.with(
+            side,
+            back.and_then(|b| keep_off(b, saved.get(side.other()))),
+        )
+    } else {
+        saved.without(qc)
+    };
+    if next.is_empty() { saved } else { next }
 }
 
 /// What the Quick commands drawer's side showed before the shortcut put the drawer alone there.
@@ -2703,6 +2736,11 @@ mod tests {
         }
     }
 
+    /// The Quick commands shortcut with the saved layout the one on screen (no transient reveal).
+    fn qt(s: RailState, prev: QuickBack) -> (RailState, QuickBack) {
+        quick_toggle(s, s.sides, prev)
+    }
+
     fn panel(p: RailState) -> RailState {
         p
     }
@@ -2769,7 +2807,7 @@ mod tests {
             local
         );
         assert_eq!(
-            quick_toggle(
+            qt(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
                 QuickBack::Was(PanelMode::BOOKMARKS)
             )
@@ -3016,7 +3054,7 @@ mod tests {
             choose(q, LocalFiles, Choice::Dock(Side::Left)).sides,
             Sides::left_only(PanelMode::LOCAL_FILES)
         );
-        let (qs, _) = quick_toggle(q, QuickBack::Unknown);
+        let (qs, _) = qt(q, QuickBack::Unknown);
         assert_eq!(qs.sides, Sides::left_only(PanelMode::QUICK_COMMANDS));
         assert_eq!(
             place(q, Recent, Zone::Edge(Side::Left)).sides,
@@ -3040,6 +3078,119 @@ mod tests {
     }
 
     #[test]
+    fn the_quick_commands_shortcut_remembers_the_saved_mode_not_a_transient_reveal() {
+        // Saved: Bookmarks. A drop revealed Server for now, so the left shows Bookmarks + Server.
+        let saved = Sides::left_only(PanelMode::BOOKMARKS);
+        let (s, p) = quick_toggle(
+            rs(PanelMode::BOOKMARKS_FILES, true),
+            saved,
+            QuickBack::Unknown,
+        );
+        assert_eq!(s, rs(PanelMode::QUICK_COMMANDS, true));
+        assert_eq!(
+            p,
+            QuickBack::Was(PanelMode::BOOKMARKS),
+            "the mode to come back to is the saved one"
+        );
+        // While the drawer is up it is the saved layout; toggled off, the saved choice comes back.
+        let up = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        let (s2, p2) = quick_toggle(s, up, p);
+        assert_eq!(s2.sides, saved);
+        assert_eq!(quick_saved_after_toggle_off(up, p2), saved);
+        // The same on the right side, the left keeping what it shows.
+        let saved = two(Some(PanelMode::FILES), Some(PanelMode::RECENT));
+        let shown = two(
+            Some(PanelMode::FILES),
+            Some(PanelMode::pair(Recent, View::LocalFiles)),
+        );
+        let shown = RailState {
+            last: saved.last.record(Sides {
+                left: None,
+                right: Some(PanelMode::QUICK_COMMANDS),
+            }),
+            ..shown
+        };
+        let (_, p) = quick_toggle(shown, saved.sides, QuickBack::Unknown);
+        assert_eq!(p, QuickBack::Was(PanelMode::RECENT));
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_keeps_the_pick_made_before_the_drawer() {
+        // Saved: Recent. The drawer goes up (the drawer alone is stored as the layout).
+        let recent = Sides::left_only(PanelMode::RECENT);
+        let (s, prev) = quick_toggle(rs(PanelMode::RECENT, true), recent, QuickBack::Unknown);
+        assert_eq!(
+            (s.sides.left, prev),
+            (
+                Some(PanelMode::QUICK_COMMANDS),
+                QuickBack::Was(PanelMode::RECENT)
+            )
+        );
+        let saved = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        // A transient reveal hides the drawer for now (Bookmarks shown, saved still the drawer).
+        let shown = rs(PanelMode::BOOKMARKS, true);
+        // Toggled on: the view it replaces is still the pick made before, not the stored drawer.
+        let (s, prev) = quick_toggle(shown, saved, prev);
+        assert_eq!(
+            (s.sides.left, prev),
+            (
+                Some(PanelMode::QUICK_COMMANDS),
+                QuickBack::Was(PanelMode::RECENT)
+            )
+        );
+        // Toggled off: back to Recent, and that is what is saved.
+        let (s, prev) = quick_toggle(s, saved, prev);
+        assert_eq!(s.sides, recent);
+        assert_eq!(quick_saved_after_toggle_off(saved, prev), recent);
+    }
+
+    #[test]
+    fn toggling_the_drawer_off_saves_the_pick_before_it_not_a_transient_reveal() {
+        let qc = QuickCommands;
+        let prev = QuickBack::Was(PanelMode::RECENT);
+        // The drawer alone was saved (Server may be revealed beside it): the pick before it.
+        assert_eq!(
+            quick_saved_after_toggle_off(Sides::left_only(PanelMode::QUICK_COMMANDS), prev),
+            Sides::left_only(PanelMode::RECENT)
+        );
+        // A pair the user chose (Server + the drawer) keeps what is left of it.
+        assert_eq!(
+            quick_saved_after_toggle_off(Sides::left_only(PanelMode::pair(Files, qc)), prev),
+            Sides::left_only(PanelMode::FILES)
+        );
+        // Drawer alone with a remembered mode that has the drawer too: the bookmark list.
+        assert_eq!(
+            quick_saved_after_toggle_off(
+                Sides::left_only(PanelMode::QUICK_COMMANDS),
+                QuickBack::Was(PanelMode::QUICK_COMMANDS)
+            ),
+            Sides::default()
+        );
+        // On the right, from a side that showed nothing: nothing again; the left stays.
+        let right = Sides {
+            left: Some(PanelMode::FILES),
+            right: Some(PanelMode::QUICK_COMMANDS),
+        };
+        assert_eq!(
+            quick_saved_after_toggle_off(right, QuickBack::Empty),
+            Sides::left_only(PanelMode::FILES)
+        );
+        // Back to a view now on the other side: it is not put on both.
+        assert_eq!(
+            quick_saved_after_toggle_off(right, QuickBack::Was(PanelMode::FILES)),
+            Sides::left_only(PanelMode::FILES)
+        );
+        // Nothing would be left: the saved layout stays (the sides collapse and keep it).
+        let alone = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        assert_eq!(quick_saved_after_toggle_off(alone, QuickBack::Empty), alone);
+        // Not saved with the drawer: unchanged.
+        assert_eq!(
+            quick_saved_after_toggle_off(Sides::default(), prev),
+            Sides::default()
+        );
+    }
+
+    #[test]
     fn the_quick_commands_shortcut_leaves_an_empty_side_empty() {
         // Files on the left, nothing on the right, the drawer last on the right.
         let s = two(Some(PanelMode::FILES), None);
@@ -3050,14 +3201,14 @@ mod tests {
             }),
             ..s
         };
-        let (on, was) = quick_toggle(s, QuickBack::Unknown);
+        let (on, was) = qt(s, QuickBack::Unknown);
         assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
         assert_eq!(was, QuickBack::Empty);
-        let (off, _) = quick_toggle(on, was);
+        let (off, _) = qt(on, was);
         assert!(off.open);
         assert_eq!(off.sides, s.sides);
         // Nothing remembered: the bookmark list, as before.
-        let (off, _) = quick_toggle(on, QuickBack::Unknown);
+        let (off, _) = qt(on, QuickBack::Unknown);
         assert_eq!(off.sides.right, Some(PanelMode::BOOKMARKS));
     }
 
@@ -3226,7 +3377,7 @@ mod tests {
         let qc = QuickCommands;
         let prev = QuickBack::Was(PanelMode::BOOKMARKS);
         // From another mode: the drawer alone, and that mode is remembered.
-        let (s, p) = quick_toggle(rs(PanelMode::BOOKMARKS_FILES, true), prev);
+        let (s, p) = qt(rs(PanelMode::BOOKMARKS_FILES, true), prev);
         assert_eq!(
             (s, p),
             (
@@ -3235,17 +3386,17 @@ mod tests {
             )
         );
         // Alone: back to what it replaced.
-        let (s2, _) = quick_toggle(s, p);
+        let (s2, _) = qt(s, p);
         assert_eq!(s2, rs(PanelMode::BOOKMARKS_FILES, true));
         // Alone with a remembered mode that has it too: the bookmark list.
-        let (s3, _) = quick_toggle(
+        let (s3, _) = qt(
             rs(PanelMode::QUICK_COMMANDS, true),
             QuickBack::Was(PanelMode::QUICK_COMMANDS),
         );
         assert_eq!(s3.sides.left, Some(PanelMode::BOOKMARKS));
         // In a pair: only the drawer goes; the other view stays; the remembered mode is kept.
         let pair = rs(PanelMode::pair(Files, qc), true);
-        let (s4, p4) = quick_toggle(pair, QuickBack::Was(PanelMode::RECENT));
+        let (s4, p4) = qt(pair, QuickBack::Was(PanelMode::RECENT));
         assert_eq!(
             (s4, p4),
             (
@@ -3254,9 +3405,9 @@ mod tests {
             )
         );
         let pair2 = rs(PanelMode::pair(qc, Recent), true);
-        assert_eq!(quick_toggle(pair2, prev).0, rs(PanelMode::RECENT, true));
+        assert_eq!(qt(pair2, prev).0, rs(PanelMode::RECENT, true));
         // Collapsed with the drawer in a pair: the panel opens as it was.
-        let (s5, p5) = quick_toggle(rs(PanelMode::pair(Files, qc), false), prev);
+        let (s5, p5) = qt(rs(PanelMode::pair(Files, qc), false), prev);
         assert_eq!((s5, p5), (rs(PanelMode::pair(Files, qc), true), prev));
         // On the right: alone there, back to what the right showed; what is on the left now
         // stays there.
@@ -3268,11 +3419,11 @@ mod tests {
             }),
             ..r
         };
-        let (on, was) = quick_toggle(r, QuickBack::Unknown);
+        let (on, was) = qt(r, QuickBack::Unknown);
         assert_eq!(on.sides.right, Some(PanelMode::QUICK_COMMANDS));
         assert_eq!(on.sides.left, Some(PanelMode::BOOKMARKS));
         assert_eq!(was, QuickBack::Was(PanelMode::FILES));
-        let (off, _) = quick_toggle(on, QuickBack::Was(PanelMode::BOOKMARKS_FILES));
+        let (off, _) = qt(on, QuickBack::Was(PanelMode::BOOKMARKS_FILES));
         assert_eq!(off.sides.right, Some(PanelMode::FILES));
         assert_eq!(off.sides.left, Some(PanelMode::BOOKMARKS));
     }
