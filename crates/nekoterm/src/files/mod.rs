@@ -252,12 +252,11 @@ pub enum BarAction {
     CompareSync,
 }
 
-/// A global the root keeps up to date: some dialog is open. A conflict question waits for it.
-pub struct ModalsOpen(pub bool);
-impl gpui::Global for ModalsOpen {}
-
-fn modals_open(cx: &App) -> bool {
-    cx.try_global::<ModalsOpen>().is_some_and(|m| m.0)
+/// Must a Files conflict question wait? Yes while a dialog is open in the window that hosts the
+/// view, while the host is unknown, or when its window is gone; another window's dialog does not
+/// hold it back.
+fn must_wait_for_modals(host: Option<gpui::WindowId>, cx: &App) -> bool {
+    crate::ui::focus::WindowGates::question_must_wait(host, cx)
 }
 
 pub enum FilesEvent {
@@ -538,6 +537,9 @@ pub struct FilesView {
     compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     conflict_retry: bool,
+    /// The window this view was last drawn in: a conflict question waits for that window's dialogs,
+    /// not for another window's. Identity only; set when the view is drawn.
+    host_window: Option<gpui::WindowId>,
     private: bool,
     edits: edit::EditManager,
     edit_watch: Option<Task<()>>,
@@ -734,6 +736,7 @@ impl FilesView {
             compare_dialog: None,
             edit_conflict_dialogs: HashMap::new(),
             conflict_retry: false,
+            host_window: None,
             private,
             edits,
             edit_watch: None,
@@ -4981,6 +4984,11 @@ impl FilesView {
         .detach();
     }
 
+    /// The window that now hosts this view (a tab adopted by a window, or moved to another).
+    pub fn set_host_window(&mut self, id: gpui::WindowId) {
+        self.host_window = Some(id);
+    }
+
     fn show_next_conflict(&mut self, cx: &mut Context<Self>) {
         if self.conflict_dialog.is_some() {
             return;
@@ -4988,7 +4996,7 @@ impl FilesView {
         // One dialog at a time over the whole window: an unlock or confirmation that is open
         // goes first; the question waits (the engine holds the transfer, and gives up on the
         // question only after minutes).
-        if modals_open(cx) {
+        if must_wait_for_modals(self.host_window, cx) {
             self.retry_conflict_later(cx);
             return;
         }
@@ -5746,6 +5754,7 @@ async fn list_task(client: SftpClient, path: RemotePath, gn: u64, tx: mpsc::Unbo
 
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.host_window = Some(window.window_handle().window_id());
         let p = palette::current(cx);
         let me = cx.entity();
         crate::stats::trace("files-render");

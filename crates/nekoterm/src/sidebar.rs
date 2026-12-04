@@ -1443,7 +1443,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !crate::ui::focus::terminal_accepts_click(cx) {
+        if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
         window.focus(&self.focus);
