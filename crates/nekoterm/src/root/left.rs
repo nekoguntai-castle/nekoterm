@@ -3853,11 +3853,10 @@ impl Root {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
             self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
         }
-        // This computer's strip under its list, with both lists stacked or side by side here: the
-        // least height of the files area grows by it too (it rides on the remote side's extra,
-        // which the plan adds to the area's least height).
-        let local_strip = match mode.browsers() {
-            Some(left_panel::Browsers::Both { .. })
+        // This computer's strip under its list on this side: its least height grows by it (the
+        // plan's `local_extra`), alone or with the Server list.
+        let local_extra = match mode.browsers() {
+            Some(left_panel::Browsers::Local | left_panel::Browsers::Both { .. })
                 if self.local_strip_at() == crate::transfer_strip::LocalStripAt::Local =>
             {
                 self.local_strip.get().map_or(0.0, |c| c.3)
@@ -3875,7 +3874,8 @@ impl Root {
             bookmarks_content: content,
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
-            remote_extra: self.remote_extra + local_strip,
+            remote_extra: self.remote_extra,
+            local_extra,
         });
         let h = input.height;
         plan_cell.set(Some((input, plan)));
@@ -4442,8 +4442,7 @@ impl Root {
             el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
         }
         // The running transfers of this list under it (no space when there are none). This
-        // computer's is measured: its height goes in the plan (`remote_extra` of the plan only
-        // covers the remote side).
+        // computer's is measured: its height goes in the plan (`local_extra`).
         let mut strip = self.strip_el(which, cx);
         if which == Which::Local {
             strip = div()
