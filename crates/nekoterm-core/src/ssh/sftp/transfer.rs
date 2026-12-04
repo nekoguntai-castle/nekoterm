@@ -73,6 +73,10 @@ pub enum ConflictAction {
     Rename,
     /// Stop the whole transfer.
     Cancel,
+    /// Nobody can answer now (no window is attached to ask in, or nobody answered in time): stop
+    /// the transfer and keep it as "waiting for an answer" until someone can. Never a skip, and
+    /// never sticky ([`ConflictDecision::apply_to_all`] is ignored for it).
+    Wait,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +272,9 @@ pub struct ControlToken {
     /// Called when the attempt cancels its own transfer ([`ControlToken::cancel_by_attempt`]), so
     /// the owner of the token can record that as the user's intent instead of reading it back.
     on_self_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called when the attempt stops its own transfer because nobody can answer a conflict
+    /// ([`ControlToken::wait_by_attempt`]), with the name the question is about.
+    on_self_wait: Option<Arc<dyn Fn(Untrusted) + Send + Sync>>,
 }
 
 impl Default for ControlToken {
@@ -284,6 +291,20 @@ impl ControlToken {
             rx,
             skip: None,
             on_self_cancel: None,
+            on_self_wait: None,
+        }
+    }
+    /// Have `f` called whenever the attempt stops itself to wait for an answer.
+    pub(crate) fn on_self_wait(mut self, f: Arc<dyn Fn(Untrusted) + Send + Sync>) -> ControlToken {
+        self.on_self_wait = Some(f);
+        self
+    }
+    /// Stop the whole transfer because a conflict cannot be answered now, and tell the owner of
+    /// the token which name the question is about.
+    pub(crate) fn wait_by_attempt(&self, name: Untrusted) {
+        self.pause();
+        if let Some(f) = &self.on_self_wait {
+            f(name);
         }
     }
     /// Have `f` called whenever the attempt itself cancels the transfer (a conflict answered
@@ -308,6 +329,7 @@ impl ControlToken {
                 rx: self.rx.clone(),
                 skip: Some(rx),
                 on_self_cancel: self.on_self_cancel.clone(),
+                on_self_wait: self.on_self_wait.clone(),
             },
             Arc::new(tx),
         )
@@ -512,6 +534,12 @@ pub enum FileEvent {
     Skipped {
         path: Untrusted,
         reason: SkipReason,
+    },
+    /// The file continues a partial file of an earlier attempt: `from` bytes were already there
+    /// and are not sent again. Said once per file, before its bytes move.
+    Resumed {
+        path: Untrusted,
+        from: u64,
     },
     Failed {
         path: Untrusted,
@@ -774,6 +802,9 @@ pub enum SkipReason {
     FinishedEarlier,
     /// The user skipped this file ([`FileControl::skip`]).
     UserSkipped,
+    /// The policy was "ask", but the transfer was run with nobody to ask (no resolver): the file
+    /// there was kept, and that is not a success. (A queued transfer waits instead.)
+    NoAnswer,
     /// A symbolic link of the source tree whose name is taken at the destination (a file, a
     /// directory or another link). A link never replaces anything, whatever the conflict policy.
     LinkNameTaken,
@@ -1017,26 +1048,27 @@ enum Halt {
     Fail(SftpError),
 }
 
+/// What was decided: an action, or `None` when the policy is "ask" and there is nobody to ask.
 async fn decide(
     run: &Run,
     dst: &Dest,
     src: &Info,
     existing: &Info,
-) -> Result<ConflictAction, Halt> {
+) -> Result<Option<ConflictAction>, Halt> {
     let policy = run.opts.conflict;
     match policy {
-        ConflictPolicy::Overwrite => return Ok(ConflictAction::Overwrite),
-        ConflictPolicy::Skip => return Ok(ConflictAction::Skip),
-        ConflictPolicy::Rename => return Ok(ConflictAction::Rename),
+        ConflictPolicy::Overwrite => return Ok(Some(ConflictAction::Overwrite)),
+        ConflictPolicy::Skip => return Ok(Some(ConflictAction::Skip)),
+        ConflictPolicy::Rename => return Ok(Some(ConflictAction::Rename)),
         ConflictPolicy::Ask => {}
     }
     let sticky = || run.temps.sticky();
     if let Some(a) = sticky() {
-        return Ok(a);
+        return Ok(Some(a));
     }
     let Some(resolver) = run.opts.resolver.clone() else {
-        // Ask without anybody to ask: keep what is there.
-        return Ok(ConflictAction::Skip);
+        // Ask without anybody to ask: what is there is kept, and the file says it was not answered.
+        return Ok(None);
     };
     // One question at a time, however many files hit a conflict together; the answer to the
     // first may already settle the rest.
@@ -1045,7 +1077,7 @@ async fn decide(
         Err(s) => return Err(Halt::Stop(s)),
     };
     if let Some(a) = sticky() {
-        return Ok(a);
+        return Ok(Some(a));
     }
     let conflict = Conflict {
         destination: dst.display(),
@@ -1066,10 +1098,10 @@ async fn decide(
         }
         Err(s) => return Err(Halt::Stop(s)),
     };
-    if d.apply_to_all {
+    if d.apply_to_all && d.action != ConflictAction::Wait {
         run.temps.set_sticky(d.action);
     }
-    Ok(d.action)
+    Ok(Some(d.action))
 }
 
 async fn free_name(
@@ -1446,7 +1478,12 @@ async fn transfer_pass(
         };
         let about = Some(Stamp::of(&ex));
         match a {
-            ConflictAction::Skip => {
+            None | Some(ConflictAction::Skip) => {
+                let reason = if a.is_none() {
+                    SkipReason::NoAnswer
+                } else {
+                    SkipReason::Existing
+                };
                 // A partial file of an earlier attempt must not be forgotten by this: if it cannot be
                 // removed now (the session died) the file fails and is tried again.
                 if !run.temps.remove_partial_of(dst).await {
@@ -1455,13 +1492,18 @@ async fn transfer_pass(
                     ));
                 }
                 run.temps.keep(dst, &ident_req, about);
-                return Ok(Pass::Done(FileOutcome::Skipped(SkipReason::Existing)));
+                return Ok(Pass::Done(FileOutcome::Skipped(reason)));
             }
-            ConflictAction::Cancel => {
+            Some(ConflictAction::Cancel) => {
                 run.ctl.cancel_by_attempt();
                 return Ok(Pass::Done(FileOutcome::Cancelled));
             }
-            ConflictAction::Rename => {
+            Some(ConflictAction::Wait) => {
+                // The partial file stays; the question is asked again when somebody can answer.
+                run.ctl.wait_by_attempt(dst.display());
+                return Ok(Pass::Done(FileOutcome::Paused));
+            }
+            Some(a @ ConflictAction::Rename) => {
                 final_dst = free_name(dst, names, rules).await?;
                 decided = Some(Decision {
                     action: a,
@@ -1469,7 +1511,7 @@ async fn transfer_pass(
                     chosen: Some(final_dst.name_bytes()),
                 });
             }
-            ConflictAction::Overwrite => {
+            Some(a @ ConflictAction::Overwrite) => {
                 replace = about.clone();
                 decided = Some(Decision {
                     action: a,
@@ -1822,6 +1864,13 @@ async fn transfer_pass(
     };
     run.temps.set_id(dst, id);
     run.temps.set_acked(dst, start);
+    if start > 0 {
+        // A resume is never silent: the consumer is told where it continued from.
+        run.emit(FileEvent::Resumed {
+            path: src.display(),
+            from: start,
+        });
+    }
     // (What a remote temporary file looked like when a pause left it is a fact for the next open only.)
     run.temps.set_remote_seen(dst, None);
     // A partial file of ours that this entry replaced (another source, another name) goes now, not never.
