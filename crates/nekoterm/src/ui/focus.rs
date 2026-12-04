@@ -317,7 +317,9 @@ pub enum Home {
     /// The tab's content: terminal or its in-tab prompt.
     #[default]
     Panes,
-    /// The left panel: bookmark list, Quick Commands drawer or the docked Files view.
+    /// The docked views, on the left side or the right one: bookmark list, Quick Commands drawer,
+    /// the Files views. One layer drawn in up to two places: each view is docked on one side at
+    /// most, so the handle that has gpui focus says which side the keyboard is on.
     Sidebar,
     AiPanel,
     WidgetsPanel,
@@ -383,9 +385,14 @@ pub fn drop_accepted(files_drag: bool, drag_active: bool) -> bool {
 
 /// The home a side panel can keep: one that is not shown has nothing to hold the keyboard, so it
 /// falls back to the panes (instead of waking up with the keyboard when the panel comes back).
-pub fn home_when_shown(home: Home, left_shown: bool, ai_shown: bool, widgets_shown: bool) -> Home {
+pub fn home_when_shown(
+    home: Home,
+    docked_shown: bool,
+    ai_shown: bool,
+    widgets_shown: bool,
+) -> Home {
     match home {
-        Home::Sidebar if !left_shown => Home::Panes,
+        Home::Sidebar if !docked_shown => Home::Panes,
         Home::AiPanel if !ai_shown => Home::Panes,
         Home::WidgetsPanel if !widgets_shown => Home::Panes,
         h => h,
