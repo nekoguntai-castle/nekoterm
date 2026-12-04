@@ -1041,6 +1041,12 @@ impl SyncDialog {
             let fx = completion_effects(applied, dialog_current);
             if let Ok((outcome, stamp, remembered)) = res {
                 let _ = cx.update(|cx| {
+                    // The hub's helpers need the app runtime; without it (a dialog hosted
+                    // outside the app, as in the gpui tests) there is nothing to record or
+                    // refresh.
+                    if !cx.has_global::<crate::window_hub::AppRuntime>() {
+                        return;
+                    }
                     if fx.notify_hub {
                         crate::window_hub::on_manual_sync_completed(
                             &applied_path,
