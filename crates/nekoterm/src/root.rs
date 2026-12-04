@@ -1029,9 +1029,10 @@ pub struct Root {
     /// The toolbar's grip is being dragged from this window's toolbar (or from the floating one,
     /// which this root draws).
     rail_grip: bool,
-    /// Each side's first view's share of its height as last drawn (left, right): where a rail icon
-    /// let go over it from the floating toolbar lands (`zone_at`).
-    zone_share: [Cell<f32>; 2],
+    /// Each side's drop bands as last drawn (left, right; heights in pixels, gaps for tab rows,
+    /// `left_panel::side_bands`): where a rail icon let go over it from the floating toolbar lands
+    /// (`zone_at`).
+    zone_bands: [std::cell::RefCell<Vec<(Option<crate::left_panel::Zone>, f32)>>; 2],
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1657,7 +1658,7 @@ impl Root {
             rail_drag: None,
             rail: Default::default(),
             rail_grip: false,
-            zone_share: [Cell::new(0.5), Cell::new(0.5)],
+            zone_bands: Default::default(),
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -17847,7 +17848,7 @@ mod gpui_tests {
     fn an_icon_dropped_on_the_middle_of_a_view_of_its_family_joins_it_as_a_tab(
         cx: &mut TestAppContext,
     ) {
-        use crate::left_panel::{PanelMode, Sides, View};
+        use crate::left_panel::{Browsers, PanelMode, Side, Sides, Slot, View};
         let (root, cx) = open_test_root(cx);
         let refresh = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
@@ -17910,10 +17911,13 @@ mod gpui_tests {
             cx.debug_bounds("files-local-side").is_some(),
             "This computer drawn"
         );
-        assert!(
-            cx.debug_bounds("files-remote-side").is_none(),
-            "one browser at a time"
-        );
+        // Debug bounds outlive the frame that drew them: what is not drawn is read from state.
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.right.expect("right side");
+            assert_eq!(m.browsers(), Some(Browsers::Local), "one browser at a time");
+            let plan = r.side_plan(Side::Right).expect("right side planned");
+            assert!(!plan.remote.is_shown(), "Server not drawn");
+        });
         // A click on the Server tab draws it.
         let tab = cx.debug_bounds("panel-tab-files").expect("Server tab");
         cx.simulate_click(tab.center(), none());
@@ -17931,10 +17935,13 @@ mod gpui_tests {
             assert_eq!(r.panel.sides.right, Some(PanelMode::alone(View::Files)));
             assert!(!r.panel.sides.holds(View::LocalFiles));
         });
-        assert!(
-            cx.debug_bounds("tab-row-files").is_none(),
-            "no tab row for one view"
-        );
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.right.expect("right side");
+            assert!(
+                m.tab_rows(Slot::Files).is_empty(),
+                "no tab row for one view"
+            );
+        });
     }
 
     fn left_panel_strip() -> f32 {
