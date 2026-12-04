@@ -153,6 +153,13 @@ impl FocusState {
                 | Layer::ToolbarEditor
         )
     }
+
+    /// Does a press in the panes leave the keyboard where it is? Yes while a layer over the
+    /// content owns it, and also while the quick-connect bar does: a click in the panes closes
+    /// or ignores the bar, it must not take the earlier home away.
+    pub fn pointer_blocks_panes(&self) -> bool {
+        self.blocks_content() || self.quick_connect_open
+    }
 }
 
 /// Where gpui's current focus is, relative to the layer that should own it.
@@ -240,6 +247,28 @@ pub fn needs_move(place: Place, settled: bool) -> bool {
     }
 }
 
+/// Where the keyboard was when an overlay (dialog, palette) opened: the stored home and, when
+/// gpui focus was on a handle of that very layer, the handle. A handle of another layer (the
+/// Files row a drag started from, while the drop had already put the keyboard in the panes) is
+/// not part of the place: restoring it would take the keyboard back to where the user had left.
+#[derive(Clone, Debug)]
+pub struct SavedPlace<H> {
+    pub home: Home,
+    pub handle: Option<H>,
+}
+
+/// The place to save: `home`, with `focused` kept only when `layer_of` says it is in that layer.
+pub fn saved_place<H>(
+    home: Home,
+    focused: Option<H>,
+    layer_of: impl Fn(&H) -> Option<Home>,
+) -> SavedPlace<H> {
+    SavedPlace {
+        home,
+        handle: focused.filter(|h| layer_of(h) == Some(home)),
+    }
+}
+
 /// One-shot requests that the root turns into a focus move in `sync_focus` (never a direct
 /// `window.focus`).
 #[derive(Clone, Debug)]
@@ -254,9 +283,10 @@ pub enum Intent {
     WidgetsPanel,
     /// Focus a currently shown browser in the docked Files view.
     Dock(FocusHandle),
-    /// Give focus back to what had it before an overlay opened. Used only when that handle
-    /// still belongs to the owner.
-    Restore(FocusHandle),
+    /// Give the keyboard back to the place saved when an overlay opened: the layer that had it
+    /// (the stored home, not where gpui focus happened to be) and, when it belongs to that layer,
+    /// the handle in it. Used only when the layer is still there.
+    Restore(SavedPlace<FocusHandle>),
 }
 
 /// The content layer the user last put the keyboard in. Stored on the root, set by the user's own
@@ -377,6 +407,14 @@ impl<K: std::hash::Hash + Eq, C> Gates<K, C> {
     pub fn forget(&mut self, window: &K) {
         self.map.remove(window);
     }
+
+    /// Must a question of a view hosted by `host` wait? It waits while that window has a dialog
+    /// open, and also while the host is not known yet (not adopted or drawn) or its window is
+    /// gone: asking over a dialog, or reading a closed window as "no dialogs", is worse than
+    /// waiting for the next retry.
+    pub fn question_must_wait(&self, host: Option<&K>) -> bool {
+        host.is_none_or(|h| self.map.get(h).is_none_or(|g| g.modals_open))
+    }
 }
 
 /// The gates of every window of the app.
@@ -402,6 +440,13 @@ impl WindowGates {
         if cx.has_global::<WindowGates>() {
             cx.global_mut::<WindowGates>().0.forget(&id);
         }
+    }
+
+    /// See [`Gates::question_must_wait`]. Without any gate table (no root at all, as in the
+    /// Files unit tests) nothing is held back.
+    pub fn question_must_wait(host: Option<gpui::WindowId>, cx: &App) -> bool {
+        cx.try_global::<WindowGates>()
+            .is_some_and(|g| g.0.question_must_wait(host.as_ref()))
     }
 
     /// Read the gate of the window `id`.

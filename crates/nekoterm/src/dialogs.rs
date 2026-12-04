@@ -234,7 +234,7 @@ pub fn open(
             pushed = Some(root.push_modal(d, ModalRole::Transfers, prev, window, cx));
         }
         DialogKind::Custom { view, focus } => {
-            pushed = Some(root.push_custom_modal(view, focus, prev));
+            pushed = Some(root.push_custom_modal(view, focus, prev, window, cx));
         }
     }
     if dismissable && let Some(id) = pushed {
