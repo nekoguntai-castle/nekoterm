@@ -2,8 +2,11 @@
 //!
 //! # The invariant
 //!
-//! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived*
-//!    from state ([`FocusState::owner`]); it is never stored as a flag of its own.
+//! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived* from
+//!    state ([`FocusState::owner`]), never stored as a flag of its own, and that state never
+//!    includes where gpui focus happens to be: which content layer the user last put the
+//!    keyboard in is the stored [`Home`] (set by a press or drop in a region, a keyboard move
+//!    into a panel, one function on the root); gpui focus is moved to follow it.
 //! 2. **One mover.** Exactly one function moves gpui focus *between layers and panes*:
 //!    `Root::apply_focus`, called only from `Root::sync_focus`. "The active pane" is always the
 //!    active pane of the active tab (`Workspace::active_pane`, ui/panes.rs): a tab may hold
@@ -98,6 +101,12 @@ pub struct FocusState {
 }
 
 impl FocusState {
+    /// Put the stored home in the three "the user has the keyboard in this panel" flags.
+    pub fn set_home(&mut self, home: Home) {
+        self.sidebar_active = home == Home::Sidebar;
+        self.ai_panel_active = home == Home::AiPanel;
+        self.widgets_panel_active = home == Home::WidgetsPanel;
+    }
     pub fn owner(&self) -> Layer {
         if self.menu_open {
             Layer::Menu
@@ -248,6 +257,65 @@ pub enum Intent {
     /// Give focus back to what had it before an overlay opened. Used only when that handle
     /// still belongs to the owner.
     Restore(FocusHandle),
+}
+
+/// The content layer the user last put the keyboard in. Stored on the root, set by the user's own
+/// acts (a press or a drop in a region, a keyboard move into a panel) through one function, and
+/// never read back from gpui focus: gpui focus is *made to follow* it (`Root::sync_focus`). An
+/// act that focuses nothing (a divider drag, a wheel, a float move, a drop) used to leave the
+/// owner where gpui focus happened to be; now the press itself says where the keyboard is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Home {
+    /// The tab's content: terminal or its in-tab prompt.
+    #[default]
+    Panes,
+    /// The left panel: bookmark list, Quick Commands drawer or the docked Files view.
+    Sidebar,
+    AiPanel,
+    WidgetsPanel,
+}
+
+/// Where a pointer act happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Panes,
+    Sidebar,
+    AiPanel,
+    WidgetsPanel,
+}
+
+impl Region {
+    pub fn home(self) -> Home {
+        match self {
+            Region::Panes => Home::Panes,
+            Region::Sidebar => Home::Sidebar,
+            Region::AiPanel => Home::AiPanel,
+            Region::WidgetsPanel => Home::WidgetsPanel,
+        }
+    }
+}
+
+/// Where the keyboard lives after a press or a drop in `region`. A press in a side panel always
+/// moves it there (a click that focuses nothing included: a label, a divider, a scroll bar). A
+/// press in the panes is refused while an overlay (menu, palette, dialog, toolbar editor, a
+/// question in the window) is up, like a click on a terminal (`terminal_may_take_click`): the
+/// overlay keeps the keyboard and the first click only dismisses it.
+pub fn home_after_pointer(current: Home, region: Region, overlay_blocks_content: bool) -> Home {
+    match region {
+        Region::Panes if overlay_blocks_content => current,
+        r => r.home(),
+    }
+}
+
+/// The home a side panel can keep: one that is not shown has nothing to hold the keyboard, so it
+/// falls back to the panes (instead of waking up with the keyboard when the panel comes back).
+pub fn home_when_shown(home: Home, left_shown: bool, ai_shown: bool, widgets_shown: bool) -> Home {
+    match home {
+        Home::Sidebar if !left_shown => Home::Panes,
+        Home::AiPanel if !ai_shown => Home::Panes,
+        Home::WidgetsPanel if !widgets_shown => Home::Panes,
+        h => h,
+    }
 }
 
 /// What one window publishes for the views inside it: who owns its keyboard, whether a layer is
@@ -1085,5 +1153,136 @@ mod tests {
         assert_eq!(s.close(9), None);
         assert_eq!(s.close(1), Some("origin"));
         assert_eq!(s.close(1), None, "closing twice does not restore twice");
+    }
+
+    // ------------------------------------------- the keyboard home is set by the user's acts
+
+    fn owner_with_home(home: Home) -> Layer {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ai_panel_visible: true,
+            widgets_panel_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(home);
+        s.owner()
+    }
+
+    #[test]
+    fn each_home_is_the_owner_when_its_panel_is_shown() {
+        assert_eq!(owner_with_home(Home::Panes), Layer::Terminal);
+        assert_eq!(owner_with_home(Home::Sidebar), Layer::Sidebar);
+        assert_eq!(owner_with_home(Home::AiPanel), Layer::AiPanel);
+        assert_eq!(owner_with_home(Home::WidgetsPanel), Layer::WidgetsPanel);
+    }
+
+    #[test]
+    fn a_press_that_focuses_nothing_still_moves_the_keyboard_to_its_region() {
+        // The keyboard was in the sidebar; the user presses a pane divider (or the scroll bar, or
+        // starts a float move). Nothing takes gpui focus, so the old owner (read back from gpui
+        // focus) stayed the sidebar and the next keys went there. The press itself decides now.
+        let home = home_after_pointer(Home::Sidebar, Region::Panes, false);
+        assert_eq!(home, Home::Panes);
+        assert_eq!(owner_with_home(home), Layer::Terminal);
+        // The same for a press on a label in the AI drawer: it holds the keyboard from then on.
+        let home = home_after_pointer(Home::Panes, Region::AiPanel, false);
+        assert_eq!(owner_with_home(home), Layer::AiPanel);
+        let home = home_after_pointer(home, Region::WidgetsPanel, false);
+        assert_eq!(owner_with_home(home), Layer::WidgetsPanel);
+        let home = home_after_pointer(home, Region::Sidebar, false);
+        assert_eq!(owner_with_home(home), Layer::Sidebar);
+    }
+
+    #[test]
+    fn a_press_in_the_panes_under_an_overlay_leaves_the_keyboard_where_it_is() {
+        for home in [
+            Home::Panes,
+            Home::Sidebar,
+            Home::AiPanel,
+            Home::WidgetsPanel,
+        ] {
+            assert_eq!(home_after_pointer(home, Region::Panes, true), home);
+        }
+        // A press in a side panel is not refused by an overlay: it only reaches the panel when no
+        // dialog covers it, and a menu closes on that same press.
+        assert_eq!(
+            home_after_pointer(Home::Panes, Region::Sidebar, true),
+            Home::Sidebar
+        );
+    }
+
+    #[test]
+    fn exhaustively_the_owner_after_a_press_is_the_pressed_region_unless_an_overlay_is_up() {
+        let regions = [
+            Region::Panes,
+            Region::Sidebar,
+            Region::AiPanel,
+            Region::WidgetsPanel,
+        ];
+        let homes = [
+            Home::Panes,
+            Home::Sidebar,
+            Home::AiPanel,
+            Home::WidgetsPanel,
+        ];
+        for from in homes {
+            for r in regions {
+                let mut s = FocusState {
+                    sidebar_visible: true,
+                    ai_panel_visible: true,
+                    widgets_panel_visible: true,
+                    ..FocusState::default()
+                };
+                s.set_home(home_after_pointer(from, r, false));
+                let expect = match r {
+                    Region::Panes => Layer::Terminal,
+                    Region::Sidebar => Layer::Sidebar,
+                    Region::AiPanel => Layer::AiPanel,
+                    Region::WidgetsPanel => Layer::WidgetsPanel,
+                };
+                assert_eq!(s.owner(), expect, "{from:?} then a press in {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_that_is_not_shown_cannot_keep_the_keyboard() {
+        assert_eq!(
+            home_when_shown(Home::Sidebar, false, true, true),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::AiPanel, true, false, true),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::WidgetsPanel, true, true, false),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::Sidebar, true, false, false),
+            Home::Sidebar
+        );
+        assert_eq!(
+            home_when_shown(Home::Panes, false, false, false),
+            Home::Panes
+        );
+    }
+
+    #[test]
+    fn an_overlay_still_outranks_the_home_and_the_home_survives_it() {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(Home::Sidebar);
+        s.modals = vec![1];
+        assert_eq!(s.owner(), Layer::Modal(1));
+        s.modals.clear();
+        assert_eq!(
+            s.owner(),
+            Layer::Sidebar,
+            "closing the dialog gives it back"
+        );
     }
 }

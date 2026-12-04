@@ -37,8 +37,8 @@ use crate::theme::Theme;
 use crate::ui::broadcast::{self, Broadcast};
 use crate::ui::floating::{FloatRect, ResizeEdge, SnapZone};
 use crate::ui::focus::{
-    FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus, needs_move,
-    pane_mark,
+    FocusState, Home, Intent, KeyboardGate, Layer, PaneMark, Place, Region, border_has_focus,
+    home_after_pointer, home_when_shown, needs_move, pane_mark,
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
@@ -1092,6 +1092,9 @@ pub struct Root {
     /// A post-frame focus check is scheduled.
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
+    /// Which content layer the user last put the keyboard in (ui/focus.rs `Home`). Set by presses,
+    /// drops and keyboard moves through `set_key_home`; gpui focus follows it, never decides it.
+    key_home: Home,
     /// What each open dialog saved when it opened; closing one hands the keyboard back by id.
     modal_focus: crate::ui::focus::SavedFocus<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
@@ -1666,6 +1669,7 @@ impl Root {
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
+            key_home: Home::Panes,
             modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
@@ -5096,7 +5100,7 @@ impl Root {
             && self.widgets_panel_visible
             && f32::from(window.viewport_size().height) < 600.0
         {
-            if self.widgets_panel_has_focus(window, cx) && !self.ai_panel_has_focus(window, cx) {
+            if self.key_home == Home::WidgetsPanel {
                 self.ai_panel_visible = false;
             } else {
                 self.widgets_panel_visible = false;
@@ -6383,6 +6387,73 @@ impl Root {
             .any(|h| h.contains_focused(window, cx))
     }
 
+    /// Is any view of the left panel drawn (bookmark list, Quick Commands drawer, a Files browser)?
+    fn left_target_shown(&self) -> bool {
+        let (local, remote) = self.dock_shown_sides();
+        self.sidebar_visible
+            && (self.bookmarks_shown() || self.quick_drawer_shown() || local || remote)
+    }
+
+    /// The stored keyboard home, as far as its panel is drawn (a hidden panel cannot hold it).
+    fn shown_key_home(&self) -> Home {
+        home_when_shown(
+            self.key_home,
+            self.left_target_shown(),
+            self.ai_panel_visible,
+            self.widgets_panel_visible,
+        )
+    }
+
+    /// The one function that records where the user put the keyboard. Called by every press and
+    /// drop in a region, and by the keyboard moves that carry it between layers
+    /// (`apply_intent`). Gpui focus is moved to follow it by `sync_focus`, which the caller
+    /// runs (or defers, from inside an event handler that has not finished yet).
+    fn set_key_home(&mut self, home: Home) -> bool {
+        let changed = self.key_home != home;
+        self.key_home = home;
+        changed
+    }
+
+    /// The user pressed, or dropped something, in `region`. The keyboard follows the pointer, also
+    /// when nothing in the region takes gpui focus (a divider, a label, a scroll bar, a float
+    /// header). The focus move is deferred to the end of the event, after the pressed view has
+    /// taken the focus it wants itself (a Files row, a search field).
+    fn pointer_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
+        let blocks = self.focus_state(window, cx).blocks_content();
+        let next = home_after_pointer(self.key_home, region, blocks);
+        if self.set_key_home(next) {
+            cx.notify();
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.sync_focus(window, cx))
+            });
+        }
+    }
+
+    /// The home the layer of a focus handle stands for, when it is one of the content layers.
+    fn home_of_handle(&self, h: &FocusHandle, window: &Window, cx: &gpui::App) -> Option<Home> {
+        if self
+            .ws
+            .active_pane()
+            .is_some_and(|(_, p)| p.view.handles(cx).contains(h))
+        {
+            Some(Home::Panes)
+        } else if (self.bookmarks_shown() && h == &self.sidebar.read(cx).focus_handle(cx))
+            || (self.quick_drawer_shown() && self.quick_drawer.read(cx).owns_handle(h, window, cx))
+            || self.dock_owns_handle(h, cx)
+        {
+            Some(Home::Sidebar)
+        } else if self.ai_panel_visible && self.ai_panel.read(cx).focus_handles(cx).contains(h) {
+            Some(Home::AiPanel)
+        } else if self.widgets_panel_visible
+            && self.widgets_panel.read(cx).focus_handles(cx).contains(h)
+        {
+            Some(Home::WidgetsPanel)
+        } else {
+            None
+        }
+    }
+
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
         FocusState {
             menu_open: self.sidebar.read(cx).menu_open() || self.active_menu.is_some(),
@@ -6395,11 +6466,11 @@ impl Root {
                 .active_pane()
                 .is_some_and(|(_, p)| p.view.has_prompt(cx)),
             quick_connect_open: self.quick.is_some(),
-            sidebar_active: self.left_has_focus(window, cx),
+            sidebar_active: self.key_home == Home::Sidebar,
             sidebar_visible: self.sidebar_visible,
-            ai_panel_active: self.ai_panel_has_focus(window, cx),
+            ai_panel_active: self.key_home == Home::AiPanel,
             ai_panel_visible: self.ai_panel_visible,
-            widgets_panel_active: self.widgets_panel_has_focus(window, cx),
+            widgets_panel_active: self.key_home == Home::WidgetsPanel,
             widgets_panel_visible: self.widgets_panel_visible,
         }
     }
@@ -6554,6 +6625,13 @@ impl Root {
         // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
+        // A panel that is no longer drawn cannot keep the keyboard (instead of getting it back
+        // when it reappears).
+        self.key_home = self.shown_key_home();
+        // Bookkeeping that used to run in render: the window question and the Files side the
+        // toolbar acts on.
+        self.track_window_question(window, cx);
+        self.follow_files_focus(window, cx);
         let owner = self.focus_state(window, cx).owner();
         self.publish_gate(window, cx);
         if let Some(intent) = self.intent.take()
@@ -6579,6 +6657,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Where the keyboard lives once this request is carried out (None: it keeps its home).
+        let new_home = match &intent {
+            Intent::ActivePane => Some(Home::Panes),
+            Intent::Sidebar | Intent::Dock(_) => Some(Home::Sidebar),
+            Intent::AiPanel => Some(Home::AiPanel),
+            Intent::WidgetsPanel => Some(Home::WidgetsPanel),
+            Intent::Restore(h) => self.home_of_handle(h, window, cx),
+        };
         let target = match intent {
             Intent::ActivePane
                 if matches!(
@@ -6676,7 +6762,14 @@ impl Root {
                         .ws
                         .active_pane()
                         .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&h)),
-                    Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel | Layer::Menu => false,
+                    // The keyboard is kept in a side panel while a dialog or the palette is up; the
+                    // place saved there goes back inside that same panel.
+                    Layer::Sidebar => self.home_of_handle(&h, window, cx) == Some(Home::Sidebar),
+                    Layer::AiPanel => self.home_of_handle(&h, window, cx) == Some(Home::AiPanel),
+                    Layer::WidgetsPanel => {
+                        self.home_of_handle(&h, window, cx) == Some(Home::WidgetsPanel)
+                    }
+                    Layer::Menu => false,
                 };
                 valid.then_some(h)
             }
@@ -6684,6 +6777,9 @@ impl Root {
         };
         match target {
             Some(h) => {
+                if let Some(home) = new_home {
+                    self.set_key_home(home);
+                }
                 self.apply_focus(window, &h);
                 true
             }
@@ -9318,7 +9414,7 @@ impl Root {
     /// (Esc in the sidebar, a click on the pane or its mark) brings the dialog up.
     fn window_question(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &gpui::App,
     ) -> Option<(PaneId, crate::pane_question::Question)> {
         use crate::pane_question::{Place as QPlace, place_with};
@@ -9329,9 +9425,7 @@ impl Root {
         let q = ps.view.question(cx)?;
         let in_panes = self.quick.is_none()
             && self.toolbar_editor.is_none()
-            && !(self.sidebar_visible && self.left_has_focus(window, cx))
-            && !self.ai_panel_has_focus(window, cx)
-            && !self.widgets_panel_has_focus(window, cx);
+            && self.shown_key_home() == Home::Panes;
         (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
     }
 
@@ -9353,6 +9447,12 @@ impl Root {
             .map(|p| p.stable_label(cx))
             .unwrap_or_default();
         crate::pane_question::pane_name(tab + 1, index, leaves.len(), &label)
+    }
+
+    /// Does the window's question differ from the one `asked_in_window` recorded? (A pure read.)
+    fn window_question_changed(&self, window: &Window, cx: &gpui::App) -> bool {
+        let now = self.window_question(window, cx).map(|(p, q)| (p, q.id));
+        now != self.asked_in_window.as_ref().map(|(p, id, _)| (*p, *id))
     }
 
     /// Follow what the window's dialog shows: when it closes or shows another question, say why a
@@ -10329,6 +10429,8 @@ impl Root {
         {
             return;
         }
+        // A press (or a drop) on a pane puts the keyboard in the panes, whatever the pane does with it.
+        self.set_key_home(Home::Panes);
         self.focus_pane(id, window, cx);
     }
 
@@ -10775,6 +10877,8 @@ impl Root {
 
     fn close_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
+        // The bar held the keyboard; closing it hands it to the tab, as before the home was stored.
+        self.set_key_home(Home::Panes);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -11898,6 +12002,16 @@ impl Root {
                 self.window.see_through() && !self.terminal_see_through,
                 |d| d.bg(hsla(self.palette.bg)),
             )
+            // A press, or a drop, anywhere in the panes puts the keyboard there (a divider, an empty
+            // tile, a float header, a scroll bar: nothing of those takes gpui focus).
+            .capture_any_mouse_down(
+                cx.listener(|this, _e, window, cx| this.pointer_in(Region::Panes, window, cx)),
+            )
+            .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                if cx.has_active_drag() {
+                    this.pointer_in(Region::Panes, window, cx)
+                }
+            }))
             .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
@@ -13217,7 +13331,17 @@ impl Render for Root {
         self.check_toolbar_menu(window, cx);
         self.check_snap_menu(window, cx);
         self.check_sidebar_menu(window, cx);
-        self.track_window_question(window, cx);
+        // Render only notices that the question shown in the window changed; `sync_focus_with`
+        // (an event path) does the bookkeeping.
+        if self.window_question_changed(window, cx) {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
@@ -13550,6 +13674,14 @@ impl Render for Root {
                                 .h_full()
                                 .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::Sidebar, window, cx)
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                    if cx.has_active_drag() {
+                                        this.pointer_in(Region::Sidebar, window, cx)
+                                    }
+                                }))
                                 .child(self.left_column(window, cx)),
                         )
                         .child(splitter_handle(
@@ -13602,18 +13734,65 @@ impl Render for Root {
                                         .min_h_0()
                                         .border_b_1()
                                         .border_color(hsla(p.border))
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                if cx.has_active_drag() {
+                                                    this.pointer_in(
+                                                        Region::WidgetsPanel,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }
+                                            },
+                                        ))
                                         .child(self.widgets_panel.clone()),
                                 )
                             } else {
                                 drawer.child(
-                                    div().flex_1().min_h_0().child(self.widgets_panel.clone()),
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                if cx.has_active_drag() {
+                                                    this.pointer_in(
+                                                        Region::WidgetsPanel,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
                                 )
                             };
                             drawer = h_cls;
                         }
                         if self.ai_panel_visible {
-                            drawer =
-                                drawer.child(div().flex_1().min_h_0().child(self.ai_panel.clone()));
+                            drawer = drawer.child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                        this.pointer_in(Region::AiPanel, window, cx)
+                                    }))
+                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                        if cx.has_active_drag() {
+                                            this.pointer_in(Region::AiPanel, window, cx)
+                                        }
+                                    }))
+                                    .child(self.ai_panel.clone()),
+                            );
                         }
                         d.child(drawer)
                     })
@@ -16255,6 +16434,86 @@ mod gpui_regressions {
                 crate::ui::focus::terminal_accepts_click(window, cx),
                 "terminal must accept clicks immediately after Escape closes tab picker"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_dialog_publishes_its_own_windows_gate_and_closing_it_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.open_dialog(DialogKind::About, window, cx);
+        });
+        vcx.update(|window, cx| {
+            let (owner, modals_open, dialog_open) =
+                crate::ui::focus::WindowGates::read(window, cx, |g| {
+                    let g = g.expect("this window published a gate");
+                    (g.owner, g.modals_open, g.dialog_open)
+                });
+            assert!(matches!(owner, Some(Layer::Modal(_))));
+            assert!(modals_open && dialog_open);
+            assert!(!crate::ui::focus::terminal_accepts_input(window, cx));
+            // Another window's gate is not this one's: a window that never published accepts.
+            let other =
+                crate::ui::focus::WindowGates::read_id(gpui::WindowId::from(u64::MAX), cx, |g| {
+                    g.is_none()
+                });
+            assert!(other);
+        });
+        let id = root.read_with(vcx, |r, _| r.modals[0].id);
+        root.update_in(vcx, |r, window, cx| r.remove_modal(id, window, cx));
+        vcx.update(|window, cx| {
+            assert!(crate::ui::focus::terminal_accepts_input(window, cx));
+            let open = crate::ui::focus::WindowGates::read(window, cx, |g| {
+                g.is_some_and(|g| g.modals_open || g.dialog_open)
+            });
+            assert!(!open);
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_in_the_panes_takes_the_keyboard_from_the_sidebar_even_when_it_focuses_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            // The user has the keyboard in the sidebar (a click or the focus-sidebar shortcut).
+            r.sidebar_visible = true;
+            r.key_home = Home::Sidebar;
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+            // A press on a divider or a float header: no view takes gpui focus.
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.key_home, Home::Panes);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+            // A press on a label in the AI drawer puts it there; one in the panes takes it back.
+            r.ai_panel_visible = true;
+            r.pointer_in(Region::AiPanel, window, cx);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::AiPanel);
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+        });
+        vcx.run_until_parked();
+        root.read_with(vcx, |r, _| assert_eq!(r.key_home, Home::Panes));
+    }
+
+    #[gpui::test]
+    fn a_press_in_the_panes_under_a_dialog_leaves_the_home_alone(cx: &mut gpui::TestAppContext) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.sidebar_visible = true;
+            r.key_home = Home::Sidebar;
+            r.open_dialog(DialogKind::About, window, cx);
+            let before = r.key_home;
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.key_home, before, "the dialog keeps the keyboard");
+            assert!(matches!(r.focus_state(window, cx).owner(), Layer::Modal(_)));
         });
     }
 
