@@ -259,6 +259,15 @@ impl TransfersData {
                 self.remove_persisted(row.id.clone(), cx);
                 return;
             }
+            (RowAction::ShowInFolder, _) => {
+                if let (Some(dir), Some(root)) = (
+                    crate::transfers_view::folder_to_show(row),
+                    self.root.upgrade(),
+                ) {
+                    root.update(cx, |r, cx| r.show_in_folder(dir, cx));
+                }
+                return;
+            }
             (_, None) => return,
             (_, Some(_)) => {
                 perform_live(action, row, cx);
