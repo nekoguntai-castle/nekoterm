@@ -470,6 +470,20 @@ impl<K: std::hash::Hash + Eq, C> Gates<K, C> {
     }
 }
 
+/// The window whose gate decides about a question whose view says it is hosted in `host`: that
+/// window, or, for a view window (it has no gate), the terminal window it is drawn for
+/// (`terminal`, asked only then; None when there is none: the question waits).
+pub fn gate_host<K: Copy>(
+    host: Option<K>,
+    is_view_window: impl Fn(&K) -> bool,
+    terminal: impl FnOnce() -> Option<K>,
+) -> Option<K> {
+    match host {
+        Some(h) if is_view_window(&h) => terminal(),
+        other => other,
+    }
+}
+
 /// The gates of every window of the app.
 #[derive(Default)]
 pub struct WindowGates(Gates<gpui::WindowId, FocusHandle>);
@@ -498,6 +512,13 @@ impl WindowGates {
     /// See [`Gates::question_must_wait`]. Without any gate table (no root at all, as in the
     /// Files unit tests) nothing is held back.
     pub fn question_must_wait(host: Option<gpui::WindowId>, cx: &App) -> bool {
+        // A view in its own window draws itself there and records that window as its host (it has
+        // no gate): what holds it back is the terminal window it is drawn for.
+        let host = gate_host(
+            host,
+            |h| crate::view_window::is_view_window(*h, cx),
+            || crate::window_hub::active_root(cx).map(|(id, _, _)| id),
+        );
         cx.try_global::<WindowGates>()
             .is_some_and(|g| g.0.question_must_wait(host.as_ref()))
     }
@@ -1479,6 +1500,28 @@ mod tests {
             assert_eq!(view_window_owner(Some(o)), Some(Layer::Sidebar), "{o:?}");
         }
         assert_eq!(view_window_owner(None), None);
+    }
+
+    #[test]
+    fn a_question_in_a_view_window_waits_for_its_terminal_windows_dialogs_only() {
+        let mut g = TestGates::default();
+        publish(&mut g, "t", Layer::Terminal, false);
+        publish(&mut g, "u", Layer::Modal(1), true);
+        let view = |h: &&str| h.starts_with('v');
+        let waits = |host: Option<&'static str>, term: Option<&'static str>| {
+            g.question_must_wait(gate_host(host, view, || term).as_ref())
+        };
+        // Hosted in a view window whose terminal window has no dialog: asks (the view window has
+        // no gate of its own, which used to read as "gone").
+        assert!(!waits(Some("v1"), Some("t")));
+        assert!(
+            waits(Some("v1"), Some("u")),
+            "its terminal window has a dialog"
+        );
+        assert!(waits(Some("v1"), None), "no terminal window: hold back");
+        // Other hosts are decided as before.
+        assert!(!waits(Some("t"), None));
+        assert!(waits(None, Some("t")));
     }
 
     #[test]
