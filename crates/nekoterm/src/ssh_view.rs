@@ -740,6 +740,7 @@ pub(crate) trait LiveSshConn: Send + Sync {
     fn stop_forwards(&self);
     /// This pane's claim on the connection (see `nekoterm_core::ssh::PaneHolders`); `None` for a
     /// stand-in that has no other users.
+    #[cfg(test)]
     fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
         None
     }
@@ -771,6 +772,7 @@ impl LiveSshConn for SshConnection {
         self.id()
     }
 
+    #[cfg(test)]
     fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
         Some(self.hold_for_pane())
     }
@@ -814,6 +816,7 @@ impl LiveSshConn for WeakSshConn {
         self.0.upgrade().map_or(0, |c| c.id())
     }
 
+    #[cfg(test)]
     fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
         self.0.upgrade().map(|c| c.hold_for_pane())
     }
@@ -882,6 +885,7 @@ impl LiveConn {
         self.hold.as_ref().is_none_or(|h| h.is_last())
     }
 
+    #[cfg(test)]
     fn with_conn(conn: Arc<dyn LiveSshConn>) -> Self {
         Self {
             hold: conn.hold(),
@@ -6419,7 +6423,7 @@ mod tests {
         let early = c.hold().expect("a hold");
         release_connection(Some(neighbour));
         assert_eq!(c.stops(), 0, "the connecting pane counts");
-        let mine = LiveConn::with_hold(c.clone(), keep_hold(early, 7, 7, || unreachable_hold()));
+        let mine = LiveConn::with_hold(c.clone(), keep_hold(early, 7, 7, unreachable_hold));
         release_connection(Some(mine));
         assert_eq!(c.stops(), 1);
     }
