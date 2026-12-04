@@ -41,7 +41,9 @@ pub use agent_forward::{
     AgentForwardEvent, AgentForwardState, AgentForwardStatus, MAX_AGENT_CHANNELS,
 };
 pub use channel::SessionChannel;
-pub use config::{HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked};
+pub use config::{
+    CachedConfig, HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked,
+};
 pub use connection::SshConnection;
 pub use error::SshError;
 pub use flow::ChannelIo;
