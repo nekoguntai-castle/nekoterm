@@ -1286,11 +1286,11 @@ mod tests {
         assert_eq!(o.origin(), None);
 
         let mut all = Owner::default();
-        all.toggle(Scope::All, A, 7, &p[..2], &p, &p);
+        all.toggle(Scope::All, A, 7, &p[..2], &p[..2], &p[..2]);
         assert_eq!(all.window_closed(A), None);
         assert!(all.current().is_on());
         assert_eq!(all.origin(), None);
-        // Its panes in the closed window go; two remain elsewhere: it goes on, then ends there.
+        // Its pane in the closed window goes with it: one member is left, so it ends.
         assert_eq!(
             all.reconcile(None, &p[1..], &p[1..], None),
             Some(Stopped {

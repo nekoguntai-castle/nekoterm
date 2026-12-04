@@ -937,11 +937,6 @@ pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
     ws: Workspace<PaneState>,
-    /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
-    /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
-    broadcast: Broadcast,
-    /// Last broadcast active state mirrored onto pane `TerminalView`s in this window.
-    broadcast_views_on: bool,
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
@@ -1604,8 +1599,6 @@ impl Root {
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
-            broadcast: Broadcast::default(),
-            broadcast_views_on: false,
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
             only_dir_initial: false,
@@ -3560,7 +3553,7 @@ impl Root {
                 grid,
                 scrollback,
                 logging,
-                broadcast: self.broadcast.scope(),
+                broadcast: self.effective_broadcast(cx).scope(),
                 active_transfers,
                 sync_indicator,
             },
@@ -5270,48 +5263,27 @@ impl Root {
         }
     }
 
+    /// The broadcast as this window sees it. The one owner is in the window hub; a window keeps
+    /// no copy.
     fn effective_broadcast(&self, cx: &gpui::App) -> Broadcast {
-        if self.broadcast.is_on() {
-            self.broadcast.clone()
-        } else {
-            crate::window_hub::global_broadcast(cx)
-        }
+        crate::window_hub::broadcast_for(self.window_id, cx)
     }
 
-    pub(crate) fn stop_local_broadcast_quietly(&mut self, cx: &mut Context<Self>) {
-        if self.broadcast.stop() {
-            self.sync_broadcast_views(cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn sync_broadcast_views_with(&mut self, global: &Broadcast, cx: &mut Context<Self>) {
-        let active_bc = if self.broadcast.is_on() {
-            &self.broadcast
-        } else {
-            global
-        };
-        let on = active_bc.is_on();
-        if !on && !self.broadcast_views_on {
-            return;
-        }
-        self.broadcast_views_on = on;
+    /// The one place a pane's broadcast flag is computed: member of the broadcast this window
+    /// sees. Called by the hub after every change of the owner, by every path that adds or moves
+    /// a pane into this window, and at every draw, so a flag cannot stay wrong.
+    pub(crate) fn derive_broadcast_flags(&mut self, cx: &mut Context<Self>) {
+        let bc = self.effective_broadcast(cx);
         let views: Vec<_> = self
             .ws
             .panes()
-            .filter_map(|(id, p)| {
-                let active = on && active_bc.contains(id);
-                p.view.terminal(cx).map(|tv| (tv, active))
-            })
+            .filter_map(|(id, p)| p.view.terminal(cx).map(|tv| (tv, bc.contains(id))))
             .collect();
         for (v, active) in views {
-            v.update(cx, |v, _| v.set_broadcast_active(active));
+            if v.read(cx).broadcast_flag() != active {
+                v.update(cx, |v, _| v.set_broadcast_active(active));
+            }
         }
-    }
-
-    fn sync_broadcast_views(&mut self, cx: &mut Context<Self>) {
-        let global = crate::window_hub::global_broadcast(cx);
-        self.sync_broadcast_views_with(&global, cx);
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5898,20 +5870,17 @@ impl Root {
         self.tab_tear_off_hint.set(false);
 
         let mut pending_toast = None;
-        if self.broadcast.is_on() {
-            if self.broadcast.active_scope_tab() == Some(tab_id) {
-                self.broadcast.stop();
-                self.sync_broadcast_views(cx);
-                let msg =
-                    "Broadcast stopped: the broadcast tab moved to another window.".to_string();
-                if self.ws.is_empty() {
-                    pending_toast = Some(msg);
-                } else {
-                    self.toast(ToastLevel::Info, msg, cx);
-                }
+        // A broadcast of this tab ends (the hub owns it and says why); any other keeps going.
+        if let Some(ended) = crate::window_hub::broadcast_tab_moved(self.window_id, tab_id, cx) {
+            self.derive_broadcast_flags(cx);
+            let msg = ended.message().to_string();
+            if self.ws.is_empty() {
+                pending_toast = Some(msg);
             } else {
-                self.broadcast_reconcile(false, cx);
+                self.toast(ToastLevel::Info, msg, cx);
             }
+        } else {
+            self.broadcast_reconcile(false, cx);
         }
 
         if !self.ws.is_empty() {
@@ -5948,7 +5917,7 @@ impl Root {
         self.x11_asks.extend(asks.x11);
         self.agent_fwd_asks.extend(asks.agent_fwd);
         self.select(idx, window, cx);
-        self.sync_broadcast_views(cx);
+        self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
         self.pump_agent_fwd_asks(window, cx);
         cx.notify();
@@ -5991,8 +5960,8 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
-    pub(crate) fn local_broadcast_is_on_for_test(&self) -> bool {
-        self.broadcast.is_on()
+    pub(crate) fn local_broadcast_is_on_for_test(&self, cx: &gpui::App) -> bool {
+        self.effective_broadcast(cx).is_on()
     }
 
     #[cfg(all(test, not(windows)))]
@@ -8893,7 +8862,7 @@ impl Root {
     fn fleet_summary(&self, cx: &gpui::App) -> crate::widgets_panel::FleetSummary {
         let mut out = crate::widgets_panel::FleetSummary {
             tabs: self.ws.tabs.len(),
-            broadcast_label: match self.broadcast.scope() {
+            broadcast_label: match self.effective_broadcast(cx).scope() {
                 None => "Off".into(),
                 Some(broadcast::Scope::Tab) => "This tab".into(),
                 Some(broadcast::Scope::All) => "All tabs".into(),
@@ -9947,40 +9916,33 @@ impl Root {
     /// the set is below two or scope Tab is not the shown tab. `check_tab` is false while the
     /// workspace is between two states (a tab was removed and the active index is not fixed yet).
     fn broadcast_reconcile(&mut self, check_tab: bool, cx: &mut Context<Self>) {
-        if self.broadcast.is_on() {
-            let local_eligible = self.eligible_panes(cx);
-            let ended = broadcast::reconcile_workspace(
-                &mut self.broadcast,
-                &self.ws,
-                &local_eligible,
-                check_tab,
-            );
-            self.broadcast_ended(ended, cx);
-        } else if crate::window_hub::global_broadcast(cx).is_on() {
-            let local_all = self.all_panes();
-            let local_eligible = self.eligible_panes(cx);
-            let ended = crate::window_hub::reconcile_global_broadcast_with_local(
-                Some((self.window_id, &local_all, &local_eligible)),
-                cx,
-            );
-            self.broadcast_ended(ended, cx);
+        if !crate::window_hub::global_broadcast(cx).is_on() {
+            return;
         }
+        let local_all = self.all_panes();
+        let local_eligible = self.eligible_panes(cx);
+        let shown = if check_tab {
+            self.ws.tabs.get(self.ws.active).map(|t| t.id)
+        } else {
+            None
+        };
+        let ended = crate::window_hub::reconcile_broadcast(
+            Some((self.window_id, &local_all, &local_eligible, shown)),
+            cx,
+        );
+        self.broadcast_ended(ended, cx);
     }
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        if self.broadcast.is_on() {
-            let ended = self.broadcast.active_closed(id);
-            self.broadcast_ended(ended, cx);
-        } else if crate::window_hub::global_broadcast(cx).is_on() {
-            let ended =
-                crate::window_hub::global_broadcast_active_closed(Some(self.window_id), id, cx);
+        if crate::window_hub::global_broadcast(cx).is_on() {
+            let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
             self.broadcast_ended(ended, cx);
         }
     }
 
     /// Say why broadcast ended by itself.
     fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
-        self.sync_broadcast_views(cx);
+        self.derive_broadcast_flags(cx);
         if let Some(e) = ended {
             self.toast(ToastLevel::Info, e.message().into(), cx);
         }
@@ -10032,11 +9994,7 @@ impl Root {
             .collect();
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
-            let ended = if self.broadcast.is_on() {
-                self.broadcast.leave(&plan.leave)
-            } else {
-                crate::window_hub::global_broadcast_leave(Some(self.window_id), &plan.leave, cx)
-            };
+            let ended = crate::window_hub::broadcast_leave(Some(self.window_id), &plan.leave, cx);
             self.toast(
                 ToastLevel::Info,
                 "A password was typed: panes that were not asking for one left the broadcast."
@@ -10300,51 +10258,32 @@ impl Root {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
-        match scope {
-            broadcast::Scope::Tab => {
-                crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
-                if self
-                    .broadcast
-                    .toggle(scope, tab, &shown, &all, &local_eligible)
-                    == broadcast::Toggled::NeedsTwoPanes
-                {
-                    self.toast(
-                        ToastLevel::Info,
-                        "Broadcast needs a tab with at least two panes that are at their terminal."
-                            .into(),
-                        cx,
-                    );
-                }
-            }
-            broadcast::Scope::All => {
-                self.broadcast.stop();
-                let res = crate::window_hub::toggle_global_broadcast_all(
-                    self.window_id,
-                    tab,
-                    &shown,
-                    &all,
-                    &local_eligible,
-                    cx,
-                );
-                if res == broadcast::Toggled::NeedsTwoPanes {
-                    let why = if crate::window_hub::window_count(cx) > 1 {
-                        "Broadcast needs at least two panes at their terminal across open windows."
-                    } else {
-                        "Broadcast needs at least two panes at their terminal in the window."
-                    };
-                    self.toast(ToastLevel::Info, why.into(), cx);
-                }
-            }
+        let res = crate::window_hub::toggle_broadcast(
+            self.window_id,
+            scope,
+            tab,
+            &shown,
+            &all,
+            &local_eligible,
+            cx,
+        );
+        if res == broadcast::Toggled::NeedsTwoPanes {
+            let why = if scope == broadcast::Scope::Tab {
+                "Broadcast needs a tab with at least two panes that are at their terminal."
+            } else if crate::window_hub::window_count(cx) > 1 {
+                "Broadcast needs at least two panes at their terminal across open windows."
+            } else {
+                "Broadcast needs at least two panes at their terminal in the window."
+            };
+            self.toast(ToastLevel::Info, why.into(), cx);
         }
-        self.sync_broadcast_views(cx);
+        self.derive_broadcast_flags(cx);
         cx.notify();
     }
 
     fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let local = self.broadcast.stop();
-        let global = crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
-        if local || global {
-            self.sync_broadcast_views(cx);
+        if crate::window_hub::stop_broadcast(Some(self.window_id), cx) {
+            self.derive_broadcast_flags(cx);
             cx.notify();
         }
     }
@@ -12297,6 +12236,8 @@ impl Root {
     /// border when the tab has several. The area measures itself while it paints, so sizes follow
     /// the real window; see `Root::measured`.
     fn layout_view(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // A pane that joined this window by any path gets its broadcast flag from the owner here.
+        self.derive_broadcast_flags(cx);
         let p = self.palette;
         let this = cx.entity();
         let (measured, measure_this) = (self.measured.clone(), this.clone());
@@ -16721,7 +16662,10 @@ mod gpui_regressions {
             r.pane_clicked(a, window, cx);
             r.toggle_broadcast(crate::ui::broadcast::Scope::Tab, window, cx);
             assert_eq!(r.ws.active_pane_id(), Some(a));
-            assert_eq!(r.broadcast.scope(), Some(crate::ui::broadcast::Scope::Tab));
+            assert_eq!(
+                crate::window_hub::global_broadcast(cx).scope(),
+                Some(crate::ui::broadcast::Scope::Tab)
+            );
             // Disable confirm_on_close so clicking pane-close closes B directly.
             let mut s = (*r.settings).clone();
             s.confirm_on_close = false;
@@ -16739,7 +16683,7 @@ mod gpui_regressions {
         vcx.simulate_click(close_b.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
 
-        root.read_with(vcx, |r, _| {
+        root.read_with(vcx, |r, app| {
             assert!(r.ws.pane(b).is_none(), "pane B should be closed");
             assert!(r.ws.pane(c).is_some(), "pane C should remain");
             assert_eq!(
@@ -16748,7 +16692,7 @@ mod gpui_regressions {
                 "active pane A must not lose focus when closing unfocused B"
             );
             assert_eq!(
-                r.broadcast.scope(),
+                crate::window_hub::global_broadcast(app).scope(),
                 Some(crate::ui::broadcast::Scope::Tab),
                 "broadcast must remain running"
             );

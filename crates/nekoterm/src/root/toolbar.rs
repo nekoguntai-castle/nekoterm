@@ -88,8 +88,8 @@ impl Root {
     }
 
     pub(super) fn toolbar_live_state(&self, cx: &gpui::App) -> ToolbarLiveState {
-        let broadcast_scope = self.broadcast.scope();
-        let broadcast_panes = if self.broadcast.is_on() {
+        let broadcast_scope = self.effective_broadcast(cx).scope();
+        let broadcast_panes = if self.effective_broadcast(cx).is_on() {
             self.broadcast_targets(cx).len()
         } else {
             0
@@ -505,7 +505,7 @@ impl Root {
     ) {
         match kind {
             ToolbarWidgetKind::BroadcastIndicator => {
-                if self.broadcast.is_on() {
+                if self.effective_broadcast(cx).is_on() {
                     self.stop_broadcast(window, cx);
                 } else {
                     self.toggle_broadcast(broadcast::Scope::Tab, window, cx);
