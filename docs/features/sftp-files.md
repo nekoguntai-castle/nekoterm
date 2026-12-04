@@ -49,12 +49,25 @@ receiver of broadcast typing and never at a terminal, and a failed transfer or a
   failed and cancelled transfers with direction, name, bytes, rate, estimated time, files done, per-item Pause, Resume, Cancel, Retry
   (a failed transfer continues from its partial file; a cancelled one starts again), Clear, and Cancel all. A failure says why in plain
   words; finished items stay until cleared; skipped links, failed files and renamed files of a tree are listed under the item. Progress
-  redraws at most ten times a second. A single file that was left as it was (answer, default or time running out) shows "Skipped"; a
-  file kept beside another says the name it was saved as. **Conflicts**: the policy is "ask" (never replace unasked); one dialog at a
+  redraws at most ten times a second. A single file that was left as it was (the user answered Skip) shows "Skipped", and one that was
+  kept because the policy was "ask" with nobody to ask (a run with no resolver) shows "Skipped (no answer)"; both are their own
+  outcome in the ledger (status `skipped`), never "Done". A transfer that continues a partial file says so ("Resumed from N", and a
+  "continued from" note per file of a tree); the offset comes from the engine (`FileEvent::Resumed`, `FileOutcome::Completed.resumed_from`),
+  not from the size of what the user sees. A file kept beside another says the name it was saved as. **Conflicts**: the policy is "ask" (never replace unasked); one dialog at a
   time, never over another dialog (it waits for it), default Skip (Enter or Esc), also Keep both, Overwrite and Cancel transfer, with
   "do the same for the other conflicts of this batch": that answer is kept for **one attempt** of the transfers of the batch (as the
   engine's apply-to-all is) and is dropped when the attempt ends, the transfer is paused, resumed, cancelled or retried, or the batch
   is over; a file the engine asks about again gets a question, and a retry is a new batch.
+  **Nobody to ask**: when the question has no one to answer it (no Files view is attached to the queue, every answer handle was
+  dropped, or nothing was answered within `conflict_timeout`, default 5 minutes, which now ends in this state and no longer in a
+  skip) the transfer stops (`ConflictAction::Wait`), keeps its partial files, frees its slot and shows the state
+  `TransferState::WaitingForAnswer` (row word "Waiting for your answer", reason "Waiting for your answer about "NAME" already
+  existing"; a ledger row counts as Paused). Nothing is skipped and nothing is reported as done. The question is asked again when a
+  consumer attaches (`TransferQueue::events`, `offer_waiting_questions`) or when the row is resumed (Resume in the Files list or
+  the Transfers view); Cancel ends it as Cancelled, and an answer of Skip then is a Skipped outcome. Closing the pane counts a
+  waiting transfer as unfinished. Not covered: a Files view that is closed for good takes its queue with it, so nothing can ask
+  again; resume still trusts size, mtime and a 64 KiB head and tail (audit E8): it now says that it resumed, it does not check
+  more.
 * **What can be left behind**: every file is written under a hidden name `.NAME.<16 lower-case hex digits>[-N].nekopart` next to its
   final name (locally or on the server) and renamed into place when complete. Such a file stays: (1) while a transfer is paused or
   retrying (so it can continue); (2) after a transfer **failed** (kept for Retry); (3) after a crash of the app, or when a clean-up
