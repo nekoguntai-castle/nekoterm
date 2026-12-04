@@ -335,6 +335,21 @@ impl Root {
         // window's copy is then set from that state, never from the read itself.
         crate::view_window::on_settings(disk_list, read_gen, cx);
         self.mirror_floats(floats_before, window, cx);
+        // Where the toolbar is: the same, one app-wide value written on its own
+        // (`rail_window`); this window's copy is set from it, never from the read itself. A word
+        // that is not a place is the left edge.
+        let stored_place = s(crate::rail_place::keys::PLACE).as_deref().map_or_else(
+            crate::rail_place::Place::default,
+            crate::rail_place::Place::parse,
+        );
+        // Where its window was: the same (a newer read, an import, replaces it).
+        let stored_origin = s(crate::rail_place::keys::WINDOW_BOUNDS)
+            .as_deref()
+            .and_then(crate::rail_place::parse_origin);
+        crate::rail_window::on_origin_settings(stored_origin, read_gen, cx);
+        crate::rail_window::on_settings(stored_place, read_gen, cx);
+        let now = crate::rail_window::place(cx);
+        self.rail_moved(now, window, cx);
         if let Some(w) = settings
             .extra
             .get(left_panel::keys::RIGHT_WIDTH)
@@ -2798,6 +2813,12 @@ impl Root {
 
     /// A click on the icon of `v`. In its own window: that window comes up.
     pub(super) fn rail_pick(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicked on the floating toolbar: the sides are this root's window's, and the keyboard
+        // goes back to it (the toolbar takes none).
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, w, cx| r.rail_pick(v, w, cx));
+            return;
+        }
         if self.bring_up_view_window(v, cx) {
             return;
         }
@@ -2820,7 +2841,7 @@ impl Root {
     }
 
     /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now).
-    pub(super) fn rail_drop(
+    pub(crate) fn rail_drop(
         &mut self,
         v: View,
         z: Zone,
@@ -2830,13 +2851,6 @@ impl Root {
         self.rail_drag = None;
         let next = left_panel::place(self.rail_state(), v, z);
         self.apply_rail(next, window, cx);
-    }
-
-    /// The rail icon being dragged was released outside the window: its own window.
-    pub(super) fn rail_drop_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(v) = self.rail_drag {
-            self.rail_drop(v, Zone::OwnWindow, window, cx);
-        }
     }
 
     /// Put the sides in the state a rail click, drop or menu choice decided, and the views'
@@ -2942,6 +2956,16 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Asked for on the floating toolbar: the menu opens in this root's window, at the same
+        // place on screen.
+        if self.foreign(window) {
+            let from = crate::view_window::toolbar_rect(cx);
+            self.in_own_window(true, cx, move |r, w, cx| {
+                let at = Root::point_in_own_window(at, from, w);
+                r.open_rail_menu(v, at, w, cx)
+            });
+            return;
+        }
         let s = self.rail_state();
         let choices = left_panel::menu_choices(s, v);
         if choices.is_empty() {
@@ -3031,12 +3055,298 @@ impl Root {
         )
     }
 
-    /// The strip of icons at the window's left edge, one per [`View`], always shown (also with
-    /// the panel collapsed). A shown view has a filled background and a bar at the rail's edge,
-    /// so it never reads from colour alone.
-    pub(super) fn rail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Are names shown with the toolbar's icons (`ui.rail_labels`)?
+    pub(super) fn rail_labels(&self) -> bool {
+        crate::rail_window::labels_in(&self.settings)
+    }
+
+    /// What the attached toolbar takes from each side of this window's body.
+    pub(super) fn rail_insets(&self) -> crate::rail_place::Insets {
+        crate::rail_place::insets(self.rail, self.rail_labels())
+    }
+
+    /// The window's body: below the tab bar and the global toolbar, above the status bar
+    /// (window coordinates).
+    pub(super) fn body_rect(&self, window: &Window) -> crate::view_window::Rect {
+        let vp = window.viewport_size();
+        let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.toolbar_height();
+        crate::view_window::Rect {
+            x: 0.0,
+            y: top,
+            w: f32::from(vp.width),
+            h: (f32::from(vp.height) - top - self.status_bar_height()).max(0.0),
+        }
+    }
+
+    /// The app-wide place of the toolbar changed (`rail_window::apply`): this window's copy
+    /// follows it, and the terminal takes the room it leaves or gives.
+    pub(crate) fn rail_moved(
+        &mut self,
+        now: crate::rail_place::Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rail != now {
+            self.rail = now;
+            self.resize_all(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// What is being dragged from a toolbar this root draws, if anything.
+    pub(crate) fn dragging(&self) -> Option<crate::rail_window::Dragged> {
+        use crate::rail_window::Dragged;
+        if self.rail_grip {
+            Some(Dragged::Grip)
+        } else {
+            self.rail_drag.map(Dragged::Icon)
+        }
+    }
+
+    /// A drag from a toolbar ended (let go somewhere else): its zones and preview go.
+    pub(crate) fn drag_ended(&mut self, cx: &mut Context<Self>) {
+        if self.rail_drag.is_some() || self.rail_grip {
+            self.rail_drag = None;
+            self.rail_grip = false;
+            cx.notify();
+        }
+    }
+
+    /// A rail icon let go at `p` (this window's coordinates) after a drag that started in another
+    /// window (the floating toolbar, or another terminal window): it lands in the zone under it,
+    /// as if it had been dropped there; over this window's own toolbar nothing happens.
+    pub(crate) fn icon_let_go_at(
+        &mut self,
+        v: View,
+        p: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.zone_at(p, window) {
+            Some(z) => self.rail_drop(v, z, window, cx),
+            None => self.drag_ended(cx),
+        }
+    }
+
+    /// The toolbar's grip let go at `p` (this window's coordinates): near an edge it attaches
+    /// there, anywhere else it floats with its grip under the pointer (`rail_place::snap`).
+    pub(crate) fn grip_let_go_at(
+        &mut self,
+        p: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::rail_place::{self, Place};
+        self.rail_grip = false;
+        let vp = window.viewport_size();
+        let win = (f32::from(vp.width), f32::from(vp.height));
+        let place = rail_place::snap(p, win, self.body_rect(window));
+        let b = window.bounds();
+        let at = (f32::from(b.origin.x) + p.0, f32::from(b.origin.y) + p.1);
+        let (len, thick) = crate::rail_window::window_size(self.rail_labels());
+        // App-wide: on a later turn (it opens or closes windows and updates every root).
+        cx.defer(move |cx| match place {
+            Place::Floating => {
+                crate::rail_window::float_at(Some(rail_place::floating_at(at, len, thick)), cx)
+            }
+            attached => crate::rail_window::set(attached, cx),
+        });
+        cx.notify();
+    }
+
+    /// The drop zone under `p` (this window's coordinates) for a rail icon let go there, as the
+    /// zones drawn while it is dragged give it: None over this window's own toolbar (nothing
+    /// happens, as for a drop on it); the edge strips, the halves of the docked views; anywhere
+    /// else its own window.
+    pub(crate) fn zone_at(&self, p: (f32, f32), window: &Window) -> Option<Zone> {
+        use crate::rail_place::Edge;
+        let (x, y) = p;
+        let vw = f32::from(window.viewport_size().width);
+        let body = self.body_rect(window);
+        let ins = self.rail_insets();
+        let (rx0, rx1) = (ins.left, vw - ins.right);
+        let (ry0, ry1) = (body.y + ins.top, body.y + body.h - ins.bottom);
+        let in_row_y = y >= ry0 && y < ry1;
+        let on_toolbar = match self.rail.edge() {
+            Some(Edge::Left) => in_row_y && x < rx0,
+            Some(Edge::Right) => in_row_y && x >= rx1,
+            Some(Edge::Top) => y >= body.y && y < ry0,
+            Some(Edge::Bottom) => y >= ry1 && y < body.y + body.h,
+            None => false,
+        };
+        if on_toolbar {
+            return None;
+        }
+        if !in_row_y || x < rx0 || x >= rx1 {
+            return Some(Zone::OwnWindow);
+        }
+        if let Some(side) = left_panel::edge_at(x, rx0, rx1) {
+            return Some(Zone::Edge(side));
+        }
+        let (l, r) = self.drawn_side_widths(window);
+        let drawer = self.active_right_drawer_width(window);
+        let side = if l > 0.0 && x < rx0 + l {
+            Some(Side::Left)
+        } else if r > 0.0 && x >= rx1 - drawer - r && x < rx1 - drawer {
+            Some(Side::Right)
+        } else {
+            None
+        };
+        let Some(side) = side else {
+            return Some(Zone::OwnWindow);
+        };
+        let share = self.zone_share[usize::from(side == Side::Right)].get();
+        let zones = left_panel::side_zones(self.panel.sides.get(side), share);
+        let frac = if ry1 - ry0 > 1.0 {
+            (y - ry0) / (ry1 - ry0)
+        } else {
+            0.5
+        };
+        Some(left_panel::zone_at_share(&zones, frac).unwrap_or(Zone::OwnWindow))
+    }
+
+    /// The menu of the toolbar itself (its grip and its empty part): Attach left, right, top or
+    /// bottom, and Float in its own window (every place but the one it is in).
+    pub(super) fn open_rail_place_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Asked for in the floating toolbar's window: the menu opens in this root's window, at
+        // the same place on screen.
+        if self.foreign(window) {
+            let from = crate::view_window::toolbar_rect(cx);
+            self.in_own_window(true, cx, move |r, w, cx| {
+                let at = Root::point_in_own_window(at, from, w);
+                r.open_rail_place_menu(at, w, cx)
+            });
+            return;
+        }
+        let choices = crate::rail_place::menu_choices(self.rail);
+        let items: Vec<MenuItem> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| MenuItem::new(format!("rail-place-{i}"), c.menu_label()))
+            .collect();
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                if matches!(this.active_menu, Some(ActiveMenu::Rail { .. })) {
+                    this.active_menu = None;
+                }
+                if let MenuEvent::Chosen(id) = ev
+                    && let Some(c) = id
+                        .strip_prefix("rail-place-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| choices.get(n).copied())
+                {
+                    cx.defer(move |cx| match c {
+                        crate::rail_place::Place::Floating => {
+                            crate::rail_window::float_at(None, cx)
+                        }
+                        attached => crate::rail_window::set(attached, cx),
+                    });
+                }
+                this.sync_focus(window, cx);
+                cx.notify();
+            },
+        );
+        self.active_menu = Some(ActiveMenu::Rail { menu, _sub: sub });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The toolbar where this window draws it: on its edge when attached, nothing when floating
+    /// (its own window draws it, `rail_window_content`).
+    pub(super) fn rail(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let edge = self.rail.edge()?;
+        Some(self.rail_el(Some(edge), cx))
+    }
+
+    /// What the floating toolbar's window shows (`rail_window`; drawn by the root of the terminal
+    /// window used last): the toolbar, horizontal.
+    pub(crate) fn rail_window_content(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.rail_el(None, cx)
+    }
+
+    /// While the toolbar's grip is dragged over this window: where it would attach if let go
+    /// here (a band along that edge); nothing where it would float. Not for a grip dragged in
+    /// the floating toolbar's window: this window's pointer is stale then
+    /// (`rail_place::preview_edge`).
+    pub(super) fn grip_preview(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        use crate::rail_place::{self, Edge, Place};
+        if !self.rail_grip || !cx.has_active_drag() {
+            return None;
+        }
+        let vp = window.viewport_size();
+        let m = window.mouse_position();
+        let body = self.body_rect(window);
+        let edge = rail_place::preview_edge(
+            self.rail,
+            (f32::from(m.x), f32::from(m.y)),
+            (f32::from(vp.width), f32::from(vp.height)),
+            body,
+        )?;
+        let place = Place::Attached(edge);
+        let p = self.palette;
+        let t = rail_place::thickness(edge.orientation(), self.rail_labels());
+        let band = div()
+            .debug_selector(move || format!("rail-snap-{}", edge.key()))
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(crate::ui::palette::hsla_a(p.accent, 0.25))
+            .text_size(px(12.0))
+            .text_color(hsla(p.text))
+            .child(place.menu_label());
+        let band = match edge {
+            Edge::Left => band.left_0().top(px(body.y)).w(px(t)).h(px(body.h)),
+            Edge::Right => band.right_0().top(px(body.y)).w(px(t)).h(px(body.h)),
+            Edge::Top => band.left_0().top(px(body.y)).w(px(body.w)).h(px(t)),
+            Edge::Bottom => band
+                .left_0()
+                .top(px(body.y + body.h - t))
+                .w(px(body.w))
+                .h(px(t)),
+        };
+        Some(band.into_any_element())
+    }
+
+    /// The toolbar: one button per [`View`], always shown (also with the sides collapsed), then
+    /// its grip. `edge` is where it is attached (None: in its own window); it runs along its edge
+    /// (vertical on the left and right, horizontal on the top and bottom and when floating). A
+    /// shown view has a filled background and a bar on the toolbar's outer side, so it never
+    /// reads from colour alone. Icons only, or with their names (`ui.rail_labels`): under the
+    /// icon when vertical, beside it when horizontal. The grip and the empty rest of the toolbar
+    /// move it (drag) and say where to put it (right-click). Attached left with icons only it is
+    /// the 38 px rail it always was, icon for icon (the end-to-end scripts click by position).
+    fn rail_el(
+        &self,
+        edge: Option<crate::rail_place::Edge>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::rail_place::{self, Edge, Orientation, metrics as m};
         use crate::ui::icons;
         let p = self.palette;
+        let labels = self.rail_labels();
+        let o = edge.map_or(Orientation::Horizontal, Edge::orientation);
+        let vertical = o == Orientation::Vertical;
+        let thick = rail_place::thickness(o, labels);
         let state = self.rail_state();
         let displayed = if self.server_visible() {
             self.active_host(cx).map(|a| a.0)
@@ -3052,26 +3362,42 @@ impl Root {
             .docks_wanting_attention(cx)
             .iter()
             .any(|h| Some(h) != displayed.as_ref());
+        let me = cx.entity();
         let mut col = div()
             .id("left-rail")
             .debug_selector(|| "left-rail".to_string())
-            .w(px(left_panel::metrics::RAIL_W))
-            .h_full()
             .flex_none()
             .flex()
-            .flex_col()
             .items_center()
-            .gap(px(2.0))
-            .pt(px(4.0))
+            .gap(px(m::GAP))
             .bg(hsla(p.panel))
-            .border_r_1()
             .border_color(hsla(p.border))
-            // An icon dropped back on the rail: nothing happens (elsewhere outside the zones
+            // An icon dropped back on the toolbar: nothing happens (elsewhere outside the zones
             // would give it its own window).
             .on_drop(cx.listener(|this, _d: &RailDrag, _, cx| {
                 this.rail_drag = None;
                 cx.notify();
-            }));
+            }))
+            // Right-click on the toolbar itself (not on an icon): where to put it.
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    this.open_rail_place_menu(ev.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        col = if vertical {
+            col.w(px(thick)).h_full().flex_col().pt(px(m::PAD))
+        } else {
+            col.h(px(thick)).w_full().flex_row().pl(px(m::PAD))
+        };
+        col = match edge {
+            Some(Edge::Left) => col.border_r_1(),
+            Some(Edge::Right) => col.border_l_1(),
+            Some(Edge::Top) => col.border_b_1(),
+            Some(Edge::Bottom) => col.border_t_1(),
+            None => col,
+        };
         for (i, v) in View::RAIL.into_iter().enumerate() {
             // In its own window it counts as shown (the mark), the tooltip says where.
             let shown = state.is_shown(v) || state.floats.holds(v);
@@ -3090,15 +3416,11 @@ impl Root {
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
                 .relative()
-                .w_full()
-                .h(px(38.0))
                 .flex_none()
                 .flex()
                 .items_center()
-                .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hsla(hover)))
-                .child(icons::icon_sized(segs, color, 18.0))
                 .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     if !ev.standard_click() {
@@ -3107,10 +3429,11 @@ impl Root {
                     this.rail_pick(v, window, cx);
                 }))
                 // Dragged: drop zones show at both edges and on the docked views
-                // (`dock_edge_zones`, `zone_overlay`); back on the rail nothing happens, anywhere
-                // else (also outside the window) gives the view its own window.
+                // (`dock_edge_zones`, `zone_overlay`); back on the toolbar nothing happens,
+                // anywhere else (also outside the window) gives the view its own window. From the
+                // floating toolbar the drop is decided where it is let go (`rail_window::let_go`).
                 .on_drag(RailDrag(v), {
-                    let me = cx.entity();
+                    let me = me.clone();
                     move |d: &RailDrag, _at, _w, cx| {
                         me.update(cx, |r, cx| {
                             r.rail_drag = Some(d.0);
@@ -3126,17 +3449,54 @@ impl Root {
                         cx.stop_propagation();
                     }),
                 );
+            let icon = icons::icon_sized(segs, color, m::ICON);
+            item = match (vertical, labels) {
+                (true, false) => item.w_full().h(px(m::CELL)).justify_center().child(icon),
+                (false, false) => item.h_full().w(px(m::CELL)).justify_center().child(icon),
+                (true, true) => item
+                    .w_full()
+                    .h(px(m::LABELED_CELL_H))
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .child(icon)
+                    .child(
+                        div()
+                            .max_w(px(thick - 6.0))
+                            .truncate()
+                            .text_size(px(m::UNDER_TEXT))
+                            .text_color(color)
+                            .child(v.label()),
+                    ),
+                (false, true) => item
+                    .h_full()
+                    .pl(px(8.0))
+                    .pr(px(10.0))
+                    .gap(px(6.0))
+                    .child(icon)
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(m::SIDE_TEXT))
+                            .text_color(color)
+                            .child(v.label()),
+                    ),
+            };
             if shown {
-                item = item.bg(hsla(p.selected)).child(
-                    div()
-                        .debug_selector(move || format!("rail-mark-{}", v.key()))
-                        .absolute()
-                        .left_0()
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(3.0))
-                        .bg(hsla(p.accent)),
-                );
+                let mark = div()
+                    .debug_selector(move || format!("rail-mark-{}", v.key()))
+                    .absolute()
+                    .bg(hsla(p.accent));
+                // On the toolbar's outer side (the window's edge), along the button.
+                let mark = match edge {
+                    Some(Edge::Left) => mark.left_0().top(px(5.0)).bottom(px(5.0)).w(px(3.0)),
+                    Some(Edge::Right) => mark.right_0().top(px(5.0)).bottom(px(5.0)).w(px(3.0)),
+                    Some(Edge::Top) => mark.top_0().left(px(5.0)).right(px(5.0)).h(px(3.0)),
+                    Some(Edge::Bottom) | None => {
+                        mark.bottom_0().left(px(5.0)).right(px(5.0)).h(px(3.0))
+                    }
+                };
+                item = item.bg(hsla(p.selected)).child(mark);
             }
             if v == View::Files && attention {
                 item = item.child(
@@ -3174,7 +3534,60 @@ impl Root {
             }
             col = col.child(item);
         }
-        col.into_any_element()
+        // The grip: a few dots after the last icon (the icons keep their places). The empty rest
+        // of the toolbar is part of it.
+        let grip_drag = |id: &'static str| {
+            let me = me.clone();
+            div().id(id).debug_selector(move || id.to_string()).on_drag(
+                crate::rail_window::RailGrip,
+                move |_d, _at, _w, cx| {
+                    me.update(cx, |r, cx| {
+                        r.rail_grip = true;
+                        cx.notify();
+                    });
+                    crate::ui::toolbar::make_drag_ghost("Toolbar".to_string(), p, cx)
+                },
+            )
+        };
+        let dot = || {
+            div()
+                .w(px(3.0))
+                .h(px(3.0))
+                .rounded(px(1.5))
+                .bg(hsla(p.text_dim))
+        };
+        let dots = div()
+            .flex()
+            .gap(px(3.0))
+            .when(vertical, |d| d.flex_row())
+            .when(!vertical, |d| d.flex_col())
+            .child(dot())
+            .child(dot())
+            .child(dot());
+        let grip = grip_drag("rail-grip")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(gpui::CursorStyle::OpenHand)
+            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                "Toolbar: drag to move it. Near an edge of the window it attaches there, anywhere else it floats in a window of its own. Right-click: where to put it."
+                    .to_string(),
+                p,
+            ))
+            .child(dots);
+        let grip = if vertical {
+            grip.w_full().h(px(m::GRIP))
+        } else {
+            grip.h_full().w(px(m::GRIP))
+        };
+        let rest = grip_drag("rail-rest").flex_1();
+        let rest = if vertical {
+            rest.w_full().min_h(px(0.0))
+        } else {
+            rest.h_full().min_w(px(0.0))
+        };
+        col.child(grip).child(rest).into_any_element()
     }
 
     /// One half of the panel that is not the Files view.
@@ -3246,12 +3659,14 @@ impl Root {
         let (stack_cell, plan_cell) = (self.stack_cell(side).clone(), self.plan_cell(side).clone());
         let (w, h) = match stack_cell.get() {
             Some((_, _, w, h)) => (w, h),
-            None => (
-                self.side_drawn_width(side),
+            None => (self.side_drawn_width(side), {
+                let ins = self.rail_insets();
                 f32::from(window.viewport_size().height)
                     - crate::ui::tabs::TAB_BAR_HEIGHT
-                    - self.toolbar_height(),
-            ),
+                    - self.toolbar_height()
+                    - ins.top
+                    - ins.bottom
+            }),
         };
         // What the remote side draws besides its usual parts (the row of open browsers, the
         // transfer strip, a banner of its connection): its height less its list's and the usual
@@ -3306,10 +3721,11 @@ impl Root {
             }
             _ => h / 2.0,
         };
-        let zones = dragging.then(|| {
-            let share = if h > 1.0 { first_h / h } else { 0.5 };
-            self.zone_overlay(left_panel::side_zones(Some(mode), share), cx)
-        });
+        let share = if h > 1.0 { first_h / h } else { 0.5 };
+        // Kept for an icon let go here from the floating toolbar (`zone_at`).
+        self.zone_share[usize::from(side == Side::Right)].set(share);
+        let zones =
+            dragging.then(|| self.zone_overlay(left_panel::side_zones(Some(mode), share), cx));
 
         let mut body = div()
             .relative()
@@ -3533,7 +3949,9 @@ impl Root {
         if self.rail_drag.is_none() || !cx.has_active_drag() {
             return Vec::new();
         }
-        const STRIP: f32 = 56.0;
+        const STRIP: f32 = left_panel::EDGE_STRIP;
+        // Inside the toolbar when it is attached on that side (the strips are in the same row).
+        let ins = self.rail_insets();
         Side::BOTH
             .into_iter()
             .map(|side| {
@@ -3549,8 +3967,8 @@ impl Root {
                     .w(px(STRIP))
                     .occlude();
                 match side {
-                    Side::Left => band.left(px(left_panel::metrics::RAIL_W)),
-                    Side::Right => band.right_0(),
+                    Side::Left => band.left(px(ins.left)),
+                    Side::Right => band.right(px(ins.right)),
                 }
                 .into_any_element()
             })
