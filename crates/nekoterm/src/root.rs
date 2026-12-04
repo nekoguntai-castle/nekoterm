@@ -1028,6 +1028,15 @@ pub struct Root {
     view_last: crate::left_panel::LastSides,
     /// The view whose rail icon is being dragged (drop zones are drawn while it is).
     rail_drag: Option<crate::left_panel::View>,
+    /// This window's copy of where the toolbar is (set only from the app-wide place,
+    /// `rail_window::place`, by `rail_moved`).
+    rail: crate::rail_place::Place,
+    /// The toolbar's grip is being dragged from this window's toolbar (or from the floating one,
+    /// which this root draws).
+    rail_grip: bool,
+    /// Each side's first view's share of its height as last drawn (left, right): where a rail icon
+    /// let go over it from the floating toolbar lands (`zone_at`).
+    zone_share: [Cell<f32>; 2],
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1654,6 +1663,9 @@ impl Root {
             panel_saved: Default::default(),
             view_last: Default::default(),
             rail_drag: None,
+            rail: Default::default(),
+            rail_grip: false,
+            zone_share: [Cell::new(0.5), Cell::new(0.5)],
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -3135,6 +3147,10 @@ impl Root {
             self.sidebar_width = w;
         }
         self.load_panel(&settings, read_gen, window, cx);
+        // Names on the toolbar turned on or off: an attached toolbar's size changed.
+        if crate::rail_window::labels_in(&old) != crate::rail_window::labels_in(&settings) {
+            self.resize_all(window, cx);
+        }
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
             self.sidebar_pref = v;
             self.apply_sidebar_shown(window, cx);
@@ -3446,8 +3462,11 @@ impl Root {
     /// The widths the two sides are drawn at (0 for a side that is not drawn): the remembered
     /// ones, shrunk together when they would not leave the terminal its least width.
     pub(crate) fn drawn_side_widths(&self, window: &Window) -> (f32, f32) {
+        // The attached toolbar on the left or the right is not part of the room.
+        let ins = self.rail_insets();
         let room = f32::from(window.viewport_size().width)
-            - crate::left_panel::metrics::RAIL_W
+            - ins.left
+            - ins.right
             - self.active_right_drawer_width(window);
         let open = |side: crate::left_panel::Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(side).is_some()).then_some(w)
@@ -3460,17 +3479,26 @@ impl Root {
     }
 
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let r = self.tile_rect(window);
+        gpui::size(px(r.w), px(r.h))
+    }
+
+    /// The tiled area from the window's size: the toolbar where it is attached, each side (and
+    /// its grip) only while it is drawn, the drawer, the bars (`rail_place::tile_rect`).
+    fn tile_rect(&self, window: &Window) -> Rect {
         let vp = window.viewport_size();
-        // The icon rail is always there; each side (and its grip) only while it is drawn.
         let (l, r) = self.drawn_side_widths(window);
-        let grip = |w: f32| if w > 0.0 { w + 5.0 } else { 0.0 };
-        let side = crate::left_panel::metrics::RAIL_W + grip(l) + grip(r);
-        let right = self.active_right_drawer_width(window);
-        gpui::size(
-            (vp.width - px(side + right)).max(px(1.0)),
-            (vp.height - px(TAB_BAR_HEIGHT + self.toolbar_height() + self.status_bar_height()))
-                .max(px(1.0)),
-        )
+        let t = crate::rail_place::tile_rect(
+            (f32::from(vp.width), f32::from(vp.height)),
+            TAB_BAR_HEIGHT + self.toolbar_height(),
+            self.status_bar_height(),
+            self.rail_insets(),
+            l,
+            r,
+            self.active_right_drawer_width(window),
+            tiles::DIVIDER,
+        );
+        Rect::new(t.x, t.y, t.w, t.h)
     }
 
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -3572,15 +3600,7 @@ impl Root {
         if let Some(r) = self.measured.get() {
             return r;
         }
-        let c = self.content_size(window);
-        let (l, _) = self.drawn_side_widths(window);
-        let x = crate::left_panel::metrics::RAIL_W + if l > 0.0 { l + tiles::DIVIDER } else { 0.0 };
-        Rect::new(
-            x,
-            TAB_BAR_HEIGHT + self.toolbar_height(),
-            f32::from(c.width),
-            f32::from(c.height),
-        )
+        self.tile_rect(window)
     }
 
     /// The same area with its own corner as the origin (what the panes are laid out in).
@@ -10773,11 +10793,16 @@ impl Root {
         let open = |s: Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(s).is_some()).then_some(w)
         };
-        let end = f32::from(window.viewport_size().width) - self.active_right_drawer_width(window);
+        // Between the toolbar when attached left and the drawer (and the toolbar when attached
+        // right).
+        let ins = self.rail_insets();
+        let end = f32::from(window.viewport_size().width)
+            - self.active_right_drawer_width(window)
+            - ins.right;
         let (l, r) = crate::left_panel::drag_side(
             side,
             x,
-            crate::left_panel::metrics::RAIL_W,
+            ins.left,
             end,
             open(Side::Left, self.sidebar_width),
             open(Side::Right, self.right_width),
@@ -10804,11 +10829,13 @@ impl Root {
     ) {
         use crate::left_panel::Side;
         let (l, r) = self.drawn_side_widths(window);
+        let ins = self.rail_insets();
         let x = match side {
-            Side::Left => crate::left_panel::metrics::RAIL_W + l + dx,
+            Side::Left => ins.left + l + dx,
             Side::Right => {
                 f32::from(window.viewport_size().width)
                     - self.active_right_drawer_width(window)
+                    - ins.right
                     - (r - dx)
             }
         };
@@ -14000,10 +14027,25 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .w_full();
-                row = row.child(self.rail(cx));
+                // The toolbar where it is attached: at the window's left or right edge in this row,
+                // or above or below it (taking height from the terminal area). Floating: in its
+                // own window (`rail_window`).
+                use crate::rail_place::Edge;
+                let rail = self.rail(cx);
+                let (mut rail_left, mut rail_right, mut rail_top, mut rail_bottom) =
+                    (None, None, None, None);
+                match self.rail.edge() {
+                    Some(Edge::Left) => rail_left = rail,
+                    Some(Edge::Right) => rail_right = rail,
+                    Some(Edge::Top) => rail_top = rail,
+                    Some(Edge::Bottom) => rail_bottom = rail,
+                    None => {}
+                }
+                row = row.children(rail_left);
                 // The drag cancelled (Esc): the zones go.
-                if self.rail_drag.is_some() && !cx.has_active_drag() {
+                if (self.rail_drag.is_some() || self.rail_grip) && !cx.has_active_drag() {
                     self.rail_drag = None;
+                    self.rail_grip = false;
                 }
                 let (left_w, right_w) = self.drawn_side_widths(window);
                 if left_w > 0.0 {
@@ -14102,59 +14144,83 @@ impl Render for Root {
                         );
                 }
                 let edges = self.dock_edge_zones(cx);
-                row.when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
-                    let drawer_w = self.active_right_drawer_width(window);
-                    let mut drawer = div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
-                    if self.widgets_panel_visible {
-                        let h_cls = if self.ai_panel_visible {
-                            drawer.child(
+                let row = row
+                    .when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
+                        let drawer_w = self.active_right_drawer_width(window);
+                        let mut drawer =
+                            div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
+                        if self.widgets_panel_visible {
+                            let h_cls = if self.ai_panel_visible {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .border_b_1()
+                                        .border_color(hsla(p.border))
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            } else {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            };
+                            drawer = h_cls;
+                        }
+                        if self.ai_panel_visible {
+                            drawer = drawer.child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
-                                    .border_b_1()
-                                    .border_color(hsla(p.border))
                                     .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
+                                        this.pointer_in(Region::AiPanel, window, cx)
                                     }))
                                     .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
+                                        this.drop_in(Region::AiPanel, window, cx)
                                     }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        } else {
-                            drawer.child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        };
-                        drawer = h_cls;
-                    }
-                    if self.ai_panel_visible {
-                        drawer = drawer.child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                    this.pointer_in(Region::AiPanel, window, cx)
-                                }))
-                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                    this.drop_in(Region::AiPanel, window, cx)
-                                }))
-                                .child(self.ai_panel.clone()),
-                        );
-                    }
-                    d.child(drawer)
-                })
-                .children(edges)
-                .into_any_element()
+                                    .child(self.ai_panel.clone()),
+                            );
+                        }
+                        d.child(drawer)
+                    })
+                    .children(rail_right)
+                    .children(edges);
+                if rail_top.is_some() || rail_bottom.is_some() {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .children(rail_top)
+                        .child(row)
+                        .children(rail_bottom)
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
             }
         };
 
@@ -14196,9 +14262,11 @@ impl Render for Root {
                         touch_scroll.update(cx, |r, cx| r.touch(cx));
                     }
                 });
-                // A rail icon released outside the window (the system still sends the release
-                // here while the button is held): the view in its own window. Inside the window
-                // the drop targets decide (`RailDrag`).
+                // A rail icon or the toolbar's grip released outside the window (the system
+                // still sends the release here while the button is held): decided where it was
+                // let go (`rail_window::let_go`: over another terminal window as there, elsewhere
+                // the view in its own window, or the toolbar floating there). Inside the window
+                // the drop targets decide (`RailDrag`, `RailGrip`).
                 let rail_out = touch_capture.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
                     if phase != gpui::DispatchPhase::Capture || !cx.has_active_drag() {
@@ -14208,9 +14276,16 @@ impl Render for Root {
                     let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                     let outside =
                         x < 0.0 || y < 0.0 || x >= f32::from(vp.width) || y >= f32::from(vp.height);
-                    if outside {
-                        rail_out.update(cx, |r, cx| r.rail_drop_outside(window, cx));
+                    if !outside {
+                        return;
                     }
+                    let Some(what) = rail_out.read(cx).dragging() else {
+                        return;
+                    };
+                    let b = window.bounds();
+                    let at = (f32::from(b.origin.x) + x, f32::from(b.origin.y) + y);
+                    let from = window.window_handle().window_id();
+                    cx.defer(move |cx| crate::rail_window::let_go(what, at, from, cx));
                 });
             },
         )
@@ -14230,6 +14305,14 @@ impl Render for Root {
             .on_drop(cx.listener(|this, d: &left::RailDrag, window, cx| {
                 this.rail_drop(d.0, crate::left_panel::Zone::OwnWindow, window, cx)
             }))
+            // The toolbar's grip let go anywhere in the window: attached to the edge it is near,
+            // else floating there (`rail_place::snap`).
+            .on_drop(
+                cx.listener(|this, _d: &crate::rail_window::RailGrip, window, cx| {
+                    let m = window.mouse_position();
+                    this.grip_let_go_at((f32::from(m.x), f32::from(m.y)), window, cx)
+                }),
+            )
             // With a window backdrop the material shows through where the terminal fill is translucent.
             .bg(if !self.window.see_through() {
                 hsla(p.bg)
@@ -14363,6 +14446,10 @@ impl Render for Root {
             );
         }
         root = root.child(workspace_area);
+        // While the toolbar's grip is dragged here: the edge it would attach to.
+        if let Some(band) = self.grip_preview(window, cx) {
+            root = root.child(band);
+        }
         if let Some(m) = &self.active_menu {
             root = root.child(m.element());
         }
@@ -17535,6 +17622,110 @@ mod gpui_tests {
         assert!(qc_save.contains(&point(px(887.0), px(52.0))));
         assert!(qc_save.contains(&point(px(925.0), px(51.0))));
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+
+    #[gpui::test]
+    fn the_toolbar_keeps_its_first_place_and_moves_to_any_edge(cx: &mut TestAppContext) {
+        use crate::left_panel::{View, Zone};
+        use crate::rail_place::{Edge, Place};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        refresh(cx);
+        // Its first place: the 38 px rail at the left edge, icon for icon where the end-to-end
+        // scripts click it; the grip comes after the last icon.
+        let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
+        assert_eq!((rail.origin.x, rail.size.width), (px(0.0), px(38.0)));
+        let bm = cx.debug_bounds("rail-bookmarks").expect("bookmarks icon");
+        // Full width inside the rail's 1 px right border, as on main.
+        assert_eq!((bm.size.width, bm.size.height), (px(37.0), px(38.0)));
+        assert_eq!(bm.origin.y, rail.origin.y + px(4.0));
+        let qc = cx
+            .debug_bounds("rail-quick_commands")
+            .expect("quick commands icon");
+        assert_eq!(qc.origin.y, bm.origin.y + px(5.0 * 40.0));
+        let grip = cx.debug_bounds("rail-grip").expect("grip");
+        assert!(grip.origin.y >= qc.origin.y + qc.size.height);
+        // An icon let go over the drop zones from the floating toolbar lands where they are
+        // drawn: the left strip, the docked list, the terminal; on the toolbar nothing.
+        cx.update(|window, app| {
+            let r = root.read(app);
+            assert_eq!(
+                r.zone_at((60.0, 300.0), window),
+                Some(Zone::Edge(crate::left_panel::Side::Left))
+            );
+            assert_eq!(r.zone_at((10.0, 300.0), window), None);
+            assert_eq!(r.zone_at((700.0, 300.0), window), Some(Zone::OwnWindow));
+            // Over the docked list (when the left side is drawn at this size): one of its halves.
+            if r.drawn_side_widths(window).0 > 200.0 {
+                assert!(matches!(
+                    r.zone_at((200.0, 300.0), window),
+                    Some(Zone::Above(View::Bookmarks) | Zone::Below(View::Bookmarks))
+                ));
+            }
+        });
+        let tile =
+            |cx: &mut VisualTestContext| cx.update(|window, app| root.read(app).tile_rect(window));
+        let left_tile = tile(cx);
+        let put = |p: Place, cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                crate::rail_window::on_settings(p, None, app);
+                root.update(app, |r, cx| r.rail_moved(p, window, cx));
+            });
+            refresh(cx);
+        };
+        // Top: horizontal, across the window, height taken from the terminal.
+        put(Place::Attached(Edge::Top), cx);
+        let rail = cx.debug_bounds("left-rail").expect("toolbar on top");
+        assert_eq!((rail.origin.x, rail.size.height), (px(0.0), px(38.0)));
+        let (bm, srv) = (
+            cx.debug_bounds("rail-bookmarks").expect("bookmarks"),
+            cx.debug_bounds("rail-files").expect("server"),
+        );
+        assert_eq!(srv.origin.y, bm.origin.y);
+        assert!(srv.origin.x > bm.origin.x);
+        let top_tile = tile(cx);
+        assert_eq!(top_tile.y, left_tile.y + 38.0);
+        assert_eq!(top_tile.x, left_tile.x - 38.0);
+        // Right: vertical, at the window's right edge; the left side starts at the left edge.
+        put(Place::Attached(Edge::Right), cx);
+        let rail = cx.debug_bounds("left-rail").expect("toolbar on the right");
+        assert_eq!(rail.origin.x + rail.size.width, px(1000.0));
+        assert_eq!(tile(cx).x, left_tile.x - 38.0);
+        // Floating: not drawn in the terminal window, which gets the whole body.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| r.rail_moved(Place::Floating, window, cx))
+        });
+        refresh(cx);
+        // (gpui keeps an element's debug bounds after it stops being drawn, so this is checked
+        // by the layout: no inset, the terminal starts where the left toolbar's width was.)
+        cx.update(|_, app| {
+            let ins = root.read(app).rail_insets();
+            assert_eq!(
+                (ins.left, ins.right, ins.top, ins.bottom),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+        });
+        let float_tile = tile(cx);
+        assert_eq!(
+            (float_tile.x, float_tile.y),
+            (left_tile.x - 38.0, left_tile.y)
+        );
+        // The grip let go near the bottom edge attaches the toolbar there, app-wide.
+        put(Place::default(), cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| r.grip_let_go_at((500.0, 630.0), window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(
+                crate::rail_window::place(app),
+                Place::Attached(Edge::Bottom)
+            );
+        });
     }
 }
 
