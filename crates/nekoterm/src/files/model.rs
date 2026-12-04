@@ -1405,14 +1405,23 @@ mod tests {
             l.finish(g, 0);
             l
         };
+        // Best of several runs: a single run on a loaded CI runner can take
+        // 100 times the small one for reasons that have nothing to do with
+        // the algorithm (a cold cache, a descheduled thread).
         let time = |n: usize| {
             let l = make(n);
-            let mut s = Selection::default();
-            s.select_all(&l);
-            let t = Instant::now();
-            s.prune(&l);
-            assert_eq!(s.count(), n);
-            t.elapsed()
+            (0..5)
+                .map(|_| {
+                    let mut s = Selection::default();
+                    s.select_all(&l);
+                    let t = Instant::now();
+                    s.prune(&l);
+                    let took = t.elapsed();
+                    assert_eq!(s.count(), n);
+                    took
+                })
+                .min()
+                .unwrap_or_default()
         };
         let small = time(10_000);
         let big = time(100_000);
