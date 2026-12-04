@@ -1413,9 +1413,28 @@ impl Drop for SharedSshLease {
                     None
                 }
             }
-            LeaseInner::Unpooled { counter, .. } => {
+            LeaseInner::Unpooled { conn, counter } => {
                 let prev = counter.leases.fetch_sub(1, Ordering::AcqRel);
                 let _ = counter.leases_tx.send(prev.saturating_sub(1));
+                if prev == 1 && conn.carries_forwarding() && !conn.is_closed() {
+                    // The last holder of a connection that carries a forwarding grant is gone
+                    // (the tab's shell ended). The tab can no longer reach the connection to stop
+                    // forwarding, and anything else still holding an `Arc` must not keep the grant
+                    // alive: stop forwarding (open X11 channels close, later ones are refused),
+                    // give the closes a moment to go out, then disconnect.
+                    conn.x11_halt();
+                    conn.stop_agent_forward();
+                    let conn = conn.clone();
+                    spawn_detached(async move {
+                        for _ in 0..50 {
+                            if conn.x11_status().is_none_or(|s| s.open_windows == 0) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        conn.disconnect().await;
+                    });
+                }
                 None
             }
         };
@@ -3345,9 +3364,15 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         let end = read_until(&mut rx, "never").await.unwrap_err();
         assert_eq!(end, Some(ShellEnd::Exited(7)));
         // The server accepted forwarding for this shell, so X11 really was armed.
-        assert_eq!(
-            conn.x11_status().unwrap().state,
-            crate::ssh::X11State::Ended
+        assert!(
+            matches!(
+                conn.x11_status().unwrap().state,
+                crate::ssh::X11State::Ended
+                    | crate::ssh::X11State::Halted
+                    | crate::ssh::X11State::Stopped
+            ),
+            "{:?}",
+            conn.x11_status()
         );
         // The ended shell (still held by the "tab") must not keep the transport alive.
         let mut left = obs.lease_count();
@@ -3365,6 +3390,48 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         drop(sh);
     }
 
+    /// The tab can reach its connection only through the lease its shell owns, so when that lease
+    /// was the last one on a connection that carries forwarding, releasing it must stop the
+    /// forwarding (open X connections close, later ones are refused) and disconnect. Something
+    /// else holding an `Arc` to the connection (here the test) must not keep it forwarding.
+    #[tokio::test]
+    async fn the_last_lease_of_a_forwarding_connection_halts_it_and_disconnects() {
+        let srv = spawn_mini_server(true, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut opts = server_opts(&srv, dir.path());
+        opts.forward_x11 = true;
+        opts.forward_x11_trusted = true;
+        opts.x11_display = Some("127.0.0.1:0".into());
+
+        let acq = acquire_with(&pool, &srv, &opts).await;
+        assert!(!acq.lease.is_pooled());
+        let conn = acq.lease.conn().clone();
+        let (sh, mut rx) = acq
+            .lease
+            .into_open_shell(&ShellOptions::default())
+            .await
+            .unwrap();
+        let end = read_until(&mut rx, "never").await.unwrap_err();
+        assert_eq!(end, Some(ShellEnd::Exited(7)));
+        let mut closed = false;
+        for _ in 0..100 {
+            if conn.is_closed() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "the connection outlived its last lease");
+        assert!(
+            matches!(
+                conn.x11_status().unwrap().state,
+                crate::ssh::X11State::Halted | crate::ssh::X11State::Stopped
+            ),
+            "forwarding was not stopped when its last lease went"
+        );
+        drop(sh);
+    }
     fn phase_of(pool: &SshConnectionPool, lease: &SharedSshLease) -> Option<EntryPhase> {
         let LeaseInner::Pooled { entry, .. } = &lease.inner else {
             return None;
