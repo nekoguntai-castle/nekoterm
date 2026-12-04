@@ -255,6 +255,41 @@ impl RememberOutcome {
     }
 }
 
+/// Whether a passphrase is stored in the secret store after an apply, given what was before.
+pub(crate) fn next_remembered_before(prev: bool, outcome: RememberOutcome) -> bool {
+    match outcome {
+        RememberOutcome::Saved => true,
+        RememberOutcome::Forgotten => false,
+        _ => prev,
+    }
+}
+
+/// What the manual-sync completion handler does once the background apply has returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct CompletionEffects {
+    /// Tell the hub the write was ours (remote stamp, revision) so auto-sync does not see it as external.
+    pub notify_hub: bool,
+    /// Reload bookmarks, layouts and themes (sidebar).
+    pub refresh: bool,
+    /// Show the "synced" toast.
+    pub toast: bool,
+    /// Move the dialog to Done/Failed and update its remember state; needs the dialog to still be
+    /// the one that started the apply (the vault lock resets it).
+    pub update_dialog: bool,
+}
+
+/// `applied` is true when `apply_sync` returned Ok, `dialog_current` is false when the dialog's
+/// generation moved on while the apply ran (the vault was locked). What was written stays written,
+/// so the bookkeeping for it does not depend on the dialog; only the dialog update does.
+pub(crate) fn completion_effects(applied: bool, dialog_current: bool) -> CompletionEffects {
+    CompletionEffects {
+        notify_hub: applied,
+        refresh: applied,
+        toast: applied,
+        update_dialog: dialog_current,
+    }
+}
+
 /// Saves or removes the remembered sync passphrase according to the checkbox and says what happened.
 /// `store` is `None` when the secret store could not be opened, `key` is `None` when the profile id
 /// could not be read, `token_current` is false when the vault was locked since the apply began (the
@@ -969,48 +1004,75 @@ impl SyncDialog {
                 })
                 .await;
             let _ = cx.update(crate::window_hub::on_manual_sync_finished);
-            let _ = this.update(cx, |this, cx| {
-                if this.op_gen != op_gen {
-                    return;
-                }
-                match res {
-                    Ok((outcome, stamp, remembered)) => {
-                        this.clear_passphrases(cx);
+            let applied = res.is_ok();
+            // The dialog only owns its own stage. Everything about the written data goes through
+            // app-level state below, so it runs even when the dialog was reset or closed meanwhile.
+            let dialog_current = this
+                .update(cx, |this, cx| {
+                    let current = this.op_gen == op_gen;
+                    match &res {
+                        Ok((outcome, _, remembered)) => {
+                            // Describes the secret store, not the dialog: always follows the outcome.
+                            this.remembered_before =
+                                next_remembered_before(this.remembered_before, *remembered);
+                            if current {
+                                this.clear_passphrases(cx);
+                                this.stage = SyncStage::Done(outcome.clone(), *remembered);
+                            }
+                        }
+                        Err(e) if current => {
+                            let (msg, locked, remote_changed) = describe_sync_error(e);
+                            if !remote_changed {
+                                this.clear_passphrases(cx);
+                            }
+                            this.stage = SyncStage::Failed {
+                                message: msg.clone(),
+                                locked,
+                                remote_changed,
+                            };
+                            this.error = Some((msg, locked));
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                    current
+                })
+                .unwrap_or(false);
+            let fx = completion_effects(applied, dialog_current);
+            if let Ok((outcome, stamp, remembered)) = res {
+                let _ = cx.update(|cx| {
+                    // The hub's helpers need the app runtime; without it (a dialog hosted
+                    // outside the app, as in the gpui tests) there is nothing to record or
+                    // refresh.
+                    if !cx.has_global::<crate::window_hub::AppRuntime>() {
+                        return;
+                    }
+                    if fx.notify_hub {
                         crate::window_hub::on_manual_sync_completed(
                             &applied_path,
                             outcome.revision,
                             stamp,
                             cx,
                         );
-                        cx.emit(AppRequest::BookmarksChanged);
-                        cx.emit(AppRequest::LayoutsChanged);
-                        cx.emit(AppRequest::ThemesChanged);
-                        cx.emit(AppRequest::Toast(
-                            ToastLevel::Success,
-                            sync_toast_text(&outcome),
-                        ));
-                        match remembered {
-                            RememberOutcome::Saved => this.remembered_before = true,
-                            RememberOutcome::Forgotten => this.remembered_before = false,
-                            _ => {}
-                        }
-                        this.stage = SyncStage::Done(outcome, remembered);
                     }
-                    Err(e) => {
-                        let (msg, locked, remote_changed) = describe_sync_error(&e);
-                        if !remote_changed {
-                            this.clear_passphrases(cx);
-                        }
-                        this.stage = SyncStage::Failed {
-                            message: msg.clone(),
-                            locked,
-                            remote_changed,
-                        };
-                        this.error = Some((msg, locked));
+                    if fx.refresh {
+                        crate::window_hub::broadcast_bookmarks_changed(cx);
+                        crate::window_hub::broadcast_layouts_changed(None, cx);
+                        crate::window_hub::reload_all(true, None, cx);
                     }
-                }
-                cx.notify();
-            });
+                    if fx.toast {
+                        let mut text = sync_toast_text(&outcome);
+                        // The Done step shows the passphrase note; without it, say it here.
+                        if !fx.update_dialog
+                            && let Some(note) = remembered.notice()
+                        {
+                            text.push(' ');
+                            text.push_str(&note);
+                        }
+                        crate::window_hub::toast_active(ToastLevel::Success, text, cx);
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -1835,6 +1897,47 @@ mod tests {
         );
         // Existing files don't use confirm field.
         assert!(validate_passphrase_inputs("/tmp/a.nekosync", false, "pw", "").is_ok());
+    }
+
+    #[test]
+    fn a_lock_during_the_apply_still_runs_the_bookkeeping_for_what_was_written() {
+        let e = completion_effects(true, false);
+        assert!(e.notify_hub, "hub must record our own write: {e:?}");
+        assert!(e.refresh, "sidebar must reload: {e:?}");
+        assert!(e.toast, "the sync must be announced: {e:?}");
+        assert!(
+            !e.update_dialog,
+            "the reset dialog must stay as it is: {e:?}"
+        );
+    }
+
+    #[test]
+    fn a_normal_completion_runs_everything_and_a_failure_only_updates_the_dialog() {
+        let ok = completion_effects(true, true);
+        assert!(ok.notify_hub && ok.refresh && ok.toast && ok.update_dialog);
+        let failed = completion_effects(false, true);
+        assert_eq!(
+            failed,
+            CompletionEffects {
+                update_dialog: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            completion_effects(false, false),
+            CompletionEffects::default()
+        );
+    }
+
+    #[test]
+    fn remembered_state_follows_the_outcome_even_for_a_reset_dialog() {
+        assert!(next_remembered_before(false, RememberOutcome::Saved));
+        assert!(!next_remembered_before(true, RememberOutcome::Forgotten));
+        assert!(next_remembered_before(true, RememberOutcome::Unchanged));
+        assert!(!next_remembered_before(
+            false,
+            RememberOutcome::NotSaved(RememberWhy::LockedDuringSync)
+        ));
     }
 
     #[test]
