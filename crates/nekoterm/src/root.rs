@@ -14144,59 +14144,69 @@ impl Render for Root {
                         );
                 }
                 let edges = self.dock_edge_zones(cx);
-                let row = row.when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
-                    let drawer_w = self.active_right_drawer_width(window);
-                    let mut drawer = div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
-                    if self.widgets_panel_visible {
-                        let h_cls = if self.ai_panel_visible {
-                            drawer.child(
+                let row = row
+                    .when(self.ai_panel_visible || self.widgets_panel_visible, |d| {
+                        let drawer_w = self.active_right_drawer_width(window);
+                        let mut drawer =
+                            div().w(px(drawer_w)).flex_none().h_full().flex().flex_col();
+                        if self.widgets_panel_visible {
+                            let h_cls = if self.ai_panel_visible {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .border_b_1()
+                                        .border_color(hsla(p.border))
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            } else {
+                                drawer.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .capture_any_mouse_down(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.pointer_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .capture_any_mouse_up(cx.listener(
+                                            |this, _e, window, cx| {
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
+                                            },
+                                        ))
+                                        .child(self.widgets_panel.clone()),
+                                )
+                            };
+                            drawer = h_cls;
+                        }
+                        if self.ai_panel_visible {
+                            drawer = drawer.child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
-                                    .border_b_1()
-                                    .border_color(hsla(p.border))
                                     .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
+                                        this.pointer_in(Region::AiPanel, window, cx)
                                     }))
                                     .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
+                                        this.drop_in(Region::AiPanel, window, cx)
                                     }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        } else {
-                            drawer.child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                        this.pointer_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        this.drop_in(Region::WidgetsPanel, window, cx)
-                                    }))
-                                    .child(self.widgets_panel.clone()),
-                            )
-                        };
-                        drawer = h_cls;
-                    }
-                    if self.ai_panel_visible {
-                        drawer = drawer.child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
-                                    this.pointer_in(Region::AiPanel, window, cx)
-                                }))
-                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                    this.drop_in(Region::AiPanel, window, cx)
-                                }))
-                                .child(self.ai_panel.clone()),
-                        );
-                    }
-                    d.child(drawer)
-                })
-                .children(rail_right)
-                .children(edges);
+                                    .child(self.ai_panel.clone()),
+                            );
+                        }
+                        d.child(drawer)
+                    })
+                    .children(rail_right)
+                    .children(edges);
                 if rail_top.is_some() || rail_bottom.is_some() {
                     div()
                         .flex()
