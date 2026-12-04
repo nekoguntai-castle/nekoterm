@@ -341,7 +341,7 @@ pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
     if let Some(next) = cur.on_read(stored, read_gen) {
         set_floats_state(next, cx);
         if next.floats != cur.floats {
-            cx.defer(apply);
+            later(apply, cx);
         }
         pump(cx);
     }
@@ -354,7 +354,7 @@ pub fn on_settings(stored: Floats, read_gen: Option<u64>, cx: &mut App) {
 pub fn change(before: Floats, after: Floats, cx: &mut App) {
     let next = floats_state(cx).change(before, after);
     set_floats_state(next, cx);
-    cx.defer(apply);
+    later(apply, cx);
     pump(cx);
 }
 
@@ -438,6 +438,10 @@ struct Entry {
 #[derive(Default)]
 struct ViewWindows {
     open: Vec<Entry>,
+    /// The view window that is the active OS window, as its own activation events said
+    /// ([`note_activation`]). Never asked of the platform (`App::active_window`): that re-enters
+    /// the X11 client, which is borrowed while gpui runs a window's close handler.
+    active: Option<WindowId>,
 }
 
 impl Global for ViewWindows {}
@@ -719,13 +723,36 @@ pub fn focus_in(v: View, target: FocusHandle, cx: &mut App) -> bool {
     .is_ok()
 }
 
-/// Is a view window the active OS window (a dialog asked for now came from it)?
+/// Is a view window the active OS window (a dialog asked for now came from it)? From the view
+/// windows' own activation events, so it is safe inside any platform callback.
 pub fn view_window_active(cx: &App) -> bool {
-    let Some(active) = cx.active_window().map(|w| w.window_id()) else {
-        return false;
-    };
-    cx.try_global::<ViewWindows>()
-        .is_some_and(|w| w.open.iter().any(|e| e.handle.window_id() == active))
+    cx.try_global::<ViewWindows>().is_some_and(|w| {
+        w.active
+            .is_some_and(|id| w.open.iter().any(|e| e.handle.window_id() == id))
+    })
+}
+
+/// The active view window after window `id` became active (`active`) or stopped being so: a
+/// window that stops being active clears the record only if it is the one recorded (the next
+/// window's activation may come first).
+pub fn note_activation<T: Copy + PartialEq>(cur: Option<T>, id: T, active: bool) -> Option<T> {
+    if active {
+        Some(id)
+    } else if cur == Some(id) {
+        None
+    } else {
+        cur
+    }
+}
+
+/// Run `f` on a later turn of the main loop: never inside the update or platform callback that
+/// asked for it (gpui's `defer` can still run inside a window's close handler, where opening a
+/// window or asking for the screens re-enters the platform client).
+fn later(f: fn(&mut App), cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let _ = cx.update(f);
+    })
+    .detach();
 }
 
 /// Where the window that draws `v` is, its drawing area in screen coordinates (gpui's
@@ -855,8 +882,17 @@ pub struct ViewWindow {
 
 impl ViewWindow {
     fn new(view: View, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subs =
-            vec![cx.observe_window_bounds(window, |this, window, cx| this.moved(window, cx))];
+        let subs = vec![
+            cx.observe_window_bounds(window, |this, window, cx| this.moved(window, cx)),
+            cx.observe_window_activation(window, |_, window, cx| {
+                let (id, on) = (
+                    window.window_handle().window_id(),
+                    window.is_window_active(),
+                );
+                let all = entries(cx);
+                all.active = note_activation(all.active, id, on);
+            }),
+        ];
         // The system close button: the view goes back to the rail (the window is closed then).
         window.on_window_should_close(cx, move |_, cx| {
             cx.defer(move |cx| close_by_user(view, cx));
@@ -1057,6 +1093,20 @@ mod tests {
             s.on_read(Floats::NONE, None).map(|s| s.floats),
             Some(Floats::NONE)
         );
+    }
+
+    #[test]
+    fn the_active_view_window_follows_its_own_activation_events() {
+        // View window 1 comes up, then 2: the second one is recorded even when 1's "inactive"
+        // arrives after it.
+        let a = note_activation(None, 1, true);
+        assert_eq!(a, Some(1));
+        let a = note_activation(a, 2, true);
+        let a = note_activation(a, 1, false);
+        assert_eq!(a, Some(2));
+        // The terminal window takes over: 2 goes inactive, none is in front.
+        assert_eq!(note_activation(a, 2, false), None);
+        assert_eq!(note_activation::<u8>(None, 3, false), None);
     }
 
     #[test]
