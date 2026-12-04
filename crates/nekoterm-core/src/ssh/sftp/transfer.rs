@@ -301,6 +301,10 @@ impl ControlToken {
     }
     /// Stop the whole transfer because a conflict cannot be answered now, and tell the owner of
     /// the token which name the question is about.
+    /// The token is paused directly, not through the owner's intent: the intent stays what the user
+    /// asked for. That is safe because the owner records the wait (`awaiting`) and `finish` reads it
+    /// only when no user pause or cancel is in force; a user resume while the attempt stops clears the
+    /// record (`TransferQueue::resume`), so a stale pause of the token cannot outlive the attempt.
     pub(crate) fn wait_by_attempt(&self, name: Untrusted) {
         self.pause();
         if let Some(f) = &self.on_self_wait {

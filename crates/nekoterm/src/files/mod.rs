@@ -6243,16 +6243,17 @@ fn combine_close_decision(
     if active_edits == 0 && in_flight.is_empty() && sync_ops_running == 0 {
         return base;
     }
-    let (mut running, queued, paused, failed, mut places) = match base {
-        CloseDecision::Close => (0, 0, 0, 0, Vec::new()),
+    let (mut running, queued, paused, waiting, failed, mut places) = match base {
+        CloseDecision::Close => (0, 0, 0, 0, 0, Vec::new()),
         CloseDecision::Ask {
             running,
             queued,
             paused,
+            waiting,
             failed,
             places,
             ..
-        } => (running, queued, paused, failed, places),
+        } => (running, queued, paused, waiting, failed, places),
     };
     running += in_flight.len() + sync_ops_running;
     for rp in in_flight {
@@ -6267,6 +6268,7 @@ fn combine_close_decision(
         running,
         queued,
         paused,
+        waiting,
         failed,
         edits: active_edits,
         places,
