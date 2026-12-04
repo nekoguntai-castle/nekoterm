@@ -16,6 +16,7 @@ use crate::files::{FilesEvent, FilesView};
 use crate::host_question::{AnswerStyle, Verdict, YesNoKeys, host_key_question};
 use crate::pane_question::{Kind, PROMPT_FRAME, Question, QuestionId, Row, Shape};
 use crate::session::SessionEnd;
+use crate::session_down::StartKind;
 use crate::ssh_session;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
@@ -364,7 +365,14 @@ enum UiMsg {
     /// The engine's latest agent-forwarding status (sent at most once per throttle window).
     AgentFwdStatus(Box<nekoterm_core::ssh::AgentForwardStatus>),
     Connected(
-        Result<(crate::session::Connected, std::sync::Weak<SshConnection>), SshError>,
+        Result<
+            (
+                crate::session::Connected,
+                std::sync::Weak<SshConnection>,
+                nekoterm_core::ssh::PaneHold,
+            ),
+            SshError,
+        >,
         u16,
         u16,
         Vec<String>,
@@ -375,7 +383,7 @@ enum UiMsg {
     MetricsUnsupported,
     /// A Files pane's connection and SFTP session are ready (or why not).
     FilesConnected(
-        Result<(Arc<SshConnection>, SftpClient), SshError>,
+        Result<(Arc<SshConnection>, SftpClient, nekoterm_core::ssh::PaneHold), SshError>,
         Vec<String>,
     ),
     /// Active lease observer + channel count watch for this connection attempt.
@@ -444,6 +452,8 @@ enum ForwardingPopover {
     None,
     X11,
     Agent,
+    /// The "Shared" chip's list of tabs.
+    Shared,
 }
 
 impl ForwardingPopover {
@@ -453,6 +463,16 @@ impl ForwardingPopover {
         } else {
             which
         };
+    }
+}
+
+/// The open forwarding popover once the Shared chip is (or is not) drawn: a hidden chip cannot have
+/// its popover open, or it would reopen by itself when the chip came back.
+fn popover_after(chip_visible: bool, p: ForwardingPopover) -> ForwardingPopover {
+    if !chip_visible && p == ForwardingPopover::Shared {
+        ForwardingPopover::None
+    } else {
+        p
     }
 }
 
@@ -617,6 +637,9 @@ pub enum SshEvent {
     /// The file browser modified a local folder (downloads or compare/sync ops): refresh local view.
     FilesLocalChanged(std::path::PathBuf),
     TitleChanged,
+    /// "Use a separate connection" on the Shared chip: the root asks, then reconnects this pane on
+    /// its own connection.
+    SeparateConnection,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
     /// The user asked to paste this text into the terminal inside.
@@ -716,6 +739,16 @@ pub(crate) trait LiveSshConn: Send + Sync {
     fn is_closed(&self) -> bool;
     fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo>;
     fn stop_forwards(&self);
+    /// This pane's claim on the connection (see `nekoterm_core::ssh::PaneHolders`); `None` for a
+    /// stand-in that has no other users.
+    #[cfg(test)]
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        None
+    }
+    /// Identity of the transport: equal for every view on one connection. 0 is "unknown".
+    fn conn_id(&self) -> u64 {
+        0
+    }
     fn backend(
         self: Arc<Self>,
         active: Arc<std::sync::atomic::AtomicBool>,
@@ -734,6 +767,15 @@ impl LiveSshConn for SshConnection {
 
     fn stop_forwards(&self) {
         SshConnection::stop_forwards(self);
+    }
+
+    fn conn_id(&self) -> u64 {
+        self.id()
+    }
+
+    #[cfg(test)]
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        Some(self.hold_for_pane())
     }
 
     fn backend(
@@ -771,6 +813,15 @@ impl LiveSshConn for WeakSshConn {
         }
     }
 
+    fn conn_id(&self) -> u64 {
+        self.0.upgrade().map_or(0, |c| c.id())
+    }
+
+    #[cfg(test)]
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        self.0.upgrade().map(|c| c.hold_for_pane())
+    }
+
     fn backend(
         self: Arc<Self>,
         active: Arc<std::sync::atomic::AtomicBool>,
@@ -784,23 +835,61 @@ impl LiveSshConn for WeakSshConn {
     }
 }
 
+/// A pane lets go of its connection: its tunnels end only when it was the last pane on it. The hold
+/// is still counted while the decision is made, so a neighbour that holds it too makes this one
+/// not last.
+fn release_connection(live: Option<LiveConn>) {
+    if let Some(live) = live
+        && live.is_last_user()
+    {
+        live.conn.stop_forwards();
+    }
+}
+
+/// The pane's claim on the connection it ends up on: the one taken when the lease was acquired
+/// (so the pane counted while its channel was opening), or a new one when the attempt moved to
+/// another connection (a stale lease replaced by a fresh dial).
+fn keep_hold(
+    early: nekoterm_core::ssh::PaneHold,
+    early_id: u64,
+    final_id: u64,
+    retake: impl FnOnce() -> nekoterm_core::ssh::PaneHold,
+) -> nekoterm_core::ssh::PaneHold {
+    if early_id == final_id {
+        early
+    } else {
+        retake()
+    }
+}
+
 /// RAII handle keeping the live SSH connection and an atomic active flag together so any
 /// clear/drop immediately marks existing `SshForwardBackend` handles disconnected.
 struct LiveConn {
     conn: Arc<dyn LiveSshConn>,
     active: Arc<std::sync::atomic::AtomicBool>,
+    /// Held while this pane is on the connection; the last one to let go stops its tunnels.
+    hold: Option<nekoterm_core::ssh::PaneHold>,
 }
 
 impl LiveConn {
-    fn new(conn: Arc<SshConnection>) -> Self {
+    /// A pane on `conn` that already holds it (taken when the lease was acquired).
+    fn with_hold(conn: Arc<dyn LiveSshConn>, hold: nekoterm_core::ssh::PaneHold) -> Self {
         Self {
+            hold: Some(hold),
             conn,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
+    /// Is this pane the last one on its connection (a stand-in with no hold has no neighbours)?
+    fn is_last_user(&self) -> bool {
+        self.hold.as_ref().is_none_or(|h| h.is_last())
+    }
+
+    #[cfg(test)]
     fn with_conn(conn: Arc<dyn LiveSshConn>) -> Self {
         Self {
+            hold: conn.hold(),
             conn,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
@@ -902,25 +991,13 @@ pub struct SshView {
     _watch: Option<AbortOnDrop>,
     /// Messages of the current connection attempt (kept to hand the watcher its sender).
     msg_tx: Option<mpsc::UnboundedSender<UiMsg>>,
-    /// The "edit and retry" form of the disconnect banner. Only meaningful while the session is down
-    /// ([`SshView::edit_open`] checks that); a new attempt drops it.
-    edit: Option<EditForm>,
-    /// The quiet rule for the banner's letters; made when the banner first shows, dropped by a new attempt.
-    gate: Option<disconnect::LetterGate>,
-    /// A reconnect was asked of the root at this time and has not started yet: the letters are inert.
-    asked: Option<std::time::Instant>,
-    /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
-    edited: bool,
+    /// What the tab knows about its down period (banner, edit form, retarget, answers): one reset
+    /// for every start path (`session_down`).
+    down_state: crate::session_down::Down<EditForm>,
     /// The handle of the window's dialog when this pane's question is shown there (a Yes / No
     /// question or the banner, which have no field of their own). The root's dialog tracks it.
     dialog_focus: FocusHandle,
     _dialog_focus_in: Option<Subscription>,
-    /// The disconnect banner's question id for the current down period (made when first asked
-    /// for, dropped by a new attempt).
-    down_q: std::cell::Cell<Option<QuestionId>>,
-    /// The user set the banner aside with Esc in the window's dialog: the pane shows its mark until
-    /// it is clicked. Dropped by a new attempt.
-    banner_aside: bool,
     /// Live SSH connection handle (Weak: view never extends connection lifetime).
     conn: Option<std::sync::Weak<SshConnection>>,
     /// Latest `/proc` server metrics when `ui.ssh_resource_bar` is enabled.
@@ -929,9 +1006,6 @@ pub struct SshView {
     metrics_unsupported: bool,
     /// Background 5s metrics poller task (aborted on disconnect/disable/drop).
     _metrics: Option<AbortOnDrop>,
-    /// The last question of this pane the user answered or cancelled (in the pane or the dialog):
-    /// a dialog that closes because of it says nothing (`pane_question::closed`).
-    answered: Option<QuestionId>,
     /// Bounded opt-in auto-reconnect state and countdown task.
     auto_reconnect: crate::reconnect::AutoReconnect,
     _auto_reconnect_task: Option<Task<()>>,
@@ -940,7 +1014,6 @@ pub struct SshView {
     /// Shared SSH connection pool (`None` for `--temporary` profile or tests without `Services`).
     pool: Option<Arc<SshConnectionPool>>,
     temporary_profile: bool,
-    sharing_enabled: bool,
     /// How the active/most recent connect attempt relates to other tabs' connections, decided once
     /// per attempt in `start_connect` (see `conn_mode.rs`).
     conn_mode: ConnMode,
@@ -1027,6 +1100,7 @@ impl Focusable for SshView {
         }
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -1248,19 +1322,106 @@ impl SshView {
         Some(col.into_any_element())
     }
 
-    fn shared_chip(&self, pal: &Palette) -> Option<AnyElement> {
-        let show_shared = matches!(self.state, State::Running)
-            && !self.files_mode
-            && !self.start.files
-            && self.shared_channels > 1
-            && self.offer.is_none();
-        if !show_shared {
+    /// The connection this pane runs on, when it is running on a live one.
+    pub fn share_conn_id(&self) -> Option<u64> {
+        if !matches!(self.state, State::Running) {
             return None;
         }
-        let n = self.shared_channels;
-        Some(
+        let live = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed())?;
+        Some(live.conn.conn_id()).filter(|id| *id != 0)
+    }
+
+    /// The tabs that use this pane's connection (this one included), as the window roots last
+    /// published them.
+    pub fn sharing_tabs(&self, me: gpui::EntityId, cx: &App) -> Vec<crate::share_chip::TabOnConn> {
+        match self.share_conn_id() {
+            Some(conn) => crate::share_chip::tabs_for_view(conn, me.as_u64(), cx),
+            None => Vec::new(),
+        }
+    }
+
+    /// The Shared chip: the number of tabs on this connection; clicked, which ones and why, the
+    /// connection's tunnels, and the way to leave it.
+    fn shared_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tabs = self.sharing_tabs(cx.entity_id(), cx);
+        let running = matches!(self.state, State::Running);
+        let visible = crate::share_chip::chip_visible(running, self.offer.is_some(), tabs.len());
+        if popover_after(visible, self.forwarding_popover) != self.forwarding_popover {
+            // Drawing only notices; the fix is made once the frame is done.
+            let this = cx.entity();
+            cx.defer(move |cx| {
+                this.update(cx, |v, _| {
+                    v.forwarding_popover = popover_after(false, v.forwarding_popover);
+                })
+            });
+        }
+        if !visible {
+            return None;
+        }
+        let tunnels: Vec<String> = self
+            .ssh_conn
+            .as_ref()
+            .map(|c| c.conn.forwards())
+            .unwrap_or_default()
+            .iter()
+            .map(|i| {
+                let s = crate::forwards_ui::summarize(i);
+                format!("{} {} ({})", s.kind_badge, s.endpoints, s.state_label)
+            })
+            .collect();
+        let sharing_on = crate::app::settings(cx).ssh_connection_sharing;
+        let chip = crate::share_chip::chip(&tabs, sharing_on, &tunnels)?;
+        let mut col = div().flex().flex_col().items_end().gap_1();
+        if self.forwarding_popover == ForwardingPopover::Shared {
+            let p = &chip.popover;
+            let mut pop = div()
+                .id("ssh-shared-popover")
+                .max_w(px(460.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.0))
+                .bg(hsla(pal.raised))
+                .border_1()
+                .border_color(hsla(pal.border))
+                .text_color(hsla(pal.text))
+                .text_size(px(12.0))
+                .child(div().child(p.title.clone()))
+                .child(div().text_color(hsla(pal.text_dim)).child(p.reason.clone()));
+            for t in &p.tabs {
+                pop = pop.child(div().child(format!(
+                    "\u{2022} {}",
+                    crate::ui::display::display_text(t, 80)
+                )));
+            }
+            if let Some(h) = &p.tunnels_heading {
+                pop = pop.child(div().text_color(hsla(pal.text_dim)).child(h.clone()));
+                for l in &p.tunnels {
+                    pop = pop.child(div().child(crate::ui::display::display_text(l, 120)));
+                }
+            }
+            if let Some(n) = &p.sharing_off {
+                pop = pop.child(div().text_color(hsla(pal.warn)).child(n.clone()));
+            }
+            pop = pop.child(crate::ui::widgets::button(
+                "ssh-shared-separate",
+                &p.action,
+                crate::ui::widgets::ButtonKind::Secondary,
+                true,
+                pal,
+                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                    this.forwarding_popover = ForwardingPopover::None;
+                    cx.emit(SshEvent::SeparateConnection);
+                    cx.notify();
+                }),
+            ));
+            col = col.child(pop);
+        }
+        col = col.child(
             div()
                 .id("ssh-shared-chip")
+                .cursor_pointer()
                 .px_2()
                 .py_1()
                 .rounded(px(10.0))
@@ -1269,13 +1430,14 @@ impl SshView {
                 .border_color(hsla(pal.border))
                 .text_color(hsla(pal.text_dim))
                 .text_size(px(11.0))
-                .tooltip(crate::ui::tooltip::tooltip(
-                    format!("Shared SSH connection ({n} active channels)"),
-                    *pal,
-                ))
-                .child(format!("Shared · {n}"))
-                .into_any_element(),
-        )
+                .tooltip(crate::ui::tooltip::tooltip(chip.tooltip.clone(), *pal))
+                .child(chip.text.clone())
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.forwarding_popover.toggle(ForwardingPopover::Shared);
+                    cx.notify();
+                })),
+        );
+        Some(col.into_any_element())
     }
 
     /// Compact "Tunnels (N)" chip shown when live port forwards exist on the running SSH session.
@@ -1371,7 +1533,7 @@ impl SshView {
         let tunnels = self.tunnels_chip(pal, cx);
         let x11 = self.x11_chip(pal, cx);
         let agent = self.agent_fwd_chip(pal, cx);
-        let shared = self.shared_chip(pal);
+        let shared = self.shared_chip(pal, cx);
         if tunnels.is_none() && x11.is_none() && agent.is_none() && shared.is_none() {
             return None;
         }
@@ -1470,25 +1632,18 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: None,
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
             conn: None,
             metrics: None,
             metrics_unsupported: false,
             _metrics: None,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
-            sharing_enabled: false,
             conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_attempt: 0,
@@ -1521,7 +1676,6 @@ impl SshView {
         let pool = (!temporary_profile)
             .then(|| crate::app::services(cx).map(|s| s.ssh_pool().clone()))
             .flatten();
-        let sharing_enabled = crate::app::settings(cx).ssh_connection_sharing;
         let x11 = crate::x11::PaneX11::new(start.x11);
         let agent_fwd = crate::agent_fwd::PaneAgentFwd::new(start.agent_forwarding);
         let mut v = SshView {
@@ -1562,25 +1716,18 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: None,
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
             conn: None,
             metrics: None,
             metrics_unsupported: false,
             _metrics: None,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             saw_interactive_prompt: false,
             pool,
             temporary_profile,
-            sharing_enabled,
             conn_mode: ConnMode::Pooled,
             lock_gen: 0,
             share_attempt: 0,
@@ -1592,7 +1739,7 @@ impl SshView {
         };
         v.rebind_window_subs(window, cx);
         let first = v.first_saved.take().unwrap_or_default();
-        v.start_connect(first, window, cx);
+        v.start_connect(first, StartKind::Fresh, window, cx);
         v
     }
 
@@ -1645,25 +1792,18 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: Some(tx),
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
             conn: None,
             metrics: None,
             metrics_unsupported: false,
             _metrics: None,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
-            sharing_enabled: false,
             conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_attempt: 0,
@@ -1776,25 +1916,18 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: None,
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
             conn: None,
             metrics: None,
             metrics_unsupported: false,
             _metrics: None,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
-            sharing_enabled: false,
             conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_attempt: 0,
@@ -1905,25 +2038,18 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: None,
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
+            down_state: crate::session_down::Down::new(),
             dialog_focus: cx.focus_handle(),
             _dialog_focus_in: None,
-            down_q: std::cell::Cell::new(None),
-            banner_aside: false,
             conn: None,
             metrics: None,
             metrics_unsupported: false,
             _metrics: None,
-            answered: None,
             auto_reconnect: crate::reconnect::AutoReconnect::new(),
             _auto_reconnect_task: None,
             saw_interactive_prompt: false,
             pool: None,
             temporary_profile: true,
-            sharing_enabled: false,
             conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_attempt: 0,
@@ -1961,7 +2087,7 @@ impl SshView {
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
-        if self.edited {
+        if self.down_state.edited() {
             None
         } else {
             self.start.bookmark_id.as_deref()
@@ -2047,13 +2173,13 @@ impl SshView {
     }
 
     fn trigger_reconnect(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edited {
+        if self.down_state.edited() {
             // An edited tab retries what was edited, with no saved secret (the root would reload the
             // bookmark's own target).
             self.restart_same(SavedSecrets::default(), window, cx);
             return;
         }
-        self.asked = Some(std::time::Instant::now());
+        self.down_state.asked = Some(std::time::Instant::now());
         cx.emit(SshEvent::ReconnectRequested { auto });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
@@ -2137,7 +2263,7 @@ impl SshView {
                         .take_due(generation, std::time::Instant::now())
                     {
                         v._auto_reconnect_task = None;
-                        v.asked = Some(std::time::Instant::now());
+                        v.down_state.asked = Some(std::time::Instant::now());
                         cx.emit(SshEvent::ReconnectRequested { auto: true });
                         v.repaint_after(disconnect::RECONNECT_WAIT, cx);
                         cx.notify();
@@ -2189,7 +2315,7 @@ impl SshView {
     /// opened): the dialog is modal, so the wait ends here and a cancelled question gives the banner back
     /// at once instead of after [`disconnect::RECONNECT_WAIT`].
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
-        self.asked = None;
+        self.down_state.asked = None;
         if self.auto_reconnect.is_attempting() || self.auto_reconnect.is_counting_down() {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
@@ -2199,7 +2325,7 @@ impl SshView {
 
     /// The banner letters are inert while a reconnect asked of the root has not started.
     fn reconnecting(&self) -> bool {
-        disconnect::reconnect_pending(self.asked, std::time::Instant::now())
+        disconnect::reconnect_pending(self.down_state.asked, std::time::Instant::now())
     }
 
     /// Connect again with `start` (re-planned from the bookmark by the root) and the secrets
@@ -2214,13 +2340,9 @@ impl SshView {
         if !self.restart_allowed() {
             return;
         }
-        if ssh_target_changed(&self.start, self.edited, &start) {
-            self.auto_reconnect.reset_for_new_target();
-            self._auto_reconnect_task = None;
-        }
+        let target_changed = ssh_target_changed(&self.start, self.down_state.edited(), &start);
         self.start = start;
-        self.edited = false;
-        self.start_connect(saved, window, cx);
+        self.start_connect(saved, StartKind::Reconnect { target_changed }, window, cx);
     }
 
     /// The Reconnect action asked for a new session in place of this one.
@@ -2229,6 +2351,9 @@ impl SshView {
     }
 
     fn clear_share_state(&mut self) {
+        if self.forwarding_popover == ForwardingPopover::Shared {
+            self.forwarding_popover = ForwardingPopover::None;
+        }
         self.share_observer = None;
         self.active_share_key = None;
         self.shared_channels = 0;
@@ -2248,22 +2373,9 @@ impl SshView {
     pub fn is_independent(&self) -> bool {
         // `edited` and `force_new_connection` are read live: an "Edit and retry" that was not
         // allowed to restart yet has changed them without a new attempt deciding the mode.
-        self.conn_mode.files_dial_own() || self.edited || self.start.force_new_connection
-    }
-
-    /// Update whether connection sharing is enabled in Settings.
-    pub fn set_sharing_enabled(&mut self, enabled: bool) {
-        self.sharing_enabled = enabled;
-    }
-
-    /// Number of active channels currently sharing this running pane's SSH transport (`> 1` when
-    /// multiplexed; `0` when not running).
-    pub fn shared_channels(&self) -> usize {
-        if matches!(self.state, State::Running) {
-            self.shared_channels
-        } else {
-            0
-        }
+        self.conn_mode.files_dial_own()
+            || self.down_state.edited()
+            || self.start.force_new_connection
     }
 
     /// Borrow a lease on this running pane's live SSH transport for an SFTP Files view whose
@@ -2361,7 +2473,7 @@ impl SshView {
         if fresh {
             self.start.force_new_connection = true;
         }
-        self.start_connect(saved, window, cx);
+        self.start_connect(saved, StartKind::RestartSame, window, cx);
     }
 
     /// Every focus handle this tab can hold (for the root to tell "focus is in this tab").
@@ -2376,7 +2488,7 @@ impl SshView {
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
         }
-        if let Some(e) = &self.edit {
+        if let Some(e) = &self.down_state.edit {
             v.extend(e.handles(cx));
         }
         v
@@ -2427,7 +2539,7 @@ impl SshView {
     /// it from now on (reconnects count as its uses), and a password typed for this login is offered
     /// for the vault through the ordinary "Save password" bar, for exactly this host, port and user.
     pub fn adopt_bookmark(&mut self, id: String, saved: Destination, cx: &mut Context<Self>) {
-        if self.start.bookmark_id.is_some() || self.edited || self.start.private {
+        if self.start.bookmark_id.is_some() || self.down_state.edited() || self.start.private {
             return;
         }
         let login = self.current_target();
@@ -2680,7 +2792,7 @@ impl SshView {
     /// This tab was retargeted by "Edit and retry": it is connected somewhere else than the
     /// bookmark or address it was opened from.
     pub fn is_edited(&self) -> bool {
-        self.edited
+        self.down_state.edited()
     }
 
     /// What this tab was last pointed at, as a label ("user@host"). Differs from the label it was
@@ -2722,7 +2834,7 @@ impl SshView {
     /// Which host this pane is for, as the Files toggle compares hosts: its bookmark (unless
     /// retargeted via "Edit and retry"), or else its connection target (user, host, port).
     pub fn host_key(&self) -> crate::files_toggle::HostKey {
-        host_key_for(&self.start, self.edited)
+        host_key_for(&self.start, self.down_state.edited())
     }
 
     pub(crate) fn files_destination(&self) -> Option<Destination> {
@@ -2882,11 +2994,15 @@ impl SshView {
     }
 
     /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
-    pub fn start_for_files(&self) -> SshStart {
-        let mut s = start_for_files_of(&self.start, self.edited, self.conn_mode.files_dial_own());
+    pub fn start_for_files(&self, sharing_enabled: bool) -> SshStart {
+        let mut s = start_for_files_of(
+            &self.start,
+            self.down_state.edited(),
+            self.conn_mode.files_dial_own(),
+        );
         if !s.private && !s.force_new_connection && !s.degraded_secrets {
             let auth = SavedSecrets::default().auth_material_for_bookmark(self.bookmark_id());
-            s.reuse_lease = self.active_lease_for_files(&s.opts, &auth, self.sharing_enabled);
+            s.reuse_lease = self.active_lease_for_files(&s.opts, &auth, sharing_enabled);
         }
         s
     }
@@ -2912,22 +3028,22 @@ impl SshView {
             })
     }
 
-    fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_connect(
+        &mut self,
+        saved: SavedSecrets,
+        kind: StartKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
         self.restart_guard.new_attempt();
         self._auto_reconnect_task = None;
-        if self.auto_reconnect.is_counting_down() {
-            self.auto_reconnect.on_manual_reconnect();
-        }
+        // The one reset of the down period (and of the auto-reconnect history with it).
+        self.down_state
+            .reset_for(kind, Some(&mut self.auto_reconnect));
         self.saw_interactive_prompt = false;
-        self.edit = None;
-        self.gate = None;
-        self.asked = None;
-        // The banner's question ends with the down period.
-        self.down_q.set(None);
-        self.banner_aside = false;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         // Its text is kept for the new session (nothing is kept from a session that never printed).
@@ -3007,6 +3123,8 @@ impl SshView {
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.stop_and_clear_forwards();
+        // The roster drops this pane until it is connected again.
+        cx.emit(SshEvent::TitleChanged);
         self.x11_waiting = false;
         self.x11.display = crate::x11::display_name();
         // No host key yet and nothing remembered: restricted goes ahead, trusted will ask.
@@ -3071,7 +3189,6 @@ impl SshView {
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         self.msg_tx = Some(tx.clone());
         let sharing_enabled = crate::app::settings(cx).ssh_connection_sharing;
-        self.sharing_enabled = sharing_enabled;
         let pool = self.pool.clone();
         let reuse_lease = self.start.reuse_lease.take();
         // A Files pane that borrows a forwarding tab's connection is on a connection that carries a
@@ -3102,7 +3219,7 @@ impl SshView {
             private_session,
             degraded_secrets,
             fresh: force_new,
-            edited: self.edited,
+            edited: self.down_state.edited(),
             stale_secrets: saved_stale,
             forwarding: attempt_forwards(files_mode, forward || has_agent_fwd, borrowed_forwarding),
         });
@@ -3114,6 +3231,9 @@ impl SshView {
         } else {
             mode.lends_to_split()
         };
+        // A split or Files pane opened from this tab takes the tab's own connection: not news.
+        let borrowed_from_own_tab =
+            reuse_ok && reuse_lease.as_ref().is_some_and(|l| !l.is_closed());
         // Automatic cross-tab connection pooling applies to saved bookmarks so opening an
         // unbookmarked Quick Connect tab never silently reuses another tab's session or stalls
         // behind an unanswered background host-key prompt. Splits and Files opened from a live
@@ -3201,6 +3321,10 @@ impl SshView {
             if files_mode {
                 let r = async {
                     let (lease, reused, share_key) = acquire_lease.await?;
+                    // Counted as a user of the connection from here, before its channel opens: a
+                    // neighbour closing meanwhile must not find itself the last one.
+                    let early = lease.conn().hold_for_pane();
+                    let early_id = lease.conn().id();
                     let opts_retry = opts.clone();
                     let prompter_retry = prompter.clone();
                     let ((conn, sftp), reused, share_key, observer, count_rx, failures) =
@@ -3224,16 +3348,17 @@ impl SshView {
                             },
                         )
                         .await?;
+                    let hold = keep_hold(early, early_id, conn.id(), || conn.hold_for_pane());
                     let _ = tx.unbounded_send(UiMsg::ShareReady(Box::new(ShareReadyInfo {
                         key: share_key,
                         observer,
                         count_rx,
-                        reused,
+                        reused: crate::share_chip::told_reused(reused, borrowed_from_own_tab),
                         lock_gen: attempt_lock_gen,
                         attempt,
                         pool_epoch,
                     })));
-                    Ok::<_, SshError>(((conn, sftp), failures))
+                    Ok::<_, SshError>(((conn, sftp, hold), failures))
                 }
                 .await;
                 let _ = tx.unbounded_send(match r {
@@ -3244,6 +3369,9 @@ impl SshView {
             }
             let r = async {
                 let (lease, reused, share_key) = acquire_lease.await?;
+                // Counted as a user of the connection before its channel opens (see the Files path).
+                let early = lease.conn().hold_for_pane();
+                let early_id = lease.conn().id();
                 if forward {
                     let conn = lease.conn().clone();
                     // Subscribed before the shell opens, so the request itself is seen.
@@ -3393,11 +3521,12 @@ impl SshView {
                         },
                     )
                     .await?;
+                let hold = keep_hold(early, early_id, conn.id(), || conn.hold_for_pane());
                 let _ = tx.unbounded_send(UiMsg::ShareReady(Box::new(ShareReadyInfo {
                     key: share_key,
                     observer,
                     count_rx,
-                    reused,
+                    reused: crate::share_chip::told_reused(reused, borrowed_from_own_tab),
                     lock_gen: attempt_lock_gen,
                     attempt,
                     pool_epoch,
@@ -3405,7 +3534,7 @@ impl SshView {
                 if let Some(p) = &post_login {
                     c.session.write(p.as_bytes());
                 }
-                Ok::<_, SshError>(((c, Arc::downgrade(&conn)), failures))
+                Ok::<_, SshError>(((c, Arc::downgrade(&conn), hold), failures))
             }
             .await;
             let msg = match r {
@@ -3541,7 +3670,7 @@ impl SshView {
             p.cur += 1;
             cx.emit(SshEvent::WantsFocus);
         } else {
-            self.answered = Some(p.id);
+            self.down_state.answered = Some(p.id);
             p.finish(true, cx);
             self.prompt = None;
             if let Some(name) = chosen {
@@ -3567,7 +3696,7 @@ impl SshView {
         match v {
             Verdict::Yes | Verdict::No => {
                 if let Some(mut p) = self.prompt.take() {
-                    self.answered = Some(p.id);
+                    self.down_state.answered = Some(p.id);
                     p.finish(v == Verdict::Yes, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
@@ -3589,7 +3718,7 @@ impl SshView {
     /// The user cancelled the question (Esc, the Refuse button).
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(mut p) = self.prompt.take() {
-            self.answered = Some(p.id);
+            self.down_state.answered = Some(p.id);
             p.finish(false, cx);
         }
         cx.emit(SshEvent::WantsFocus);
@@ -3610,6 +3739,8 @@ impl SshView {
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
+        // Normally empty (a connect starts by clearing it); if not, the old one lets go properly.
+        self.stop_and_clear_forwards();
         self.ssh_conn = conn;
         let (settings, theme, title) = (
             self.settings.clone(),
@@ -3707,7 +3838,7 @@ impl SshView {
         // A quick connect has no bookmark yet: keep the password that logged in for a short while,
         // in case the user saves one from the "Save as bookmark" bar (then it is offered for the vault).
         let quick_pw = keeps_quick_password(
-            self.start.bookmark_id.is_some() || self.edited,
+            self.start.bookmark_id.is_some() || self.down_state.edited(),
             self.start.private,
             self.start.opts.jumps.len(),
             self.last_method,
@@ -3819,18 +3950,18 @@ impl SshView {
             UiMsg::ShareReady(info) => {
                 self.apply_share_ready(*info, cx);
             }
-            UiMsg::Connected(Ok((connected, conn)), cols, rows, failures) => {
+            UiMsg::Connected(Ok((connected, conn, hold)), cols, rows, failures) => {
                 self.conn = Some(conn.clone());
                 self.install_connected_terminal(
                     connected,
-                    Some(LiveConn::with_conn(Arc::new(WeakSshConn(conn)))),
+                    Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold)),
                     cols,
                     rows,
                     failures,
                     cx,
                 );
             }
-            UiMsg::FilesConnected(Ok((conn, sftp)), failures) => {
+            UiMsg::FilesConnected(Ok((conn, sftp, hold)), failures) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
@@ -3841,7 +3972,8 @@ impl SshView {
                     cx.notify();
                     return;
                 }
-                self.ssh_conn = Some(LiveConn::new(conn_for_view));
+                self.stop_and_clear_forwards();
+                self.ssh_conn = Some(LiveConn::with_hold(conn_for_view, hold));
                 self.state = State::Running;
                 self.saw_interactive_prompt = false;
                 self.auto_reconnect.on_connected();
@@ -3947,9 +4079,6 @@ impl SshView {
             attempt,
             pool_epoch,
         } = info;
-        if reused {
-            self.log_ours("Reusing shared SSH connection.");
-        }
         if attempt != self.share_attempt {
             // A late message from an earlier attempt: its connection is not this tab's now, and
             // this attempt's share state is not its to touch.
@@ -3958,10 +4087,16 @@ impl SshView {
             }
             return;
         }
+        // Said where it is seen: the log shows only while connecting, so the notice bar carries it,
+        // once per attempt (a new attempt starts with its own notices).
+        if let Some(n) = crate::share_chip::reuse_notice(reused) {
+            self.log_ours("Reusing shared SSH connection.");
+            crate::ui::display::push_notice(&mut self.notices, n);
+        }
         let current_epoch = self.pool.as_ref().map(|p| p.epoch());
         if lock_gen != self.lock_gen
             || current_epoch != pool_epoch
-            || !self.sharing_enabled
+            || !crate::app::settings(cx).ssh_connection_sharing
             || !self.conn_mode.lends_to_files()
         {
             if let Some(obs) = observer {
@@ -3982,6 +4117,9 @@ impl SshView {
                     .update(cx, |v, cx| {
                         if v.shared_channels != next {
                             v.shared_channels = next;
+                            if next <= 1 && v.forwarding_popover == ForwardingPopover::Shared {
+                                v.forwarding_popover = ForwardingPopover::None;
+                            }
                             cx.emit(SshEvent::TitleChanged);
                             cx.notify();
                         }
@@ -3996,13 +4134,11 @@ impl SshView {
         cx.notify();
     }
 
+    /// Forget the connection, and stop its tunnels when this pane is the last one on it (the
+    /// connection counts its panes; a vault lock or a UI list cannot make this wrong, and a pane that
+    /// is not the last leaves the tunnels to the ones that remain).
     fn stop_and_clear_forwards(&mut self) {
-        if self.shared_channels <= 1
-            && let Some(live) = self.ssh_conn.as_ref()
-        {
-            live.conn.stop_forwards();
-        }
-        self.ssh_conn = None;
+        release_connection(self.ssh_conn.take());
     }
 
     fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
@@ -4014,11 +4150,9 @@ impl SshView {
         self.conn = None;
         self._metrics = None;
         self.stop_agent_fwd_on_end();
-        let had_shared = self.shared_channels > 0;
         self.clear_share_state();
-        if had_shared {
-            cx.emit(SshEvent::TitleChanged);
-        }
+        // Always: the roster drops this pane, and the other tabs' chips follow.
+        cx.emit(SshEvent::TitleChanged);
         if end.is_clean() {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
@@ -4221,7 +4355,7 @@ impl SshView {
         // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
         // (review F2).
         if self.down()
-            && crate::pane_question::pane_key(self.banner_aside, &ks.key)
+            && crate::pane_question::pane_key(self.down_state.banner_aside, &ks.key)
                 == crate::pane_question::PaneKey::BringBack
         {
             cx.stop_propagation();
@@ -4677,7 +4811,7 @@ impl SshView {
             .cursor_pointer()
             .child(format!("Needs you: {}. Click to answer.", kind.short()))
             .on_click(cx.listener(|this, _e, _w, cx| {
-                if this.banner_aside {
+                if this.down_state.banner_aside {
                     this.bring_banner_back(cx);
                 } else {
                     cx.emit(SshEvent::ClaimKeyboard);
@@ -4706,7 +4840,7 @@ impl SshView {
 
     /// The edit form is open: only while down, so a new attempt can never leave a form behind.
     fn edit_open(&self) -> bool {
-        self.down() && self.edit.is_some()
+        self.down() && self.down_state.edit.is_some()
     }
 
     /// Why the session is down, if it is.
@@ -4721,14 +4855,12 @@ impl SshView {
     /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
     /// deliberate press; a too-soon one raises the note.
     fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
+        let ok = self
+            .down_state
+            .press(self.down(), std::time::Instant::now());
         if !self.down() {
             return false;
         }
-        let now = std::time::Instant::now();
-        let gate = self
-            .gate
-            .get_or_insert_with(|| disconnect::LetterGate::new(now));
-        let ok = gate.press(now);
         if !ok {
             self.repaint_after(std::time::Duration::from_millis(1500), cx);
             cx.notify();
@@ -4749,14 +4881,14 @@ impl SshView {
         }
         match a {
             Action::Reconnect => {
-                self.answered = self.banner_id();
+                self.down_state.answer_banner(self.down());
                 self.request_reconnect(window, cx)
             }
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
                 self.auto_reconnect.cancel();
                 self._auto_reconnect_task = None;
-                self.answered = self.banner_id();
+                self.down_state.answer_banner(self.down());
                 cx.emit(SshEvent::Close)
             }
         }
@@ -4768,10 +4900,10 @@ impl SshView {
         }
         self.auto_reconnect.cancel();
         self._auto_reconnect_task = None;
-        self.banner_aside = false;
+        self.down_state.banner_aside = false;
         let t = &self.start.opts.target;
         let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
-        self.edit = Some(EditForm::open(
+        self.down_state.edit = Some(EditForm::open(
             FormKind::Ssh,
             &initial,
             opener,
@@ -4788,7 +4920,7 @@ impl SshView {
             FieldEvent::Submit => self.submit_edit(window, cx),
             FieldEvent::Cancel => self.close_edit(cx),
             FieldEvent::Changed => {
-                if let Some(e) = self.edit.as_mut() {
+                if let Some(e) = self.down_state.edit.as_mut() {
                     e.undo_opening_echo(cx);
                     e.mark_error(None, cx);
                 }
@@ -4797,7 +4929,7 @@ impl SshView {
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.edit.take().is_some() {
+        if self.down_state.edit.take().is_some() {
             cx.emit(SshEvent::WantsFocus);
             cx.notify();
         }
@@ -4807,13 +4939,13 @@ impl SshView {
         if !self.edit_open() {
             return;
         }
-        let Some(values) = self.edit.as_ref().map(|e| e.values(cx)) else {
+        let Some(values) = self.down_state.edit.as_ref().map(|e| e.values(cx)) else {
             return;
         };
         match disconnect::validate(FormKind::Ssh, &values) {
             Ok(t) => self.retry_edited(t, window, cx),
             Err(e) => {
-                if let Some(f) = self.edit.as_mut() {
+                if let Some(f) = self.down_state.edit.as_mut() {
                     f.mark_error(Some(e), cx);
                 }
                 cx.notify();
@@ -4827,11 +4959,12 @@ impl SshView {
         if !self.down() {
             return;
         }
-        self.auto_reconnect.reset_for_new_target();
+        self.down_state.answer_banner(self.down());
         self._auto_reconnect_task = None;
-        self.answered = self.banner_id();
+        // The tab is an edited one from now on, even if the restart below is refused; the rest of the
+        // down period (banner, question, form) ends only when a start actually happens.
+        self.down_state.retarget(Some(&mut self.auto_reconnect));
         self.start.retarget(&t);
-        self.edited = true;
         cx.emit(SshEvent::TitleChanged);
         // The log of this attempt describes the edited host.
         if let Some(l) = self.settings.log.as_mut() {
@@ -4853,20 +4986,14 @@ impl SshView {
     /// The banner is shown to the user again (it moved into the window's dialog, or came back from
     /// "not now"): its quiet rule counts from now (review F3).
     fn banner_shown_again(&mut self) {
-        if !self.down() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        match self.gate.as_mut() {
-            Some(g) => g.restart(now),
-            None => self.gate = Some(disconnect::LetterGate::new(now)),
-        }
+        self.down_state
+            .banner_shown_again(self.down(), std::time::Instant::now());
     }
 
     /// Bring a banner set aside with "not now" back (to the window's dialog when the pane is too
     /// small and focused).
     fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
-        self.banner_aside = false;
+        self.down_state.banner_aside = false;
         self.banner_shown_again();
         cx.emit(SshEvent::ClaimKeyboard);
         cx.notify();
@@ -4874,22 +5001,18 @@ impl SshView {
 
     /// The banner's question id while the session is down (one per down period).
     fn banner_id(&self) -> Option<QuestionId> {
-        if !self.down() {
-            return None;
-        }
-        let id = self.down_q.get().unwrap_or_else(QuestionId::alloc);
-        self.down_q.set(Some(id));
-        Some(id)
+        self.down_state.banner_id(self.down())
     }
 
     /// What the banner shows, handed to `f` (the drawing or the fit rule).
     fn with_banner<R>(&self, f: impl FnOnce(DownBanner<'_>) -> R) -> Option<R> {
         let reason = self.reason()?;
         let shown = reason.shown();
-        let form = self.edit.as_ref().filter(|_| self.edit_open());
+        let form = self.down_state.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.start.bookmark_id.is_some(), self.start.private);
         let mut notes = Vec::new();
         if self
+            .down_state
             .gate
             .as_ref()
             .is_some_and(|g| g.note_visible(std::time::Instant::now()))
@@ -4947,7 +5070,7 @@ impl SshView {
                     id,
                     Kind::Disconnected,
                     shape,
-                    self.banner_aside && !self.edit_open(),
+                    self.down_state.banner_aside && !self.edit_open(),
                 )
             }
         };
@@ -4980,6 +5103,7 @@ impl SshView {
         }
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -4996,7 +5120,7 @@ impl SshView {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
         }
         if self.edit_open()
-            && let Some(e) = &self.edit
+            && let Some(e) = &self.down_state.edit
         {
             v.extend(e.handles(cx));
         }
@@ -5005,7 +5129,7 @@ impl SshView {
 
     /// The last question the user answered or cancelled here.
     pub fn answered(&self) -> Option<QuestionId> {
-        self.answered
+        self.down_state.answered
     }
 
     /// The body of the window's dialog for question `id`: the same box (or banner) the pane draws,
@@ -5034,9 +5158,8 @@ impl SshView {
         if self.banner_id() != Some(id) {
             return None;
         }
-        if self.gate.is_none() {
-            self.gate = Some(disconnect::LetterGate::new(std::time::Instant::now()));
-        }
+        self.down_state
+            .banner_shown(self.down(), std::time::Instant::now());
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
         self.with_banner(|m| {
@@ -5108,7 +5231,7 @@ impl SshView {
         }
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             // Not now: the pane keeps its mark; a click on it brings the banner back.
-            self.banner_aside = true;
+            self.down_state.banner_aside = true;
             cx.emit(SshEvent::WantsFocus);
             cx.notify();
             return;
@@ -5131,7 +5254,7 @@ impl SshView {
                     && counts
                     && !self.reconnecting()
                 {
-                    self.answered = self.banner_id();
+                    self.down_state.answer_banner(self.down());
                     self.request_reconnect(window, cx);
                 }
             }
@@ -5453,10 +5576,9 @@ impl Render for SshView {
         if self.bound_window != Some(window.window_handle().window_id()) {
             self.rebind_window_subs(window, cx);
         }
-        if self.down() && self.gate.is_none() {
-            // The banner comes up now: the quiet rule counts from here.
-            self.gate = Some(disconnect::LetterGate::new(std::time::Instant::now()));
-        }
+        // The banner comes up now: the quiet rule counts from here.
+        self.down_state
+            .banner_shown(self.down(), std::time::Instant::now());
         let t = self.theme.clone();
         let pal = palette::current(cx);
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
@@ -6222,6 +6344,103 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_shared_chip_cannot_keep_its_popover_open() {
+        use ForwardingPopover as P;
+        assert_eq!(popover_after(false, P::Shared), P::None);
+        assert_eq!(popover_after(true, P::Shared), P::Shared);
+        assert_eq!(
+            popover_after(false, P::X11),
+            P::X11,
+            "other popovers are theirs"
+        );
+        assert_eq!(popover_after(false, P::None), P::None);
+    }
+
+    /// A connection stand-in that counts its stops and hands out real pane holds.
+    struct Neighbours {
+        stops: std::sync::atomic::AtomicUsize,
+        holders: nekoterm_core::ssh::PaneHolders,
+    }
+
+    impl Neighbours {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                holders: nekoterm_core::ssh::PaneHolders::default(),
+            })
+        }
+
+        fn stops(&self) -> usize {
+            self.stops.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl LiveSshConn for Neighbours {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
+            Vec::new()
+        }
+        fn stop_forwards(&self) {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+            Some(self.holders.hold())
+        }
+        fn backend(
+            self: Arc<Self>,
+            _active: Arc<std::sync::atomic::AtomicBool>,
+            _label: String,
+        ) -> Arc<dyn crate::forwards_ui::ForwardBackend> {
+            unimplemented!("not used by these tests")
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_panes_to_end_leaves_the_tunnels_running() {
+        let c = Neighbours::new();
+        let a = LiveConn::with_conn(c.clone());
+        let b = LiveConn::with_conn(c.clone());
+        release_connection(Some(a));
+        assert_eq!(c.stops(), 0, "a neighbour is still on the connection");
+        release_connection(Some(b));
+        assert_eq!(c.stops(), 1, "the last one to leave ends them");
+    }
+
+    #[test]
+    fn a_pane_counted_before_its_channel_opens_protects_the_tunnels() {
+        let c = Neighbours::new();
+        let neighbour = LiveConn::with_conn(c.clone());
+        // The new pane has the lease and is opening its channel: its hold is already taken.
+        let early = c.hold().expect("a hold");
+        release_connection(Some(neighbour));
+        assert_eq!(c.stops(), 0, "the connecting pane counts");
+        let mine = LiveConn::with_hold(c.clone(), keep_hold(early, 7, 7, unreachable_hold));
+        release_connection(Some(mine));
+        assert_eq!(c.stops(), 1);
+    }
+
+    fn unreachable_hold() -> nekoterm_core::ssh::PaneHold {
+        nekoterm_core::ssh::PaneHolders::default().hold()
+    }
+
+    #[test]
+    fn a_hold_moves_to_the_connection_the_attempt_ended_on() {
+        let first = nekoterm_core::ssh::PaneHolders::default();
+        let second = nekoterm_core::ssh::PaneHolders::default();
+        let early = first.hold();
+        let kept = keep_hold(early, 1, 2, || second.hold());
+        assert_eq!(first.count(), 0, "the replaced connection is let go");
+        assert_eq!(second.count(), 1);
+        drop(kept);
+        let again = first.hold();
+        let same = keep_hold(again, 1, 1, || second.hold());
+        assert_eq!((first.count(), second.count()), (1, 0), "kept, not doubled");
+        drop(same);
+    }
+
+    #[test]
     fn forwarding_popover_toggle_closes_other_popover() {
         let mut p = ForwardingPopover::None;
         p.toggle(ForwardingPopover::X11);
@@ -6302,7 +6521,7 @@ mod tests {
         cx.update(|window, app| {
             view.update(app, |v, cx| {
                 v.agent_fwd_conn = Some(weak_reconnect);
-                v.start_connect(SavedSecrets::default(), window, cx);
+                v.start_connect(SavedSecrets::default(), StartKind::RestartSame, window, cx);
                 assert_eq!(
                     held_reconnect.0.load(Ordering::SeqCst),
                     1,
@@ -6552,7 +6771,7 @@ mod tests {
         });
         view.update(cx, |v, cx| {
             v.test_enter_attempting();
-            v.asked = Some(std::time::Instant::now());
+            v.down_state.asked = Some(std::time::Instant::now());
             assert!(v.is_auto_reconnect_attempting());
             assert!(v.reconnecting());
             v.reconnect_question_open(cx);
@@ -6853,7 +7072,6 @@ mod view_lifecycle_tests {
         let lock_gen_before = view.read_with(cx, |v, _| v.lock_gen);
 
         view.update(cx, |v, cx| {
-            v.sharing_enabled = true;
             v.clear_secrets(cx);
         });
         assert!(view.read_with(cx, |v, _| v.lock_gen > lock_gen_before));
@@ -6894,7 +7112,6 @@ mod view_lifecycle_tests {
         let (_tx5, rx5) = tokio::sync::watch::channel(5usize);
         view.update(cx, |v, cx| {
             v.conn_mode = ConnMode::Pooled;
-            v.sharing_enabled = true;
             let lg = v.lock_gen;
             let info = |rx, attempt| ShareReadyInfo {
                 key: None,
@@ -6975,7 +7192,7 @@ mod view_lifecycle_tests {
 
         view.read_with(cx, |v, _| {
             assert!(v.is_independent());
-            let files_start = v.start_for_files();
+            let files_start = v.start_for_files(true);
             assert!(files_start.files);
             assert!(files_start.force_new_connection);
             assert!(files_start.reuse_lease.is_none());
@@ -6990,7 +7207,6 @@ mod view_lifecycle_tests {
         .unwrap();
         view.update(cx, |v, cx| {
             v.conn_mode = ConnMode::Pooled;
-            v.sharing_enabled = true;
             v.apply_share_ready(
                 ShareReadyInfo {
                     key: Some(key),
@@ -7013,17 +7229,31 @@ mod view_lifecycle_tests {
     }
 
     #[gpui::test]
-    fn files_pane_suppresses_shared_chip_and_on_end_refreshes_tooltip(cx: &mut TestAppContext) {
+    fn files_pane_shows_shared_chip_and_on_end_refreshes_tooltip(cx: &mut TestAppContext) {
         let (_host_f, files_view, cx) = open_ssh_view(cx, test_start(true));
+        let me = files_view.entity_id().as_u64();
         let has_chip = files_view.update(cx, |v, cx| {
             v.state = State::Running;
-            v.shared_channels = 3;
+            v.ssh_conn = Some(LiveConn::with_conn(TestLiveConn::new(vec![])));
+            let conn = v.share_conn_id().expect("the test connection has an id");
+            let roster = |label: &str, tab: u64, view: u64| crate::share_chip::Sharer {
+                conn,
+                window: 1,
+                tab,
+                view,
+                label: label.into(),
+            };
+            crate::share_chip::publish(
+                cx.windows().first().map_or(1, |w| w.window_id().as_u64()),
+                vec![roster("web", 1, me), roster("logs", 2, me + 1000)],
+                cx,
+            );
             let pal = palette::current(cx);
             v.forwarding_chips(&pal, cx).is_some()
         });
         assert!(
-            !has_chip,
-            "Files pane must suppress the bottom-right ssh-shared-chip overlay"
+            has_chip,
+            "a Files pane on a connection two tabs share shows the chip"
         );
 
         let (_host_s, shell_view, cx) = open_ssh_view(cx, test_start(false));
@@ -7073,7 +7303,6 @@ mod view_lifecycle_tests {
         .unwrap();
 
         view.update(cx, |v, cx| {
-            v.sharing_enabled = true;
             v.state = State::Running;
             v.apply_share_ready(
                 ShareReadyInfo {
@@ -7116,6 +7345,10 @@ impl TestLiveConn {
 
 #[cfg(all(test, not(windows)))]
 impl LiveSshConn for TestLiveConn {
+    fn conn_id(&self) -> u64 {
+        0x7e57
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
