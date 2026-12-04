@@ -18,6 +18,7 @@ use super::util::expand_tilde;
 use super::x11::{X11Event, X11Forwarder, X11Status};
 use russh::client::{self, Handle};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -39,6 +40,9 @@ pub struct SshConnection {
     user: String,
     /// The SHA-256 fingerprint of the host key the server presented and we accepted.
     host_key: Option<String>,
+    /// Set once the connection is registered in the share pool. A pooled connection is shared with
+    /// tabs that did not ask for forwarding, so it takes no forwarding grant after connecting.
+    pooled: AtomicBool,
 }
 
 fn default_known_hosts_path() -> PathBuf {
@@ -277,6 +281,7 @@ impl SshConnection {
                         env: opts.env.clone(),
                         command: opts.startup_command.clone(),
                     },
+                    pooled: AtomicBool::new(false),
                 };
                 prompter.progress(Progress::Connected);
                 for spec in &opts.forwards {
@@ -452,6 +457,10 @@ impl SshConnection {
     /// the first shell or command session has asked for forwarding (the app decides after the host
     /// key is known and before it opens the shell). `false`: too late, or forwarding is off.
     pub fn x11_set_trusted(&self, trusted: bool) -> bool {
+        if trusted && self.is_pooled() {
+            // Trust is a grant of the whole connection; a shared one never takes it.
+            return false;
+        }
         self.x11.as_ref().is_some_and(|x| x.set_trusted(trusted))
     }
 
@@ -477,7 +486,13 @@ impl SshConnection {
 
     /// Explicitly enable SSH agent forwarding for this connection (after host-key verification
     /// and user consent). Returns `false` if forwarding was already stopped.
+    ///
+    /// Also `false` for a connection the pool shares between tabs: enabling the agent there would
+    /// hand it to tabs that never asked for it. A tab that wants the agent connects on its own.
     pub fn enable_agent_forward(&self) -> bool {
+        if self.is_pooled() {
+            return false;
+        }
         self.agent_forward.enable()
     }
 
@@ -485,6 +500,16 @@ impl SshConnection {
     /// refuses any future requests. Running shells stay open.
     pub fn stop_agent_forward(&self) {
         self.agent_forward.stop();
+    }
+
+    /// The pool registered this connection for other tabs to share. From then on it takes no
+    /// forwarding grant: the grant would reach tabs that never asked for it.
+    pub(crate) fn mark_pooled(&self) {
+        self.pooled.store(true, Ordering::SeqCst);
+    }
+
+    fn is_pooled(&self) -> bool {
+        self.pooled.load(Ordering::SeqCst)
     }
 
     /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.

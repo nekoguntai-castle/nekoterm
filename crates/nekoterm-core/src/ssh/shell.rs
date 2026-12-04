@@ -383,18 +383,20 @@ pub(crate) async fn start(
                 None => ShellEnd::ClosedByRemote,
             }
         };
-        // Keep the connection owner alive across `ShellEvent::End` when X11 forwarding was armed
-        // on this shell so the caller's end handler can call `x11_halt()` and politely close open
-        // X11 channels (`write.close().await`) before the connection drops. Non-X11 shells release
-        // their lease immediately so pooled `lease_count()` drops as soon as the shell exits.
-        if _x11.is_none() {
-            let owner = {
-                let mut slot = lock_keep(&keep_r);
-                slot.ended = true;
-                slot.owner.take()
-            };
-            drop(owner);
-        }
+        // The shell is over: it no longer holds the connection, whether X11 forwarding was armed
+        // on it or not, so `lease_count()` drops as soon as it exits. A shell that ended with X11
+        // armed used to keep its lease until the tab closed, so a "session ended" tab held the
+        // transport (and its tunnels and X11 windows) open. When this was the last lease the
+        // connection disconnects, which closes the X11 channels; otherwise the caller's end
+        // handler stops forwarding on the still-live connection (`x11_halt()`).
+        drop(_x11);
+        drop(_agent);
+        let owner = {
+            let mut slot = lock_keep(&keep_r);
+            slot.ended = true;
+            slot.owner.take()
+        };
+        drop(owner);
         let _ = out_tx.send(ShellEvent::End(end)).await;
     });
 
