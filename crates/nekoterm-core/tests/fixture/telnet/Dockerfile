@@ -1,5 +1,5 @@
 # A throwaway telnet server (busybox telnetd) for the nekoterm-core telnet integration tests.
-FROM alpine:3
+FROM alpine:3.25
 RUN apk add --no-cache busybox-extras coreutils bash \
  && adduser -D -s /bin/bash tester \
  && echo 'tester:secret-pw' | chpasswd
