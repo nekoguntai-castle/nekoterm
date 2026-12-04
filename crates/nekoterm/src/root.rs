@@ -5654,6 +5654,8 @@ impl Root {
         self.active_tab_drag = None;
         let waits = self.begin_window_shutdown(cx);
         crate::window_hub::add_cleanups(waits, cx);
+        // Before the OS window goes: on Windows it would take the view windows it owns with it.
+        crate::view_window::owner_closing(self.window_id, cx);
         window.remove_window();
         // The closed window drops out of the saved session right away, not at the next change.
         cx.defer(crate::window_hub::schedule_session_save_after_close);
@@ -6555,6 +6557,19 @@ impl Root {
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Called from a view in its own window (its listeners run with that window): the focus
+        // rules are this window's, so they run again in it, once the current update is over.
+        if window.window_handle().window_id() != self.window_id {
+            let (me, id) = (cx.entity(), self.window_id);
+            cx.defer(move |cx| {
+                if let Some(h) = crate::window_hub::handle_of(id, cx) {
+                    let _ = h.update(cx, |_, window, cx| {
+                        me.update(cx, |r, cx| r.sync_focus_with(settled, window, cx))
+                    });
+                }
+            });
+            return;
+        }
         // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
@@ -13624,7 +13639,7 @@ impl Render for Root {
                     .min_h_0()
                     .w_full();
                 row = row.child(self.rail(cx));
-                // A rail icon dropped nowhere (or the drag cancelled): the zones go.
+                // The drag cancelled (Esc): the zones go.
                 if self.rail_drag.is_some() && !cx.has_active_drag() {
                     self.rail_drag = None;
                 }
@@ -13778,6 +13793,22 @@ impl Render for Root {
                         touch_scroll.update(cx, |r, cx| r.touch(cx));
                     }
                 });
+                // A rail icon released outside the window (the system still sends the release
+                // here while the button is held): the view in its own window. Inside the window
+                // the drop targets decide (`RailDrag`).
+                let rail_out = touch_capture.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !cx.has_active_drag() {
+                        return;
+                    }
+                    let vp = window.viewport_size();
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let outside =
+                        x < 0.0 || y < 0.0 || x >= f32::from(vp.width) || y >= f32::from(vp.height);
+                    if outside {
+                        rail_out.update(cx, |r, cx| r.rail_drop_outside(window, cx));
+                    }
+                });
             },
         )
         .absolute()
@@ -13790,6 +13821,12 @@ impl Render for Root {
             .relative()
             .flex()
             .flex_col()
+            // A rail icon dropped outside every drop zone (over the terminal, the tab bar, a
+            // side's own parts): the view in its own window. The zones and the rail take their
+            // drops first (the innermost target takes the drag).
+            .on_drop(cx.listener(|this, d: &left::RailDrag, window, cx| {
+                this.rail_drop(d.0, crate::left_panel::Zone::OwnWindow, window, cx)
+            }))
             // With a window backdrop the material shows through where the terminal fill is translucent.
             .bg(if !self.window.see_through() {
                 hsla(p.bg)
