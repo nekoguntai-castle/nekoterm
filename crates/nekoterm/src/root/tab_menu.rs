@@ -1651,7 +1651,7 @@ mod gpui_tests {
         vcx.run_until_parked();
 
         // Initially terminal accepts clicks.
-        assert!(vcx.read(crate::ui::focus::terminal_accepts_click));
+        assert!(vcx.update(|w, cx| crate::ui::focus::terminal_accepts_click(w, cx)));
 
         // Open shell_menu via Action::NewTabWithShell.
         root.update_in(vcx, |r, window, cx| {
@@ -1662,7 +1662,7 @@ mod gpui_tests {
             Some(ActiveMenu::Shell(_))
         )));
         assert!(
-            !vcx.read(crate::ui::focus::terminal_accepts_click),
+            !vcx.update(|w, cx| crate::ui::focus::terminal_accepts_click(w, cx)),
             "terminal_accepts_click must be false while shell_menu is open"
         );
 
@@ -1674,7 +1674,7 @@ mod gpui_tests {
 
         assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
         assert!(
-            vcx.read(crate::ui::focus::terminal_accepts_click),
+            vcx.update(|w, cx| crate::ui::focus::terminal_accepts_click(w, cx)),
             "terminal_accepts_click must be true after Escape dismisses shell_menu"
         );
     }

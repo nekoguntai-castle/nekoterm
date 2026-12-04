@@ -40,16 +40,12 @@ pub fn is_stale(made: u64, now: u64) -> bool {
     made != now
 }
 
-/// Is a modal dialog open? Set by the root every frame. A dialog covers the content area only:
-/// the tab bar and its buttons stay uncovered and keep their hover, so their tooltips would be
-/// made again over the dialog (rc.4 on-screen item 15). Those use [`chrome_tooltip`].
-#[derive(Default)]
-pub struct DialogOpen(pub bool);
-
-impl Global for DialogOpen {}
-
-fn dialog_open(cx: &App) -> bool {
-    cx.try_global::<DialogOpen>().is_some_and(|d| d.0)
+/// Is a dialog, menu or the palette open in the window the tooltip is drawn in? The root of that
+/// window publishes it in its gate ([`crate::ui::focus::Gate`]). A dialog covers the content area
+/// only: the tab bar and its buttons stay uncovered and keep their hover, so their tooltips would
+/// be made again over the dialog (rc.4 on-screen item 15). Those use [`chrome_tooltip`].
+fn dialog_open(window: &Window, cx: &App) -> bool {
+    crate::ui::focus::WindowGates::read(window, cx, |g| g.is_some_and(|g| g.dialog_open))
 }
 
 thread_local! {
@@ -173,7 +169,7 @@ pub struct TooltipView {
     palette: Palette,
     max_width: f32,
     made_at: u64,
-    /// Window chrome: hidden while a dialog is open (see [`DialogOpen`]).
+    /// Window chrome: hidden while a dialog is open (see [`dialog_open`]).
     chrome: bool,
 }
 
@@ -187,10 +183,10 @@ impl TooltipView {
 }
 
 impl Render for TooltipView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !is_shown(
             self.chrome,
-            dialog_open(cx),
+            dialog_open(window, cx),
             menu_open(),
             is_stale(self.made_at, epoch(cx)),
         ) {
