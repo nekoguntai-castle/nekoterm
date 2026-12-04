@@ -1363,6 +1363,11 @@ impl TerminalView {
     }
 
     /// Update whether broadcast typing is active on this window.
+    pub fn broadcast_flag(&self) -> bool {
+        self.broadcast_active
+    }
+
+    /// Set by `Root::derive_broadcast_flags` only.
     pub fn set_broadcast_active(&mut self, active: bool) {
         self.broadcast_active = active;
     }
