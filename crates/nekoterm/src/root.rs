@@ -2572,6 +2572,9 @@ impl Root {
                     SshEvent::LeaveFiles => {}
                     SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    SshEvent::SeparateConnection => {
+                        this.separate_connection_question(id, window, cx)
+                    }
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
@@ -3163,20 +3166,6 @@ impl Root {
             && let Some(svc) = app::services(cx)
         {
             svc.ssh_pool().detach_all();
-        }
-        for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
-        }
-        for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
         }
         self.apply_to_panes(window, cx);
         self.apply_sizes(window, cx);
@@ -4966,6 +4955,92 @@ impl Root {
         self.connect_pane_with_mode(pane, false, auto, window, cx)
     }
 
+    /// One entry per SSH pane of this window that runs on a live connection: tabs' panes (labelled
+    /// with the tab) and docked Files panes (a tab number of their own).
+    fn collect_sharers(&self, cx: &gpui::App) -> Vec<crate::share_chip::Sharer> {
+        let wid = self.window_id.as_u64();
+        let mut out = Vec::new();
+        for t in &self.ws.tabs {
+            for id in t.all_panes() {
+                let Some(Pane::Ssh(v)) = self.ws.pane(id).map(|p| &p.view) else {
+                    continue;
+                };
+                if let Some(conn) = v.read(cx).share_conn_id() {
+                    out.push(crate::share_chip::Sharer {
+                        conn,
+                        window: wid,
+                        tab: t.id,
+                        view: v.entity_id().as_u64(),
+                        label: t.title.clone(),
+                    });
+                }
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view
+                && let Some(conn) = v.read(cx).share_conn_id()
+            {
+                out.push(crate::share_chip::Sharer {
+                    conn,
+                    window: wid,
+                    tab: (1 << 63) | v.entity_id().as_u64(),
+                    view: v.entity_id().as_u64(),
+                    label: "Files panel".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Publish this window's SSH panes for the Shared chips, and redraw the other windows when that
+    /// changed what anyone can see. Called from the events that change it (a pane's connection, a
+    /// tab or dock coming or going, a window closing); no draw code writes it.
+    fn sync_share_roster(&self, cx: &mut Context<Self>) {
+        // A closing window has forgotten its panes and must not list them again.
+        if self.closing_window {
+            return;
+        }
+        let list = self.collect_sharers(cx);
+        if crate::share_chip::publish(self.window_id.as_u64(), list, cx) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// "Use a separate connection" on the Shared chip of a pane: ask, then reconnect the pane on its
+    /// own connection (the other tabs keep theirs and the tunnels on it).
+    fn separate_connection_question(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.pane_any(id).map(|p| p.title.clone()) else {
+            return;
+        };
+        let siblings = match self.pane_any(id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => v.read(cx).share_conn_id().map_or(0, |c| {
+                crate::share_chip::siblings_for_view(c, v.entity_id().as_u64(), cx)
+            }),
+            _ => 0,
+        };
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "Use a separate connection?".into(),
+            message: crate::share_chip::separate_question(&title, siblings),
+            confirm_label: "Reconnect".into(),
+            danger: true,
+            starts_on_confirm: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |window, cx| {
+                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
     /// Connect a pane's session again on a brand-new independent SSH transport.
     fn connect_pane_again_fresh(
         &mut self,
@@ -5246,6 +5321,8 @@ impl Root {
     }
 
     fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
         // The window is named after the application and the active pane's working directory. A
         // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
         // and often noise.
@@ -5747,6 +5824,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        // Its panes leave the roster; the other windows' chips follow.
+        crate::share_chip::forget_window(self.window_id.as_u64(), cx);
+        cx.refresh_windows();
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
@@ -5872,6 +5952,7 @@ impl Root {
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
+        self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
         let moved_ssh: Vec<gpui::EntityId> = detached
             .panes
@@ -5970,6 +6051,7 @@ impl Root {
         self.select(idx, window, cx);
         self.sync_broadcast_views(cx);
         self.pump_x11_asks(window, cx);
+        self.sync_share_roster(cx);
         self.pump_agent_fwd_asks(window, cx);
         cx.notify();
         inserted_tab_id
@@ -6326,6 +6408,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_share_roster(cx);
         if self.ws.is_empty() {
             if crate::window_hub::is_last_window(self.window_id, cx) {
                 cx.defer(move |cx| {
@@ -9319,7 +9402,9 @@ impl Root {
                 .pending_ledger_resumes
                 .queue(host_key.clone(), entry, expected_dest)
             {
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -9588,7 +9673,9 @@ impl Root {
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
                 let Some(v) = view else { return };
-                let start = v.read(cx).start_for_files();
+                let start = v
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 self.open_ssh_at(
                     start,
                     SavedSecrets::default(),
@@ -13596,13 +13683,16 @@ impl Root {
                         );
                         let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
                             Pane::Ssh(v) => {
-                                let n = v.read(cx).shared_channels();
+                                let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                                 (n > 1).then_some(n)
                             }
                             _ => None,
                         });
                         match shared {
-                            Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                            Some(n) => format!(
+                                "{base}\n{}",
+                                crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                            ),
                             None => base,
                         }
                     },
