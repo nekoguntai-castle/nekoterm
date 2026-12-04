@@ -67,32 +67,29 @@ pub fn has_stored_secret(keys: &[nekoterm_store::SecretKey], owners: &[&str]) ->
     keys.iter().any(|k| owners.contains(&k.owner.as_str()))
 }
 
-/// Set once the session has been told that the keychain is not being used.
-static KEYCHAIN_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The keychain works again (a successful "Try again"): the next failure is news again.
+/// The keychain works again (a successful "Try again" or read): the lasting status goes, and the
+/// next failure is news again.
 pub fn reset_keychain_note() {
-    KEYCHAIN_NOTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::lasting_status::keychain_ok();
 }
 
 /// The note for a connection whose saved passwords could not be used. A keychain that does not
-/// answer (or whose wait was cancelled) is the same story for every connection of the session, so
-/// it is told once; any other error is specific to this connection and always shown.
+/// answer (or whose wait was cancelled) is the same story for every connection of the session: it
+/// becomes the lasting status every password prompt shows (`lasting_status`), and the note
+/// itself is made once. Any other error is specific to this connection and always shown.
 fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<String> {
+    let text = crate::app::describe_store_error_for(services, e);
     if matches!(
         e,
         StoreError::KeychainNotAnswering
             | StoreError::KeychainCancelled
             | StoreError::KeychainStillWaiting
             | StoreError::KeychainNotRunning
-    ) && KEYCHAIN_NOTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    ) && !crate::lasting_status::keychain_failed(&text)
     {
         return None;
     }
-    Some(format!(
-        "{what}: {}",
-        crate::app::describe_store_error_for(services, e)
-    ))
+    Some(format!("{what}: {text}"))
 }
 
 /// `defaults` are read from ssh_config **once** by the caller (on this worker thread: see
@@ -460,7 +457,7 @@ mod tests {
     #[test]
     fn the_keychain_note_is_shown_once_per_session_but_other_errors_always() {
         let (svc, _store) = services_with_vault();
-        KEYCHAIN_NOTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        reset_keychain_note();
         let first = keychain_note(
             "Saved passwords are unavailable",
             &svc,
@@ -474,14 +471,28 @@ mod tests {
             );
             assert!(keychain_note("x", &svc, &StoreError::KeychainCancelled).is_none());
         }
+        // The toast is made once, but the reason stays for every later tab's password prompt.
+        let line = crate::lasting_status::keychain_prompt_line(
+            crate::lasting_status::keychain_reason().as_deref(),
+        );
+        assert!(
+            line.is_some_and(|l| l.contains("did not answer")),
+            "the lasting status stays after the one-time note"
+        );
         assert!(
             keychain_note("x", &svc, &StoreError::Keychain("boom".into())).is_some(),
             "an error specific to this connection is always shown"
         );
         // A successful "Try again" makes the next failure news again.
         reset_keychain_note();
+        assert_eq!(
+            crate::lasting_status::keychain_reason(),
+            None,
+            "cleared when it answers"
+        );
         assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_some());
         assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_none());
+        reset_keychain_note();
     }
 
     fn weak_vault(store: &Store) -> nekoterm_store::Vault {

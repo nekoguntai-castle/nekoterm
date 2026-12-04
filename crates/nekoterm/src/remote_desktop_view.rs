@@ -1717,6 +1717,12 @@ impl Render for RemoteDesktopView {
                             )
                             .child(field.clone())
                             .when_some(error.clone(), |d, e| d.child(message(e, p.danger)))
+                            .when_some(
+                                crate::lasting_status::keychain_prompt_line(
+                                    crate::lasting_status::keychain_reason().as_deref(),
+                                ),
+                                |d, l| d.child(message(l, p.warn)),
+                            )
                             .when(can_save, |d| {
                                 d.child(checkbox(
                                     "rd-save-pw",

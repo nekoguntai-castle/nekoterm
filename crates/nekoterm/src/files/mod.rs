@@ -1,6 +1,6 @@
 //! The Files pane: one remote folder listing, the operations on it and the transfer strip.
 //!
-//! The pane lirate_limit: crate::update::hooks::files_rate_limit(),es inside an [`SshView`](crate::ssh_view::SshView) in "files" mode: that view makes
+//! The pane lives inside an [`SshView`](crate::ssh_view::SshView) in "files" mode: that view makes
 //! the connection (trust, unlock and password prompts, reconnect) and hands this view each SFTP
 //! session it gets. This view keeps what must outlive a reconnect: the listing, the selection and
 //! the transfer queue with the ledgers of its partial files, so a transfer that was running when
@@ -4057,9 +4057,7 @@ impl FilesView {
             conflict: ConflictPolicy::Ask,
             resume_key: self.resume_key.clone(),
             // For the end-to-end scripts: a transfer slow enough to be paused and cancelled.
-            rate_limit: std::env::var("NEKOTERM_FILES_RATE_LIMIT")
-                .ok()
-                .and_then(|v| v.parse().ok()),
+            rate_limit: crate::update::hooks::files_rate_limit(),
             ..TransferOptions::default()
         }
     }

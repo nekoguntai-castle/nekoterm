@@ -62,10 +62,17 @@ The gpui layout tests (`ui/widgets.rs`, and `settings_ui/layout_sweep.rs`, which
 
 ## Test hooks
 
-Environment variables that exist for the end-to-end scripts (they run release builds, so they are not compiled out) and can only make
+Environment variables that exist for the end-to-end scripts and can only make
 the app more cautious or point it at throwaway data: `NEKOTERM_DATA_DIR`, `NEKOTERM_SSH_CONFIG`, `NEKOTERM_KNOWN_HOSTS`, and
 `NEKOTERM_TEST_NO_X11_DISPLAY=1` (the app behaves as if no local X display existed, so X11 forwarding is skipped; the scripts cannot unset
 `DISPLAY` for a window that needs it).
+
+`NEKOTERM_FILES_RATE_LIMIT` (bytes per second for every Files transfer), `NEKOTERM_OFFER_SECONDS` (the "save password?" countdown) and
+`NEKOTERM_NO_SHELL_HINT` (no shell integration toast over screenshots) are read only by a build with the cargo feature `test-hooks`
+(`cargo build --release -p nekoterm --features test-hooks`; `update-test-hooks` includes it); a normal build ignores them. The CI `build`
+job builds the binary the end-to-end scripts run that way, `scripts/ci/e2e-run.sh` refuses a binary whose `--version` does not say
+"test hooks" or says "update test hooks" (that one is for `scripts/e2e-update.sh` only), and `scripts/ci/check-no-test-hooks.sh` still
+fails if a normal `--workspace --all-targets` build says "test hooks". To run an e2e script by hand, build with that feature first.
 
 The update check has its own, stricter hooks: only a build with the cargo feature `update-test-hooks` (never a release build; `--version`
 and the log say so) can be pointed at a local server and a throwaway public key (`NEKOTERM_UPDATE_TEST_BASE`, `NEKOTERM_UPDATE_TEST_KEY`,

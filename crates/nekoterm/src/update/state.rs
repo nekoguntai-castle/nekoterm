@@ -487,6 +487,12 @@ impl<F: Held> Machine<F> {
         Some(v)
     }
 
+    /// "Reset" next to the skipped version: the automatic check may offer it again. Remembered in
+    /// memory (the caller removes the stored row). Returns the version that was skipped, if any.
+    pub fn clear_skipped(&mut self) -> Option<Version> {
+        self.record.skipped.take()
+    }
+
     // ---- installing
 
     /// The user clicked Install (`installable`: this build can run an installer for the offer).
@@ -1256,6 +1262,23 @@ mod tests {
             Some(900),
             "the last check was reverted"
         );
+    }
+
+    #[test]
+    fn resetting_the_skip_clears_it_and_the_automatic_check_offers_it_again() {
+        let (mut m, _) = ready();
+        assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
+        assert_eq!(m.record().skipped(), Some(v(0, 2, 0)));
+        assert_eq!(m.clear_skipped(), Some(v(0, 2, 0)));
+        assert_eq!(
+            m.record().skipped(),
+            None,
+            "the Updates page has nothing to show"
+        );
+        assert_eq!(m.clear_skipped(), None, "a second reset finds nothing");
+        // A reload that read the store before the reset reached it cannot bring the skip back.
+        m.load_record(Some(50), Some(v(0, 2, 0)));
+        assert_eq!(m.record().skipped(), None);
     }
 
     #[test]

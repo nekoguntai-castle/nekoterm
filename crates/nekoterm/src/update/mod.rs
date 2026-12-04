@@ -25,6 +25,7 @@ pub(crate) mod hooks;
 pub mod mark;
 pub mod restore;
 pub mod state;
+pub mod status;
 mod strip;
 
 use crate::app;
@@ -189,6 +190,27 @@ impl UpdateController {
     /// Is updating on in this build (its version parses)?
     pub fn enabled(&self) -> bool {
         self.m.enabled()
+    }
+    /// Why the automatic check is not running (empty: it runs), for the Updates page.
+    pub fn checks_off_reasons(&self, cx: &gpui::App) -> Vec<status::OffReason> {
+        status::checks_off(self.m.auto(), !self.env_eligible, app::is_temporary(cx))
+    }
+    /// The version the person skipped, if any.
+    pub fn skipped(&self) -> Option<Version> {
+        self.m.record().skipped()
+    }
+    /// "Reset" next to the skipped version: the automatic check may announce it again.
+    pub fn reset_skipped(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self.m.clear_skipped() {
+            eprintln!("nekoterm: update: the skip of {v} was reset");
+            self.store_write(
+                |s| {
+                    s.extra.remove(KEY_SKIPPED);
+                },
+                cx,
+            );
+        }
+        cx.notify();
     }
     /// Seconds since the epoch of the last completed check, if any.
     pub fn last_check(&self) -> Option<u64> {
