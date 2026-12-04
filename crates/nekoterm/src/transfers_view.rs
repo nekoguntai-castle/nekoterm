@@ -614,6 +614,10 @@ pub fn folder_to_show(row: &UnifiedTransferRow) -> Option<std::path::PathBuf> {
         return None;
     }
     let p = std::path::Path::new(&row.local_path);
+    // A relative path names a folder of whatever the working directory is: not offered.
+    if !p.is_absolute() {
+        return None;
+    }
     if row.is_dir {
         return Some(p.to_path_buf());
     }
@@ -1669,6 +1673,14 @@ mod tests {
 
     #[test]
     fn a_finished_transfer_with_a_local_path_offers_show_in_folder() {
+        // An absolute path on this system (a drive on Windows).
+        let abs = |p: &str| {
+            if cfg!(windows) {
+                format!("C:{p}")
+            } else {
+                p.to_string()
+            }
+        };
         let mut r = live_row(
             "a",
             TransferProtocol::Sftp,
@@ -1676,9 +1688,10 @@ mod tests {
             1000,
             1,
         );
+        r.local_path = abs("/tmp/a.bin");
         assert_eq!(
             folder_to_show(&r),
-            Some(std::path::PathBuf::from("/tmp")),
+            Some(std::path::PathBuf::from(abs("/tmp"))),
             "the folder that holds the file"
         );
         assert_eq!(row_actions(&r).first(), Some(&RowAction::ShowInFolder));
@@ -1686,10 +1699,10 @@ mod tests {
         assert!(!RowAction::ShowInFolder.is_primary());
         // A folder transfer: the folder itself.
         r.is_dir = true;
-        r.local_path = "/tmp/photos".into();
+        r.local_path = abs("/tmp/photos");
         assert_eq!(
             folder_to_show(&r),
-            Some(std::path::PathBuf::from("/tmp/photos"))
+            Some(std::path::PathBuf::from(abs("/tmp/photos")))
         );
         // Not finished, or no local path (or only a bare name): not offered.
         for st in [
@@ -1709,6 +1722,18 @@ mod tests {
         x.is_dir = false;
         x.local_path = "a.bin".into();
         assert_eq!(folder_to_show(&x), None);
+        // A relative path (a folder of whatever the working directory is): not offered.
+        for (p, dir) in [("dl/a.bin", false), ("dl", true), ("./a.bin", false)] {
+            x.local_path = p.into();
+            x.is_dir = dir;
+            assert_eq!(folder_to_show(&x), None, "{p}");
+        }
+        if cfg!(windows) {
+            // Rooted but without a drive: relative to the current drive.
+            x.local_path = "/tmp/a.bin".into();
+            x.is_dir = false;
+            assert_eq!(folder_to_show(&x), None);
+        }
         // A finished saved row: Show in folder, then Remove.
         let mut e = ledger_entry(
             "sftp:y",
@@ -1717,7 +1742,7 @@ mod tests {
             TransferStatus::Completed,
             1,
         );
-        e.local_path = "/home/u/Downloads/y.bin".into();
+        e.local_path = abs("/home/u/Downloads/y.bin");
         assert_eq!(
             row_actions(&row_from_ledger(&e)),
             vec![RowAction::ShowInFolder, RowAction::Remove]

@@ -327,10 +327,14 @@ impl Root {
             self.quick_drawer_prev_mode = self
                 .quick_drawer_prev_mode
                 .after_load(self.panel_saved, saved);
+            // Where the Files icon hid the file views is kept only for the panel's own write.
+            self.view_last = self
+                .view_last
+                .after_load(self.panel_saved, saved)
+                .record(state.sides);
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
-            self.view_last = self.view_last.record(state.sides);
             // A layout of the old Remote / Local / Both switch was just moved to the two browser
             // views: write it back now, which removes the old key, so the next start does not
             // move a later choice again.
@@ -2825,6 +2829,16 @@ impl Root {
         self.apply_rail(next, window, cx);
     }
 
+    /// The running transfers count of the status bar: History comes up (its window, else the
+    /// file views with History drawn, `left_panel::history_show`); never hides it.
+    pub(crate) fn show_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bring_up_view_window(View::Transfers, cx) {
+            return;
+        }
+        let next = left_panel::history_show(self.rail_state());
+        self.apply_rail(next, window, cx);
+    }
+
     /// What the rail's clicks, drags and menu work on: what each side shows, whether the sides
     /// are open, and where each view was last.
     fn rail_state(&self) -> left_panel::RailState {
@@ -4158,6 +4172,18 @@ impl Root {
                 continue;
             };
             let label = match z {
+                // A Files drag over a file view's quarter: the file views gather above or below
+                // the side's other place (`left_panel::files_place`).
+                Zone::Above(v) | Zone::Below(v)
+                    if dragged == Some(Icon::Files) && v.family() == left_panel::Family::Files =>
+                {
+                    let above = matches!(z, Zone::Above(_));
+                    match (left_panel::files_stack_partner(self.rail_state(), v), above) {
+                        (Some(o), true) => format!("Stack above {}", o.label()),
+                        (Some(o), false) => format!("Stack below {}", o.label()),
+                        (None, _) => "Gather files here".to_string(),
+                    }
+                }
                 Zone::Above(v) => format!("Stack above {}", v.label()),
                 // The same family joins as a tab, another takes its place (`left_panel::place`).
                 Zone::Middle(v)

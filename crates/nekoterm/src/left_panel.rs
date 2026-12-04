@@ -1495,13 +1495,33 @@ impl LastSides {
         }
     }
 
+    /// The value after the settings were read again: `old` and `new` are the saved sides before
+    /// and after. The panel's own write read back keeps where the Files icon hid the file
+    /// views; another layout (an import, an edit of the settings file) forgets it, as it is
+    /// not the layout they were hidden from (as [`QuickBack::after_load`]).
+    pub fn after_load(self, old: Sides, new: Sides) -> LastSides {
+        if old == new {
+            self
+        } else {
+            LastSides {
+                files: FilesBack::default(),
+                ..self
+            }
+        }
+    }
+
     /// Every view `sides` holds (a tab that is not active too: that is where it is) is
-    /// remembered on its side.
+    /// remembered on its side. Sides that hold a file view make where the Files icon hid them
+    /// stale (they moved, or came back), so that is forgotten: its next click brings them where
+    /// they were last. [`files_hide`] remembers after it took them off, so its own record stays.
     pub fn record(mut self, sides: Sides) -> LastSides {
         for side in Side::BOTH {
             for v in sides.get(side).into_iter().flat_map(PanelMode::members) {
                 self.sides[v.index()] = side;
             }
+        }
+        if View::FILES.into_iter().any(|v| sides.holds(v)) {
+            self.files = FilesBack::default();
         }
         self
     }
@@ -1836,26 +1856,38 @@ pub fn transfers_panel_needed(open: bool, sides: Sides, folded: bool) -> bool {
     open && sides.shows(View::Transfers) && !folded
 }
 
-/// The History shortcut (the old Transfers one): the file views come up with History the active
-/// tab ([`files_show`]), or, when History is the drawn tab already, the docked file views are
-/// hidden as by the Files icon ([`files_hide`]). In its own window it stays there (the root
-/// brings the window up). A History tab that is not active (or on collapsed sides) becomes the
-/// active tab, the sides open as they were.
+/// The History shortcut (the old Transfers one): History comes up ([`history_show`]), or, when
+/// it is the drawn tab already, the file views of its place are hidden as by the Files icon
+/// (the icon brings them back; file views in another place stay). In its own window it stays
+/// there (the root brings the window up).
 pub fn history_toggle(s: RailState) -> RailState {
     let t = View::Transfers;
-    if s.floats.holds(t) {
-        s
-    } else if s.is_shown(t) {
-        files_hide(s)
-    } else if s.sides.holds(t) {
-        s.with(s.sides.activate(t))
+    if s.floats.holds(t) || !s.is_shown(t) {
+        return history_show(s);
+    }
+    let place = s
+        .sides
+        .side_of(t)
+        .and_then(|side| s.sides.get(side))
+        .and_then(|m| m.cell_holding(t))
+        .map_or(t.bit(), |c| c.members & files_free(s));
+    files_hide_some(s, place)
+}
+
+/// The running transfers count of the status bar (and the shortcut when History is not drawn):
+/// the file views come up as the Files icon brings them ([`files_show`]: collapsed sides open as
+/// they were, the views in no place join a file place), History the drawn tab. Never hides.
+/// In its own window it stays there (the root brings the window up).
+pub fn history_show(s: RailState) -> RailState {
+    let t = View::Transfers;
+    if s.floats.holds(t) || s.is_shown(t) {
+        return s;
+    }
+    let next = files_show(s, Some(t));
+    if next.is_shown(t) {
+        next
     } else {
-        let next = files_show(s, Some(t));
-        if next.sides.holds(t) {
-            next
-        } else {
-            s.show(s.home(t), PanelMode::alone(t))
-        }
+        s.show(s.home(t), PanelMode::alone(t))
     }
 }
 
@@ -1884,6 +1916,13 @@ fn sides_without(sides: Sides, bits: u8) -> Sides {
 /// the same way. When they were all the sides showed, the sides collapse instead and keep them
 /// (as a click on the only view on screen does). Views in their own windows are not touched.
 pub fn files_hide(s: RailState) -> RailState {
+    files_hide_some(s, files_free(s))
+}
+
+/// [`files_hide`] for the file views of `bits` only (the History shortcut hides the views of
+/// History's place). Where the file views were is remembered; when others stay docked that is
+/// forgotten again ([`LastSides::record`]), and the icon's next click hides those.
+fn files_hide_some(s: RailState, bits: u8) -> RailState {
     if !files_docked(s) {
         return s;
     }
@@ -1891,7 +1930,7 @@ pub fn files_hide(s: RailState) -> RailState {
         last: s.last.with_files(s.sides),
         ..s
     };
-    let rest = sides_without(s.sides, files_free(s));
+    let rest = sides_without(s.sides, bits);
     if rest.is_empty() {
         s.collapsed()
     } else {
@@ -2023,15 +2062,17 @@ fn files_group(s: RailState) -> Option<Cell> {
 /// place there as the outer one (the side's other place gives way); of an empty or collapsed
 /// side, alone. A docked view's upper or lower quarter stacks the place above or below that
 /// view's place; its middle takes that place (its views are hidden). A file view's own middle
-/// gathers every file view in its place as tabs; its quarters change nothing. Outside every
-/// zone each file view goes to a window of its own (a window holds one view).
+/// gathers every file view in its place as tabs; its upper or lower quarter gathers them as one
+/// place above or below the side's other place ([`files_stack_partner`]), alone on the side
+/// when there is none. Let go outside every zone nothing happens: "Own windows" is in the
+/// icon's menu ([`files_choose`]), so a slip of the mouse never opens three windows.
 pub fn files_place(s: RailState, z: Zone) -> RailState {
     let Some(group) = files_group(s) else {
         return s;
     };
     let rest = sides_without(s.sides, group.members);
     match z {
-        Zone::OwnWindow => views_in(group.members).fold(s, RailState::own_window),
+        Zone::OwnWindow => s,
         Zone::Edge(side) => {
             let mode = match rest.get(side) {
                 Some(m) if s.open => {
@@ -2082,8 +2123,16 @@ pub fn files_place(s: RailState, z: Zone) -> RailState {
                         }
                     })
                     .collect(),
-                // Beside a place of its own views: nothing to stack beside.
-                _ if carried => return s,
+                // A quarter of a file view: the side's other place (less the file views) is
+                // what they stack against; with none they are alone on the side.
+                _ if carried => {
+                    let other = stack_partner_cell(mode, group.members);
+                    match other {
+                        Some(c) if matches!(z, Zone::Above(_)) => vec![group, c],
+                        Some(c) => vec![c, group],
+                        None => vec![group],
+                    }
+                }
                 // Stacked above or below that place; the side's other place gives way (two at
                 // most), as for one view.
                 _ => match mode.cell_holding(o) {
@@ -2100,6 +2149,24 @@ pub fn files_place(s: RailState, z: Zone) -> RailState {
     }
 }
 
+/// The first place of `mode` that is left when the file views of `members` are taken out.
+fn stack_partner_cell(mode: PanelMode, members: u8) -> Option<Cell> {
+    mode.cells()
+        .find_map(|c| views_in(members).try_fold(c, |c, v| c.without(v)))
+}
+
+/// What a Files icon drag over a quarter of the file view `o` stacks the file views against:
+/// the drawn view of the other place on `o`'s side (its band names it). None when they would be
+/// alone on the side, or `o` is not a docked file view the drag carries.
+pub fn files_stack_partner(s: RailState, o: View) -> Option<View> {
+    let group = files_group(s)?;
+    if group.members & o.bit() == 0 || !s.open {
+        return None;
+    }
+    let mode = s.sides.get(s.sides.side_of(o)?)?;
+    stack_partner_cell(mode, group.members).map(|c| c.active)
+}
+
 /// Would the Files icon let go on `side`'s edge strip add its place to what the side shows (its
 /// band says so)? Not when the side is empty or collapsed, or holds only file views.
 pub fn files_edge_adds(s: RailState, side: Side) -> bool {
@@ -2107,7 +2174,7 @@ pub fn files_edge_adds(s: RailState, side: Side) -> bool {
 }
 
 /// The entries of the Files icon's menu: Dock left and Dock right (the file views as one place
-/// alone on that side), Own window (each in a window of its own) and Hide (when some are
+/// alone on that side), Own windows (each docked one in a window of its own) and Hide (when some are
 /// docked). Only choices that change something.
 pub fn files_menu_choices(s: RailState) -> Vec<Choice> {
     let mut out = Vec::new();
@@ -2146,7 +2213,11 @@ pub fn files_choose(s: RailState, c: Choice) -> RailState {
             }
             None => s,
         },
-        Choice::OwnWindow => files_place(s, Zone::OwnWindow),
+        // The docked ones only: a hidden file view stays hidden.
+        Choice::OwnWindow => View::FILES
+            .into_iter()
+            .filter(|v| s.open && s.sides.holds(*v))
+            .fold(s, RailState::own_window),
         Choice::Hide => files_hide(s),
         Choice::StackWith(o) => files_place(s, Zone::Below(o)),
     }
@@ -4258,13 +4329,10 @@ mod tests {
         // A click on the only shown browser collapses the panel.
         assert_eq!(click(local, LocalFiles), rs(PanelMode::LOCAL_FILES, false));
         // History and Quick commands work beside This computer too (History's shortcut hides
-        // the file views as the Files icon does: here all the sides showed, so they collapse).
+        // the file views of its own place only: This computer stays).
         let h = history_toggle(rs(PanelMode::pair(LocalFiles, Transfers), true));
-        assert!(!h.open);
-        assert_eq!(
-            h.sides,
-            Sides::left_only(PanelMode::pair(LocalFiles, Transfers))
-        );
+        assert!(h.open);
+        assert_eq!(h.sides, Sides::left_only(PanelMode::LOCAL_FILES));
         assert_eq!(
             qt(
                 rs(PanelMode::pair(LocalFiles, QuickCommands), true),
@@ -6997,18 +7065,23 @@ mod tests {
         let m = files_place(s, Zone::Middle(Bookmarks));
         assert_eq!(m.sides.left, Some(files_place_of(Files)));
         assert!(!m.present(Bookmarks));
-        // A file view's middle gathers them all in its place; its quarters change nothing.
+        // A file view's middle gathers them all in its place; its quarters gather them above or
+        // below the side's other place (alone when there is none).
         let g = files_place(s, Zone::Middle(LocalFiles));
         assert_eq!(g.sides.right.map(|m| m.tabs(m.first()).len()), Some(3));
         assert_eq!(g.sides.left, Some(PanelMode::BOOKMARKS));
-        assert_eq!(files_place(s, Zone::Below(Files)), s);
-        assert_eq!(files_place(s, Zone::Above(LocalFiles)), s);
-        // Outside every zone: each in a window of its own.
+        let below = files_place(s, Zone::Below(Files));
+        assert_eq!(
+            below.sides.left.map(|m| (m.first(), m.second())),
+            Some((Bookmarks, Some(Files)))
+        );
+        assert_eq!(below.sides.right, None);
+        let alone = files_place(s, Zone::Above(LocalFiles));
+        assert_eq!(alone.sides.right, Some(files_place_of(Files)));
+        assert_eq!(alone.sides.left, Some(PanelMode::BOOKMARKS));
+        // Outside every zone: nothing happens ("Own windows" is in the menu).
         let w = files_place(s, Zone::OwnWindow);
-        for v in View::FILES {
-            assert!(w.floats.holds(v) && !w.sides.holds(v), "{v:?}");
-        }
-        assert_eq!(w.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(w, s);
         // The menu: Dock right puts the place alone there.
         let d = files_choose(s, Choice::Dock(Side::Right));
         assert_eq!(d.sides.right, Some(files_place_of(Files)));
@@ -7020,7 +7093,7 @@ mod tests {
         assert!(!out.sides.right.is_some_and(|m| m.holds(LocalFiles)));
         let back = place(out, LocalFiles, Zone::Middle(Files));
         assert_eq!(back.sides.right.map(|m| m.tabs(m.first()).len()), Some(3));
-        for st in [r, l, a, b, m, g, w, d, out, back] {
+        for st in [r, l, a, b, m, g, below, alone, d, out, back] {
             whole(st);
         }
     }
@@ -7035,13 +7108,20 @@ mod tests {
         // No file view: the place of three opens, History drawn.
         let n = history_toggle(rs(PanelMode::BOOKMARKS, true));
         assert_eq!(n.sides, Sides::left_only(files_place_of(Transfers)));
-        // Collapsed with it in the panel: the panel opens as it was, History drawn.
+        // Collapsed with it in the panel: the panel opens as it was, History drawn, and This
+        // computer (in no place) joins the first file place as the Files icon brings it.
         let kept = rs(PanelMode::pair(Files, Transfers), false);
+        let k = history_toggle(kept);
+        assert!(k.open && k.is_shown(Transfers));
+        assert_eq!(k.sides.left.map(|m| m.tabs(Files).len()), Some(2));
         assert_eq!(
-            history_toggle(kept),
-            rs(PanelMode::pair(Files, Transfers), true)
+            k.sides
+                .left
+                .map(|m| m.cell_of(Transfers) != m.cell_of(Files)),
+            Some(true)
         );
-        // Drawn: the file views are hidden as by the Files icon (the bookmarks stay), and the
+        whole(k);
+        // Drawn: the file views of its place are hidden as by the Files icon (the bookmarks stay), and the
         // next press brings them back with History drawn.
         let both = two(Some(PanelMode::pair(Bookmarks, Transfers)), None);
         let hid = history_toggle(both);
@@ -7090,6 +7170,149 @@ mod tests {
         let s = two(d.sides.left, d.sides.right);
         let back = files_click(files_click(s));
         assert_eq!(back.sides, s.sides);
+    }
+
+    #[test]
+    fn the_files_icon_forgets_where_it_hid_them_once_they_move() {
+        use View::LocalFiles;
+        // The three on the left, the bookmarks on the right: hidden and shown by the icon,
+        // then dragged to the right edge and closed tab by tab. The next click brings them
+        // where they were last (the right), not where the icon once hid them.
+        let s = two(Some(files_place_of(LocalFiles)), Some(PanelMode::BOOKMARKS));
+        let shown = files_click(files_click(s));
+        assert_eq!(shown.sides.side_of(LocalFiles), Some(Side::Left));
+        let moved = files_place(shown, Zone::Edge(Side::Right));
+        assert_eq!(moved.sides.side_of(LocalFiles), Some(Side::Right));
+        let closed = View::FILES.into_iter().fold(moved, close_tab);
+        assert!(View::FILES.into_iter().all(|v| !closed.present(v)));
+        let back = files_click(closed);
+        for v in View::FILES {
+            assert_eq!(back.sides.side_of(v), Some(Side::Right), "{v:?}: {back:?}");
+        }
+        whole(back);
+        // A layout read from the settings that is not the panel's own write: forgotten too.
+        let hidden = files_click(s);
+        assert_ne!(hidden.last.files, FilesBack::default());
+        assert_eq!(
+            hidden.last.after_load(hidden.sides, hidden.sides),
+            hidden.last,
+            "its own write read back keeps it"
+        );
+        let other = Sides::left_only(PanelMode::BOOKMARKS);
+        let fresh = hidden.last.after_load(hidden.sides, other);
+        assert_eq!(fresh.files, FilesBack::default());
+        assert_eq!(fresh.get(LocalFiles), hidden.last.get(LocalFiles));
+    }
+
+    #[test]
+    fn a_files_drag_on_a_file_views_quarter_stacks_them_beside_the_other_place() {
+        use View::LocalFiles;
+        // This computer above the bookmarks on the left, Server on the right.
+        let s = two(
+            Some(PanelMode::pair(LocalFiles, Bookmarks)),
+            Some(PanelMode::FILES),
+        );
+        let a = files_place(s, Zone::Above(LocalFiles));
+        assert_eq!(
+            a.sides.left.map(|m| (m.first(), m.second())),
+            Some((LocalFiles, Some(Bookmarks)))
+        );
+        assert_eq!(a.sides.left.map(|m| m.tabs(LocalFiles).len()), Some(3));
+        assert_eq!(a.sides.right, None);
+        let b = files_place(s, Zone::Below(LocalFiles));
+        assert_eq!(
+            b.sides.left.map(|m| (m.first(), m.second())),
+            Some((Bookmarks, Some(LocalFiles)))
+        );
+        assert_eq!(b.sides.right, None);
+        // Server's side has no other place: they gather there alone.
+        for z in [Zone::Above(Files), Zone::Below(Files)] {
+            let g = files_place(s, z);
+            assert_eq!(g.sides.right.map(|m| m.second()), Some(None));
+            assert_eq!(g.sides.right.map(|m| m.tabs(m.first()).len()), Some(3));
+            assert_eq!(g.sides.left, Some(PanelMode::BOOKMARKS));
+        }
+        // What the bands name: the place stacked against, none when they gather alone.
+        assert_eq!(files_stack_partner(s, LocalFiles), Some(Bookmarks));
+        assert_eq!(files_stack_partner(s, Files), None);
+        assert_eq!(files_stack_partner(s, Bookmarks), None);
+        for st in [a, b] {
+            assert!(!st.same(s));
+            whole(st);
+        }
+    }
+
+    #[test]
+    fn letting_the_files_icon_go_outside_every_zone_opens_no_window() {
+        use View::LocalFiles;
+        // Server below the bookmarks, This computer on the right, History hidden.
+        let s = two(
+            Some(PanelMode::pair(Bookmarks, Files)),
+            Some(PanelMode::LOCAL_FILES),
+        );
+        let w = files_place(s, Zone::OwnWindow);
+        assert_eq!(w, s);
+        assert_eq!(w.floats, Floats::NONE);
+        // "Own windows" in its menu: the docked ones only (History stays hidden).
+        let m = files_choose(s, Choice::OwnWindow);
+        assert!(m.floats.holds(Files) && m.floats.holds(LocalFiles));
+        assert!(!m.present(Transfers), "{m:?}");
+        assert_eq!(m.sides.left, Some(PanelMode::BOOKMARKS));
+        // All hidden: nothing to put in a window, not offered.
+        let h = files_click(s);
+        assert_eq!(files_choose(h, Choice::OwnWindow), h);
+        assert!(!files_menu_choices(h).contains(&Choice::OwnWindow));
+    }
+
+    #[test]
+    fn the_history_action_hides_only_its_place_and_the_count_never_hides() {
+        // History drawn on the left, Server on the right: only History's place goes.
+        let s = two(
+            Some(PanelMode::pair(Bookmarks, Transfers)),
+            Some(PanelMode::FILES),
+        );
+        let h = history_toggle(s);
+        assert!(h.open);
+        assert_eq!(h.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(h.sides.right, Some(PanelMode::FILES), "Server stays");
+        // The status bar's count: brings History up, never hides it.
+        assert_eq!(history_show(s), s);
+        let shown = history_show(h);
+        assert!(shown.is_shown(Transfers));
+        assert_eq!(history_show(shown), shown);
+        // History a tab that is not drawn: the family comes back as the Files icon brings it,
+        // History drawn.
+        let tab = two(
+            Some(PanelMode::BOOKMARKS),
+            Some(PanelMode::FILES.with_tab(Files, Transfers).activate(Files)),
+        );
+        assert!(!tab.is_shown(Transfers));
+        for f in [history_toggle, history_show] {
+            let o = f(tab);
+            assert!(o.is_shown(Transfers), "{o:?}");
+            assert_eq!(o.sides.right.map(|m| m.tabs(Transfers).len()), Some(3));
+            assert_eq!(o.sides.left, Some(PanelMode::BOOKMARKS));
+            whole(o);
+        }
+    }
+
+    #[test]
+    fn the_files_icon_and_history_leave_the_windows_of_file_views_open() {
+        let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES))
+            .own_window(View::LocalFiles)
+            .own_window(Transfers);
+        let h = files_click(s);
+        let b = files_click(h);
+        for st in [
+            h,
+            b,
+            history_toggle(b),
+            history_show(h),
+            files_place(s, Zone::Edge(Side::Left)),
+            files_place(s, Zone::OwnWindow),
+        ] {
+            assert_eq!(st.floats, s.floats, "{st:?}");
+        }
     }
 }
 
