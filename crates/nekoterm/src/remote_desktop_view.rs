@@ -6,6 +6,7 @@ use crate::app;
 use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason};
 use crate::pane_question::{Kind, Question, QuestionId};
+use crate::session_down::StartKind;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -367,6 +368,23 @@ pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
     Some(code)
 }
 
+/// Does `next` point somewhere other than `prev` did (or was `prev` an edited one-off)? Then the
+/// failures of the old target do not count against the new one (`session_down::StartKind`).
+fn rdp_target_changed(
+    prev: &RemoteDesktopPlan,
+    prev_edited: bool,
+    next: &RemoteDesktopPlan,
+) -> bool {
+    prev_edited
+        || prev.protocol != next.protocol
+        || prev.host != next.host
+        || prev.port != next.port
+        || prev.username != next.username
+        || prev.domain != next.domain
+        || prev.private != next.private
+        || prev.tls_accept_self_signed != next.tls_accept_self_signed
+}
+
 fn button_bit(b: MouseButton) -> u8 {
     match b {
         MouseButton::Left => 0x01,
@@ -412,15 +430,7 @@ pub struct RemoteDesktopView {
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
     scroll_offset: (f32, f32),
-    edit: Option<EditForm>,
-    gate: Option<disconnect::LetterGate>,
-    asked: Option<Instant>,
-    edited: bool,
-    failures: u32,
-    retry_at: Option<Instant>,
-    down_q: Cell<Option<QuestionId>>,
-    banner_aside: bool,
-    answered: Option<QuestionId>,
+    down_state: crate::session_down::Down<EditForm>,
     pending_pw_prompt: Option<Option<String>>,
     _poll_task: Option<Task<()>>,
     _dialog_focus_in: Option<Subscription>,
@@ -432,6 +442,7 @@ impl Focusable for RemoteDesktopView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -485,15 +496,7 @@ impl RemoteDesktopView {
             pending_save: None,
             buttons_held: 0,
             scroll_offset: (0.0, 0.0),
-            edit: None,
-            gate: None,
-            asked: None,
-            edited: false,
-            failures: 0,
-            retry_at: None,
-            down_q: Cell::new(None),
-            banner_aside: false,
-            answered: None,
+            down_state: crate::session_down::Down::new(),
             pending_pw_prompt: None,
             _poll_task: None,
             _dialog_focus_in: None,
@@ -519,7 +522,7 @@ impl RemoteDesktopView {
     }
 
     fn can_save_password(&self) -> bool {
-        self.plan.bookmark_id.is_some() && !self.plan.private && !self.edited
+        self.plan.bookmark_id.is_some() && !self.plan.private && !self.down_state.edited()
     }
 
     fn destination_for_plan(&self) -> nekoterm_store::Destination {
@@ -556,7 +559,7 @@ impl RemoteDesktopView {
     }
 
     pub fn is_edited(&self) -> bool {
-        self.edited
+        self.down_state.edited()
     }
 
     pub fn is_live(&self) -> bool {
@@ -580,7 +583,7 @@ impl RemoteDesktopView {
         if let Phase::NeedPassword { field, .. } = &self.phase {
             out.push(field.read(cx).focus_handle(cx));
         }
-        if let Some(e) = &self.edit {
+        if let Some(e) = &self.down_state.edit {
             out.extend(e.handles(cx));
         }
         out
@@ -638,7 +641,7 @@ impl RemoteDesktopView {
     }
 
     pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
-        self.asked = None;
+        self.down_state.asked = None;
         cx.notify();
     }
 
@@ -648,12 +651,11 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_changed = rdp_target_changed(&self.plan, self.down_state.edited(), &plan);
         self.plan.release_password();
         self.plan = plan;
-        self.edited = false;
-        self.failures = 0;
-        self.retry_at = None;
-        self.asked = None;
+        self.down_state
+            .reset_for(StartKind::Reconnect { target_changed }, None);
         self.session_password = None;
         self.pending_save = None;
         self.remote_clipboard = None;
@@ -661,7 +663,7 @@ impl RemoteDesktopView {
     }
 
     pub fn restart_same(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.asked = None;
+        self.down_state.reset_for(StartKind::RestartSame, None);
         self.start_or_prompt_password(window, cx);
     }
 
@@ -739,12 +741,7 @@ impl RemoteDesktopView {
         self.session = None;
         self._poll_task = None;
         self.pending_pw_prompt = None;
-        self.edit = None;
-        self.gate = None;
-        self.asked = None;
-        self.down_q.set(None);
-        self.banner_aside = false;
-        self.answered = None;
+        self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.fb_dirty = false;
         self.remote_clipboard = None;
@@ -827,8 +824,7 @@ impl RemoteDesktopView {
                 width,
                 height,
             } => {
-                self.failures = 0;
-                self.retry_at = None;
+                self.down_state.forgive();
                 self.fb_size = (width.max(1), height.max(1));
                 if !desktop_name.is_empty() {
                     self.desktop_name =
@@ -895,15 +891,13 @@ impl RemoteDesktopView {
                 {
                     need_pw_prompt = true;
                 } else if msg == "Disconnected" {
-                    self.failures = 0;
+                    self.down_state.forgive();
                     self.phase = Phase::Down(Reason::Cancelled);
                 } else if msg == "Server closed the connection" {
                     self.phase = Phase::Down(Reason::ServerClosed);
                 } else {
                     if !self.is_connected() {
-                        self.failures = self.failures.saturating_add(1);
-                        self.retry_at =
-                            Some(Instant::now() + crate::streams::view::retry_delay(self.failures));
+                        self.down_state.attempt_ended(false, Instant::now());
                     }
                     self.phase = Phase::Down(reason_from_message(&msg));
                 }
@@ -935,7 +929,7 @@ impl RemoteDesktopView {
     }
 
     fn edit_open(&self) -> bool {
-        self.down() && self.edit.is_some()
+        self.down() && self.down_state.edit.is_some()
     }
 
     fn form_kind(&self) -> FormKind {
@@ -946,41 +940,27 @@ impl RemoteDesktopView {
     }
 
     fn may_retry(&self) -> bool {
-        self.retry_at.is_none_or(|t| Instant::now() >= t)
+        self.down_state.may_retry(Instant::now())
     }
 
     fn wait_seconds(&self) -> Option<u64> {
-        self.retry_at.and_then(|t| {
-            let now = Instant::now();
-            (t > now).then(|| (t - now).as_secs().max(1))
-        })
+        self.down_state.wait_seconds(Instant::now())
     }
 
     fn banner_shown(&mut self) {
-        if self.down() && self.gate.is_none() {
-            self.gate = Some(disconnect::LetterGate::new(Instant::now()));
-        }
+        self.down_state.banner_shown(self.down(), Instant::now());
     }
 
     fn banner_shown_again(&mut self) {
-        if !self.down() {
-            return;
-        }
-        match self.gate.as_mut() {
-            Some(g) => g.restart(Instant::now()),
-            None => self.gate = Some(disconnect::LetterGate::new(Instant::now())),
-        }
+        self.down_state
+            .banner_shown_again(self.down(), Instant::now());
     }
 
     fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.down() {
             return false;
         }
-        let now = Instant::now();
-        let gate = self
-            .gate
-            .get_or_insert_with(|| disconnect::LetterGate::new(now));
-        let ok = gate.press(now);
+        let ok = self.down_state.press(true, Instant::now());
         if !ok {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -995,16 +975,11 @@ impl RemoteDesktopView {
     }
 
     fn reconnecting(&self) -> bool {
-        disconnect::reconnect_pending(self.asked, Instant::now())
+        self.down_state.reconnecting(Instant::now())
     }
 
     fn banner_id(&self) -> Option<QuestionId> {
-        if !self.down() {
-            return None;
-        }
-        let id = self.down_q.get().unwrap_or_else(QuestionId::alloc);
-        self.down_q.set(Some(id));
-        Some(id)
+        self.down_state.banner_id(self.down())
     }
 
     pub fn question(&self, _cx: &App) -> Option<Question> {
@@ -1025,7 +1000,7 @@ impl RemoteDesktopView {
             id,
             kind: Kind::Disconnected,
             fits,
-            set_aside: self.banner_aside && !self.edit_open(),
+            set_aside: self.down_state.banner_aside && !self.edit_open(),
         })
     }
 
@@ -1036,6 +1011,7 @@ impl RemoteDesktopView {
     pub fn question_focus(&self, cx: &App) -> FocusHandle {
         if self.edit_open()
             && let Some(h) = self
+                .down_state
                 .edit
                 .as_ref()
                 .and_then(|e| e.handles(cx).into_iter().next())
@@ -1048,7 +1024,7 @@ impl RemoteDesktopView {
     pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.dialog_focus.clone()];
         if self.edit_open()
-            && let Some(e) = &self.edit
+            && let Some(e) = &self.down_state.edit
         {
             v.extend(e.handles(cx));
         }
@@ -1056,19 +1032,19 @@ impl RemoteDesktopView {
     }
 
     pub fn answered(&self) -> Option<QuestionId> {
-        self.answered
+        self.down_state.answered
     }
 
     fn ask_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_retry() {
             return;
         }
-        self.answered = self.banner_id();
-        if self.edited || self.plan.bookmark_id.is_none() {
+        self.down_state.answer_banner(self.down());
+        if self.down_state.edited() || self.plan.bookmark_id.is_none() {
             self.start(window, cx);
             return;
         }
-        self.asked = Some(Instant::now());
+        self.down_state.ask(Instant::now());
         cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1094,7 +1070,7 @@ impl RemoteDesktopView {
             Action::Reconnect => self.ask_reconnect(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
-                self.answered = self.banner_id();
+                self.down_state.answer_banner(self.down());
                 cx.emit(RemoteDesktopViewEvent::Close);
             }
         }
@@ -1104,7 +1080,7 @@ impl RemoteDesktopView {
         if !self.down() {
             return;
         }
-        self.banner_aside = false;
+        self.down_state.banner_aside = false;
         let kind = self.form_kind();
         let initial = match kind {
             FormKind::Rdp => vec![
@@ -1114,7 +1090,7 @@ impl RemoteDesktopView {
             ],
             _ => vec![self.plan.host.clone(), self.plan.port.to_string()],
         };
-        self.edit = Some(EditForm::open(
+        self.down_state.edit = Some(EditForm::open(
             kind,
             &initial,
             opener,
@@ -1131,7 +1107,7 @@ impl RemoteDesktopView {
             FieldEvent::Submit => self.submit_edit(window, cx),
             FieldEvent::Cancel => self.close_edit(cx),
             FieldEvent::Changed => {
-                if let Some(e) = self.edit.as_mut() {
+                if let Some(e) = self.down_state.edit.as_mut() {
                     e.undo_opening_echo(cx);
                     e.mark_error(None, cx);
                 }
@@ -1140,7 +1116,7 @@ impl RemoteDesktopView {
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.edit.take().is_some() {
+        if self.down_state.edit.take().is_some() {
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
             cx.notify();
         }
@@ -1150,12 +1126,17 @@ impl RemoteDesktopView {
         if !self.edit_open() {
             return;
         }
-        let Some((kind, values)) = self.edit.as_ref().map(|e| (e.kind(), e.values(cx))) else {
+        let Some((kind, values)) = self
+            .down_state
+            .edit
+            .as_ref()
+            .map(|e| (e.kind(), e.values(cx)))
+        else {
             return;
         };
         match disconnect::validate(kind, &values) {
             Ok(t) => {
-                self.answered = self.banner_id();
+                self.down_state.answer_banner(self.down());
                 self.plan.release_password();
                 self.plan.password = None;
                 self.session_password = None;
@@ -1168,12 +1149,12 @@ impl RemoteDesktopView {
                 self.plan.label = self.plan.host.clone();
                 self.desktop_name =
                     crate::ui::display::title_text(&self.plan.label, self.plan.protocol.label());
-                self.edited = true;
+                self.down_state.reset_for(StartKind::Edited, None);
                 cx.emit(RemoteDesktopViewEvent::TitleChanged);
                 self.start_or_prompt_password(window, cx);
             }
             Err(e) => {
-                if let Some(f) = self.edit.as_mut() {
+                if let Some(f) = self.down_state.edit.as_mut() {
                     f.mark_error(Some(e), cx);
                 }
                 cx.notify();
@@ -1202,7 +1183,7 @@ impl RemoteDesktopView {
             pending: self.reconnecting(),
             wait,
             auto_reconnect: None,
-            form: self.edit.as_ref(),
+            form: self.down_state.edit.as_ref(),
             hint,
         })
     }
@@ -1258,7 +1239,7 @@ impl RemoteDesktopView {
         }
         cx.stop_propagation();
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
-            self.banner_aside = true;
+            self.down_state.banner_aside = true;
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
             cx.notify();
             return;
@@ -1628,7 +1609,7 @@ impl RemoteDesktopView {
                 false,
                 true,
                 Box::new(|this, w, cx| {
-                    if this.edited || this.plan.bookmark_id.is_none() {
+                    if this.down_state.edited() || this.plan.bookmark_id.is_none() {
                         this.start(w, cx);
                     } else {
                         cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
@@ -1717,6 +1698,12 @@ impl Render for RemoteDesktopView {
                             )
                             .child(field.clone())
                             .when_some(error.clone(), |d, e| d.child(message(e, p.danger)))
+                            .when_some(
+                                crate::lasting_status::keychain_prompt_line(
+                                    crate::lasting_status::keychain_reason().as_deref(),
+                                ),
+                                |d, l| d.child(message(l, p.warn)),
+                            )
                             .when(can_save, |d| {
                                 d.child(checkbox(
                                     "rd-save-pw",
@@ -1892,6 +1879,23 @@ fn reason_from_message(msg: &str) -> Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_tls_choice_counts_as_a_different_target() {
+        let vnc = VncSession {
+            host: "h.example".into(),
+            ..VncSession::default()
+        };
+        let a = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        let same = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        assert!(!rdp_target_changed(&a, false, &same));
+        let mut b = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        b.tls_accept_self_signed = true;
+        assert!(
+            rdp_target_changed(&a, false, &b),
+            "accepting a self-signed certificate can cure the failure, so the count starts over"
+        );
+    }
 
     #[test]
     fn coordinate_mapping_scale_to_fit_and_one_to_one() {
@@ -2082,7 +2086,7 @@ mod gpui_tests {
                 v.phase = Phase::Down(Reason::Refused);
                 v.open_edit('e', window, cx);
                 assert!(v.edit_open());
-                v.edit = Some(EditForm::open(
+                v.down_state.edit = Some(EditForm::open(
                     FormKind::Rdp,
                     &["host-b.example".into(), "3390".into(), "bob".into()],
                     'e',

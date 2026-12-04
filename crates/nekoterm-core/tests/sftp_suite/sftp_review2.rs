@@ -956,9 +956,10 @@ async fn an_unanswered_question_is_withdrawn_on_pause() {
 }
 
 /// A consumer that never answers does not hold the slot for ever (the queue's `conflict_timeout`):
-/// the question times out to Skip and the transfer ends.
+/// the question times out and the transfer stops to wait for an answer. It is never a skip
+/// (owner decision 2 of the implicit-state audit), and the destination is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unanswered_question_times_out_to_skip() {
+async fn an_unanswered_question_times_out_to_waiting_for_an_answer() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (d.path().join("a"), d.path().join("b"));
     std::fs::write(&a, b"new").unwrap();
@@ -982,12 +983,20 @@ async fn an_unanswered_question_times_out_to_skip() {
                 reason: ConflictClosed::TimedOut,
                 ..
             } => timed_out = true,
-            QueueEvent::State { state, .. } if state.is_terminal() => break state,
+            QueueEvent::State { state, .. }
+                if state.is_terminal()
+                    || matches!(state, TransferState::WaitingForAnswer { .. }) =>
+            {
+                break state;
+            }
             _ => {}
         }
     };
     assert!(timed_out, "no timeout event");
-    assert_eq!(st, TransferState::Completed);
+    assert!(
+        matches!(st, TransferState::WaitingForAnswer { .. }),
+        "expected WaitingForAnswer, got {st:?}"
+    );
     assert_eq!(std::fs::read(&b).unwrap(), b"old");
 }
 

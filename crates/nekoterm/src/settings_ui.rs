@@ -2948,10 +2948,15 @@ impl SettingsDialog {
                 p,
             );
         }
-        let hint = format!(
+        let off_reasons = ctl.read(cx).checks_off_reasons(cx);
+        let skipped = ctl.read(cx).skipped();
+        let mut hint = format!(
             "Last checked: {}.",
             crate::update::mark::last_check_text(crate::update::now_secs(), last)
         );
+        if let Some(why) = crate::update::status::checks_text(&off_reasons) {
+            hint = format!("{why} {hint}");
+        }
         let mut control = div().flex().flex_row().items_center().gap_2();
         if let Some(v) = mark {
             let ctl2 = ctl.clone();
@@ -2974,6 +2979,7 @@ impl SettingsDialog {
                     ),
             );
         }
+        let ctl_reset = ctl.clone();
         control = control.child(button(
             "update-check-now",
             if checking { "Checking..." } else { "Check now" },
@@ -2982,7 +2988,23 @@ impl SettingsDialog {
             p,
             move |_e, _w, cx| ctl.update(cx, |c, cx| c.manual_check(cx)),
         ));
-        form_row("Updates", Some(hint.into()), control, p)
+        let row = form_row("Updates", Some(hint.into()), control, p);
+        let Some(skipped_hint) = crate::update::status::skipped_text(skipped) else {
+            return row;
+        };
+        div().flex().flex_col().child(row).child(form_row(
+            "Skipped version",
+            Some(skipped_hint.into()),
+            button(
+                "update-reset-skipped",
+                "Reset",
+                ButtonKind::Secondary,
+                true,
+                p,
+                move |_e, _w, cx| ctl_reset.update(cx, |c, cx| c.reset_skipped(cx)),
+            ),
+            p,
+        ))
     }
 
     fn toolbar_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -4044,10 +4066,15 @@ impl SettingsDialog {
             .try_global::<crate::sync_auto::SyncAutoGlobal>()
             .map(|g| g.state.clone())
             .unwrap_or_default();
+        let waiting = cx
+            .try_global::<crate::sync_auto::SyncAutoGlobal>()
+            .map(|g| g.waiting.clone())
+            .unwrap_or_default();
         let auto_badge = if sync_disabled {
             None
         } else {
             crate::sync_auto::status_badge(&auto_state, sync_auto_sync, has_path)
+                .or_else(|| waiting.badge())
         };
         let has_state = self
             .sync_status
@@ -4056,7 +4083,11 @@ impl SettingsDialog {
         let status_line = if sync_disabled {
             "Sync is disabled in temporary sessions.".to_string()
         } else {
-            crate::sync_ui::sync_status_line(self.sync_status.as_ref())
+            let line = crate::sync_ui::sync_status_line(self.sync_status.as_ref());
+            match waiting.settings_line() {
+                Some(w) => format!("{w} {line}"),
+                None => line,
+            }
         };
 
         let mut path_col = div().flex().flex_col().gap(px(4.0)).w_full().child(
@@ -4121,6 +4152,9 @@ impl SettingsDialog {
                 crate::sync_auto::SyncBadgeKind::Attention => {
                     (p.warn, crate::ui::palette::text_on(p.warn))
                 }
+                crate::sync_auto::SyncBadgeKind::UpdatesWaiting => {
+                    (p.accent, crate::ui::palette::text_on(p.accent))
+                }
             };
             actions_row = actions_row.child(
                 div()
@@ -4141,6 +4175,19 @@ impl SettingsDialog {
                     }))
                     .child(badge.label),
             );
+        }
+        if !sync_disabled && waiting.revision().is_some() {
+            actions_row = actions_row.child(button(
+                "sync-waiting-dismiss",
+                "Dismiss",
+                ButtonKind::Secondary,
+                true,
+                p,
+                cx.listener(|_this, _e, _w, cx| {
+                    crate::sync_auto::update_waiting(cx, |w| w.dismiss());
+                    cx.notify();
+                }),
+            ));
         }
         actions_row = actions_row.child(
             div()

@@ -32,6 +32,8 @@ pub struct ToolbarLiveState {
     pub session_label: Option<String>,
     pub session_connected: bool,
     pub log_status: LogStatus,
+    /// The active pane was kept out of logging that would otherwise run (`LogMeta::excluded`).
+    pub log_stopped: bool,
     pub has_active_terminal: bool,
     pub known_bookmarks: HashSet<String>,
     pub known_quick_commands: HashSet<String>,
@@ -680,6 +682,11 @@ pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, St
             ),
             true,
         ),
+        LogStatus::Off if live.has_active_terminal && live.log_stopped => (
+            "Log off",
+            crate::streams::logging::STOPPED_HINT.to_string(),
+            true,
+        ),
         LogStatus::Off if live.has_active_terminal => (
             "Log",
             "Start session logging for the active pane".to_string(),
@@ -1083,6 +1090,26 @@ mod tests {
         assert!(clickable);
         assert!(tip.contains("disk full"));
         assert!(tip.contains("clear and retry"));
+
+        // Stopped for this tab while logging would otherwise run: the widget says so, and a click starts it.
+        let stopped = ToolbarLiveState {
+            log_status: LogStatus::Off,
+            log_stopped: true,
+            has_active_terminal: true,
+            ..Default::default()
+        };
+        let (lbl, tip, clickable) = logging_toggle_presentation(&stopped);
+        assert_eq!(lbl, "Log off");
+        assert!(clickable);
+        assert!(tip.contains("stopped") && tip.contains("start logging"));
+        // Recording wins over a stale stopped flag.
+        let both = ToolbarLiveState {
+            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            log_stopped: true,
+            has_active_terminal: true,
+            ..Default::default()
+        };
+        assert_eq!(logging_toggle_presentation(&both).0, "REC");
     }
 
     #[test]

@@ -12,7 +12,11 @@ path = "src/main.rs"
 [features]
 # Test overrides for the update check (a local server and a throwaway key, see src/update/hooks.rs).
 # Never enabled in a release build; --version and the log say so when it is on.
-update-test-hooks = ["nekoterm-core/update-test-hooks"]
+update-test-hooks = ["nekoterm-core/update-test-hooks", "test-hooks"]
+# The end-to-end overrides read from the environment: NEKOTERM_FILES_RATE_LIMIT (slow transfers),
+# NEKOTERM_OFFER_SECONDS (a short "save password?" countdown) and NEKOTERM_NO_SHELL_HINT (no shell
+# integration toast over screenshots). Off in a normal build, where the variables are ignored.
+test-hooks = []
 
 [dependencies]
 nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "inband", "remote-desktop", "ai", "mcp"] }

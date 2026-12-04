@@ -98,12 +98,20 @@ impl TransferDirection {
     }
 }
 
+/// Start of the reason a transfer shows while it waits for an answer about an existing file.
+pub const WAITING_NOTE_PREFIX: &str = "Waiting for your answer";
+/// What a retry note adds after the plain cause ("Connection lost. Trying again in 4 s.").
+pub const RETRY_NOTE_MARK: &str = " Trying again in ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransferStatus {
     Active,
     Paused,
     Interrupted,
     Completed,
+    /// Finished without copying: the file that was there was kept (the user said skip, or nobody
+    /// could be asked). Not a success.
+    Skipped,
     Failed,
     Cancelled,
 }
@@ -115,6 +123,7 @@ impl TransferStatus {
             TransferStatus::Paused => "paused",
             TransferStatus::Interrupted => "interrupted",
             TransferStatus::Completed => "completed",
+            TransferStatus::Skipped => "skipped",
             TransferStatus::Failed => "failed",
             TransferStatus::Cancelled => "cancelled",
         }
@@ -126,6 +135,7 @@ impl TransferStatus {
             "paused" => Some(TransferStatus::Paused),
             "interrupted" => Some(TransferStatus::Interrupted),
             "completed" => Some(TransferStatus::Completed),
+            "skipped" => Some(TransferStatus::Skipped),
             "failed" => Some(TransferStatus::Failed),
             "cancelled" => Some(TransferStatus::Cancelled),
             _ => None,
@@ -135,7 +145,10 @@ impl TransferStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+            TransferStatus::Completed
+                | TransferStatus::Skipped
+                | TransferStatus::Failed
+                | TransferStatus::Cancelled
         )
     }
 
@@ -145,6 +158,7 @@ impl TransferStatus {
             TransferStatus::Paused => "Paused",
             TransferStatus::Interrupted => "Interrupted",
             TransferStatus::Completed => "Completed",
+            TransferStatus::Skipped => "Skipped",
             TransferStatus::Failed => "Failed",
             TransferStatus::Cancelled => "Cancelled",
         }
@@ -247,7 +261,7 @@ fn validate_entry(entry: &TransferLedgerEntry) -> Result<TransferLedgerEntry> {
     let clear_checkpoint = entry.is_dir
         || matches!(
             entry.status,
-            TransferStatus::Completed | TransferStatus::Cancelled
+            TransferStatus::Completed | TransferStatus::Skipped | TransferStatus::Cancelled
         );
     let (checkpoint_acked, local_dev, local_ino) = if clear_checkpoint {
         partial_name.clear();
@@ -368,7 +382,7 @@ fn prune_excess_terminal_raw(c: &Connection) -> Result<()> {
         "DELETE FROM transfer_ledger
          WHERE id IN (
              SELECT id FROM transfer_ledger
-             WHERE status IN ('completed', 'failed', 'cancelled')
+             WHERE status IN ('completed', 'skipped', 'failed', 'cancelled')
              ORDER BY updated_at ASC, created_at ASC, id ASC
              LIMIT ?1
          )",
@@ -448,7 +462,7 @@ impl Store {
                         OR (
                             excluded.write_seq = transfer_ledger.write_seq
                             AND NOT (
-                                transfer_ledger.status IN ('completed', 'failed', 'cancelled')
+                                transfer_ledger.status IN ('completed', 'skipped', 'failed', 'cancelled')
                                 AND excluded.status IN ('active', 'paused')
                             )
                         )",
@@ -508,6 +522,9 @@ impl Store {
     }
 
     /// Transition any rows still marked `'active'` or `'paused'` to `'interrupted'`.
+    /// The wording about what the app was about to do ("Waiting for your answer ...", "Trying again
+    /// in N s") described a state that no longer exists after a restart, so it is dropped; the
+    /// plain cause ("Connection lost.") stays.
     /// Intended to be called once at app startup when opening the real profile database.
     pub fn mark_interrupted_transfers(&self) -> Result<usize> {
         let now = now_ms();
@@ -515,10 +532,16 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "UPDATE transfer_ledger
-                     SET status = 'interrupted', updated_at = ?1
+                     SET status = 'interrupted', updated_at = ?1,
+                         error_text = CASE
+                             WHEN error_text LIKE ?2 || '%' THEN ''
+                             WHEN instr(error_text, ?3) > 0
+                                 THEN substr(error_text, 1, instr(error_text, ?3) - 1)
+                             ELSE error_text
+                         END
                      WHERE status IN ('active', 'paused')",
                 )?
-                .execute([now])?;
+                .execute(params![now, WAITING_NOTE_PREFIX, RETRY_NOTE_MARK])?;
             Ok(n)
         })?;
         if changed > 0 {
@@ -548,7 +571,7 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "DELETE FROM transfer_ledger
-                     WHERE status IN ('completed', 'cancelled')",
+                     WHERE status IN ('completed', 'skipped', 'cancelled')",
                 )?
                 .execute([])?;
             Ok(n)
@@ -873,5 +896,62 @@ mod tests {
         assert_eq!(got_dir.checkpoint_acked, 0);
         assert_eq!(got_dir.local_dev, None);
         assert_eq!(got_dir.local_ino, None);
+    }
+
+    /// A skipped transfer is stored as its own terminal status, never read back as completed, and
+    /// the finished-transfer clean-up removes it.
+    #[test]
+    fn skipped_is_its_own_terminal_status() {
+        assert_eq!(
+            TransferStatus::from_db("skipped"),
+            Some(TransferStatus::Skipped)
+        );
+        assert_eq!(TransferStatus::Skipped.as_str(), "skipped");
+        assert!(TransferStatus::Skipped.is_terminal());
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_transfer(&sample_entry("sftp:skip", TransferStatus::Skipped, 5))
+            .unwrap();
+        let got = s
+            .list_transfers(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "sftp:skip")
+            .unwrap();
+        assert_eq!(got.status, TransferStatus::Skipped);
+        // A late "active" write never brings a finished row back.
+        let mut late = sample_entry("sftp:skip", TransferStatus::Active, 6);
+        late.write_seq = 0;
+        s.upsert_transfer(&late).unwrap();
+        let again = s
+            .list_transfers(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "sftp:skip")
+            .unwrap();
+        assert_eq!(again.status, TransferStatus::Skipped);
+        assert_eq!(s.clear_finished_transfers().unwrap(), 1);
+    }
+
+    /// After a restart a row that was waiting for an answer is just interrupted: the old reason
+    /// is gone with the state it described.
+    #[test]
+    fn interrupting_clears_the_reason_of_the_old_state() {
+        let s = Store::open_in_memory().unwrap();
+        let mut e = sample_entry("sftp:wait", TransferStatus::Paused, 5);
+        e.error_text = "Waiting for your answer about \"a.txt\" already existing".into();
+        s.upsert_transfer(&e).unwrap();
+        let mut retry = sample_entry("sftp:retry", TransferStatus::Active, 7);
+        retry.error_text = format!("Connection lost.{RETRY_NOTE_MARK}4 s.");
+        s.upsert_transfer(&retry).unwrap();
+        let mut failed = sample_entry("sftp:failed", TransferStatus::Failed, 6);
+        failed.error_text = "permission denied".into();
+        s.upsert_transfer(&failed).unwrap();
+        assert_eq!(s.mark_interrupted_transfers().unwrap(), 2);
+        let rows = s.list_transfers(100).unwrap();
+        let get = |id: &str| rows.iter().find(|r| r.id == id).unwrap().clone();
+        assert_eq!(get("sftp:wait").status, TransferStatus::Interrupted);
+        assert_eq!(get("sftp:wait").error_text, "");
+        assert_eq!(get("sftp:retry").error_text, "Connection lost.");
+        assert_eq!(get("sftp:failed").error_text, "permission denied");
     }
 }

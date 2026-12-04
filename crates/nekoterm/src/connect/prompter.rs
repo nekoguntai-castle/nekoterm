@@ -300,6 +300,10 @@ const CUT: char = '\u{2026}';
 /// a one-time code, a new password or anything else (see [`looks_like_password_prompt`]), and
 /// whose name and instructions hold none of the words of [`NOT_THE_PASSWORD`] either. Only such a
 /// round may get the saved password, and only its typed answer is captured as the password.
+pub(crate) fn is_single_password_prompt(req: &KbdIntRequest) -> bool {
+    single_password_prompt(req)
+}
+
 fn single_password_prompt(req: &KbdIntRequest) -> bool {
     let [p] = req.prompts.as_slice() else {
         return false;

@@ -32,6 +32,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib-xvfb.sh"
 OUT=${1:-$ROOT/target/e2e-bindings}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
 rm -rf "$OUT"; mkdir -p "$OUT"
 DATA="$OUT/data"

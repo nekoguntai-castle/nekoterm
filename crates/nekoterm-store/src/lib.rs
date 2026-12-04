@@ -59,6 +59,7 @@ pub use settings::AppSettings;
 pub use store::{default_data_dir, default_export_dir, StartupSnapshot, Store, StoreEvent};
 pub use theme::{Color, Theme};
 pub use transfer_ledger::{
-    TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus,
+    TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus, RETRY_NOTE_MARK,
+    WAITING_NOTE_PREFIX,
 };
 pub use vault::Vault;
