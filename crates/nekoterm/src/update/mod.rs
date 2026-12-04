@@ -21,7 +21,7 @@
 //! * A build whose own version is not `X.Y.Z` or `X.Y.Z-rc.N` has updating switched off: no check, no offer.
 
 pub mod dialog;
-mod hooks;
+pub(crate) mod hooks;
 pub mod mark;
 pub mod restore;
 pub mod state;
