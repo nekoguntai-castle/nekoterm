@@ -6551,6 +6551,7 @@ mod tests {
                 running: 1,
                 queued: 0,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: Vec::new(),
