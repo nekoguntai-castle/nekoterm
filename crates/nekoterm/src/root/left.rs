@@ -1420,7 +1420,8 @@ impl Root {
                     && let Some(f) = v.read(cx).files_view()
                 {
                     let dest = v.read(cx).files_destination();
-                    self.drain_pending_ledger_resumes(&f, dest, cx);
+                    let route = v.read(cx).files_route();
+                    self.drain_pending_ledger_resumes(&f, dest, route, cx);
                 }
                 self.follow_terminal_check(cx);
                 cx.notify();

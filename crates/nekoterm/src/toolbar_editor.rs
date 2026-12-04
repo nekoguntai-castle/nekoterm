@@ -494,7 +494,6 @@ impl ToolbarEditor {
         &self.working
     }
 
-    #[cfg(all(test, not(windows)))]
     pub fn original(&self) -> &ToolbarConfig {
         &self.original
     }

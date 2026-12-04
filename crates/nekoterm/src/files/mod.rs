@@ -882,6 +882,12 @@ impl FilesView {
         !self.pending_uploads.is_empty()
     }
 
+    /// Anything not finished: uploads waiting to start, or transfers not done. A reconnect over
+    /// another route drops the browser; this says whether that costs the user work.
+    pub fn has_unfinished_work(&self) -> bool {
+        !self.pending_uploads.is_empty() || self.board.unfinished() > 0
+    }
+
     /// Start uploading `paths` into `into` (or remote home when `None`), queueing until SFTP
     /// attaches or home resolves if the connection is still coming up.
     ///

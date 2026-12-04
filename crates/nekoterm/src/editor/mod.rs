@@ -13,6 +13,7 @@ use crate::connect::{
     PlanDefaults, SavedSecrets, TestReport, describe_failure, load_saved_secrets,
     plan_from_bookmark, start_test,
 };
+use crate::edit_merge::{Pick, merge_bookmark, secrets_bound_elsewhere};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -297,10 +298,27 @@ type TestPrep = (
     Option<(Store, LockToken)>,
 );
 
+#[derive(Debug)]
 struct SaveErr {
     saved: Option<Bookmark>,
     message: String,
     unlock: bool,
+    /// Fields changed both in this editor and in the stored bookmark since it opened (labels).
+    /// Non-empty: nothing was saved, the user is asked which to keep.
+    conflicts: Vec<String>,
+    /// A typed or removed saved password was refused because the destination moved: the stored
+    /// bookmark and the user's edits laid over it. The editor takes both as its new base and form.
+    rebase: Option<(Bookmark, Bookmark)>,
+}
+
+/// What a save needs to lay the user's edits over the bookmark as stored now (see
+/// `crate::edit_merge`): the bookmark as it was when the editor opened, what the untouched form
+/// would have saved, and how to settle a field changed on both sides.
+#[derive(Clone)]
+struct Stale {
+    opened: Bookmark,
+    seen: Bookmark,
+    pick: Pick,
 }
 
 /// Typed secrets, zeroised on drop.
@@ -327,6 +345,68 @@ pub const PROFILE_NOT_FOUND: &str = "Profile not found (uses the default)";
 /// Does the bookmark name a profile that is not in the list?
 fn profile_missing(id: Option<&str>, profiles: &[nekoterm_store::profiles::Profile]) -> bool {
     id.is_some_and(|id| !profiles.iter().any(|p| p.id == id))
+}
+
+/// After a save that stored the bookmark but then failed (a keychain that did not answer): the
+/// form model to show now, or `None` when the form already says what is stored. The stored
+/// bookmark is what the merge made of the user's edits and the stored one; a form that still
+/// held the user's own values for fields they did not edit, or the values they gave up in a
+/// conflict, would make a retry write those back.
+fn form_to_reload(form: &FormModel, saved: &Bookmark) -> Option<FormModel> {
+    let persisted = FormModel::from_bookmark(saved);
+    (persisted != *form).then_some(persisted)
+}
+
+/// Shown when a save would bind a typed (or removed) secret to a destination other than the one
+/// the form showed.
+const SECRET_DESTINATION_MOVED: &str = "Nothing was saved. This bookmark's host, user, port, proxy or jump hosts were changed somewhere else while you were editing it. The form now shows what is stored, with your other edits kept. A password you typed was cleared, and a password removal you asked for was not applied: type the password again for the new destination (or remove it again), then Save.";
+
+/// [`form_to_reload`] for a form that kept being edited while the save ran: `sent` is the
+/// bookmark the save was given, `now` what the form builds now. What the user changed since
+/// `sent` stays theirs; everything else becomes what is stored (`saved`). `None` when the form
+/// already shows that.
+fn reload_keeping_edits(
+    form: &FormModel,
+    sent: &Bookmark,
+    now: &Bookmark,
+    saved: &Bookmark,
+) -> Option<FormModel> {
+    let target = match merge_bookmark(sent, sent, now, saved, Pick::Mine) {
+        Ok(m) => FormModel::from_bookmark(&m.value),
+        Err(_) => return form_to_reload(form, saved),
+    };
+    (target != *form).then_some(target)
+}
+
+/// The bookmark the editor shows after a refused secret save: `merged` (the user's edits over
+/// what is stored), plus whatever was typed while the save ran (`now` against `sent`).
+fn rebased_bookmark(sent: &Bookmark, now: &Bookmark, merged: &Bookmark) -> Bookmark {
+    merge_bookmark(sent, sent, now, merged, Pick::Mine)
+        .map(|m| m.value)
+        .unwrap_or_else(|_| merged.clone())
+}
+
+/// Shown when the bookmark was saved but moved again before a typed password could be stored.
+const SECRET_MOVED_AFTER_SAVE: &str = "The bookmark was saved, but its host, user, port, proxy or jump hosts were changed somewhere else a moment later, so the password you typed was not stored: it would have belonged to the old place. Type it again for the new destination.";
+
+/// The saved secrets this save writes or removes: the keys of what the user typed and of the
+/// "remove" choices (a key passphrase is not bound to a destination).
+fn touched_secret_keys(
+    id: &str,
+    typed: &TypedSecrets,
+    (rm_pw, _rm_pp, rm_proxy): (bool, bool, bool),
+) -> Vec<SecretKey> {
+    let mut keys = Vec::new();
+    if typed.password.is_some() || rm_pw {
+        keys.push(SecretKey::password(id));
+    }
+    if typed.proxy_password.is_some() || rm_proxy {
+        keys.push(SecretKey::proxy_password(id));
+    }
+    for (hid, _) in &typed.hops {
+        keys.push(SecretKey::new(id, slots::hop_password(hid)));
+    }
+    keys
 }
 
 /// The profile a saved bookmark names. `edited` is what the editor's Profile choice holds and
@@ -358,11 +438,13 @@ fn profile_id_on_save(
 /// The blocking part of a bookmark save: the database write, then the saved-password updates
 /// through `secret`. Runs on the background executor. When the secret store does not answer
 /// (a hung system keychain), the bookmark stays saved and the error says the passwords were not.
+#[allow(clippy::too_many_arguments)]
 fn save_blocking(
     svc: Option<crate::app::Services>,
     mut bookmark: Bookmark,
     existing: bool,
     opened_profile: Option<String>,
+    stale: Option<Stale>,
     typed: TypedSecrets,
     (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
     secret: SecretFor<'_>,
@@ -371,23 +453,68 @@ fn save_blocking(
         saved: None,
         message: "The data store is not open.".into(),
         unlock: false,
+        conflicts: Vec::new(),
+        rebase: None,
     })?;
     let st = svc.store();
     let plain = |e: nekoterm_store::Error| SaveErr {
         saved: None,
         message: describe_store_error(&e),
         unlock: false,
+        conflicts: Vec::new(),
+        rebase: None,
     };
-    bookmark.profile_id = profile_id_on_save(
-        st,
-        &bookmark.id,
-        bookmark.profile_id.take(),
-        opened_profile.as_deref(),
-    );
-    let (saved, keys) = if existing {
-        st.update_bookmark_with_report(&bookmark).map_err(plain)?
+    let (saved, keys) = if let (true, Some(stale)) = (existing, stale) {
+        // Lay the user's edits over the bookmark as it is stored *now*, inside the write
+        // transaction (nothing can land between the read and the write): a field they did not
+        // touch keeps its stored value (a folder it was moved to, a sort order, a title sync
+        // changed), one they changed is theirs, and one changed on both sides is a question.
+        let mine = bookmark;
+        let touched = touched_secret_keys(&mine.id, &typed, (rm_pw, rm_pp, rm_proxy));
+        let id = mine.id.clone();
+        st.update_bookmark_merged(&id, |stored, profile_exists| {
+            let fail = |message: String, conflicts: Vec<String>| SaveErr {
+                saved: None,
+                message,
+                unlock: false,
+                conflicts,
+                rebase: None,
+            };
+            let m = merge_bookmark(&stale.opened, &stale.seen, &mine, stored, stale.pick).map_err(
+                |e| {
+                    fail(
+                        format!("The bookmark could not be merged with its stored version: {e}"),
+                        Vec::new(),
+                    )
+                },
+            )?;
+            if stale.pick == Pick::Ask && !m.conflicts.is_empty() {
+                return Err(fail(String::new(), m.conflicts));
+            }
+            let mut merged = m.value;
+            if secrets_bound_elsewhere(&mine, &merged, &touched) {
+                let mut e = fail(SECRET_DESTINATION_MOVED.into(), Vec::new());
+                e.rebase = Some((stored.clone(), merged));
+                return Err(e);
+            }
+            // A profile that is gone (deleted while the editor was open) is dropped, whether the
+            // choice is the user's or the stored one.
+            merged.profile_id = merged.profile_id.take().filter(|p| profile_exists(p));
+            Ok(merged)
+        })
+        .map_err(plain)??
     } else {
-        (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
+        bookmark.profile_id = profile_id_on_save(
+            st,
+            &bookmark.id,
+            bookmark.profile_id.take(),
+            opened_profile.as_deref(),
+        );
+        if existing {
+            st.update_bookmark_with_report(&bookmark).map_err(plain)?
+        } else {
+            (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
+        }
     };
     let mut ops: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
     let mut put = |key: SecretKey, v: &Option<Zeroizing<String>>, remove: bool| {
@@ -425,6 +552,8 @@ fn save_blocking(
             .any(|(k, v)| v.is_some() && *k == SecretKey::password(&saved.id));
     let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
         saved: Some(saved.clone()),
+        conflicts: Vec::new(),
+        rebase: None,
         message: if keychain_wait_ended(&e) {
             // One coherent message for a cancelled wait (the describe text for it says "nothing
             // was changed", which is not true of a save that wrote the bookmark).
@@ -462,7 +591,7 @@ fn save_blocking(
     // ends the whole save at once, with one message: every later call would only be refused.
     let mut left_behind = false;
     for k in &keys {
-        match st.delete_secret(&*ss, k) {
+        match st.delete_secret_for(&*ss, k, &saved) {
             Ok(_) => {}
             Err(e) if keychain_wait_ended(&e) => return Err(fail(e, &saved)),
             Err(_) => left_behind = true,
@@ -471,10 +600,24 @@ fn save_blocking(
     for (k, v) in ops {
         match v {
             Some(v) => st
-                .save_secret(&*ss, &k, &v, None)
-                .map_err(|e| fail(e, &saved))?,
+                .save_secret_for(&*ss, &k, &v, &saved)
+                .map_err(|e| match e {
+                    nekoterm_store::Error::DestinationChanged { .. } => {
+                        let mut f = fail(e, &saved);
+                        f.message = SECRET_MOVED_AFTER_SAVE.into();
+                        // Show where the bookmark is now, not the old place the typed password
+                        // was for. Everything the user edited is in `saved` already.
+                        f.rebase = st
+                            .get_bookmark(&saved.id)
+                            .ok()
+                            .map(|now| (now.clone(), now));
+                        f
+                    }
+                    e => fail(e, &saved),
+                })?,
             None => {
-                st.delete_secret(&*ss, &k).map_err(|e| fail(e, &saved))?;
+                st.delete_secret_for(&*ss, &k, &saved)
+                    .map_err(|e| fail(e, &saved))?;
             }
         }
     }
@@ -1412,14 +1555,24 @@ impl BookmarkEditor {
             cx.notify();
             return;
         }
-        self.save(connect, window, cx);
+        self.save(connect, Pick::Ask, window, cx);
     }
 
-    fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, connect: bool, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
+        let sent = bookmark.clone();
         let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
         let opened_profile = self.initial.profile_id.clone();
+        let stale = self.base.as_ref().map(|opened| {
+            let mut seen = opened.clone();
+            self.initial.apply_to(&mut seen);
+            Stale {
+                opened: opened.clone(),
+                seen,
+                pick,
+            }
+        });
         let typed = self.typed_secrets(cx);
         let (rm_pw, rm_pp, rm_proxy) = (
             self.remove_password,
@@ -1440,6 +1593,7 @@ impl BookmarkEditor {
                     bookmark,
                     existing,
                     opened_profile,
+                    stale,
                     typed,
                     (rm_pw, rm_pp, rm_proxy),
                     &|svc| svc.secret_store(),
@@ -1489,12 +1643,33 @@ impl BookmarkEditor {
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
+                        if let Some((stored, merged)) = e.rebase {
+                            this.rebase_after_refusal(sent, stored, merged, e.message, window, cx);
+                            return;
+                        }
+                        if !e.conflicts.is_empty() {
+                            this.ask_stale(e.conflicts, connect, cx);
+                            cx.notify();
+                            return;
+                        }
                         if let Some(saved) = e.saved {
                             // The bookmark exists now: a retry updates it instead of creating a second one,
-                            // and `initial` reflects what is actually persisted.
+                            // and `initial` reflects what is actually persisted. The form shows it too
+                            // (a folder, a title or a host taken from the stored bookmark by the merge, or
+                            // the stored value chosen for a conflict): left as it was, a retry would read
+                            // the difference as new edits and put the user's old values back.
+                            this.sync(cx);
+                            // Fields edited while the save ran are kept (rebased over what is
+                            // stored), not replaced.
+                            let now = this.build_bookmark();
+                            let reload = reload_keeping_edits(&this.m, &sent, &now, &saved);
                             this.initial = FormModel::from_bookmark(&saved);
                             this.target = EditTarget::Existing(saved.id.clone());
                             this.base = Some(saved);
+                            if let Some(m) = reload {
+                                this.m = m;
+                                this.rebuild(window, cx);
+                            }
                             cx.emit(AppRequest::BookmarksChanged);
                         }
                         this.save_retry = if e.unlock {
@@ -1514,6 +1689,96 @@ impl BookmarkEditor {
                 cx.notify();
             },
         );
+    }
+
+    /// A typed or removed saved password was refused because the destination moved. Take the
+    /// stored bookmark as the base and show it with the user's edits laid over it (those from
+    /// before the save, in `merged`, and those typed while it ran, `now` against `sent`), clear
+    /// the typed passwords and their removal choices, and say so: the next Save has nothing left
+    /// to refuse. A key passphrase is not bound to a destination: it and its removal choice stay.
+    fn rebase_after_refusal(
+        &mut self,
+        sent: Bookmark,
+        stored: Bookmark,
+        merged: Bookmark,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync(cx);
+        let now = self.build_bookmark();
+        let shown = rebased_bookmark(&sent, &now, &merged);
+        for f in [&self.password, &self.proxy_password]
+            .into_iter()
+            .chain(self.hop_pw.values())
+        {
+            f.update(cx, |f, cx| f.clear(cx));
+        }
+        self.remove_password = false;
+        self.remove_proxy_password = false;
+        self.m = FormModel::from_bookmark(&shown);
+        self.initial = FormModel::from_bookmark(&stored);
+        self.target = EditTarget::Existing(stored.id.clone());
+        self.base = Some(stored);
+        self.save_retry = SaveRetry::None;
+        self.save_error = Some(message);
+        self.rebuild(window, cx);
+        cx.emit(AppRequest::BookmarksChanged);
+        self.refresh_secret_status(window, cx);
+        cx.notify();
+    }
+
+    /// The bookmark changed elsewhere while this editor was open, in fields this editor also
+    /// changed. Nothing was saved. Ask which version of those fields to keep; every other field
+    /// is merged either way (the ones changed only elsewhere are kept as they are now).
+    fn ask_stale(&mut self, fields: Vec<String>, connect: bool, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        let alt_me = me.clone();
+        let list = fields
+            .iter()
+            .map(|f| crate::ui::display::display_text(f, 60))
+            .collect::<Vec<_>>()
+            .join(", ");
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Changed elsewhere".into(),
+            message: format!(
+                "This bookmark was changed somewhere else while you were editing it: {list}. \
+                 Keep your values for these, or take the ones stored now? Everything else you \
+                 did not change stays as it is stored."
+            ),
+            confirm_label: "Keep mine".into(),
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: Some(app::ConfirmAlt {
+                label: "Use the stored ones".into(),
+                then: Rc::new(move |window, cx| {
+                    alt_me.update(cx, |ed, cx| {
+                        ed.try_save_picked(connect, Pick::Stored, window, cx)
+                    });
+                }),
+            }),
+            details: Vec::new(),
+            then: Rc::new(move |window, cx| {
+                me.update(cx, |ed, cx| {
+                    ed.try_save_picked(connect, Pick::Mine, window, cx)
+                });
+            }),
+        })));
+    }
+
+    fn try_save_picked(
+        &mut self,
+        connect: bool,
+        pick: Pick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.loading {
+            return;
+        }
+        self.save(connect, pick, window, cx);
     }
 
     fn unlock(&mut self, cx: &mut Context<Self>) {
@@ -3445,6 +3710,7 @@ mod tests {
             b,
             false,
             None,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainNotAnswering),
@@ -3473,6 +3739,7 @@ mod tests {
             b,
             false,
             None,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainCancelled),
@@ -3492,6 +3759,402 @@ mod tests {
         assert!(e.saved.is_some());
     }
 
+    fn stale_setup() -> (crate::app::Services, nekoterm_store::Bookmark, String) {
+        let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
+        let st = svc.store();
+        let opened = st
+            .create_bookmark(nekoterm_store::Bookmark::ssh(
+                "web",
+                "web.example.com",
+                "deploy",
+            ))
+            .unwrap();
+        let g = st.create_group("prod", None).unwrap();
+        (svc.clone(), opened, g.id)
+    }
+
+    fn stale_for(opened: &Bookmark, pick: Pick) -> Stale {
+        // The editor's form is untouched except for what the test changes in `mine`.
+        Stale {
+            opened: opened.clone(),
+            seen: opened.clone(),
+            pick,
+        }
+    }
+
+    fn save_edit(
+        svc: &crate::app::Services,
+        mine: Bookmark,
+        stale: Option<Stale>,
+    ) -> Result<(Bookmark, usize, bool), SaveErr> {
+        save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            stale,
+            TypedSecrets::default(),
+            (false, false, false),
+            &|svc| svc.secret_store(),
+        )
+    }
+
+    #[test]
+    fn save_does_not_move_a_bookmark_back_from_the_folder_it_was_moved_to() {
+        let (svc, opened, group) = stale_setup();
+        let st = svc.store();
+        // The editor opened; the bookmark is then moved to a folder.
+        let mut moved = opened.clone();
+        moved.group_id = Some(group.clone());
+        st.update_bookmark(&moved).unwrap();
+        // The user edits the title and saves what the editor holds (the old folder).
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let (saved, _, _) = save_edit(&svc, mine, Some(stale_for(&opened, Pick::Ask))).unwrap();
+        assert_eq!(saved.title, "web (edited)");
+        assert_eq!(saved.group_id.as_deref(), Some(group.as_str()));
+        assert_eq!(
+            st.get_bookmark(&opened.id).unwrap().group_id.as_deref(),
+            Some(group.as_str())
+        );
+    }
+
+    #[test]
+    fn save_without_the_merge_moves_it_back() {
+        // What the editor did before: the open-time snapshot is written whole.
+        let (svc, opened, group) = stale_setup();
+        let st = svc.store();
+        let mut moved = opened.clone();
+        moved.group_id = Some(group);
+        st.update_bookmark(&moved).unwrap();
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let (saved, _, _) = save_edit(&svc, mine, None).unwrap();
+        assert_eq!(saved.group_id, None, "the old path undoes the move");
+    }
+
+    #[test]
+    fn save_asks_about_a_field_changed_both_here_and_elsewhere_and_writes_nothing() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut theirs = opened.clone();
+        theirs.title = "renamed elsewhere".into();
+        st.update_bookmark(&theirs).unwrap();
+        let mut mine = opened.clone();
+        mine.title = "renamed here".into();
+        let Err(e) = save_edit(&svc, mine.clone(), Some(stale_for(&opened, Pick::Ask))) else {
+            panic!("a conflict must ask");
+        };
+        assert_eq!(e.conflicts, vec!["Name".to_string()]);
+        assert_eq!(
+            st.get_bookmark(&opened.id).unwrap().title,
+            "renamed elsewhere"
+        );
+        // The user's choice settles it.
+        let (kept, _, _) =
+            save_edit(&svc, mine.clone(), Some(stale_for(&opened, Pick::Mine))).unwrap();
+        assert_eq!(kept.title, "renamed here");
+        st.update_bookmark(&{
+            let mut b = st.get_bookmark(&opened.id).unwrap();
+            b.title = "third".into();
+            b
+        })
+        .unwrap();
+        let (taken, _, _) = save_edit(&svc, mine, Some(stale_for(&opened, Pick::Stored))).unwrap();
+        assert_eq!(taken.title, "third");
+    }
+
+    fn host_of(b: &Bookmark) -> String {
+        match &b.session {
+            Session::Ssh(s) => s.host.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn typed_password() -> TypedSecrets {
+        TypedSecrets {
+            password: Some(Zeroizing::new("hunter2".to_string())),
+            ..Default::default()
+        }
+    }
+
+    fn move_host_underneath(st: &nekoterm_store::Store, opened: &Bookmark, host: &str) {
+        let mut theirs = opened.clone();
+        if let Session::Ssh(s) = &mut theirs.session {
+            s.host = host.into();
+        }
+        st.update_bookmark(&theirs).unwrap();
+    }
+
+    #[test]
+    fn a_typed_password_is_not_saved_for_a_host_changed_underneath() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        move_host_underneath(st, &opened, "other.example.com");
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        for pick in [Pick::Ask, Pick::Mine, Pick::Stored] {
+            let r = save_blocking(
+                Some(svc.clone()),
+                mine.clone(),
+                true,
+                None,
+                Some(stale_for(&opened, pick)),
+                typed_password(),
+                (false, false, false),
+                &|svc| svc.secret_store(),
+            );
+            let Err(e) = r else {
+                panic!(
+                    "{pick:?}: a password typed for the old host must not be bound to the new one"
+                );
+            };
+            assert!(e.conflicts.is_empty(), "{pick:?}");
+            assert!(e.message.contains("password"), "{}", e.message);
+            let now = st.get_bookmark(&opened.id).unwrap();
+            assert_eq!(
+                (now.title.as_str(), host_of(&now).as_str()),
+                ("web", "other.example.com")
+            );
+        }
+    }
+
+    #[test]
+    fn a_password_is_not_written_when_the_host_moves_after_the_merge_committed() {
+        // The keychain wait sits between the commit and the write: a sync (or another window)
+        // can move the bookmark there.
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let moved = std::cell::Cell::new(false);
+        let r = save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            Some(stale_for(&opened, Pick::Ask)),
+            typed_password(),
+            (false, false, false),
+            &|svc| {
+                // Another window changes the host of what the save just stored.
+                let mut theirs = svc.store().get_bookmark(&opened.id).unwrap();
+                if let Session::Ssh(s) = &mut theirs.session {
+                    s.host = "other.example.com".into();
+                }
+                svc.store().update_bookmark(&theirs).unwrap();
+                moved.set(true);
+                svc.secret_store()
+            },
+        );
+        assert!(moved.get());
+        let Err(e) = r else {
+            panic!("the password of the old host must not be saved for the new one");
+        };
+        assert!(
+            e.message.contains("changed somewhere else"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("Type"), "{}", e.message);
+        assert!(e.saved.is_some(), "the bookmark itself was saved");
+        // The editor must show where the bookmark is now (not the old host the password was
+        // typed for) and drop the typed secrets: the message says to type it again.
+        let (stored, merged) = e
+            .rebase
+            .expect("the form is rebased onto the stored bookmark");
+        assert_eq!(host_of(&stored), "other.example.com");
+        assert_eq!(host_of(&merged), "other.example.com");
+        assert_eq!(merged.title, "web (edited)", "the saved edit is kept");
+        let key = SecretKey::password(&opened.id);
+        assert!(
+            st.secret_binding(&key).unwrap().is_none(),
+            "no binding was recorded for the new host"
+        );
+    }
+
+    #[test]
+    fn a_refused_secret_save_rebases_the_form_so_the_next_save_succeeds() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        move_host_underneath(st, &opened, "other.example.com");
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let r = save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            Some(stale_for(&opened, Pick::Ask)),
+            TypedSecrets::default(),
+            (true, false, false),
+            &|svc| svc.secret_store(),
+        );
+        let Err(e) = r else {
+            panic!("a removal for a moved destination is refused");
+        };
+        assert!(e.message.contains("not applied"), "{}", e.message);
+        let (stored, merged) = e.rebase.expect("the form can be rebased");
+        assert_eq!(host_of(&stored), "other.example.com");
+        assert_eq!(host_of(&merged), "other.example.com");
+        assert_eq!(merged.title, "web (edited)", "the non-secret edit is kept");
+        // The editor now holds the stored bookmark as its base; the second Save, with the
+        // secret fields cleared, goes through.
+        let (saved, _, _) = save_edit(&svc, merged, Some(stale_for(&stored, Pick::Ask)))
+            .expect("the second save succeeds");
+        assert_eq!(saved.title, "web (edited)");
+        assert_eq!(host_of(&saved), "other.example.com");
+    }
+
+    #[test]
+    fn a_rebase_keeps_what_was_typed_while_the_save_ran() {
+        let (_svc, opened, _g) = stale_setup();
+        let sent = opened.clone();
+        // Typed after the save started.
+        let mut now = sent.clone();
+        now.title = "typed during the save".into();
+        // What is stored now: the host moved elsewhere.
+        let mut merged = sent.clone();
+        if let Session::Ssh(s) = &mut merged.session {
+            s.host = "other.example.com".into();
+        }
+        let b = rebased_bookmark(&sent, &now, &merged);
+        assert_eq!(b.title, "typed during the save");
+        assert_eq!(host_of(&b), "other.example.com");
+        // Nothing typed: exactly the merge.
+        assert_eq!(rebased_bookmark(&sent, &sent, &merged), merged);
+    }
+
+    #[test]
+    fn edits_made_while_a_save_ran_survive_the_reload() {
+        let (svc, opened, _g) = stale_setup();
+        let mut sent = opened.clone();
+        sent.title = "sent".into();
+        // The stored bookmark after the save: the merge changed the notes underneath.
+        let mut saved = sent.clone();
+        saved.description = "from the merge".into();
+        // Typed after the save started.
+        let mut now = sent.clone();
+        now.title = "typed during the save".into();
+        let m = reload_keeping_edits(&FormModel::from_bookmark(&now), &sent, &now, &saved)
+            .expect("differs from stored");
+        assert_eq!(m.title, "typed during the save");
+        let mut back = saved.clone();
+        m.apply_to(&mut back);
+        assert_eq!(back.description, "from the merge");
+        // Nothing typed meanwhile: exactly what is stored.
+        let m = reload_keeping_edits(&FormModel::from_bookmark(&sent), &sent, &sent, &saved)
+            .expect("differs from stored");
+        assert_eq!(m, FormModel::from_bookmark(&saved));
+        let _ = svc;
+    }
+
+    #[test]
+    fn a_removed_proxy_password_is_not_applied_to_a_proxy_changed_underneath() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut theirs = st.get_bookmark(&opened.id).unwrap();
+        if let Session::Ssh(s) = &mut theirs.session {
+            s.proxy = Some(nekoterm_store::model::Proxy::Socks5 {
+                host: "proxy.example".into(),
+                port: 1080,
+                username: None,
+            });
+        }
+        st.update_bookmark(&theirs).unwrap();
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let r = save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            Some(stale_for(&opened, Pick::Ask)),
+            TypedSecrets::default(),
+            (false, false, true),
+            &|svc| svc.secret_store(),
+        );
+        assert!(
+            r.is_err(),
+            "removing the proxy password of a proxy the user never saw"
+        );
+    }
+
+    #[test]
+    fn a_host_changed_underneath_is_kept_when_no_secret_is_involved() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        move_host_underneath(st, &opened, "other.example.com");
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let (saved, _, _) = save_edit(&svc, mine, Some(stale_for(&opened, Pick::Ask))).unwrap();
+        assert_eq!(host_of(&saved), "other.example.com");
+        assert_eq!(saved.title, "web (edited)");
+    }
+
+    #[test]
+    fn a_retry_after_a_partial_save_keeps_the_choice_made_for_a_conflict() {
+        // The user's title lost to the stored one ("Use the stored ones"); the save stored the
+        // bookmark but the keychain failed, so the editor stays open for a retry.
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut theirs = opened.clone();
+        theirs.title = "renamed elsewhere".into();
+        st.update_bookmark(&theirs).unwrap();
+        let mut form = FormModel::from_bookmark(&opened);
+        form.title = "renamed here".into();
+        let mut mine = opened.clone();
+        form.apply_to(&mut mine);
+        let initial = opened.clone();
+        let (saved, _, _) = save_edit(
+            &svc,
+            mine,
+            Some(Stale {
+                opened: opened.clone(),
+                seen: initial,
+                pick: Pick::Stored,
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved.title, "renamed elsewhere");
+        // The form still says "renamed here": it has to be reloaded from what is stored.
+        let reloaded = form_to_reload(&form, &saved).expect("the form differs from what is stored");
+        assert_eq!(reloaded.title, "renamed elsewhere");
+        assert!(form_to_reload(&reloaded, &saved).is_none());
+        // The retry, from the reloaded form, writes nothing new over the stored bookmark.
+        let mut again = saved.clone();
+        reloaded.apply_to(&mut again);
+        let mut seen = saved.clone();
+        reloaded.apply_to(&mut seen);
+        let (retried, _, _) = save_edit(
+            &svc,
+            again,
+            Some(Stale {
+                opened: saved.clone(),
+                seen,
+                pick: Pick::Ask,
+            }),
+        )
+        .unwrap();
+        assert_eq!(retried.title, "renamed elsewhere");
+        // Without the reload the old form is read as a fresh edit and undoes the choice.
+        let mut stale_form_bookmark = saved.clone();
+        form.apply_to(&mut stale_form_bookmark);
+        let mut seen = saved.clone();
+        FormModel::from_bookmark(&saved).apply_to(&mut seen);
+        let (undone, _, _) = save_edit(
+            &svc,
+            stale_form_bookmark,
+            Some(Stale {
+                opened: saved.clone(),
+                seen,
+                pick: Pick::Ask,
+            }),
+        )
+        .unwrap();
+        assert_eq!(undone.title, "renamed here", "what the reload prevents");
+    }
+
     #[test]
     fn a_keychain_still_waiting_for_its_dialog_says_so_not_cancelled() {
         let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
@@ -3504,6 +4167,7 @@ mod tests {
             Some(svc.clone()),
             b,
             false,
+            None,
             None,
             typed,
             (false, false, false),
