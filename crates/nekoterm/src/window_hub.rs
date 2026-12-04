@@ -396,6 +396,34 @@ pub fn active_window_handle(cx: &App) -> Option<AnyWindowHandle> {
     rt.windows.get(&id).map(|w| w.handle)
 }
 
+/// The OS window of the terminal window `id`, while it is open.
+pub fn handle_of(id: WindowId, cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<AppRuntime>()?
+        .windows
+        .get(&id)
+        .map(|w| w.handle)
+}
+
+/// The terminal windows, in the order they opened.
+pub fn terminal_window_ids(cx: &App) -> Vec<WindowId> {
+    cx.try_global::<AppRuntime>()
+        .map_or_else(Vec::new, |rt| rt.registry.ordered_ids())
+}
+
+/// The root of the terminal window used last (the registry's active one), else of the first
+/// open one: whose views a view in its own window shows.
+pub fn active_root(cx: &App) -> Option<(WindowId, AnyWindowHandle, Entity<Root>)> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    rt.registry
+        .active()
+        .into_iter()
+        .chain(rt.registry.ordered_ids())
+        .find_map(|id| {
+            let w = rt.windows.get(&id)?;
+            Some((id, w.handle, w.root.upgrade()?))
+        })
+}
+
 pub fn current_read_gen(cx: &App) -> u64 {
     cx.try_global::<AppRuntime>().map_or(0, |rt| rt.read_gen)
 }
@@ -447,6 +475,18 @@ fn live_windows(cx: &App) -> Vec<(WindowId, AnyWindowHandle, WeakEntity<Root>)> 
         .into_iter()
         .filter_map(|id| rt.windows.get(&id).map(|w| (id, w.handle, w.root.clone())))
         .collect()
+}
+
+/// The terminal windows and their roots, in the order they opened.
+pub fn live_roots(cx: &App) -> Vec<(WindowId, AnyWindowHandle, WeakEntity<Root>)> {
+    live_windows(cx)
+}
+
+/// The terminal window used last, else the first one open: where something with no window of
+/// its own (a hand-off from a second instance, a toast, a prompt) is shown. Never a view
+/// window (those draw a terminal window's views, and have no tabs, dialogs or toasts).
+pub fn target_terminal_window(cx: &App) -> Option<AnyWindowHandle> {
+    active_window_handle(cx).or_else(|| live_windows(cx).first().map(|(_, h, _)| *h))
 }
 
 /// Register a newly constructed `Root` window.
@@ -501,12 +541,19 @@ pub fn note_window_activated(window: &Window, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    cx.update_global::<AppRuntime, _>(|rt, _| {
+    let moved = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let moved = rt.registry.active() != Some(id);
         rt.registry.set_active(id);
         if let Some(w) = rt.windows.get_mut(&id) {
             w.bounds = bounds;
         }
+        moved
     });
+    // Views in their own windows follow the terminal window used last (its data, and on Windows
+    // its ownership). Deferred: this runs inside that window's own update.
+    if moved {
+        cx.defer(crate::view_window::follow_active);
+    }
 }
 
 /// Remove closed windows from the registry (called from `cx.on_window_closed` and `Root` drop).
@@ -544,6 +591,8 @@ pub fn prune_closed_windows(cx: &mut App) {
     if sync_resumed {
         sync_auto_reconcile(true, cx);
     }
+    // A view window that went (closed by the system) or whose terminal windows all went.
+    crate::view_window::prune(cx);
 }
 
 /// Forward pending file-browser cleanup receivers from a closing non-last window so an app quit
@@ -607,7 +656,7 @@ pub fn handle_handoff(req: crate::single_instance::Request, cx: &mut App) {
         open_new_window(initial, cx);
         return;
     }
-    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+    if let Some(handle) = target_terminal_window(cx) {
         let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| r.on_handoff(req, window, cx));
@@ -646,7 +695,7 @@ pub fn window_at_global_point(
 
 /// Show a toast on the active (or first) window.
 pub fn toast_active(level: ToastLevel, text: String, cx: &mut App) {
-    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+    if let Some(handle) = target_terminal_window(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| r.toast_public(level, text, cx));
@@ -656,7 +705,7 @@ pub fn toast_active(level: ToastLevel, text: String, cx: &mut App) {
 }
 
 pub fn toast_active_with_action(level: ToastLevel, text: String, action: String, cx: &mut App) {
-    if let Some(handle) = active_window_handle(cx).or_else(|| cx.windows().into_iter().next()) {
+    if let Some(handle) = target_terminal_window(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| {
@@ -1352,9 +1401,7 @@ fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
     match ev {
         UpdateEvent::Toast(level, text) => toast_active(*level, text.clone(), cx),
         UpdateEvent::OpenDetails => {
-            if let Some(handle) =
-                active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
-            {
+            if let Some(handle) = target_terminal_window(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
                     if let Ok(root) = view.downcast::<Root>() {
                         root.update(cx, |r, cx| r.open_update_details_public(window, cx));
@@ -1363,9 +1410,7 @@ fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
             }
         }
         UpdateEvent::InstallNow => {
-            if let Some(handle) =
-                active_window_handle(cx).or_else(|| cx.windows().into_iter().next())
-            {
+            if let Some(handle) = target_terminal_window(cx) {
                 request_app_quit(true, handle.window_id(), cx);
             }
         }
@@ -1452,8 +1497,7 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
         let target_handle = cx
             .try_global::<AppRuntime>()
             .and_then(|rt| rt.windows.get(&anchor_window).map(|w| w.handle))
-            .or_else(|| active_window_handle(cx))
-            .or_else(|| cx.windows().into_iter().next());
+            .or_else(|| target_terminal_window(cx));
         if let Some(handle) = target_handle {
             let _ = handle.update(cx, |view, window, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
@@ -1570,6 +1614,9 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
     });
     // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
     write_session_snapshot_now(cx);
+    // Where the view windows are, saved now (a move less than the save delay ago is in no
+    // write yet, and a background write could be cut off by the exit).
+    crate::view_window::save_all_bounds_now(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
