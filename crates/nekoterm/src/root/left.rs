@@ -802,6 +802,7 @@ impl Root {
             host,
             state,
         });
+        self.sync_share_roster(cx);
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1292,6 +1293,7 @@ impl Root {
     /// A browser leaves the panel: its transfers are cancelled and the clean-up of partial files
     /// is waited for when the app quits.
     fn retire_dock(&mut self, old: Dock, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_share_roster(cx);
         self.track_cleanup(&old.state.view, window, cx);
         self.pending.drop_pane(old.id);
         self.sync_unlock_dialog(window, cx);

@@ -731,6 +731,11 @@ pub(crate) trait LiveSshConn: Send + Sync {
     fn is_closed(&self) -> bool;
     fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo>;
     fn stop_forwards(&self);
+    /// This pane's claim on the connection (see `nekoterm_core::ssh::PaneHolders`); `None` for a
+    /// stand-in that has no other users.
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        None
+    }
     /// Identity of the transport: equal for every view on one connection. 0 is "unknown".
     fn conn_id(&self) -> u64 {
         0
@@ -757,6 +762,10 @@ impl LiveSshConn for SshConnection {
 
     fn conn_id(&self) -> u64 {
         self.id()
+    }
+
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        Some(self.hold_for_pane())
     }
 
     fn backend(
@@ -798,6 +807,10 @@ impl LiveSshConn for WeakSshConn {
         self.0.upgrade().map_or(0, |c| c.id())
     }
 
+    fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+        self.0.upgrade().map(|c| c.hold_for_pane())
+    }
+
     fn backend(
         self: Arc<Self>,
         active: Arc<std::sync::atomic::AtomicBool>,
@@ -816,11 +829,14 @@ impl LiveSshConn for WeakSshConn {
 struct LiveConn {
     conn: Arc<dyn LiveSshConn>,
     active: Arc<std::sync::atomic::AtomicBool>,
+    /// Held while this pane is on the connection; the last one to let go stops its tunnels.
+    hold: Option<nekoterm_core::ssh::PaneHold>,
 }
 
 impl LiveConn {
     fn new(conn: Arc<SshConnection>) -> Self {
         Self {
+            hold: Some(conn.hold_for_pane()),
             conn,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
@@ -828,6 +844,7 @@ impl LiveConn {
 
     fn with_conn(conn: Arc<dyn LiveSshConn>) -> Self {
         Self {
+            hold: conn.hold(),
             conn,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
@@ -974,8 +991,6 @@ pub struct SshView {
     share_attempt: u64,
     /// Weak observer of the live connection's sharing state (`Shared · N` badge + SFTP borrow).
     share_observer: Option<SharedSshObserver>,
-    /// This view's own entity id (set when a connect starts), for the share roster.
-    me: u64,
     active_share_key: Option<SshShareKey>,
     shared_channels: usize,
     _share_watch: Option<Task<()>>,
@@ -1280,11 +1295,6 @@ impl SshView {
         }
         let live = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed())?;
         Some(live.conn.conn_id()).filter(|id| *id != 0)
-    }
-
-    /// This view's id as the roster lists it.
-    pub fn me_for_roster(&self) -> u64 {
-        self.me
     }
 
     /// The tabs that use this pane's connection (this one included), as the window roots last
@@ -1609,7 +1619,6 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
-            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1699,7 +1708,6 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
-            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1781,7 +1789,6 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
-            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1911,7 +1918,6 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
-            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -2039,7 +2045,6 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
-            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -3167,7 +3172,6 @@ impl SshView {
         let detect_inband = self.settings.inband_transfers;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         self.msg_tx = Some(tx.clone());
-        self.me = cx.entity_id().as_u64();
         let sharing_enabled = crate::app::settings(cx).ssh_connection_sharing;
         let pool = self.pool.clone();
         let reuse_lease = self.start.reuse_lease.take();
@@ -4102,16 +4106,14 @@ impl SshView {
         cx.notify();
     }
 
-    /// Forget the connection, and stop its tunnels when this pane was their last user. The cached
-    /// channel count is zeroed by a vault lock while the pane stays on the connection, so it never
-    /// decides alone: the roster says whether any other pane (tab, split, Files, docked Files) is
-    /// on the same connection.
+    /// Forget the connection, and stop its tunnels when this pane is the last one on it (the
+    /// connection counts its panes; a vault lock or a UI list cannot make this wrong, and a pane that
+    /// is not the last leaves the tunnels to the ones that remain).
     fn stop_and_clear_forwards(&mut self) {
-        if let Some(live) = self.ssh_conn.as_ref() {
-            let others = crate::share_chip::others_use(live.conn.conn_id(), self.me);
-            if crate::share_chip::may_stop_forwards(self.shared_channels, others) {
-                live.conn.stop_forwards();
-            }
+        if let Some(live) = self.ssh_conn.as_ref()
+            && live.hold.as_ref().is_none_or(|h| h.is_last())
+        {
+            live.conn.stop_forwards();
         }
         self.ssh_conn = None;
     }
@@ -7116,6 +7118,7 @@ mod view_lifecycle_tests {
             crate::share_chip::publish(
                 cx.windows().first().map_or(1, |w| w.window_id().as_u64()),
                 vec![roster("web", 1, me), roster("logs", 2, me + 1000)],
+                cx,
             );
             let pal = palette::current(cx);
             v.forwarding_chips(&pal, cx).is_some()

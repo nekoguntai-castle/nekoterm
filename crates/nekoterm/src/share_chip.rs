@@ -13,9 +13,8 @@
 //! what the popover says, when the chip is drawn, whether another pane still uses a connection)
 //! are plain functions with unit tests.
 
-use gpui::App;
+use gpui::{App, Global};
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 /// One SSH pane that is running on a live connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,14 +38,7 @@ pub(crate) struct ShareRoster {
     by_window: HashMap<u64, Vec<Sharer>>,
 }
 
-static ROSTER: Mutex<Option<ShareRoster>> = Mutex::new(None);
-
-fn with_roster<R>(f: impl FnOnce(&mut ShareRoster) -> R) -> R {
-    let mut g = ROSTER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(g.get_or_insert_with(ShareRoster::default))
-}
+impl Global for ShareRoster {}
 
 impl ShareRoster {
     /// Replace `window`'s list. A pane listed here is taken out of every other window's list (a
@@ -70,10 +62,6 @@ impl ShareRoster {
         self.by_window.remove(&window);
     }
 
-    pub(crate) fn of_window(&self, window: u64) -> Vec<Sharer> {
-        self.by_window.get(&window).cloned().unwrap_or_default()
-    }
-
     /// Every published pane of the windows in `live` (a closed window's entry is stale).
     pub(crate) fn sharers(&self, live: &[u64]) -> Vec<Sharer> {
         let mut windows: Vec<_> = self
@@ -90,47 +78,43 @@ impl ShareRoster {
 }
 
 /// Publish this window's panes (replacing its earlier list). True when that changed anything.
-pub(crate) fn publish(window: u64, sharers: Vec<Sharer>) -> bool {
-    with_roster(|r| {
-        let before = r.by_window.clone();
-        r.publish(window, sharers);
-        r.by_window != before
-    })
+pub(crate) fn publish(window: u64, sharers: Vec<Sharer>, cx: &mut App) -> bool {
+    let r = cx.default_global::<ShareRoster>();
+    let before = r.by_window.clone();
+    r.publish(window, sharers);
+    r.by_window != before
 }
 
 /// A window is gone: its panes are not listed any more.
-pub(crate) fn forget_window(window: u64) {
-    with_roster(|r| r.forget(window));
+pub(crate) fn forget_window(window: u64, cx: &mut App) {
+    cx.default_global::<ShareRoster>().forget(window);
 }
 
-/// What `window` last published (to tell whether a fresh list differs).
-pub(crate) fn published(window: u64) -> Vec<Sharer> {
-    with_roster(|r| r.of_window(window))
+/// The ids of the open windows.
+fn live_windows(cx: &App) -> Vec<u64> {
+    cx.windows()
+        .iter()
+        .map(|w| w.window_id().as_u64())
+        .collect()
 }
 
-/// Does a pane other than `me` use connection `conn`? Stopping the connection's tunnels is only
-/// right when not.
-pub(crate) fn others_use(conn: u64, me: u64) -> bool {
-    with_roster(|r| {
-        conn != 0
-            && r.by_window
-                .values()
-                .flatten()
-                .any(|s| s.conn == conn && s.view != me)
-    })
+/// Every published pane of the open windows.
+fn live_sharers(cx: &App) -> Vec<Sharer> {
+    let live = live_windows(cx);
+    cx.try_global::<ShareRoster>()
+        .map(|r| r.sharers(&live))
+        .unwrap_or_default()
 }
 
 /// The tabs on connection `conn`, as pane `me` sees them.
 pub(crate) fn tabs_for_view(conn: u64, me: u64, cx: &App) -> Vec<TabOnConn> {
-    let live: Vec<u64> = cx
-        .windows()
-        .iter()
-        .map(|w| w.window_id().as_u64())
-        .collect();
-    let all = with_roster(|r| r.sharers(&live));
-    tabs_on(conn, me, &all)
+    tabs_on(conn, me, &live_sharers(cx))
 }
 
+/// Other panes of `me`'s own tab on `conn` (open windows only).
+pub(crate) fn siblings_for_view(conn: u64, me: u64, cx: &App) -> usize {
+    siblings_in_tab(conn, me, &live_sharers(cx))
+}
 /// One tab that uses a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TabOnConn {
@@ -239,14 +223,6 @@ pub(crate) fn chip(
     })
 }
 
-/// May a pane that is letting go of its connection stop the tunnels on it? Only when it was the
-/// last user: `cached_channels` is the pane's own cached count (a vault lock zeroes it while the
-/// pane is still on the connection, so it cannot say "last" alone) and `others_use` comes from
-/// the roster.
-pub(crate) fn may_stop_forwards(cached_channels: usize, others_use: bool) -> bool {
-    cached_channels <= 1 && !others_use
-}
-
 /// Does the "reused an existing connection" notice apply? Not when the pane took the connection
 /// of its own tab (a split, a Files pane): that is not news.
 pub(crate) fn told_reused(reused: bool, borrowed_from_own_tab: bool) -> bool {
@@ -267,7 +243,7 @@ pub(crate) fn siblings_in_tab(conn: u64, me: u64, roster: &[Sharer]) -> usize {
 /// What the "Use a separate connection" question says.
 pub(crate) fn separate_question(title: &str, siblings: usize) -> String {
     let mut m = format!(
-        "\"{title}\" will end its session and reconnect on its own SSH connection. The other tabs keep the shared connection and the tunnels on it."
+        "\"{title}\" will end its session and reconnect on its own SSH connection. The other tabs keep the shared connection and the tunnels on it. This pane's own tunnels stay on that connection; its bookmark's forwards start again on the new one, and a port the old one still holds may not bind."
     );
     if siblings > 0 {
         m.push_str(
@@ -275,12 +251,6 @@ pub(crate) fn separate_question(title: &str, siblings: usize) -> String {
         );
     }
     m
-}
-
-/// The roster as `me` publishes it right now, for a pane's own tab: all panes on `conn`.
-pub(crate) fn siblings_for_view(conn: u64, me: u64) -> usize {
-    let all = with_roster(|r| r.by_window.values().flatten().cloned().collect::<Vec<_>>());
-    siblings_in_tab(conn, me, &all)
 }
 
 /// The tab strip's tooltip line for a tab on a shared connection.
@@ -437,39 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_lock_that_zeroed_the_count_does_not_stop_a_neighbours_tunnels() {
-        // Cached count 0 (zeroed by a lock) with another pane on the connection: keep them.
-        assert!(!may_stop_forwards(0, true));
-        assert!(!may_stop_forwards(1, true));
-        assert!(!may_stop_forwards(2, false));
-        assert!(may_stop_forwards(1, false), "the last user stops them");
-        assert!(may_stop_forwards(0, false));
-    }
-
-    #[test]
-    fn others_use_reads_the_roster_and_ignores_the_pane_itself() {
-        let conn = 900_001;
-        let mut r = ShareRoster::default();
-        r.publish(1, vec![s(conn, 1, 1, 10, "a")]);
-        let others = |r: &ShareRoster, me: u64| {
-            r.by_window
-                .values()
-                .flatten()
-                .any(|x| x.conn == conn && x.view != me)
-        };
-        assert!(!others(&r, 10));
-        r.publish(2, vec![s(conn, 2, 1, 20, "b")]);
-        assert!(others(&r, 10) && others(&r, 20));
-        // The global behaves the same way.
-        publish(77, vec![s(conn, 77, 1, 10, "a"), s(conn, 77, 2, 20, "b")]);
-        assert!(others_use(conn, 10));
-        publish(77, vec![s(conn, 77, 1, 10, "a")]);
-        assert!(!others_use(conn, 10));
-        forget_window(77);
-        assert!(!others_use(0, 10), "unknown connection: no one");
-    }
-
-    #[test]
     fn a_pane_is_listed_under_one_window_after_a_tab_moves() {
         let mut r = ShareRoster::default();
         r.publish(1, vec![s(7, 1, 1, 10, "a"), s(7, 1, 2, 20, "b")]);
@@ -523,5 +460,6 @@ mod tests {
         assert_eq!(siblings_in_tab(7, 99, &roster), 0);
         assert!(separate_question("web", 1).contains("Only this pane moves"));
         assert!(!separate_question("logs", 0).contains("Only this pane"));
+        assert!(separate_question("logs", 0).contains("tunnels stay on that connection"));
     }
 }

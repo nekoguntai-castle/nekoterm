@@ -4911,7 +4911,6 @@ impl Root {
     /// The tab's label does not change (`PaneState::stable_label`); only a working directory a
     /// local shell reports can move a local pane's label.
     fn pane_title_changed(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_share_roster(cx);
         self.broadcast_reconcile(true, cx);
         let Some(ps) = self.ws.pane(pane) else {
             return;
@@ -4975,22 +4974,15 @@ impl Root {
 
     /// Publish this window's SSH panes for the Shared chips, and redraw the other windows when that
     /// changed what anyone can see. Called from the events that change it (a pane's connection, a
-    /// tab or dock coming or going, a window closing); `notice_stale_share_roster` is the net.
+    /// tab or dock coming or going, a window closing); no draw code writes it.
     fn sync_share_roster(&self, cx: &mut Context<Self>) {
-        let list = self.collect_sharers(cx);
-        if crate::share_chip::publish(self.window_id.as_u64(), list) {
-            cx.refresh_windows();
+        // A closing window has forgotten its panes and must not list them again.
+        if self.closing_window {
+            return;
         }
-    }
-
-    /// Draw code only notices that the published list is behind (a change no event reported) and
-    /// has it fixed once the frame is done.
-    fn notice_stale_share_roster(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::share_chip::published(self.window_id.as_u64()) != self.collect_sharers(cx) {
-            let this = cx.entity();
-            window.defer(cx, move |_, cx| {
-                this.update(cx, |r, cx| r.sync_share_roster(cx))
-            });
+        let list = self.collect_sharers(cx);
+        if crate::share_chip::publish(self.window_id.as_u64(), list, cx) {
+            cx.refresh_windows();
         }
     }
 
@@ -5006,12 +4998,9 @@ impl Root {
             return;
         };
         let siblings = match self.pane_any(id).map(|p| &p.view) {
-            Some(Pane::Ssh(v)) => {
-                let v = v.read(cx);
-                v.share_conn_id().map_or(0, |c| {
-                    crate::share_chip::siblings_for_view(c, v.me_for_roster())
-                })
-            }
+            Some(Pane::Ssh(v)) => v.read(cx).share_conn_id().map_or(0, |c| {
+                crate::share_chip::siblings_for_view(c, v.entity_id().as_u64(), cx)
+            }),
             _ => 0,
         };
         let this = cx.entity();
@@ -5312,6 +5301,8 @@ impl Root {
     }
 
     fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
         // The window is named after the application and the active pane's working directory. A
         // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
         // and often noise.
@@ -5814,7 +5805,7 @@ impl Root {
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
         // Its panes leave the roster; the other windows' chips follow.
-        crate::share_chip::forget_window(self.window_id.as_u64());
+        crate::share_chip::forget_window(self.window_id.as_u64(), cx);
         cx.refresh_windows();
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
@@ -13754,7 +13745,6 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
-        self.notice_stale_share_roster(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
         self.check_files_menu(window, cx);
