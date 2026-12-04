@@ -433,8 +433,8 @@ pub fn window_count(cx: &App) -> usize {
         .map_or(0, |rt| rt.registry.count())
 }
 
-/// Should `window` update single-instance GPUI globals (`KeyboardGate`, `DialogOpen`,
-/// `ModalsOpen`, `WindowStatus`, etc.)? Background windows redrawing (e.g. terminal output)
+/// Should `window` update single-instance GPUI globals (the toast host, palette,
+/// `WindowStatus`, etc.; not the keyboard gate, which is per window)? Background windows redrawing (e.g. terminal output)
 /// must not overwrite globals owned by the active window.
 pub fn is_active_window_for_globals(window: &Window, cx: &App) -> bool {
     if window.is_window_active() || window_count(cx) <= 1 {

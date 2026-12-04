@@ -1034,12 +1034,12 @@ mod tests {
         assert!(cx.debug_bounds("fwd-dest-host-wrap").is_some());
         assert!(cx.debug_bounds("fwd-dynamic-spacer").is_none());
 
-        // Set ActiveContainer as Root does so Tab cycles within the dialog only.
+        // Publish the container as Root does so Tab cycles within the dialog only.
         let dialog_focus = dialog.read_with(cx, |d, cx| d.focus_handle(cx));
         cx.update(|window, cx| {
-            cx.set_global(crate::ui::focus::ActiveContainer(Some(
-                dialog_focus.clone(),
-            )));
+            crate::ui::focus::WindowGates::update(window, cx, |g| {
+                g.container = Some(dialog_focus.clone());
+            });
             window.refresh();
         });
         cx.run_until_parked();
