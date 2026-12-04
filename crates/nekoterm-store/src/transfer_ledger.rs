@@ -98,6 +98,11 @@ impl TransferDirection {
     }
 }
 
+/// Start of the reason a transfer shows while it waits for an answer about an existing file.
+pub const WAITING_NOTE_PREFIX: &str = "Waiting for your answer";
+/// What a retry note adds after the plain cause ("Connection lost. Trying again in 4 s.").
+pub const RETRY_NOTE_MARK: &str = " Trying again in ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransferStatus {
     Active,
@@ -517,8 +522,9 @@ impl Store {
     }
 
     /// Transition any rows still marked `'active'` or `'paused'` to `'interrupted'`.
-    /// Their reason text ("Waiting for your answer about ...", a retry note) described a state
-    /// that no longer exists after a restart, so it is cleared.
+    /// The wording about what the app was about to do ("Waiting for your answer ...", "Trying again
+    /// in N s") described a state that no longer exists after a restart, so it is dropped; the
+    /// plain cause ("Connection lost.") stays.
     /// Intended to be called once at app startup when opening the real profile database.
     pub fn mark_interrupted_transfers(&self) -> Result<usize> {
         let now = now_ms();
@@ -526,10 +532,16 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "UPDATE transfer_ledger
-                     SET status = 'interrupted', updated_at = ?1, error_text = ''
+                     SET status = 'interrupted', updated_at = ?1,
+                         error_text = CASE
+                             WHEN error_text LIKE ?2 || '%' THEN ''
+                             WHEN instr(error_text, ?3) > 0
+                                 THEN substr(error_text, 1, instr(error_text, ?3) - 1)
+                             ELSE error_text
+                         END
                      WHERE status IN ('active', 'paused')",
                 )?
-                .execute([now])?;
+                .execute(params![now, WAITING_NOTE_PREFIX, RETRY_NOTE_MARK])?;
             Ok(n)
         })?;
         if changed > 0 {
@@ -928,14 +940,18 @@ mod tests {
         let mut e = sample_entry("sftp:wait", TransferStatus::Paused, 5);
         e.error_text = "Waiting for your answer about \"a.txt\" already existing".into();
         s.upsert_transfer(&e).unwrap();
+        let mut retry = sample_entry("sftp:retry", TransferStatus::Active, 7);
+        retry.error_text = format!("Connection lost.{RETRY_NOTE_MARK}4 s.");
+        s.upsert_transfer(&retry).unwrap();
         let mut failed = sample_entry("sftp:failed", TransferStatus::Failed, 6);
         failed.error_text = "permission denied".into();
         s.upsert_transfer(&failed).unwrap();
-        assert_eq!(s.mark_interrupted_transfers().unwrap(), 1);
+        assert_eq!(s.mark_interrupted_transfers().unwrap(), 2);
         let rows = s.list_transfers(100).unwrap();
         let get = |id: &str| rows.iter().find(|r| r.id == id).unwrap().clone();
         assert_eq!(get("sftp:wait").status, TransferStatus::Interrupted);
         assert_eq!(get("sftp:wait").error_text, "");
+        assert_eq!(get("sftp:retry").error_text, "Connection lost.");
         assert_eq!(get("sftp:failed").error_text, "permission denied");
     }
 }

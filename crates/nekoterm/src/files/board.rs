@@ -221,6 +221,15 @@ impl Row {
         }
     }
 
+    /// A paused row is not about to retry: the plain cause stays, the "Trying again in N s" does not.
+    fn drop_retry_note(&mut self) {
+        if let Some(e) = self.error.as_mut()
+            && let Some(i) = e.find(nekoterm_store::RETRY_NOTE_MARK)
+        {
+            e.truncate(i);
+        }
+    }
+
     /// The waiting reason belongs to the waiting state only: it goes when the row leaves it.
     fn leaving(&mut self, next_is_waiting: bool) {
         if self.state == RowState::WaitingForAnswer && !next_is_waiting {
@@ -241,7 +250,8 @@ pub fn waiting_reason(destination: &nekoterm_core::ssh::Untrusted) -> String {
     let full = destination.as_str();
     let name = full.rsplit(['/', '\\']).next().unwrap_or(full);
     format!(
-        "Waiting for your answer about \"{}\" already existing",
+        "{} about \"{}\" already existing",
+        nekoterm_store::WAITING_NOTE_PREFIX,
         safe_text(name.as_bytes())
     )
 }
@@ -438,7 +448,10 @@ impl Board {
                         r.state = RowState::Running;
                         r.error = None;
                     }
-                    TransferState::Paused => r.state = RowState::Paused,
+                    TransferState::Paused => {
+                        r.state = RowState::Paused;
+                        r.drop_retry_note();
+                    }
                     TransferState::WaitingForAnswer { name } => {
                         r.state = RowState::WaitingForAnswer;
                         r.error = Some(waiting_reason(name));
@@ -507,8 +520,9 @@ impl Board {
                 r.rate = 0.0;
                 r.eta = None;
                 r.error = Some(format!(
-                    "{} Trying again in {} s.",
+                    "{}{}{} s.",
                     plain_error(error),
+                    nekoterm_store::RETRY_NOTE_MARK,
                     delay.as_secs().max(1)
                 ));
                 out.changed = true;
@@ -548,7 +562,17 @@ impl Board {
                         r.note(format!("{prefix}{}", format_size(*from)));
                         out.changed = true;
                     }
-                    FileEvent::Started { .. } | FileEvent::Completed { .. } => {}
+                    FileEvent::Started { path } => {
+                        // A file that starts again from 0 is not a resume: only a `Resumed` that follows
+                        // in this attempt says it continued.
+                        let shown = safe_text(path.as_str().as_bytes());
+                        if r.resumed.remove(&shown).is_some() {
+                            let prefix = format!("{shown}: continued from ");
+                            r.notes.retain(|n| !n.starts_with(&prefix));
+                            out.changed = true;
+                        }
+                    }
+                    FileEvent::Completed { .. } => {}
                 }
             }
             QueueEvent::CleanedUp { id } => {
@@ -614,6 +638,7 @@ impl Board {
                     TransferState::Paused => {
                         if r.state != RowState::Paused {
                             r.state = RowState::Paused;
+                            r.drop_retry_note();
                             out.ended_attempts.push((r.id, r.attempt));
                             out.changed = true;
                         }
@@ -1638,6 +1663,84 @@ mod tests {
         let text = d.describe(5);
         assert!(text.contains("1 waiting for your answer"), "{text}");
         assert!(!text.contains("paused"), "{text}");
+    }
+
+    fn started(id: u64, path: &str) -> QueueEvent {
+        QueueEvent::File {
+            id: TransferId(id),
+            attempt: 1,
+            event: FileEvent::Started {
+                path: Untrusted::line(path, 50),
+            },
+        }
+    }
+
+    /// A file that begins again from 0 in a later attempt is not a resume any more.
+    #[test]
+    fn a_file_that_restarts_from_zero_loses_its_resumed_offset() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&started(1, "big.iso"));
+        b.apply(&resumed(1, "big.iso", 2_000_000));
+        assert!(b.row(TransferId(1)).unwrap().resume_text().is_some());
+        // The next attempt starts the file, and nothing says it continued.
+        b.apply(&started(1, "big.iso"));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.resume_text(), None);
+        assert!(!r.notes.iter().any(|n| n.contains("continued from")));
+        // ... unless it does.
+        b.apply(&resumed(1, "big.iso", 1_000_000));
+        assert!(b.row(TransferId(1)).unwrap().resume_text().is_some());
+    }
+
+    /// Pausing a transfer that was about to retry keeps the cause, not "Trying again in N s".
+    #[test]
+    fn a_paused_row_does_not_say_it_is_trying_again() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Running, 1));
+        b.apply(&QueueEvent::Retrying {
+            id: TransferId(1),
+            attempt: 1,
+            error: SftpError::ConnectionLost("x".into()),
+            delay: Duration::from_secs(4),
+        });
+        let text = b.row(TransferId(1)).unwrap().error.clone().unwrap();
+        assert!(text.contains("Trying again in 4 s"), "{text}");
+        b.apply(&state(1, TransferState::Queued, 1));
+        b.apply(&state(1, TransferState::Paused, 1));
+        let r = b.row(TransferId(1)).unwrap();
+        let e = r.error.clone().unwrap();
+        assert_eq!(r.state, RowState::Paused);
+        assert!(!e.contains("Trying again"), "{e}");
+        assert!(!e.is_empty(), "the plain cause stays");
+        // The same through a resync.
+        let mut c = Board::default();
+        c.add(row(2));
+        c.apply(&QueueEvent::Retrying {
+            id: TransferId(2),
+            attempt: 1,
+            error: SftpError::ConnectionLost("x".into()),
+            delay: Duration::from_secs(4),
+        });
+        let info = TransferInfo {
+            id: TransferId(2),
+            state: TransferState::Paused,
+            attempt: 1,
+            priority: 0,
+            source: Untrusted::line("s", 10),
+            destination: Untrusted::line("d", 10),
+            progress: None,
+        };
+        c.resync(&[info], |_| false);
+        assert!(
+            !c.row(TransferId(2))
+                .unwrap()
+                .error
+                .clone()
+                .unwrap_or_default()
+                .contains("Trying again")
+        );
     }
 
     #[test]

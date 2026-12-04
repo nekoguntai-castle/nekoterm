@@ -500,6 +500,9 @@ pub(crate) struct Run {
     pub files: Option<Arc<dyn Fn(FileEvent) + Send + Sync>>,
     /// Files the user skipped, and the running ones.
     pub fctl: FileControl,
+    /// How the events of this run name its file (the label inside a tree); `None` for a single
+    /// file, which is named by its source.
+    pub label: Option<Untrusted>,
 }
 
 impl Run {
@@ -1871,7 +1874,7 @@ async fn transfer_pass(
     if start > 0 {
         // A resume is never silent: the consumer is told where it continued from.
         run.emit(FileEvent::Resumed {
-            path: src.display(),
+            path: run.label.clone().unwrap_or_else(|| src.display()),
             from: start,
         });
     }
@@ -2993,6 +2996,7 @@ mod tests {
             umask: 0o022,
             files: None,
             fctl: FileControl::new(),
+            label: None,
         }
     }
 
