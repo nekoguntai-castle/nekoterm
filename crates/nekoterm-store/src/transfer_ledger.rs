@@ -104,6 +104,9 @@ pub enum TransferStatus {
     Paused,
     Interrupted,
     Completed,
+    /// Finished without copying: the file that was there was kept (the user said skip, or nobody
+    /// could be asked). Not a success.
+    Skipped,
     Failed,
     Cancelled,
 }
@@ -115,6 +118,7 @@ impl TransferStatus {
             TransferStatus::Paused => "paused",
             TransferStatus::Interrupted => "interrupted",
             TransferStatus::Completed => "completed",
+            TransferStatus::Skipped => "skipped",
             TransferStatus::Failed => "failed",
             TransferStatus::Cancelled => "cancelled",
         }
@@ -126,6 +130,7 @@ impl TransferStatus {
             "paused" => Some(TransferStatus::Paused),
             "interrupted" => Some(TransferStatus::Interrupted),
             "completed" => Some(TransferStatus::Completed),
+            "skipped" => Some(TransferStatus::Skipped),
             "failed" => Some(TransferStatus::Failed),
             "cancelled" => Some(TransferStatus::Cancelled),
             _ => None,
@@ -135,7 +140,10 @@ impl TransferStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+            TransferStatus::Completed
+                | TransferStatus::Skipped
+                | TransferStatus::Failed
+                | TransferStatus::Cancelled
         )
     }
 
@@ -145,6 +153,7 @@ impl TransferStatus {
             TransferStatus::Paused => "Paused",
             TransferStatus::Interrupted => "Interrupted",
             TransferStatus::Completed => "Completed",
+            TransferStatus::Skipped => "Skipped",
             TransferStatus::Failed => "Failed",
             TransferStatus::Cancelled => "Cancelled",
         }
@@ -247,7 +256,7 @@ fn validate_entry(entry: &TransferLedgerEntry) -> Result<TransferLedgerEntry> {
     let clear_checkpoint = entry.is_dir
         || matches!(
             entry.status,
-            TransferStatus::Completed | TransferStatus::Cancelled
+            TransferStatus::Completed | TransferStatus::Skipped | TransferStatus::Cancelled
         );
     let (checkpoint_acked, local_dev, local_ino) = if clear_checkpoint {
         partial_name.clear();
@@ -368,7 +377,7 @@ fn prune_excess_terminal_raw(c: &Connection) -> Result<()> {
         "DELETE FROM transfer_ledger
          WHERE id IN (
              SELECT id FROM transfer_ledger
-             WHERE status IN ('completed', 'failed', 'cancelled')
+             WHERE status IN ('completed', 'skipped', 'failed', 'cancelled')
              ORDER BY updated_at ASC, created_at ASC, id ASC
              LIMIT ?1
          )",
@@ -448,7 +457,7 @@ impl Store {
                         OR (
                             excluded.write_seq = transfer_ledger.write_seq
                             AND NOT (
-                                transfer_ledger.status IN ('completed', 'failed', 'cancelled')
+                                transfer_ledger.status IN ('completed', 'skipped', 'failed', 'cancelled')
                                 AND excluded.status IN ('active', 'paused')
                             )
                         )",
@@ -548,7 +557,7 @@ impl Store {
             let n = tx
                 .prepare_cached(
                     "DELETE FROM transfer_ledger
-                     WHERE status IN ('completed', 'cancelled')",
+                     WHERE status IN ('completed', 'skipped', 'cancelled')",
                 )?
                 .execute([])?;
             Ok(n)
@@ -873,5 +882,39 @@ mod tests {
         assert_eq!(got_dir.checkpoint_acked, 0);
         assert_eq!(got_dir.local_dev, None);
         assert_eq!(got_dir.local_ino, None);
+    }
+
+    /// A skipped transfer is stored as its own terminal status, never read back as completed, and
+    /// the finished-transfer clean-up removes it.
+    #[test]
+    fn skipped_is_its_own_terminal_status() {
+        assert_eq!(
+            TransferStatus::from_db("skipped"),
+            Some(TransferStatus::Skipped)
+        );
+        assert_eq!(TransferStatus::Skipped.as_str(), "skipped");
+        assert!(TransferStatus::Skipped.is_terminal());
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_transfer(&sample_entry("sftp:skip", TransferStatus::Skipped, 5))
+            .unwrap();
+        let got = s
+            .list_transfers(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "sftp:skip")
+            .unwrap();
+        assert_eq!(got.status, TransferStatus::Skipped);
+        // A late "active" write never brings a finished row back.
+        let mut late = sample_entry("sftp:skip", TransferStatus::Active, 6);
+        late.write_seq = 0;
+        s.upsert_transfer(&late).unwrap();
+        let again = s
+            .list_transfers(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "sftp:skip")
+            .unwrap();
+        assert_eq!(again.status, TransferStatus::Skipped);
+        assert_eq!(s.clear_finished_transfers().unwrap(), 1);
     }
 }

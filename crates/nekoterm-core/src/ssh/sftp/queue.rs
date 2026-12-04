@@ -139,9 +139,9 @@ pub struct QueueConfig {
     /// Transfers running at once, over all endpoints.
     pub max_total: usize,
     pub retry: RetryPolicy,
-    /// How long a conflict question may stay open (see [`QueueEvent::Conflict`]) before it is
-    /// answered "skip" and the transfer goes on, so a consumer that never answers cannot hold a
-    /// slot for ever. Time spent paused does not count. Default 5 minutes.
+    /// How long a conflict question may stay open (see [`QueueEvent::Conflict`]) before the
+    /// transfer stops and waits for an answer ([`TransferState::WaitingForAnswer`]; it is never
+    /// skipped), so a consumer that never answers cannot hold a slot for ever. Time spent paused does not count. Default 5 minutes.
     pub conflict_timeout: Duration,
 }
 
@@ -170,8 +170,17 @@ pub enum TransferState {
     Queued,
     Running,
     Paused,
+    /// Stopped (partial files kept) because a file already exists at the destination, the policy
+    /// is "ask" and nobody could be asked. `name` is the destination the question is about.
+    /// It starts again (and asks again) when a consumer attaches ([`TransferQueue::events`]) or
+    /// when it is resumed. Never a skip, never a success.
+    WaitingForAnswer {
+        name: Untrusted,
+    },
     Completed,
-    Failed { error: SftpError },
+    Failed {
+        error: SftpError,
+    },
     Cancelled,
 }
 
@@ -194,8 +203,14 @@ pub fn transition_allowed(from: &TransferState, to: &TransferState) -> bool {
             S::Running | S::Paused | S::Cancelled | S::Failed { .. }
         ) | (
             S::Running,
-            S::Paused | S::Completed | S::Failed { .. } | S::Cancelled | S::Queued
+            S::Paused
+                | S::WaitingForAnswer { .. }
+                | S::Completed
+                | S::Failed { .. }
+                | S::Cancelled
+                | S::Queued
         ) | (S::Paused, S::Queued | S::Cancelled)
+            | (S::WaitingForAnswer { .. }, S::Queued | S::Cancelled)
     )
 }
 
@@ -235,7 +250,7 @@ pub enum ConflictClosed {
     /// The transfer was paused or cancelled (or every answer handle was dropped) with the
     /// question open. A resumed transfer asks again if it still needs to.
     Withdrawn,
-    /// Nobody answered within [`QueueConfig::conflict_timeout`]: treated as "skip".
+    /// Nobody answered within [`QueueConfig::conflict_timeout`]: the transfer waits for an answer.
     TimedOut,
 }
 
@@ -511,6 +526,9 @@ struct Entry {
     ctl: Option<ControlToken>,
     /// What the user asked for: the one copy of the pause/cancel request.
     intent: Intent,
+    /// Set by the running attempt when it stops itself because a conflict has nobody to answer it;
+    /// `finish` turns it into [`TransferState::WaitingForAnswer`].
+    awaiting: Option<Untrusted>,
     not_before: Option<Instant>,
     result: Option<TransferResult>,
     last_progress: Option<ProgressSnapshot>,
@@ -799,13 +817,13 @@ impl Drop for QuestionGuard<'_> {
 impl ConflictResolver for EventResolver {
     fn resolve<'a>(&'a self, conflict: &'a Conflict) -> BoxFuture<'a, ConflictDecision> {
         Box::pin(async move {
-            let skip = ConflictDecision {
-                action: ConflictAction::Skip,
+            let wait = ConflictDecision {
+                action: ConflictAction::Wait,
                 apply_to_all: false,
             };
             if self.q.sh.bus.live().is_empty() {
-                // Nobody to ask: keep what is there.
-                return skip;
+                // Nobody to ask: the transfer waits until somebody can answer; it is not skipped.
+                return wait;
             }
             let (tx, rx) = oneshot::channel();
             let request_id = self.q.sh.next_request.fetch_add(1, Ordering::Relaxed);
@@ -841,10 +859,11 @@ impl ConflictResolver for EventResolver {
                     guard.reason = ConflictClosed::Answered(d);
                     d
                 }
-                Ok(Err(_)) => skip,
+                // Every handle was dropped without an answer: nobody answered.
+                Ok(Err(_)) => wait,
                 Err(_) => {
                     guard.reason = ConflictClosed::TimedOut;
-                    skip
+                    wait
                 }
             }
         })
@@ -958,8 +977,38 @@ impl TransferQueue {
 
     /// A new, independent event stream (it sees events from now on). Any number may exist.
     pub fn events(&self) -> QueueEvents {
-        QueueEvents {
+        let events = QueueEvents {
             c: self.sh.bus.subscribe(),
+        };
+        // Somebody can be asked now: what waited for an answer asks again.
+        self.offer_waiting_questions();
+        events
+    }
+
+    /// Start again every transfer that waits for an answer, so its question reaches the consumers
+    /// that exist now. Called when a consumer attaches; a transfer with nobody to ask stops again.
+    pub fn offer_waiting_questions(&self) {
+        let mut any = false;
+        {
+            let mut g = lock(&self.sh.inner);
+            let waiting: Vec<TransferId> = g
+                .entries
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(e.state, TransferState::WaitingForAnswer { .. })
+                        && e.intent != Intent::Cancel
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in waiting {
+                if let Some(e) = g.entries.get_mut(&id) {
+                    e.not_before = None;
+                }
+                any |= g.set_state(&self.sh.bus, id, TransferState::Queued);
+            }
+        }
+        if any {
+            self.schedule();
         }
     }
 
@@ -1027,6 +1076,7 @@ impl TransferQueue {
                 seq: id.0,
                 ctl: None,
                 intent: Intent::Run,
+                awaiting: None,
                 not_before: None,
                 result: None,
                 last_progress: None,
@@ -1067,7 +1117,7 @@ impl TransferQueue {
                 e.set_intent(Intent::Pause);
                 true
             }
-            TransferState::Paused => true,
+            TransferState::Paused | TransferState::WaitingForAnswer { .. } => true,
             _ => false,
         }
     }
@@ -1115,7 +1165,7 @@ impl TransferQueue {
         // for the link as it was, not for what the user decides now. (Finished transfers are not
         // touched.)
         match e.state {
-            TransferState::Paused => {
+            TransferState::Paused | TransferState::WaitingForAnswer { .. } => {
                 e.set_intent(Intent::Run);
                 e.retries = 0;
                 e.not_before = None;
@@ -1149,6 +1199,18 @@ impl TransferQueue {
             && e.state == TransferState::Running
         {
             e.set_intent(Intent::Cancel);
+        }
+    }
+
+    /// The running `attempt` of `id` stopped itself: a file exists, the policy is "ask" and nobody
+    /// could answer. `finish` records it as [`TransferState::WaitingForAnswer`].
+    fn attempt_waiting(&self, id: TransferId, attempt: u32, name: Untrusted) {
+        let mut g = lock(&self.sh.inner);
+        if let Some(e) = g.entries.get_mut(&id)
+            && e.attempt == attempt
+            && e.state == TransferState::Running
+        {
+            e.awaiting = Some(name);
         }
     }
 
@@ -1507,9 +1569,14 @@ impl TransferQueue {
                 g.running_total += 1;
                 let hook_q = self.clone();
                 let attempt_no = g.entries.get(&id).map_or(0, |e| e.attempt + 1);
-                let ctl = ControlToken::new().on_self_cancel(Arc::new(move || {
-                    hook_q.attempt_cancelled(id, attempt_no);
-                }));
+                let wait_q = self.clone();
+                let ctl = ControlToken::new()
+                    .on_self_cancel(Arc::new(move || {
+                        hook_q.attempt_cancelled(id, attempt_no);
+                    }))
+                    .on_self_wait(Arc::new(move |name| {
+                        wait_q.attempt_waiting(id, attempt_no, name);
+                    }));
                 let mut attempt = 0;
                 if let Some(e) = g.entries.get_mut(&id) {
                     e.attempt += 1;
@@ -1656,6 +1723,7 @@ impl TransferQueue {
                 ),
                 None => return,
             };
+            let awaiting = g.entries.get_mut(&id).and_then(|e| e.awaiting.take());
             let mut retries = retries;
             if let Some(e) = g.entries.get_mut(&id) {
                 e.ctl = None;
@@ -1675,6 +1743,8 @@ impl TransferQueue {
                         TransferState::Cancelled
                     } else if want_paused {
                         TransferState::Paused
+                    } else if let Some(name) = awaiting {
+                        TransferState::WaitingForAnswer { name }
                     } else {
                         // Resumed while the stop was in flight: carry on from the partial files.
                         TransferState::Queued
@@ -1881,6 +1951,9 @@ mod tests {
             TransferState::Queued,
             TransferState::Running,
             TransferState::Paused,
+            TransferState::WaitingForAnswer {
+                name: Untrusted::line("x", 10),
+            },
             TransferState::Completed,
             TransferState::Failed {
                 error: SftpError::Cancelled,
@@ -1907,6 +1980,15 @@ mod tests {
         assert!(transition_allowed(&S::Running, &S::Paused));
         assert!(transition_allowed(&S::Paused, &S::Queued));
         assert!(transition_allowed(&S::Paused, &S::Cancelled));
+        let waiting = S::WaitingForAnswer {
+            name: Untrusted::line("x", 10),
+        };
+        assert!(transition_allowed(&S::Running, &waiting));
+        assert!(transition_allowed(&waiting, &S::Queued));
+        assert!(transition_allowed(&waiting, &S::Cancelled));
+        assert!(!transition_allowed(&waiting, &S::Completed));
+        assert!(!transition_allowed(&waiting, &S::Running));
+        assert!(!transition_allowed(&S::Queued, &waiting));
         assert!(!transition_allowed(&S::Paused, &S::Running));
         assert!(!transition_allowed(&S::Paused, &S::Completed));
         assert!(!transition_allowed(&S::Queued, &S::Completed));
@@ -2767,8 +2849,8 @@ mod tests {
         sp.options.conflict = ConflictPolicy::Ask;
         let id = q.enqueue(sp).unwrap();
 
-        // Receive the conflict and drop the handle without answering: transfer must skip promptly
-        // with `ConflictClosed::Withdrawn` rather than waiting for the 60s timeout.
+        // Receive the conflict and drop the handle without answering: the transfer must stop and wait
+        // for an answer promptly (not skip, not wait for the 60 s timeout).
         let req_id = loop {
             if let QueueEvent::Conflict { request, .. } =
                 tokio::time::timeout(Duration::from_secs(5), ev.recv())
@@ -2792,13 +2874,249 @@ mod tests {
             }
         };
         assert_eq!(closed_reason, ConflictClosed::Withdrawn);
+        wait_for_waiting(&q, id).await;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), q.wait(id))
-                .await
-                .unwrap(),
-            Some(TransferState::Completed)
+            std::fs::read(&dst).unwrap(),
+            b"old",
+            "the file was not touched"
         );
-        assert_eq!(std::fs::read(&dst).unwrap(), b"old", "file was skipped");
         assert!(q.pending_conflicts().is_empty());
+    }
+
+    /// Polls until `id` waits for an answer; returns the name the question is about.
+    async fn wait_for_waiting(q: &TransferQueue, id: TransferId) -> Untrusted {
+        for _ in 0..500 {
+            match q.state(id) {
+                Some(TransferState::WaitingForAnswer { name }) => return name,
+                Some(s) if s.is_terminal() => panic!("ended instead of waiting: {s:?}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        panic!("never waited for an answer: {:?}", q.state(id));
+    }
+
+    async fn next_conflict(ev: &QueueEvents) -> ConflictRequest {
+        loop {
+            if let QueueEvent::Conflict { request, .. } =
+                tokio::time::timeout(Duration::from_secs(10), ev.recv())
+                    .await
+                    .expect("the question is offered")
+            {
+                return request;
+            }
+        }
+    }
+
+    /// An "ask" conflict with nobody attached stops the transfer in a visible state. It is not
+    /// skipped, not a success, and the file that was there is untouched.
+    #[tokio::test]
+    async fn ask_with_no_answerer_waits_instead_of_skipping() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        let name = wait_for_waiting(&q, id).await;
+        assert!(name.as_str().ends_with("dst.txt"), "{name:?}");
+        assert!(!q.state(id).unwrap().is_terminal());
+        assert!(
+            matches!(
+                q.result(id),
+                None | Some(TransferResult::File(
+                    super::super::transfer::FileOutcome::Paused
+                ))
+            ),
+            "no success or skip was recorded: {:?}",
+            q.result(id)
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        // The slot is free again: a transfer that waits holds nothing.
+        assert_eq!(lock(&q.sh.inner).running_total, 0);
+    }
+
+    /// When somebody attaches the question is offered; answering it lets the transfer finish.
+    #[tokio::test]
+    async fn attaching_offers_the_question_and_answering_resumes() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        wait_for_waiting(&q, id).await;
+        let ev = q.events();
+        let req = next_conflict(&ev).await;
+        assert!(req.conflict.destination.as_str().ends_with("dst.txt"));
+        req.answer(ConflictDecision {
+            action: ConflictAction::Overwrite,
+            apply_to_all: false,
+        });
+        assert_eq!(q.wait(id).await, Some(TransferState::Completed));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    /// A question nobody answers in time (the dialog sits there) also ends as waiting, and
+    /// resuming it asks again.
+    #[tokio::test]
+    async fn an_unanswered_question_times_out_into_waiting_and_resume_asks_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig {
+            conflict_timeout: Duration::from_millis(100),
+            ..QueueConfig::default()
+        })
+        .unwrap();
+        let ev = q.events();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        let first = next_conflict(&ev).await;
+        wait_for_waiting(&q, id).await;
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        assert!(q.resume(id), "a waiting transfer can be resumed");
+        let second = next_conflict(&ev).await;
+        assert_ne!(first.request_id, second.request_id);
+        second.answer(ConflictDecision {
+            action: ConflictAction::Overwrite,
+            apply_to_all: false,
+        });
+        assert_eq!(q.wait(id).await, Some(TransferState::Completed));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    /// Cancelling a transfer that waits for an answer ends it as cancelled, not skipped.
+    #[tokio::test]
+    async fn cancelling_a_waiting_transfer_is_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        wait_for_waiting(&q, id).await;
+        assert!(q.cancel(id));
+        assert_eq!(q.wait(id).await, Some(TransferState::Cancelled));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    }
+
+    /// Answering "skip" is a skip, and the outcome says so (it is not a plain success).
+    #[tokio::test]
+    async fn answering_skip_is_recorded_as_skipped() {
+        use super::super::transfer::{FileOutcome, SkipReason};
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let ev = q.events();
+        let mut sp = spec(&src, &dst);
+        sp.options.conflict = ConflictPolicy::Ask;
+        let id = q.enqueue(sp).unwrap();
+        next_conflict(&ev).await.answer(ConflictDecision {
+            action: ConflictAction::Skip,
+            apply_to_all: false,
+        });
+        assert_eq!(q.wait(id).await, Some(TransferState::Completed));
+        assert!(matches!(
+            q.result(id),
+            Some(TransferResult::File(FileOutcome::Skipped(
+                SkipReason::Existing
+            )))
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    }
+
+    /// Run without a queue and without a resolver, "ask" has nobody to ask: the file is kept and
+    /// the outcome says nobody answered.
+    #[tokio::test]
+    async fn ask_without_any_resolver_is_skipped_with_no_answer() {
+        use super::super::engine::run_transfer;
+        use super::super::transfer::{FileOutcome, Place, SkipReason};
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src.txt"), d.path().join("dst.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let opts = TransferOptions {
+            conflict: ConflictPolicy::Ask,
+            ..TransferOptions::default()
+        };
+        let r = run_transfer(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            opts,
+            ControlToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r,
+            TransferResult::File(FileOutcome::Skipped(SkipReason::NoAnswer))
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    }
+
+    /// A resume says where it continued from: in the file event, and in the outcome.
+    #[tokio::test]
+    async fn a_resume_records_its_offset() {
+        use super::super::transfer::{FileEvent, FileOutcome};
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a.bin"), d.path().join("b.bin"));
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&a, &data).unwrap();
+        let q = TransferQueue::new(QueueConfig::default()).unwrap();
+        let ev = q.events();
+        let mut s = spec(&a, &b);
+        s.options.rate_limit = Some(1_500_000);
+        let id = q.enqueue(s).unwrap();
+        loop {
+            if let QueueEvent::Progress { progress, .. } = ev.recv().await
+                && progress.bytes_done > 0
+            {
+                break;
+            }
+        }
+        assert!(q.pause(id));
+        loop {
+            if let QueueEvent::State {
+                state: TransferState::Paused,
+                ..
+            } = ev.recv().await
+            {
+                break;
+            }
+        }
+        assert!(q.resume(id));
+        let mut resumed = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), ev.recv())
+                .await
+                .expect("event")
+            {
+                QueueEvent::File {
+                    event: FileEvent::Resumed { from, .. },
+                    ..
+                } => resumed.push(from),
+                QueueEvent::State { state, .. } if state.is_terminal() => break,
+                _ => {}
+            }
+        }
+        assert_eq!(resumed.len(), 1, "said once: {resumed:?}");
+        assert!(resumed[0] > 0 && resumed[0] < 3_000_000);
+        match q.result(id) {
+            Some(TransferResult::File(FileOutcome::Completed { resumed_from, .. })) => {
+                assert_eq!(resumed_from, resumed[0]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
