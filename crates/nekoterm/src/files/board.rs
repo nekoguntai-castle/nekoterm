@@ -30,6 +30,9 @@ pub enum RowState {
     Queued,
     Running,
     Paused,
+    /// Stopped because a file is already there and nobody could be asked (no window to ask in, or
+    /// the question went unanswered). Nothing was skipped; resuming asks again.
+    WaitingForAnswer,
     /// A transient failure; the queue will try again.
     Retrying,
     Completed,
@@ -51,7 +54,7 @@ impl RowState {
         )
     }
     pub fn can_resume(&self) -> bool {
-        matches!(self, RowState::Paused)
+        matches!(self, RowState::Paused | RowState::WaitingForAnswer)
     }
     pub fn can_cancel(&self) -> bool {
         !self.is_finished()
@@ -65,6 +68,7 @@ impl RowState {
             RowState::Queued => "Queued",
             RowState::Running => "Running",
             RowState::Paused => "Paused",
+            RowState::WaitingForAnswer => "Waiting for your answer",
             RowState::Retrying => "Retrying",
             RowState::Completed => "Done",
             RowState::Failed => "Failed",
@@ -106,9 +110,29 @@ pub struct Row {
     pub dest_name: Vec<u8>,
     /// Clearing the row could not remove all partial files: what is left and where.
     pub leftover: Option<String>,
-    /// A single file that was not copied because the answer (or the default, or the time running
-    /// out) was to leave what was there.
-    pub skipped: bool,
+    /// A single file that was not copied because the answer was to leave what was there.
+    pub skipped: Option<SkipKind>,
+    /// Files of this transfer that continued a partial file, and how many bytes were already there
+    /// (not sent again). A resume is never invisible.
+    pub resumed: std::collections::BTreeMap<String, u64>,
+}
+
+/// Why a finished row says "Skipped".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipKind {
+    /// The user (or the policy) said to keep what was there.
+    Kept,
+    /// The policy was "ask" and nobody could be asked.
+    NoAnswer,
+}
+
+impl SkipKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            SkipKind::Kept => "Skipped",
+            SkipKind::NoAnswer => "Skipped (no answer)",
+        }
+    }
 }
 
 const MAX_NOTES: usize = 12;
@@ -136,7 +160,8 @@ impl Row {
             dest_dir: String::new(),
             dest_name: Vec::new(),
             leftover: None,
-            skipped: false,
+            skipped: None,
+            resumed: std::collections::BTreeMap::new(),
         }
     }
 
@@ -151,7 +176,9 @@ impl Row {
     /// retries are not used up meanwhile, see `SlotProvider`).
     pub fn state_text(&self, online: bool) -> String {
         let mut s = match self.state {
-            RowState::Completed if self.skipped => "Skipped".to_string(),
+            RowState::Completed if self.skipped.is_some() => {
+                self.skipped.map_or("Skipped", SkipKind::word).to_string()
+            }
             RowState::Running | RowState::Queued | RowState::Retrying if !online => {
                 "Waiting for the connection".to_string()
             }
@@ -180,11 +207,53 @@ impl Row {
         Some((self.bytes_done as f64 / t as f64).clamp(0.0, 1.0))
     }
 
+    /// Says that (and from where) the transfer continued a partial file, or nothing if it started
+    /// from the beginning.
+    pub fn resume_text(&self) -> Option<String> {
+        let bytes: u64 = self.resumed.values().fold(0, |a, b| a.saturating_add(*b));
+        match self.resumed.len() {
+            0 => None,
+            1 => Some(format!("Resumed from {}", format_size(bytes))),
+            n => Some(format!(
+                "{n} files resumed ({} already there)",
+                format_size(bytes)
+            )),
+        }
+    }
+
+    /// A paused row is not about to retry: the plain cause stays, the "Trying again in N s" does not.
+    fn drop_retry_note(&mut self) {
+        if let Some(e) = self.error.as_mut()
+            && let Some(i) = e.find(nekoterm_store::RETRY_NOTE_MARK)
+        {
+            e.truncate(i);
+        }
+    }
+
+    /// The waiting reason belongs to the waiting state only: it goes when the row leaves it.
+    fn leaving(&mut self, next_is_waiting: bool) {
+        if self.state == RowState::WaitingForAnswer && !next_is_waiting {
+            self.error = None;
+        }
+    }
+
     fn note(&mut self, text: String) {
         if self.notes.len() < MAX_NOTES && !self.notes.contains(&text) {
             self.notes.push(text);
         }
     }
+}
+
+/// The reason a transfer waits: its question is about the file at `destination` (a path as the
+/// queue shows it, untrusted).
+pub fn waiting_reason(destination: &nekoterm_core::ssh::Untrusted) -> String {
+    let full = destination.as_str();
+    let name = full.rsplit(['/', '\\']).next().unwrap_or(full);
+    format!(
+        "{} about \"{}\" already existing",
+        nekoterm_store::WAITING_NOTE_PREFIX,
+        safe_text(name.as_bytes())
+    )
 }
 
 /// Most finished rows retained in the board before oldest clean terminal rows are evicted.
@@ -364,9 +433,13 @@ impl Board {
                     return out;
                 }
                 r.attempt = r.attempt.max(*attempt);
+                r.leaving(matches!(state, TransferState::WaitingForAnswer { .. }));
                 match state {
                     TransferState::Queued => {
                         // A retry waits in the queue; keep saying why until it runs.
+                        if r.state == RowState::WaitingForAnswer {
+                            r.error = None;
+                        }
                         if r.state != RowState::Retrying {
                             r.state = RowState::Queued;
                         }
@@ -375,7 +448,16 @@ impl Board {
                         r.state = RowState::Running;
                         r.error = None;
                     }
-                    TransferState::Paused => r.state = RowState::Paused,
+                    TransferState::Paused => {
+                        r.state = RowState::Paused;
+                        r.drop_retry_note();
+                    }
+                    TransferState::WaitingForAnswer { name } => {
+                        r.state = RowState::WaitingForAnswer;
+                        r.error = Some(waiting_reason(name));
+                        r.rate = 0.0;
+                        r.eta = None;
+                    }
                     TransferState::Completed => {
                         r.state = RowState::Completed;
                         r.error = None;
@@ -438,8 +520,9 @@ impl Board {
                 r.rate = 0.0;
                 r.eta = None;
                 r.error = Some(format!(
-                    "{} Trying again in {} s.",
+                    "{}{}{} s.",
                     plain_error(error),
+                    nekoterm_store::RETRY_NOTE_MARK,
                     delay.as_secs().max(1)
                 ));
                 out.changed = true;
@@ -462,6 +545,7 @@ impl Board {
                             SkipReason::Existing | SkipReason::UserSkipped => {
                                 "left as it was (skipped)"
                             }
+                            SkipReason::NoAnswer => "left as it was (nobody answered)",
                             SkipReason::Symlink => "a link, not copied",
                             SkipReason::LinkNameTaken => "a link whose name is taken, not copied",
                             SkipReason::FinishedEarlier => return out,
@@ -469,7 +553,26 @@ impl Board {
                         r.note(format!("{}: {why}", safe_text(path.as_str().as_bytes())));
                         out.changed = true;
                     }
-                    FileEvent::Started { .. } | FileEvent::Completed { .. } => {}
+                    FileEvent::Resumed { path, from } => {
+                        // One entry per file: a file resumed again (paused twice) keeps its latest offset.
+                        let shown = safe_text(path.as_str().as_bytes());
+                        r.resumed.insert(shown.clone(), *from);
+                        let prefix = format!("{shown}: continued from ");
+                        r.notes.retain(|n| !n.starts_with(&prefix));
+                        r.note(format!("{prefix}{}", format_size(*from)));
+                        out.changed = true;
+                    }
+                    FileEvent::Started { path } => {
+                        // A file that starts again from 0 is not a resume: only a `Resumed` that follows
+                        // in this attempt says it continued.
+                        let shown = safe_text(path.as_str().as_bytes());
+                        if r.resumed.remove(&shown).is_some() {
+                            let prefix = format!("{shown}: continued from ");
+                            r.notes.retain(|n| !n.starts_with(&prefix));
+                            out.changed = true;
+                        }
+                    }
+                    FileEvent::Completed { .. } => {}
                 }
             }
             QueueEvent::CleanedUp { id } => {
@@ -506,9 +609,13 @@ impl Board {
                 out.changed = true;
             }
             if !was_finished {
+                r.leaving(matches!(info.state, TransferState::WaitingForAnswer { .. }));
                 match &info.state {
                     TransferState::Queued => {
                         if !matches!(r.state, RowState::Queued | RowState::Retrying) {
+                            if r.state == RowState::WaitingForAnswer {
+                                r.error = None;
+                            }
                             r.state = RowState::Queued;
                             out.changed = true;
                         }
@@ -520,9 +627,18 @@ impl Board {
                             out.changed = true;
                         }
                     }
+                    TransferState::WaitingForAnswer { name } => {
+                        if r.state != RowState::WaitingForAnswer {
+                            r.state = RowState::WaitingForAnswer;
+                            r.error = Some(waiting_reason(name));
+                            out.ended_attempts.push((r.id, r.attempt));
+                            out.changed = true;
+                        }
+                    }
                     TransferState::Paused => {
                         if r.state != RowState::Paused {
                             r.state = RowState::Paused;
+                            r.drop_retry_note();
                             out.ended_attempts.push((r.id, r.attempt));
                             out.changed = true;
                         }
@@ -590,11 +706,22 @@ impl Board {
     /// Add what the finished transfer's report says: failed files, warnings, renamed files.
     pub fn add_report(&mut self, id: TransferId, result: &TransferResult) {
         let Some(r) = self.row_mut(id) else { return };
+        // The outcome knows where a single file continued from, even if its event was dropped.
+        if let TransferResult::File(FileOutcome::Completed { resumed_from, .. }) = result
+            && *resumed_from > 0
+            && r.resumed.is_empty()
+        {
+            r.resumed.insert(r.name.clone(), *resumed_from);
+        }
         if let TransferResult::File(out) = result {
             match out {
                 // The one file was left as it was: the row says "Skipped", not "Done".
                 FileOutcome::Skipped(reason) if *reason != SkipReason::FinishedEarlier => {
-                    r.skipped = true;
+                    r.skipped = Some(if *reason == SkipReason::NoAnswer {
+                        SkipKind::NoAnswer
+                    } else {
+                        SkipKind::Kept
+                    });
                 }
                 FileOutcome::Completed { destination, .. } if !r.dest_name.is_empty() => {
                     let wanted = nekoterm_core::ssh::Untrusted::line(
@@ -718,6 +845,8 @@ pub enum CloseDecision {
         running: usize,
         queued: usize,
         paused: usize,
+        /// Stopped because a file is already there and nobody answered: not paused by the user.
+        waiting: usize,
         /// Failed transfers whose partial files are still to be removed.
         failed: usize,
         /// Active or pending remote-edit sessions open in a local editor.
@@ -728,13 +857,14 @@ pub enum CloseDecision {
 }
 
 pub fn close_decision(rows: &[Row]) -> CloseDecision {
-    let (mut running, mut queued, mut paused, mut failed) = (0, 0, 0, 0);
+    let (mut running, mut queued, mut paused, mut waiting, mut failed) = (0, 0, 0, 0, 0);
     let mut places: Vec<String> = Vec::new();
     for r in rows {
         match r.state {
             RowState::Running => running += 1,
             RowState::Queued | RowState::Retrying => queued += 1,
             RowState::Paused => paused += 1,
+            RowState::WaitingForAnswer => waiting += 1,
             RowState::Failed if r.has_partial_files() => failed += 1,
             RowState::Completed | RowState::Failed | RowState::Cancelled => continue,
         }
@@ -742,13 +872,14 @@ pub fn close_decision(rows: &[Row]) -> CloseDecision {
             places.push(r.dest_dir.clone());
         }
     }
-    if running + queued + paused + failed == 0 {
+    if running + queued + paused + waiting + failed == 0 {
         CloseDecision::Close
     } else {
         CloseDecision::Ask {
             running,
             queued,
             paused,
+            waiting,
             failed,
             edits: 0,
             places,
@@ -764,20 +895,22 @@ impl CloseDecision {
                 running,
                 queued,
                 paused,
+                waiting,
                 ..
-            } => running + queued + paused,
+            } => running + queued + paused + waiting,
         }
     }
 
     /// Several panes together (the quit question).
     pub fn merge(all: impl IntoIterator<Item = CloseDecision>) -> CloseDecision {
-        let (mut ru, mut qu, mut pa, mut fa, mut ed) = (0, 0, 0, 0, 0);
+        let (mut ru, mut qu, mut pa, mut wa, mut fa, mut ed) = (0, 0, 0, 0, 0, 0);
         let mut places: Vec<String> = Vec::new();
         for d in all {
             if let CloseDecision::Ask {
                 running,
                 queued,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places: p,
@@ -786,6 +919,7 @@ impl CloseDecision {
                 ru += running;
                 qu += queued;
                 pa += paused;
+                wa += waiting;
                 fa += failed;
                 ed += edits;
                 for x in p {
@@ -795,13 +929,14 @@ impl CloseDecision {
                 }
             }
         }
-        if ru + qu + pa + fa + ed == 0 {
+        if ru + qu + pa + wa + fa + ed == 0 {
             CloseDecision::Close
         } else {
             CloseDecision::Ask {
                 running: ru,
                 queued: qu,
                 paused: pa,
+                waiting: wa,
                 failed: fa,
                 edits: ed,
                 places,
@@ -820,6 +955,7 @@ impl CloseDecision {
                 running: 0,
                 queued: extra,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: Vec::new(),
@@ -828,6 +964,7 @@ impl CloseDecision {
                 running,
                 queued,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places,
@@ -835,6 +972,7 @@ impl CloseDecision {
                 running,
                 queued: queued + extra,
                 paused,
+                waiting,
                 failed,
                 edits,
                 places,
@@ -848,6 +986,7 @@ impl CloseDecision {
             running,
             queued,
             paused,
+            waiting,
             failed,
             edits,
             places,
@@ -873,6 +1012,9 @@ impl CloseDecision {
             }
             if *paused > 0 {
                 parts.push(format!("{paused} paused"));
+            }
+            if *waiting > 0 {
+                parts.push(format!("{waiting} waiting for your answer"));
             }
             out.push(format!(
                 "{n} transfer{} not finished ({}). Closing cancels {} and removes the partly copied files.",
@@ -1347,6 +1489,293 @@ mod tests {
         assert!(b.row(TransferId(4)).unwrap().notes.is_empty());
     }
 
+    #[test]
+    fn a_transfer_that_waits_for_an_answer_says_so_and_can_be_resumed() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Running, 1));
+        b.apply(&state(
+            1,
+            TransferState::WaitingForAnswer {
+                name: Untrusted::line("/home/me/a.txt", 100),
+            },
+            1,
+        ));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.state, RowState::WaitingForAnswer);
+        assert!(!r.state.is_finished());
+        assert!(r.state.can_resume() && r.state.can_cancel() && !r.state.can_pause());
+        assert_eq!(r.state_text(true), "Waiting for your answer");
+        assert_eq!(
+            r.error.as_deref(),
+            Some("Waiting for your answer about \"a.txt\" already existing")
+        );
+        // Asked again: the reason goes away with the wait.
+        b.apply(&state(1, TransferState::Queued, 1));
+        assert_eq!(b.row(TransferId(1)).unwrap().error, None);
+        assert_eq!(b.row(TransferId(1)).unwrap().state, RowState::Queued);
+    }
+
+    #[test]
+    fn resync_shows_a_waiting_transfer_as_waiting_not_paused() {
+        let mut b = Board::default();
+        b.add(row(1));
+        let info = TransferInfo {
+            id: TransferId(1),
+            state: TransferState::WaitingForAnswer {
+                name: Untrusted::line("/d/b.bin", 100),
+            },
+            attempt: 1,
+            priority: 0,
+            source: Untrusted::line("s", 10),
+            destination: Untrusted::line("/d/b.bin", 100),
+            progress: None,
+        };
+        b.resync(&[info], |_| false);
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.state, RowState::WaitingForAnswer);
+        assert!(r.error.as_deref().unwrap_or("").contains("\"b.bin\""));
+    }
+
+    #[test]
+    fn a_skip_nobody_answered_says_so_and_is_not_done() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Completed, 1));
+        b.add_report(
+            TransferId(1),
+            &TransferResult::File(FileOutcome::Skipped(SkipReason::NoAnswer)),
+        );
+        assert_eq!(
+            b.row(TransferId(1)).unwrap().state_text(true),
+            "Skipped (no answer)"
+        );
+    }
+
+    fn resumed(id: u64, path: &str, from: u64) -> QueueEvent {
+        QueueEvent::File {
+            id: TransferId(id),
+            attempt: 1,
+            event: FileEvent::Resumed {
+                path: Untrusted::line(path, 50),
+                from,
+            },
+        }
+    }
+
+    /// Pausing and resuming a file twice is still one resumed file, at its latest offset: the
+    /// counts do not grow with the attempts.
+    #[test]
+    fn a_file_resumed_twice_counts_once_at_its_latest_offset() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&resumed(1, "big.iso", 1_000_000));
+        b.apply(&resumed(1, "big.iso", 3_000_000));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(
+            r.resume_text(),
+            Some(format!("Resumed from {}", format_size(3_000_000)))
+        );
+        assert_eq!(
+            r.notes
+                .iter()
+                .filter(|n| n.contains("continued from"))
+                .count(),
+            1,
+            "{:?}",
+            r.notes
+        );
+        // A second file is a second file.
+        b.apply(&resumed(1, "other.iso", 500_000));
+        assert_eq!(
+            b.row(TransferId(1)).unwrap().resume_text(),
+            Some(format!(
+                "2 files resumed ({} already there)",
+                format_size(3_500_000)
+            ))
+        );
+    }
+
+    fn waiting_row(b: &mut Board, id: u64) {
+        b.add(row(id));
+        b.apply(&state(id, TransferState::Running, 1));
+        b.apply(&state(
+            id,
+            TransferState::WaitingForAnswer {
+                name: Untrusted::line("/d/a.txt", 50),
+            },
+            1,
+        ));
+        assert!(b.row(TransferId(id)).unwrap().error.is_some());
+    }
+
+    /// The waiting reason belongs to the waiting state: whichever way the row leaves it (cancel,
+    /// pause, a resync), the reason goes and never reaches a Cancelled ledger row.
+    #[test]
+    fn leaving_the_wait_clears_its_reason() {
+        let mut b = Board::default();
+        waiting_row(&mut b, 1);
+        b.apply(&state(1, TransferState::Cancelled, 1));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.state, RowState::Cancelled);
+        assert_eq!(r.error, None);
+
+        waiting_row(&mut b, 2);
+        b.apply(&state(2, TransferState::Paused, 1));
+        assert_eq!(b.row(TransferId(2)).unwrap().error, None);
+
+        waiting_row(&mut b, 3);
+        let info = |state| TransferInfo {
+            id: TransferId(3),
+            state,
+            attempt: 1,
+            priority: 0,
+            source: Untrusted::line("s", 10),
+            destination: Untrusted::line("/d/a.txt", 50),
+            progress: None,
+        };
+        b.resync(&[info(TransferState::Paused)], |_| false);
+        let r = b.row(TransferId(3)).unwrap();
+        assert_eq!(r.state, RowState::Paused);
+        assert_eq!(r.error, None);
+
+        waiting_row(&mut b, 4);
+        let mut cancelled = info(TransferState::Cancelled);
+        cancelled.id = TransferId(4);
+        b.resync(&[cancelled], |_| false);
+        assert_eq!(b.row(TransferId(4)).unwrap().error, None);
+    }
+
+    /// Closing the pane says what waits for an answer as that, not as paused.
+    #[test]
+    fn the_close_question_names_transfers_that_wait_for_an_answer() {
+        let mut b = Board::default();
+        waiting_row(&mut b, 1);
+        let d = close_decision(&b.rows);
+        let CloseDecision::Ask {
+            paused, waiting, ..
+        } = &d
+        else {
+            panic!("a waiting transfer is unfinished");
+        };
+        assert_eq!((*paused, *waiting), (0, 1));
+        assert_eq!(d.unfinished(), 1);
+        let text = d.describe(5);
+        assert!(text.contains("1 waiting for your answer"), "{text}");
+        assert!(!text.contains("paused"), "{text}");
+    }
+
+    fn started(id: u64, path: &str) -> QueueEvent {
+        QueueEvent::File {
+            id: TransferId(id),
+            attempt: 1,
+            event: FileEvent::Started {
+                path: Untrusted::line(path, 50),
+            },
+        }
+    }
+
+    /// A file that begins again from 0 in a later attempt is not a resume any more.
+    #[test]
+    fn a_file_that_restarts_from_zero_loses_its_resumed_offset() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&started(1, "big.iso"));
+        b.apply(&resumed(1, "big.iso", 2_000_000));
+        assert!(b.row(TransferId(1)).unwrap().resume_text().is_some());
+        // The next attempt starts the file, and nothing says it continued.
+        b.apply(&started(1, "big.iso"));
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(r.resume_text(), None);
+        assert!(!r.notes.iter().any(|n| n.contains("continued from")));
+        // ... unless it does.
+        b.apply(&resumed(1, "big.iso", 1_000_000));
+        assert!(b.row(TransferId(1)).unwrap().resume_text().is_some());
+    }
+
+    /// Pausing a transfer that was about to retry keeps the cause, not "Trying again in N s".
+    #[test]
+    fn a_paused_row_does_not_say_it_is_trying_again() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(1, TransferState::Running, 1));
+        b.apply(&QueueEvent::Retrying {
+            id: TransferId(1),
+            attempt: 1,
+            error: SftpError::ConnectionLost("x".into()),
+            delay: Duration::from_secs(4),
+        });
+        let text = b.row(TransferId(1)).unwrap().error.clone().unwrap();
+        assert!(text.contains("Trying again in 4 s"), "{text}");
+        b.apply(&state(1, TransferState::Queued, 1));
+        b.apply(&state(1, TransferState::Paused, 1));
+        let r = b.row(TransferId(1)).unwrap();
+        let e = r.error.clone().unwrap();
+        assert_eq!(r.state, RowState::Paused);
+        assert!(!e.contains("Trying again"), "{e}");
+        assert!(!e.is_empty(), "the plain cause stays");
+        // The same through a resync.
+        let mut c = Board::default();
+        c.add(row(2));
+        c.apply(&QueueEvent::Retrying {
+            id: TransferId(2),
+            attempt: 1,
+            error: SftpError::ConnectionLost("x".into()),
+            delay: Duration::from_secs(4),
+        });
+        let info = TransferInfo {
+            id: TransferId(2),
+            state: TransferState::Paused,
+            attempt: 1,
+            priority: 0,
+            source: Untrusted::line("s", 10),
+            destination: Untrusted::line("d", 10),
+            progress: None,
+        };
+        c.resync(&[info], |_| false);
+        assert!(
+            !c.row(TransferId(2))
+                .unwrap()
+                .error
+                .clone()
+                .unwrap_or_default()
+                .contains("Trying again")
+        );
+    }
+
+    #[test]
+    fn a_resume_is_said_in_the_row() {
+        let mut b = Board::default();
+        b.add(row(1));
+        assert_eq!(b.row(TransferId(1)).unwrap().resume_text(), None);
+        b.apply(&QueueEvent::File {
+            id: TransferId(1),
+            attempt: 2,
+            event: FileEvent::Resumed {
+                path: Untrusted::line("big.iso", 50),
+                from: 5 * 1024 * 1024,
+            },
+        });
+        let r = b.row(TransferId(1)).unwrap();
+        assert_eq!(
+            r.resume_text(),
+            Some(format!("Resumed from {}", format_size(5 * 1024 * 1024)))
+        );
+        assert!(r.notes.iter().any(|n| n.contains("continued from")));
+        // Only the outcome is known (the event was dropped): it says it too.
+        b.add(row(2));
+        b.apply(&state(2, TransferState::Completed, 1));
+        b.add_report(
+            TransferId(2),
+            &TransferResult::File(FileOutcome::Completed {
+                bytes: 10,
+                resumed_from: 4096,
+                destination: Untrusted::line("x", 10),
+            }),
+        );
+        assert!(b.row(TransferId(2)).unwrap().resume_text().is_some());
+    }
+
     fn decision(a: ConflictAction) -> ConflictDecision {
         ConflictDecision {
             action: a,
@@ -1438,6 +1867,7 @@ mod tests {
                 running: 1,
                 queued: 0,
                 paused: 1,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: vec![]
@@ -1468,6 +1898,7 @@ mod tests {
                 running: 0,
                 queued: 0,
                 paused: 0,
+                waiting: 0,
                 failed: 1,
                 edits: 0,
                 places: vec!["/home/x/Downloads".into()]
@@ -1495,6 +1926,7 @@ mod tests {
             running: 1,
             queued: 0,
             paused: 0,
+            waiting: 0,
             failed: 1,
             edits: 1,
             places: vec!["/a".into()],
@@ -1503,6 +1935,7 @@ mod tests {
             running: 0,
             queued: 2,
             paused: 0,
+            waiting: 0,
             failed: 0,
             edits: 2,
             places: vec!["/a".into(), "/b".into()],
@@ -1513,6 +1946,7 @@ mod tests {
                 running: 1,
                 queued: 2,
                 paused: 0,
+                waiting: 0,
                 failed: 1,
                 edits: 3,
                 places: vec!["/a".into(), "/b".into()]
@@ -1522,6 +1956,7 @@ mod tests {
             running: 0,
             queued: 0,
             paused: 0,
+            waiting: 0,
             failed: 0,
             edits: 1,
             places: vec![],
@@ -1760,6 +2195,7 @@ mod tests {
                 running: 0,
                 queued: 2,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: Vec::new(),
@@ -1771,6 +2207,7 @@ mod tests {
             running: 1,
             queued: 1,
             paused: 0,
+            waiting: 0,
             failed: 0,
             edits: 0,
             places: vec!["/srv".into()],
@@ -1782,6 +2219,7 @@ mod tests {
                 running: 1,
                 queued: 4,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: vec!["/srv".into()],

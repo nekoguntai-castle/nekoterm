@@ -14,7 +14,7 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   settings table, so a restart does not check again within a day). On the release-candidate channel (the default of a release-candidate
   build, or chosen in Settings) it runs about every 4 hours (`update::state::interval_for`); the channel decides, not the version of the
   build, so a final build set to Release candidates also checks every 4 hours and a release-candidate build set to Stable once a day. A failed automatic check is silent (it is written to the log and
-  tried again in an hour). It never runs in a temporary profile, nor when `NEKOTERM_DATA_DIR` is set (the test and end-to-end hook).
+  tried again in an hour). It never runs in a temporary profile, nor when `NEKOTERM_DATA_DIR` is set (the test and end-to-end hook). The Updates row in Settings says so: when the check is off it names every reason that applies (the setting is off, `NEKOTERM_DATA_DIR` is set, a temporary session) and says that **Check now** still works (`update::status`). A skipped version has its own row, **Skipped version**, with a **Reset** button: reset clears the stored `update.skipped_version`, and the automatic check may announce that version again. A skipped version that is not newer than the running build (an update was installed) is not shown and is cleared at start-up.
 - **Settings, Updates and sync, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
   made, and the result of an automatic check that was already running is dropped. The palette action **Check for updates** always works
   and always says what it found (up to date, "no release published yet", a new version, or why the check failed). A build whose own

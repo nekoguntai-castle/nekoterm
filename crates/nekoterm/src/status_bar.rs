@@ -40,6 +40,10 @@ pub struct StatusBarInput {
     pub grid: Option<(u16, u16)>,
     pub scrollback: usize,
     pub logging: bool,
+    /// Logging was stopped for this tab although the settings would log it (`LOG OFF`, a click starts it).
+    pub logging_stopped: bool,
+    /// The pane records an asciicast: that beats a "log off" mark, as on the tab.
+    pub casting: bool,
     pub broadcast: Option<broadcast::Scope>,
     pub active_transfers: usize,
     pub sync_indicator: Option<SyncStatusBadge>,
@@ -53,6 +57,7 @@ pub struct StatusBarModel {
     pub dimensions: Option<String>,
     pub scrollback: Option<String>,
     pub logging: Option<&'static str>,
+    pub logging_stopped: Option<&'static str>,
     pub broadcast: Option<&'static str>,
     pub transfers: Option<String>,
     pub sync_indicator: Option<SyncStatusBadge>,
@@ -67,6 +72,9 @@ impl StatusBarModel {
             .map(|(cols, rows)| format!("{cols}\u{00d7}{rows}"));
         let scrollback = (input.scrollback > 0).then(|| format!("\u{2191}{}", input.scrollback));
         let logging = input.logging.then_some("REC");
+        // Recording wins: a tab cannot be both.
+        let logging_stopped = (input.logging_stopped && !input.logging && !input.casting)
+            .then_some(crate::streams::logging::STOPPED_BADGE);
         let broadcast = input.broadcast.map(|s| match s {
             broadcast::Scope::Tab => "BROADCAST TAB",
             broadcast::Scope::All => "BROADCAST ALL",
@@ -84,6 +92,7 @@ impl StatusBarModel {
             dimensions,
             scrollback,
             logging,
+            logging_stopped,
             broadcast,
             transfers,
             sync_indicator,
@@ -92,15 +101,17 @@ impl StatusBarModel {
 }
 
 /// Render the 22 px bottom status bar with optional click handlers for transfers and sync badges.
-pub fn render_status_bar<T, F>(
+pub fn render_status_bar<T, F, L>(
     model: &StatusBarModel,
     p: &Palette,
     mut on_transfers_click: Option<T>,
     mut on_sync_click: Option<F>,
+    mut on_log_click: Option<L>,
 ) -> Stateful<gpui::Div>
 where
     T: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     F: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    L: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 {
     let mut left = div()
         .flex()
@@ -154,6 +165,27 @@ where
                 .child(rec),
         );
     }
+    if let Some(off) = model.logging_stopped {
+        let mut badge = div()
+            .id(ElementId::Name(SharedString::from("sb-log-stopped")))
+            .debug_selector(|| "sb-log-stopped".to_string())
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .bg(hsla(p.warn))
+            .text_size(px(10.0))
+            .text_color(hsla(text_on(p.warn)))
+            .cursor_pointer()
+            .tooltip(crate::ui::tooltip::tooltip(
+                crate::streams::logging::STOPPED_HINT,
+                *p,
+            ))
+            .child(off);
+        if let Some(cb) = on_log_click.take() {
+            badge = badge.on_click(move |_ev, window, cx| cb(window, cx));
+        }
+        right = right.child(badge);
+    }
     if let Some(bc) = model.broadcast {
         let bc_col = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
@@ -194,6 +226,7 @@ where
             SyncBadgeKind::Synced => (p.hover, p.text_dim),
             SyncBadgeKind::Conflict => (p.danger, text_on(p.danger)),
             SyncBadgeKind::Attention => (p.warn, text_on(p.warn)),
+            SyncBadgeKind::UpdatesWaiting => (p.accent, text_on(p.accent)),
         };
         let mut badge = div()
             .id(ElementId::Name(SharedString::from("sb-sync-status")))
@@ -272,6 +305,8 @@ mod tests {
             grid: Some((132, 43)),
             scrollback: 18,
             logging: true,
+            logging_stopped: true,
+            casting: false,
             broadcast: Some(broadcast::Scope::Tab),
             active_transfers: 2,
             sync_indicator: Some(SyncStatusBadge {
@@ -285,6 +320,10 @@ mod tests {
         assert_eq!(m.dimensions.as_deref(), Some("132\u{00d7}43"));
         assert_eq!(m.scrollback.as_deref(), Some("\u{2191}18"));
         assert_eq!(m.logging, Some("REC"));
+        assert_eq!(
+            m.logging_stopped, None,
+            "recording wins over a stopped mark"
+        );
         assert_eq!(m.broadcast, Some("BROADCAST TAB"));
         assert_eq!(m.transfers.as_deref(), Some("Transfers: 2 active"));
         assert_eq!(
@@ -301,6 +340,8 @@ mod tests {
             grid: None,
             scrollback: 0,
             logging: false,
+            logging_stopped: false,
+            casting: false,
             broadcast: Some(broadcast::Scope::All),
             active_transfers: 0,
             sync_indicator: None,
@@ -311,5 +352,41 @@ mod tests {
         assert_eq!(m.broadcast, Some("BROADCAST ALL"));
         assert_eq!(m.transfers, None);
         assert_eq!(m.sync_indicator, None);
+    }
+}
+
+#[cfg(test)]
+mod lasting_tests {
+    use super::*;
+
+    #[test]
+    fn a_casting_pane_does_not_show_log_off() {
+        let m = StatusBarModel::build(StatusBarInput {
+            logging_stopped: true,
+            casting: true,
+            ..Default::default()
+        });
+        assert_eq!(m.logging_stopped, None, "CAST beats LOG OFF, as on the tab");
+    }
+
+    #[test]
+    fn a_tab_kept_out_of_logging_shows_log_off_until_it_records_again() {
+        let stopped = StatusBarModel::build(StatusBarInput {
+            logging_stopped: true,
+            ..Default::default()
+        });
+        assert_eq!(stopped.logging, None);
+        assert_eq!(stopped.logging_stopped, Some("\u{25cb} LOG OFF"));
+        let started = StatusBarModel::build(StatusBarInput {
+            logging: true,
+            logging_stopped: false,
+            ..Default::default()
+        });
+        assert_eq!(started.logging, Some("REC"));
+        assert_eq!(started.logging_stopped, None);
+        assert_eq!(
+            StatusBarModel::build(StatusBarInput::default()).logging_stopped,
+            None
+        );
     }
 }

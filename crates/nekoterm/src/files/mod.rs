@@ -90,6 +90,10 @@ pub struct LiveSftpSnapshot {
     pub rate: f64,
     pub eta: Option<Duration>,
     pub error: Option<String>,
+    /// A single file that finished without being copied (see [`board::SkipKind`]).
+    pub skipped: Option<board::SkipKind>,
+    /// "Resumed from ..." when the transfer continued a partial file.
+    pub resume_text: Option<String>,
     pub local_path: String,
     pub remote_path: String,
     pub created_at: i64,
@@ -1341,6 +1345,8 @@ impl FilesView {
                     rate: r.rate,
                     eta: r.eta,
                     error: r.error.clone(),
+                    skipped: r.skipped,
+                    resume_text: r.resume_text(),
                     local_path: meta.map(|m| m.local_path.clone()).unwrap_or_default(),
                     remote_path: meta.map(|m| m.remote_path.clone()).unwrap_or_default(),
                     created_at: meta.map(|m| m.created_at).unwrap_or(0),
@@ -4063,9 +4069,7 @@ impl FilesView {
             conflict: ConflictPolicy::Ask,
             resume_key: self.resume_key.clone(),
             // For the end-to-end scripts: a transfer slow enough to be paused and cancelled.
-            rate_limit: std::env::var("NEKOTERM_FILES_RATE_LIMIT")
-                .ok()
-                .and_then(|v| v.parse().ok()),
+            rate_limit: crate::update::hooks::files_rate_limit(),
             ..TransferOptions::default()
         }
     }
@@ -4231,7 +4235,8 @@ impl FilesView {
             RowState::Queued | RowState::Running | RowState::Retrying => {
                 nekoterm_store::TransferStatus::Active
             }
-            RowState::Paused => nekoterm_store::TransferStatus::Paused,
+            RowState::Paused | RowState::WaitingForAnswer => nekoterm_store::TransferStatus::Paused,
+            RowState::Completed if row.skipped.is_some() => nekoterm_store::TransferStatus::Skipped,
             RowState::Completed => nekoterm_store::TransferStatus::Completed,
             RowState::Failed => nekoterm_store::TransferStatus::Failed,
             RowState::Cancelled => nekoterm_store::TransferStatus::Cancelled,
@@ -4240,6 +4245,7 @@ impl FilesView {
             || matches!(
                 status,
                 nekoterm_store::TransferStatus::Completed
+                    | nekoterm_store::TransferStatus::Skipped
                     | nekoterm_store::TransferStatus::Cancelled
             ) {
             None
@@ -4265,7 +4271,13 @@ impl FilesView {
             checkpoint_acked,
             is_dir: meta.is_dir,
             status,
-            error_text: row.error.clone().unwrap_or_default(),
+            error_text: match (&row.error, row.skipped) {
+                (Some(e), _) => e.clone(),
+                (None, Some(board::SkipKind::NoAnswer)) => {
+                    crate::transfers_view::NO_ANSWER_TEXT.to_string()
+                }
+                _ => String::new(),
+            },
             partial_name,
             local_dev,
             local_ino,
@@ -5525,7 +5537,7 @@ impl FilesView {
             RowState::Failed => p.danger,
             RowState::Completed => p.ok,
             RowState::Cancelled | RowState::Paused => p.text_dim,
-            RowState::Retrying => p.warn,
+            RowState::Retrying | RowState::WaitingForAnswer => p.warn,
             _ => p.text,
         };
         let mut buttons = div().flex().flex_row().gap(px(4.0)).flex_none();
@@ -5672,6 +5684,14 @@ impl FilesView {
                     .text_size(px(11.0))
                     .text_color(hsla(color))
                     .child(e.clone()),
+            );
+        }
+        if let Some(t) = r.resume_text() {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(t),
             );
         }
         for n in r.notes.iter().take(3) {
@@ -6227,16 +6247,17 @@ fn combine_close_decision(
     if active_edits == 0 && in_flight.is_empty() && sync_ops_running == 0 {
         return base;
     }
-    let (mut running, queued, paused, failed, mut places) = match base {
-        CloseDecision::Close => (0, 0, 0, 0, Vec::new()),
+    let (mut running, queued, paused, waiting, failed, mut places) = match base {
+        CloseDecision::Close => (0, 0, 0, 0, 0, Vec::new()),
         CloseDecision::Ask {
             running,
             queued,
             paused,
+            waiting,
             failed,
             places,
             ..
-        } => (running, queued, paused, failed, places),
+        } => (running, queued, paused, waiting, failed, places),
     };
     running += in_flight.len() + sync_ops_running;
     for rp in in_flight {
@@ -6251,6 +6272,7 @@ fn combine_close_decision(
         running,
         queued,
         paused,
+        waiting,
         failed,
         edits: active_edits,
         places,
@@ -6533,6 +6555,7 @@ mod tests {
                 running: 1,
                 queued: 0,
                 paused: 0,
+                waiting: 0,
                 failed: 0,
                 edits: 0,
                 places: Vec::new(),
@@ -7247,6 +7270,7 @@ mod focus_tests {
                         running: 0,
                         queued: crate::drop_escape::MAX_PENDING_DROP_UPLOADS,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
