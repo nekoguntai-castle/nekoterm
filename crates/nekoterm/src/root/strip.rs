@@ -3,9 +3,10 @@
 //! docked browser's own starts take, and the count on the rail.
 
 use super::*;
-use crate::left_panel::Which;
+use crate::left_panel::{View, Which};
 use crate::transfer_strip::{
-    Placement, ServerShown, StripList, StripRoute, inband_route, unfocused_count,
+    LocalStripAt, Owner, Placement, ServerShown, StripList, StripRoute, Unfocused, inband_route,
+    local_strip_at,
 };
 use crate::transfer_strip_view::{StripData, StripLook, StripRow, TransferStrip};
 
@@ -51,24 +52,28 @@ impl Strips {
 
 impl Root {
     /// The window's live transfers that a strip may show (a Files pane's own ones are left out:
-    /// its transfer list shows them), each with its recorded route, and the open panes.
-    pub(crate) fn strip_look(&self, cx: &gpui::App) -> StripLook {
+    /// its transfer list shows them), each with its recorded route, and the open panes. A
+    /// finished row whose key `skip` names (it left the strips) is not copied.
+    pub(crate) fn strip_look(&self, skip: &dyn Fn(&str) -> bool, cx: &gpui::App) -> StripLook {
         let now = nekoterm_store::util::now_ms();
         let mut look = StripLook::default();
         let push_browser = |f: Entity<crate::files::FilesView>, rows: &mut Vec<StripRow>| {
             let weak = f.downgrade();
-            let runner = Some(f.entity_id().as_u64());
-            for snap in f.read(cx).live_transfer_snapshots() {
-                if snap.route == StripRoute::FilesPane {
-                    continue;
-                }
+            let owner = f.entity_id().as_u64();
+            let runner = Some(owner);
+            let keep = |r: &crate::files::board::Row, ledger_id: &str| {
+                r.route != StripRoute::FilesPane
+                    && !(r.state.is_finished() && skip(&strip_key(ledger_id, owner)))
+            };
+            for snap in f.read(cx).live_transfer_snapshots_where(keep) {
                 let mut row = crate::transfers_view::row_from_sftp(&snap, weak.clone(), now);
-                row.id = strip_key(&row.id, f.entity_id().as_u64());
+                row.id = strip_key(&row.id, owner);
                 rows.push(StripRow {
                     place: Placement {
                         route: snap.route,
                         runner,
                     },
+                    owner: Owner::Browser(owner),
                     row,
                 });
             }
@@ -88,6 +93,7 @@ impl Root {
                         route: inband_route(snap.direction, id),
                         runner: None,
                     },
+                    owner: Owner::Terminal(id),
                     row,
                 });
             }
@@ -134,9 +140,9 @@ impl Root {
         }
     }
 
-    /// The count on the Server rail icon: running transfers of the Server list that wait for
-    /// their terminal to be focused.
-    pub(super) fn strip_unfocused(&self, cx: &gpui::App) -> usize {
+    /// The count on the Server rail icon: transfers of the Server list that wait for their
+    /// terminal to be focused, running ones and failed ones not yet dismissed.
+    pub(super) fn strip_unfocused(&self, cx: &gpui::App) -> Unfocused {
         let mut running: Vec<Placement> = Vec::new();
         for (id, ps) in self.ws.panes() {
             if let Some(tv) = ps.view.terminal(cx)
@@ -164,10 +170,13 @@ impl Root {
             );
         }
         let alive = |p: PaneId| self.ws.pane(p).is_some();
-        unfocused_count(&running, &alive, self.server_shown(cx))
+        let failed = self.strips.data.read(cx).failed_places();
+        Unfocused::of(&running, &failed, &alive, self.server_shown(cx))
     }
 
-    /// The strip under a browser of the Files view (the Server one told what it shows now).
+    /// The strip under a browser of the Files view (the Server one told what it shows now). Under
+    /// the Server list it is followed by This computer's strip when This computer is not drawn
+    /// (hidden, folded to a bar, closed): a download there is not left unseen.
     pub(super) fn strip_el(&mut self, which: Which, cx: &mut Context<Self>) -> gpui::AnyElement {
         match which {
             Which::Local => self.strips.local.clone().into_any_element(),
@@ -175,9 +184,43 @@ impl Root {
                 let list = StripList::Server(self.server_shown(cx));
                 let s = self.strips.server.clone();
                 s.update(cx, |s, cx| s.set_list(list, cx));
-                s.into_any_element()
+                let local = (self.local_strip_at() == LocalStripAt::Server)
+                    .then(|| self.strips.local.clone());
+                div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(s)
+                    .children(local)
+                    .into_any_element()
             }
         }
+    }
+
+    /// Where This computer's strip is drawn: with its list when that is drawn (on a side, or in
+    /// its own window), else under the Server list when that is.
+    pub(super) fn local_strip_at(&self) -> LocalStripAt {
+        let floats = |v| self.panel.floats.holds(v);
+        let (local, server) = self.dock_shown_sides();
+        local_strip_at(
+            local || floats(View::LocalFiles),
+            server || floats(View::Files),
+        )
+    }
+
+    /// The docked browser of dock `id` starts its own transfers for the Server list from the
+    /// moment it exists (a ledger resume or a drop before it was ever drawn included), not only
+    /// once it is drawn.
+    pub(super) fn sync_dock_list_route(&self, id: PaneId, cx: &mut Context<Self>) {
+        let Some(i) = self.docks.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let Some(f) = self.files_of_id(id, cx) else {
+            return;
+        };
+        let route = self.dock_list_route(i, &f);
+        f.update(cx, |v, _| v.set_list_route(route));
     }
 
     /// The transfers changed: the strips look again.
@@ -189,11 +232,17 @@ impl Root {
     /// The count drawn on the Server rail icon, with the sentence for its tooltip.
     pub(super) fn server_badge(
         &self,
-        unfocused: usize,
+        unfocused: Unfocused,
         p: &crate::ui::palette::Palette,
     ) -> Option<(gpui::AnyElement, String)> {
         let text = crate::transfer_strip::badge_text(unfocused)?;
         let note = crate::transfer_strip::badge_note(unfocused).unwrap_or_default();
+        // A failure waiting for its terminal: the failure color, so it is not taken for a count.
+        let bg = if unfocused.failed > 0 {
+            p.danger
+        } else {
+            p.accent
+        };
         let el = div()
             .debug_selector(|| "rail-badge-files".to_string())
             .absolute()
@@ -203,8 +252,8 @@ impl Root {
             .h(px(14.0))
             .px(px(3.0))
             .rounded(px(7.0))
-            .bg(hsla(p.accent))
-            .text_color(hsla(crate::ui::palette::text_on(p.accent)))
+            .bg(hsla(bg))
+            .text_color(hsla(crate::ui::palette::text_on(bg)))
             .text_size(px(10.0))
             .flex()
             .items_center()

@@ -8,7 +8,8 @@
 //! is waiting to leave, whether or not a strip is on screen. Each list draws its own
 //! [`TransferStrip`], which only filters and draws.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,10 @@ use gpui::{
 };
 use nekoterm_store::TransferStatus;
 
+use crate::files::board::RowState;
 use crate::root::Root;
 use crate::transfer_strip::{
-    Gone, Placement, STRIP_ROWS, Seen, StripList, StripState, Tracked, is_running, layout,
+    Gone, Owner, Placement, STRIP_ROWS, Seen, StripList, StripState, Tracked, is_running, layout,
 };
 use crate::transfers_view::{
     LiveSource, RowAction, UnifiedTransferRow, action_key, detail_line, panel_detail_line,
@@ -38,6 +40,7 @@ const TICK: Duration = Duration::from_millis(250);
 pub struct StripRow {
     pub row: UnifiedTransferRow,
     pub place: Placement,
+    pub owner: Owner,
 }
 
 /// What a look at the window finds: its live transfers and its open panes.
@@ -48,7 +51,9 @@ pub struct StripLook {
 }
 
 /// Where the looks come from (the window's root; a fixed list in tests). None: the window is gone.
-pub type StripSource = Rc<dyn Fn(&App) -> Option<StripLook>>;
+/// The second argument says which keys left the strip for good: a finished row with one of those
+/// keys may be left out of the look (it would only be skipped).
+pub type StripSource = Rc<dyn Fn(&App, &dyn Fn(&str) -> bool) -> Option<StripLook>>;
 
 /// What became of a held transfer that is not live any more: an in-band transfer's terminal says
 /// how it ended (its live row goes when it ends). An SFTP row goes only when it is cleared from its
@@ -63,10 +68,62 @@ fn gone_of(t: &Tracked<UnifiedTransferRow>, cx: &App) -> Gone {
     }
 }
 
+/// Can the bytes of `row` move now: an SFTP transfer running, or retrying with its link up; an
+/// in-band one that is not paused. The rest (queued, paused, waiting for an answer, offline)
+/// changes only by an event, so the strip does not keep looking for them.
+fn moving(row: &UnifiedTransferRow) -> bool {
+    match &row.live {
+        Some(LiveSource::Sftp {
+            row_state, online, ..
+        }) => match row_state {
+            RowState::Running => true,
+            RowState::Retrying => *online,
+            _ => false,
+        },
+        Some(LiveSource::Inband { .. }) => row.status == TransferStatus::Active,
+        None => false,
+    }
+}
+
+/// The parts of a row a strip draws (its text, its bar, its buttons), into `h`.
+fn row_hash(row: &UnifiedTransferRow, h: &mut impl Hasher) {
+    row.id.hash(h);
+    row.name.hash(h);
+    row.host_label.hash(h);
+    std::mem::discriminant(&row.direction).hash(h);
+    row.done_bytes.hash(h);
+    row.total_bytes.hash(h);
+    row.rate_bps.to_bits().hash(h);
+    row.eta.hash(h);
+    row.error_text.hash(h);
+    match &row.live {
+        Some(LiveSource::Sftp {
+            row_state,
+            online,
+            skipped,
+            resume_text,
+            ..
+        }) => {
+            std::mem::discriminant(row_state).hash(h);
+            online.hash(h);
+            skipped.is_some().hash(h);
+            resume_text.hash(h);
+        }
+        Some(LiveSource::Inband { cancelling, .. }) => cancelling.hash(h),
+        None => {}
+    }
+}
+
 pub struct StripData {
     source: StripSource,
     state: StripState<UnifiedTransferRow>,
     alive: HashSet<PaneId>,
+    /// The browsers that ran the rows seen: what left the strip is kept until its browser is
+    /// released, not only while a look sees it.
+    runners: HashMap<u64, WeakEntity<crate::files::FilesView>>,
+    /// What the strips drew from last (`drawn_hash`): a look that changes nothing they show does
+    /// not draw the window again.
+    drawn: u64,
     _tick: Option<Task<()>>,
 }
 
@@ -76,14 +133,16 @@ impl StripData {
             source,
             state: StripState::default(),
             alive: HashSet::new(),
+            runners: HashMap::new(),
+            drawn: 0,
             _tick: None,
         }
     }
 
     /// The window's own transfers, from its root.
     pub fn for_root(root: WeakEntity<Root>) -> Self {
-        Self::new(Rc::new(move |cx: &App| {
-            root.upgrade().map(|r| r.read(cx).strip_look(cx))
+        Self::new(Rc::new(move |cx: &App, skip: &dyn Fn(&str) -> bool| {
+            root.upgrade().map(|r| r.read(cx).strip_look(skip, cx))
         }))
     }
 
@@ -95,10 +154,21 @@ impl StripData {
 
     fn look(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        let Some(found) = (self.source)(cx) else {
+        let state = &self.state;
+        let skip = |key: &str| state.has_left(key);
+        let Some(found) = (self.source)(cx, &skip) else {
             return;
         };
         self.alive = found.alive;
+        for r in &found.rows {
+            if let Some(LiveSource::Sftp { files, .. }) = &r.row.live {
+                self.runners
+                    .entry(files.entity_id().as_u64())
+                    .or_insert_with(|| files.clone());
+            }
+        }
+        // An owner with no browser entity to ask (a fixed list in tests) lives while a look sees it.
+        let in_look: HashSet<Owner> = found.rows.iter().map(|r| r.owner).collect();
         let seen: Vec<Seen<UnifiedTransferRow>> = found
             .rows
             .into_iter()
@@ -106,12 +176,45 @@ impl StripData {
                 id: r.row.id.clone(),
                 status: r.row.status,
                 place: r.place,
+                owner: r.owner,
+                moving: moving(&r.row),
                 row: r.row,
             })
             .collect();
         let app: &App = cx;
-        self.state.observe(now, seen, |t| gone_of(t, app));
-        cx.notify();
+        let (runners, alive) = (&self.runners, &self.alive);
+        let released = |o: Owner| match o {
+            Owner::Browser(id) => match runners.get(&id) {
+                Some(w) => w.upgrade().is_none(),
+                None => !in_look.contains(&o),
+            },
+            Owner::Terminal(p) => !alive.contains(&p),
+        };
+        self.state.observe(now, seen, |t| gone_of(t, app), released);
+        self.runners.retain(|_, w| w.upgrade().is_some());
+        // Drawn again only when what the strips show changed (a paused row does not redraw
+        // the window four times a second).
+        let drawn = self.drawn_hash(now);
+        if drawn != self.drawn {
+            self.drawn = drawn;
+            cx.notify();
+        }
+    }
+
+    /// What the strips draw from, as one number: every held row's shown parts, and the open
+    /// panes (a closed terminal moves its rows).
+    fn drawn_hash(&self, now: Instant) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut panes: Vec<u64> = self.alive.iter().map(|p| p.raw()).collect();
+        panes.sort_unstable();
+        panes.hash(&mut h);
+        for t in self.state.held(now) {
+            t.place.hash(&mut h);
+            t.live.hash(&mut h);
+            std::mem::discriminant(&t.status).hash(&mut h);
+            row_hash(&t.row, &mut h);
+        }
+        h.finish()
     }
 
     /// How long until the next look is needed: soon while something runs, at the next leave time
@@ -121,7 +224,7 @@ impl StripData {
             .state
             .next_leave()
             .map(|t| t.saturating_duration_since(now));
-        if self.state.any_running() {
+        if self.state.any_moving() {
             Some(until_leave.map_or(TICK, |d| d.min(TICK)))
         } else {
             until_leave
@@ -171,6 +274,11 @@ impl StripData {
                 (row, t.live)
             })
             .collect()
+    }
+
+    /// Where the failed rows not yet dismissed belong (for the count on the rail).
+    pub fn failed_places(&self) -> Vec<Placement> {
+        self.state.failed_places()
     }
 
     pub fn dismiss(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -410,5 +518,83 @@ impl Render for TransferStrip {
             );
         }
         strip.into_any_element()
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use crate::transfer_strip::StripRoute;
+    use gpui::{AppContext, TestAppContext};
+    use nekoterm_store::{TransferDirection, TransferProtocol};
+    use std::cell::Cell;
+
+    fn row(status: TransferStatus) -> UnifiedTransferRow {
+        crate::transfers_view::row_from_ledger(&nekoterm_store::TransferLedgerEntry {
+            id: "sftp:paused".into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Upload,
+            host_key: String::new(),
+            host_label: "srv.example".into(),
+            name: "big.iso".into(),
+            local_path: "/tmp/big.iso".into(),
+            remote_path: "/srv/big.iso".into(),
+            total_bytes: Some(1000),
+            done_bytes: 400,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+    }
+
+    /// A paused transfer (or one waiting for an answer, or offline) changes only by an event: the
+    /// strip does not keep looking, and a look that finds nothing new does not draw again.
+    #[gpui::test]
+    fn a_paused_row_stops_the_clock_and_draws_nothing_new(cx: &mut TestAppContext) {
+        let source: StripSource = Rc::new(|_, _| {
+            Some(StripLook {
+                rows: vec![StripRow {
+                    row: row(TransferStatus::Paused),
+                    place: Placement {
+                        route: StripRoute::Local,
+                        runner: Some(1),
+                    },
+                    owner: Owner::Browser(1),
+                }],
+                alive: Default::default(),
+            })
+        });
+        let data = cx.new(|_| StripData::new(source));
+        let notified = Rc::new(Cell::new(0usize));
+        let n = notified.clone();
+        cx.update(|cx| {
+            cx.observe(&data, move |_, _| n.set(n.get() + 1)).detach();
+        });
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 1, "the first look draws the row");
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 1, "no redraw while it stays paused");
+        data.read_with(cx, |d, cx| {
+            assert!(d._tick.is_none(), "no clock runs");
+            assert_eq!(d.wait(cx.background_executor().now()), None);
+            assert_eq!(
+                d.rows_for(StripList::Local, cx.background_executor().now())
+                    .len(),
+                1
+            );
+        });
+        // The root says the transfers changed, but nothing shown did: no redraw.
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 1);
     }
 }

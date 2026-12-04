@@ -14,7 +14,7 @@
 //!   lists being drawn: the state is updated whether or not a list is on screen, so a transfer
 //!   that finished while its list was hidden does not come back when the list is shown later.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use nekoterm_store::{TransferDirection, TransferStatus};
@@ -49,10 +49,20 @@ pub fn inband_route(direction: TransferDirection, terminal: PaneId) -> StripRout
 
 /// What a running transfer needs at draw time: its recorded route and the browser that runs it
 /// (the file browser entity's number; None for an in-band transfer).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Placement {
     pub route: StripRoute,
     pub runner: Option<u64>,
+}
+
+/// What runs a transfer: a browser (its entity) or, for an in-band transfer, a terminal pane.
+/// What the strip remembers of a transfer that left or was dismissed is kept until its owner is
+/// released (closed), not only while a look sees it: a look that misses a browser for a moment
+/// (a reconnect) does not bring its rows back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Browser(u64),
+    Terminal(PaneId),
 }
 
 /// What the Server list shows now: the active terminal (any kind of pane) and the docked browser
@@ -111,14 +121,44 @@ pub fn unfocused_count(
         .count()
 }
 
-/// The badge text for that count ("9+" past nine), None for none.
-pub fn badge_text(n: usize) -> Option<String> {
-    crate::transfers_view::badge_text(n)
+/// What the Server rail icon counts: transfers of the Server list waiting for their terminal to
+/// be focused, the running ones and the failed ones not yet dismissed (nothing else shows those
+/// while their list is not on screen).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unfocused {
+    pub running: usize,
+    pub failed: usize,
 }
 
-/// The sentence for the rail icon's tooltip while there is such a count.
-pub fn badge_note(n: usize) -> Option<String> {
-    match n {
+impl Unfocused {
+    pub fn of(
+        running: &[Placement],
+        failed: &[Placement],
+        alive: &dyn Fn(PaneId) -> bool,
+        shown: ServerShown,
+    ) -> Unfocused {
+        Unfocused {
+            running: unfocused_count(running, alive, shown),
+            failed: unfocused_count(failed, alive, shown),
+        }
+    }
+}
+
+/// The text of the badge on the Server rail icon: the running count, with "!" when a failure
+/// waits (the badge is then drawn in the failure color).
+pub fn badge_text(u: Unfocused) -> Option<String> {
+    let running = crate::transfers_view::badge_text(u.running);
+    match (running, u.failed) {
+        (None, 0) => None,
+        (Some(t), 0) => Some(t),
+        (None, _) => Some("!".to_string()),
+        (Some(t), _) => Some(format!("{t}!")),
+    }
+}
+
+/// The sentence added to the Server icon's tooltip for that count.
+pub fn badge_note(u: Unfocused) -> Option<String> {
+    let running = match u.running {
         0 => None,
         1 => Some(
             " 1 transfer runs for a terminal that is not focused; it shows here when that terminal is."
@@ -127,6 +167,44 @@ pub fn badge_note(n: usize) -> Option<String> {
         n => Some(format!(
             " {n} transfers run for terminals that are not focused; each shows here when its terminal is."
         )),
+    };
+    let failed = match u.failed {
+        0 => None,
+        1 => Some(
+            " 1 transfer failed for a terminal that is not focused; it shows here when that terminal is."
+                .to_string(),
+        ),
+        n => Some(format!(
+            " {n} transfers failed for terminals that are not focused; each shows here when its terminal is."
+        )),
+    };
+    match (running, failed) {
+        (None, None) => None,
+        (a, b) => Some(format!(
+            "{}{}",
+            a.unwrap_or_default(),
+            b.unwrap_or_default()
+        )),
+    }
+}
+
+/// Where This computer's strip is drawn: under its own list (on a side or in its own window);
+/// else under the Server list when that is drawn (a download to This computer is not left
+/// unseen); else nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalStripAt {
+    Local,
+    Server,
+    Nowhere,
+}
+
+pub fn local_strip_at(local_drawn: bool, server_drawn: bool) -> LocalStripAt {
+    if local_drawn {
+        LocalStripAt::Local
+    } else if server_drawn {
+        LocalStripAt::Server
+    } else {
+        LocalStripAt::Nowhere
     }
 }
 
@@ -141,6 +219,10 @@ pub struct Seen<R> {
     pub id: String,
     pub status: TransferStatus,
     pub place: Placement,
+    pub owner: Owner,
+    /// Its bytes can move now (running, or retrying with the link up): the strip keeps looking.
+    /// A paused, waiting or offline transfer changes only by an event.
+    pub moving: bool,
     pub row: R,
 }
 
@@ -160,6 +242,8 @@ pub struct Tracked<R> {
     pub id: String,
     /// As recorded when the strip first saw it.
     pub place: Placement,
+    pub owner: Owner,
+    pub moving: bool,
     pub status: TransferStatus,
     /// The last row seen for it.
     pub row: R,
@@ -186,99 +270,136 @@ impl<R> Tracked<R> {
     }
 }
 
-/// Everything the strips of one window hold: the transfers seen, and the ids that left (timed out
-/// or dismissed) while they are still live, so they do not come back.
+/// Everything the strips of one window hold: the transfers seen, and the ids that left (timed out,
+/// dismissed, or cleared after they finished), each with its owner, so they do not come back
+/// while that owner lives.
 #[derive(Clone, Debug)]
 pub struct StripState<R> {
     tracked: Vec<Tracked<R>>,
-    left: HashSet<String>,
+    left: HashMap<String, Owner>,
 }
 
 impl<R> Default for StripState<R> {
     fn default() -> Self {
         StripState {
             tracked: Vec::new(),
-            left: HashSet::new(),
+            left: HashMap::new(),
+        }
+    }
+}
+
+impl<R> Tracked<R> {
+    /// A transfer seen for the first time (or a reused key: a new transfer in its place).
+    fn fresh(now: Instant, s: Seen<R>) -> Self {
+        Tracked {
+            ended_at: leaves_by_itself(s.status).then_some(now),
+            id: s.id,
+            place: s.place,
+            owner: s.owner,
+            moving: s.moving,
+            status: s.status,
+            row: s.row,
+            live: true,
         }
     }
 }
 
 impl<R> StripState<R> {
     /// Take in the live transfers as they are at `now`. `gone` says what became of a held one that
-    /// is not among them any more.
+    /// is not among them any more; `released` whether an owner (a browser, a terminal) is closed.
     pub fn observe(
         &mut self,
         now: Instant,
         seen: Vec<Seen<R>>,
         gone: impl Fn(&Tracked<R>) -> Gone,
+        released: impl Fn(Owner) -> bool,
     ) {
+        // What left stays left while its owner lives, whether or not this look saw it.
+        self.left.retain(|_, o| !released(*o));
         let ids: HashSet<String> = seen.iter().map(|s| s.id.clone()).collect();
-        // A left id that is no longer live cannot come back as the same transfer.
-        self.left.retain(|id| ids.contains(id));
+        let mut index: HashMap<String, usize> = self
+            .tracked
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
         for s in seen {
-            if let Some(t) = self.tracked.iter_mut().find(|t| t.id == s.id) {
+            if let Some(&i) = index.get(&s.id) {
+                let t = &mut self.tracked[i];
+                if !t.live {
+                    // It had ended (an in-band transfer kept for its outcome) and the key is seen
+                    // again: a new transfer took it (in-band numbers start again after a
+                    // reconnect). It gets its own place and timers.
+                    self.tracked[i] = Tracked::fresh(now, s);
+                    continue;
+                }
                 t.status = s.status;
                 t.row = s.row;
-                t.live = true;
+                t.moving = s.moving;
                 if is_running(s.status) || s.status == TransferStatus::Failed {
-                    // Started again (Retry): it leaves again only when it finishes again.
+                    // Running again (a retry) or failed: no leave time.
                     t.ended_at = None;
                 } else if leaves_by_itself(s.status) && t.ended_at.is_none() {
                     t.ended_at = Some(now);
                 }
                 continue;
             }
-            if self.left.contains(&s.id) {
+            if self.left.contains_key(&s.id) {
                 if !is_running(s.status) {
                     continue;
                 }
-                // A dismissed or finished transfer that runs again (Retry) is shown again.
+                // It runs again (a retry of a dismissed failure): shown again.
                 self.left.remove(&s.id);
             }
-            self.tracked.push(Tracked {
-                ended_at: leaves_by_itself(s.status).then_some(now),
-                id: s.id,
-                place: s.place,
-                status: s.status,
-                row: s.row,
-                live: true,
-            });
+            index.insert(s.id.clone(), self.tracked.len());
+            self.tracked.push(Tracked::fresh(now, s));
         }
-        let mut dropped: Vec<String> = Vec::new();
+        let mut dropped: HashSet<String> = HashSet::new();
         for t in self
             .tracked
             .iter_mut()
             .filter(|t| t.live && !ids.contains(&t.id))
         {
             t.live = false;
+            t.moving = false;
             match gone(t) {
                 Gone::Ended(st) => {
                     t.status = st;
                     if leaves_by_itself(st) {
                         t.ended_at.get_or_insert(now);
                     } else {
-                        // Failed stays until dismissed; anything else (still "running" by the
-                        // last look) is not running any more and has no outcome to show.
+                        // Failed stays until dismissed; anything else has nothing left to show
+                        // (an in-band transfer that never got an outcome).
                         t.ended_at = None;
                         if st != TransferStatus::Failed {
-                            dropped.push(t.id.clone());
+                            dropped.insert(t.id.clone());
                         }
                     }
                 }
-                Gone::Dropped => dropped.push(t.id.clone()),
+                Gone::Dropped => {
+                    // Cleared from its browser, or the look missed it: a finished one does not
+                    // come back for another 5 s while its owner lives.
+                    if leaves_by_itself(t.status) && !released(t.owner) {
+                        self.left.insert(t.id.clone(), t.owner);
+                    }
+                    dropped.insert(t.id.clone());
+                }
             }
         }
-        self.tracked.retain(|t| !dropped.contains(&t.id));
+        // A transfer that ended is not kept past its owner: a failed in-band upload whose
+        // terminal closed has no list to show in and no one to dismiss it.
+        self.tracked
+            .retain(|t| !dropped.contains(&t.id) && (t.live || !released(t.owner)));
         self.prune(now);
     }
 
-    /// Take out what has been finished for [`LEAVE_AFTER`].
+    /// Drop the rows whose 5 s are over (a live one is remembered so it does not come back).
     pub fn prune(&mut self, now: Instant) {
         let left = &mut self.left;
         self.tracked.retain(|t| {
             if t.gone_by(now) {
                 if t.live {
-                    left.insert(t.id.clone());
+                    left.insert(t.id.clone(), t.owner);
                 }
                 false
             } else {
@@ -287,8 +408,7 @@ impl<R> StripState<R> {
         });
     }
 
-    /// The x on a row: a transfer that does not run any more leaves the strip (it stays in the
-    /// History). False when there is no such row or it still runs.
+    /// Dismiss a row that does not run (its x). True when there was one.
     pub fn dismiss(&mut self, id: &str) -> bool {
         let Some(i) = self.tracked.iter().position(|t| t.id == id) else {
             return false;
@@ -298,9 +418,15 @@ impl<R> StripState<R> {
         }
         let t = self.tracked.remove(i);
         if t.live {
-            self.left.insert(t.id);
+            self.left.insert(t.id, t.owner);
         }
         true
+    }
+
+    /// Left, dismissed or cleared and not to be shown again: a look may leave it out when it is
+    /// finished (it would only be skipped).
+    pub fn has_left(&self, id: &str) -> bool {
+        self.left.contains_key(id)
     }
 
     /// The rows the strip of `list` draws at `now`, in drawing order.
@@ -319,12 +445,27 @@ impl<R> StripState<R> {
         out
     }
 
-    /// Something held still runs (the live lists must be looked at again soon).
-    pub fn any_running(&self) -> bool {
-        self.tracked.iter().any(|t| t.live && is_running(t.status))
+    /// The rows held at `now` (not yet gone), in no order.
+    pub fn held(&self, now: Instant) -> impl Iterator<Item = &Tracked<R>> {
+        self.tracked.iter().filter(move |t| !t.gone_by(now))
     }
 
-    /// When the next finished row leaves.
+    /// Is any held transfer moving bytes (the strip keeps looking while one is)?
+    pub fn any_moving(&self) -> bool {
+        self.tracked.iter().any(|t| t.live && t.moving)
+    }
+
+    /// Where the failed rows not yet dismissed belong (the rail counts the ones whose list is
+    /// not shown).
+    pub fn failed_places(&self) -> Vec<Placement> {
+        self.tracked
+            .iter()
+            .filter(|t| t.status == TransferStatus::Failed)
+            .map(|t| t.place)
+            .collect()
+    }
+
+    /// The earliest time a finished row leaves.
     pub fn next_leave(&self) -> Option<Instant> {
         self.tracked
             .iter()
@@ -348,8 +489,20 @@ mod tests {
             id: id.to_string(),
             status,
             place: Placement { route, runner },
+            owner: Owner::Browser(runner.unwrap_or(0)),
+            moving: status == TransferStatus::Active,
             row: (),
         }
+    }
+
+    /// A look in which no owner was closed.
+    fn observe(
+        s: &mut StripState<()>,
+        now: Instant,
+        seen: Vec<Seen<()>>,
+        gone: impl Fn(&Tracked<()>) -> Gone,
+    ) {
+        s.observe(now, seen, gone, |_| false);
     }
 
     fn all_alive(_: PaneId) -> bool {
@@ -556,10 +709,11 @@ mod tests {
             ),
             3
         );
-        assert_eq!(badge_text(0), None);
-        assert_eq!(badge_text(2).as_deref(), Some("2"));
-        assert!(badge_note(0).is_none());
-        assert!(badge_note(1).is_some_and(|t| t.contains("1 transfer")));
+        let u = |running, failed| Unfocused { running, failed };
+        assert_eq!(badge_text(u(0, 0)), None);
+        assert_eq!(badge_text(u(2, 0)).as_deref(), Some("2"));
+        assert!(badge_note(u(0, 0)).is_none());
+        assert!(badge_note(u(1, 0)).is_some_and(|t| t.contains("1 transfer runs")));
     }
 
     #[test]
@@ -567,7 +721,8 @@ mod tests {
         let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
         let mut s = StripState::default();
         let now = Instant::now();
-        s.observe(
+        observe(
+            &mut s,
             now,
             vec![seen("a", Active, StripRoute::Server(Some(t1)), Some(1))],
             |_| Gone::Dropped,
@@ -602,11 +757,15 @@ mod tests {
     fn a_finished_transfer_leaves_five_seconds_after_it_finished() {
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(t0, vec![seen("a", Active, StripRoute::Local, None)], |_| {
-            Gone::Dropped
-        });
+        observe(
+            &mut s,
+            t0,
+            vec![seen("a", Active, StripRoute::Local, None)],
+            |_| Gone::Dropped,
+        );
         let t1 = t0 + Duration::from_secs(10);
-        s.observe(
+        observe(
+            &mut s,
             t1,
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -623,12 +782,14 @@ mod tests {
                 .is_empty()
         );
         // Still on the browser's board (finished rows stay there): it does not come back.
-        s.observe(
+        observe(
+            &mut s,
             t1 + LEAVE_AFTER,
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
         );
-        s.observe(
+        observe(
+            &mut s,
             t1 + LEAVE_AFTER * 3,
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -646,9 +807,12 @@ mod tests {
         for st in [Skipped, Cancelled] {
             let mut s = StripState::default();
             let t0 = Instant::now();
-            s.observe(t0, vec![seen("a", st, StripRoute::Local, None)], |_| {
-                Gone::Dropped
-            });
+            observe(
+                &mut s,
+                t0,
+                vec![seen("a", st, StripRoute::Local, None)],
+                |_| Gone::Dropped,
+            );
             assert_eq!(s.visible(StripList::Local, &all_alive, t0).len(), 1);
             s.prune(t0 + LEAVE_AFTER);
             assert!(s.tracked().is_empty(), "{st:?}");
@@ -660,17 +824,22 @@ mod tests {
         // Nothing draws the list; the state is still told what runs (the window's tick).
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(t0, vec![seen("a", Active, StripRoute::Local, None)], |_| {
-            Gone::Dropped
-        });
-        s.observe(
+        observe(
+            &mut s,
+            t0,
+            vec![seen("a", Active, StripRoute::Local, None)],
+            |_| Gone::Dropped,
+        );
+        observe(
+            &mut s,
             t0 + Duration::from_secs(1),
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
         );
         // The list is shown a minute later.
         let later = t0 + Duration::from_secs(60);
-        s.observe(
+        observe(
+            &mut s,
             later,
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -678,7 +847,8 @@ mod tests {
         assert!(s.visible(StripList::Local, &all_alive, later).is_empty());
         // Shown at once, while it still runs or failed: it is there.
         let mut s = StripState::default();
-        s.observe(
+        observe(
+            &mut s,
             t0,
             vec![
                 seen("run", Active, StripRoute::Local, None),
@@ -696,11 +866,15 @@ mod tests {
     fn a_failed_transfer_stays_until_dismissed() {
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(t0, vec![seen("a", Failed, StripRoute::Local, None)], |_| {
-            Gone::Dropped
-        });
+        observe(
+            &mut s,
+            t0,
+            vec![seen("a", Failed, StripRoute::Local, None)],
+            |_| Gone::Dropped,
+        );
         let much_later = t0 + Duration::from_secs(3600);
-        s.observe(
+        observe(
+            &mut s,
             much_later,
             vec![seen("a", Failed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -716,7 +890,8 @@ mod tests {
                 .is_empty()
         );
         // Still failed on the board: it stays dismissed.
-        s.observe(
+        observe(
+            &mut s,
             much_later,
             vec![seen("a", Failed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -726,7 +901,8 @@ mod tests {
                 .is_empty()
         );
         // Retried: it runs again, so it is shown again.
-        s.observe(
+        observe(
+            &mut s,
             much_later,
             vec![seen("a", Active, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -741,12 +917,18 @@ mod tests {
     fn a_running_transfer_cannot_be_dismissed() {
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(t0, vec![seen("a", Paused, StripRoute::Local, None)], |_| {
-            Gone::Dropped
-        });
+        observe(
+            &mut s,
+            t0,
+            vec![seen("a", Paused, StripRoute::Local, None)],
+            |_| Gone::Dropped,
+        );
         assert!(!s.dismiss("a"));
         assert!(!s.dismiss("nothing"));
-        assert!(s.any_running());
+        assert!(
+            !s.any_moving(),
+            "a paused transfer does not keep the strip looking"
+        );
     }
 
     #[test]
@@ -754,18 +936,21 @@ mod tests {
         let mut s = StripState::default();
         let t0 = Instant::now();
         let at = |n: u64| t0 + Duration::from_secs(n);
-        s.observe(
+        observe(
+            &mut s,
             at(0),
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
         );
-        s.observe(
+        observe(
+            &mut s,
             at(1),
             vec![seen("a", Active, StripRoute::Local, None)],
             |_| Gone::Dropped,
         );
         assert_eq!(s.next_leave(), None);
-        s.observe(
+        observe(
+            &mut s,
             at(20),
             vec![seen("a", Completed, StripRoute::Local, None)],
             |_| Gone::Dropped,
@@ -778,7 +963,8 @@ mod tests {
         let t0 = Instant::now();
         let t = PaneId::alloc();
         let mut s = StripState::default();
-        s.observe(
+        observe(
+            &mut s,
             t0,
             vec![
                 seen("done", Active, StripRoute::Local, None),
@@ -788,17 +974,20 @@ mod tests {
             |_| Gone::Dropped,
         );
         // An in-band transfer ended (its terminal says how), a browser closed with its transfer.
-        s.observe(t0 + Duration::from_secs(1), Vec::new(), |tr| {
-            match tr.id.as_str() {
+        observe(
+            &mut s,
+            t0 + Duration::from_secs(1),
+            Vec::new(),
+            |tr| match tr.id.as_str() {
                 "done" => Gone::Ended(Completed),
                 "bad" => Gone::Ended(Failed),
                 _ => Gone::Dropped,
-            }
-        });
+            },
+        );
         let now = t0 + Duration::from_secs(2);
         assert_eq!(ids(s.visible(StripList::Local, &all_alive, now)), ["done"]);
         assert!(s.tracked().iter().all(|t| !t.live));
-        assert!(!s.any_running());
+        assert!(!s.any_moving());
         // The failed upload stays under its terminal's Server list until dismissed.
         let list = StripList::Server(ServerShown {
             terminal: Some(t),
@@ -818,13 +1007,15 @@ mod tests {
         let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(
+        observe(
+            &mut s,
             t0,
             vec![seen("a", Active, StripRoute::Server(Some(t1)), Some(1))],
             |_| Gone::Dropped,
         );
         // Whatever a later look says, the row stays with the terminal it started for.
-        s.observe(
+        observe(
+            &mut s,
             t0,
             vec![seen("a", Active, StripRoute::Server(Some(t2)), Some(1))],
             |_| Gone::Dropped,
@@ -836,7 +1027,8 @@ mod tests {
     fn rows_are_drawn_running_first_and_capped_at_three() {
         let mut s = StripState::default();
         let t0 = Instant::now();
-        s.observe(
+        observe(
+            &mut s,
             t0,
             vec![
                 seen("done", Completed, StripRoute::Local, None),
@@ -852,5 +1044,207 @@ mod tests {
         assert_eq!(layout(0), (0, 0));
         assert_eq!(layout(3), (3, 0));
         assert_eq!(layout(5), (3, 2));
+    }
+
+    // ---------------------------------------------------------------- review round
+
+    #[test]
+    fn a_paused_or_waiting_transfer_does_not_keep_the_strip_looking() {
+        let mut s = StripState::default();
+        let t0 = Instant::now();
+        let mut run = seen("run", Active, StripRoute::Local, None);
+        observe(&mut s, t0, vec![run.clone()], |_| Gone::Dropped);
+        assert!(s.any_moving());
+        // Paused (or queued / retrying while offline: the look says it is not moving).
+        run.status = Paused;
+        run.moving = false;
+        observe(&mut s, t0, vec![run.clone()], |_| Gone::Dropped);
+        assert!(!s.any_moving());
+        assert_eq!(s.next_leave(), None, "nothing to wait for");
+        let mut offline = seen("off", Active, StripRoute::Local, None);
+        offline.moving = false;
+        observe(&mut s, t0, vec![run, offline], |_| Gone::Dropped);
+        assert!(!s.any_moving());
+    }
+
+    #[test]
+    fn the_rail_counts_failed_rows_whose_terminal_is_not_focused() {
+        let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
+        let mut s = StripState::default();
+        let t0 = Instant::now();
+        observe(
+            &mut s,
+            t0,
+            vec![
+                seen("bad", Failed, StripRoute::Server(Some(t1)), Some(1)),
+                seen("run", Active, StripRoute::Server(Some(t1)), Some(1)),
+                seen("here", Failed, StripRoute::Server(Some(t2)), Some(1)),
+                seen("local", Failed, StripRoute::Local, Some(1)),
+            ],
+            |_| Gone::Dropped,
+        );
+        let focus = |t| ServerShown {
+            terminal: Some(t),
+            browser: Some(1),
+        };
+        let running = [Placement {
+            route: StripRoute::Server(Some(t1)),
+            runner: Some(1),
+        }];
+        let u = Unfocused::of(&running, &s.failed_places(), &all_alive, focus(t2));
+        assert_eq!(
+            u,
+            Unfocused {
+                running: 1,
+                failed: 1
+            }
+        );
+        assert_eq!(badge_text(u).as_deref(), Some("1!"));
+        assert!(badge_note(u).is_some_and(|t| t.contains("1 transfer failed")));
+        // The failure alone still shows, as "!".
+        assert_eq!(
+            badge_text(Unfocused {
+                running: 0,
+                failed: 2
+            })
+            .as_deref(),
+            Some("!")
+        );
+        // Dismissed (from its strip when its terminal is focused): not counted any more.
+        assert!(s.dismiss("bad"));
+        let u = Unfocused::of(&[], &s.failed_places(), &all_alive, focus(t2));
+        assert_eq!(u, Unfocused::default());
+        assert_eq!(badge_text(u), None);
+        // t1 focused: what is left is the failure of t2, which waits for its terminal.
+        let u = Unfocused::of(&[], &s.failed_places(), &all_alive, focus(t1));
+        assert_eq!(u.failed, 1);
+    }
+
+    #[test]
+    fn a_reused_in_band_key_is_a_new_transfer_with_its_own_place_and_timers() {
+        let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
+        let mut s = StripState::default();
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let inband = |status, route| Seen {
+            owner: Owner::Terminal(t1),
+            ..seen("inband-live:1@9", status, route, None)
+        };
+        observe(
+            &mut s,
+            at(0),
+            vec![inband(Active, StripRoute::Server(Some(t1)))],
+            |_| Gone::Dropped,
+        );
+        // It failed (its terminal says so): kept, not live.
+        observe(&mut s, at(1), Vec::new(), |_| Gone::Ended(Failed));
+        assert!(!s.tracked()[0].live);
+        // After a reconnect the numbers start again: transfer 1 is a new download.
+        observe(
+            &mut s,
+            at(2),
+            vec![inband(Active, StripRoute::Local)],
+            |_| Gone::Dropped,
+        );
+        assert_eq!(s.tracked().len(), 1);
+        let t = &s.tracked()[0];
+        assert!(t.live);
+        assert_eq!(t.status, Active);
+        assert_eq!(t.place.route, StripRoute::Local, "its own place");
+        assert_eq!(t.ended_at, None);
+        let server = StripList::Server(ServerShown {
+            terminal: Some(t1),
+            browser: None,
+        });
+        assert!(s.visible(server, &all_alive, at(2)).is_empty());
+        assert_eq!(
+            ids(s.visible(StripList::Local, &all_alive, at(2))),
+            ["inband-live:1@9"]
+        );
+        // A completed one kept for its 5 s, then the key comes again: fresh timers.
+        observe(&mut s, at(3), Vec::new(), |_| Gone::Ended(Completed));
+        assert_eq!(s.next_leave(), Some(at(3) + LEAVE_AFTER));
+        observe(
+            &mut s,
+            at(4),
+            vec![inband(Active, StripRoute::Server(Some(t2)))],
+            |_| Gone::Dropped,
+        );
+        assert_eq!(s.next_leave(), None);
+        assert_eq!(s.tracked()[0].place.route, StripRoute::Server(Some(t2)));
+    }
+
+    #[test]
+    fn a_failed_in_band_row_goes_when_its_terminal_closes() {
+        let t = PaneId::alloc();
+        let mut s = StripState::default();
+        let t0 = Instant::now();
+        let up = Seen {
+            owner: Owner::Terminal(t),
+            ..seen("inband-live:4@1", Active, StripRoute::Server(Some(t)), None)
+        };
+        s.observe(t0, vec![up], |_| Gone::Dropped, |_| false);
+        s.observe(t0, Vec::new(), |_| Gone::Ended(Failed), |_| false);
+        assert_eq!(s.tracked().len(), 1, "kept while its terminal is open");
+        // The terminal closed: no list shows it, and nobody could dismiss it.
+        s.observe(
+            t0,
+            Vec::new(),
+            |_| Gone::Dropped,
+            |o| o == Owner::Terminal(t),
+        );
+        assert!(s.tracked().is_empty());
+        assert!(s.failed_places().is_empty());
+    }
+
+    #[test]
+    fn a_look_that_misses_a_browser_does_not_bring_back_what_left() {
+        let mut s = StripState::default();
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let browser_open = std::cell::Cell::new(true);
+        let released = |o: Owner| o == Owner::Browser(1) && !browser_open.get();
+        let rows = |done| {
+            vec![
+                seen("done", done, StripRoute::Local, Some(1)),
+                seen("bad", Failed, StripRoute::Local, Some(1)),
+            ]
+        };
+        s.observe(at(0), rows(Active), |_| Gone::Dropped, released);
+        s.observe(at(1), rows(Completed), |_| Gone::Dropped, released);
+        assert!(s.dismiss("bad"));
+        // "done" leaves after its 5 s.
+        s.observe(at(7), rows(Completed), |_| Gone::Dropped, released);
+        assert!(s.visible(StripList::Local, &all_alive, at(7)).is_empty());
+        // One look without the browser (a reconnect swaps it in), then it is back.
+        s.observe(at(8), Vec::new(), |_| Gone::Dropped, released);
+        s.observe(at(9), rows(Completed), |_| Gone::Dropped, released);
+        assert!(
+            s.visible(StripList::Local, &all_alive, at(9)).is_empty(),
+            "neither the row that left nor the dismissed failure comes back"
+        );
+        // A finished row the look missed before its 5 s were over does not get 5 s more.
+        let mut s2 = StripState::default();
+        s2.observe(at(0), rows(Completed), |_| Gone::Dropped, released);
+        s2.observe(at(1), Vec::new(), |_| Gone::Dropped, released);
+        s2.observe(at(2), rows(Completed), |_| Gone::Dropped, released);
+        assert_eq!(
+            ids(s2.visible(StripList::Local, &all_alive, at(2))),
+            ["bad"]
+        );
+        // The browser closed: what it left is forgotten.
+        browser_open.set(false);
+        s.observe(at(10), Vec::new(), |_| Gone::Dropped, released);
+        assert!(!s.has_left("done"));
+        assert!(!s.has_left("bad"));
+    }
+
+    #[test]
+    fn this_computers_strip_shows_with_its_list_else_under_the_server_list() {
+        assert_eq!(local_strip_at(true, true), LocalStripAt::Local);
+        assert_eq!(local_strip_at(true, false), LocalStripAt::Local);
+        // This computer hidden (or folded to a bar) and the Server list drawn.
+        assert_eq!(local_strip_at(false, true), LocalStripAt::Server);
+        assert_eq!(local_strip_at(false, false), LocalStripAt::Nowhere);
     }
 }
