@@ -987,7 +987,7 @@ async fn an_unanswered_question_times_out_to_waiting_for_an_answer() {
                 if state.is_terminal()
                     || matches!(state, TransferState::WaitingForAnswer { .. }) =>
             {
-                break state
+                break state;
             }
             _ => {}
         }
