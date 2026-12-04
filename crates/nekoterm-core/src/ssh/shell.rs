@@ -355,32 +355,33 @@ pub(crate) async fn start(
             drop(owner);
             return;
         }
-        let end = if let Some(s) = signal {
-            ShellEnd::Signaled(s)
-        } else if let Some(c) = code {
-            ShellEnd::Exited(c)
-        } else if closed_flag.load(Ordering::SeqCst) {
-            ShellEnd::ClosedLocally
-        } else {
-            // No exit status: either the transport died, or the server just closed the channel.
-            // Give the connection-level signal a moment to arrive before deciding.
-            let mut loss = loss;
-            let lost = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                loop {
-                    if let Some(e) = loss.borrow().clone() {
-                        return Some(e);
+        let facts = EndFacts {
+            signal,
+            code,
+            closed_locally: closed_flag.load(Ordering::SeqCst),
+            peer_closed: pipe.peer_closed(),
+        };
+        let end = match classify_end(facts) {
+            Verdict::Known(end) => end,
+            Verdict::TransportEnded => {
+                // The channel ended with no exit status and no close from either side: russh dropped
+                // it with its connection. That is a lost link whether or not the connection-level
+                // signal has arrived yet; the wait below is only for the error text it carries.
+                let mut loss = loss;
+                let detail = tokio::time::timeout(LOSS_DETAIL_WAIT, async {
+                    loop {
+                        if let Some(e) = loss.borrow().clone() {
+                            return Some(e);
+                        }
+                        if loss.changed().await.is_err() {
+                            return loss.borrow().clone();
+                        }
                     }
-                    if loss.changed().await.is_err() {
-                        return loss.borrow().clone();
-                    }
-                }
-            })
-            .await
-            .ok()
-            .flatten();
-            match lost {
-                Some(e) => ShellEnd::Lost(e),
-                None => ShellEnd::ClosedByRemote,
+                })
+                .await
+                .ok()
+                .flatten();
+                ShellEnd::Lost(detail.unwrap_or_else(unreported_loss))
             }
         };
         // The shell is over: it no longer holds the connection, whether X11 forwarding was armed
@@ -408,4 +409,107 @@ pub(crate) async fn start(
         },
         out_rx,
     ))
+}
+
+/// What is known, as facts, when a shell's channel has ended.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct EndFacts {
+    /// The remote process was killed by this signal.
+    pub signal: Option<String>,
+    /// The remote command's exit status.
+    pub code: Option<i32>,
+    /// We began closing the channel (`close()` or dropping the session).
+    pub closed_locally: bool,
+    /// The server sent an explicit channel close message.
+    pub peer_closed: bool,
+}
+
+/// The outcome of [`classify_end`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The end is decided by what was observed.
+    Known(ShellEnd),
+    /// The channel ended with no exit status, no close from either side: its transport went away.
+    TransportEnded,
+}
+
+/// Decide how a shell ended from tracked facts only, in this order: a signal, an exit status, our
+/// own close, the server's close message. A channel that ended with none of these lost its transport.
+pub(crate) fn classify_end(f: EndFacts) -> Verdict {
+    if let Some(s) = f.signal {
+        return Verdict::Known(ShellEnd::Signaled(s));
+    }
+    if let Some(c) = f.code {
+        return Verdict::Known(ShellEnd::Exited(c));
+    }
+    if f.closed_locally {
+        return Verdict::Known(ShellEnd::ClosedLocally);
+    }
+    if f.peer_closed {
+        return Verdict::Known(ShellEnd::ClosedByRemote);
+    }
+    Verdict::TransportEnded
+}
+
+/// How long a lost transport is given to report its error text. Only the wording waits for this;
+/// the shell is already known to be lost, so a missing text never turns it into a clean close.
+const LOSS_DETAIL_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The error for a lost link whose cause was not reported in time.
+fn unreported_loss() -> SshError {
+    SshError::ConnectionLost("the connection ended without the server closing the session".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_wins_over_an_exit_status_and_closes() {
+        let f = EndFacts {
+            signal: Some("KILL".into()),
+            code: Some(1),
+            closed_locally: true,
+            peer_closed: true,
+        };
+        assert_eq!(
+            classify_end(f),
+            Verdict::Known(ShellEnd::Signaled("KILL".into()))
+        );
+    }
+
+    #[test]
+    fn an_exit_status_wins_over_closes() {
+        let f = EndFacts {
+            code: Some(3),
+            closed_locally: true,
+            peer_closed: true,
+            ..EndFacts::default()
+        };
+        assert_eq!(classify_end(f), Verdict::Known(ShellEnd::Exited(3)));
+    }
+
+    #[test]
+    fn our_own_close_is_closed_locally_even_if_the_peer_close_raced_in() {
+        let f = EndFacts {
+            closed_locally: true,
+            peer_closed: true,
+            ..EndFacts::default()
+        };
+        assert_eq!(classify_end(f), Verdict::Known(ShellEnd::ClosedLocally));
+    }
+
+    #[test]
+    fn a_close_message_from_the_server_is_closed_by_remote() {
+        let f = EndFacts {
+            peer_closed: true,
+            ..EndFacts::default()
+        };
+        assert_eq!(classify_end(f), Verdict::Known(ShellEnd::ClosedByRemote));
+    }
+
+    #[test]
+    fn a_channel_that_ended_with_no_status_and_no_close_lost_its_transport() {
+        assert_eq!(classify_end(EndFacts::default()), Verdict::TransportEnded);
+    }
 }
