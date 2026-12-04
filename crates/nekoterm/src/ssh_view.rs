@@ -479,6 +479,9 @@ struct Prompt {
     note: Option<String>,
     /// A Yes / No question (a new host key): its keys and the quiet period. No fields then.
     keys: Option<YesNoKeys>,
+    /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
+    /// it say the same thing. Refreshed at the start of each render.
+    keychain: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -3476,6 +3479,7 @@ impl SshView {
             cur: 0,
             note: None,
             keys: yes_no.then(|| YesNoKeys::new(std::time::Instant::now())),
+            keychain: crate::lasting_status::keychain_reason(),
             _subs: subs,
         });
         // Ask for the keyboard; the root gives it to the prompt's field only if this is the
@@ -4430,7 +4434,7 @@ impl SshView {
             p.fields.get(p.cur).is_some(),
             p.note.as_deref(),
             p.keys.is_some(),
-            crate::lasting_status::keychain_reason().as_deref(),
+            p.keychain.as_deref(),
             pal,
         )
     }
@@ -4452,8 +4456,7 @@ impl SshView {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Vec<AnyElement>, Option<AnyElement>) {
-        let keychain = crate::lasting_status::keychain_reason();
-        let t = Self::prompt_text(p.req.as_ref(), p.cur, keychain.as_deref(), pal);
+        let t = Self::prompt_text(p.req.as_ref(), p.cur, p.keychain.as_deref(), pal);
         let id = p.id;
         let server = t.server_hop.is_some();
         let border = if t.danger {
@@ -5420,6 +5423,11 @@ fn shared_id(i: usize) -> gpui::SharedString {
 
 impl Render for SshView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The status of the keychain may have changed since the question was asked: it drops or
+        // gains its line here, and the fit rule and the box read the same value.
+        if let Some(p) = self.prompt.as_mut() {
+            p.keychain = crate::lasting_status::keychain_reason();
+        }
         if self.bound_window != Some(window.window_handle().window_id()) {
             self.rebind_window_subs(window, cx);
         }

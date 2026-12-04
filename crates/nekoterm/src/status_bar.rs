@@ -42,6 +42,8 @@ pub struct StatusBarInput {
     pub logging: bool,
     /// Logging was stopped for this tab although the settings would log it (`LOG OFF`, a click starts it).
     pub logging_stopped: bool,
+    /// The pane records an asciicast: that beats a "log off" mark, as on the tab.
+    pub casting: bool,
     pub broadcast: Option<broadcast::Scope>,
     pub active_transfers: usize,
     pub sync_indicator: Option<SyncStatusBadge>,
@@ -71,7 +73,7 @@ impl StatusBarModel {
         let scrollback = (input.scrollback > 0).then(|| format!("\u{2191}{}", input.scrollback));
         let logging = input.logging.then_some("REC");
         // Recording wins: a tab cannot be both.
-        let logging_stopped = (input.logging_stopped && !input.logging)
+        let logging_stopped = (input.logging_stopped && !input.logging && !input.casting)
             .then_some(crate::streams::logging::STOPPED_BADGE);
         let broadcast = input.broadcast.map(|s| match s {
             broadcast::Scope::Tab => "BROADCAST TAB",
@@ -304,6 +306,7 @@ mod tests {
             scrollback: 18,
             logging: true,
             logging_stopped: true,
+            casting: false,
             broadcast: Some(broadcast::Scope::Tab),
             active_transfers: 2,
             sync_indicator: Some(SyncStatusBadge {
@@ -338,6 +341,7 @@ mod tests {
             scrollback: 0,
             logging: false,
             logging_stopped: false,
+            casting: false,
             broadcast: Some(broadcast::Scope::All),
             active_transfers: 0,
             sync_indicator: None,
@@ -354,6 +358,16 @@ mod tests {
 #[cfg(test)]
 mod lasting_tests {
     use super::*;
+
+    #[test]
+    fn a_casting_pane_does_not_show_log_off() {
+        let m = StatusBarModel::build(StatusBarInput {
+            logging_stopped: true,
+            casting: true,
+            ..Default::default()
+        });
+        assert_eq!(m.logging_stopped, None, "CAST beats LOG OFF, as on the tab");
+    }
 
     #[test]
     fn a_tab_kept_out_of_logging_shows_log_off_until_it_records_again() {
