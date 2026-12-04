@@ -252,10 +252,11 @@ pub enum BarAction {
     CompareSync,
 }
 
-/// Is a dialog open in the window `id`? (Published by that window's root in its gate.) A conflict
-/// question waits for it; another window's dialog does not hold it back.
-fn modals_open(id: gpui::WindowId, cx: &App) -> bool {
-    crate::ui::focus::WindowGates::read_id(id, cx, |g| g.is_some_and(|g| g.modals_open))
+/// Must a Files conflict question wait? Yes while a dialog is open in the window that hosts the
+/// view, while the host is unknown, or when its window is gone; another window's dialog does not
+/// hold it back.
+fn must_wait_for_modals(host: Option<gpui::WindowId>, cx: &App) -> bool {
+    crate::ui::focus::WindowGates::question_must_wait(host, cx)
 }
 
 pub enum FilesEvent {
@@ -4802,6 +4803,11 @@ impl FilesView {
         .detach();
     }
 
+    /// The window that now hosts this view (a tab adopted by a window, or moved to another).
+    pub fn set_host_window(&mut self, id: gpui::WindowId) {
+        self.host_window = Some(id);
+    }
+
     fn show_next_conflict(&mut self, cx: &mut Context<Self>) {
         if self.conflict_dialog.is_some() {
             return;
@@ -4809,7 +4815,7 @@ impl FilesView {
         // One dialog at a time over the whole window: an unlock or confirmation that is open
         // goes first; the question waits (the engine holds the transfer, and gives up on the
         // question only after minutes).
-        if self.host_window.is_some_and(|w| modals_open(w, cx)) {
+        if must_wait_for_modals(self.host_window, cx) {
             self.retry_conflict_later(cx);
             return;
         }

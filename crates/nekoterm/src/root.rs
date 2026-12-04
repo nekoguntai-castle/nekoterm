@@ -1095,8 +1095,11 @@ pub struct Root {
     /// Which content layer the user last put the keyboard in (ui/focus.rs `Home`). Set by presses,
     /// drops and keyboard moves through `set_key_home`; gpui focus follows it, never decides it.
     key_home: Home,
+    /// A drag of Files rows or of OS files is in flight over this window (set while it moves,
+    /// cleared by the next press or by the drop). Only such a drop moves the keyboard home.
+    files_drag: bool,
     /// What each open dialog saved when it opened; closing one hands the keyboard back by id.
-    modal_focus: crate::ui::focus::SavedFocus<FocusHandle>,
+    modal_focus: crate::ui::focus::SavedFocus<crate::ui::focus::SavedPlace<FocusHandle>>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
     known_bookmarks: std::collections::HashSet<String>,
@@ -1670,6 +1673,7 @@ impl Root {
             focus_check_pending: false,
             palette_prev: None,
             key_home: Home::Panes,
+            files_drag: false,
             modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
@@ -2487,6 +2491,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
+        // The pane now belongs to this window (new, or moved here from another): its Files view
+        // waits for this window's dialogs, not the old window's.
+        if let Pane::Ssh(v) = pane
+            && let Some(f) = v.read(cx).files_view()
+        {
+            let id = window.window_handle().window_id();
+            f.update(cx, |f, _| f.set_host_window(id));
+        }
         match pane {
             Pane::Local(view) => {
                 cx.subscribe_in(view, window, move |this, _v, ev, window, cx| match ev {
@@ -6419,7 +6431,7 @@ impl Root {
     /// header). The focus move is deferred to the end of the event, after the pressed view has
     /// taken the focus it wants itself (a Files row, a search field).
     fn pointer_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
-        let blocks = self.focus_state(window, cx).blocks_content();
+        let blocks = self.focus_state(window, cx).pointer_blocks_panes();
         let next = home_after_pointer(self.key_home, region, blocks);
         if self.set_key_home(next) {
             cx.notify();
@@ -6427,6 +6439,61 @@ impl Root {
             window.defer(cx, move |window, cx| {
                 this.update(cx, |r, cx| r.sync_focus(window, cx))
             });
+        }
+    }
+
+    /// A drag was released in `region`. Only a drag of Files rows or OS files moves the keyboard
+    /// there (it is what the regions accept); a tab or float drag released over a panel leaves
+    /// the home alone.
+    fn drop_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
+        let files = std::mem::take(&mut self.files_drag);
+        if cx.has_active_drag() && files {
+            self.pointer_in(region, window, cx);
+        }
+    }
+
+    /// The home a saved place goes back to: its layer, or the panes when that layer is gone.
+    fn restore_home(&self, place: &crate::ui::focus::SavedPlace<FocusHandle>) -> Home {
+        home_when_shown(
+            place.home,
+            self.left_target_shown(),
+            self.ai_panel_visible,
+            self.widgets_panel_visible,
+        )
+    }
+
+    /// The place to give the keyboard back to when an overlay that opens now closes: the home
+    /// (as far as its panel is drawn) and, of what gpui focus is on, only a handle of that layer.
+    fn saved_place_now(
+        &self,
+        focused: Option<FocusHandle>,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> crate::ui::focus::SavedPlace<FocusHandle> {
+        crate::ui::focus::saved_place(self.shown_key_home(), focused, |h| {
+            self.home_of_handle(h, window, cx)
+        })
+    }
+
+    /// The handle a layer takes the keyboard with when nothing finer is known.
+    fn home_handle(&self, home: Home, cx: &gpui::App) -> Option<FocusHandle> {
+        match home {
+            Home::Panes => self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx)),
+            Home::Sidebar => {
+                if self.quick_drawer_shown() {
+                    Some(self.quick_drawer.read(cx).focus_handle(cx))
+                } else if self.bookmarks_shown() {
+                    Some(self.sidebar.read(cx).focus_handle(cx))
+                } else {
+                    None
+                }
+            }
+            Home::AiPanel => self
+                .ai_panel_visible
+                .then(|| self.ai_panel.read(cx).primary_focus_handle(cx)),
+            Home::WidgetsPanel => self
+                .widgets_panel_visible
+                .then(|| self.widgets_panel.read(cx).primary_focus_handle(cx)),
         }
     }
 
@@ -6657,13 +6724,22 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let content_owner = matches!(
+            owner,
+            Layer::Terminal
+                | Layer::SshPrompt
+                | Layer::Sidebar
+                | Layer::AiPanel
+                | Layer::WidgetsPanel
+        );
         // Where the keyboard lives once this request is carried out (None: it keeps its home).
         let new_home = match &intent {
             Intent::ActivePane => Some(Home::Panes),
             Intent::Sidebar | Intent::Dock(_) => Some(Home::Sidebar),
             Intent::AiPanel => Some(Home::AiPanel),
             Intent::WidgetsPanel => Some(Home::WidgetsPanel),
-            Intent::Restore(h) => self.home_of_handle(h, window, cx),
+            Intent::Restore(place) if content_owner => Some(self.restore_home(place)),
+            Intent::Restore(_) => None,
         };
         let target = match intent {
             Intent::ActivePane
@@ -6738,40 +6814,33 @@ impl Root {
             {
                 Some(h)
             }
-            Intent::Restore(h) => {
-                let valid = match owner {
-                    Layer::Terminal | Layer::SshPrompt => {
-                        self.ws
+            Intent::Restore(place) => {
+                if content_owner {
+                    // No overlay above: the keyboard goes to the layer it was in (its handle when
+                    // it is one of that layer's, else the layer's own), as far as that layer is
+                    // still drawn.
+                    let home = self.restore_home(&place);
+                    place
+                        .handle
+                        .filter(|h| self.home_of_handle(h, window, cx) == Some(home))
+                        .or_else(|| self.home_handle(home, cx))
+                } else {
+                    // A dialog below the one that closed (or the palette, the quick-connect bar,
+                    // the question) still has the keyboard: back into it, never past it.
+                    place.handle.filter(|h| match owner {
+                        Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
+                            .focus_target(owner, cx)
+                            .is_some_and(|c| c.contains(h, window)),
+                        Layer::QuickConnect => {
+                            self.focus_target(owner, cx).is_some_and(|c| c == *h)
+                        }
+                        Layer::PaneQuestion => self
+                            .ws
                             .active_pane()
-                            .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
-                            || (self.bookmarks_shown()
-                                && h == self.sidebar.read(cx).focus_handle(cx))
-                            || (self.quick_drawer_shown()
-                                && self.quick_drawer.read(cx).owns_handle(&h, window, cx))
-                            || self.dock_owns_handle(&h, cx)
-                            || (self.ai_panel_visible
-                                && self.ai_panel.read(cx).focus_handles(cx).contains(&h))
-                            || (self.widgets_panel_visible
-                                && self.widgets_panel.read(cx).focus_handles(cx).contains(&h))
-                    }
-                    Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
-                        .focus_target(owner, cx)
-                        .is_some_and(|c| c.contains(&h, window)),
-                    Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == h),
-                    Layer::PaneQuestion => self
-                        .ws
-                        .active_pane()
-                        .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&h)),
-                    // The keyboard is kept in a side panel while a dialog or the palette is up; the
-                    // place saved there goes back inside that same panel.
-                    Layer::Sidebar => self.home_of_handle(&h, window, cx) == Some(Home::Sidebar),
-                    Layer::AiPanel => self.home_of_handle(&h, window, cx) == Some(Home::AiPanel),
-                    Layer::WidgetsPanel => {
-                        self.home_of_handle(&h, window, cx) == Some(Home::WidgetsPanel)
-                    }
-                    Layer::Menu => false,
-                };
-                valid.then_some(h)
+                            .is_some_and(|(_, p)| p.view.question_handles(cx).contains(h)),
+                        _ => false,
+                    })
+                }
             }
             _ => None,
         };
@@ -7159,8 +7228,8 @@ impl Root {
         }
         // By id: the top dialog gives the keyboard back to what it saved; one closed below the top
         // hands what it saved to the dialog over it (ui/focus.rs `SavedFocus`).
-        if let Some(h) = self.modal_focus.close(id) {
-            self.intent = Some(Intent::Restore(h));
+        if let Some(place) = self.modal_focus.close(id) {
+            self.intent = Some(Intent::Restore(place));
         }
         drop(entry);
         if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role)) {
@@ -7517,7 +7586,8 @@ impl Root {
                 other => this.handle_request(other.clone(), Some(id), window, cx),
             },
         );
-        self.modal_focus.push(id, prev);
+        let place = self.saved_place_now(prev, window, cx);
+        self.modal_focus.push(id, Some(place));
         self.modals.push(ModalEntry {
             id,
             role,
@@ -7581,10 +7651,13 @@ impl Root {
         view: AnyView,
         focus: FocusHandle,
         prev: Option<FocusHandle>,
+        window: &Window,
+        cx: &gpui::App,
     ) -> u64 {
         let id = self.next_modal;
         self.next_modal += 1;
-        self.modal_focus.push(id, prev);
+        let place = self.saved_place_now(prev, window, cx);
+        self.modal_focus.push(id, Some(place));
         self.modals.push(ModalEntry {
             id,
             role: ModalRole::General,
@@ -10499,7 +10572,8 @@ impl Root {
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_view = None;
         if let Some(h) = self.palette_prev.take() {
-            self.intent = Some(Intent::Restore(h));
+            let place = self.saved_place_now(Some(h), window, cx);
+            self.intent = Some(Intent::Restore(place));
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -12008,9 +12082,7 @@ impl Root {
                 cx.listener(|this, _e, window, cx| this.pointer_in(Region::Panes, window, cx)),
             )
             .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                if cx.has_active_drag() {
-                    this.pointer_in(Region::Panes, window, cx)
-                }
+                this.drop_in(Region::Panes, window, cx)
             }))
             .child(measure);
         let boxed = self.tile_box(window);
@@ -13678,9 +13750,7 @@ impl Render for Root {
                                     this.pointer_in(Region::Sidebar, window, cx)
                                 }))
                                 .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                    if cx.has_active_drag() {
-                                        this.pointer_in(Region::Sidebar, window, cx)
-                                    }
+                                    this.drop_in(Region::Sidebar, window, cx)
                                 }))
                                 .child(self.left_column(window, cx)),
                         )
@@ -13741,13 +13811,7 @@ impl Render for Root {
                                         ))
                                         .capture_any_mouse_up(cx.listener(
                                             |this, _e, window, cx| {
-                                                if cx.has_active_drag() {
-                                                    this.pointer_in(
-                                                        Region::WidgetsPanel,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                }
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
                                             },
                                         ))
                                         .child(self.widgets_panel.clone()),
@@ -13764,13 +13828,7 @@ impl Render for Root {
                                         ))
                                         .capture_any_mouse_up(cx.listener(
                                             |this, _e, window, cx| {
-                                                if cx.has_active_drag() {
-                                                    this.pointer_in(
-                                                        Region::WidgetsPanel,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                }
+                                                this.drop_in(Region::WidgetsPanel, window, cx)
                                             },
                                         ))
                                         .child(self.widgets_panel.clone()),
@@ -13787,9 +13845,7 @@ impl Render for Root {
                                         this.pointer_in(Region::AiPanel, window, cx)
                                     }))
                                     .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
-                                        if cx.has_active_drag() {
-                                            this.pointer_in(Region::AiPanel, window, cx)
-                                        }
+                                        this.drop_in(Region::AiPanel, window, cx)
                                     }))
                                     .child(self.ai_panel.clone()),
                             );
@@ -13866,6 +13922,15 @@ impl Render for Root {
             )
             .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            // Remember that a drag of Files rows or OS files is in flight: only such a drop moves
+            // the keyboard home to the panel it is released over (`drop_in`).
+            .capture_any_mouse_down(cx.listener(|this, _e, _w, _cx| this.files_drag = false))
+            .on_drag_move::<crate::files::rows::DragData>(cx.listener(|this, _e, _w, _cx| {
+                this.files_drag = true
+            }))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(|this, _e, _w, _cx| {
+                this.files_drag = true
+            }))
             .on_drag_move::<crate::ui::tab_drag::TabDrag>(cx.listener(
                 |this, ev: &gpui::DragMoveEvent<crate::ui::tab_drag::TabDrag>, window, cx| {
                     let drag = ev.drag(cx).clone();
