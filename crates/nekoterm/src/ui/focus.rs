@@ -355,6 +355,25 @@ pub fn home_after_pointer(current: Home, region: Region, overlay_blocks_content:
     }
 }
 
+/// The content layers: no overlay (menu, palette, dialog, toolbar editor, quick-connect bar, a
+/// question in the window) is above them, so a keyboard command may move the keyboard between
+/// them.
+pub fn is_content_layer(owner: Layer) -> bool {
+    matches!(
+        owner,
+        Layer::Terminal | Layer::SshPrompt | Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel
+    )
+}
+
+/// Where the keyboard lives after a shortcut that moves it into `to` (Search bookmarks puts it in
+/// the sidebar's search field). Such a command stores the home itself: gpui focus alone does not
+/// decide the owner, so a shortcut that only focused a field left the owner at the terminal; the
+/// next key then found focus off its owner, was dropped, and focus went back to the pane. Refused
+/// while an overlay owns the keyboard (it keeps it).
+pub fn home_after_shortcut(current: Home, to: Home, owner: Layer) -> Home {
+    if is_content_layer(owner) { to } else { current }
+}
+
 /// Does a release over a region move the keyboard home there? Only the release of a drag of
 /// Files rows or OS files does (what the regions accept); a tab, float or splitter drag that
 /// ends over a panel does not.
@@ -1261,6 +1280,51 @@ mod tests {
         assert_eq!(owner_with_home(home), Layer::WidgetsPanel);
         let home = home_after_pointer(home, Region::Sidebar, false);
         assert_eq!(owner_with_home(home), Layer::Sidebar);
+    }
+
+    #[test]
+    fn the_search_bookmarks_shortcut_puts_the_keyboard_in_the_sidebar() {
+        // Ctrl+Shift+L from the terminal: the typed name, Down and Return go to the search (the
+        // e2e `pick` helper). It used to leave the home in the panes, so the owner stayed the
+        // terminal and the keys went back to the shell.
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(home_after_shortcut(Home::Panes, Home::Sidebar, s.owner()));
+        assert_eq!(s.owner(), Layer::Sidebar, "from the terminal");
+        // The same while a prompt waits in the tab (e2e-focus 10): the prompt does not have the
+        // keyboard until Esc in the search brings it back.
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ssh_prompt_in_active_tab: true,
+            ..FocusState::default()
+        };
+        s.set_home(home_after_shortcut(Home::Panes, Home::Sidebar, s.owner()));
+        assert_eq!(s.owner(), Layer::Sidebar, "from a prompt");
+        // From another panel too.
+        assert_eq!(
+            home_after_shortcut(Home::AiPanel, Home::Sidebar, Layer::AiPanel),
+            Home::Sidebar
+        );
+    }
+
+    #[test]
+    fn a_shortcut_under_an_overlay_leaves_the_keyboard_where_it_is() {
+        for owner in [
+            Layer::Menu,
+            Layer::Palette,
+            Layer::Modal(1),
+            Layer::ToolbarEditor,
+            Layer::QuickConnect,
+            Layer::PaneQuestion,
+        ] {
+            assert_eq!(
+                home_after_shortcut(Home::Panes, Home::Sidebar, owner),
+                Home::Panes,
+                "{owner:?}"
+            );
+        }
     }
 
     #[test]

@@ -8166,7 +8166,16 @@ impl Root {
             Action::FocusSearch => {
                 self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
-                self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                // The shortcut puts the keyboard in the sidebar: store the home, or the owner
+                // stays the terminal and the next key is dropped and focus sent back to the pane.
+                let owner = self.focus_state(window, cx).owner();
+                let home =
+                    crate::ui::focus::home_after_shortcut(self.key_home, Home::Sidebar, owner);
+                if home == Home::Sidebar {
+                    self.set_key_home(home);
+                    self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                    self.sync_focus(window, cx);
+                }
             }
             Action::NewBookmark => self.open_dialog(
                 DialogKind::Editor(EditTarget::New {
