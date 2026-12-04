@@ -13670,7 +13670,9 @@ impl Render for Root {
                         .child(splitter_handle(
                             "right-side-split",
                             Axis::Horizontal,
-                            1,
+                            // Apart from the left grip (0), the side dividers (7001-7003) and the
+                            // tile dividers (hashed ids).
+                            7004,
                             &p,
                             None,
                             move |x, window, cx| {

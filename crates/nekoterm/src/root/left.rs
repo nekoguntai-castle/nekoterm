@@ -419,12 +419,17 @@ impl Root {
     /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
     /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (next, prev) = left_panel::quick_toggle(self.rail_state(), self.quick_drawer_prev_mode);
+        let (next, prev) = left_panel::quick_toggle(
+            self.rail_state(),
+            self.panel_saved,
+            self.quick_drawer_prev_mode,
+        );
         self.quick_drawer_prev_mode = prev;
         if self.quick_drawer_shown() {
             let had_left_focus = self.left_has_focus(window, cx);
             self.panel.sides = next.sides;
-            self.panel_saved = next.sides;
+            // The pick made before the drawer, not a transient reveal that is on screen.
+            self.panel_saved = left_panel::quick_saved_after_toggle_off(self.panel_saved, prev);
             self.view_last = next.last;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
@@ -446,6 +451,8 @@ impl Root {
             self.apply_sidebar_shown(window, cx);
         }
         self.set_sides_inner(next.sides, true, window, cx);
+        // What `quick_toggle` decided the drawer replaces stands.
+        self.quick_drawer_prev_mode = prev;
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
@@ -471,10 +478,16 @@ impl Root {
         if !sides.shows(qc) {
             self.quick_drawer_prev_mode =
                 left_panel::QuickBack::of(sides.get(self.view_last.get(qc)));
-        } else if !self.panel.sides.shows(qc) {
-            self.quick_drawer_prev_mode = left_panel::QuickBack::of(
-                self.panel.sides.get(sides.side_of(qc).unwrap_or_default()),
-            );
+        } else if !self.panel_saved.shows(qc) {
+            // The saved choice, not a transient reveal that happens to be showing; a saved layout
+            // that already holds the drawer is not what it replaces, so the value stays. Collapsed
+            // sides open with the drawer alone: its side showed nothing.
+            let side = sides.side_of(qc).unwrap_or_default();
+            self.quick_drawer_prev_mode = if self.sidebar_visible {
+                left_panel::QuickBack::of(self.panel_saved.get(side))
+            } else {
+                left_panel::QuickBack::Empty
+            };
         }
         self.panel.sides = sides;
         self.panel_saved = sides;
@@ -2695,7 +2708,7 @@ impl Root {
                     this.rail_pick(v, window, cx);
                 }))
                 // Dragged: drop zones show at both edges and on the docked views
-                // (`dock_zones`); a drop anywhere else does nothing.
+                // (`dock_edge_zones`, `zone_overlay`); a drop anywhere else does nothing.
                 .on_drag(RailDrag(v), {
                     let me = cx.entity();
                     move |d: &RailDrag, _at, _w, cx| {
