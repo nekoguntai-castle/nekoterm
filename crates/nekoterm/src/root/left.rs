@@ -2861,8 +2861,35 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.rail_drag = None;
-        let next = left_panel::place(self.rail_state(), v, z);
+        let before = self.rail_state();
+        let next = left_panel::place(before, v, z);
+        let arrange = left_panel::drop_arrangement(before, v, z);
         self.apply_rail(next, window, cx);
+        // Server and This computer alongside each other (a drop on the edge next to the other)
+        // or stacked (on its upper or lower half), as the drop said.
+        if let Some(a) = arrange {
+            self.panel.arrange = a;
+            if let (Arrange::SideBySide, Some(side)) = (a, self.panel.sides.browsers_side()) {
+                self.widen_for_two(side, window, cx);
+            }
+            self.save_panel(cx);
+            cx.notify();
+        }
+    }
+
+    /// Make `side` wide enough for two lists side by side (as far as the window allows: the
+    /// layout shrinks sides that do not fit, and then the two are stacked with a note).
+    fn widen_for_two(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let need = left_panel::side_by_side_width();
+        let w = match side {
+            Side::Left => &mut self.sidebar_width,
+            Side::Right => &mut self.right_width,
+        };
+        if *w < need {
+            *w = need;
+            self.resize_all(window, cx);
+            self.save_side_widths(cx);
+        }
     }
 
     /// Put the sides in the state a rail click, drop or menu choice decided, and the views'
@@ -3964,12 +3991,16 @@ impl Root {
         const STRIP: f32 = left_panel::EDGE_STRIP;
         // Inside the toolbar when it is attached on that side (the strips are in the same row).
         let ins = self.rail_insets();
+        let state = self.rail_state();
         Side::BOTH
             .into_iter()
             .map(|side| {
-                let label = match side {
-                    Side::Left => "Dock left",
-                    Side::Right => "Dock right",
+                let adds = left_panel::edge_adds(state, side);
+                let label = match (side, adds) {
+                    (Side::Left, false) => "Dock left",
+                    (Side::Right, false) => "Dock right",
+                    (Side::Left, true) => "Add to left side",
+                    (Side::Right, true) => "Add to right side",
                 };
                 let band = self
                     .zone_band(Zone::Edge(side), label.to_string(), cx)
