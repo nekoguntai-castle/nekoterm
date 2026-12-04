@@ -1903,7 +1903,7 @@ impl TerminalView {
         if !phase_matches {
             return;
         }
-        let should_focus = crate::ui::focus::terminal_accepts_input(cx)
+        let should_focus = crate::ui::focus::terminal_accepts_input(window, cx)
             && (self.focus.is_focused(window) || self.inband_field_has_focus(window, cx));
         let initial = match target {
             PathEntryTarget::ReceiveFolder => self
@@ -3490,8 +3490,8 @@ mod gpui_tests {
         });
         let t2 = term.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Host { term: t2 });
-        cx.update(|_, app| {
-            crate::ui::focus::KeyboardGate::set(app, crate::ui::focus::Layer::Terminal);
+        cx.update(|window, app| {
+            crate::ui::focus::KeyboardGate::set(window, app, crate::ui::focus::Layer::Terminal);
         });
         cx.simulate_resize(size(px(900.0), px(500.0)));
         cx.run_until_parked();
@@ -3676,7 +3676,7 @@ mod gpui_tests {
 
         let _ = byte.take_written();
         cx.update(|window, app| {
-            crate::ui::focus::KeyboardGate::set(app, crate::ui::focus::Layer::Terminal);
+            crate::ui::focus::KeyboardGate::set(window, app, crate::ui::focus::Layer::Terminal);
             let h = term.read(app).focus_handle(app);
             window.focus(&h);
         });

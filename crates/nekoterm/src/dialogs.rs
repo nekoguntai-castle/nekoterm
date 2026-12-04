@@ -45,13 +45,16 @@ pub fn open(
     }
     let dismissable = crate::ui::modal::backdrop_dismisses(&kind);
     let mut settings_dismiss = None;
+    let pushed: Option<u64>;
     match kind {
         DialogKind::Editor(t) => {
             let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
-            root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
-            root.on_unlock_for_top(std::rc::Rc::new(move |w, cx| {
-                d.update(cx, |d, cx| d.vault_unlocked(w, cx))
-            }));
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |w, cx| d.update(cx, |d, cx| d.vault_unlocked(w, cx))),
+            );
         }
         DialogKind::Settings(s) => {
             let ctl = root.update_controller();
@@ -61,7 +64,7 @@ pub fn open(
                 d
             });
             settings_dismiss = Some(d.clone());
-            root.push_modal(d, ModalRole::Settings, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
         }
         DialogKind::SettingsQuickNew => {
             let ctl = root.update_controller();
@@ -73,80 +76,88 @@ pub fn open(
                 d
             });
             settings_dismiss = Some(d.clone());
-            root.push_modal(d, ModalRole::Settings, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
         }
         DialogKind::SecretsManager => {
             let d = cx.new(|cx| SecretsManagerDialog::new(window, cx));
-            root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
             let d2 = d.clone();
-            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
-                d.update(cx, |d, cx| d.vault_unlocked(cx))
-            }));
-            root.on_lock_for_top(std::rc::Rc::new(move |cx| {
-                d2.update(cx, |d, cx| d.vault_locked(cx))
-            }));
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
+            root.on_lock_for(
+                id,
+                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
+            );
         }
         DialogKind::ImportExport => {
             let d = cx.new(|cx| ImportExportDialog::new(window, cx));
-            root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
-            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
-                d.update(cx, |d, cx| d.vault_unlocked(cx))
-            }));
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
         }
         DialogKind::Sync => {
             let d = cx.new(|cx| crate::sync_ui::SyncDialog::new(window, cx));
-            root.push_modal(d.clone(), ModalRole::Sync, prev, window, cx);
+            let id = root.push_modal(d.clone(), ModalRole::Sync, prev, window, cx);
+            pushed = Some(id);
             crate::window_hub::on_sync_dialog_opened(window.window_handle().window_id(), cx);
             let d2 = d.clone();
-            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
-                d.update(cx, |d, cx| d.vault_unlocked(cx))
-            }));
-            root.on_lock_for_top(std::rc::Rc::new(move |cx| {
-                d2.update(cx, |d, cx| d.vault_locked(cx))
-            }));
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
+            root.on_lock_for(
+                id,
+                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
+            );
         }
         DialogKind::SshConfigImport { preselect } => {
             let d =
                 cx.new(|cx| crate::ssh_import::SshConfigImportDialog::new(preselect, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Unlock { reason } => {
             let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Confirm(spec) => {
             let d = cx.new(|cx| ConfirmDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::X11Trust(spec) => {
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::X11Trust, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::X11Trust, prev, window, cx));
         }
         DialogKind::AgentFwdTrust(spec) => {
             let d =
                 cx.new(|cx| crate::agent_fwd_dialog::AgentFwdTrustDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::AgentFwdTrust, prev, window, cx));
         }
         DialogKind::PortForwards(spec) => {
             let d = cx.new(|cx| crate::forwards_dialog::PortForwardsDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::PortForwards, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::PortForwards, prev, window, cx));
         }
         DialogKind::Paste(spec) => {
             let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::DropUpload(spec) => {
             let d = cx.new(|cx| crate::drop_upload_dialog::DropUploadDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::QuickPrompt(spec) => {
             let d =
                 cx.new(|cx| crate::quick_prompt::QuickCommandPromptDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Prompt(spec) => {
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::SaveLayout(spec) => {
             let d = cx.new(|cx| {
@@ -158,7 +169,7 @@ pub fn open(
                     cx,
                 )
             });
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::LayoutParams(spec) => {
             let d = cx.new(|cx| {
@@ -172,46 +183,46 @@ pub fn open(
                     cx,
                 )
             });
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::ShellSetup => {
             let d = cx.new(crate::shell_ui::ShellSetupDialog::new);
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::ReportProblem => {
             let gpu = window.gpu_specs().map(|g| crate::report_ui::gpu_text(&g));
             let d = cx.new(|cx| crate::report_ui::ReportDialog::new(gpu, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Shortcuts => {
             let d = cx.new(|cx| crate::discover_ui::ShortcutsDialog::new(window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::About => {
             let info = root.about_info(cx);
             let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Triggers => {
             let d = cx.new(|cx| crate::triggers_ui::TriggersDialog::new(window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Keygen => {
             let active = root.active_ssh_target(cx);
             let d = cx.new(|cx| crate::keygen_ui::KeygenDialog::new(active, window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Containers => {
             let d = cx.new(|cx| crate::containers_ui::ContainersDialog::new(window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::McpServers => {
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::KnownHosts => {
             let d = cx.new(|cx| crate::known_hosts_ui::KnownHostsDialog::new(window, cx));
-            root.push_modal(d, ModalRole::General, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
         DialogKind::Transfers => {
             let initial_live = root.collect_all_live_transfers(cx);
@@ -220,17 +231,22 @@ pub fn open(
                 crate::transfers_view::TransfersDialog::new(weak, initial_live, window, cx)
             });
             root.set_transfers_dialog(d.downgrade());
-            root.push_modal(d, ModalRole::Transfers, prev, window, cx);
+            pushed = Some(root.push_modal(d, ModalRole::Transfers, prev, window, cx));
         }
-        DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus, prev),
+        DialogKind::Custom { view, focus } => {
+            pushed = Some(root.push_custom_modal(view, focus, prev, window, cx));
+        }
     }
-    if dismissable {
+    if dismissable && let Some(id) = pushed {
         if let Some(d) = settings_dismiss {
-            root.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |_w, cx| {
-                d.update(cx, |d, cx| d.close_from_backdrop(cx));
-            }));
+            root.on_backdrop_dismiss_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| {
+                    d.update(cx, |d, cx| d.close_from_backdrop(cx));
+                }),
+            );
         } else {
-            root.allow_backdrop_dismiss_for_top(cx);
+            root.allow_backdrop_dismiss_for(id, cx);
         }
     }
 }
