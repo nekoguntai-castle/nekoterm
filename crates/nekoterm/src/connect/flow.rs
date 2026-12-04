@@ -83,7 +83,7 @@ fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<Stri
     let vault = services
         .store()
         .settings()
-        .map(|s| crate::lasting_status::vault_chosen(s.secret_backend))
+        .map(|s| crate::lasting_status::vault_in_use(s.secret_backend, s.secret_backend_resolved))
         .unwrap_or(false);
     crate::lasting_status::with_global(|k| note_for(k, what, &text, e, vault))
 }

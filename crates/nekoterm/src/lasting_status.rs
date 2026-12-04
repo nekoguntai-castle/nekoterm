@@ -7,6 +7,8 @@
 //! what shows and what it says is a function of plain values, tested without gpui.
 
 use crate::ui::display::display_text;
+use nekoterm_store::secrets::BackendKind;
+use nekoterm_store::settings::SecretBackendChoice;
 use std::sync::Mutex;
 
 /// Why saved passwords are not being used, kept until the keychain answers again.
@@ -49,18 +51,24 @@ pub fn keychain_prompt_line(reason: Option<&str>) -> Option<String> {
     ))
 }
 
-/// Does choosing another secret backend end what was said about the keychain? Only a real change
-/// does: clicking the backend that is already chosen changes nothing.
+/// Does a change of the secret backend settings end what was said about the keychain? The choice
+/// or the backend `Auto` settled on (`secret_backend_resolved`, written when the vault is pinned or
+/// the keychain answered) changed. Writing back the same values changes nothing.
 pub fn backend_change_clears(
-    old: nekoterm_store::settings::SecretBackendChoice,
-    new: nekoterm_store::settings::SecretBackendChoice,
+    old: (SecretBackendChoice, Option<BackendKind>),
+    new: (SecretBackendChoice, Option<BackendKind>),
 ) -> bool {
     old != new
 }
 
-/// Has the person chosen the vault (so nothing the keychain says matters)?
-pub fn vault_chosen(choice: nekoterm_store::settings::SecretBackendChoice) -> bool {
-    choice == nekoterm_store::settings::SecretBackendChoice::Vault
+/// Is the vault what is in use (chosen, or what `Auto` settled on), so that nothing the keychain
+/// says matters? `Auto` that has not settled yet counts as the keychain: it is probed first.
+pub fn vault_in_use(choice: SecretBackendChoice, resolved: Option<BackendKind>) -> bool {
+    match choice {
+        SecretBackendChoice::Vault => true,
+        SecretBackendChoice::Keychain => false,
+        SecretBackendChoice::Auto => resolved == Some(BackendKind::Vault),
+    }
 }
 
 static KEYCHAIN: Mutex<KeychainStatus> = Mutex::new(KeychainStatus { reason: None });
@@ -120,25 +128,45 @@ mod tests {
     }
 
     #[test]
-    fn a_late_keychain_answer_after_choosing_the_vault_is_ignored() {
-        use nekoterm_store::settings::SecretBackendChoice as C;
+    fn a_late_keychain_answer_after_the_vault_is_in_use_is_ignored() {
+        use BackendKind as B;
+        use SecretBackendChoice as C;
         let mut k = KeychainStatus::default();
         assert!(
-            !k.note("did not answer", vault_chosen(C::Vault)),
+            !k.note("did not answer", vault_in_use(C::Vault, None)),
             "not news"
         );
         assert_eq!(k.reason(), None, "and nothing is recorded");
-        assert!(k.note("did not answer", vault_chosen(C::Keychain)));
-        assert!(!k.note("x", vault_chosen(C::Auto)), "second is not news");
+        // Auto that settled on the vault (pinned because the keychain hung) is the vault too.
+        assert!(vault_in_use(C::Auto, Some(B::Vault)));
+        assert!(!k.note("did not answer", vault_in_use(C::Auto, Some(B::Vault))));
+        assert_eq!(k.reason(), None);
+        assert!(k.note("did not answer", vault_in_use(C::Keychain, None)));
+        assert!(
+            !k.note("x", vault_in_use(C::Auto, None)),
+            "unsettled Auto probes the keychain"
+        );
+        assert!(!vault_in_use(C::Auto, Some(B::Keychain)));
     }
 
     #[test]
-    fn only_a_real_change_of_backend_ends_the_status() {
-        use nekoterm_store::settings::SecretBackendChoice as C;
-        assert!(!backend_change_clears(C::Keychain, C::Keychain));
-        assert!(!backend_change_clears(C::Vault, C::Vault));
-        assert!(backend_change_clears(C::Keychain, C::Vault));
-        assert!(backend_change_clears(C::Auto, C::Keychain));
+    fn only_a_real_change_of_backend_settings_ends_the_status() {
+        use BackendKind as B;
+        use SecretBackendChoice as C;
+        assert!(!backend_change_clears(
+            (C::Keychain, None),
+            (C::Keychain, None)
+        ));
+        assert!(!backend_change_clears(
+            (C::Auto, Some(B::Vault)),
+            (C::Auto, Some(B::Vault))
+        ));
+        assert!(backend_change_clears((C::Keychain, None), (C::Vault, None)));
+        // Auto pinned to the vault: only the resolved backend changed.
+        assert!(backend_change_clears(
+            (C::Auto, None),
+            (C::Auto, Some(B::Vault))
+        ));
     }
 
     #[test]

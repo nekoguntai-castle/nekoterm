@@ -3181,8 +3181,10 @@ impl Root {
         if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
             self.resize_all(window, cx);
         }
-        if crate::lasting_status::backend_change_clears(old.secret_backend, settings.secret_backend)
-        {
+        if crate::lasting_status::backend_change_clears(
+            (old.secret_backend, old.secret_backend_resolved),
+            (settings.secret_backend, settings.secret_backend_resolved),
+        ) {
             // A real change of the secret backend: what was said about the old one no longer holds.
             crate::lasting_status::keychain_ok();
         }
@@ -3596,6 +3598,11 @@ impl Root {
         let logging_stopped = self.ws.active_pane().is_some_and(|(_, ps)| {
             ps.view.terminal(cx).is_some() && ps.log.excluded(&self.settings.session_log)
         });
+        let casting = self
+            .ws
+            .active_pane()
+            .and_then(|(_, ps)| ps.view.terminal(cx))
+            .is_some_and(|v| v.read(cx).is_casting());
         let sync_indicator = if self.is_temporary_session(cx) {
             None
         } else {
@@ -3618,6 +3625,7 @@ impl Root {
                 scrollback,
                 logging,
                 logging_stopped,
+                casting,
                 broadcast: self.broadcast.scope(),
                 active_transfers,
                 sync_indicator,
