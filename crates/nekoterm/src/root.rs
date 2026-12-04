@@ -3181,12 +3181,17 @@ impl Root {
         if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
             self.resize_all(window, cx);
         }
+        if crate::lasting_status::backend_change_clears(old.secret_backend, settings.secret_backend)
+        {
+            // A real change of the secret backend: what was said about the old one no longer holds.
+            crate::lasting_status::keychain_ok();
+        }
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
             != crate::sync_ui::sync_auto_check_of(&settings);
         if path_changed {
-            crate::sync_auto::update_waiting(cx, |w| w.clear());
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
         }
         if path_changed
             || auto_changed
@@ -3508,9 +3513,9 @@ impl Root {
         let vr = v.read(cx);
         crate::streams::logging::tab_badge(
             &vr.log_status(),
+            vr.is_casting(),
             ps.log.excluded(&self.settings.session_log),
         )
-        .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
     }
 
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -7113,7 +7118,7 @@ impl Root {
                 || crate::sync_ui::sync_path_of(&self.settings).is_empty())
         {
             // No check will run: a status left from an earlier one would never be corrected.
-            crate::sync_auto::update_waiting(cx, |w| w.clear());
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
         }
         if !matches!(self.phase, Phase::Ready)
             || self.is_temporary_session(cx)

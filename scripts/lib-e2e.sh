@@ -5,6 +5,7 @@
 # The window must be looked at by eye: every script saves numbered screenshots in $OUT.
 . "$ROOT/scripts/lib-xvfb.sh"
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 DATA="$OUT/data"
 # NEKOTERM_NO_SHELL_HINT: the one-time shell integration toast would cover the top of screenshots.
 export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash NEKOTERM_NO_SHELL_HINT=1

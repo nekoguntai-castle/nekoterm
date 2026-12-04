@@ -5321,8 +5321,6 @@ impl SettingsDialog {
                     this.toast(ToastLevel::Warning, "The temporary profile always uses the in-memory vault; the storage cannot be changed.", cx);
                     return;
                 }
-                // A different backend: what was said about the keychain no longer applies.
-                crate::lasting_status::keychain_ok();
                 this.queue("secret_backend", move |s| s.secret_backend = v, cx);
                 this.flush(cx);
                 this.toast(ToastLevel::Warning, "Existing saved passwords are not moved to the new storage automatically.", cx);

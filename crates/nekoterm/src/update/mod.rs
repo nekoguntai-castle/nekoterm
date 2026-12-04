@@ -197,7 +197,12 @@ impl UpdateController {
     }
     /// The version the person skipped, if any.
     pub fn skipped(&self) -> Option<Version> {
-        self.m.record().skipped()
+        let v = self.m.record().skipped();
+        if state::skip_is_stale(v, self.m.running()) {
+            None
+        } else {
+            v
+        }
     }
     /// "Reset" next to the skipped version: the automatic check may announce it again.
     pub fn reset_skipped(&mut self, cx: &mut Context<Self>) {
@@ -267,6 +272,10 @@ impl UpdateController {
                 .and_then(|v| v.as_str())
                 .and_then(Version::parse),
         );
+        // An update was installed since the skip: the row would name a version that is not newer.
+        if state::skip_is_stale(self.m.record().skipped(), self.m.running()) {
+            self.reset_skipped(cx);
+        }
         if !self.started {
             self.started = true;
             self.check_pending(s, cx);

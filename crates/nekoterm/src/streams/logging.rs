@@ -294,11 +294,18 @@ impl LogMeta {
     }
 }
 
-/// What the tab strip and the status bar show for a tab's logging: the live state (`REC`, a
-/// failure), else "log off" for a tab that was stopped and would otherwise log.
-pub fn tab_badge(status: &LogStatus, excluded: bool) -> Option<&'static str> {
-    status.badge().or_else(|| excluded.then_some(STOPPED_BADGE))
+/// What the tab strip shows for a pane's recording: the live log (`REC`, a failure), else `CAST`
+/// while it records an asciicast (a recording that is happening beats one that is not), else "log
+/// off" for a pane that was stopped and would otherwise log.
+pub fn tab_badge(status: &LogStatus, casting: bool, excluded: bool) -> Option<&'static str> {
+    status
+        .badge()
+        .or_else(|| casting.then_some(CAST_BADGE))
+        .or_else(|| excluded.then_some(STOPPED_BADGE))
 }
+
+/// The mark for a pane that records an asciicast.
+pub const CAST_BADGE: &str = "\u{25cf} CAST";
 
 /// The mark for a tab that "Stop logging this tab" keeps out of logging.
 pub const STOPPED_BADGE: &str = "\u{25cb} LOG OFF";
@@ -579,18 +586,22 @@ mod tests {
     #[test]
     fn the_badge_is_the_live_state_else_log_off_for_a_stopped_tab() {
         let rec = LogStatus::Logging(PathBuf::from("a.log"));
-        assert_eq!(tab_badge(&rec, false), Some("\u{25cf} REC"));
-        assert_eq!(tab_badge(&rec, true), Some("\u{25cf} REC"), "live wins");
-        assert_eq!(tab_badge(&LogStatus::Off, false), None);
-        assert_eq!(tab_badge(&LogStatus::Off, true), Some(STOPPED_BADGE));
+        assert_eq!(tab_badge(&rec, false, false), Some("\u{25cf} REC"));
+        assert_eq!(
+            tab_badge(&rec, false, true),
+            Some("\u{25cf} REC"),
+            "live wins"
+        );
+        assert_eq!(tab_badge(&LogStatus::Off, false, false), None);
+        assert_eq!(tab_badge(&LogStatus::Off, false, true), Some(STOPPED_BADGE));
+        let failed = LogStatus::Failed(PathBuf::from("a.log"), "disk".into());
         assert!(
-            tab_badge(
-                &LogStatus::Failed(PathBuf::from("a.log"), "disk".into()),
-                true
-            )
-            .is_some_and(|b| b.contains("LOG STOPPED")),
+            tab_badge(&failed, false, true).is_some_and(|b| b.contains("LOG STOPPED")),
             "a failure keeps its own badge"
         );
+        // A pane that records a cast keeps CAST even when it is also stopped from logging.
+        assert_eq!(tab_badge(&LogStatus::Off, true, true), Some(CAST_BADGE));
+        assert_eq!(tab_badge(&LogStatus::Off, true, false), Some(CAST_BADGE));
     }
 
     #[test]

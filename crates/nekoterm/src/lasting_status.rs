@@ -16,9 +16,14 @@ pub struct KeychainStatus {
 }
 
 impl KeychainStatus {
-    /// The keychain failed for the whole session. Returns true when this is news (nothing was
+    /// The keychain failed for the whole session. `vault_chosen`: the person has chosen the vault, so a
+    /// late answer of a probe that was started for the keychain is not about anything in use: it is
+    /// ignored (and is not news). Otherwise returns true when this is news (nothing was
     /// recorded before), so a toast is made once; the reason itself stays either way.
-    pub fn note(&mut self, reason: &str) -> bool {
+    pub fn note(&mut self, reason: &str, vault_chosen: bool) -> bool {
+        if vault_chosen {
+            return false;
+        }
         let news = self.reason.is_none();
         self.reason = Some(reason.to_string());
         news
@@ -44,13 +49,27 @@ pub fn keychain_prompt_line(reason: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Does choosing another secret backend end what was said about the keychain? Only a real change
+/// does: clicking the backend that is already chosen changes nothing.
+pub fn backend_change_clears(
+    old: nekoterm_store::settings::SecretBackendChoice,
+    new: nekoterm_store::settings::SecretBackendChoice,
+) -> bool {
+    old != new
+}
+
+/// Has the person chosen the vault (so nothing the keychain says matters)?
+pub fn vault_chosen(choice: nekoterm_store::settings::SecretBackendChoice) -> bool {
+    choice == nekoterm_store::settings::SecretBackendChoice::Vault
+}
+
 static KEYCHAIN: Mutex<KeychainStatus> = Mutex::new(KeychainStatus { reason: None });
 
-/// Record a session-wide keychain failure; true when it is news.
-pub fn keychain_failed(reason: &str) -> bool {
+/// Run `f` on the process-wide status (the one every password question reads).
+pub fn with_global<R>(f: impl FnOnce(&mut KeychainStatus) -> R) -> R {
     match KEYCHAIN.lock() {
-        Ok(mut k) => k.note(reason),
-        Err(_) => true,
+        Ok(mut k) => f(&mut k),
+        Err(e) => f(&mut e.into_inner()),
     }
 }
 
@@ -77,10 +96,13 @@ mod tests {
     fn the_keychain_reason_stays_for_every_later_prompt_until_it_answers() {
         let mut k = KeychainStatus::default();
         assert_eq!(k.reason(), None);
-        assert!(k.note("The system keychain did not answer."), "first: news");
+        assert!(
+            k.note("The system keychain did not answer.", false),
+            "first: news"
+        );
         for _ in 0..3 {
             assert!(
-                !k.note("The system keychain did not answer."),
+                !k.note("The system keychain did not answer.", false),
                 "not news again"
             );
             assert_eq!(
@@ -91,7 +113,32 @@ mod tests {
         }
         k.clear();
         assert_eq!(k.reason(), None);
-        assert!(k.note("x"), "after it answered, a failure is news again");
+        assert!(
+            k.note("x", false),
+            "after it answered, a failure is news again"
+        );
+    }
+
+    #[test]
+    fn a_late_keychain_answer_after_choosing_the_vault_is_ignored() {
+        use nekoterm_store::settings::SecretBackendChoice as C;
+        let mut k = KeychainStatus::default();
+        assert!(
+            !k.note("did not answer", vault_chosen(C::Vault)),
+            "not news"
+        );
+        assert_eq!(k.reason(), None, "and nothing is recorded");
+        assert!(k.note("did not answer", vault_chosen(C::Keychain)));
+        assert!(!k.note("x", vault_chosen(C::Auto)), "second is not news");
+    }
+
+    #[test]
+    fn only_a_real_change_of_backend_ends_the_status() {
+        use nekoterm_store::settings::SecretBackendChoice as C;
+        assert!(!backend_change_clears(C::Keychain, C::Keychain));
+        assert!(!backend_change_clears(C::Vault, C::Vault));
+        assert!(backend_change_clears(C::Keychain, C::Vault));
+        assert!(backend_change_clears(C::Auto, C::Keychain));
     }
 
     #[test]
