@@ -149,6 +149,7 @@ async fn run_body(
         umask: super::localfs::umask(),
         files: hooks.on_file,
         fctl: hooks.files,
+        label: None,
     };
     // An "apply to all" answer is about the attempt it was given in (see `TempFiles::clear_sticky`).
     run.temps.clear_sticky();

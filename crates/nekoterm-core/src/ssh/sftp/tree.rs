@@ -377,7 +377,7 @@ pub(crate) async fn transfer_tree(
                                     run.temps.remove_partial_of(&j.dst).await;
                                     return (j.label, size, Ok(FileOutcome::Skipped(SkipReason::UserSkipped)));
                                 };
-                                let frun = Run { ctl: fctl, ..run.clone() };
+                                let frun = Run { ctl: fctl, label: Some(j.label.clone()), ..run.clone() };
                                 run.tracker.set_current(Some(j.label.clone()));
                                 run.emit(FileEvent::Started { path: j.label.clone() });
                                 let r = transfer_file(&frun, &j.src, &j.dst, &j.info, Some(&j.names), run.opts.symlinks == SymlinkPolicy::Follow).await;
