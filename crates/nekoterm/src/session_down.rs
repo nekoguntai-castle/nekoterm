@@ -36,7 +36,7 @@ use crate::disconnect::{self, LetterGate};
 use crate::pane_question::QuestionId;
 use crate::reconnect::AutoReconnect;
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Which kind of start is about to happen (see the table in the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +247,7 @@ mod tests {
     use super::*;
     use crate::disconnect::Reason;
     use crate::disconnect::Transport;
+    use std::time::Duration;
 
     type D = Down<u8>;
 
