@@ -476,7 +476,8 @@ mod tests {
             crate::lasting_status::keychain_reason().as_deref(),
         );
         assert!(
-            line.is_some_and(|l| l.contains("did not answer")),
+            line.is_some_and(|l| l.starts_with("Saved passwords are not being used: ")
+                && l.contains("cancelled")),
             "the lasting status stays after the one-time note"
         );
         assert!(

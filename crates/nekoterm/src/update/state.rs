@@ -1267,6 +1267,7 @@ mod tests {
     #[test]
     fn resetting_the_skip_clears_it_and_the_automatic_check_offers_it_again() {
         let (mut m, _) = ready();
+        m.load_record(None, None); // the first load from the store: after it the memory is the truth
         assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
         assert_eq!(m.record().skipped(), Some(v(0, 2, 0)));
         assert_eq!(m.clear_skipped(), Some(v(0, 2, 0)));
