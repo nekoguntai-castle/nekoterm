@@ -157,6 +157,39 @@ const MAX_BANNER_BYTES: usize = 8 * 1024;
 const MAX_BANNERS: usize = 4;
 const MAX_BANNER_LINES: usize = 40;
 
+/// Host keys added to `known_hosts` by this process without asking the user (`accept-new` and
+/// `no` accept a key on first sight). A later connection finds such a key in the file and reads
+/// it as `Known`, but nobody ever vetted it: it must not count as proof that the server is the
+/// one a queued transfer was started against. One record is shared by the whole process
+/// ([`AutoAddedKeys::process`]); tests use their own.
+#[derive(Default)]
+pub(crate) struct AutoAddedKeys(Mutex<std::collections::HashSet<(String, u16, String)>>);
+
+impl AutoAddedKeys {
+    pub fn process() -> Arc<AutoAddedKeys> {
+        static P: std::sync::OnceLock<Arc<AutoAddedKeys>> = std::sync::OnceLock::new();
+        P.get_or_init(Default::default).clone()
+    }
+
+    fn entry(host: &str, port: u16, fingerprint: &str) -> (String, u16, String) {
+        (host.to_ascii_lowercase(), port, fingerprint.to_string())
+    }
+
+    pub fn record(&self, host: &str, port: u16, fingerprint: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(Self::entry(host, port, fingerprint));
+    }
+
+    pub fn contains(&self, host: &str, port: u16, fingerprint: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&Self::entry(host, port, fingerprint))
+    }
+}
+
 pub(crate) struct ClientHandler {
     pub prompter: Arc<dyn Prompter>,
     /// Which hop this handler serves (named in every question and banner).
@@ -180,6 +213,11 @@ pub(crate) struct ClientHandler {
     /// The fingerprint of the host key this hop's server presented (set before the key is
     /// judged; the connection only goes on when the key was accepted).
     pub seen_key: Arc<Mutex<Option<String>>>,
+    /// Set when that key was already in `known_hosts` for the host (not accepted just now).
+    pub seen_known: Arc<std::sync::atomic::AtomicBool>,
+    /// Keys this process added to `known_hosts` without asking (policy `accept-new` or `no`).
+    /// A key in this record is not proof that the server is the one the user knew.
+    pub auto_added: Arc<AutoAddedKeys>,
     /// Private connection: accepted keys stay in memory (see `session_trust`).
     pub session_trust: Option<Arc<super::SessionHostKeys>>,
 }
@@ -229,7 +267,18 @@ impl ClientHandler {
         }
         let session_only = self.session_trust.is_some();
         match checked.status {
-            HostKeyStatus::Known => Ok(true),
+            HostKeyStatus::Known => {
+                // A key this very process added without asking proves nothing about the
+                // server: it was accepted on first sight, not known before.
+                if !self
+                    .auto_added
+                    .contains(&self.key_host, self.key_port, &fingerprint)
+                {
+                    self.seen_known
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(true)
+            }
             HostKeyStatus::Revoked => Err(SshError::HostKeyRevoked { host, port }),
             HostKeyStatus::Unknown { other_types } => {
                 let rejected = || SshError::HostKeyRejected {
@@ -245,6 +294,10 @@ impl ClientHandler {
                 if self.trusted_for_session(&fingerprint, &SessionBasis::Unknown) {
                     return Ok(true);
                 }
+                let auto = matches!(
+                    self.policy,
+                    StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
+                );
                 let accept = match self.policy {
                     StrictHostKeyChecking::Yes => return Err(rejected()),
                     StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No => true,
@@ -267,6 +320,10 @@ impl ClientHandler {
                 }
                 if self.trust_for_session(&fingerprint, SessionBasis::Unknown) {
                     return Ok(true);
+                }
+                if auto {
+                    self.auto_added
+                        .record(&self.key_host, self.key_port, &fingerprint);
                 }
                 // A failure to record the key (read-only file, ...) must not
                 // block a connection the user just approved; it will be asked again next time.
@@ -543,6 +600,77 @@ impl client::Handler for ClientHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AUTO_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+
+    fn handler_for(
+        known_hosts: PathBuf,
+        policy: StrictHostKeyChecking,
+        auto_added: Arc<AutoAddedKeys>,
+    ) -> ClientHandler {
+        let (loss, _rx) = LossSignal::new();
+        ClientHandler {
+            prompter: Arc::new(super::super::prompter::DenyPrompter),
+            hop: Hop {
+                host: "h.example".into(),
+                port: 22,
+                user: "u".into(),
+                index: 0,
+                total: 1,
+            },
+            key_host: "h.example".into(),
+            key_port: 22,
+            known_hosts,
+            policy,
+            hash_known_hosts: false,
+            deadline: Deadline::new(Duration::from_secs(30)),
+            loss,
+            forwards: None,
+            x11: None,
+            agent_forward: None,
+            banner_bytes: 0,
+            banners: 0,
+            seen_key: Arc::new(Mutex::new(None)),
+            seen_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_added,
+            session_trust: None,
+        }
+    }
+
+    fn verify_once(h: &ClientHandler, key: &russh::keys::ssh_key::PublicKey) -> bool {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        assert!(rt.block_on(h.verify(key)).expect("accepted"));
+        h.seen_known.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_key_added_without_asking_does_not_count_as_known_on_the_next_connect() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("known_hosts");
+        let key = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let auto = Arc::new(AutoAddedKeys::default());
+        for policy in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+            let _ = std::fs::remove_file(&path);
+            let auto = Arc::new(AutoAddedKeys::default());
+            let first = handler_for(path.clone(), policy, auto.clone());
+            assert!(!verify_once(&first, &key), "new on first sight");
+            // The next connect finds the key in the file, but this process wrote it.
+            let again = handler_for(path.clone(), policy, auto.clone());
+            assert!(
+                !verify_once(&again, &key),
+                "{policy:?}: a key this run auto-added is not proof of the server"
+            );
+        }
+        // A key that was in the file before this run still counts.
+        let _ = std::fs::remove_file(&path);
+        known_hosts::append(&path, "h.example", 22, &key, false).expect("append");
+        let known = handler_for(path.clone(), StrictHostKeyChecking::AcceptNew, auto);
+        assert!(verify_once(&known, &key));
+    }
 
     /// rc.5 on-screen check: a host-key question answered after the connect timeout had passed
     /// ended in "Timed out". The deadline must not run out while the user is being asked, even

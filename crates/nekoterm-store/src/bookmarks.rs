@@ -512,6 +512,47 @@ impl Store {
         Ok((b, dropped))
     }
 
+    /// Update a bookmark with a value worked out from the bookmark as it is stored *inside the
+    /// write transaction*, so what `merge` saw is what is replaced: nothing can land between the
+    /// read and the write. `merge` gets the stored bookmark and a lookup that says whether a
+    /// profile exists (in the same transaction); it returns the bookmark to write, or `Err` to
+    /// write nothing (a conflict to ask about). Everything else is as
+    /// [`Store::update_bookmark_with_report`].
+    pub fn update_bookmark_merged<E>(
+        &self,
+        id: &str,
+        merge: impl FnOnce(&Bookmark, &dyn Fn(&str) -> bool) -> std::result::Result<Bookmark, E>,
+    ) -> Result<std::result::Result<(Bookmark, Vec<crate::secrets::SecretKey>), E>> {
+        crate::secrets::warm_resolver();
+        let out = self.with_tx(|tx| {
+            let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
+            // A lookup that fails counts as "exists": the choice is kept rather than lost.
+            let exists = |p: &str| !matches!(crate::profiles::get_raw(tx, p), Ok(None));
+            let mut b = match merge(&old, &exists) {
+                Ok(b) => b,
+                Err(e) => return Ok(Err(e)),
+            };
+            b.id = old.id.clone();
+            b.created_at = old.created_at;
+            b.last_used_at = old.last_used_at;
+            b.use_count = old.use_count;
+            b.updated_at = now_ms();
+            update_raw_with_stored(tx, &b, Some(&old.overrides))?;
+            let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+            let mut del =
+                tx.prepare_cached("DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2")?;
+            for k in &dropped {
+                del.execute(params![k.owner, k.slot])?;
+                crate::binding::forget_binding(tx, k)?;
+            }
+            Ok(Ok((b, dropped)))
+        })?;
+        if out.is_ok() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok(out)
+    }
+
     /// Delete a bookmark. The report lists secrets to purge from a keychain and
     /// bookmarks left with a dangling jump reference.
     pub fn delete_bookmark(&self, id: &str) -> Result<DeleteBookmarksReport> {
@@ -1486,6 +1527,65 @@ mod tests {
 
     fn ssh(title: &str, host: &str, user: &str) -> Bookmark {
         Bookmark::ssh(title, host, user)
+    }
+
+    #[test]
+    fn update_bookmark_merged_sees_the_stored_bookmark_and_a_refusal_writes_nothing() {
+        let s = st();
+        let b = s
+            .create_bookmark(ssh("web", "web.example.com", "deploy"))
+            .unwrap();
+        let g = s.create_group("prod", None).unwrap();
+        let mut moved = b.clone();
+        moved.group_id = Some(g.id.clone());
+        s.update_bookmark(&moved).unwrap();
+        // The merge closure is handed the bookmark as stored now (moved), and builds from it.
+        let out = s
+            .update_bookmark_merged::<String>(&b.id, |old, _exists| {
+                assert_eq!(old.group_id.as_deref(), Some(g.id.as_str()));
+                let mut n = old.clone();
+                n.title = "renamed".into();
+                Ok(n)
+            })
+            .unwrap();
+        let (saved, _) = out.unwrap();
+        assert_eq!(saved.title, "renamed");
+        let got = s.get_bookmark(&b.id).unwrap();
+        assert_eq!(
+            (got.title.as_str(), got.group_id.as_deref()),
+            ("renamed", Some(g.id.as_str()))
+        );
+        // A refusal from the closure writes nothing and comes back as it was.
+        let before = s.get_bookmark(&b.id).unwrap();
+        let out = s
+            .update_bookmark_merged(&b.id, |_old, _| Err::<Bookmark, _>("conflict".to_string()))
+            .unwrap();
+        assert_eq!(out.unwrap_err(), "conflict");
+        assert_eq!(s.get_bookmark(&b.id).unwrap(), before);
+        // A bookmark that is gone is the store's own error.
+        assert!(matches!(
+            s.update_bookmark_merged::<String>("nope", |o, _| Ok(o.clone())),
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn update_bookmark_merged_tells_whether_a_profile_exists_in_the_same_transaction() {
+        let s = st();
+        let b = s
+            .create_bookmark(ssh("web", "web.example.com", "deploy"))
+            .unwrap();
+        let p = s
+            .create_profile("work", crate::profiles::Values::default())
+            .unwrap();
+        let out = s
+            .update_bookmark_merged::<String>(&b.id, |old, exists| {
+                assert!(exists(&p.id));
+                assert!(!exists("missing"));
+                Ok(old.clone())
+            })
+            .unwrap();
+        assert!(out.is_ok());
     }
 
     #[test]
