@@ -530,8 +530,31 @@ impl KeyboardGate {
     }
 }
 
+/// The keyboard owner a window's own views consult. A view window (a view in its own OS window) is
+/// never synced, so it has no gate: it follows the terminal window it is drawn for.
 fn gate_owner(window: &Window, cx: &App) -> Option<Layer> {
-    WindowGates::read(window, cx, |g| g.and_then(|g| g.owner))
+    let own = WindowGates::read(window, cx, |g| g.and_then(|g| g.owner));
+    if own.is_some() || !crate::view_window::is_view_window(window.window_handle().window_id(), cx)
+    {
+        return own;
+    }
+    let root = crate::window_hub::active_root(cx)
+        .and_then(|(id, _, _)| WindowGates::read_id(id, cx, |g| g.and_then(|g| g.owner)));
+    view_window_owner(root)
+}
+
+/// The owner a view window has, given the owner of the terminal window it is drawn for: an overlay
+/// there (a dialog, a menu, the palette, the toolbar editor) holds the view's keys back too, with
+/// no wait for the view window to be drawn again; anything else leaves the view the keyboard
+/// (it is the content layer the user is in). No terminal window yet: nothing is held back.
+pub fn view_window_owner(root: Option<Layer>) -> Option<Layer> {
+    match root {
+        Some(o @ (Layer::Modal(_) | Layer::Menu | Layer::Palette | Layer::ToolbarEditor)) => {
+            Some(o)
+        }
+        Some(_) => Some(Layer::Sidebar),
+        None => None,
+    }
 }
 
 /// The pure rule behind [`terminal_accepts_input`].
@@ -1427,6 +1450,35 @@ mod tests {
             Layer::Sidebar,
             "closing the dialog gives it back"
         );
+    }
+
+    #[test]
+    fn a_view_window_is_held_back_by_an_overlay_in_its_terminal_window() {
+        // The Files keys of a view in its own window: a dialog (or menu, palette, toolbar editor)
+        // in the terminal window holds them back at once; any content owner leaves them alone.
+        for o in [
+            Layer::Modal(3),
+            Layer::Menu,
+            Layer::Palette,
+            Layer::ToolbarEditor,
+        ] {
+            assert_eq!(view_window_owner(Some(o)), Some(o));
+            assert!(!matches!(
+                view_window_owner(Some(o)),
+                Some(Layer::Terminal | Layer::Sidebar)
+            ));
+        }
+        for o in [
+            Layer::Terminal,
+            Layer::Sidebar,
+            Layer::QuickConnect,
+            Layer::SshPrompt,
+            Layer::PaneQuestion,
+            Layer::AiPanel,
+        ] {
+            assert_eq!(view_window_owner(Some(o)), Some(Layer::Sidebar), "{o:?}");
+        }
+        assert_eq!(view_window_owner(None), None);
     }
 
     #[test]

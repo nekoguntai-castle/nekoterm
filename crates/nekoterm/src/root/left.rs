@@ -2914,6 +2914,10 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
+        // A view that left the sides takes the keyboard home with it: stored now, not at this
+        // window's next sync (a window in the background may not have one before the view comes
+        // back, and the stale home would own the keyboard again).
+        self.key_home = self.shown_key_home();
         if now == before {
             return;
         }
