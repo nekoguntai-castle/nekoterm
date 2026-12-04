@@ -177,14 +177,20 @@ impl Root {
 
     /// The plan of `side` as it is now: from the size it last painted at and the current state,
     /// so a query made right after a change (before the next draw) never sees a stale layout.
-    /// None before the side was first drawn, or when it shows nothing.
-    fn side_plan(&self, side: Side) -> Option<left_panel::DockPlan> {
+    /// None before the side was first drawn, or when it shows nothing. Made as the next draw
+    /// makes it: from the side's whole height (the stored input's lost that draw's tab rows),
+    /// through `plan_with_tabs`.
+    pub(super) fn side_plan(&self, side: Side) -> Option<left_panel::DockPlan> {
         let state = self.panel.side_state(side)?;
         let (mut inp, _) = self.plan_cell(side).get()?;
+        if let Some((_, _, w, h)) = self.stack_cell(side).get() {
+            inp.width = w;
+            inp.height = h;
+        }
         inp.state = state;
         inp.prefer_bookmarks = self.prefer_bookmarks;
         inp.active = self.files_active;
-        Some(left_panel::plan(&inp))
+        Some(left_panel::plan_with_tabs(&inp).1)
     }
 
     /// Is `v` on screen (on a side, the sides open)? Not whether it is folded to a bar.
@@ -205,7 +211,8 @@ impl Root {
     /// Is `v`, a view that is not a browser, drawn on its side (not folded to a bar beside a
     /// files area in a side too short for both)?
     fn other_half_shown(&self, v: View) -> bool {
-        if !self.sidebar_visible {
+        // Drawn: a tab that is not active is on its side but not on screen.
+        if !self.sidebar_visible || !self.panel.sides.shows(v) {
             return false;
         }
         let Some(side) = self.panel.sides.side_of(v) else {
@@ -1601,11 +1608,13 @@ impl Root {
     // ------------------------------------------------------------ the Files view's toolbar
 
     /// The browser a key for the files acts on: the only one present (on a side or in its own
-    /// window), else the one used last.
+    /// window), else the one used last. A browser that is a tab not active does not count: with
+    /// Server and This computer tabs of one place, the key acts on the one drawn.
     fn acting_side(&self) -> Which {
+        let drawn_or_floated = |v: View| self.panel.sides.shows(v) || self.panel.floats.holds(v);
         left_panel::acting_browser(
-            self.view_present(View::LocalFiles),
-            self.view_present(View::Files),
+            drawn_or_floated(View::LocalFiles),
+            drawn_or_floated(View::Files),
             self.files_active,
         )
     }
@@ -2867,7 +2876,7 @@ impl Root {
         let arrange = left_panel::drop_arrangement(before, v, z);
         self.apply_rail(next, window, cx);
         // Server and This computer alongside each other (a drop on the edge next to the other)
-        // or stacked (on its upper or lower half), as the drop said.
+        // or stacked (on its upper or lower quarter), as the drop said.
         // Only when the two are on one side as the drop decided (the sides applied may differ:
         // a view another window just put in its own window leaves them).
         let pair_side = self.panel.sides.browsers_side();
@@ -3096,6 +3105,8 @@ impl Root {
             _ if self.panel.floats.holds(v) => " - in its own window (click: bring it up)",
             (true, Some(Side::Right)) => " - shown on the right",
             (true, _) => " - shown",
+            // A tab that is not the active one of its place (or on collapsed sides).
+            (false, Some(_)) if self.sidebar_visible => " - a tab behind another (click: show it)",
             (false, _) => "",
         };
         let running_note = crate::transfers_view::badge_tip(running)
@@ -3113,7 +3124,7 @@ impl Root {
             ""
         };
         format!(
-            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it with a shown view, or drop it anywhere else for its own window. Right-click: more.{pair_note}{note}"
+            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more.{pair_note}{note}"
         )
     }
 
@@ -3218,8 +3229,8 @@ impl Root {
 
     /// The drop zone under `p` (this window's coordinates) for a rail icon let go there, as the
     /// zones drawn while it is dragged give it: None over this window's own toolbar (nothing
-    /// happens, as for a drop on it); the edge strips, the halves of the docked views; anywhere
-    /// else its own window.
+    /// happens, as for a drop on it); the edge strips, the quarters and middles of the docked
+    /// views; anywhere else its own window.
     pub(crate) fn zone_at(&self, p: (f32, f32), window: &Window) -> Option<Zone> {
         use crate::rail_place::Edge;
         let (x, y) = p;
@@ -3257,14 +3268,34 @@ impl Root {
         let Some(side) = side else {
             return Some(Zone::OwnWindow);
         };
-        let share = self.zone_share[usize::from(side == Side::Right)].get();
-        let zones = left_panel::side_zones(self.panel.sides.get(side), share);
+        let mut bands = self.zone_bands[usize::from(side == Side::Right)]
+            .borrow()
+            .clone();
+        let shown = self.panel.sides.get(side);
+        let stale = bands.iter().any(|(z, _)| match z {
+            Some(Zone::Above(v) | Zone::Middle(v) | Zone::Below(v)) => {
+                !shown.is_some_and(|m| m.shows(*v))
+            }
+            _ => false,
+        });
+        if bands.is_empty() || stale {
+            // Not drawn yet (or drawn before the side changed): the zones of an even split.
+            bands = left_panel::side_zones(self.panel.sides.get(side), 0.5)
+                .into_iter()
+                .map(|(z, s)| (Some(z), s))
+                .collect();
+        }
         let frac = if ry1 - ry0 > 1.0 {
             (y - ry0) / (ry1 - ry0)
         } else {
             0.5
         };
-        Some(left_panel::zone_at_share(&zones, frac).unwrap_or(Zone::OwnWindow))
+        match left_panel::band_at_share(&bands, frac) {
+            Some(Some(z)) => Some(z),
+            // Over a tab row: nothing happens (as for a drop on the row itself).
+            Some(None) => None,
+            None => Some(Zone::OwnWindow),
+        }
     }
 
     /// The menu of the toolbar itself (its grip and its empty part): Attach left, right, top or
@@ -3671,8 +3702,8 @@ impl Root {
     }
 
     /// The whole content of one side: the views docked there, laid out by [`left_panel::plan`]
-    /// when a browser is among them. While a rail icon is dragged, the halves of its views are
-    /// drop zones over it.
+    /// when a browser is among them. While a rail icon is dragged, the quarters and middles of its
+    /// views are drop zones over it; a place holding two or more views has a tab row at its top.
     pub(super) fn side_column(
         &mut self,
         side: Side,
@@ -3680,6 +3711,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(state) = self.panel.side_state(side) else {
+            self.zone_bands[usize::from(side == Side::Right)]
+                .borrow_mut()
+                .clear();
             return div().into_any_element();
         };
         let mode = state.mode;
@@ -3730,6 +3764,7 @@ impl Root {
                     - ins.bottom
             }),
         };
+        let full_h = h;
         // What the remote side draws besides its usual parts (the row of open browsers, the
         // transfer strip, a banner of its connection): its height less its list's and the usual
         // parts', from the last draw.
@@ -3744,17 +3779,66 @@ impl Root {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
             self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
         }
-        let input = left_panel::DockInput {
+        // The tab rows (a place that holds two or more views draws one) come off the height the
+        // plan lays out, except the row of a place the plan folds or hides
+        // (`left_panel::plan_with_tabs`): `h` from here on is what is left for the views
+        // themselves, `full_h` the side's whole height.
+        let (input, plan, kept) = left_panel::plan_with_tabs(&left_panel::DockInput {
             width: w,
-            height: h,
+            height: full_h,
             state,
             bookmarks_content: content,
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
             remote_extra: self.remote_extra,
-        };
-        let plan = left_panel::plan(&input);
+        });
+        let h = input.height;
         plan_cell.set(Some((input, plan)));
+        let tab_h = left_panel::metrics::TAB_ROW;
+        let row_of = |v: View| if kept.contains(&v) { tab_h } else { 0.0 };
+        // Two browsers in one files area: each place's row is drawn with its browser's half
+        // (`files_view`), not across the top of the area.
+        let shared_files = matches!(mode.browsers(), Some(left_panel::Browsers::Both { .. }));
+        let rows_in = |slot: Slot| -> Vec<(View, Vec<View>)> {
+            mode.tab_rows(slot)
+                .into_iter()
+                .filter(|(a, _)| kept.contains(a))
+                .collect()
+        };
+        // The rows drawn in each slot, wherever in it (`first_tabs`: in the first one; a divider
+        // below it is that much lower than the plan says).
+        let slot_rows_h = |i: usize| {
+            slots
+                .get(i)
+                .map_or(0.0, |s| rows_in(*s).len() as f32 * tab_h)
+        };
+        let (first_tabs, tabs_total) = (slot_rows_h(0), full_h - h);
+        let mut top_rows = slots
+            .iter()
+            .map(|s| {
+                if shared_files && *s == Slot::Files {
+                    Vec::new()
+                } else {
+                    rows_in(*s)
+                        .iter()
+                        .map(|(a, t)| self.tab_row(*a, t, cx))
+                        .collect::<Vec<_>>()
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        let (rows_a, rows_b) = (
+            top_rows.next().unwrap_or_default(),
+            top_rows.next().unwrap_or_default(),
+        );
+        let browser_rows: Vec<(View, gpui::AnyElement)> = if shared_files {
+            rows_in(Slot::Files)
+                .iter()
+                .map(|(a, t)| (*a, self.tab_row(*a, t, cx)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // The Transfers view lives only while it is drawn (not folded to a bar).
         if mode.shows_transfers() {
             self.transfers_folded = mode.shows_files()
@@ -3763,31 +3847,64 @@ impl Root {
         }
         self.sync_transfers_panel(cx);
 
-        // While a rail icon is dragged: the halves of this side's views take a drop. The first
-        // view's share of the height is the one drawn.
+        // While a rail icon is dragged: the quarters and middles of this side's views take a
+        // drop; the tab rows do not (a tab let go on its own row is a click that moved a few
+        // pixels: nothing happens). Each place's stretch of the height is the one drawn.
         let dragging = self.rail_drag.is_some() && cx.has_active_drag();
-        let first_h = match (mode.second(), slots.len()) {
-            (None, _) => h,
-            (Some(_), 2) if !mode.shows_files() => left_panel::pair_sizes(h, state.split).0,
-            (Some(_), 2) if files_first => plan.files.size(),
-            (Some(_), 2) => plan.bookmarks.size(),
-            // Two views drawn as one: Server and This computer (stacked: the toolbar and the
-            // first list), or Bookmarks with Recent.
-            _ if mode.shows_files() && !plan.side_by_side => {
-                left_panel::metrics::TOOLBAR
-                    + if plan.local_first {
-                        plan.local.size()
-                    } else {
-                        plan.remote.size()
-                    }
-            }
-            _ => h / 2.0,
+        let note = if plan.side_by_side_refused {
+            left_panel::metrics::NOTE_BAR
+        } else {
+            0.0
         };
-        let share = if h > 1.0 { first_h / h } else { 0.5 };
+        let head = left_panel::metrics::TOOLBAR + note;
+        let layout = if slots.len() == 2 {
+            if !mode.shows_files() {
+                left_panel::SpanLayout::Slots {
+                    fixed: left_panel::pair_sizes(h, state.split).0,
+                    fixed_first: true,
+                    divider: true,
+                }
+            } else {
+                // The Files view takes the rest (the other view its planned size, or the bar);
+                // with the Files view hidden, the other view takes it all.
+                let files_hidden = plan.files == Part::Hidden;
+                left_panel::SpanLayout::Slots {
+                    fixed: if files_hidden {
+                        0.0
+                    } else {
+                        plan.bookmarks.size()
+                    },
+                    fixed_first: files_first == files_hidden,
+                    divider: plan.bookmarks.is_shown() && plan.files.is_shown(),
+                }
+            }
+        } else if shared_files && !plan.side_by_side {
+            let (first, second) = if plan.local_first {
+                (plan.local, plan.remote)
+            } else {
+                (plan.remote, plan.local)
+            };
+            left_panel::SpanLayout::FilesStacked {
+                head,
+                first,
+                second,
+            }
+        } else if shared_files {
+            left_panel::SpanLayout::SideBySide { head }
+        } else {
+            left_panel::SpanLayout::OneList
+        };
+        let spans = left_panel::place_spans(
+            mode.first(),
+            mode.second().map(|b| (b, row_of(b))),
+            row_of(mode.first()),
+            full_h,
+            layout,
+        );
+        let bands = left_panel::side_bands(&spans);
         // Kept for an icon let go here from the floating toolbar (`zone_at`).
-        self.zone_share[usize::from(side == Side::Right)].set(share);
-        let zones =
-            dragging.then(|| self.zone_overlay(left_panel::side_zones(Some(mode), share), cx));
+        self.zone_bands[usize::from(side == Side::Right)].replace(bands.clone());
+        let zones = dragging.then(|| self.zone_overlay(bands, cx));
 
         let mut body = div()
             .relative()
@@ -3809,6 +3926,7 @@ impl Root {
             if let [a, b] = two[..] {
                 let (ha, _) = left_panel::pair_sizes(h, state.split);
                 body = body
+                    .children(rows_a)
                     .child(self.other_half(a).h(px(ha)).flex_none())
                     .child(self.divider(
                         stack_id,
@@ -3820,7 +3938,9 @@ impl Root {
                             else {
                                 return;
                             };
-                            let f = left_panel::pair_split_at(y, top, height);
+                            // Measured without the tab rows (the plan's height).
+                            let f =
+                                left_panel::pair_split_at(y - first_tabs, top, height - tabs_total);
                             d1.update(cx, |r, cx| {
                                 *r.panel.split_mut(side) = f;
                                 cx.notify();
@@ -3838,9 +3958,12 @@ impl Root {
                             })
                         },
                     ))
+                    .children(rows_b)
                     .child(self.other_half(b).flex_1().min_h(px(0.0)));
             } else if let Some(a) = two.first() {
-                body = body.child(self.other_half(*a).flex_1().min_h(px(0.0)));
+                body = body
+                    .children(rows_a)
+                    .child(self.other_half(*a).flex_1().min_h(px(0.0)));
             }
             return body.children(zones).into_any_element();
         }
@@ -3887,6 +4010,8 @@ impl Root {
                     let (Some((_, top, _, _)), Some((input, _))) = (stack.get(), last.get()) else {
                         return;
                     };
+                    // Measured without the tab rows: `input.height` is the plan's.
+                    let y = y - first_tabs;
                     let y = if files_first {
                         left_panel::mirrored_pointer(y, top, input.height)
                     } else {
@@ -3925,7 +4050,7 @@ impl Root {
                 r.prefer_bookmarks = false
             })),
             Part::Shown(_) => {
-                let files = self.files_view(side, &plan, shown_remote.as_ref(), cx);
+                let files = self.files_view(side, &plan, shown_remote.as_ref(), browser_rows, cx);
                 Some(
                     div()
                         .debug_selector(|| "left-files".to_string())
@@ -3937,23 +4062,35 @@ impl Root {
                 )
             }
         };
+        // Each slot's tab rows at its top (`rows_a` above the first slot, `rows_b` the second).
         if files_first {
             body = body
+                .children(rows_a)
                 .children(files_child)
                 .children(divider_child)
+                .children(rows_b)
                 .children(other_child);
         } else {
             body = body
+                .children(rows_a)
                 .children(other_child)
                 .children(divider_child)
+                .children(rows_b)
                 .children(files_child);
         }
         body.children(zones).into_any_element()
     }
 
     /// The drop zones over a side while a rail icon is dragged: one band per zone, top to
-    /// bottom, each its share of the height high (`left_panel::side_zones`).
-    fn zone_overlay(&self, zones: Vec<(Zone, f32)>, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// bottom, each its share of the height high. `bands` are heights in pixels
+    /// (`left_panel::side_bands`); a gap (a tab row) is an empty stretch that takes no drop, so
+    /// the row under it does (and cancels).
+    fn zone_overlay(
+        &self,
+        bands: Vec<(Option<Zone>, f32)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let total: f32 = bands.iter().map(|b| b.1).sum::<f32>().max(1.0);
         let mut col = div()
             .absolute()
             .top_0()
@@ -3961,9 +4098,20 @@ impl Root {
             .size_full()
             .flex()
             .flex_col();
-        for (z, share) in zones {
+        let dragged = self.rail_drag;
+        for (z, len) in bands {
+            let share = len / total;
+            let Some(z) = z else {
+                col = col.child(div().flex_none().w_full().h(gpui::relative(share)));
+                continue;
+            };
             let label = match z {
                 Zone::Above(v) => format!("Stack above {}", v.label()),
+                // The same family joins as a tab, another takes its place (`left_panel::place`).
+                Zone::Middle(v) if dragged.is_none_or(|d| left_panel::middle_joins(d, v)) => {
+                    format!("Tab with {}", v.label())
+                }
+                Zone::Middle(v) => format!("Replace {}", v.label()),
                 Zone::Below(v) => format!("Stack below {}", v.label()),
                 Zone::Edge(_) | Zone::OwnWindow => continue,
             };
@@ -4002,6 +4150,131 @@ impl Root {
                     this.rail_drop(d.0, z, window, cx)
                 }),
             )
+    }
+
+    /// The row of tabs at the top of a place that holds two or more views (`tabs`, in rail
+    /// order; `active` the one drawn): one tab per view with its name, the drawn one marked. A
+    /// click shows that view (`left_panel::select_tab`); a drag moves it exactly as a drag of its
+    /// rail icon does (the same `RailDrag`, so every drop zone and the own-window drop take it);
+    /// the x on a tab hides that view (`left_panel::close_tab`; its icon brings it back).
+    fn tab_row(&self, active: View, tabs: &[View], cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let hover = p.hover;
+        let me = cx.entity();
+        let mut row = div()
+            .debug_selector(move || format!("tab-row-{}", active.key()))
+            .h(px(left_panel::metrics::TAB_ROW))
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .overflow_hidden()
+            // A tab (or an icon) let go on a tab row: nothing happens, as on the rail. A click
+            // on a tab that moved a few pixels is a drag that ends here; the drop zones leave the
+            // rows out (`left_panel::side_bands`), so it never splits the place.
+            .on_drop(cx.listener(|this, _d: &RailDrag, _, cx| {
+                this.rail_drag = None;
+                cx.notify();
+            }));
+        for &v in tabs {
+            let on = v == active;
+            let close = div()
+                .id(("panel-tab-close", v.index()))
+                .debug_selector(move || format!("panel-tab-close-{}", v.key()))
+                .flex_none()
+                .px(px(3.0))
+                .rounded(px(3.0))
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    format!("Hide {} (its icon brings it back)", v.label()),
+                    p,
+                ))
+                .child("\u{00d7}")
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.tab_close(v, window, cx);
+                }));
+            let mut tab = div()
+                .id(("panel-tab", v.index()))
+                .debug_selector(move || format!("panel-tab-{}", v.key()))
+                .relative()
+                .h_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .pl(px(8.0))
+                .pr(px(4.0))
+                .border_r_1()
+                .border_color(hsla(p.border))
+                .text_size(px(12.0))
+                .text_color(hsla(if on { p.text } else { p.text_dim }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    format!(
+                        "{}. Click: show it. Drag: move it as its icon does (another place, a side's edge, or its own window).",
+                        v.label()
+                    ),
+                    p,
+                ))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if !ev.standard_click() {
+                        return;
+                    }
+                    this.tab_pick(v, window, cx);
+                }))
+                .on_drag(RailDrag(v), {
+                    let me = me.clone();
+                    move |d: &RailDrag, _at, _w, cx| {
+                        me.update(cx, |r, cx| {
+                            r.rail_drag = Some(d.0);
+                            cx.notify();
+                        });
+                        crate::ui::toolbar::make_drag_ghost(d.0.label().to_string(), p, cx)
+                    }
+                })
+                .child(div().min_w(px(0.0)).truncate().child(v.label()))
+                .child(close);
+            if on {
+                // The drawn one: the selected background and an accent line along its foot.
+                tab = tab.bg(hsla(p.selected)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(2.0))
+                        .bg(hsla(p.accent)),
+                );
+            }
+            row = row.child(tab);
+        }
+        row.into_any_element()
+    }
+
+    /// A click on the tab of `v`: it becomes the drawn view of its place.
+    fn tab_pick(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.rail_state();
+        let next = left_panel::select_tab(s, v);
+        if next != s {
+            self.apply_rail(next, window, cx);
+        }
+    }
+
+    /// The x on the tab of `v`: the view leaves its place, hidden.
+    fn tab_close(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.rail_state();
+        let next = left_panel::close_tab(s, v);
+        if next != s {
+            self.apply_rail(next, window, cx);
+        }
     }
 
     /// The strips at the window's left and right edges while a rail icon is dragged: a drop
@@ -4073,10 +4346,24 @@ impl Root {
         side: Side,
         plan: &left_panel::DockPlan,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        browser_rows: Vec<(View, gpui::AnyElement)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
         let both = self.both_browsers();
+        // The tab rows of the browsers' places when both share this area (keyed by the drawn
+        // browser): each is drawn at the top of its browser's half, so it is clear which place
+        // it belongs to, also side by side. A folded browser's row is not among them.
+        let mut browser_rows = browser_rows;
+        let mut row_for = |w: Which| -> Option<gpui::AnyElement> {
+            let v = match w {
+                Which::Local => View::LocalFiles,
+                Which::Remote => View::Files,
+            };
+            let i = browser_rows.iter().position(|(a, _)| *a == v)?;
+            Some(browser_rows.remove(i).1)
+        };
+        let tab_h = left_panel::metrics::TAB_ROW;
         let me = cx.entity();
         // Side by side chosen but the panel is too narrow: one line says why they are stacked
         // (its height is in the plan, `metrics::NOTE_BAR`).
@@ -4177,12 +4464,36 @@ impl Root {
         } else {
             (Which::Remote, plan.remote, Which::Local, plan.local)
         };
+        // Each half: its place's tab row (if any) above the browser.
+        let with_row = |row: Option<gpui::AnyElement>, el: gpui::AnyElement| {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(row)
+                .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(el))
+        };
+        // The rows in the stacked halves (the plan's sizes leave them out; the inner divider
+        // is measured without them).
+        let (first_row, second_row) = (
+            row_for(first).filter(|_| first_part.is_shown()),
+            row_for(second).filter(|_| second_part.is_shown()),
+        );
+        let (first_row_h, rows_h) = {
+            let a = if first_row.is_some() { tab_h } else { 0.0 };
+            let b = if second_row.is_some() { tab_h } else { 0.0 };
+            if plan.side_by_side {
+                (0.0, 0.0)
+            } else {
+                (a, a + b)
+            }
+        };
         if let Part::Shown(a) = first_part {
             let el = self.side_el(first, cx);
-            let half = div().overflow_hidden().child(el);
+            let half = div().overflow_hidden().child(with_row(first_row, el));
             area = area.child(match (both_shown, plan.side_by_side) {
                 (true, true) => half.w(px(a)).h_full().flex_none(),
-                (true, false) => half.h(px(a)).w_full().flex_none(),
+                (true, false) => half.h(px(a + first_row_h)).w_full().flex_none(),
                 _ => half.flex_1().min_h(px(0.0)).min_w(px(0.0)),
             });
         }
@@ -4205,7 +4516,7 @@ impl Root {
                     let f = if sbs {
                         left_panel::split_from_pointer(pos, x, w - g)
                     } else {
-                        left_panel::split_from_pointer(pos, y, h - g)
+                        left_panel::split_from_pointer(pos - first_row_h, y, h - g - rows_h)
                     };
                     d1.update(cx, |r, cx| {
                         // Each arrangement keeps its own fraction (`PanelState::sbs_split`).
@@ -4223,7 +4534,7 @@ impl Root {
                         let len = r
                             .files_stack
                             .get()
-                            .map_or(400.0, |m| if sbs { m.2 } else { m.3 })
+                            .map_or(400.0, |m| if sbs { m.2 } else { m.3 - rows_h })
                             .max(1.0);
                         let split = if sbs {
                             &mut r.panel.sbs_split
@@ -4245,7 +4556,7 @@ impl Root {
                     .min_h(px(0.0))
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(el),
+                    .child(with_row(second_row, el)),
             );
         }
         div()

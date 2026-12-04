@@ -1059,9 +1059,10 @@ pub struct Root {
     /// The toolbar's grip is being dragged from this window's toolbar (or from the floating one,
     /// which this root draws).
     rail_grip: bool,
-    /// Each side's first view's share of its height as last drawn (left, right): where a rail icon
-    /// let go over it from the floating toolbar lands (`zone_at`).
-    zone_share: [Cell<f32>; 2],
+    /// Each side's drop bands as last drawn (left, right; heights in pixels, gaps for tab rows,
+    /// `left_panel::side_bands`): where a rail icon let go over it from the floating toolbar lands
+    /// (`zone_at`).
+    zone_bands: [std::cell::RefCell<Vec<(Option<crate::left_panel::Zone>, f32)>>; 2],
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1685,7 +1686,7 @@ impl Root {
             rail_drag: None,
             rail: Default::default(),
             rail_grip: false,
-            zone_share: [Cell::new(0.5), Cell::new(0.5)],
+            zone_bands: Default::default(),
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -14183,6 +14184,12 @@ impl Render for Root {
                     self.rail_grip = false;
                 }
                 let (left_w, right_w) = self.drawn_side_widths(window);
+                // A side not drawn keeps no drop bands (they would name views as last drawn).
+                for (i, w) in [left_w, right_w].into_iter().enumerate() {
+                    if w <= 0.0 {
+                        self.zone_bands[i].borrow_mut().clear();
+                    }
+                }
                 if left_w > 0.0 {
                     let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
                     row = row
@@ -17817,9 +17824,12 @@ mod gpui_tests {
     }
 
     /// The owner's report: on the right side, an icon dragged onto the lower half of the view
-    /// there replaced it instead of stacking below it. Dragged with the mouse, as on screen.
+    /// there replaced it instead of stacking below it. Dragged with the mouse, as on screen. With
+    /// tabs the lower quarter of a view stacks below it (the middle half makes a tab or replaces).
     #[gpui::test]
-    fn an_icon_dropped_on_the_lower_half_of_a_right_view_stacks_below_it(cx: &mut TestAppContext) {
+    fn an_icon_dropped_on_the_lower_quarter_of_a_right_view_stacks_below_it(
+        cx: &mut TestAppContext,
+    ) {
         use crate::left_panel::{PanelMode, Sides, View};
         let (root, cx) = open_test_root(cx);
         let refresh = |cx: &mut VisualTestContext| {
@@ -17873,9 +17883,10 @@ mod gpui_tests {
             });
             let (_, rw) = cx.update(|window, app| root.read(app).drawn_side_widths(window));
             assert!(rw > 150.0, "right side drawn ({rw})");
-            // The middle of the right side's lower half, clear of the 56 px edge strip.
+            // The middle of the right view's lower quarter (stack below; the middle half makes a
+            // tab or replaces), clear of the 56 px edge strip.
             let x = vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0;
-            let y = top + h * 0.75;
+            let y = top + h * 0.875;
             let icon: &'static str = Box::leak(format!("rail-{}", dragged.key()).into_boxed_str());
             drag(icon, point(px(x), px(y)), cx);
             let browsers = alone == View::LocalFiles || alone == View::Files;
@@ -17949,6 +17960,109 @@ mod gpui_tests {
         }
     }
 
+    /// Panel tabs (the owner's design): an icon let go on the middle of a docked view of its
+    /// family joins it as a tab; the tab row shows both, a click on a tab draws it, its x hides
+    /// it. Dragged with the mouse, as on screen. (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn an_icon_dropped_on_the_middle_of_a_view_of_its_family_joins_it_as_a_tab(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::left_panel::{Browsers, PanelMode, Side, Sides, Slot, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: None,
+                        right: Some(PanelMode::alone(View::Files)),
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        let (vw, top, h) = cx.update(|window, app| {
+            let r = root.read(app);
+            let b = r.body_rect(window);
+            (f32::from(window.viewport_size().width), b.y, b.h)
+        });
+        let (_, rw) = cx.update(|window, app| root.read(app).drawn_side_widths(window));
+        assert!(rw > 150.0, "right side drawn ({rw})");
+        // The middle of the right view, clear of the edge strip.
+        let to = point(
+            px(vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0),
+            px(top + h * 0.5),
+        );
+        let from = cx
+            .debug_bounds("rail-local_files")
+            .expect("icon drawn")
+            .center();
+        cx.simulate_mouse_down(from, MouseButton::Left, none());
+        cx.simulate_mouse_move(
+            point(from.x + px(20.0), from.y),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_move(
+            point((from.x + to.x) / 2.0, to.y),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+        refresh(cx);
+        cx.simulate_mouse_up(to, MouseButton::Left, none());
+        refresh(cx);
+        let tabs = PanelMode::alone(View::Files).with_tab(View::Files, View::LocalFiles);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.right, Some(tabs), "a tab with Server");
+        });
+        assert!(cx.debug_bounds("tab-row-local_files").is_some(), "tab row");
+        assert!(
+            cx.debug_bounds("files-local-side").is_some(),
+            "This computer drawn"
+        );
+        // Debug bounds outlive the frame that drew them: what is not drawn is read from state.
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.right.expect("right side");
+            assert_eq!(m.browsers(), Some(Browsers::Local), "one browser at a time");
+            let plan = r.side_plan(Side::Right).expect("right side planned");
+            assert!(!plan.remote.is_shown(), "Server not drawn");
+        });
+        // A click on the Server tab draws it.
+        let tab = cx.debug_bounds("panel-tab-files").expect("Server tab");
+        cx.simulate_click(tab.center(), none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.right, Some(tabs.activate(View::Files)));
+        });
+        // The x on This computer's tab hides it: Server alone, no tab row.
+        let x = cx
+            .debug_bounds("panel-tab-close-local_files")
+            .expect("x on This computer");
+        cx.simulate_click(x.center(), none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.right, Some(PanelMode::alone(View::Files)));
+            assert!(!r.panel.sides.holds(View::LocalFiles));
+        });
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.right.expect("right side");
+            assert!(
+                m.tab_rows(Slot::Files).is_empty(),
+                "no tab row for one view"
+            );
+        });
+    }
+
     fn left_panel_strip() -> f32 {
         crate::left_panel::EDGE_STRIP
     }
@@ -17988,11 +18102,15 @@ mod gpui_tests {
             );
             assert_eq!(r.zone_at((10.0, 300.0), window), None);
             assert_eq!(r.zone_at((700.0, 300.0), window), Some(Zone::OwnWindow));
-            // Over the docked list (when the left side is drawn at this size): one of its halves.
+            // Over the docked list (when the left side is drawn at this size): one of its zones.
             if r.drawn_side_widths(window).0 > 200.0 {
                 assert!(matches!(
                     r.zone_at((200.0, 300.0), window),
-                    Some(Zone::Above(View::Bookmarks) | Zone::Below(View::Bookmarks))
+                    Some(
+                        Zone::Above(View::Bookmarks)
+                            | Zone::Middle(View::Bookmarks)
+                            | Zone::Below(View::Bookmarks)
+                    )
                 ));
             }
         });

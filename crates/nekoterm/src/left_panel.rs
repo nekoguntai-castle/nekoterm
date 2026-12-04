@@ -8,9 +8,10 @@
 //! one toolbar: the layout drag and drop between them needs.
 //!
 //! Each view can be docked on the left or the right side of the window ([`Side`], [`Sides`]):
-//! each side shows nothing, one view or two stacked, and a view is on one side at most. The rail
+//! each side shows nothing, one place or two stacked, and a view is on one side at most. A place
+//! holds one view, or several of one [`Family`] as tabs with one drawn ([`PanelMode`]). The rail
 //! stays at the left edge; a click shows or hides a view where it was last, a drag of its icon
-//! places it ([`place`], [`Zone`]). [`PanelState`] is the layout of one side, what [`plan`] is
+//! (or of its tab) places it ([`place`], [`Zone`]). [`PanelState`] is the layout of one side, what [`plan`] is
 //! made from; [`Docking`] is what both sides remember.
 //!
 //! Everything here is decided from facts the root gathers; nothing is remembered between calls
@@ -144,6 +145,9 @@ pub mod metrics {
     pub const GRIP: f32 = 6.0;
     /// The one-line bar that stands for a half that does not fit.
     pub const BAR: f32 = 24.0;
+    /// The row of tabs above a place that holds two or more views (taken from the side's height
+    /// before [`super::plan`] lays the rest out).
+    pub const TAB_ROW: f32 = 24.0;
     /// Rows a list always shows when it is shown at all.
     pub const MIN_ROWS: f32 = 4.0;
     /// The bookmark half's least height: its search row and two rows.
@@ -438,6 +442,57 @@ pub fn plan(i: &DockInput) -> DockPlan {
     out
 }
 
+/// Is the place whose drawn view is `v` laid out by `p` for `mode`: not folded to a bar nor
+/// hidden? Only a side with a browser folds (two views without one share the height).
+pub fn drawn_in(p: &DockPlan, mode: PanelMode, v: View) -> bool {
+    if !mode.shows(v) {
+        return false;
+    }
+    if !mode.shows_files() {
+        return true;
+    }
+    match v {
+        View::LocalFiles => p.files.is_shown() && p.local.is_shown(),
+        View::Files => p.files.is_shown() && p.remote.is_shown(),
+        _ => p.bookmarks.is_shown(),
+    }
+}
+
+/// The plan of a side whose places may draw tab rows. `i.height` is the side's whole height;
+/// each row ([`metrics::TAB_ROW`]) comes off it before [`plan`] lays the views out. A row above a
+/// place the plan folds to a bar or hides is not drawn (nothing of that place is), and its height
+/// is given back, unless the extra room would change what is folded (then the plan made with
+/// every row stands; the parts that take the rest absorb it). Returns the input and plan used and
+/// the drawn views whose places draw a row.
+pub fn plan_with_tabs(i: &DockInput) -> (DockInput, DockPlan, Vec<View>) {
+    let mode = i.state.mode;
+    let rows: Vec<View> = mode.views().filter(|v| mode.tabs(*v).len() > 1).collect();
+    let with = |n: usize| DockInput {
+        height: (i.height - n as f32 * metrics::TAB_ROW).max(0.0),
+        ..*i
+    };
+    let i1 = with(rows.len());
+    let p1 = plan(&i1);
+    let kept: Vec<View> = rows
+        .iter()
+        .copied()
+        .filter(|v| drawn_in(&p1, mode, *v))
+        .collect();
+    if kept.len() == rows.len() {
+        return (i1, p1, kept);
+    }
+    let i2 = with(kept.len());
+    let p2 = plan(&i2);
+    if mode
+        .views()
+        .all(|v| drawn_in(&p2, mode, v) == drawn_in(&p1, mode, v))
+    {
+        (i2, p2, kept)
+    } else {
+        (i1, p1, kept)
+    }
+}
+
 /// One entry of the icon rail: a view the panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -464,7 +519,7 @@ impl View {
     ];
 
     /// Its place on the rail (an index into [`View::RAIL`]).
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             View::Bookmarks => 0,
             View::Files => 1,
@@ -472,6 +527,20 @@ impl View {
             View::Recent => 3,
             View::Transfers => 4,
             View::QuickCommands => 5,
+        }
+    }
+
+    /// Its bit in a set of views (the members of a place on a side, the views in windows).
+    const fn bit(self) -> u8 {
+        1 << self.index()
+    }
+
+    /// The views it can share one place with as tabs (see [`Family`]).
+    pub fn family(self) -> Family {
+        match self {
+            View::Files | View::LocalFiles | View::Transfers => Family::Files,
+            View::Bookmarks | View::Recent => Family::Bookmarks,
+            View::QuickCommands => Family::Quick,
         }
     }
 
@@ -510,12 +579,88 @@ impl View {
     }
 }
 
-/// What the left panel shows: one view, or two stacked (the first above the second). Never more
-/// than two, never the same twice.
+/// The views that can share one place on a side as tabs (the owner's design: a rail icon dropped
+/// on the middle of a docked view of the same family joins it as a tab; of another family it
+/// takes that place). Transfers is among the file views (it becomes a "History" tab of the files
+/// later); Bookmarks and Recent are the one bookmark list; Quick commands is alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Files,
+    Bookmarks,
+    Quick,
+}
+
+/// The views in `bits`, in rail order.
+fn views_in(bits: u8) -> impl Iterator<Item = View> {
+    View::RAIL.into_iter().filter(move |v| bits & v.bit() != 0)
+}
+
+/// One place on a side (a "cell"): the views it holds as tabs and the one drawn (the active
+/// tab). A cell with one member draws no tab row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cell {
+    active: View,
+    /// The members, the active one included (bits over [`View::RAIL`]).
+    members: u8,
+}
+
+impl Cell {
+    const fn alone(v: View) -> Cell {
+        Cell {
+            active: v,
+            members: v.bit(),
+        }
+    }
+
+    fn holds(self, v: View) -> bool {
+        self.members & v.bit() != 0
+    }
+
+    /// `v` taken out. When it was the active tab, the next member (in rail order, after it,
+    /// wrapping round) becomes active: the tab to its right, else the first. None when `v` was
+    /// the only member.
+    fn without(self, v: View) -> Option<Cell> {
+        if !self.holds(v) {
+            return Some(self);
+        }
+        let members = self.members & !v.bit();
+        if members == 0 {
+            return None;
+        }
+        let active = if self.active == v {
+            let rail = View::RAIL;
+            (1..rail.len())
+                .map(|k| rail[(v.index() + k) % rail.len()])
+                .find(|w| members & w.bit() != 0)?
+        } else {
+            self.active
+        };
+        Some(Cell { active, members })
+    }
+}
+
+/// What one side shows: one place, or two stacked (the first above the second). Each place holds
+/// one view, or several of one [`Family`] as tabs with one of them drawn (the active tab). Never
+/// more than two places, never a view twice.
+///
+/// `first` and `second` are the ACTIVE views of the two places: what is drawn. So [`views`],
+/// [`shows`], [`browsers`], [`slots`] and the layout ([`plan`]) speak of what is drawn, as before
+/// tabs; [`members`] and [`holds`] speak of every view the side holds, drawn or not (where a view
+/// IS: "never in two places" and "Bookmarks and Recent never on different sides" hold over them).
+///
+/// [`views`]: PanelMode::views
+/// [`shows`]: PanelMode::shows
+/// [`browsers`]: PanelMode::browsers
+/// [`slots`]: PanelMode::slots
+/// [`members`]: PanelMode::members
+/// [`holds`]: PanelMode::holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PanelMode {
     first: View,
     second: Option<View>,
+    /// The members of the first and of the second place (bits over [`View::RAIL`], the active
+    /// view included; 0 when there is no second place). Never sharing a view.
+    tabs: [u8; 2],
 }
 
 impl Default for PanelMode {
@@ -532,18 +677,12 @@ impl PanelMode {
     #[cfg(test)]
     pub const LOCAL_FILES: PanelMode = PanelMode::one(View::LocalFiles);
     /// What Files with Browse = Both was: This computer above Server.
-    pub const BOTH_BROWSERS: PanelMode = PanelMode {
-        first: View::LocalFiles,
-        second: Some(View::Files),
-    };
+    pub const BOTH_BROWSERS: PanelMode = PanelMode::two(View::LocalFiles, View::Files);
     #[cfg(test)]
     pub const RECENT: PanelMode = PanelMode::one(View::Recent);
     pub const QUICK_COMMANDS: PanelMode = PanelMode::one(View::QuickCommands);
     /// What "Both" was: the bookmarks above, the files below.
-    pub const BOOKMARKS_FILES: PanelMode = PanelMode {
-        first: View::Bookmarks,
-        second: Some(View::Files),
-    };
+    pub const BOOKMARKS_FILES: PanelMode = PanelMode::two(View::Bookmarks, View::Files);
 
     /// Every mode the old switch had (the old settings values).
     #[cfg(test)]
@@ -558,6 +697,16 @@ impl PanelMode {
         PanelMode {
             first: v,
             second: None,
+            tabs: [v.bit(), 0],
+        }
+    }
+
+    /// Two places with one view each (`a` above `b`, `a` != `b`).
+    const fn two(a: View, b: View) -> PanelMode {
+        PanelMode {
+            first: a,
+            second: Some(b),
+            tabs: [a.bit(), b.bit()],
         }
     }
 
@@ -566,53 +715,217 @@ impl PanelMode {
         PanelMode::one(v)
     }
 
-    /// `first` above `second`; the same view twice is that view alone.
+    /// `first` above `second`, each alone in its place; the same view twice is that view alone.
+    #[cfg(test)]
     pub fn pair(first: View, second: View) -> PanelMode {
         if first == second {
             return PanelMode::one(first);
         }
-        PanelMode {
-            first,
-            second: Some(second),
+        PanelMode::two(first, second)
+    }
+
+    /// The places, top to bottom.
+    fn cells(self) -> impl Iterator<Item = Cell> {
+        std::iter::once(Cell {
+            active: self.first,
+            members: self.tabs[0],
+        })
+        .chain(self.second.map(|b| Cell {
+            active: b,
+            members: self.tabs[1],
+        }))
+    }
+
+    /// The mode of these places, top to bottom: empty places are skipped, a view already in an
+    /// earlier place leaves a later one (never in two places), and only the first two count.
+    /// None when no place is left.
+    fn from_cells(cells: impl IntoIterator<Item = Cell>) -> Option<PanelMode> {
+        let mut out: Vec<Cell> = Vec::new();
+        let mut seen = 0u8;
+        for c in cells {
+            let c = Cell {
+                members: c.members | c.active.bit(),
+                ..c
+            };
+            let left = views_in(seen).try_fold(c, |c, v| c.without(v));
+            if let Some(c) = left {
+                seen |= c.members;
+                out.push(c);
+            }
+            if out.len() == 2 {
+                break;
+            }
+        }
+        match out[..] {
+            [] => None,
+            [a] => Some(PanelMode {
+                first: a.active,
+                second: None,
+                tabs: [a.members, 0],
+            }),
+            [a, b, ..] => Some(PanelMode {
+                first: a.active,
+                second: Some(b.active),
+                tabs: [a.members, b.members],
+            }),
         }
     }
 
+    /// The place that holds `v`.
+    fn cell_holding(self, v: View) -> Option<Cell> {
+        self.cells().find(|c| c.holds(v))
+    }
+
+    /// The active view of the first place.
     pub fn first(self) -> View {
         self.first
     }
 
+    /// The active view of the second place.
     pub fn second(self) -> Option<View> {
         self.second
     }
 
-    /// The shown views, top to bottom.
+    /// The drawn views (the active tab of each place), top to bottom.
     pub fn views(self) -> impl Iterator<Item = View> {
         std::iter::once(self.first).chain(self.second)
     }
 
+    /// Is `v` drawn (the active tab of its place)? A tab that is not active is not shown.
     pub fn shows(self, v: View) -> bool {
         self.first == v || self.second == Some(v)
     }
 
-    /// `v` taken off: the other view alone, None when `v` was the only one, unchanged when it
-    /// is not shown.
-    pub fn without(self, v: View) -> Option<PanelMode> {
-        match self.second {
-            Some(b) if b == v => Some(PanelMode::one(self.first)),
-            Some(b) if self.first == v => Some(PanelMode::one(b)),
-            None if self.first == v => None,
-            _ => Some(self),
-        }
+    /// Every view the side holds, drawn or not: the first place's members, then the second's,
+    /// each in rail order.
+    pub fn members(self) -> impl Iterator<Item = View> {
+        views_in(self.tabs[0]).chain(views_in(self.tabs[1]))
     }
 
-    /// `from` put in place of `to` where it is shown (the same place in the stack); a mode
-    /// that does not show `from` is unchanged. With `to` already shown, `to` stays alone.
-    pub fn replacing(self, from: View, to: View) -> PanelMode {
-        let swap = |v: View| if v == from { to } else { v };
-        match self.second {
-            Some(b) => PanelMode::pair(swap(self.first), swap(b)),
-            None => PanelMode::one(swap(self.first)),
+    /// Does the side hold `v` (drawn, or a tab that is not active)?
+    pub fn holds(self, v: View) -> bool {
+        (self.tabs[0] | self.tabs[1]) & v.bit() != 0
+    }
+
+    /// The place (0: the first, 1: the second) that holds `v`.
+    pub fn cell_of(self, v: View) -> Option<usize> {
+        self.cells().position(|c| c.holds(v))
+    }
+
+    /// The tabs of the place whose drawn view is `active`, in rail order (the tab row draws them
+    /// when there are two or more). Empty when `active` is not drawn.
+    pub fn tabs(self, active: View) -> Vec<View> {
+        self.cells()
+            .find(|c| c.active == active)
+            .map_or_else(Vec::new, |c| views_in(c.members).collect())
+    }
+
+    /// `v` made the active tab of its place (unchanged when the side does not hold it).
+    pub fn activate(self, v: View) -> PanelMode {
+        let cells = self.cells().map(|c| {
+            if c.holds(v) {
+                Cell { active: v, ..c }
+            } else {
+                c
+            }
+        });
+        PanelMode::from_cells(cells).unwrap_or(self)
+    }
+
+    /// `v` joins the place of `at` as its active tab, leaving any other place it had here.
+    /// Unchanged when `at` is not held; with `at` == `v` (or `v` already in that place) `v` is
+    /// made active. The caller checks the family ([`View::family`]).
+    pub fn with_tab(self, at: View, v: View) -> PanelMode {
+        if self.cell_of(at).is_some() && self.cell_of(at) == self.cell_of(v) {
+            return self.activate(v);
         }
+        let Some(rest) = self.without(v) else {
+            return self;
+        };
+        let cells = rest.cells().map(|c| {
+            if c.holds(at) {
+                Cell {
+                    active: v,
+                    members: c.members | v.bit(),
+                }
+            } else {
+                c
+            }
+        });
+        PanelMode::from_cells(cells).unwrap_or(self)
+    }
+
+    /// `v` alone in the place of `at`, in place of every view that place held (they are hidden:
+    /// on no side, their icons bring them back). `v` leaves any other place it had here.
+    /// Unchanged when `at` is not held.
+    pub fn replacing_cell(self, at: View, v: View) -> PanelMode {
+        if !self.holds(at) {
+            return self;
+        }
+        let cells = self
+            .cells()
+            .filter_map(|c| {
+                if c.holds(at) {
+                    Some(Cell::alone(v))
+                } else {
+                    c.without(v)
+                }
+            })
+            .collect::<Vec<_>>();
+        PanelMode::from_cells(cells).unwrap_or(self)
+    }
+
+    /// `v` alone in a new place stacked above (or below) the place of `at`, with its tabs; the
+    /// side's other place gives way (never more than two). With `v` a tab of that place it is
+    /// taken out of it (the next tab becomes active there). Unchanged when `at` is not held, or
+    /// when `v` is alone in that place (nothing to stack it beside).
+    pub fn beside(self, at: View, v: View, above: bool) -> PanelMode {
+        let Some(cell) = self.cell_holding(at) else {
+            return self;
+        };
+        let Some(rest) = cell.without(v) else {
+            return self;
+        };
+        let new = Cell::alone(v);
+        let cells = if above { [new, rest] } else { [rest, new] };
+        PanelMode::from_cells(cells).unwrap_or(self)
+    }
+
+    /// `v` taken out of its place: when it was the active tab, the next tab becomes active; a
+    /// place left with nothing goes (the other stays alone); None when nothing is left;
+    /// unchanged when `v` is not held.
+    pub fn without(self, v: View) -> Option<PanelMode> {
+        if !self.holds(v) {
+            return Some(self);
+        }
+        PanelMode::from_cells(
+            self.cells()
+                .filter_map(|c| c.without(v))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// `to` put in place of `from` where it is held (the same place, the same tab; active when
+    /// `from` was); a mode that does not hold `from` is unchanged. `to` leaves any other place
+    /// it had (with `to` alone there, that place goes: `to` stays alone).
+    pub fn replacing(self, from: View, to: View) -> PanelMode {
+        if !self.holds(from) || from == to {
+            return self;
+        }
+        let cells = self
+            .cells()
+            .filter_map(|c| {
+                if c.holds(from) {
+                    Some(Cell {
+                        active: if c.active == from { to } else { c.active },
+                        members: (c.members & !from.bit()) | to.bit(),
+                    })
+                } else {
+                    c.without(to)
+                }
+            })
+            .collect::<Vec<_>>();
+        PanelMode::from_cells(cells).unwrap_or(self)
     }
 
     /// The browsers the files area shows, None when neither browser view is shown.
@@ -652,30 +965,74 @@ impl PanelMode {
         }
     }
 
-    /// The stored list of shown views, top to bottom ("bookmarks,files").
+    /// The stored list of the side's places, top to bottom, comma separated ("bookmarks,files").
+    /// A place with tabs is its members joined by `+` in rail order, the active one marked with a
+    /// trailing `*` when it is not the first ("files+local_files*,bookmarks"). A side without
+    /// tabs is written exactly as before tabs.
     pub fn to_list(self) -> String {
-        match self.second {
-            Some(b) => format!("{},{}", self.first.key(), b.key()),
-            None => self.first.key().to_string(),
-        }
+        self.cells()
+            .map(|c| {
+                views_in(c.members)
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if i > 0 && v == c.active {
+                            format!("{}*", v.key())
+                        } else {
+                            v.key().to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
-    /// A stored list. Words that are not panel views are skipped, repeats too, and only the first
-    /// two count. None when no view is left (the caller falls back to the old setting).
+    /// A stored list (see [`PanelMode::to_list`]). Words that are not panel views are skipped,
+    /// and so is a view read already (it stays in the first place read), or one of another
+    /// [`Family`] than the first view of its place (a place's tabs are one family). The active
+    /// tab is the first word marked `*`, else the first view of the place. Only the first two
+    /// places count. A list without `+` (the form before tabs) reads exactly as before. None when
+    /// no view is left (the caller falls back to the old setting).
     pub fn parse_list(s: &str) -> Option<PanelMode> {
-        let mut seen: Vec<View> = Vec::new();
-        for w in s.split(',') {
-            if let Some(v) = View::parse_key(w.trim())
-                && !seen.contains(&v)
-            {
-                seen.push(v);
+        let mut seen = 0u8;
+        let mut cells: Vec<Cell> = Vec::new();
+        for part in s.split(',') {
+            let mut members = 0u8;
+            let mut first: Option<View> = None;
+            let mut active: Option<View> = None;
+            for w in part.split('+') {
+                let w = w.trim();
+                let (w, star) = match w.strip_suffix('*') {
+                    Some(k) => (k.trim(), true),
+                    None => (w, false),
+                };
+                let Some(v) = View::parse_key(w) else {
+                    continue;
+                };
+                if (seen | members) & v.bit() != 0
+                    || first.is_some_and(|f| f.family() != v.family())
+                {
+                    continue;
+                }
+                members |= v.bit();
+                first.get_or_insert(v);
+                if star && active.is_none() {
+                    active = Some(v);
+                }
+            }
+            if let Some(f) = first {
+                seen |= members;
+                cells.push(Cell {
+                    active: active.unwrap_or(f),
+                    members,
+                });
+            }
+            if cells.len() == 2 {
+                break;
             }
         }
-        match seen.as_slice() {
-            [] => None,
-            [a] => Some(PanelMode::one(*a)),
-            [a, b, ..] => Some(PanelMode::pair(*a, *b)),
-        }
+        PanelMode::from_cells(cells)
     }
 
     /// The mode the two stored values give. The list of views is the newer one, but this version
@@ -733,6 +1090,26 @@ impl PanelMode {
             || self.shows_recent()
             || self.shows_quick_commands()
             || self.shows_transfers()
+    }
+
+    /// The tab rows drawn at the top of `slot`, top to bottom: one for each place whose drawn
+    /// view is in that slot and that holds two or more views, as (its active view, its tabs in
+    /// rail order). Two places drawn as one slot (Server and This computer, Bookmarks and
+    /// Recent) put their rows one under the other at the top of it.
+    pub fn tab_rows(self, slot: Slot) -> Vec<(View, Vec<View>)> {
+        let in_slot = |v: View| {
+            matches!(
+                (v, slot),
+                (View::Files | View::LocalFiles, Slot::Files)
+                    | (View::Bookmarks | View::Recent, Slot::Sidebar(_))
+                    | (View::QuickCommands, Slot::Quick)
+                    | (View::Transfers, Slot::Transfers)
+            )
+        };
+        self.cells()
+            .filter(|c| in_slot(c.active) && c.members.count_ones() > 1)
+            .map(|c| (c.active, views_in(c.members).collect()))
+            .collect()
     }
 
     /// What is on screen, as the window draws it (see [`Slot`]), top to bottom.
@@ -915,14 +1292,16 @@ fn clash(a: View, b: View) -> bool {
     a == b || draws_as_one(a, b)
 }
 
-/// `mode` less every view that clashes with one of `other` (None: nothing is left).
+/// `mode` less every view that clashes with one of `other` (None: nothing is left). Over the
+/// members, drawn or not: a tab that is not active is still in its place, so it is never on the
+/// other side too.
 fn keep_off(mode: PanelMode, other: Option<PanelMode>) -> Option<PanelMode> {
     let Some(o) = other else {
         return Some(mode);
     };
     let mut out = Some(mode);
-    for v in mode.views() {
-        if o.views().any(|w| clash(v, w)) {
+    for v in mode.members() {
+        if o.members().any(|w| clash(v, w)) {
             out = out.and_then(|m| m.without(v));
         }
     }
@@ -967,14 +1346,24 @@ impl Sides {
         self
     }
 
-    /// The side that shows `v` (the left one first).
+    /// The side that holds `v`, drawn or as a tab that is not active (the left one first): where
+    /// it IS.
     pub fn side_of(self, v: View) -> Option<Side> {
         Side::BOTH
             .into_iter()
-            .find(|s| self.get(*s).is_some_and(|m| m.shows(v)))
+            .find(|s| self.get(*s).is_some_and(|m| m.holds(v)))
     }
 
+    /// Is `v` drawn on a side (the active tab of its place)? Whether the sides are open is the
+    /// caller's ([`RailState::is_shown`]).
     pub fn shows(self, v: View) -> bool {
+        Side::BOTH
+            .into_iter()
+            .any(|s| self.get(s).is_some_and(|m| m.shows(v)))
+    }
+
+    /// Is `v` on a side, drawn or as a tab that is not active?
+    pub fn holds(self, v: View) -> bool {
         self.side_of(v).is_some()
     }
 
@@ -982,7 +1371,7 @@ impl Sides {
         self.left.is_none() && self.right.is_none()
     }
 
-    /// Every view on either side, the left one's first.
+    /// Every drawn view on either side, the left one's first.
     pub fn views(self) -> impl Iterator<Item = View> {
         self.left
             .into_iter()
@@ -990,7 +1379,24 @@ impl Sides {
             .chain(self.right.into_iter().flat_map(PanelMode::views))
     }
 
-    /// `v` taken off its side (a side left with nothing shows nothing).
+    /// Every view on either side, drawn or not, the left one's first.
+    pub fn members(self) -> impl Iterator<Item = View> {
+        self.left
+            .into_iter()
+            .flat_map(PanelMode::members)
+            .chain(self.right.into_iter().flat_map(PanelMode::members))
+    }
+
+    /// `v` made the active tab of its place, on whichever side holds it (unchanged when none).
+    pub fn activate(self, v: View) -> Sides {
+        Sides {
+            left: self.left.map(|m| m.activate(v)),
+            right: self.right.map(|m| m.activate(v)),
+        }
+    }
+
+    /// `v` taken off its side, out of its place (the next tab becomes active there; a side left
+    /// with nothing shows nothing).
     pub fn without(self, v: View) -> Sides {
         Sides {
             left: self.left.and_then(|m| m.without(v)),
@@ -998,15 +1404,16 @@ impl Sides {
         }
     }
 
-    /// `mode` on `side`, in place of what it showed: its views (and a view drawn as one with one
-    /// of them) leave the other side.
+    /// `mode` on `side`, in place of what it showed: its views, tabs included (and a view drawn
+    /// as one with one of them), leave the other side.
     pub fn put(self, side: Side, mode: PanelMode) -> Sides {
         let other = self.get(side.other()).and_then(|o| keep_off(o, Some(mode)));
         self.with(side.other(), other).with(side, Some(mode))
     }
 
     /// A layout read from the settings made whole: a view listed on both sides (or drawn as one
-    /// with a view on the left) stays left.
+    /// with a view on the left), as a tab or not, stays left. (Each side's own list already keeps
+    /// a view in the first place read, [`PanelMode::parse_list`].)
     pub fn normalized(self) -> Sides {
         Sides {
             left: self.left,
@@ -1035,10 +1442,11 @@ impl LastSides {
         self.0[v.index()]
     }
 
-    /// Every view `sides` shows is remembered on its side.
+    /// Every view `sides` holds (a tab that is not active too: that is where it is) is
+    /// remembered on its side.
     pub fn record(mut self, sides: Sides) -> LastSides {
         for side in Side::BOTH {
-            for v in sides.get(side).into_iter().flat_map(PanelMode::views) {
+            for v in sides.get(side).into_iter().flat_map(PanelMode::members) {
                 self.0[v.index()] = side;
             }
         }
@@ -1105,10 +1513,10 @@ impl Floats {
         }
     }
 
-    /// Every window that shows a view docked in `sides` closes: docking a view takes it out of
-    /// its window, so it is never in both places.
+    /// Every window that shows a view docked in `sides` (drawn or as a tab that is not active)
+    /// closes: docking a view takes it out of its window, so it is never in both places.
     pub fn off(self, sides: Sides) -> Floats {
-        sides.views().fold(self, Floats::without)
+        sides.members().fold(self, Floats::without)
     }
 
     /// `sides` less every view these windows hold.
@@ -1158,14 +1566,15 @@ pub struct RailState {
 }
 
 impl RailState {
-    /// Is `v` on screen?
+    /// Is `v` on screen (drawn: the active tab of its place, the sides open)?
     pub fn is_shown(self, v: View) -> bool {
         self.open && self.sides.shows(v)
     }
 
-    /// Is `v` anywhere: on a side (the sides open or collapsed) or in a window of its own?
+    /// Is `v` anywhere: on a side (the sides open or collapsed, drawn or as a tab that is not
+    /// active) or in a window of its own?
     pub fn present(self, v: View) -> bool {
-        self.sides.shows(v) || self.floats.holds(v)
+        self.sides.holds(v) || self.floats.holds(v)
     }
 
     /// Where `v` is, else where it was last.
@@ -1194,7 +1603,7 @@ impl RailState {
     /// of its views, `mode` is all that opens: what the collapsed sides kept (a view hidden by its
     /// own icon, or the layout the toggle folded away) does not come back with it.
     fn show(self, side: Side, mode: PanelMode) -> RailState {
-        let base = if !self.open && !mode.views().any(|v| self.sides.shows(v)) {
+        let base = if !self.open && !mode.members().any(|v| self.sides.holds(v)) {
             Sides {
                 left: None,
                 right: None,
@@ -1205,11 +1614,13 @@ impl RailState {
         self.with(base.put(side, mode))
     }
 
-    /// Take `v` off the screen: the other view of its side stays alone; a side left with nothing
-    /// shows nothing. When `v` was the only view on screen the sides collapse instead and keep
-    /// it, so opening them again brings it back.
+    /// Take `v` off the screen: out of its place (as a tab, active or not: the next tab becomes
+    /// active, and a place left with one view draws no tab row), else the other view of its side
+    /// stays alone; a side left with nothing shows nothing. When `v` was the only view on its
+    /// sides the sides collapse instead and keep it, so opening them again brings it back. Only
+    /// with the sides open (collapsed sides show nothing to hide).
     pub fn hide(self, v: View) -> RailState {
-        if !self.is_shown(v) {
+        if !(self.open && self.sides.holds(v)) {
             return self;
         }
         let rest = self.sides.without(v);
@@ -1259,18 +1670,38 @@ impl RailState {
 /// it (the only view on screen collapses the sides). With the sides collapsed, the icon of a view
 /// that is on a side opens them again as they were (a pair comes back). A view in its own window
 /// changes nothing here: the click brings that window up (the root does that).
+///
+/// Tabs: the icon of a tab that is not active makes it the active one (and opens collapsed sides
+/// as they were); the icon of the active tab of a place with other tabs hides that view (the next
+/// tab becomes active, [`RailState::hide`]).
 pub fn click(s: RailState, v: View) -> RailState {
     if s.floats.holds(v) {
         return s;
     }
-    if !s.open && s.sides.shows(v) {
-        return s.with(s.sides);
+    if s.sides.holds(v) && !(s.open && s.sides.shows(v)) {
+        return s.with(s.sides.activate(v));
     }
     let side = s.home(v);
-    if s.open && s.sides.get(side) == Some(PanelMode::alone(v)) {
+    let here = s.sides.get(side);
+    if s.open && (here == Some(PanelMode::alone(v)) || here.is_some_and(|m| m.tabs(v).len() > 1)) {
         return s.hide(v);
     }
     s.show(side, PanelMode::alone(v))
+}
+
+/// A click on the tab of `v` in a tab row: it becomes the active tab of its place (the sides
+/// stay as they are otherwise). Unchanged when no side holds it.
+pub fn select_tab(s: RailState, v: View) -> RailState {
+    if !s.sides.holds(v) || s.floats.holds(v) {
+        return s;
+    }
+    s.with(s.sides.activate(v))
+}
+
+/// The small x on the tab of `v`: the view leaves its place, hidden (on no side; its icon
+/// brings it back). The next tab becomes active ([`RailState::hide`]).
+pub fn close_tab(s: RailState, v: View) -> RailState {
+    s.hide(v)
 }
 
 /// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
@@ -1316,70 +1747,111 @@ pub fn transfers_panel_needed(open: bool, sides: Sides, folded: bool) -> bool {
 }
 
 /// The Transfers shortcut: show the view, or hide it when it is on screen. In its own window it
-/// stays there (the root brings the window up).
+/// stays there (the root brings the window up). A tab that is not active (or on collapsed sides)
+/// becomes the active tab, the sides open as they were.
 pub fn transfers_toggle(s: RailState) -> RailState {
     let t = View::Transfers;
     if s.floats.holds(t) {
         s
     } else if s.is_shown(t) {
         s.hide(t)
-    } else if !s.open && s.sides.shows(t) {
-        s.with(s.sides)
+    } else if s.sides.holds(t) {
+        s.with(s.sides.activate(t))
     } else {
         s.show(s.home(t), PanelMode::alone(t))
     }
 }
 
-/// Where a dragged rail icon can be dropped.
+/// Where a dragged rail icon (or a dragged tab: the same payload) can be dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
     /// The strip at that edge of the window: the view alone on that side.
     Edge(Side),
-    /// The upper half of a docked view: stacked above it (on its side).
+    /// The upper quarter of a docked view: stacked above its place (on its side).
     Above(View),
-    /// The lower half of a docked view: stacked below it.
+    /// The middle half of a docked view: a tab of its place when the two are one [`Family`],
+    /// else in that place instead of what it held ([`middle_joins`]).
+    Middle(View),
+    /// The lower quarter of a docked view: stacked below its place.
     Below(View),
     /// Anywhere outside the zones above (over the terminal, or outside the window): the view in
     /// a window of its own. Over the rail itself a drop cancels instead.
     OwnWindow,
 }
 
+/// Does `v` dropped on the middle of `o` join it as a tab (true), or take its place (false)?
+/// The same [`Family`] joins: the file views, the bookmark list's two views.
+pub fn middle_joins(v: View, o: View) -> bool {
+    v.family() == o.family()
+}
+
 /// A rail icon dropped on a zone: the view moves there and leaves where it was. On a docked
-/// view's half it is stacked with that view; a third view on that side gives way (never more
-/// than two). A zone that no longer applies (the view under it is gone, or it is the dragged view
-/// itself) changes nothing. Docking a view that is in its own window closes that window.
+/// view's upper or lower quarter it is stacked with that view's place (the place keeps its tabs);
+/// the side's other place gives way (never more than two). On its middle half it joins that
+/// place as the active tab ([`middle_joins`]), or takes the place, whose views are hidden (the
+/// view drawn as one with it, Bookmarks with Recent, comes along as a tab of that place). A zone
+/// that no longer applies (the view under it is gone) changes nothing. The dragged view itself:
+/// its middle (or the middle of a place it is a tab of) makes it the active tab; its upper or
+/// lower quarter takes it out of its place, stacked above or below the rest of it, when that
+/// place has other tabs, and changes nothing when it has none. Docking a view that is in its own
+/// window closes that window.
 pub fn place(s: RailState, v: View, z: Zone) -> RailState {
     match z {
         Zone::OwnWindow => s.own_window(v),
         Zone::Edge(side) => s.show(side, edge_mode(s, side, v)),
-        Zone::Above(o) | Zone::Below(o) => {
-            let Some(side) = s.sides.side_of(o).filter(|_| o != v && s.open) else {
+        Zone::Above(o) | Zone::Below(o) | Zone::Middle(o) => {
+            let Some((side, mode)) = s
+                .sides
+                .side_of(o)
+                .filter(|_| s.open)
+                .and_then(|side| Some((side, s.sides.get(side)?)))
+            else {
                 return s;
             };
-            let mode = if matches!(z, Zone::Above(_)) {
-                PanelMode::pair(v, o)
-            } else {
-                PanelMode::pair(o, v)
+            let next = match z {
+                Zone::Middle(_) if mode.cell_of(o) == mode.cell_of(v) => mode.activate(v),
+                Zone::Middle(_) if middle_joins(v, o) => mode.with_tab(o, v),
+                // In that place instead. The view drawn as one with it (Bookmarks with Recent)
+                // comes along as a tab of the new place, wherever it was on the sides: the two
+                // are never on different sides, and moving one never hides the other.
+                Zone::Middle(_) => {
+                    let m = mode.replacing_cell(o, v);
+                    match View::RAIL
+                        .into_iter()
+                        .find(|p| draws_as_one(v, *p) && s.sides.holds(*p))
+                    {
+                        Some(p) => m.with_tab(v, p).activate(v),
+                        None => m,
+                    }
+                }
+                _ => mode.beside(o, v, matches!(z, Zone::Above(_))),
             };
-            s.show(side, mode)
+            if next == mode && o == v {
+                return s;
+            }
+            s.show(side, next)
         }
     }
 }
 
 /// What a side shows after `v` is dropped on its edge strip: `v` added below the view there (the
 /// owner's report: the strip overlaps the open side, and a drop there that replaced the view
-/// looked like a failed stack). A second view there gives way to it (never more than two); an
-/// empty or collapsed side, or one that already shows `v`, shows `v` alone or as it is.
+/// looked like a failed stack). A second place there gives way to it (never more than two); the
+/// place it is added beside keeps its tabs. An empty or collapsed side shows `v` alone; one that
+/// already holds `v` stays as it is, with `v` the active tab of its place.
 pub fn edge_mode(s: RailState, side: Side, v: View) -> PanelMode {
-    // The view that stays with it: one drawn as one with it (Bookmarks with Recent, never
-    // parted), else the first.
-    let partner = |m: PanelMode| m.views().find(|w| draws_as_one(v, *w)).unwrap_or(m.first());
-    match (s.sides.get(side), side) {
-        (Some(m), _) if s.open && m.shows(v) => m,
+    // The view whose place stays with it: one drawn as one with it (Bookmarks with Recent, never
+    // parted), else the first place.
+    let partner = |m: PanelMode| {
+        m.members()
+            .find(|w| draws_as_one(v, *w))
+            .unwrap_or(m.first())
+    };
+    match s.sides.get(side) {
+        Some(m) if s.open && m.holds(v) => m.activate(v),
         // On the outer edge: the dragged view is the outer one (on the left first, on the right
         // second); beside the other where the two can sit side by side (`drop_arrangement`).
-        (Some(m), Side::Left) if s.open => PanelMode::pair(v, partner(m)),
-        (Some(m), Side::Right) if s.open => PanelMode::pair(partner(m), v),
+        Some(m) if s.open => m.beside(partner(m), v, side == Side::Left),
         _ => PanelMode::alone(v),
     }
 }
@@ -1408,14 +1880,17 @@ pub fn drop_arrangement(before: RailState, v: View, z: Zone) -> Option<Arrange> 
 }
 
 /// Does a drop of `v` on `side`'s edge strip add it to what the side shows (its band says so)?
-/// Not when the side is empty or collapsed (alone there), nor when `v` is there already.
+/// Not when the side is empty or collapsed (alone there), nor when `v` is there already (drawn
+/// or as a tab).
 pub fn edge_adds(s: RailState, side: Side, v: View) -> bool {
-    s.open && s.sides.get(side).is_some_and(|m| !m.shows(v))
+    s.open && s.sides.get(side).is_some_and(|m| !m.holds(v))
 }
 
 /// The zones a side offers while an icon is dragged, top to bottom, each with its share of the
-/// side's height: the upper and lower half of each view on it (none: the side is empty and only
-/// its edge strip takes a drop). `first_share` is the first view's share of the height as drawn.
+/// side's height: for each drawn view the upper quarter of its height (stack above), the middle
+/// half (a tab of its place, or in its place: [`Zone::Middle`]) and the lower quarter (stack
+/// below). None: the side is empty and only its edge strip takes a drop. `first_share` is the
+/// first view's share of the height as drawn (its tab row included).
 pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)> {
     let Some(m) = mode else {
         return Vec::new();
@@ -1424,14 +1899,13 @@ pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)>
         Some(_) => unit(first_share),
         None => 1.0,
     };
-    let mut out = vec![
-        (Zone::Above(m.first()), first / 2.0),
-        (Zone::Below(m.first()), first / 2.0),
-    ];
-    if let Some(b) = m.second() {
-        let rest = 1.0 - first;
-        out.push((Zone::Above(b), rest / 2.0));
-        out.push((Zone::Below(b), rest / 2.0));
+    let mut out = Vec::with_capacity(6);
+    for (v, share) in
+        std::iter::once((m.first(), first)).chain(m.second().map(|b| (b, 1.0 - first)))
+    {
+        out.push((Zone::Above(v), share / 4.0));
+        out.push((Zone::Middle(v), share / 2.0));
+        out.push((Zone::Below(v), share / 4.0));
     }
     out
 }
@@ -1456,6 +1930,7 @@ pub fn edge_at(x: f32, start: f32, end: f32) -> Option<Side> {
 
 /// The zone at `frac` of a side's height (0 at its top) among `zones` as [`side_zones`] gives
 /// them (each with its share, top to bottom). None for a side that offers none.
+#[cfg(test)]
 pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
     let frac = if frac.is_finite() { frac } else { 0.0 };
     let mut top = 0.0;
@@ -1468,12 +1943,206 @@ pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
     zones.last().map(|(z, _)| *z)
 }
 
+/// One drawn place's stretch of a side, top to bottom, in pixels: `height` high, with its tab
+/// rows `rows` high starting `rows_at` from its top (`rows` 0: no tab row).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceSpan {
+    /// The place's drawn view.
+    pub view: View,
+    pub height: f32,
+    pub rows_at: f32,
+    pub rows: f32,
+}
+
+/// How a side with two places is drawn, for [`place_spans`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpanLayout {
+    /// Two slots stacked, each with its rows at its top: one keeps `fixed` px (rows not
+    /// counted; the first slot when `fixed_first`), the other takes the rest; a divider
+    /// (`metrics::GRIP`) between them when `divider`.
+    Slots {
+        fixed: f32,
+        fixed_first: bool,
+        divider: bool,
+    },
+    /// Server and This computer stacked in one files area: `head` px of toolbar (and note),
+    /// then the switch bar when one browser is folded, then each shown browser's half with its
+    /// row at its top (the first is `first` px high without its row), a divider between two.
+    FilesStacked {
+        head: f32,
+        first: Part,
+        second: Part,
+    },
+    /// The browsers side by side: both rows at the top of their columns under `head`.
+    SideBySide { head: f32 },
+    /// One list for both (Bookmarks with Recent): halves, no rows.
+    OneList,
+}
+
+/// Each place's stretch of a side of `full_h` px as it is drawn, top to bottom (`a` the first
+/// place's drawn view with rows `row_a` px high, `b` the second's), for [`side_bands`]. A place
+/// that is not drawn (a browser folded to the switch) gets no height.
+pub fn place_spans(
+    a: View,
+    b: Option<(View, f32)>,
+    row_a: f32,
+    full_h: f32,
+    layout: SpanLayout,
+) -> Vec<PlaceSpan> {
+    let full_h = if full_h.is_finite() {
+        full_h.max(0.0)
+    } else {
+        0.0
+    };
+    let span = |view, height: f32, rows_at, rows| PlaceSpan {
+        view,
+        height,
+        rows_at,
+        rows,
+    };
+    let Some((b, row_b)) = b else {
+        return vec![span(a, full_h, 0.0, row_a)];
+    };
+    let g = metrics::GRIP;
+    // The first place's height, its rows' offset and height, the second's rows' offset and
+    // height.
+    let (first_h, a_at, a_rows, b_at, b_rows) = match layout {
+        SpanLayout::Slots {
+            fixed,
+            fixed_first,
+            divider,
+        } => {
+            let grip = if divider { g } else { 0.0 };
+            let first_h = if fixed_first {
+                row_a + fixed
+            } else {
+                full_h - (grip + row_b + fixed)
+            };
+            (first_h, 0.0, row_a, grip, row_b)
+        }
+        SpanLayout::FilesStacked {
+            head,
+            first,
+            second,
+        } => match (first.is_shown(), second.is_shown()) {
+            (true, true) => (head + row_a + first.size(), head, row_a, g, row_b),
+            (true, false) => {
+                // The switch bar (if any) above the first browser.
+                let bar = if second == Part::Bar {
+                    metrics::BAR
+                } else {
+                    0.0
+                };
+                (full_h, head + bar, row_a, 0.0, 0.0)
+            }
+            (false, true) => {
+                let bar = if first == Part::Bar {
+                    metrics::BAR
+                } else {
+                    0.0
+                };
+                // The first browser is not drawn: the second has the whole side.
+                return vec![span(a, 0.0, 0.0, 0.0), span(b, full_h, head + bar, row_b)];
+            }
+            (false, false) => (full_h, 0.0, 0.0, 0.0, 0.0),
+        },
+        SpanLayout::SideBySide { head } => (full_h / 2.0, head, row_a.max(row_b), 0.0, 0.0),
+        SpanLayout::OneList => (full_h / 2.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    let first_h = if first_h.is_finite() {
+        first_h.clamp(0.0, full_h)
+    } else {
+        0.0
+    };
+    vec![
+        span(a, first_h, a_at, a_rows),
+        span(b, full_h - first_h, b_at, b_rows),
+    ]
+}
+
+/// The drop bands of a side while an icon (or a tab) is dragged, top to bottom, each with its
+/// height in pixels. For each place: the upper quarter, the middle half and the lower quarter of
+/// its height less its tab rows ([`side_zones`]); the tab rows themselves are a gap (None). A tab
+/// let go on its own row (a click that moved a few pixels) lands on the row, which cancels the
+/// drag, never on a zone that would split its place.
+pub fn side_bands(spans: &[PlaceSpan]) -> Vec<(Option<Zone>, f32)> {
+    let mut out: Vec<(Option<Zone>, f32)> = Vec::new();
+    for s in spans {
+        let h = if s.height.is_finite() {
+            s.height.max(0.0)
+        } else {
+            0.0
+        };
+        let rows = if s.rows.is_finite() {
+            s.rows.clamp(0.0, h)
+        } else {
+            0.0
+        };
+        let at = if s.rows_at.is_finite() {
+            s.rows_at.clamp(0.0, h - rows)
+        } else {
+            0.0
+        };
+        let rest = h - rows;
+        let zones = [
+            (Zone::Above(s.view), rest / 4.0),
+            (Zone::Middle(s.view), rest / 2.0),
+            (Zone::Below(s.view), rest / 4.0),
+        ];
+        // The zones laid over the place with the gap put in at `at` (a zone it falls in is cut
+        // in two around it).
+        let mut top = 0.0;
+        let mut gap_done = rows <= 0.0;
+        for (z, len) in zones {
+            if !gap_done && at < top + len {
+                let before = (at - top).max(0.0);
+                if before > 0.0 {
+                    out.push((Some(z), before));
+                }
+                out.push((None, rows));
+                gap_done = true;
+                let after = len - before;
+                if after > 0.0 {
+                    out.push((Some(z), after));
+                }
+            } else if len > 0.0 {
+                out.push((Some(z), len));
+            }
+            top += len;
+        }
+        if !gap_done {
+            out.push((None, rows));
+        }
+    }
+    out
+}
+
+/// The band at `frac` of a side's height (0 at its top) among `bands` (heights in any unit,
+/// [`side_bands`]): Some(Some(zone)), Some(None) over a tab row (nothing happens), None for a
+/// side that offers none.
+pub fn band_at_share(bands: &[(Option<Zone>, f32)], frac: f32) -> Option<Option<Zone>> {
+    let total: f32 = bands.iter().map(|b| b.1).sum();
+    if bands.is_empty() || total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let y = if frac.is_finite() { frac } else { 0.0 } * total;
+    let mut top = 0.0;
+    for (z, len) in bands {
+        top += len;
+        if y < top {
+            return Some(*z);
+        }
+    }
+    bands.last().map(|(z, _)| *z)
+}
+
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
 /// is alone there.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
 /// * Shown alone: its side goes back to `prev` (less what is on the other side now; a side
 ///   that showed nothing, or nothing left: the drawer is hidden as by its icon).
-/// * On a side but the sides collapsed: they open as they were (a pair comes back).
+/// * On a side but the sides collapsed, or a tab that is not active: it becomes the active tab
+///   and the sides open as they were (a pair comes back).
 /// * On no side: shown alone where it was last, and what the user's saved layout (`saved`, not a
 ///   transient reveal such as Server after a file drop) has on that side is remembered as `prev`
 ///   (collapsed sides: it opens alone, so its side showed nothing). A saved layout that holds the
@@ -1483,6 +2152,7 @@ pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
 /// Returns the new state and the new `prev`.
 pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, QuickBack) {
     let qc = View::QuickCommands;
+    let prev = prev.off_windows(s.floats);
     let side = s.home(qc);
     // In its own window: it stays there (the root brings the window up).
     if s.floats.holds(qc) {
@@ -1493,7 +2163,7 @@ pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, 
             let back = match prev {
                 // The side showed nothing: it shows nothing again.
                 QuickBack::Empty => return (s.hide(qc), prev),
-                QuickBack::Was(p) if !p.shows_quick_commands() => p,
+                QuickBack::Was(p) if !p.holds(qc) => p,
                 _ => PanelMode::BOOKMARKS,
             };
             match keep_off(back, s.sides.get(side.other())) {
@@ -1503,12 +2173,12 @@ pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, 
         } else {
             (s.hide(qc), prev)
         }
-    } else if s.sides.shows(qc) {
-        (s.with(s.sides), prev)
+    } else if s.sides.holds(qc) {
+        (s.with(s.sides.activate(qc)), prev)
     } else {
         let replaced = if !s.open {
             QuickBack::Empty
-        } else if saved.shows(qc) {
+        } else if saved.holds(qc) {
             prev
         } else {
             QuickBack::of(saved.get(side))
@@ -1530,7 +2200,7 @@ pub fn quick_saved_after_toggle_off(saved: Sides, prev: QuickBack) -> Sides {
     let next = if saved.get(side) == Some(PanelMode::QUICK_COMMANDS) {
         let back = match prev {
             QuickBack::Empty => None,
-            QuickBack::Was(p) if !p.shows_quick_commands() => Some(p),
+            QuickBack::Was(p) if !p.holds(qc) => Some(p),
             _ => Some(PanelMode::BOOKMARKS),
         };
         saved.with(
@@ -1566,6 +2236,20 @@ impl QuickBack {
     pub fn after_load(self, old: Sides, new: Sides) -> QuickBack {
         if old == new { self } else { QuickBack::Unknown }
     }
+
+    /// The value less every view now in a window of its own: going back to it never docks a
+    /// view that was moved to its window after it was remembered (nor closes that window). A
+    /// mode left with nothing is a side that showed nothing.
+    pub fn off_windows(self, floats: Floats) -> QuickBack {
+        match self {
+            QuickBack::Was(p) => View::RAIL
+                .into_iter()
+                .filter(|v| floats.holds(*v))
+                .try_fold(p, |m, v| m.without(v))
+                .map_or(QuickBack::Empty, QuickBack::Was),
+            other => other,
+        }
+    }
 }
 
 /// The saved layout after the Quick commands shortcut, from the rail state `s` it acts on, the
@@ -1579,11 +2263,12 @@ impl QuickBack {
 /// * else: the drawer alone on its side of the saved layout.
 pub fn quick_saved_after_toggle(s: RailState, saved: Sides, prev: QuickBack) -> Sides {
     let qc = View::QuickCommands;
+    let prev = prev.off_windows(s.floats);
     if s.floats.holds(qc) {
         saved
     } else if s.is_shown(qc) {
         quick_saved_after_toggle_off(saved, prev)
-    } else if s.sides.shows(qc) || (s.open && saved.shows(qc)) {
+    } else if s.sides.holds(qc) || (s.open && saved.holds(qc)) {
         saved
     } else if !s.open {
         quick_toggle(s, saved, prev).0.sides
@@ -1657,7 +2342,8 @@ pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
     if !s.floats.holds(v) {
         out.push(Choice::OwnWindow);
     }
-    if s.is_shown(v) || s.floats.holds(v) {
+    // A tab that is not active is on its side too: Hide takes it out of its place.
+    if (s.open && s.sides.holds(v)) || s.floats.holds(v) {
         out.push(Choice::Hide);
     }
     out
@@ -1719,16 +2405,25 @@ pub fn dock_focus_target(remote: bool, local: bool) -> Option<Which> {
 /// The views the arrangement (stacked or side by side) needs: Server and This computer
 /// together on one side. A side that shows them already keeps its order; otherwise This computer
 /// above Server (the order Browse = Both had) takes the side of the Server view, else of This
-/// computer, else where Server was last (`server_home`), and leaves the other side.
+/// computer, else where Server was last (`server_home`), and leaves the other side. The pair is
+/// made from the place already there: the browser that is not in it is stacked beside it, out of
+/// it when it was a tab there ([`PanelMode::beside`]), so the place's other tabs (Transfers)
+/// stay; the side's other place gives way (two places at most).
 pub fn arrange_sides(sides: Sides, server_home: Side) -> Sides {
     if sides.browsers_side().is_some() {
         return sides;
     }
-    let side = sides
-        .side_of(View::Files)
-        .or(sides.side_of(View::LocalFiles))
-        .unwrap_or(server_home);
-    sides.put(side, PanelMode::BOTH_BROWSERS)
+    let (f, l) = (View::Files, View::LocalFiles);
+    let side = sides.side_of(f).or(sides.side_of(l)).unwrap_or(server_home);
+    let mode = match sides.get(side) {
+        // Each in a place of its own already: drawing both is enough (rebuilding from one of
+        // them would lose the other place and its tabs).
+        Some(m) if m.holds(f) && m.holds(l) && m.cell_of(f) != m.cell_of(l) => m,
+        Some(m) if m.holds(f) => m.beside(f, l, true),
+        Some(m) if m.holds(l) => m.beside(l, f, false),
+        _ => PanelMode::BOTH_BROWSERS,
+    };
+    sides.put(side, mode.activate(f).activate(l))
 }
 
 /// Least and most of the height one half of a stacked pair keeps.
@@ -1975,8 +2670,9 @@ pub fn on_reload(
 
 /// Transiently reveal the Server view without mutating saved preferences. It comes on the side
 /// where it was last (`server_home`): a This computer view there stays, with Server under it
-/// (the pair drag and drop needs); otherwise Server joins the first view of that side, or is
-/// alone on it. Server in its own window is shown there instead: nothing here changes.
+/// (the pair drag and drop needs); otherwise Server joins the first view of that side (that
+/// place keeps its tabs), or is alone on it. Server as a tab that is not active becomes the
+/// active tab where it is. Server in its own window is shown there instead: nothing here changes.
 ///
 /// Returns `(next_panel, prefer_bookmarks, files_reveal_opened_sidebar)`.
 pub fn reveal_dock_files_state(
@@ -1988,10 +2684,12 @@ pub fn reveal_dock_files_state(
     if panel.floats.holds(View::Files) {
         return (panel, false, files_reveal_opened_sidebar);
     }
-    if !panel.sides.shows(View::Files) {
+    if panel.sides.holds(View::Files) {
+        panel.sides = panel.sides.activate(View::Files);
+    } else {
         let mode = match panel.sides.get(server_home) {
-            Some(m) if m.shows_local_files() => PanelMode::BOTH_BROWSERS,
-            Some(m) => PanelMode::pair(m.first(), View::Files),
+            Some(m) if m.shows_local_files() => m.beside(View::LocalFiles, View::Files, false),
+            Some(m) => m.beside(m.first(), View::Files, false),
             None => PanelMode::FILES,
         };
         panel.sides = panel.sides.put(server_home, mode);
@@ -2003,23 +2701,26 @@ pub fn reveal_dock_files_state(
 }
 
 /// The side the bookmark shortcuts bring the list up on, and what that side shows then: the list
-/// with the side's browser (Server first), else with Recent, else alone. None: it is shown.
+/// above the side's browser (Server first), else above Recent, else alone (the place it is put
+/// above keeps its tabs). The list as a tab that is not active becomes the active tab where it
+/// is. None: it is shown.
 pub fn with_bookmarks(sides: Sides, home: Side) -> Option<(Side, PanelMode)> {
-    if sides.shows(View::Bookmarks) {
+    let b = View::Bookmarks;
+    if sides.shows(b) {
         return None;
+    }
+    if let Some(side) = sides.side_of(b) {
+        return Some((side, sides.get(side)?.activate(b)));
     }
     // Recent is drawn by the bookmark list: the list comes up on its side.
     let home = sides.side_of(View::Recent).unwrap_or(home);
     let m = sides.get(home);
-    let shows = |v: View| m.is_some_and(|m| m.shows(v));
-    let mode = if shows(View::Files) {
-        PanelMode::pair(View::Bookmarks, View::Files)
-    } else if shows(View::LocalFiles) {
-        PanelMode::pair(View::Bookmarks, View::LocalFiles)
-    } else if shows(View::Recent) {
-        PanelMode::pair(View::Bookmarks, View::Recent)
-    } else {
-        PanelMode::BOOKMARKS
+    let anchor = [View::Files, View::LocalFiles, View::Recent]
+        .into_iter()
+        .find(|v| m.is_some_and(|m| m.shows(*v)));
+    let mode = match (m, anchor) {
+        (Some(m), Some(a)) => m.beside(a, b, true),
+        _ => PanelMode::BOOKMARKS,
     };
     Some((home, mode))
 }
@@ -3434,7 +4135,7 @@ mod tests {
             for v in View::RAIL {
                 let on: Vec<Side> = Side::BOTH
                     .into_iter()
-                    .filter(|sd| st.sides.get(*sd).is_some_and(|m| m.shows(v)))
+                    .filter(|sd| st.sides.get(*sd).is_some_and(|m| m.holds(v)))
                     .collect();
                 assert!(on.len() <= 1, "{v:?} on {on:?}: {st:?}");
             }
@@ -4120,12 +4821,17 @@ mod tests {
     }
 
     #[test]
-    fn a_side_offers_the_halves_of_its_views_as_drop_zones() {
+    fn a_side_offers_the_quarters_and_middle_of_its_views_as_drop_zones() {
+        use View::LocalFiles;
         assert!(side_zones(None, 0.5).is_empty());
         let one = side_zones(Some(PanelMode::FILES), 0.3);
         assert_eq!(
             one,
-            vec![(Zone::Above(Files), 0.5), (Zone::Below(Files), 0.5)]
+            vec![
+                (Zone::Above(Files), 0.25),
+                (Zone::Middle(Files), 0.5),
+                (Zone::Below(Files), 0.25)
+            ]
         );
         let two = side_zones(Some(PanelMode::BOOKMARKS_FILES), 0.4);
         let zs: Vec<Zone> = two.iter().map(|z| z.0).collect();
@@ -4133,14 +4839,39 @@ mod tests {
             zs,
             vec![
                 Zone::Above(Bookmarks),
+                Zone::Middle(Bookmarks),
                 Zone::Below(Bookmarks),
                 Zone::Above(Files),
+                Zone::Middle(Files),
                 Zone::Below(Files)
             ]
         );
         let total: f32 = two.iter().map(|z| z.1).sum();
         assert!((total - 1.0).abs() < 1e-6);
-        assert!((two[0].1 - 0.2).abs() < 1e-6 && (two[2].1 - 0.3).abs() < 1e-6);
+        // Each view's quarter, half, quarter of its own share.
+        let shares: Vec<f32> = two.iter().map(|z| z.1).collect();
+        for (got, want) in shares.iter().zip([0.1, 0.2, 0.1, 0.15, 0.3, 0.15]) {
+            assert!((got - want).abs() < 1e-6, "{shares:?}");
+        }
+        // Where a pointer lands: the upper quarter of the first view stacks above it, its middle
+        // is the middle zone, past its share the second view's zones.
+        assert_eq!(zone_at_share(&two, 0.05), Some(Zone::Above(Bookmarks)));
+        assert_eq!(zone_at_share(&two, 0.2), Some(Zone::Middle(Bookmarks)));
+        assert_eq!(zone_at_share(&two, 0.35), Some(Zone::Below(Bookmarks)));
+        assert_eq!(zone_at_share(&two, 0.45), Some(Zone::Above(Files)));
+        assert_eq!(zone_at_share(&two, 0.7), Some(Zone::Middle(Files)));
+        assert_eq!(zone_at_share(&two, 0.95), Some(Zone::Below(Files)));
+        // A tab that is not drawn offers no zones of its own (its place is the drawn one's).
+        let tabs = PanelMode::FILES.with_tab(Files, LocalFiles);
+        let zs: Vec<Zone> = side_zones(Some(tabs), 0.5).iter().map(|z| z.0).collect();
+        assert_eq!(
+            zs,
+            vec![
+                Zone::Above(LocalFiles),
+                Zone::Middle(LocalFiles),
+                Zone::Below(LocalFiles)
+            ]
+        );
         // A share that is not a number still adds up.
         let wild: f32 = side_zones(Some(PanelMode::BOOKMARKS_FILES), f32::NAN)
             .iter()
@@ -4462,7 +5193,7 @@ mod tests {
     fn one_place(s: RailState) {
         for v in View::RAIL {
             assert!(
-                !(s.sides.shows(v) && s.floats.holds(v)),
+                !(s.sides.holds(v) && s.floats.holds(v)),
                 "{v:?} docked and in a window: {s:?}"
             );
         }
@@ -4763,6 +5494,865 @@ mod tests {
         assert!(!opened);
     }
 
+    // ------------------------------------------------------------ tabs
+
+    /// Server and This computer as tabs of one place on the left, This computer drawn.
+    fn browser_tabs() -> PanelMode {
+        PanelMode::FILES.with_tab(Files, View::LocalFiles)
+    }
+
+    /// Every view in at most one place (one side, drawn or as a tab, or its own window), at most
+    /// two places a side, a place's tabs one family, and Bookmarks and Recent never on different
+    /// sides.
+    fn whole(st: RailState) {
+        for v in View::RAIL {
+            let on: Vec<Side> = Side::BOTH
+                .into_iter()
+                .filter(|sd| st.sides.get(*sd).is_some_and(|m| m.holds(v)))
+                .collect();
+            assert!(on.len() <= 1, "{v:?} on {on:?}: {st:?}");
+            assert!(
+                !(st.sides.holds(v) && st.floats.holds(v)),
+                "{v:?} docked and in a window: {st:?}"
+            );
+        }
+        let (b, r) = (st.sides.side_of(Bookmarks), st.sides.side_of(Recent));
+        assert!(b.is_none() || r.is_none() || b == r, "{st:?}");
+        for m in Side::BOTH.into_iter().filter_map(|sd| st.sides.get(sd)) {
+            assert!(m.views().count() <= 2, "{m:?}");
+            // No second place, no second set of members; each place's drawn view is one of
+            // its members.
+            assert_eq!(m.second().is_none(), m.tabs[1] == 0, "{m:?}");
+            assert!(m.tabs[0] & m.first().bit() != 0, "{m:?}");
+            assert!(m.second().is_none_or(|b| m.tabs[1] & b.bit() != 0), "{m:?}");
+            assert_eq!(m.tabs[0] & m.tabs[1], 0, "a view in two places: {m:?}");
+            for v in m.views() {
+                let tabs = m.tabs(v);
+                assert!(tabs.contains(&v), "{m:?}");
+                assert!(tabs.iter().all(|t| t.family() == v.family()), "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn views_share_a_place_as_tabs_only_within_their_family() {
+        use View::LocalFiles;
+        let files = [Files, LocalFiles, Transfers];
+        let list = [Bookmarks, Recent];
+        for a in View::RAIL {
+            for b in View::RAIL {
+                let same = (files.contains(&a) && files.contains(&b))
+                    || (list.contains(&a) && list.contains(&b))
+                    || (a == QuickCommands && b == QuickCommands);
+                assert_eq!(middle_joins(a, b), same, "{a:?} on {b:?}");
+                assert_eq!(a.family() == b.family(), same);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drop_on_the_middle_of_a_view_tabs_with_it_or_takes_its_place() {
+        use View::LocalFiles;
+        let s = two(Some(PanelMode::FILES), Some(PanelMode::BOOKMARKS));
+        // The same family: a tab of that place, the active one.
+        let t = place(s, LocalFiles, Zone::Middle(Files));
+        let left = t.sides.left.expect("left");
+        assert!(left.holds(Files) && left.holds(LocalFiles));
+        assert!(left.shows(LocalFiles) && !left.shows(Files));
+        assert_eq!(left.tabs(LocalFiles), vec![Files, LocalFiles]);
+        assert_eq!(left.second(), None, "one place, not a stack");
+        assert_eq!(t.sides.right, Some(PanelMode::BOOKMARKS));
+        assert!(t.present(Files) && !t.is_shown(Files) && t.is_shown(LocalFiles));
+        // Another family: in that place instead; what it held is hidden (on no side).
+        let r = place(t, QuickCommands, Zone::Middle(LocalFiles));
+        assert_eq!(r.sides.left, Some(PanelMode::QUICK_COMMANDS));
+        assert!(!r.present(Files) && !r.present(LocalFiles));
+        // A view from the other side joins as a tab and leaves that side.
+        let s2 = two(Some(PanelMode::FILES), Some(PanelMode::alone(Transfers)));
+        let t2 = place(s2, Transfers, Zone::Middle(Files));
+        assert_eq!(t2.sides.right, None);
+        assert_eq!(
+            t2.sides.left.map(|m| m.tabs(Transfers)),
+            Some(vec![Files, Transfers])
+        );
+        assert_eq!(t2.last.get(Transfers), Side::Left);
+        // From the other place of the same side: it leaves that place.
+        let s3 = rs(PanelMode::pair(Files, Transfers), true);
+        let t3 = place(s3, Transfers, Zone::Middle(Files));
+        assert_eq!(t3.sides.left.map(|m| m.second()), Some(None));
+        assert_eq!(
+            t3.sides.left.map(|m| m.tabs(Transfers)),
+            Some(vec![Files, Transfers])
+        );
+        // A third tab joins and is active.
+        let t4 = place(t, Transfers, Zone::Middle(LocalFiles));
+        assert_eq!(
+            t4.sides.left.map(|m| m.tabs(Transfers)),
+            Some(vec![Files, LocalFiles, Transfers])
+        );
+        // On collapsed sides, or on a view that is gone, nothing changes.
+        let closed = RailState { open: false, ..s };
+        assert_eq!(place(closed, LocalFiles, Zone::Middle(Files)), closed);
+        assert_eq!(place(s, LocalFiles, Zone::Middle(Recent)), s);
+        for st in [t, r, t2, t3, t4] {
+            whole(st);
+        }
+    }
+
+    #[test]
+    fn a_drop_on_the_middle_of_itself_or_of_its_own_place_makes_it_active() {
+        use View::LocalFiles;
+        let s = rs(browser_tabs(), true);
+        let back = place(s, Files, Zone::Middle(LocalFiles));
+        assert_eq!(back.sides.left, Some(browser_tabs().activate(Files)));
+        assert!(back.is_shown(Files) && back.sides.holds(LocalFiles));
+        assert_eq!(place(s, LocalFiles, Zone::Middle(LocalFiles)), s);
+        let alone = rs(PanelMode::FILES, true);
+        assert_eq!(place(alone, Files, Zone::Middle(Files)), alone);
+    }
+
+    #[test]
+    fn the_quarters_of_a_view_stack_beside_its_place_and_keep_its_tabs() {
+        use View::LocalFiles;
+        let s = rs(browser_tabs(), true);
+        let above = place(s, Bookmarks, Zone::Above(LocalFiles));
+        let m = above.sides.left.expect("left");
+        assert_eq!((m.first(), m.second()), (Bookmarks, Some(LocalFiles)));
+        assert_eq!(m.tabs(LocalFiles), vec![Files, LocalFiles]);
+        let below = place(s, QuickCommands, Zone::Below(LocalFiles));
+        let m = below.sides.left.expect("left");
+        assert_eq!((m.first(), m.second()), (LocalFiles, Some(QuickCommands)));
+        assert_eq!(m.tabs(LocalFiles), vec![Files, LocalFiles]);
+        // A tab let go on a quarter of its own place leaves it, stacked beside the rest.
+        let out = place(s, LocalFiles, Zone::Below(LocalFiles));
+        assert_eq!(out.sides.left, Some(PanelMode::pair(Files, LocalFiles)));
+        let out = place(s, Files, Zone::Above(LocalFiles));
+        assert_eq!(out.sides.left, Some(PanelMode::pair(Files, LocalFiles)));
+        // A view alone in its place, on a quarter of itself: nothing changes (as before tabs).
+        let alone = rs(PanelMode::FILES, true);
+        assert_eq!(place(alone, Files, Zone::Above(Files)), alone);
+        assert_eq!(place(alone, Files, Zone::Below(Files)), alone);
+        // The edge strip adds beside the place, which keeps its tabs.
+        let edge = place(s, Bookmarks, Zone::Edge(Side::Left));
+        let m = edge.sides.left.expect("left");
+        assert_eq!((m.first(), m.second()), (Bookmarks, Some(LocalFiles)));
+        assert_eq!(m.tabs(LocalFiles), vec![Files, LocalFiles]);
+        // A view already there (as a tab) on the edge: shown, nothing else moves.
+        assert!(!edge_adds(s, Side::Left, Files));
+        let e = place(s, Files, Zone::Edge(Side::Left));
+        assert_eq!(e.sides.left, Some(browser_tabs().activate(Files)));
+        for st in [above, below, out, edge, e] {
+            whole(st);
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_tab_icon_shows_it_and_on_the_active_one_hides_it() {
+        use View::LocalFiles;
+        let s = rs(browser_tabs(), true);
+        // The icon of a tab that is not active: it becomes the active tab.
+        let c = click(s, Files);
+        assert_eq!(c.sides.left, Some(browser_tabs().activate(Files)));
+        assert!(c.is_shown(Files) && !c.is_shown(LocalFiles) && c.present(LocalFiles));
+        // The icon of the active tab: that view is hidden, the next one active; a place left
+        // with one view draws no tab row.
+        let h = click(s, LocalFiles);
+        assert_eq!(h.sides.left, Some(PanelMode::FILES));
+        assert!(h.open && !h.present(LocalFiles));
+        assert!(PanelMode::FILES.tab_rows(Slot::Files).is_empty());
+        // Collapsed sides: the icon of a tab opens them with it active.
+        let closed = rs(browser_tabs(), false);
+        let o = click(closed, Files);
+        assert!(o.open);
+        assert_eq!(o.sides.left, Some(browser_tabs().activate(Files)));
+        let o = click(closed, LocalFiles);
+        assert!(o.open && o.is_shown(LocalFiles));
+        assert_eq!(o.sides.left, Some(browser_tabs()));
+        // The tab row: a click selects, the x hides.
+        assert_eq!(select_tab(s, Files), c);
+        assert_eq!(select_tab(s, Bookmarks), s);
+        let x = close_tab(s, Files);
+        assert_eq!(x.sides.left, Some(PanelMode::LOCAL_FILES));
+        assert!(!x.present(Files));
+        // The menu: Hide is offered for a tab that is not active too.
+        assert!(menu_choices(s, Files).contains(&Choice::Hide));
+        assert_eq!(choose(s, Files, Choice::Hide), x);
+        // The Transfers shortcut on a Transfers tab behind another: it comes forward.
+        let tt = rs(
+            browser_tabs()
+                .with_tab(LocalFiles, Transfers)
+                .activate(Files),
+            true,
+        );
+        let shown = transfers_toggle(tt);
+        assert!(shown.is_shown(Transfers));
+        assert_eq!(
+            transfers_toggle(shown)
+                .sides
+                .left
+                .map(|m| m.shows(Transfers)),
+            Some(false)
+        );
+        whole(c);
+        whole(h);
+        whole(x);
+    }
+
+    #[test]
+    fn hiding_the_active_tab_makes_the_next_one_active() {
+        use View::LocalFiles;
+        let three = browser_tabs()
+            .with_tab(Files, Transfers)
+            .activate(LocalFiles);
+        assert_eq!(three.tabs(LocalFiles), vec![Files, LocalFiles, Transfers]);
+        // The tab to its right in rail order...
+        let a = three.without(LocalFiles).expect("left");
+        assert_eq!(a.first(), Transfers);
+        assert_eq!(a.tabs(Transfers), vec![Files, Transfers]);
+        // ...else the first.
+        let b = a.without(Transfers).expect("left");
+        assert_eq!(b, PanelMode::FILES);
+        // A tab that is not active leaves; the active one stays.
+        let c = three.without(Files).expect("left");
+        assert_eq!(c.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        assert_eq!(b.without(Files), None);
+        // Through the rail: hide promotes, and the sides stay open.
+        let s = rs(three, true);
+        let h = s.hide(LocalFiles);
+        assert!(h.open && h.is_shown(Transfers));
+        // The only view on its sides: the sides collapse and keep it.
+        let one = rs(PanelMode::FILES, true).hide(Files);
+        assert!(!one.open && one.sides.holds(Files));
+    }
+
+    #[test]
+    fn a_tab_goes_to_its_own_window_and_comes_back_as_a_tab() {
+        use View::LocalFiles;
+        let s = rs(browser_tabs(), true);
+        // A tab that is not active: it leaves its place for its window.
+        let w = place(s, Files, Zone::OwnWindow);
+        assert!(w.floats.holds(Files));
+        assert_eq!(w.sides.left, Some(PanelMode::LOCAL_FILES));
+        one_place(w);
+        // A click on its icon changes nothing (the window comes up).
+        assert_eq!(click(w, Files), w);
+        // Dropped back on the middle of This computer: a tab again, its window closed.
+        let back = place(w, Files, Zone::Middle(LocalFiles));
+        assert!(!back.floats.holds(Files));
+        assert_eq!(back.sides.left, Some(browser_tabs().activate(Files)));
+        // The active tab to its own window: the other tab is drawn.
+        let w2 = s.own_window(LocalFiles);
+        assert_eq!(w2.sides.left, Some(PanelMode::FILES));
+        assert!(w2.open);
+        // Its window closed: hidden, and a click docks it where it was last (alone there).
+        let closed = w2.close_window(LocalFiles);
+        assert!(!closed.present(LocalFiles));
+        assert_eq!(closed.last.get(LocalFiles), Side::Left);
+        for st in [w, back, w2, closed] {
+            whole(st);
+        }
+    }
+
+    #[test]
+    fn bookmarks_and_recent_share_a_place_as_tabs() {
+        let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
+        let t = place(s, Recent, Zone::Middle(Bookmarks));
+        let left = t.sides.left.expect("left");
+        assert_eq!(left.tabs(Recent), vec![Bookmarks, Recent]);
+        // The one list entity draws the active part only.
+        assert_eq!(left.slots(), vec![Slot::Sidebar(SidebarPart::Recent)]);
+        assert_eq!(
+            left.activate(Bookmarks).slots(),
+            vec![Slot::Sidebar(SidebarPart::Bookmarks)]
+        );
+        assert_eq!(
+            left.tab_rows(Slot::Sidebar(SidebarPart::Recent)),
+            vec![(Recent, vec![Bookmarks, Recent])]
+        );
+        // The bookmark shortcuts bring the list forward where it is.
+        assert_eq!(
+            with_bookmarks(t.sides, Side::Right),
+            Some((Side::Left, left.activate(Bookmarks)))
+        );
+        // Recent dropped in place of a view on the other side: the list follows it there, as a
+        // tab of the new place (never hidden by the move).
+        let s2 = two(Some(PanelMode::FILES), Some(PanelMode::BOOKMARKS));
+        let r = place(s2, Recent, Zone::Middle(Files));
+        assert_eq!(
+            r.sides.left,
+            Some(
+                PanelMode::alone(Recent)
+                    .with_tab(Recent, Bookmarks)
+                    .activate(Recent)
+            )
+        );
+        assert_eq!(r.sides.right, None);
+        assert!(r.present(Bookmarks) && r.is_shown(Recent));
+        // The same from the other place of its own side.
+        let s3 = rs(PanelMode::pair(Bookmarks, Files), true);
+        let r3 = place(s3, Recent, Zone::Middle(Files));
+        assert_eq!(
+            r3.sides.left,
+            Some(
+                PanelMode::alone(Recent)
+                    .with_tab(Recent, Bookmarks)
+                    .activate(Recent)
+            )
+        );
+        // The list's window takes both tabs.
+        let w = t.own_window(Recent);
+        assert!(w.floats.holds(Bookmarks) && w.floats.holds(Recent));
+        assert_eq!(w.sides.left, None);
+        for st in [t, r, w] {
+            whole(st);
+        }
+    }
+
+    #[test]
+    fn browsers_as_tabs_draw_one_at_a_time() {
+        use View::LocalFiles;
+        let m = browser_tabs();
+        // The files area shows the active browser only: never Both for tabs of one place.
+        assert_eq!(m.browsers(), Some(Browsers::Local));
+        assert_eq!(m.activate(Files).browsers(), Some(Browsers::Remote));
+        assert_eq!(m.slots(), vec![Slot::Files]);
+        assert_eq!(acting_side(m, Which::Remote), Which::Local);
+        assert_eq!(Sides::left_only(m).browsers_side(), None);
+        assert_eq!(
+            m.tab_rows(Slot::Files),
+            vec![(LocalFiles, vec![Files, LocalFiles])]
+        );
+        // Transfers active in that place: no browser is drawn.
+        let t = m.with_tab(LocalFiles, Transfers);
+        assert_eq!(t.browsers(), None);
+        assert_eq!(t.slots(), vec![Slot::Transfers]);
+        assert_eq!(t.tab_rows(Slot::Files), vec![]);
+        assert_eq!(
+            t.tab_rows(Slot::Transfers),
+            vec![(Transfers, vec![Files, LocalFiles, Transfers])]
+        );
+        // The plan lays out one browser.
+        let i = input((1200.0, 800.0), m);
+        let p = plan(&i);
+        assert!(p.local.is_shown() && !p.remote.is_shown(), "{p:?}");
+        // A reveal of the Server view brings its tab forward, where it is.
+        let d = Docking {
+            sides: Sides::left_only(m),
+            ..Docking::default()
+        };
+        let (r, _, _) = reveal_dock_files_state(d, Side::Right, true, false);
+        assert_eq!(r.sides.left, Some(m.activate(Files)));
+        assert_eq!(r.sides.right, None);
+        // Arranging the two puts them in two places.
+        let a = arrange_sides(Sides::left_only(m), Side::Left);
+        assert_eq!(a.browsers_side(), Some(Side::Left));
+    }
+
+    #[test]
+    fn tabs_are_saved_and_read_back_and_old_lists_read_as_before() {
+        use View::LocalFiles;
+        let m = PanelMode::pair(Files, Bookmarks).with_tab(Files, LocalFiles);
+        assert_eq!(m.to_list(), "files+local_files*,bookmarks");
+        assert_eq!(PanelMode::parse_list(&m.to_list()), Some(m));
+        let first_active = m.activate(Files);
+        assert_eq!(first_active.to_list(), "files+local_files,bookmarks");
+        assert_eq!(
+            PanelMode::parse_list(&first_active.to_list()),
+            Some(first_active)
+        );
+        // Written in another order: the star still says which is active.
+        assert_eq!(
+            PanelMode::parse_list("local_files+files*,bookmarks"),
+            Some(first_active)
+        );
+        assert_eq!(
+            PanelMode::parse_list("local_files+files,bookmarks"),
+            Some(m)
+        );
+        // Old lists (no `+`) read exactly as before.
+        assert_eq!(
+            PanelMode::parse_list("bookmarks,files"),
+            Some(PanelMode::BOOKMARKS_FILES)
+        );
+        assert_eq!(PanelMode::parse_list("files"), Some(PanelMode::FILES));
+        assert_eq!(
+            PanelMode::parse_list("files,files,recent,bookmarks"),
+            Some(PanelMode::pair(Files, Recent))
+        );
+        assert_eq!(PanelMode::BOOKMARKS_FILES.to_list(), "bookmarks,files");
+        // Unknown and repeated words are skipped; a view listed twice stays where read first.
+        assert_eq!(
+            PanelMode::parse_list(" files + nope + files + local_files* , files , bookmarks "),
+            Some(m)
+        );
+        assert_eq!(
+            PanelMode::parse_list("files+files*"),
+            Some(PanelMode::FILES)
+        );
+        assert_eq!(PanelMode::parse_list("nope+*,+"), None);
+        // A view of another family than its place's first is skipped there.
+        assert_eq!(
+            PanelMode::parse_list("files+bookmarks*,recent"),
+            Some(PanelMode::pair(Files, Recent))
+        );
+        // Both sides through the settings, and a view on both sides stays left.
+        // (A place of two families: `with_tab` does not check, the drop does; a hand-edited
+        // settings file could still say so.)
+        let d = Docking {
+            sides: Sides {
+                left: Some(m),
+                right: Some(PanelMode::alone(Transfers).with_tab(Transfers, QuickCommands)),
+            },
+            ..Docking::default()
+        };
+        let back = read_back(&written(d));
+        assert_eq!(back.sides.left, Some(m));
+        // The right side's mixed place is read as its first family only.
+        assert_eq!(back.sides.right, Some(PanelMode::alone(Transfers)));
+        let ok = Docking {
+            sides: Sides {
+                left: Some(m),
+                right: Some(PanelMode::alone(Transfers)),
+            },
+            ..Docking::default()
+        };
+        assert_eq!(read_back(&written(ok)).sides, ok.sides);
+        let tabs_right = Docking {
+            sides: Sides {
+                left: Some(PanelMode::QUICK_COMMANDS),
+                right: Some(PanelMode::BOOKMARKS.with_tab(Bookmarks, Recent)),
+            },
+            ..Docking::default()
+        };
+        assert_eq!(read_back(&written(tabs_right)).sides, tabs_right.sides);
+        let both = Docking::from_settings(
+            |k| match k {
+                keys::VIEWS => Some("files+local_files".to_string()),
+                keys::RIGHT_VIEWS => Some("local_files+transfers*".to_string()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(
+            both.sides.left,
+            Some(PanelMode::FILES.with_tab(Files, LocalFiles).activate(Files))
+        );
+        assert_eq!(both.sides.right, Some(PanelMode::alone(Transfers)));
+    }
+
+    /// The drop bands follow what is drawn when one browser of a shared files area is folded to
+    /// the switch bar: the switch is under the toolbar, the shown browser's row under the switch,
+    /// no divider; and with the Files view above a folded view, the Files place reaches the bar.
+    #[test]
+    fn a_folded_browser_puts_the_row_gap_under_the_switch_not_over_it() {
+        use View::LocalFiles;
+        let (row, bar, head) = (metrics::TAB_ROW, metrics::BAR, metrics::TOOLBAR);
+        let full = 400.0;
+        let gap_at = |spans: &[PlaceSpan]| -> Vec<(f32, f32)> {
+            // (top, height) of each gap, from the bands.
+            let mut top = 0.0;
+            let mut out = Vec::new();
+            for (z, h) in side_bands(spans) {
+                if z.is_none() {
+                    out.push((top, h));
+                }
+                top += h;
+            }
+            out
+        };
+        // This computer (a place with Transfers) above, Server folded below it.
+        let spans = place_spans(
+            LocalFiles,
+            Some((Files, 0.0)),
+            row,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Shown(200.0),
+                second: Part::Bar,
+            },
+        );
+        assert_eq!(gap_at(&spans), vec![(head + bar, row)]);
+        assert_eq!(spans[0].height, full);
+        // Server above folded, This computer (with Transfers) below: its row right under the
+        // switch, no grip before it.
+        let spans = place_spans(
+            Files,
+            Some((LocalFiles, row)),
+            0.0,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Bar,
+                second: Part::Shown(200.0),
+            },
+        );
+        assert_eq!(gap_at(&spans), vec![(head + bar, row)]);
+        assert_eq!(spans[1].height, full);
+        // Both shown: the first row under the toolbar, the second after the first half and
+        // the grip.
+        let spans = place_spans(
+            LocalFiles,
+            Some((Files, row)),
+            row,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Shown(150.0),
+                second: Part::Shown(150.0),
+            },
+        );
+        let first_h = head + row + 150.0;
+        assert_eq!(
+            gap_at(&spans),
+            vec![(head, row), (first_h + metrics::GRIP, row)]
+        );
+        // The Files view (a place with tabs) above a view folded to a bar: the Files place ends
+        // where the bar starts, whatever size the plan gave the Files view.
+        let spans = place_spans(
+            Files,
+            Some((Bookmarks, 0.0)),
+            row,
+            full,
+            SpanLayout::Slots {
+                fixed: Part::Bar.size(),
+                fixed_first: false,
+                divider: false,
+            },
+        );
+        assert_eq!(spans[0].height, full - bar);
+        assert_eq!(spans[1].height, bar);
+        assert_eq!(gap_at(&spans), vec![(0.0, row)]);
+        // The other view first with its planned size: the second place (with a row) after the
+        // grip.
+        let spans = place_spans(
+            Bookmarks,
+            Some((Files, row)),
+            0.0,
+            full,
+            SpanLayout::Slots {
+                fixed: 120.0,
+                fixed_first: true,
+                divider: true,
+            },
+        );
+        assert_eq!(spans[0].height, 120.0);
+        assert_eq!(gap_at(&spans), vec![(120.0 + metrics::GRIP, row)]);
+        // Never more than the side, never negative.
+        for sp in [
+            place_spans(Files, None, row, f32::NAN, SpanLayout::OneList),
+            place_spans(
+                Files,
+                Some((Bookmarks, row)),
+                row,
+                10.0,
+                SpanLayout::Slots {
+                    fixed: 500.0,
+                    fixed_first: false,
+                    divider: true,
+                },
+            ),
+        ] {
+            let total: f32 = sp.iter().map(|s| s.height).sum();
+            assert!(
+                sp.iter().all(|s| s.height >= 0.0) && total <= 10.0 + 1e-3,
+                "{sp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_let_go_on_its_own_row_lands_on_the_row_not_on_a_zone() {
+        use View::LocalFiles;
+        let one = side_bands(&[PlaceSpan {
+            view: LocalFiles,
+            height: 400.0,
+            rows_at: 0.0,
+            rows: metrics::TAB_ROW,
+        }]);
+        assert_eq!(
+            one,
+            vec![
+                (None, 24.0),
+                (Some(Zone::Above(LocalFiles)), 94.0),
+                (Some(Zone::Middle(LocalFiles)), 188.0),
+                (Some(Zone::Below(LocalFiles)), 94.0),
+            ]
+        );
+        // A press, a 3 px jitter and a release on the tab: the row, which cancels.
+        assert_eq!(band_at_share(&one, 12.0 / 400.0), Some(None));
+        assert_eq!(band_at_share(&one, 15.0 / 400.0), Some(None));
+        assert_eq!(
+            band_at_share(&one, 30.0 / 400.0),
+            Some(Some(Zone::Above(LocalFiles)))
+        );
+        // A row lower in its place (below a toolbar, or under a divider) cuts the zone it is in.
+        let two = side_bands(&[
+            PlaceSpan {
+                view: Bookmarks,
+                height: 200.0,
+                rows_at: 0.0,
+                rows: 0.0,
+            },
+            PlaceSpan {
+                view: Files,
+                height: 200.0,
+                rows_at: metrics::GRIP,
+                rows: metrics::TAB_ROW,
+            },
+        ]);
+        let total: f32 = two.iter().map(|b| b.1).sum();
+        assert!((total - 400.0).abs() < 1e-3);
+        assert_eq!(
+            two[3..],
+            [
+                (Some(Zone::Above(Files)), 6.0),
+                (None, 24.0),
+                (Some(Zone::Above(Files)), 38.0),
+                (Some(Zone::Middle(Files)), 88.0),
+                (Some(Zone::Below(Files)), 44.0),
+            ]
+        );
+        assert_eq!(
+            band_at_share(&two, (200.0 + 6.0 + 12.0) / 400.0),
+            Some(None)
+        );
+        // Without rows the bands are the zones of `side_zones`.
+        let plain = side_bands(&[PlaceSpan {
+            view: Files,
+            height: 100.0,
+            rows_at: 0.0,
+            rows: 0.0,
+        }]);
+        let zs: Vec<(Zone, f32)> = plain
+            .iter()
+            .map(|(z, h)| (z.expect("a zone"), h / 100.0))
+            .collect();
+        assert_eq!(zs, side_zones(Some(PanelMode::FILES), 1.0));
+        // Nothing offered, or nonsense: no band.
+        assert_eq!(band_at_share(&[], 0.5), None);
+        assert!(
+            side_bands(&[PlaceSpan {
+                view: Files,
+                height: f32::NAN,
+                rows_at: f32::NAN,
+                rows: f32::NAN,
+            }])
+            .iter()
+            .all(|b| b.1 == 0.0)
+        );
+    }
+
+    #[test]
+    fn a_folded_place_draws_no_tab_row_and_gives_its_height_back() {
+        use View::LocalFiles;
+        let modes = [
+            // Server above This computer with Transfers drawn: Transfers is the other half.
+            PanelMode::pair(Files, LocalFiles).with_tab(LocalFiles, Transfers),
+            // The bookmark list (Recent drawn) above Server.
+            PanelMode::pair(Bookmarks, Files)
+                .with_tab(Bookmarks, Recent)
+                .activate(Recent),
+            // Server and This computer as tabs, with the list.
+            PanelMode::pair(Bookmarks, Files).with_tab(Files, LocalFiles),
+        ];
+        let mut folded_seen = 0;
+        for mode in modes {
+            let rows: Vec<View> = mode.views().filter(|v| mode.tabs(*v).len() > 1).collect();
+            assert_eq!(rows.len(), 1, "{mode:?}");
+            for h in (60..900).step_by(10) {
+                let full = DockInput {
+                    height: h as f32,
+                    ..input((1200.0, 800.0), mode)
+                };
+                let (used, p, kept) = plan_with_tabs(&full);
+                assert_eq!(p, plan(&used));
+                for v in &kept {
+                    assert!(
+                        drawn_in(&p, mode, *v),
+                        "{mode:?} {h}: a row over a folded {v:?}"
+                    );
+                }
+                for v in rows.iter().filter(|v| !kept.contains(v)) {
+                    assert!(!drawn_in(&p, mode, *v), "{mode:?} {h}: {v:?} drawn, no row");
+                }
+                let given = used.height == full.height - kept.len() as f32 * metrics::TAB_ROW;
+                let all_off =
+                    used.height == (full.height - rows.len() as f32 * metrics::TAB_ROW).max(0.0);
+                assert!(given || all_off, "{mode:?} {h}: {}", used.height);
+                if kept.len() < rows.len() {
+                    folded_seen += 1;
+                }
+            }
+        }
+        assert!(folded_seen > 0, "a short side folds a place with tabs");
+        // A tall side keeps every row.
+        let m = modes[0];
+        let (used, _, kept) = plan_with_tabs(&input((1200.0, 1000.0), m));
+        assert_eq!(kept, vec![Transfers]);
+        assert_eq!(
+            used.height,
+            input((1200.0, 1000.0), m).height - metrics::TAB_ROW
+        );
+        // Without a browser nothing folds: every row stays.
+        let plain = PanelMode::pair(Bookmarks, QuickCommands).with_tab(Bookmarks, Recent);
+        let (_, _, kept) = plan_with_tabs(&DockInput {
+            height: 80.0,
+            ..input((1200.0, 800.0), plain)
+        });
+        assert_eq!(kept, vec![Recent]);
+    }
+
+    #[test]
+    fn arranging_the_browsers_keeps_the_other_tabs_of_their_place() {
+        use View::LocalFiles;
+        let three = browser_tabs()
+            .with_tab(LocalFiles, Transfers)
+            .activate(LocalFiles);
+        let a = arrange_sides(Sides::left_only(three), Side::Right);
+        assert_eq!(a.browsers_side(), Some(Side::Left));
+        let m = a.left.expect("left");
+        assert!(m.holds(Transfers), "{m:?}");
+        assert_eq!(m.first(), LocalFiles);
+        assert_eq!(m.tabs(Files), vec![Files, Transfers]);
+        // Server's place keeps its tabs; This computer comes from the other side, above it.
+        let s = Sides {
+            left: Some(PanelMode::alone(Transfers).with_tab(Transfers, Files)),
+            right: Some(PanelMode::LOCAL_FILES),
+        };
+        let a = arrange_sides(s, Side::Right);
+        assert_eq!(a.right, None);
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert_eq!(m.tabs(Files), vec![Files, Transfers]);
+        // This computer's place, Server from nowhere: below it.
+        let a = arrange_sides(
+            Sides::left_only(PanelMode::LOCAL_FILES.with_tab(LocalFiles, Transfers)),
+            Side::Right,
+        );
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert_eq!(m.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        // Both on one side in places of their own, This computer's with a drawn Transfers tab:
+        // both drawn, Transfers kept.
+        let split = PanelMode::two(LocalFiles, Files)
+            .with_tab(LocalFiles, Transfers)
+            .activate(Transfers);
+        assert!(
+            split.holds(Transfers) && !split.shows(LocalFiles),
+            "{split:?}"
+        );
+        let a = arrange_sides(Sides::left_only(split), Side::Right);
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert!(m.holds(Transfers), "{m:?}");
+        assert_eq!(m.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        assert_eq!(a.right, None);
+        whole(two(a.left, a.right));
+        // Nothing of either: the pair where Server was last.
+        let a = arrange_sides(Sides::left_only(PanelMode::BOOKMARKS), Side::Right);
+        assert_eq!(a.right, Some(PanelMode::BOTH_BROWSERS));
+        whole(two(a.left, a.right));
+    }
+
+    #[test]
+    fn the_quick_commands_shortcut_never_docks_a_view_that_went_to_its_window() {
+        use View::LocalFiles;
+        // The drawer replaced Server with This computer as tabs; Server then went to its window.
+        let before = Some(browser_tabs());
+        let s = rs(PanelMode::QUICK_COMMANDS, true).own_window(Files);
+        let s = RailState {
+            sides: Sides::left_only(PanelMode::QUICK_COMMANDS),
+            open: true,
+            ..s
+        };
+        let prev = QuickBack::of(before);
+        let (next, _) = qt(s, prev);
+        assert!(next.floats.holds(Files), "its window stays open");
+        assert_eq!(next.sides.left, Some(PanelMode::LOCAL_FILES));
+        one_place(next);
+        assert_eq!(
+            quick_saved_after_toggle(s, s.sides, prev).left,
+            Some(PanelMode::LOCAL_FILES)
+        );
+        // Everything it replaced is in windows now: the drawer is hidden as by its icon.
+        let s2 = RailState {
+            floats: s.floats.with(LocalFiles),
+            ..s
+        };
+        let (next, _) = qt(s2, prev);
+        assert!(next.floats.holds(Files) && next.floats.holds(LocalFiles));
+        assert!(!next.sides.holds(Files) && !next.sides.holds(LocalFiles));
+        assert_eq!(
+            QuickBack::of(before).off_windows(s2.floats),
+            QuickBack::Empty
+        );
+    }
+
+    #[test]
+    fn every_view_is_in_one_place_over_tabs_whatever_is_dropped() {
+        use View::LocalFiles;
+        let zones = |s: RailState| {
+            let mut z: Vec<Zone> = Side::BOTH.into_iter().map(Zone::Edge).collect();
+            z.push(Zone::OwnWindow);
+            for v in s.sides.views() {
+                z.push(Zone::Above(v));
+                z.push(Zone::Middle(v));
+                z.push(Zone::Below(v));
+            }
+            z
+        };
+        let starts = [
+            rs(browser_tabs(), true),
+            two(
+                Some(browser_tabs().with_tab(Files, Transfers)),
+                Some(PanelMode::BOOKMARKS.with_tab(Bookmarks, Recent)),
+            ),
+            two(
+                Some(PanelMode::BOOKMARKS),
+                Some(PanelMode::pair(Files, QuickCommands)),
+            ),
+            rs(PanelMode::pair(LocalFiles, Files), false),
+        ];
+        let mut states: Vec<RailState> = starts.to_vec();
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for st in &states {
+                for v in View::RAIL {
+                    for z in zones(*st) {
+                        next.push(place(*st, v, z));
+                    }
+                    next.push(click(*st, v));
+                    next.push(close_tab(*st, v));
+                }
+            }
+            next.sort_by_key(|s| format!("{s:?}"));
+            next.dedup();
+            states = next;
+        }
+        assert!(states.len() > 100, "{}", states.len());
+        for st in states {
+            whole(st);
+            // Back through the settings: the same sides (the windows are their own list).
+            let d = Docking {
+                sides: st.sides,
+                floats: st.floats,
+                ..Docking::default()
+            };
+            let back = Docking::from_settings_using(
+                |k| {
+                    written(d)
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                },
+                |_| None,
+                |_| st.floats,
+            );
+            assert_eq!(back.sides, st.sides, "{st:?}");
+        }
+    }
+
     #[test]
     fn an_icon_let_go_from_the_floating_toolbar_lands_in_the_zone_drawn_there() {
         // The edge strips, inside the toolbar (the row from 38 to 1000 here).
@@ -4777,17 +6367,22 @@ mod tests {
         assert_eq!(edge_at(10.0, 38.0, 1000.0), None);
         assert_eq!(edge_at(1000.0, 38.0, 1000.0), None);
         assert_eq!(edge_at(f32::NAN, 38.0, 1000.0), None);
-        // The halves of the docked views, by their drawn shares.
+        // The quarters and middles of the docked views, by their drawn shares.
         let zones = side_zones(Some(PanelMode::BOOKMARKS_FILES), 0.4);
         assert_eq!(
-            zone_at_share(&zones, 0.1),
+            zone_at_share(&zones, 0.05),
             Some(Zone::Above(View::Bookmarks))
         );
         assert_eq!(
-            zone_at_share(&zones, 0.3),
+            zone_at_share(&zones, 0.35),
             Some(Zone::Below(View::Bookmarks))
         );
+        assert_eq!(
+            zone_at_share(&zones, 0.2),
+            Some(Zone::Middle(View::Bookmarks))
+        );
         assert_eq!(zone_at_share(&zones, 0.5), Some(Zone::Above(View::Files)));
+        assert_eq!(zone_at_share(&zones, 0.7), Some(Zone::Middle(View::Files)));
         assert_eq!(zone_at_share(&zones, 0.9), Some(Zone::Below(View::Files)));
         // Past the end (rounding): the last zone; a side that offers none: none.
         assert_eq!(zone_at_share(&zones, 1.0), Some(Zone::Below(View::Files)));
