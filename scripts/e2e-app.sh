@@ -24,6 +24,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.cargo/bin:$PATH"
 OUT=${1:-$ROOT/target/e2e-app}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT" "$OUT/exports"
 DATA="$OUT/data"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }

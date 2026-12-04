@@ -2421,7 +2421,10 @@ fn set_sync_auto_state(state: crate::sync_auto::AutoSyncState, cx: &mut App) {
         .try_global::<crate::sync_auto::SyncAutoGlobal>()
         .is_none()
     {
-        cx.set_global(crate::sync_auto::SyncAutoGlobal { state });
+        cx.set_global(crate::sync_auto::SyncAutoGlobal {
+            state,
+            ..Default::default()
+        });
         return;
     }
     let changed = cx

@@ -46,6 +46,11 @@ behaviour of the window itself.
   `usage.md`), offers "save password?" after a login with a typed password (password method, or that single
   keyboard-interactive prompt), updates
   last-used and history, reports failed startup forwards in the tab, and resolves jump-host references at connect time.
+* **Lasting status instead of one-off toasts** (implicit-state audit item 16; pure rules in `lasting_status.rs`, `streams::logging`, `sync_auto::SyncWaiting`, `update::status`):
+  * *Keychain unavailable.* When the system keychain does not answer (or the wait was cancelled), the first connection says so in a toast, and the reason is kept for the session (`lasting_status::keychain_failed`). Every later tab's SSH password or key passphrase question, and the RDP/VNC password box, shows "Saved passwords are not being used: ..." until the keychain answers (a successful "Try again" or read) or the secret backend changes.
+  * *Logging stopped for a tab.* "Stop logging this tab" survives reconnects (`LogMeta::stopped`). When the settings in force would log the tab, it shows "LOG OFF" on the tab, as a status bar chip (click starts logging) and as "Log off" on the toolbar Log widget (click starts logging). Starting clears it.
+  * *Sync updates waiting.* The periodic header check keeps the result in `SyncAutoGlobal::waiting`, so every window's status bar shows "Sync updates (rN)" (click opens Sync) and Settings, Updates and sync, shows the line with **Dismiss**. It goes when the updates are applied (the Sync dialog's apply, or a later check that finds nothing newer), when the check is turned off, or when dismissed; a dismissal covers that revision only and lasts until the app is restarted (it is not stored). The toast is made once per file, across windows.
+  * *Update checks off, skipped version.* See `docs/features/updates.md`: the Updates row names why the automatic check is off, and a Skipped version row has Reset.
 * **Secrets**: the store resolves the backend once (OS keychain when it works, else the encrypted vault). With the vault, the
   master password is created on first need, asked once per run when a connection has a saved password, lockable, changeable, and
   locked automatically after the idle time set in Settings. Secrets are never shown unless revealed after re-entering the master

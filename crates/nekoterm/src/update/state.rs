@@ -49,6 +49,12 @@ pub fn interval_for(channel: Channel) -> u64 {
     }
 }
 
+/// A skipped version that is not newer than the running build means nothing: the update to it (or to
+/// something newer) was installed. The Updates page does not show it, and it is cleared.
+pub fn skip_is_stale(skipped: Option<Version>, running: Option<Version>) -> bool {
+    matches!((skipped, running), (Some(s), Some(r)) if s <= r)
+}
+
 /// The version this build runs, parsed strictly. `None` (never a fallback such as `0.0.0`, which
 /// would offer every release forever) turns updating off.
 pub fn parse_running(cargo_pkg_version: &str) -> Option<Version> {
@@ -485,6 +491,12 @@ impl<F: Held> Machine<F> {
         self.record.skipped = Some(v);
         self.drop_file();
         Some(v)
+    }
+
+    /// "Reset" next to the skipped version: the automatic check may offer it again. Remembered in
+    /// memory (the caller removes the stored row). Returns the version that was skipped, if any.
+    pub fn clear_skipped(&mut self) -> Option<Version> {
+        self.record.skipped.take()
     }
 
     // ---- installing
@@ -1259,6 +1271,24 @@ mod tests {
     }
 
     #[test]
+    fn resetting_the_skip_clears_it_and_the_automatic_check_offers_it_again() {
+        let (mut m, _) = ready();
+        m.load_record(None, None); // the first load from the store: after it the memory is the truth
+        assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
+        assert_eq!(m.record().skipped(), Some(v(0, 2, 0)));
+        assert_eq!(m.clear_skipped(), Some(v(0, 2, 0)));
+        assert_eq!(
+            m.record().skipped(),
+            None,
+            "the Updates page has nothing to show"
+        );
+        assert_eq!(m.clear_skipped(), None, "a second reset finds nothing");
+        // A reload that read the store before the reset reached it cannot bring the skip back.
+        m.load_record(Some(50), Some(v(0, 2, 0)));
+        assert_eq!(m.record().skipped(), None);
+    }
+
+    #[test]
     fn skip_records_the_offered_version_only_and_drops_a_held_file() {
         let mut m = machine();
         assert_eq!(m.skip_offered(), None);
@@ -1695,6 +1725,30 @@ mod tests {
                 Channel::ReleaseCandidates
             ),
             Duration::from_secs(1200)
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_skip_tests {
+    use super::*;
+
+    #[test]
+    fn a_skip_at_or_below_the_running_version_is_stale() {
+        let v = |a, b, c| Version::new(a, b, c);
+        assert!(!skip_is_stale(None, Some(v(0, 1, 0))));
+        assert!(
+            !skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 1, 0))),
+            "still ahead"
+        );
+        assert!(
+            skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 2, 0))),
+            "installed"
+        );
+        assert!(skip_is_stale(Some(v(0, 2, 0)), Some(v(0, 3, 0))), "passed");
+        assert!(
+            !skip_is_stale(Some(v(0, 2, 0)), None),
+            "no running version: nothing to compare"
         );
     }
 }
