@@ -72,6 +72,9 @@ struct State {
     queue: VecDeque<Queued>,
     queued_bytes: usize,
     ended: bool,
+    /// The peer sent SSH_MSG_CHANNEL_CLOSE (an explicit `ChannelMsg::Close`). A channel that ends
+    /// without one was dropped with its transport.
+    peer_closed: bool,
     eof: bool,
     waker: Option<Waker>,
 }
@@ -215,7 +218,13 @@ impl Pipe {
                                 st.eof = true;
                                 st.queue.push_back(Queued::Eof);
                             }
-                            Some(ChannelMsg::Close) | None => {
+                            Some(ChannelMsg::Close) => {
+                                st.peer_closed = true;
+                                st.ended = true;
+                                sh.wake(&mut st);
+                                return;
+                            }
+                            None => {
                                 st.ended = true;
                                 sh.wake(&mut st);
                                 return;
@@ -282,6 +291,13 @@ impl Pipe {
         if prev.saturating_add(n32) >= CREDIT_STEP {
             self.credit_notify.notify_one();
         }
+    }
+
+    /// Did the peer end this channel with an explicit close message? Only meaningful after `next`
+    /// returned `End`. `false` for a channel that was stopped locally or that ended because its
+    /// transport went away (russh then drops the channel's receiver without a `Close`).
+    pub(crate) fn peer_closed(&self) -> bool {
+        self.shared.lock().peer_closed
     }
 
     /// Stop now (we closed the channel ourselves): queued data is dropped, `next` returns `End`.
@@ -774,5 +790,46 @@ mod tests {
             w.notify.notified().await;
         }
         assert_eq!(w.closes.load(Ordering::Relaxed), 1);
+    }
+
+    /// Wait for `End` (the drain task needs a moment to run).
+    async fn drain_to_end(pipe: &Pipe) {
+        loop {
+            if matches!(pipe.next().await, Item::End) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_explicit_close_message_is_recorded_as_the_peer_closing() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        tx.send(ChannelMsg::Data {
+            data: Bytes::from_static(b"bye"),
+        })
+        .unwrap();
+        tx.send(ChannelMsg::Close).unwrap();
+        drain_to_end(&pipe).await;
+        assert!(pipe.peer_closed(), "the server sent CHANNEL_CLOSE");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_channel_dropped_with_its_transport_is_not_a_peer_close() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        // The connection task died: russh drops the channel's sender without a `Close`.
+        drop(tx);
+        drain_to_end(&pipe).await;
+        assert!(!pipe.peer_closed(), "no close message arrived");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_the_pipe_ourselves_is_not_a_peer_close() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        pipe.stop();
+        drain_to_end(&pipe).await;
+        assert!(!pipe.peer_closed());
     }
 }

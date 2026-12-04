@@ -124,8 +124,10 @@ pub mod notes {
 /// Sizes of the docked Files view's parts, in logical pixels. The drawing code uses these same
 /// numbers, so the plan below is what is on screen.
 pub mod metrics {
-    /// The icon rail at the window's left edge (always shown, also with the panel collapsed).
-    pub const RAIL_W: f32 = 38.0;
+    /// The toolbar's width at its first place, the window's left edge with icons only (the code
+    /// takes it from `rail_place`; the tests measure the old layout with it).
+    #[cfg(test)]
+    pub const RAIL_W: f32 = crate::rail_place::metrics::CELL;
     /// The one line that says side by side was refused (see [`super::notes::STACKED`]).
     pub const NOTE_BAR: f32 = 20.0;
     /// The one toolbar of the files area.
@@ -1379,6 +1381,38 @@ pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)>
         out.push((Zone::Below(b), rest / 2.0));
     }
     out
+}
+
+/// The width of the strip at each edge of the window's body (inside an attached toolbar) that
+/// takes a dragged icon: the view alone on that side.
+pub const EDGE_STRIP: f32 = 56.0;
+
+/// The edge strip under `x`, for a body row from `start` to `end` (window coordinates, the
+/// toolbar left out): None between the strips.
+pub fn edge_at(x: f32, start: f32, end: f32) -> Option<Side> {
+    if !x.is_finite() || x < start || x >= end {
+        None
+    } else if x < start + EDGE_STRIP {
+        Some(Side::Left)
+    } else if x >= end - EDGE_STRIP {
+        Some(Side::Right)
+    } else {
+        None
+    }
+}
+
+/// The zone at `frac` of a side's height (0 at its top) among `zones` as [`side_zones`] gives
+/// them (each with its share, top to bottom). None for a side that offers none.
+pub fn zone_at_share(zones: &[(Zone, f32)], frac: f32) -> Option<Zone> {
+    let frac = if frac.is_finite() { frac } else { 0.0 };
+    let mut top = 0.0;
+    for (z, share) in zones {
+        top += share;
+        if frac < top {
+            return Some(*z);
+        }
+    }
+    zones.last().map(|(z, _)| *z)
 }
 
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
@@ -4580,6 +4614,41 @@ mod tests {
         let (next, _, opened) = reveal_dock_files_state(d, Side::Left, false, false);
         assert_eq!(next, d);
         assert!(!opened);
+    }
+
+    #[test]
+    fn an_icon_let_go_from_the_floating_toolbar_lands_in_the_zone_drawn_there() {
+        // The edge strips, inside the toolbar (the row from 38 to 1000 here).
+        assert_eq!(edge_at(40.0, 38.0, 1000.0), Some(Side::Left));
+        assert_eq!(
+            edge_at(38.0 + EDGE_STRIP - 0.5, 38.0, 1000.0),
+            Some(Side::Left)
+        );
+        assert_eq!(edge_at(500.0, 38.0, 1000.0), None);
+        assert_eq!(edge_at(999.0, 38.0, 1000.0), Some(Side::Right));
+        // On the toolbar or outside the row: no strip.
+        assert_eq!(edge_at(10.0, 38.0, 1000.0), None);
+        assert_eq!(edge_at(1000.0, 38.0, 1000.0), None);
+        assert_eq!(edge_at(f32::NAN, 38.0, 1000.0), None);
+        // The halves of the docked views, by their drawn shares.
+        let zones = side_zones(Some(PanelMode::BOOKMARKS_FILES), 0.4);
+        assert_eq!(
+            zone_at_share(&zones, 0.1),
+            Some(Zone::Above(View::Bookmarks))
+        );
+        assert_eq!(
+            zone_at_share(&zones, 0.3),
+            Some(Zone::Below(View::Bookmarks))
+        );
+        assert_eq!(zone_at_share(&zones, 0.5), Some(Zone::Above(View::Files)));
+        assert_eq!(zone_at_share(&zones, 0.9), Some(Zone::Below(View::Files)));
+        // Past the end (rounding): the last zone; a side that offers none: none.
+        assert_eq!(zone_at_share(&zones, 1.0), Some(Zone::Below(View::Files)));
+        assert_eq!(
+            zone_at_share(&zones, f32::NAN),
+            Some(Zone::Above(View::Bookmarks))
+        );
+        assert_eq!(zone_at_share(&[], 0.5), None);
     }
 }
 
