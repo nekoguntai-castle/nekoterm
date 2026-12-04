@@ -937,11 +937,6 @@ pub struct Root {
     window_id: gpui::WindowId,
     /// The tabs (layout, active pane id, strip title) and the one map of every pane's state.
     ws: Workspace<PaneState>,
-    /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
-    /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
-    broadcast: Broadcast,
-    /// Last broadcast active state mirrored onto pane `TerminalView`s in this window.
-    broadcast_views_on: bool,
     /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
     /// (`quick_save`). A private tab is never in it.
     quick_saves: crate::quick_save::Tracker<PaneId>,
@@ -1182,7 +1177,6 @@ pub struct Root {
     sync_check_task: Option<Task<()>>,
     /// The one-time shell integration hint's checks (`shell_hint`); ends once it is shown.
     shell_hint_task: Option<Task<()>>,
-    sync_noticed: Option<(u64, [u8; 32])>,
     sync_check_gen: u64,
     /// Shared update controller (`AppRuntime`).
     update: Entity<crate::update::UpdateController>,
@@ -1607,8 +1601,6 @@ impl Root {
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
-            broadcast: Broadcast::default(),
-            broadcast_views_on: false,
             quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
             only_dir_initial: false,
@@ -1738,7 +1730,6 @@ impl Root {
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
             shell_hint_task: None,
-            sync_noticed: None,
             sync_check_gen: 0,
             closing_window: false,
             _subs: Vec::new(),
@@ -2566,6 +2557,9 @@ impl Root {
                     SshEvent::LeaveFiles => {}
                     SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
+                    SshEvent::SeparateConnection => {
+                        this.separate_connection_question(id, window, cx)
+                    }
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
@@ -3158,31 +3152,24 @@ impl Root {
         {
             svc.ssh_pool().detach_all();
         }
-        for (_, p) in self.ws.panes() {
-            if let Pane::Ssh(v) = &p.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
-        }
-        for d in &self.docks {
-            if let Pane::Ssh(v) = &d.state.view {
-                v.update(cx, |v, _| {
-                    v.set_sharing_enabled(settings.ssh_connection_sharing)
-                });
-            }
-        }
         self.apply_to_panes(window, cx);
         self.apply_sizes(window, cx);
         if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
             self.resize_all(window, cx);
+        }
+        if crate::lasting_status::backend_change_clears(
+            (old.secret_backend, old.secret_backend_resolved),
+            (settings.secret_backend, settings.secret_backend_resolved),
+        ) {
+            // A real change of the secret backend: what was said about the old one no longer holds.
+            crate::lasting_status::keychain_ok();
         }
         let path_changed =
             crate::sync_ui::sync_path_of(&old) != crate::sync_ui::sync_path_of(&settings);
         let auto_changed = crate::sync_ui::sync_auto_check_of(&old)
             != crate::sync_ui::sync_auto_check_of(&settings);
         if path_changed {
-            self.sync_noticed = None;
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
         }
         if path_changed
             || auto_changed
@@ -3495,10 +3482,25 @@ impl Root {
         Rect::new(t.x, t.y, t.w, t.h)
     }
 
+    /// The logging (or casting) mark of one pane: `REC` while it records, a failure, or "log off"
+    /// for a pane the user stopped logging that the settings would otherwise log
+    /// (`streams::logging::tab_badge`).
+    fn pane_log_badge(&self, id: PaneId, cx: &gpui::App) -> Option<&'static str> {
+        let ps = self.ws.pane(id)?;
+        let v = ps.view.terminal(cx)?;
+        let vr = v.read(cx);
+        crate::streams::logging::tab_badge(
+            &vr.log_status(),
+            vr.is_casting(),
+            ps.log.excluded(&self.settings.session_log),
+        )
+    }
+
     fn build_status_bar(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let model = self.status_bar_model(cx)?;
         let root_transfers = cx.weak_entity();
         let root_sync = cx.weak_entity();
+        let root_log = cx.weak_entity();
         Some(crate::status_bar::render_status_bar(
             &model,
             &self.palette,
@@ -3510,6 +3512,11 @@ impl Root {
             Some(move |window: &mut Window, cx: &mut gpui::App| {
                 let _ = root_sync.update(cx, |this, cx| {
                     this.open_dialog(DialogKind::Sync, window, cx);
+                });
+            }),
+            Some(move |_window: &mut Window, cx: &mut gpui::App| {
+                let _ = root_log.update(cx, |this, cx| {
+                    this.toggle_logging(cx);
                 });
             }),
         ))
@@ -3564,6 +3571,14 @@ impl Root {
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
+        let logging_stopped = self.ws.active_pane().is_some_and(|(_, ps)| {
+            ps.view.terminal(cx).is_some() && ps.log.excluded(&self.settings.session_log)
+        });
+        let casting = self
+            .ws
+            .active_pane()
+            .and_then(|(_, ps)| ps.view.terminal(cx))
+            .is_some_and(|v| v.read(cx).is_casting());
         let sync_indicator = if self.is_temporary_session(cx) {
             None
         } else {
@@ -3573,7 +3588,10 @@ impl Root {
                 .try_global::<crate::sync_auto::SyncAutoGlobal>()
                 .map(|g| g.state.clone())
                 .unwrap_or_default();
-            crate::sync_auto::status_badge(&auto_state, auto_on, has_path)
+            let waiting = cx
+                .try_global::<crate::sync_auto::SyncAutoGlobal>()
+                .and_then(|g| g.waiting.badge());
+            crate::sync_auto::status_badge(&auto_state, auto_on, has_path).or(waiting)
         };
         Some(crate::status_bar::StatusBarModel::build(
             crate::status_bar::StatusBarInput {
@@ -3582,7 +3600,9 @@ impl Root {
                 grid,
                 scrollback,
                 logging,
-                broadcast: self.broadcast.scope(),
+                logging_stopped,
+                casting,
+                broadcast: self.effective_broadcast(cx).scope(),
                 active_transfers,
                 sync_indicator,
             },
@@ -4960,6 +4980,92 @@ impl Root {
         self.connect_pane_with_mode(pane, false, auto, window, cx)
     }
 
+    /// One entry per SSH pane of this window that runs on a live connection: tabs' panes (labelled
+    /// with the tab) and docked Files panes (a tab number of their own).
+    fn collect_sharers(&self, cx: &gpui::App) -> Vec<crate::share_chip::Sharer> {
+        let wid = self.window_id.as_u64();
+        let mut out = Vec::new();
+        for t in &self.ws.tabs {
+            for id in t.all_panes() {
+                let Some(Pane::Ssh(v)) = self.ws.pane(id).map(|p| &p.view) else {
+                    continue;
+                };
+                if let Some(conn) = v.read(cx).share_conn_id() {
+                    out.push(crate::share_chip::Sharer {
+                        conn,
+                        window: wid,
+                        tab: t.id,
+                        view: v.entity_id().as_u64(),
+                        label: t.title.clone(),
+                    });
+                }
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view
+                && let Some(conn) = v.read(cx).share_conn_id()
+            {
+                out.push(crate::share_chip::Sharer {
+                    conn,
+                    window: wid,
+                    tab: (1 << 63) | v.entity_id().as_u64(),
+                    view: v.entity_id().as_u64(),
+                    label: "Files panel".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Publish this window's SSH panes for the Shared chips, and redraw the other windows when that
+    /// changed what anyone can see. Called from the events that change it (a pane's connection, a
+    /// tab or dock coming or going, a window closing); no draw code writes it.
+    fn sync_share_roster(&self, cx: &mut Context<Self>) {
+        // A closing window has forgotten its panes and must not list them again.
+        if self.closing_window {
+            return;
+        }
+        let list = self.collect_sharers(cx);
+        if crate::share_chip::publish(self.window_id.as_u64(), list, cx) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// "Use a separate connection" on the Shared chip of a pane: ask, then reconnect the pane on its
+    /// own connection (the other tabs keep theirs and the tunnels on it).
+    fn separate_connection_question(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.pane_any(id).map(|p| p.title.clone()) else {
+            return;
+        };
+        let siblings = match self.pane_any(id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => v.read(cx).share_conn_id().map_or(0, |c| {
+                crate::share_chip::siblings_for_view(c, v.entity_id().as_u64(), cx)
+            }),
+            _ => 0,
+        };
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "Use a separate connection?".into(),
+            message: crate::share_chip::separate_question(&title, siblings),
+            confirm_label: "Reconnect".into(),
+            danger: true,
+            starts_on_confirm: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |window, cx| {
+                this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
     /// Connect a pane's session again on a brand-new independent SSH transport.
     fn connect_pane_again_fresh(
         &mut self,
@@ -5240,6 +5346,8 @@ impl Root {
     }
 
     fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
         // The window is named after the application and the active pane's working directory. A
         // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
         // and often noise.
@@ -5284,48 +5392,27 @@ impl Root {
         }
     }
 
+    /// The broadcast as this window sees it. The one owner is in the window hub; a window keeps
+    /// no copy.
     fn effective_broadcast(&self, cx: &gpui::App) -> Broadcast {
-        if self.broadcast.is_on() {
-            self.broadcast.clone()
-        } else {
-            crate::window_hub::global_broadcast(cx)
-        }
+        crate::window_hub::broadcast_for(self.window_id, cx)
     }
 
-    pub(crate) fn stop_local_broadcast_quietly(&mut self, cx: &mut Context<Self>) {
-        if self.broadcast.stop() {
-            self.sync_broadcast_views(cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn sync_broadcast_views_with(&mut self, global: &Broadcast, cx: &mut Context<Self>) {
-        let active_bc = if self.broadcast.is_on() {
-            &self.broadcast
-        } else {
-            global
-        };
-        let on = active_bc.is_on();
-        if !on && !self.broadcast_views_on {
-            return;
-        }
-        self.broadcast_views_on = on;
+    /// The one place a pane's broadcast flag is computed: member of the broadcast this window
+    /// sees. Called by the hub after every change of the owner, by every path that adds or moves
+    /// a pane into this window; nothing writes it at draw time.
+    pub(crate) fn derive_broadcast_flags(&mut self, cx: &mut Context<Self>) {
+        let bc = self.effective_broadcast(cx);
         let views: Vec<_> = self
             .ws
             .panes()
-            .filter_map(|(id, p)| {
-                let active = on && active_bc.contains(id);
-                p.view.terminal(cx).map(|tv| (tv, active))
-            })
+            .filter_map(|(id, p)| p.view.terminal(cx).map(|tv| (tv, bc.contains(id))))
             .collect();
         for (v, active) in views {
-            v.update(cx, |v, _| v.set_broadcast_active(active));
+            if v.read(cx).broadcast_flag() != active {
+                v.update(cx, |v, _| v.set_broadcast_active(active));
+            }
         }
-    }
-
-    fn sync_broadcast_views(&mut self, cx: &mut Context<Self>) {
-        let global = crate::window_hub::global_broadcast(cx);
-        self.sync_broadcast_views_with(&global, cx);
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5741,6 +5828,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        // Its panes leave the roster; the other windows' chips follow.
+        crate::share_chip::forget_window(self.window_id.as_u64(), cx);
+        cx.refresh_windows();
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
@@ -5866,6 +5956,7 @@ impl Root {
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
+        self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
         let moved_ssh: Vec<gpui::EntityId> = detached
             .panes
@@ -5912,20 +6003,19 @@ impl Root {
         self.tab_tear_off_hint.set(false);
 
         let mut pending_toast = None;
-        if self.broadcast.is_on() {
-            if self.broadcast.active_scope_tab() == Some(tab_id) {
-                self.broadcast.stop();
-                self.sync_broadcast_views(cx);
-                let msg =
-                    "Broadcast stopped: the broadcast tab moved to another window.".to_string();
-                if self.ws.is_empty() {
-                    pending_toast = Some(msg);
-                } else {
-                    self.toast(ToastLevel::Info, msg, cx);
-                }
+        // A broadcast of this tab ends (the hub owns it and says why); any other keeps going.
+        if let Some(ended) = crate::window_hub::broadcast_tab_moved(self.window_id, tab_id, cx) {
+            self.derive_broadcast_flags(cx);
+            let msg = ended.message().to_string();
+            if self.ws.is_empty() {
+                pending_toast = Some(msg);
             } else {
-                self.broadcast_reconcile(false, cx);
+                self.toast(ToastLevel::Info, msg, cx);
             }
+        } else {
+            // Its panes are in no window until the other window adopts them: the hub must not
+            // take them for closed (it checks again when the move is done).
+            crate::window_hub::broadcast_transfer_begin(&moved_ids, cx);
         }
 
         if !self.ws.is_empty() {
@@ -5962,8 +6052,9 @@ impl Root {
         self.x11_asks.extend(asks.x11);
         self.agent_fwd_asks.extend(asks.agent_fwd);
         self.select(idx, window, cx);
-        self.sync_broadcast_views(cx);
+        self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
+        self.sync_share_roster(cx);
         self.pump_agent_fwd_asks(window, cx);
         cx.notify();
         inserted_tab_id
@@ -6005,8 +6096,14 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
-    pub(crate) fn local_broadcast_is_on_for_test(&self) -> bool {
-        self.broadcast.is_on()
+    pub(crate) fn pane_broadcast_flag_for_test(&self, id: PaneId, cx: &gpui::App) -> Option<bool> {
+        let tv = self.ws.pane(id)?.view.terminal(cx)?;
+        Some(tv.read(cx).broadcast_flag())
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn broadcast_seen_by_this_window_is_on_for_test(&self, cx: &gpui::App) -> bool {
+        self.effective_broadcast(cx).is_on()
     }
 
     #[cfg(all(test, not(windows)))]
@@ -6320,6 +6417,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_share_roster(cx);
         if self.ws.is_empty() {
             if crate::window_hub::is_last_window(self.window_id, cx) {
                 cx.defer(move |cx| {
@@ -7075,6 +7173,15 @@ impl Root {
     fn schedule_sync_check(&mut self, cx: &mut Context<Self>) {
         self.sync_check_gen = self.sync_check_gen.wrapping_add(1);
         self.sync_check_task = None;
+        if matches!(self.phase, Phase::Ready)
+            && !self.is_temporary_session(cx)
+            && (!crate::sync_ui::sync_auto_check_of(&self.settings)
+                || crate::sync_ui::sync_auto_sync_of(&self.settings)
+                || crate::sync_ui::sync_path_of(&self.settings).is_empty())
+        {
+            // No check will run: a status left from an earlier one would never be corrected.
+            crate::sync_auto::update_waiting(cx, |w| w.forget());
+        }
         if !matches!(self.phase, Phase::Ready)
             || self.is_temporary_session(cx)
             || !crate::sync_ui::sync_auto_check_of(&self.settings)
@@ -7110,19 +7217,26 @@ impl Root {
                         if root.sync_check_gen != check_gen {
                             return false;
                         }
-                        if let Ok(Some(notice)) = res {
-                            let stamp = (notice.revision, notice.sha256);
-                            if root.sync_noticed != Some(stamp) {
-                                root.sync_noticed = Some(stamp);
-                                root.toast(
-                                    ToastLevel::Info,
-                                    format!(
-                                        "Sync updates available (revision {}). Open Sync to review.",
-                                        notice.revision
-                                    ),
-                                    cx,
-                                );
+                        match res {
+                            Ok(Some(notice)) => {
+                                // Kept for every window until applied or dismissed; the toast is
+                                // only for a file nobody was told about yet.
+                                let stamp = (notice.revision, notice.sha256);
+                                if crate::sync_auto::update_waiting(cx, |w| w.note(stamp)) {
+                                    root.toast(
+                                        ToastLevel::Info,
+                                        format!(
+                                            "Sync updates available (revision {}). Open Sync to review.",
+                                            notice.revision
+                                        ),
+                                        cx,
+                                    );
+                                }
                             }
+                            // Nothing newer than what this computer applied.
+                            Ok(None) => crate::sync_auto::update_waiting(cx, |w| w.clear()),
+                            // The file could not be read now: what was known stays.
+                            Err(_) => {}
                         }
                         true
                     })
@@ -8907,7 +9021,7 @@ impl Root {
     fn fleet_summary(&self, cx: &gpui::App) -> crate::widgets_panel::FleetSummary {
         let mut out = crate::widgets_panel::FleetSummary {
             tabs: self.ws.tabs.len(),
-            broadcast_label: match self.broadcast.scope() {
+            broadcast_label: match self.effective_broadcast(cx).scope() {
                 None => "Off".into(),
                 Some(broadcast::Scope::Tab) => "This tab".into(),
                 Some(broadcast::Scope::All) => "All tabs".into(),
@@ -9313,7 +9427,9 @@ impl Root {
                 .pending_ledger_resumes
                 .queue(host_key.clone(), entry, expected_dest)
             {
-                let start = view.read(cx).start_for_files();
+                let start = view
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 if self
                     .open_ssh_at(
                         start,
@@ -9582,7 +9698,9 @@ impl Root {
             None => {
                 // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
                 let Some(v) = view else { return };
-                let start = v.read(cx).start_for_files();
+                let start = v
+                    .read(cx)
+                    .start_for_files(self.settings.ssh_connection_sharing);
                 self.open_ssh_at(
                     start,
                     SavedSecrets::default(),
@@ -9961,40 +10079,33 @@ impl Root {
     /// the set is below two or scope Tab is not the shown tab. `check_tab` is false while the
     /// workspace is between two states (a tab was removed and the active index is not fixed yet).
     fn broadcast_reconcile(&mut self, check_tab: bool, cx: &mut Context<Self>) {
-        if self.broadcast.is_on() {
-            let local_eligible = self.eligible_panes(cx);
-            let ended = broadcast::reconcile_workspace(
-                &mut self.broadcast,
-                &self.ws,
-                &local_eligible,
-                check_tab,
-            );
-            self.broadcast_ended(ended, cx);
-        } else if crate::window_hub::global_broadcast(cx).is_on() {
-            let local_all = self.all_panes();
-            let local_eligible = self.eligible_panes(cx);
-            let ended = crate::window_hub::reconcile_global_broadcast_with_local(
-                Some((self.window_id, &local_all, &local_eligible)),
-                cx,
-            );
-            self.broadcast_ended(ended, cx);
+        if !crate::window_hub::global_broadcast(cx).is_on() {
+            return;
         }
+        let local_all = self.all_panes();
+        let local_eligible = self.eligible_panes(cx);
+        let shown = if check_tab {
+            self.ws.tabs.get(self.ws.active).map(|t| t.id)
+        } else {
+            None
+        };
+        let ended = crate::window_hub::reconcile_broadcast(
+            Some((self.window_id, &local_all, &local_eligible, shown)),
+            cx,
+        );
+        self.broadcast_ended(ended, cx);
     }
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        if self.broadcast.is_on() {
-            let ended = self.broadcast.active_closed(id);
-            self.broadcast_ended(ended, cx);
-        } else if crate::window_hub::global_broadcast(cx).is_on() {
-            let ended =
-                crate::window_hub::global_broadcast_active_closed(Some(self.window_id), id, cx);
+        if crate::window_hub::global_broadcast(cx).is_on() {
+            let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
             self.broadcast_ended(ended, cx);
         }
     }
 
     /// Say why broadcast ended by itself.
     fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
-        self.sync_broadcast_views(cx);
+        self.derive_broadcast_flags(cx);
         if let Some(e) = ended {
             self.toast(ToastLevel::Info, e.message().into(), cx);
         }
@@ -10046,11 +10157,7 @@ impl Root {
             .collect();
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
-            let ended = if self.broadcast.is_on() {
-                self.broadcast.leave(&plan.leave)
-            } else {
-                crate::window_hub::global_broadcast_leave(Some(self.window_id), &plan.leave, cx)
-            };
+            let ended = crate::window_hub::broadcast_leave(Some(self.window_id), &plan.leave, cx);
             self.toast(
                 ToastLevel::Info,
                 "A password was typed: panes that were not asking for one left the broadcast."
@@ -10314,51 +10421,35 @@ impl Root {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
-        match scope {
-            broadcast::Scope::Tab => {
-                crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
-                if self
-                    .broadcast
-                    .toggle(scope, tab, &shown, &all, &local_eligible)
-                    == broadcast::Toggled::NeedsTwoPanes
-                {
-                    self.toast(
-                        ToastLevel::Info,
-                        "Broadcast needs a tab with at least two panes that are at their terminal."
-                            .into(),
-                        cx,
-                    );
-                }
-            }
-            broadcast::Scope::All => {
-                self.broadcast.stop();
-                let res = crate::window_hub::toggle_global_broadcast_all(
-                    self.window_id,
-                    tab,
-                    &shown,
-                    &all,
-                    &local_eligible,
-                    cx,
-                );
-                if res == broadcast::Toggled::NeedsTwoPanes {
-                    let why = if crate::window_hub::window_count(cx) > 1 {
-                        "Broadcast needs at least two panes at their terminal across open windows."
-                    } else {
-                        "Broadcast needs at least two panes at their terminal in the window."
-                    };
-                    self.toast(ToastLevel::Info, why.into(), cx);
-                }
-            }
+        let (res, ended) = crate::window_hub::toggle_broadcast(
+            self.window_id,
+            scope,
+            tab,
+            &shown,
+            &all,
+            &local_eligible,
+            cx,
+        );
+        if res == broadcast::Toggled::NeedsTwoPanes {
+            let why = if scope == broadcast::Scope::Tab {
+                "Broadcast needs a tab with at least two panes that are at their terminal."
+            } else if crate::window_hub::window_count(cx) > 1 {
+                "Broadcast needs at least two panes at their terminal across open windows."
+            } else {
+                "Broadcast needs at least two panes at their terminal in the window."
+            };
+            self.toast(ToastLevel::Info, why.into(), cx);
         }
-        self.sync_broadcast_views(cx);
+        if let Some(e) = ended {
+            self.toast(ToastLevel::Info, e.message().into(), cx);
+        }
+        self.derive_broadcast_flags(cx);
         cx.notify();
     }
 
     fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let local = self.broadcast.stop();
-        let global = crate::window_hub::stop_global_broadcast(Some(self.window_id), cx);
-        if local || global {
-            self.sync_broadcast_views(cx);
+        if crate::window_hub::stop_broadcast(Some(self.window_id), cx) {
+            self.derive_broadcast_flags(cx);
             cx.notify();
         }
     }
@@ -13590,13 +13681,16 @@ impl Root {
                         );
                         let shared = self.ws.pane(t.active).and_then(|p| match &p.view {
                             Pane::Ssh(v) => {
-                                let n = v.read(cx).shared_channels();
+                                let n = v.read(cx).sharing_tabs(v.entity_id(), cx).len();
                                 (n > 1).then_some(n)
                             }
                             _ => None,
                         });
                         match shared {
-                            Some(n) => format!("{base}\nShared SSH connection ({n} channels)"),
+                            Some(n) => format!(
+                                "{base}\n{}",
+                                crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
+                            ),
                             None => base,
                         }
                     },
@@ -13620,32 +13714,14 @@ impl Root {
                         }),
                     modified: false,
                     // The active pane's badge, else any pane's: a tab with a pane being logged or cast shows it.
-                    kind_icon: self
-                        .ws
-                        .pane(t.active)
-                        .and_then(|p| p.view.terminal(cx))
-                        .and_then(|v| {
-                            let vr = v.read(cx);
-                            vr.log_status()
-                                .badge()
-                                .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
+                    kind_icon: self.pane_log_badge(t.active, cx).or_else(|| {
+                        t.find_pane(|id| {
+                            if id == t.active {
+                                return None;
+                            }
+                            self.pane_log_badge(id, cx)
                         })
-                        .or_else(|| {
-                            t.find_pane(|id| {
-                                if id == t.active {
-                                    return None;
-                                }
-                                self.ws
-                                    .pane(id)
-                                    .and_then(|p| p.view.terminal(cx))
-                                    .and_then(|v| {
-                                        let vr = v.read(cx);
-                                        vr.log_status()
-                                            .badge()
-                                            .or_else(|| vr.is_casting().then_some("\u{25cf} CAST"))
-                                    })
-                            })
-                        }),
+                    }),
                     zoomed: t.zoom_indicator().is_some(),
                     activity: {
                         let mut max = crate::tab_activity::Activity::None;
@@ -16788,7 +16864,10 @@ mod gpui_regressions {
             r.pane_clicked(a, window, cx);
             r.toggle_broadcast(crate::ui::broadcast::Scope::Tab, window, cx);
             assert_eq!(r.ws.active_pane_id(), Some(a));
-            assert_eq!(r.broadcast.scope(), Some(crate::ui::broadcast::Scope::Tab));
+            assert_eq!(
+                crate::window_hub::global_broadcast(cx).scope(),
+                Some(crate::ui::broadcast::Scope::Tab)
+            );
             // Disable confirm_on_close so clicking pane-close closes B directly.
             let mut s = (*r.settings).clone();
             s.confirm_on_close = false;
@@ -16806,7 +16885,7 @@ mod gpui_regressions {
         vcx.simulate_click(close_b.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
 
-        root.read_with(vcx, |r, _| {
+        root.read_with(vcx, |r, app| {
             assert!(r.ws.pane(b).is_none(), "pane B should be closed");
             assert!(r.ws.pane(c).is_some(), "pane C should remain");
             assert_eq!(
@@ -16815,7 +16894,7 @@ mod gpui_regressions {
                 "active pane A must not lose focus when closing unfocused B"
             );
             assert_eq!(
-                r.broadcast.scope(),
+                crate::window_hub::global_broadcast(app).scope(),
                 Some(crate::ui::broadcast::Scope::Tab),
                 "broadcast must remain running"
             );
@@ -17315,6 +17394,7 @@ mod gpui_tests {
                         running: 0,
                         queued: 1,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
@@ -17367,6 +17447,7 @@ mod gpui_tests {
                         running: 0,
                         queued: 1,
                         paused: 0,
+                        waiting: 0,
                         failed: 0,
                         edits: 0,
                         places: Vec::new(),
@@ -17602,6 +17683,143 @@ mod gpui_tests {
         assert!(qc_save.contains(&point(px(887.0), px(52.0))));
         assert!(qc_save.contains(&point(px(925.0), px(51.0))));
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
+    }
+
+    /// The owner's report: on the right side, an icon dragged onto the lower half of the view
+    /// there replaced it instead of stacking below it. Dragged with the mouse, as on screen.
+    #[gpui::test]
+    fn an_icon_dropped_on_the_lower_half_of_a_right_view_stacks_below_it(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        let drag =
+            |icon: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+                let from = cx.debug_bounds(icon).expect("icon drawn").center();
+                cx.simulate_mouse_down(from, MouseButton::Left, none());
+                cx.simulate_mouse_move(
+                    point(from.x + px(20.0), from.y),
+                    Some(MouseButton::Left),
+                    none(),
+                );
+                refresh(cx);
+                let mid = point((from.x + to.x) / 2.0, to.y);
+                cx.simulate_mouse_move(mid, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_up(to, MouseButton::Left, none());
+                refresh(cx);
+            };
+        for (alone, dragged, from_left) in [
+            (View::LocalFiles, View::Files, false),
+            (View::LocalFiles, View::Files, true),
+            (View::Files, View::LocalFiles, false),
+            (View::Bookmarks, View::Transfers, false),
+            (View::Bookmarks, View::QuickCommands, true),
+        ] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let (vw, top, h) = cx.update(|window, app| {
+                let r = root.read(app);
+                let b = r.body_rect(window);
+                (f32::from(window.viewport_size().width), b.y, b.h)
+            });
+            let (_, rw) = cx.update(|window, app| root.read(app).drawn_side_widths(window));
+            assert!(rw > 150.0, "right side drawn ({rw})");
+            // The middle of the right side's lower half, clear of the 56 px edge strip.
+            let x = vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0;
+            let y = top + h * 0.75;
+            let icon: &'static str = Box::leak(format!("rail-{}", dragged.key()).into_boxed_str());
+            drag(icon, point(px(x), px(y)), cx);
+            let browsers = alone == View::LocalFiles || alone == View::Files;
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped below {alone:?} on the right (from the left: {from_left})"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::Stacked);
+                }
+            });
+            // Both browsers drawn, one above the other (not one at a time behind a switch).
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert!(
+                    cx.debug_bounds("files-short-switch").is_none(),
+                    "one at a time"
+                );
+                assert!(local.size.height > px(100.0) && remote.size.height > px(100.0));
+                assert_eq!(local.origin.x, remote.origin.x, "stacked");
+                assert!(local.origin.y != remote.origin.y, "stacked");
+            }
+            // The owner's steps: the same view let go on the right edge strip (which overlaps
+            // the side) is added alongside instead of replacing.
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let ins = cx.update(|_, app| root.read(app).rail_insets());
+            let strip_x = vw - ins.right - left_panel_strip() / 2.0;
+            drag(icon, point(px(strip_x), px(y)), cx);
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped on the right edge strip next to {alone:?}"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::SideBySide);
+                    assert!(r.right_width >= crate::left_panel::side_by_side_width());
+                }
+            });
+            // Side by side: the dropped one to the right of the other, both drawn.
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert_eq!(local.origin.y, remote.origin.y, "side by side");
+                let (outer, inner) = if dragged == View::Files {
+                    (remote, local)
+                } else {
+                    (local, remote)
+                };
+                assert!(outer.origin.x > inner.origin.x, "the dropped one outermost");
+            }
+        }
+    }
+
+    fn left_panel_strip() -> f32 {
+        crate::left_panel::EDGE_STRIP
     }
 
     #[gpui::test]

@@ -18,6 +18,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-ssh}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd "$OUT/known_hosts"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG

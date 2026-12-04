@@ -88,8 +88,8 @@ impl Root {
     }
 
     pub(super) fn toolbar_live_state(&self, cx: &gpui::App) -> ToolbarLiveState {
-        let broadcast_scope = self.broadcast.scope();
-        let broadcast_panes = if self.broadcast.is_on() {
+        let broadcast_scope = self.effective_broadcast(cx).scope();
+        let broadcast_panes = if self.effective_broadcast(cx).is_on() {
             self.broadcast_targets(cx).len()
         } else {
             0
@@ -122,6 +122,9 @@ impl Root {
             .and_then(|(_, p)| p.view.terminal(cx))
             .map(|t| t.read(cx).log_status())
             .unwrap_or(LogStatus::Off);
+        let log_stopped = self.ws.active_pane().is_some_and(|(_, p)| {
+            p.view.terminal(cx).is_some() && p.log.excluded(&self.settings.session_log)
+        });
         let has_active_terminal = self
             .ws
             .active_pane()
@@ -133,6 +136,7 @@ impl Root {
             session_label,
             session_connected,
             log_status,
+            log_stopped,
             has_active_terminal,
             known_bookmarks: self.known_bookmarks.clone(),
             known_quick_commands: self.known_quick_commands.clone(),
@@ -505,7 +509,7 @@ impl Root {
     ) {
         match kind {
             ToolbarWidgetKind::BroadcastIndicator => {
-                if self.broadcast.is_on() {
+                if self.effective_broadcast(cx).is_on() {
                     self.stop_broadcast(window, cx);
                 } else {
                     self.toggle_broadcast(broadcast::Scope::Tab, window, cx);

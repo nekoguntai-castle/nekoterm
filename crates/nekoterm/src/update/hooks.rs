@@ -30,8 +30,13 @@ pub fn config() -> (Config, bool) {
 
 /// Said in `--version` and once in the log: this build can talk to a test server.
 pub fn banner() -> Option<&'static str> {
-    nekoterm_core::update::TEST_HOOKS
-        .then_some("update test hooks ON (this is not a release build)")
+    if nekoterm_core::update::TEST_HOOKS {
+        Some("update test hooks ON (this is not a release build)")
+    } else if cfg!(feature = "test-hooks") {
+        Some("test hooks ON (this is not a release build)")
+    } else {
+        None
+    }
 }
 
 /// The system the check chooses an installer for. A test build may pretend to be Windows x64
@@ -67,4 +72,48 @@ pub fn start_delay() -> Duration {
 #[cfg(not(feature = "update-test-hooks"))]
 pub fn start_delay() -> Duration {
     super::state::START_DELAY
+}
+
+// The end-to-end overrides that are not about updating (cargo feature `test-hooks`, which
+// `update-test-hooks` includes). A normal build ignores the variables.
+
+/// `NEKOTERM_FILES_RATE_LIMIT`: bytes per second for every Files transfer, so one lasts long
+/// enough to be paused and cancelled.
+pub fn files_rate_limit() -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var("NEKOTERM_FILES_RATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        None
+    }
+}
+
+/// `NEKOTERM_OFFER_SECONDS`: the countdown of the "save password?" offer.
+pub fn offer_seconds() -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var("NEKOTERM_OFFER_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        None
+    }
+}
+
+/// `NEKOTERM_NO_SHELL_HINT`: no shell integration toast (it would cover the top of screenshots).
+pub fn no_shell_hint() -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var_os("NEKOTERM_NO_SHELL_HINT").is_some()
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        false
+    }
 }
