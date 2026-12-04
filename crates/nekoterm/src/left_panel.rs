@@ -1075,6 +1075,7 @@ impl Floats {
         View::RAIL.into_iter().filter(move |v| self.has_own(*v))
     }
 
+    #[cfg(test)]
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -1110,6 +1111,18 @@ impl Floats {
             .fold(sides, Sides::without)
     }
 
+    /// The change from `before` to `after` (made from a copy that may lag behind) applied to
+    /// these windows: the windows `after` closed close, the ones it opened open, and windows the
+    /// copy did not know about stay.
+    pub fn rebase(self, before: Floats, after: Floats) -> Floats {
+        let closed = before.views().filter(|v| !after.holds(*v));
+        let after_closed = closed.fold(self, Floats::without);
+        after
+            .views()
+            .filter(|v| !before.holds(*v))
+            .fold(after_closed, Floats::with)
+    }
+
     /// The stored form: the views as a comma list ("files,transfers"); empty for none.
     pub fn to_list(self) -> String {
         self.views().map(View::key).collect::<Vec<_>>().join(",")
@@ -1140,6 +1153,11 @@ impl RailState {
     /// Is `v` on screen?
     pub fn is_shown(self, v: View) -> bool {
         self.open && self.sides.shows(v)
+    }
+
+    /// Is `v` anywhere: on a side (the sides open or collapsed) or in a window of its own?
+    pub fn present(self, v: View) -> bool {
+        self.sides.shows(v) || self.floats.holds(v)
     }
 
     /// Where `v` is, else where it was last.
@@ -1245,6 +1263,42 @@ pub fn click(s: RailState, v: View) -> RailState {
         return s.hide(v);
     }
     s.show(side, PanelMode::alone(v))
+}
+
+/// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
+/// Server view's place, on its side or in its window (This computer leaves where it was, so it
+/// is in one place). Unchanged when the Server view is nowhere.
+pub fn local_instead(s: RailState) -> RailState {
+    let (f, l) = (View::Files, View::LocalFiles);
+    if s.floats.holds(f) {
+        let floats = s.floats.without(f).with(l);
+        let sides = s.sides.without(l);
+        return RailState {
+            sides,
+            open: s.open && !sides.is_empty(),
+            floats,
+            ..s
+        };
+    }
+    match s
+        .sides
+        .side_of(f)
+        .and_then(|side| Some((side, s.sides.get(side)?)))
+    {
+        // Docking it closes its window, if it had one (`RailState::with`).
+        Some((side, mode)) => s.with(s.sides.put(side, mode.replacing(f, l))),
+        None => s,
+    }
+}
+
+/// The browser a key for the files acts on: the only one present (on a side or in its own
+/// window), else the one used last.
+pub fn acting_browser(local: bool, remote: bool, last: Which) -> Which {
+    match (local, remote) {
+        (true, false) => Which::Local,
+        (false, true) => Which::Remote,
+        _ => last,
+    }
 }
 
 /// Is the Transfers view worth keeping alive (its store subscription and 250 ms refresh)? Only
@@ -1728,13 +1782,13 @@ impl Docking {
             .as_deref()
             .and_then(PanelMode::parse_list);
         let split = |k: &str, d: f32| get_f64(k).map_or(d, |f| unit(f as f32));
-        let sides = Sides { left, right }.normalized();
-        // A view saved both docked and in a window (an edited file) is docked: a side is where
-        // the user can always see and move it.
+        // A view saved both docked and in a window is in its window: the list is written on its
+        // own and a terminal window's panel save may lag behind it (it never writes a floated view
+        // on a side once it knows), so the list is the newer word.
         let floats = get_str(keys::VIEW_WINDOWS)
             .as_deref()
-            .map_or(Floats::NONE, Floats::parse_list)
-            .off(sides);
+            .map_or(Floats::NONE, Floats::parse_list);
+        let sides = floats.strip(Sides { left, right }.normalized());
         Docking {
             floats,
             sides,
@@ -1756,19 +1810,18 @@ impl Docking {
     /// The values as the settings store them, all written together: a value, or None for a key
     /// to remove. The old word (`MODE`) is the left side's nearest old value; with nothing on the
     /// left it is removed (an older version then reads its default, the bookmark list).
-    /// The windows' list is in the same write, so the sides and the windows never disagree on
-    /// disk (a view docked is taken off the list here too).
-    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 9] {
+    /// The windows' list (`VIEW_WINDOWS`) is not among them: it has one owner, the app-global
+    /// `view_window` state, so a terminal window's panel save can never put an old list back.
+    /// `floats` here is that state's list: a view in its own window is left out of the sides
+    /// written, so a panel save made from a copy that lags behind never docks it again on disk.
+    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 8] {
         let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
+        let sides = self.floats.strip(self.sides);
         [
-            (
-                keys::VIEW_WINDOWS,
-                Some(self.floats.off(self.sides).to_list().into()),
-            ),
-            (keys::MODE, self.sides.left.map(|m| m.as_str().into())),
-            (keys::VIEWS, Some(list(self.sides.left).into())),
+            (keys::MODE, sides.left.map(|m| m.as_str().into())),
+            (keys::VIEWS, Some(list(sides.left).into())),
             (keys::SPLIT, Some(f64::from(self.split).into())),
-            (keys::RIGHT_VIEWS, Some(list(self.sides.right).into())),
+            (keys::RIGHT_VIEWS, Some(list(sides.right).into())),
             (keys::RIGHT_SPLIT, Some(f64::from(self.right_split).into())),
             (keys::FILES_SPLIT, Some(f64::from(self.files_split).into())),
             (keys::SBS_SPLIT, Some(f64::from(self.sbs_split).into())),
@@ -2353,10 +2406,9 @@ mod tests {
             files_split: 0.6,
             sbs_split: 0.35,
             arrange: Arrange::SideBySide,
-            floats: Floats::NONE.with(View::QuickCommands),
+            floats: Floats::NONE,
         };
         let back = read_back(&written(s));
-        assert_eq!(back.floats, s.floats);
         assert_eq!(back.sides, s.sides);
         assert!((back.split - 0.3).abs() < 1e-6);
         assert!((back.right_split - 0.7).abs() < 1e-6);
@@ -4335,6 +4387,89 @@ mod tests {
     }
 
     #[test]
+    fn show_local_files_in_a_server_window_puts_this_computer_in_that_window() {
+        let rs = |sides: Sides, floats: Floats| RailState {
+            sides,
+            open: !sides.is_empty(),
+            last: LastSides::default(),
+            floats,
+        };
+        // Server in its own window, Bookmarks docked: This computer takes the window.
+        let s = rs(sl(PanelMode::BOOKMARKS), Floats::NONE.with(Files));
+        let n = local_instead(s);
+        assert_eq!(n.floats, Floats::NONE.with(View::LocalFiles));
+        assert_eq!(n.sides, s.sides);
+        assert!(n.open);
+        // This computer was docked alone: it leaves its side for the window; the sides collapse.
+        let s = rs(
+            sl(PanelMode::alone(View::LocalFiles)),
+            Floats::NONE.with(Files).with(Transfers),
+        );
+        let n = local_instead(s);
+        assert_eq!(
+            n.floats,
+            Floats::NONE.with(View::LocalFiles).with(Transfers)
+        );
+        assert!(n.sides.is_empty());
+        assert!(!n.open);
+        // Docked: it takes the Server view's place on its side (as before).
+        let s = rs(sl(PanelMode::BOOKMARKS_FILES), Floats::NONE);
+        let n = local_instead(s);
+        assert!(n.sides.shows(View::LocalFiles) && !n.sides.shows(Files));
+        assert_eq!(n.sides.side_of(View::LocalFiles), Some(Side::Left));
+        // Docked while This computer was in a window: that window closes (one place).
+        let s = rs(sl(PanelMode::FILES), Floats::NONE.with(View::LocalFiles));
+        let n = local_instead(s);
+        assert!(n.sides.shows(View::LocalFiles) && n.floats.is_empty());
+        // The Server view nowhere: nothing changes.
+        let s = rs(sl(PanelMode::BOOKMARKS), Floats::NONE);
+        assert_eq!(local_instead(s), s);
+        assert!(rs(sl(PanelMode::BOOKMARKS), Floats::NONE.with(Files)).present(Files));
+    }
+
+    #[test]
+    fn a_key_for_the_files_acts_on_a_browser_in_its_own_window_too() {
+        let rs = RailState {
+            sides: sl(PanelMode::BOOKMARKS),
+            open: true,
+            last: LastSides::default(),
+            floats: Floats::NONE.with(Files),
+        };
+        // Only the Server view is anywhere (in its window): it is the one, whatever was last.
+        let b = acting_browser(
+            rs.present(View::LocalFiles),
+            rs.present(Files),
+            Which::Local,
+        );
+        assert_eq!(b, Which::Remote);
+        assert_eq!(acting_browser(true, false, Which::Remote), Which::Local);
+        assert_eq!(acting_browser(true, true, Which::Local), Which::Local);
+        assert_eq!(acting_browser(false, false, Which::Remote), Which::Remote);
+    }
+
+    #[test]
+    fn a_change_made_from_an_old_copy_keeps_the_windows_it_did_not_know() {
+        // The app-wide list has Server and Transfers; a terminal window whose copy only had
+        // Server closes Server: Transfers stays.
+        let global = Floats::NONE.with(Files).with(Transfers);
+        let stale = Floats::NONE.with(Files);
+        assert_eq!(
+            global.rebase(stale, Floats::NONE),
+            Floats::NONE.with(Transfers)
+        );
+        // It adds Quick commands: the others stay.
+        assert_eq!(
+            global.rebase(stale, stale.with(QuickCommands)),
+            global.with(QuickCommands)
+        );
+        // Recent put in a window while the list's window is already open: still one window.
+        let list = Floats::NONE.with(Bookmarks);
+        assert_eq!(list.rebase(Floats::NONE, Floats::NONE.with(Recent)), list);
+        // No change: nothing changes.
+        assert_eq!(global.rebase(stale, stale), global);
+    }
+
+    #[test]
     fn floats_stored_form_round_trips_and_bad_words_are_skipped() {
         let f = Floats::NONE.with(Files).with(Transfers);
         assert_eq!(f.to_list(), "files,transfers");
@@ -4352,32 +4487,36 @@ mod tests {
     }
 
     #[test]
-    fn windows_are_saved_with_the_sides_and_a_view_is_never_saved_in_both() {
+    fn a_panel_save_never_writes_the_windows_list_nor_docks_a_floated_view() {
+        // The list has one owner (the app-wide view-window state): a terminal window's panel
+        // save, made from a copy that may lag behind, never writes it.
         let d = Docking {
             floats: Floats::NONE.with(Transfers).with(Files),
             ..dk(sl(PanelMode::BOOKMARKS))
         };
-        let back = read_back(&written(d));
-        assert_eq!(back.floats, d.floats);
-        assert_eq!(back.sides, d.sides);
-        // A state that has a view in both (should not happen) is saved docked.
+        let w = written(d);
+        assert!(!w.contains_key(keys::VIEW_WINDOWS));
+        assert_eq!(read_back(&w).sides, d.sides);
+        // A copy that still has a floated view on a side saves it off the side.
         let both = Docking {
             floats: Floats::NONE.with(Files),
             ..dk(sl(PanelMode::BOOKMARKS_FILES))
         };
         let w = written(both);
-        assert_eq!(w.get(keys::VIEW_WINDOWS).and_then(|v| v.as_str()), Some(""));
-        // An edited file that lists a view docked and in a window: docked wins on read.
+        assert!(!w.contains_key(keys::VIEW_WINDOWS));
+        assert_eq!(read_back(&w).sides, sl(PanelMode::BOOKMARKS));
+        // Stored docked and in a window (a panel save that lagged behind the list, or an edited
+        // file): the list, written on its own, wins; the view is in one place.
         let st = Docking::from_settings(
             |k| match k {
-                k if k == keys::VIEWS => Some("files".to_string()),
+                k if k == keys::VIEWS => Some("bookmarks,files".to_string()),
                 k if k == keys::VIEW_WINDOWS => Some("files,transfers,???".to_string()),
                 _ => None,
             },
             |_| None,
         );
-        assert_eq!(st.sides.left, Some(PanelMode::FILES));
-        assert_eq!(st.floats, Floats::NONE.with(Transfers));
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(st.floats, Floats::NONE.with(Files).with(Transfers));
         // Missing: no windows.
         assert_eq!(read_back(&Default::default()).floats, Floats::NONE);
     }
