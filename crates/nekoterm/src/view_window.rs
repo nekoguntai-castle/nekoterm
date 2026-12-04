@@ -878,7 +878,7 @@ pub fn redraw_all(cx: &mut App) {
             .map(|w| w.open.iter().map(|e| e.handle).collect())
             .unwrap_or_default();
         for h in hs {
-            let _ = h.update(cx, |_, _, cx| cx.notify());
+            let _ = h.update(cx, |_, w, _| w.refresh());
         }
     });
 }
