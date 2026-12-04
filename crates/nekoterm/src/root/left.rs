@@ -2867,9 +2867,17 @@ impl Root {
         self.apply_rail(next, window, cx);
         // Server and This computer alongside each other (a drop on the edge next to the other)
         // or stacked (on its upper or lower half), as the drop said.
-        if let Some(a) = arrange {
+        // Only when the two are on one side as the drop decided (the sides applied may differ:
+        // a view another window just put in its own window leaves them).
+        let pair_side = self.panel.sides.browsers_side();
+        let applies = match (arrange, z) {
+            (Some(Arrange::SideBySide), Zone::Edge(side)) => pair_side == Some(side),
+            (Some(Arrange::Stacked), _) => pair_side.is_some(),
+            _ => false,
+        };
+        if let (true, Some(a), Some(side)) = (applies, arrange, pair_side) {
             self.panel.arrange = a;
-            if let (Arrange::SideBySide, Some(side)) = (a, self.panel.sides.browsers_side()) {
+            if a == Arrange::SideBySide {
                 self.widen_for_two(side, window, cx);
             }
             self.save_panel(cx);
@@ -2889,6 +2897,20 @@ impl Root {
             *w = need;
             self.resize_all(window, cx);
             self.save_side_widths(cx);
+        }
+        // A window too narrow to draw it that wide: stacked for now, and the user is told why
+        // (as the arrangement menu does).
+        let (l, r) = self.drawn_side_widths(window);
+        let drawn = match side {
+            Side::Left => l,
+            Side::Right => r,
+        };
+        if drawn < need {
+            self.toast(
+                ToastLevel::Info,
+                "Side by side needs a wider panel: widen the window or drag the panel's inner edge. Until then the two lists are stacked.".into(),
+                cx,
+            );
         }
     }
 
@@ -3992,10 +4014,11 @@ impl Root {
         // Inside the toolbar when it is attached on that side (the strips are in the same row).
         let ins = self.rail_insets();
         let state = self.rail_state();
+        let dragged = self.rail_drag;
         Side::BOTH
             .into_iter()
             .map(|side| {
-                let adds = left_panel::edge_adds(state, side);
+                let adds = dragged.is_some_and(|v| left_panel::edge_adds(state, side, v));
                 let label = match (side, adds) {
                     (Side::Left, false) => "Dock left",
                     (Side::Right, false) => "Dock right",
