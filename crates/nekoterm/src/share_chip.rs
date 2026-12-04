@@ -243,7 +243,7 @@ pub(crate) fn siblings_in_tab(conn: u64, me: u64, roster: &[Sharer]) -> usize {
 /// What the "Use a separate connection" question says.
 pub(crate) fn separate_question(title: &str, siblings: usize) -> String {
     let mut m = format!(
-        "\"{title}\" will end its session and reconnect on its own SSH connection. The other tabs keep the shared connection and the tunnels on it. This pane's own tunnels stay on that connection; its bookmark's forwards start again on the new one, and a port the old one still holds may not bind."
+        "\"{title}\" will end its session and reconnect on its own SSH connection. Tunnels belong to the shared connection: they stay with the other tabs using it (they close only if this is the last one). This pane's bookmark forwards start again on the new connection, and a port still held there may not bind."
     );
     if siblings > 0 {
         m.push_str(
@@ -460,6 +460,6 @@ mod tests {
         assert_eq!(siblings_in_tab(7, 99, &roster), 0);
         assert!(separate_question("web", 1).contains("Only this pane moves"));
         assert!(!separate_question("logs", 0).contains("Only this pane"));
-        assert!(separate_question("logs", 0).contains("tunnels stay on that connection"));
+        assert!(separate_question("logs", 0).contains("they stay with the other tabs using it"));
     }
 }

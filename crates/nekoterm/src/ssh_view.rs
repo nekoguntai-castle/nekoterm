@@ -364,7 +364,14 @@ enum UiMsg {
     /// The engine's latest agent-forwarding status (sent at most once per throttle window).
     AgentFwdStatus(Box<nekoterm_core::ssh::AgentForwardStatus>),
     Connected(
-        Result<(crate::session::Connected, std::sync::Weak<SshConnection>), SshError>,
+        Result<
+            (
+                crate::session::Connected,
+                std::sync::Weak<SshConnection>,
+                nekoterm_core::ssh::PaneHold,
+            ),
+            SshError,
+        >,
         u16,
         u16,
         Vec<String>,
@@ -375,7 +382,7 @@ enum UiMsg {
     MetricsUnsupported,
     /// A Files pane's connection and SFTP session are ready (or why not).
     FilesConnected(
-        Result<(Arc<SshConnection>, SftpClient), SshError>,
+        Result<(Arc<SshConnection>, SftpClient, nekoterm_core::ssh::PaneHold), SshError>,
         Vec<String>,
     ),
     /// Active lease observer + channel count watch for this connection attempt.
@@ -824,6 +831,33 @@ impl LiveSshConn for WeakSshConn {
     }
 }
 
+/// A pane lets go of its connection: its tunnels end only when it was the last pane on it. The hold
+/// is still counted while the decision is made, so a neighbour that holds it too makes this one
+/// not last.
+fn release_connection(live: Option<LiveConn>) {
+    if let Some(live) = live
+        && live.is_last_user()
+    {
+        live.conn.stop_forwards();
+    }
+}
+
+/// The pane's claim on the connection it ends up on: the one taken when the lease was acquired
+/// (so the pane counted while its channel was opening), or a new one when the attempt moved to
+/// another connection (a stale lease replaced by a fresh dial).
+fn keep_hold(
+    early: nekoterm_core::ssh::PaneHold,
+    early_id: u64,
+    final_id: u64,
+    retake: impl FnOnce() -> nekoterm_core::ssh::PaneHold,
+) -> nekoterm_core::ssh::PaneHold {
+    if early_id == final_id {
+        early
+    } else {
+        retake()
+    }
+}
+
 /// RAII handle keeping the live SSH connection and an atomic active flag together so any
 /// clear/drop immediately marks existing `SshForwardBackend` handles disconnected.
 struct LiveConn {
@@ -834,12 +868,18 @@ struct LiveConn {
 }
 
 impl LiveConn {
-    fn new(conn: Arc<SshConnection>) -> Self {
+    /// A pane on `conn` that already holds it (taken when the lease was acquired).
+    fn with_hold(conn: Arc<dyn LiveSshConn>, hold: nekoterm_core::ssh::PaneHold) -> Self {
         Self {
-            hold: Some(conn.hold_for_pane()),
+            hold: Some(hold),
             conn,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// Is this pane the last one on its connection (a stand-in with no hold has no neighbours)?
+    fn is_last_user(&self) -> bool {
+        self.hold.as_ref().is_none_or(|h| h.is_last())
     }
 
     fn with_conn(conn: Arc<dyn LiveSshConn>) -> Self {
@@ -3305,6 +3345,10 @@ impl SshView {
             if files_mode {
                 let r = async {
                     let (lease, reused, share_key) = acquire_lease.await?;
+                    // Counted as a user of the connection from here, before its channel opens: a
+                    // neighbour closing meanwhile must not find itself the last one.
+                    let early = lease.conn().hold_for_pane();
+                    let early_id = lease.conn().id();
                     let opts_retry = opts.clone();
                     let prompter_retry = prompter.clone();
                     let ((conn, sftp), reused, share_key, observer, count_rx, failures) =
@@ -3328,6 +3372,7 @@ impl SshView {
                             },
                         )
                         .await?;
+                    let hold = keep_hold(early, early_id, conn.id(), || conn.hold_for_pane());
                     let _ = tx.unbounded_send(UiMsg::ShareReady(Box::new(ShareReadyInfo {
                         key: share_key,
                         observer,
@@ -3337,7 +3382,7 @@ impl SshView {
                         attempt,
                         pool_epoch,
                     })));
-                    Ok::<_, SshError>(((conn, sftp), failures))
+                    Ok::<_, SshError>(((conn, sftp, hold), failures))
                 }
                 .await;
                 let _ = tx.unbounded_send(match r {
@@ -3348,6 +3393,9 @@ impl SshView {
             }
             let r = async {
                 let (lease, reused, share_key) = acquire_lease.await?;
+                // Counted as a user of the connection before its channel opens (see the Files path).
+                let early = lease.conn().hold_for_pane();
+                let early_id = lease.conn().id();
                 if forward {
                     let conn = lease.conn().clone();
                     // Subscribed before the shell opens, so the request itself is seen.
@@ -3497,6 +3545,7 @@ impl SshView {
                         },
                     )
                     .await?;
+                let hold = keep_hold(early, early_id, conn.id(), || conn.hold_for_pane());
                 let _ = tx.unbounded_send(UiMsg::ShareReady(Box::new(ShareReadyInfo {
                     key: share_key,
                     observer,
@@ -3509,7 +3558,7 @@ impl SshView {
                 if let Some(p) = &post_login {
                     c.session.write(p.as_bytes());
                 }
-                Ok::<_, SshError>(((c, Arc::downgrade(&conn)), failures))
+                Ok::<_, SshError>(((c, Arc::downgrade(&conn), hold), failures))
             }
             .await;
             let msg = match r {
@@ -3714,6 +3763,8 @@ impl SshView {
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
+        // Normally empty (a connect starts by clearing it); if not, the old one lets go properly.
+        self.stop_and_clear_forwards();
         self.ssh_conn = conn;
         let (settings, theme, title) = (
             self.settings.clone(),
@@ -3923,18 +3974,18 @@ impl SshView {
             UiMsg::ShareReady(info) => {
                 self.apply_share_ready(*info, cx);
             }
-            UiMsg::Connected(Ok((connected, conn)), cols, rows, failures) => {
+            UiMsg::Connected(Ok((connected, conn, hold)), cols, rows, failures) => {
                 self.conn = Some(conn.clone());
                 self.install_connected_terminal(
                     connected,
-                    Some(LiveConn::with_conn(Arc::new(WeakSshConn(conn)))),
+                    Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold)),
                     cols,
                     rows,
                     failures,
                     cx,
                 );
             }
-            UiMsg::FilesConnected(Ok((conn, sftp)), failures) => {
+            UiMsg::FilesConnected(Ok((conn, sftp, hold)), failures) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
@@ -3945,7 +3996,8 @@ impl SshView {
                     cx.notify();
                     return;
                 }
-                self.ssh_conn = Some(LiveConn::new(conn_for_view));
+                self.stop_and_clear_forwards();
+                self.ssh_conn = Some(LiveConn::with_hold(conn_for_view, hold));
                 self.state = State::Running;
                 self.saw_interactive_prompt = false;
                 self.auto_reconnect.on_connected();
@@ -4110,12 +4162,7 @@ impl SshView {
     /// connection counts its panes; a vault lock or a UI list cannot make this wrong, and a pane that
     /// is not the last leaves the tunnels to the ones that remain).
     fn stop_and_clear_forwards(&mut self) {
-        if let Some(live) = self.ssh_conn.as_ref()
-            && live.hold.as_ref().is_none_or(|h| h.is_last())
-        {
-            live.conn.stop_forwards();
-        }
-        self.ssh_conn = None;
+        release_connection(self.ssh_conn.take());
     }
 
     fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
@@ -6310,6 +6357,90 @@ mod tests {
             "other popovers are theirs"
         );
         assert_eq!(popover_after(false, P::None), P::None);
+    }
+
+    /// A connection stand-in that counts its stops and hands out real pane holds.
+    struct Neighbours {
+        stops: std::sync::atomic::AtomicUsize,
+        holders: nekoterm_core::ssh::PaneHolders,
+    }
+
+    impl Neighbours {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                holders: nekoterm_core::ssh::PaneHolders::default(),
+            })
+        }
+
+        fn stops(&self) -> usize {
+            self.stops.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl LiveSshConn for Neighbours {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo> {
+            Vec::new()
+        }
+        fn stop_forwards(&self) {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn hold(&self) -> Option<nekoterm_core::ssh::PaneHold> {
+            Some(self.holders.hold())
+        }
+        fn backend(
+            self: Arc<Self>,
+            _active: Arc<std::sync::atomic::AtomicBool>,
+            _label: String,
+        ) -> Arc<dyn crate::forwards_ui::ForwardBackend> {
+            unimplemented!("not used by these tests")
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_panes_to_end_leaves_the_tunnels_running() {
+        let c = Neighbours::new();
+        let a = LiveConn::with_conn(c.clone());
+        let b = LiveConn::with_conn(c.clone());
+        release_connection(Some(a));
+        assert_eq!(c.stops(), 0, "a neighbour is still on the connection");
+        release_connection(Some(b));
+        assert_eq!(c.stops(), 1, "the last one to leave ends them");
+    }
+
+    #[test]
+    fn a_pane_counted_before_its_channel_opens_protects_the_tunnels() {
+        let c = Neighbours::new();
+        let neighbour = LiveConn::with_conn(c.clone());
+        // The new pane has the lease and is opening its channel: its hold is already taken.
+        let early = c.hold().expect("a hold");
+        release_connection(Some(neighbour));
+        assert_eq!(c.stops(), 0, "the connecting pane counts");
+        let mine = LiveConn::with_hold(c.clone(), keep_hold(early, 7, 7, || unreachable_hold()));
+        release_connection(Some(mine));
+        assert_eq!(c.stops(), 1);
+    }
+
+    fn unreachable_hold() -> nekoterm_core::ssh::PaneHold {
+        nekoterm_core::ssh::PaneHolders::default().hold()
+    }
+
+    #[test]
+    fn a_hold_moves_to_the_connection_the_attempt_ended_on() {
+        let first = nekoterm_core::ssh::PaneHolders::default();
+        let second = nekoterm_core::ssh::PaneHolders::default();
+        let early = first.hold();
+        let kept = keep_hold(early, 1, 2, || second.hold());
+        assert_eq!(first.count(), 0, "the replaced connection is let go");
+        assert_eq!(second.count(), 1);
+        drop(kept);
+        let again = first.hold();
+        let same = keep_hold(again, 1, 1, || second.hold());
+        assert_eq!((first.count(), second.count()), (1, 0), "kept, not doubled");
+        drop(same);
     }
 
     #[test]
