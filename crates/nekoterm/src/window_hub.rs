@@ -2573,7 +2573,7 @@ fn on_local_store_changed_for_sync(cx: &mut App) {
         return;
     }
     let (paused, in_flight) = cx.try_global::<AppRuntime>().map_or((true, false), |rt| {
-        (rt.sync_auto.paused_by_dialog, rt.sync_auto.in_flight)
+        (rt.sync_auto.paused_by_dialog, rt.sync_auto.worker_running)
     });
     if paused {
         return;
@@ -2649,7 +2649,7 @@ fn ensure_sync_auto_poll_timer(cx: &mut App) {
                     false,
                     rt.sync_auto.paused_by_dialog,
                     true,
-                    rt.sync_auto.in_flight,
+                    rt.sync_auto.worker_running,
                     rt.manual_apply_in_flight,
                 ) {
                     return None;
@@ -2742,7 +2742,10 @@ fn handle_remote_poll_stat(
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
     };
-    if rt.sync_auto.generation != epoch || rt.sync_auto.paused_by_dialog || rt.sync_auto.in_flight {
+    if rt.sync_auto.generation != epoch
+        || rt.sync_auto.paused_by_dialog
+        || rt.sync_auto.worker_running
+    {
         return;
     }
     match stat_res {
@@ -2821,16 +2824,15 @@ fn trigger_auto_sync_run(cx: &mut App) {
         false,
         rt.sync_auto.paused_by_dialog,
         unlocked,
-        rt.sync_auto.in_flight,
+        rt.sync_auto.worker_running,
         rt.manual_apply_in_flight,
     ) {
         return;
     }
     let epoch = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.sync_auto.in_flight = true;
         rt.sync_auto.local_dirty_since = None;
         rt.sync_auto.pending_rerun = false;
-        rt.sync_auto.generation
+        rt.sync_auto.begin_worker()
     });
     set_sync_auto_state(crate::sync_auto::AutoSyncState::Syncing, cx);
 
@@ -2848,16 +2850,52 @@ fn trigger_auto_sync_run(cx: &mut App) {
             .await;
 
         let _ = cx.update(|cx| {
-            let stale = cx
-                .try_global::<AppRuntime>()
-                .is_none_or(|rt| rt.sync_auto.generation != epoch);
-            if stale {
-                return;
+            // The worker is over whatever happened to its generation; only then is another allowed.
+            let current = cx.try_global::<AppRuntime>().is_some()
+                && cx.update_global::<AppRuntime, _>(|rt, _| rt.sync_auto.finish_worker(epoch));
+            if current {
+                finish_auto_sync_run(&path, out, cx);
+            } else {
+                finish_stale_auto_sync_run(&path, out, cx);
             }
-            finish_auto_sync_run(&path, out, cx);
         });
     })
     .detach();
+}
+
+/// A worker finished after its generation was bumped (dialog opened, manual sync started, settings
+/// changed). Its UI effects (state, toasts, retries) are dropped, but `apply_sync` already changed
+/// the store and the remote file, so the bookkeeping that keeps both consistent still runs.
+fn finish_stale_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
+    if let AutoRunOutcome::Applied {
+        outcome,
+        remote_stamp,
+        layouts,
+    } = out
+    {
+        let same_path = sync_auto_eligible_context(cx)
+            .is_some_and(|(p, _)| crate::sync_auto::same_sync_path_str(&p, path));
+        if same_path {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+            });
+        }
+        if outcome.pulled + outcome.deleted_local > 0 {
+            if let Some(lays) = layouts {
+                update_runtime_layouts(lays, cx);
+                broadcast_layouts_changed(None, cx);
+            }
+            reload_all(true, None, cx);
+            broadcast_bookmarks_changed(cx);
+        }
+    }
+    // Whatever stopped the worker from being current may be over by now; reconcile re-checks.
+    let can_resume = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| !rt.sync_auto.paused_by_dialog && rt.manual_apply_in_flight == 0);
+    if can_resume {
+        sync_auto_reconcile(true, cx);
+    }
 }
 
 fn classify_store_error(err: &nekoterm_store::Error) -> crate::sync_auto::AutoSyncAttention {
@@ -3006,7 +3044,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             remote_stamp,
         } => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
@@ -3023,7 +3060,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
@@ -3041,7 +3077,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             remote_stamp,
         } => {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = false;
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
                 rt.sync_auto.take_conflict_toast_needed(remote_revision)
@@ -3062,7 +3097,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         }
         AutoRunOutcome::Attention(reason) => {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = false;
                 rt.sync_auto.take_attention_toast_needed(&reason)
             });
@@ -3076,7 +3110,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         }
         AutoRunOutcome::Retry => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = true;
             });
         }

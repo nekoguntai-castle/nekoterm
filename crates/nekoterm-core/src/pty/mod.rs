@@ -36,6 +36,11 @@ pub(crate) mod coalesce;
 mod unix;
 #[cfg(unix)]
 mod unix_spawn;
+
+// Bookkeeping for the bounded start-directory check. Compiled everywhere so its tests run on every
+// target; only the Unix spawn path uses it at run time.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) mod dir_check;
 #[cfg(unix)]
 pub use unix::Session;
 
