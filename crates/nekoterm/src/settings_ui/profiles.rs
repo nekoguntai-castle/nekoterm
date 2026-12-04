@@ -117,17 +117,30 @@ pub fn profile_is_solid(profile: &Profile, global: &AppSettings) -> bool {
 /// (`nekoterm_store::profiles::skipped_in_profile`, the list the resolver's skipping comes from),
 /// so this page cannot show a value as set that the resolver ignores.
 pub fn row_state(info: &SettingInfo, profile: &Profile, global: &AppSettings) -> RowState {
+    row_state_in(
+        info,
+        profile,
+        global,
+        &nekoterm_store::profiles::skipped_in_profile(profile),
+    )
+}
+
+/// [`row_state`] with the profile's skipped list already in hand: ask the store once per draw,
+/// not once per row.
+pub fn row_state_in(
+    info: &SettingInfo,
+    profile: &Profile,
+    global: &AppSettings,
+    skipped: &[nekoterm_store::profiles::SkippedValue],
+) -> RowState {
     let inherited = inherited_value(info, global);
     match profile.values.get(info.key) {
         None | Some(Value::Null) => RowState::Inherited(inherited),
         Some(v) if is_blank(info.key, v) => RowState::Inherited(inherited),
-        Some(v) => {
-            let skipped = nekoterm_store::profiles::skipped_in_profile(profile);
-            match skipped.into_iter().find(|s| s.key == info.key) {
-                Some(s) => RowState::Ignored(inherited, s.reason),
-                None => RowState::Set(v.clone()),
-            }
-        }
+        Some(v) => match skipped.iter().find(|s| s.key == info.key) {
+            Some(s) => RowState::Ignored(inherited, s.reason.clone()),
+            None => RowState::Set(v.clone()),
+        },
     }
 }
 
@@ -645,9 +658,10 @@ impl SettingsDialog {
         let force = force || self.pf.synced_for.as_deref() != Some(profile.id.as_str());
         self.pf.synced_for = Some(profile.id.clone());
         let global = crate::app::settings(cx);
+        let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
         for info in profile_infos() {
             let waiting = self.pf.pending.has(info.key);
-            let state = row_state(info, &profile, &global);
+            let state = row_state_in(info, &profile, &global, &skipped);
             let v = state.effective().clone();
             match info.key {
                 "font_family" | "theme_id" => {
@@ -1341,8 +1355,10 @@ impl SettingsDialog {
                     format!("Settings in \"{}\"", display_text(&profile.name, 40)),
                     p,
                 ));
+                let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
                 for info in profile_infos() {
-                    values = values.child(self.pf_value_row(info, &profile, &global, p, cx));
+                    values =
+                        values.child(self.pf_value_row(info, &profile, &global, &skipped, p, cx));
                 }
             }
         }
@@ -1436,10 +1452,11 @@ impl SettingsDialog {
         info: &'static SettingInfo,
         profile: &Profile,
         global: &AppSettings,
+        skipped: &[nekoterm_store::profiles::SkippedValue],
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let state = row_state(info, profile, global);
+        let state = row_state_in(info, profile, global, skipped);
         let key = info.key;
         let control: AnyElement = match (key, info.kind) {
             (k, _) if super::background::is_profile_bg_key(k) => self

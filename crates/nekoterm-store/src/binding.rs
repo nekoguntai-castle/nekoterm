@@ -1478,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_brings_everything_to_the_target_and_keeps_its_newer_copy() {
+    fn moving_brings_over_what_is_missing_and_never_overwrites() {
         use crate::secrets::BackendKind;
         let s = Store::open_in_memory().expect("store");
         let (kc, vault, k1, k2, k3) = two_stores_with(&s);
@@ -1486,33 +1486,93 @@ mod tests {
         vault.set(&k2, &SecretString::new("two")).expect("v two");
         kc.set(&k3, &SecretString::new("new")).expect("kc three");
         vault
-            .set(&k3, &SecretString::new("stale"))
+            .set(&k3, &SecretString::new("other"))
             .expect("v three");
         let r = s
             .move_secrets_to(BackendKind::Keychain, &kc, &vault)
             .expect("move");
-        assert_eq!(r.copied, 1, "only the one that was missing is copied");
+        assert_eq!((r.copied, r.differ), (1, 1));
         assert_eq!(kc.get(&k2).expect("get").expect("moved").expose(), "two");
+        assert_eq!(kc.get(&k3).expect("get").expect("kept").expose(), "new");
         assert_eq!(
-            kc.get(&k3).expect("get").expect("kept").expose(),
-            "new",
-            "the target's own value is not overwritten"
+            vault.get(&k3).expect("get").expect("kept").expose(),
+            "other"
         );
-        for k in [&k1, &k2, &k3] {
-            assert!(
-                vault.get(k).expect("get").is_none(),
-                "nothing is left behind"
-            );
+        for k in [&k1, &k2] {
+            assert!(vault.get(k).expect("get").is_none(), "moved ones are gone");
         }
         let l = s.secret_locations(Some(&kc)).expect("locations");
-        assert_eq!((l.only_keychain, l.only_vault, l.both), (3, 0, 0));
+        assert_eq!((l.only_keychain, l.only_vault, l.both), (2, 0, 1));
         // And back again.
-        s.move_secrets_to(BackendKind::Vault, &kc, &vault)
+        let r = s
+            .move_secrets_to(BackendKind::Vault, &kc, &vault)
             .expect("back");
+        assert_eq!((r.copied, r.differ), (2, 1));
         let l = s.secret_locations(Some(&kc)).expect("locations");
-        assert_eq!((l.only_keychain, l.only_vault, l.both), (0, 3, 0));
-        assert_eq!(vault.get(&k3).expect("get").expect("v").expose(), "new");
-        assert!(kc.get(&k1).expect("get").is_none());
+        assert_eq!((l.only_keychain, l.only_vault, l.both), (0, 2, 1));
+        assert_eq!(vault.get(&k1).expect("get").expect("v").expose(), "one");
+    }
+
+    #[test]
+    fn differing_copies_are_both_kept_and_counted() {
+        use crate::secrets::BackendKind;
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, k1, k2, _k3) = two_stores_with(&s);
+        // k1: saved A in the keychain, later B in the vault.
+        kc.set(&k1, &SecretString::new("A")).expect("kc");
+        vault.set(&k1, &SecretString::new("B")).expect("v");
+        // k2: the same value in both.
+        kc.set(&k2, &SecretString::new("same")).expect("kc");
+        vault.set(&k2, &SecretString::new("same")).expect("v");
+        let r = s
+            .move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .expect("move");
+        assert_eq!(r.differ, 1);
+        assert_eq!(kc.get(&k1).expect("g").expect("kept").expose(), "A");
+        assert_eq!(vault.get(&k1).expect("g").expect("kept").expose(), "B");
+        assert!(vault.get(&k2).expect("g").is_none(), "an equal copy goes");
+        assert_eq!(kc.get(&k2).expect("g").expect("kept").expose(), "same");
+        // The other direction leaves them too.
+        let r = s
+            .move_secrets_to(BackendKind::Vault, &kc, &vault)
+            .expect("move back");
+        assert_eq!(r.differ, 1);
+        assert_eq!(kc.get(&k1).expect("g").expect("kept").expose(), "A");
+        assert_eq!(vault.get(&k1).expect("g").expect("kept").expose(), "B");
+    }
+
+    #[test]
+    fn the_ai_key_follows_the_same_rule() {
+        use crate::secrets::BackendKind;
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, ..) = two_stores_with(&s);
+        let ai = s.ai_api_key_id().expect("id");
+        kc.set(&ai, &SecretString::new("old-in-keychain"))
+            .expect("kc");
+        vault
+            .set(&ai, &SecretString::new("new-in-vault"))
+            .expect("v");
+        let r = s
+            .move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .expect("move");
+        assert_eq!(r.differ, 1);
+        assert_eq!(
+            vault.get(&ai).expect("g").expect("kept").expose(),
+            "new-in-vault"
+        );
+        assert_eq!(
+            kc.get(&ai).expect("g").expect("kept").expose(),
+            "old-in-keychain"
+        );
+        // Only in the source: it moves.
+        kc.delete(&ai).expect("del");
+        s.move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .expect("move");
+        assert_eq!(
+            kc.get(&ai).expect("g").expect("moved").expose(),
+            "new-in-vault"
+        );
+        assert!(vault.get(&ai).expect("g").is_none());
     }
 
     #[test]
