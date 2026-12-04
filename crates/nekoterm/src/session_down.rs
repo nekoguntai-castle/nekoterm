@@ -132,6 +132,17 @@ impl<E> Down<E> {
         }
     }
 
+    /// The user edited the target. The tab counts as edited from now on and the old target's
+    /// history is forgotten, but the down period goes on until a start actually happens: a refused
+    /// restart must leave the banner, its question and the form as they were.
+    pub fn retarget(&mut self, auto: Option<&mut AutoReconnect>) {
+        self.edited = true;
+        self.failures = 0;
+        if let Some(auto) = auto {
+            auto.reset_for_new_target();
+        }
+    }
+
     /// The tab was retargeted by the user.
     pub fn edited(&self) -> bool {
         self.edited
@@ -417,6 +428,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retargeting_marks_the_tab_edited_without_ending_the_down_period() {
+        let mut d = busy();
+        let id = d.banner_id(true);
+        let mut a = counting_down();
+        d.retarget(Some(&mut a));
+        assert!(d.edited());
+        assert_eq!(d.failures(), 0, "the old target's failures do not count");
+        assert!(!a.is_counting_down() && !a.ever_connected());
+        assert!(d.edit.is_some(), "the form stays until a start happens");
+        assert!(d.asked.is_some());
+        assert!(d.gate.is_some());
+        assert_eq!(d.banner_id(true), id, "the banner keeps its question id");
+    }
     #[test]
     fn the_banner_id_is_one_per_down_period() {
         let mut d = D::new();

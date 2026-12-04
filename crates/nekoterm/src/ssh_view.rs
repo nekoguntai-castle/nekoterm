@@ -4715,9 +4715,9 @@ impl SshView {
         }
         self.down_state.answer_banner(self.down());
         self._auto_reconnect_task = None;
-        // The tab is an edited one from now on, even if the restart below is refused.
-        self.down_state
-            .reset_for(StartKind::Edited, Some(&mut self.auto_reconnect));
+        // The tab is an edited one from now on, even if the restart below is refused; the rest of the
+        // down period (banner, question, form) ends only when a start actually happens.
+        self.down_state.retarget(Some(&mut self.auto_reconnect));
         self.start.retarget(&t);
         cx.emit(SshEvent::TitleChanged);
         // The log of this attempt describes the edited host.
