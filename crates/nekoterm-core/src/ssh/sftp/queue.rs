@@ -466,6 +466,26 @@ impl QueueEvents {
     }
 }
 
+/// What the user wants done with a transfer. One value per entry, so "paused and cancelled"
+/// cannot be represented: `Cancel` is final and wins over `Pause`; nothing leaves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Run,
+    Pause,
+    Cancel,
+}
+
+impl Intent {
+    /// The signal the running attempt's control token must carry for this intent.
+    fn signal(self) -> Signal {
+        match self {
+            Intent::Run => Signal::Run,
+            Intent::Pause => Signal::Pause,
+            Intent::Cancel => Signal::Cancel,
+        }
+    }
+}
+
 struct Entry {
     spec: Arc<TransferSpec>,
     state: TransferState,
@@ -486,9 +506,11 @@ struct Entry {
     attempt_reported: bool,
     seq: u64,
     priority: i32,
+    /// Control token of the running attempt. Driven from `intent` (see [`Entry::set_intent`]),
+    /// never read back as a second source of truth.
     ctl: Option<ControlToken>,
-    want_paused: bool,
-    cancel_requested: bool,
+    /// What the user asked for: the one copy of the pause/cancel request.
+    intent: Intent,
     not_before: Option<Instant>,
     result: Option<TransferResult>,
     last_progress: Option<ProgressSnapshot>,
@@ -845,7 +867,6 @@ impl Drop for FinishGuard {
             self.q.finish(
                 self.id,
                 self.attempt,
-                &self.ctl,
                 Err(SftpError::Internal(
                     "the transfer task ended unexpectedly".into(),
                 )),
@@ -1005,8 +1026,7 @@ impl TransferQueue {
                 attempt_reported: false,
                 seq: id.0,
                 ctl: None,
-                want_paused: false,
-                cancel_requested: false,
+                intent: Intent::Run,
                 not_before: None,
                 result: None,
                 last_progress: None,
@@ -1035,19 +1055,16 @@ impl TransferQueue {
         let Some(e) = g.entries.get_mut(&id) else {
             return false;
         };
-        if e.cancel_requested {
+        if e.intent == Intent::Cancel {
             return false;
         }
         match e.state {
             TransferState::Queued => {
-                e.want_paused = true;
+                e.set_intent(Intent::Pause);
                 g.set_state(&self.sh.bus, id, TransferState::Paused)
             }
             TransferState::Running => {
-                e.want_paused = true;
-                if let Some(c) = &e.ctl {
-                    c.pause();
-                }
+                e.set_intent(Intent::Pause);
                 true
             }
             TransferState::Paused => true,
@@ -1091,7 +1108,7 @@ impl TransferQueue {
         let Some(e) = g.entries.get_mut(&id) else {
             return false;
         };
-        if e.cancel_requested {
+        if e.intent == Intent::Cancel {
             return false;
         }
         // A user who resumes starts over with the whole budget and no waiting: the back-off was
@@ -1099,7 +1116,7 @@ impl TransferQueue {
         // touched.)
         match e.state {
             TransferState::Paused => {
-                e.want_paused = false;
+                e.set_intent(Intent::Run);
                 e.retries = 0;
                 e.not_before = None;
                 let ok = g.set_state(&self.sh.bus, id, TransferState::Queued);
@@ -1108,20 +1125,30 @@ impl TransferQueue {
                 ok
             }
             TransferState::Running => {
-                if e.want_paused {
+                if e.intent == Intent::Pause {
                     e.retries = 0;
                 }
-                e.want_paused = false;
-                if let Some(c) = &e.ctl {
-                    c.resume();
-                }
+                e.set_intent(Intent::Run);
                 true
             }
             TransferState::Queued => {
-                e.want_paused = false;
+                e.set_intent(Intent::Run);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The running `attempt` of `id` cancelled its own transfer (the user answered a conflict with
+    /// "cancel"): that is a cancel request like any other, so the entry ends `Cancelled` even if
+    /// the attempt then fails with a transient error.
+    fn attempt_cancelled(&self, id: TransferId, attempt: u32) {
+        let mut g = lock(&self.sh.inner);
+        if let Some(e) = g.entries.get_mut(&id)
+            && e.attempt == attempt
+            && e.state == TransferState::Running
+        {
+            e.set_intent(Intent::Cancel);
         }
     }
 
@@ -1140,11 +1167,8 @@ impl TransferQueue {
             if e.state.is_terminal() {
                 return false;
             }
-            e.cancel_requested = true;
+            e.set_intent(Intent::Cancel);
             if e.state == TransferState::Running {
-                if let Some(c) = &e.ctl {
-                    c.cancel();
-                }
                 return true;
             }
             // Reserve the destination *before* the state turns terminal, so no enqueue can
@@ -1447,7 +1471,7 @@ impl TransferQueue {
             let mut cands: Vec<(i32, u64, TransferId)> = g
                 .entries
                 .iter()
-                .filter(|(_, e)| e.state == TransferState::Queued && !e.cancel_requested)
+                .filter(|(_, e)| e.state == TransferState::Queued && e.intent != Intent::Cancel)
                 .map(|(id, e)| (e.priority, e.seq, *id))
                 .collect();
             cands.sort_by_key(|(p, s, _)| (std::cmp::Reverse(*p), *s));
@@ -1481,12 +1505,17 @@ impl TransferQueue {
                     }
                 }
                 g.running_total += 1;
-                let ctl = ControlToken::new();
+                let hook_q = self.clone();
+                let attempt_no = g.entries.get(&id).map_or(0, |e| e.attempt + 1);
+                let ctl = ControlToken::new().on_self_cancel(Arc::new(move || {
+                    hook_q.attempt_cancelled(id, attempt_no);
+                }));
                 let mut attempt = 0;
                 if let Some(e) = g.entries.get_mut(&id) {
                     e.attempt += 1;
                     attempt = e.attempt;
                     e.ctl = Some(ctl.clone());
+                    e.set_intent(e.intent);
                     e.not_before = None;
                     e.attempt_reported = false;
                 }
@@ -1598,16 +1627,10 @@ impl TransferQueue {
                 Err(p) => Err(SftpError::Internal(format!("panic: {}", panic_text(&*p)))),
             };
         guard.armed = false;
-        self.finish(id, attempt, &ctl, outcome);
+        self.finish(id, attempt, outcome);
     }
 
-    fn finish(
-        &self,
-        id: TransferId,
-        attempt: u32,
-        ctl: &ControlToken,
-        outcome: Result<TransferResult, SftpError>,
-    ) {
+    fn finish(&self, id: TransferId, attempt: u32, outcome: Result<TransferResult, SftpError>) {
         let mut cleanup: Option<TempFiles> = None;
         {
             let mut g = lock(&self.sh.inner);
@@ -1627,8 +1650,8 @@ impl TransferQueue {
             g.running_total = g.running_total.saturating_sub(1);
             let (want_paused, cancel_requested, retries) = match g.entries.get(&id) {
                 Some(e) => (
-                    e.want_paused,
-                    e.cancel_requested || ctl.signal() == Signal::Cancel,
+                    e.intent == Intent::Pause,
+                    e.intent == Intent::Cancel,
                     e.retries,
                 ),
                 None => return,
@@ -1735,6 +1758,22 @@ impl TransferQueue {
 }
 
 impl Entry {
+    /// Record what the user wants and drive the running attempt's token from it. `Cancel` is
+    /// final: a later `Pause` or `Run` is ignored (callers refuse those requests first).
+    fn set_intent(&mut self, want: Intent) {
+        if self.intent == Intent::Cancel {
+            return;
+        }
+        self.intent = want;
+        if let Some(c) = &self.ctl {
+            match want.signal() {
+                Signal::Run => c.resume(),
+                Signal::Pause => c.pause(),
+                Signal::Cancel => c.cancel(),
+            }
+        }
+    }
+
     /// File a report of the running attempt.
     fn note_progress(&mut self, p: &ProgressSnapshot) {
         if !self.attempt_reported {
@@ -2370,12 +2409,7 @@ mod tests {
     fn drop_link(q: &TransferQueue, id: TransferId, attempt: u32, start: u64, end: u64) {
         report(q, id, start);
         report(q, id, end);
-        q.finish(
-            id,
-            attempt,
-            &ControlToken::new(),
-            Err(SftpError::ConnectionLost("test".into())),
-        );
+        q.finish(id, attempt, Err(SftpError::ConnectionLost("test".into())));
     }
 
     fn hanging_queue(base: Duration) -> (TransferQueue, TransferId) {
@@ -2483,6 +2517,197 @@ mod tests {
         assert!(q.resume(id));
         assert_eq!(lock(&q.sh.inner).entries[&id].retries, 0, "retries kept");
         wait_attempt_running(&q, 2).await;
+    }
+
+    /// Ends the running `attempt` with `outcome`, as the transfer task would.
+    fn end_attempt(
+        q: &TransferQueue,
+        id: TransferId,
+        attempt: u32,
+        outcome: Result<TransferResult, SftpError>,
+    ) {
+        q.finish(id, attempt, outcome);
+    }
+
+    fn lost() -> Result<TransferResult, SftpError> {
+        Err(SftpError::ConnectionLost("test".into()))
+    }
+
+    fn stopped() -> Result<TransferResult, SftpError> {
+        Ok(TransferResult::File(
+            super::super::transfer::FileOutcome::Paused,
+        ))
+    }
+
+    /// What the running attempt's control token says (`None` when no attempt is running).
+    fn token_signal(q: &TransferQueue, id: TransferId) -> Option<Signal> {
+        lock(&q.sh.inner).entries[&id]
+            .ctl
+            .as_ref()
+            .map(|c| c.signal())
+    }
+
+    // The three tests below run on the current-thread runtime and make their calls without
+    // awaiting in between, so the attempt's own task never gets to react before `end_attempt`.
+
+    /// Pause and resume drive the token of the running attempt; a pause that is still in force
+    /// when a transient error ends the attempt parks it instead of retrying, a resume lets the
+    /// retry go ahead.
+    #[tokio::test]
+    async fn intent_pause_and_resume_drive_the_token_and_the_ending_attempt() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        assert_eq!(token_signal(&q, id), Some(Signal::Run));
+        assert!(q.pause(id));
+        assert_eq!(token_signal(&q, id), Some(Signal::Pause));
+        assert!(q.pause(id), "a second pause is accepted");
+        assert!(q.resume(id));
+        assert_eq!(token_signal(&q, id), Some(Signal::Run));
+        // Resumed before the stop landed: the attempt that was told to stop carries on.
+        end_attempt(&q, id, 1, stopped());
+        assert_eq!(
+            only_state(&q),
+            (TransferState::Running, 2),
+            "requeued and started again"
+        );
+        wait_attempt_running(&q, 2).await;
+        assert_eq!(token_signal(&q, id), Some(Signal::Run), "a fresh token");
+        // Still paused when the attempt ends with a transient error: parked, not retried.
+        assert!(q.pause(id));
+        end_attempt(&q, id, 2, lost());
+        assert_eq!(only_state(&q).0, TransferState::Paused);
+        assert!(q.pause(id), "pausing a paused transfer is accepted");
+        assert!(q.resume(id));
+        wait_attempt_running(&q, 3).await;
+        // A pause that stopped the attempt cleanly parks it too.
+        assert!(q.pause(id));
+        end_attempt(&q, id, 3, stopped());
+        assert_eq!(only_state(&q).0, TransferState::Paused);
+        // A non-transient error is a failure whatever the pause says.
+        assert!(q.resume(id));
+        wait_attempt_running(&q, 4).await;
+        assert!(q.pause(id));
+        end_attempt(&q, id, 4, Err(SftpError::Protocol("x".into())));
+        assert!(matches!(only_state(&q).0, TransferState::Failed { .. }));
+    }
+
+    /// Cancel wins over pause, whichever came first: the token says cancel, pause and resume are
+    /// refused afterwards, and the attempt ends `Cancelled` however it ended.
+    #[tokio::test]
+    async fn intent_cancel_wins_over_pause() {
+        // Pause, then cancel.
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        assert!(q.pause(id));
+        assert!(q.cancel(id));
+        assert_eq!(token_signal(&q, id), Some(Signal::Cancel));
+        assert!(!q.pause(id));
+        assert!(!q.resume(id));
+        assert_eq!(token_signal(&q, id), Some(Signal::Cancel));
+        end_attempt(&q, id, 1, stopped());
+        assert_eq!(only_state(&q).0, TransferState::Cancelled);
+
+        // Cancel, then pause and resume.
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        assert!(q.cancel(id));
+        assert!(!q.pause(id));
+        assert!(!q.resume(id));
+        assert_eq!(token_signal(&q, id), Some(Signal::Cancel));
+        end_attempt(&q, id, 1, lost());
+        assert_eq!(
+            only_state(&q).0,
+            TransferState::Cancelled,
+            "a transient error after a cancel is not retried"
+        );
+        assert!(!q.cancel(id), "a finished transfer cannot be cancelled");
+        assert!(!q.pause(id));
+        assert!(!q.resume(id));
+
+        // Paused (not running), then cancelled at once.
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        assert!(q.pause(id));
+        end_attempt(&q, id, 1, stopped());
+        assert_eq!(only_state(&q).0, TransferState::Paused);
+        assert!(q.cancel(id));
+        assert_eq!(only_state(&q).0, TransferState::Cancelled);
+        assert!(!q.resume(id));
+    }
+
+    /// The intent is one value: cancel is final, and the token always follows it.
+    #[tokio::test]
+    async fn intent_is_one_value_and_cancel_is_final() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        let intent = |q: &TransferQueue| lock(&q.sh.inner).entries[&id].intent;
+        assert_eq!(intent(&q), Intent::Run);
+        assert!(q.pause(id));
+        assert_eq!(intent(&q), Intent::Pause);
+        assert!(q.cancel(id));
+        assert_eq!(intent(&q), Intent::Cancel);
+        // Whatever is asked afterwards, directly or through the entry, cancel stays.
+        let mut g = lock(&q.sh.inner);
+        let e = g.entries.get_mut(&id).unwrap();
+        e.set_intent(Intent::Pause);
+        e.set_intent(Intent::Run);
+        assert_eq!(e.intent, Intent::Cancel);
+        assert_eq!(e.ctl.as_ref().map(|c| c.signal()), Some(Signal::Cancel));
+    }
+
+    /// An attempt that cancels its own transfer (a conflict answered "cancel") and then ends with
+    /// a transient error is cancelled, not retried.
+    #[tokio::test]
+    async fn a_self_cancelled_attempt_ending_in_a_transient_error_is_cancelled() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        let ctl = lock(&q.sh.inner).entries[&id].ctl.clone().expect("token");
+        ctl.cancel_by_attempt();
+        assert_eq!(lock(&q.sh.inner).entries[&id].intent, Intent::Cancel);
+        assert!(!q.resume(id) && !q.pause(id));
+        end_attempt(&q, id, 1, lost());
+        assert_eq!(only_state(&q).0, TransferState::Cancelled);
+    }
+
+    /// A waiting (queued) transfer that is paused is parked at once and does not start; resume
+    /// lets it start; a cancelled one never starts.
+    #[tokio::test]
+    async fn intent_pause_parks_a_queued_transfer() {
+        let q = TransferQueue::new(QueueConfig {
+            max_total: 1,
+            ..QueueConfig::default()
+        })
+        .unwrap();
+        let ep = q.add_endpoint(Arc::new(Hang), 2);
+        let mk = |n: &str| TransferSpec {
+            source: Location::Remote(ep, RemotePath::from("/x")),
+            destination: Location::Local(std::env::temp_dir().join(n)),
+            options: TransferOptions::default(),
+            priority: 0,
+        };
+        let first = q.enqueue(mk("nekoterm-intent-a")).unwrap();
+        let second = q.enqueue(mk("nekoterm-intent-b")).unwrap();
+        let state_of = |id| {
+            q.transfers()
+                .into_iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.state, t.attempt))
+                .unwrap()
+        };
+        assert_eq!(state_of(first), (TransferState::Running, 1));
+        assert_eq!(state_of(second), (TransferState::Queued, 0));
+        assert!(q.pause(second));
+        assert_eq!(state_of(second), (TransferState::Paused, 0));
+        // Free the slot: the paused one must not take it.
+        assert!(q.cancel(first));
+        end_attempt(&q, first, 1, stopped());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state_of(second), (TransferState::Paused, 0));
+        assert!(q.resume(second));
+        assert_eq!(state_of(second).0, TransferState::Running);
+        let third = q.enqueue(mk("nekoterm-intent-c")).unwrap();
+        assert!(q.cancel(third));
+        assert_eq!(state_of(third), (TransferState::Cancelled, 0));
     }
 
     #[tokio::test]
