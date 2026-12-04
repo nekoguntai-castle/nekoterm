@@ -1,6 +1,6 @@
 //! The Files pane: one remote folder listing, the operations on it and the transfer strip.
 //!
-//! The pane lives inside an [`SshView`](crate::ssh_view::SshView) in "files" mode: that view makes
+//! The pane lirate_limit: crate::update::hooks::files_rate_limit(),es inside an [`SshView`](crate::ssh_view::SshView) in "files" mode: that view makes
 //! the connection (trust, unlock and password prompts, reconnect) and hands this view each SFTP
 //! session it gets. This view keeps what must outlive a reconnect: the listing, the selection and
 //! the transfer queue with the ledgers of its partial files, so a transfer that was running when

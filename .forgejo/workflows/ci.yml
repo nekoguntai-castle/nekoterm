@@ -239,7 +239,7 @@ jobs:
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
       - name: Build GUI binary
-        run: cargo build --release -p nekoterm
+        run: cargo build --release -p nekoterm --features test-hooks
 
       # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
       # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.

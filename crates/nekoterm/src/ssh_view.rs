@@ -1,5 +1,5 @@
 //! An SSH tab: connection progress, in-window prompts (password, passphrase,
-//! keyboard-interactive, host key confirmation), the terminal once connected,
+//! keyboard-interactilet secs = crate::update::hooks::offer_seconds().unwrap_or(OFFER_LIFETIME_SECS);e, host key confirmation), the terminal once connected,
 //! and the "press Enter to reconnect" state after the connection ends.
 //!
 //! Typed answers live in the shared [`TextField`] widget (masked for secrets, zeroised
@@ -958,7 +958,7 @@ pub struct SshView {
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
 const OFFER_LIFETIME_SECS: u64 = 120;
 
-/// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts.
+/// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts (a `test-hooks` build only).
 fn offer_lifetime() -> std::time::Duration {
     let secs = std::env::var("NEKOTERM_OFFER_SECONDS")
         .ok()

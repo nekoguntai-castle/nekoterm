@@ -28,9 +28,9 @@ pub const TEXT: &str = "Prompt marks, jumps between commands and \"copy last out
 pub const FIRST_CHECK: Duration = Duration::from_secs(20);
 pub const POLL: Duration = Duration::from_secs(10);
 
-/// Set by the end-to-end scripts: the toast would cover the top of their screenshots.
+/// Set by the end-to-end scripts (a `test-hooks` build only): the toast would cover the top of their screenshots.
 pub fn off_by_env() -> bool {
-    std::env::var_os("NEKOTERM_NO_SHELL_HINT").is_some()
+    crate::update::hooks::no_shell_hint()
 }
 
 /// Has the hint been shown already? (Absent or unreadable: no.)
