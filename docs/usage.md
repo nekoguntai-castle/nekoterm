@@ -205,6 +205,12 @@ and hop, with control and bidi characters stripped; NekoTerm's own dialogs (pass
 asking, and never reuse server text as a title. Nothing secret is logged or stored; new
 host keys go to `~/.ssh/known_hosts` (override with `NEKOTERM_KNOWN_HOSTS`; `NEKOTERM_SSH_CONFIG` overrides the config path).
 
+### Shared connections
+
+Tabs for the same saved host, user and sign-in details share one SSH connection when "Share SSH connections across panes and Files" is on in Settings. A tab on a shared connection shows a **Shared · N** chip at the bottom right, where N is the number of tabs (not channels: a split or a Files pane of the same tab is not counted again). It also shows on Files panes. Click it to see the tab names (yours marked), the reason they share, the forwarded ports on the connection (the connection does not record which tab made each, so they are labelled "on this connection"), and **Use a separate connection**. That action asks, then ends this pane's session and reconnects it on its own connection; the other tabs keep the shared one and the tunnels on it. Tab tooltips say "Shared SSH connection (N tabs)". When a pane joins a connection that is already open, a notice in the pane says so (the connection log is only visible while connecting).
+
+If you turn the setting off, tabs that already share keep their connection until they are closed, and the chip says so; only new tabs open their own. While the "Save password" offer is showing, the chip is hidden (the offer bar uses the same edge); the tab tooltip still shows the count.
+
 ### Questions in the tab
 
 The order is always: host key, then user name (only if none is known), then authentication (in the order described above; the password prompt appears when that step is reached).
