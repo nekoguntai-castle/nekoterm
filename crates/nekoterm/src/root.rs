@@ -6556,17 +6556,65 @@ impl Root {
 
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
+    /// Is `window` another OS window than this root's own: a view in its own window, whose
+    /// listeners run with that window? Whatever lives in this root's window (dialogs, menus,
+    /// subscriptions, focus) must then be made in it ([`Root::in_own_window`]): bound to the
+    /// view window it would be drawn in the wrong place and die with that window.
+    pub(crate) fn foreign(&self, window: &Window) -> bool {
+        window.window_handle().window_id() != self.window_id
+    }
+
+    /// Run `f` in this root's own window once the current update is over. `raise`: bring that
+    /// window up as well (it is about to show a dialog or a menu).
+    pub(crate) fn in_own_window(
+        &self,
+        raise: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Root, &mut Window, &mut Context<Root>) + 'static,
+    ) {
+        let (me, id) = (cx.entity().downgrade(), self.window_id);
+        cx.defer(move |cx| {
+            let Some(h) = crate::window_hub::handle_of(id, cx) else {
+                return;
+            };
+            let _ = h.update(cx, |_, window, cx| {
+                if raise {
+                    window.activate_window();
+                }
+                if let Some(me) = me.upgrade() {
+                    me.update(cx, |r, cx| f(r, window, cx));
+                }
+            });
+        });
+    }
+
+    /// A point `at` in the view window `window` (this root's own window: returned as it is),
+    /// for a menu that opens in this root's window: the place on screen, inside it.
+    pub(crate) fn point_in_own_window(
+        at: gpui::Point<gpui::Pixels>,
+        from: Option<crate::view_window::Rect>,
+        window: &Window,
+    ) -> gpui::Point<gpui::Pixels> {
+        let Some(from) = from else {
+            return at;
+        };
+        let b = window.bounds();
+        let to = crate::view_window::Rect {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        let (x, y) = crate::view_window::map_point((f32::from(at.x), f32::from(at.y)), from, to);
+        gpui::point(px(x), px(y))
+    }
+
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Called from a view in its own window (its listeners run with that window): the focus
         // rules are this window's, so they run again in it, once the current update is over.
-        if window.window_handle().window_id() != self.window_id {
-            let (me, id) = (cx.entity(), self.window_id);
-            cx.defer(move |cx| {
-                if let Some(h) = crate::window_hub::handle_of(id, cx) {
-                    let _ = h.update(cx, |_, window, cx| {
-                        me.update(cx, |r, cx| r.sync_focus_with(settled, window, cx))
-                    });
-                }
+        if self.foreign(window) {
+            self.in_own_window(false, cx, move |r, window, cx| {
+                r.sync_focus_with(settled, window, cx)
             });
             return;
         }
@@ -7382,6 +7430,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        // Asked for from a view in its own window: the dialog is this window's (drawn here, its
+        // close subscription bound here), and this window comes up to show it.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let _ = r.open_dialog_id(kind, window, cx);
+            });
+            return None;
+        }
         let temp = self.is_temporary_session(cx);
         if !crate::dialogs::can_open(&kind, self.services_ready(), temp) {
             if temp && matches!(kind, DialogKind::Sync) {
@@ -7411,6 +7467,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let _ = r.open_dialog_with_role(kind, role, window, cx);
+            });
+            return None;
+        }
         let id = self.open_dialog_id(kind, window, cx)?;
         self.set_modal_role(id, role);
         Some(id)
@@ -7427,6 +7489,15 @@ impl Root {
     ) where
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
+        // Every modal is this root's window's: one made while handling something from a view
+        // window is pushed there (its subscription would otherwise be bound to the view window
+        // and die with it, leaving the terminal stuck behind the modal).
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                r.push_modal(dialog, role, prev, window, cx)
+            });
+            return;
+        }
         let id = self.next_modal;
         self.next_modal += 1;
         let focus = dialog.read(cx).focus_handle(cx);
@@ -7860,6 +7931,12 @@ impl Root {
     }
 
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // From a view in its own window (a button there): actions are this window's (tabs,
+        // dialogs, menus, the keyboard), so they run in it, brought up.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| r.run_action(a, window, cx));
+            return;
+        }
         // Arguments can come from an imported settings file: check them again before running.
         if let Err(e) = a.validate() {
             self.toast(
