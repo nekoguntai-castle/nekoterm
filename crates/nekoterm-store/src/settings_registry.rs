@@ -525,6 +525,29 @@ const LEFT_PANEL_MODES: &[Choice] = &[
     },
 ];
 
+const RAIL_PLACES: &[Choice] = &[
+    Choice {
+        value: "left",
+        label: "Left edge",
+    },
+    Choice {
+        value: "right",
+        label: "Right edge",
+    },
+    Choice {
+        value: "top",
+        label: "Top edge",
+    },
+    Choice {
+        value: "bottom",
+        label: "Bottom edge",
+    },
+    Choice {
+        value: "floating",
+        label: "Own window",
+    },
+];
+
 const FILES_ARRANGES: &[Choice] = &[
     Choice {
         value: "stacked",
@@ -960,6 +983,24 @@ static REGISTRY: &[SettingInfo] = &[
         "widgets",
         "icons",
         "labels",
+    ]),
+    row(
+        "ui.rail_labels",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Window),
+        "Show names on the view toolbar",
+        "the view toolbar (Bookmarks, Server, This computer, Recent, Transfers, Quick commands) shows each name under its icon on the left or right edge and beside it on the top or bottom edge or in its own window. Absent means icons only",
+    )
+    .keywords(&[
+        "toolbar",
+        "rail",
+        "labels",
+        "names",
+        "text",
+        "icons",
+        "views",
+        "sidebar",
     ]),
     row(
         "ui.startup_restore",
@@ -1819,6 +1860,22 @@ static REGISTRY: &[SettingInfo] = &[
         None,
         "View window places",
         "Where each view's own window was last, as name=x,y,width,height separated by semicolons; a place no longer on a screen is not used",
+    ),
+    row(
+        "ui.rail_place",
+        Kind::Choice(RAIL_PLACES),
+        DefaultValue::Absent(&DefaultValue::Text("left")),
+        None,
+        "View toolbar place",
+        "Where the view toolbar (the Bookmarks, Server, This computer, Recent, Transfers and Quick commands buttons) is: attached to the left, right, top or bottom edge of every terminal window, or floating in a small window of its own; anything else means the left edge",
+    ),
+    row(
+        "ui.rail_window_bounds",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "View toolbar window place",
+        "Where the floating view toolbar's window was last, as x,y; a place no longer on a screen is not used",
     ),
     row(
         "ui.files_side",
