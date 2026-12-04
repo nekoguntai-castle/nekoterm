@@ -2465,8 +2465,11 @@ mod search_reset_tests {
     #[test]
     fn search_skips_settings_without_a_control() {
         // The sidebar width, its visibility and the open groups have no control: only the chrome
-        // opacity row (whose title names the sidebar) is found.
-        assert_eq!(keys("sidebar"), vec!["ui.chrome_opacity"]);
+        // opacity row (whose title names the sidebar) and the view toolbar's names row (a
+        // keyword) are found; the toolbar's place and window rows have no control either.
+        assert_eq!(keys("sidebar"), vec!["ui.chrome_opacity", "ui.rail_labels"]);
+        assert!(!keys("toolbar").contains(&"ui.rail_place"));
+        assert!(!keys("toolbar").contains(&"ui.rail_window_bounds"));
         assert!(!keys("resolved").contains(&"secret_backend_resolved"));
     }
 
