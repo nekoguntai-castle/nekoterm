@@ -7,6 +7,7 @@
 //! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
 
 use crate::banner::{Click, DownBanner, EditForm};
+use crate::conn_mode::{ConnMode, ModeInputs};
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
@@ -336,6 +337,8 @@ struct ShareReadyInfo {
     count_rx: tokio::sync::watch::Receiver<usize>,
     reused: bool,
     lock_gen: u64,
+    /// The connect attempt that produced this (`SshView::share_attempt` when it started).
+    attempt: u64,
     pool_epoch: Option<u64>,
 }
 
@@ -935,12 +938,14 @@ pub struct SshView {
     pool: Option<Arc<SshConnectionPool>>,
     temporary_profile: bool,
     sharing_enabled: bool,
-    /// True when the active/most recent connect attempt was explicitly independent (`NewTabFresh`,
-    /// `ReconnectFresh`, or retargeted via "Edit and retry"), so it must never pool or lend.
-    independent: bool,
+    /// How the active/most recent connect attempt relates to other tabs' connections, decided once
+    /// per attempt in `start_connect` (see `conn_mode.rs`).
+    conn_mode: ConnMode,
     /// Incremented on every `clear_secrets()` (vault lock) so stale `ShareReady` messages from
     /// in-flight connects cannot repopulate `active_share_key` or `share_observer`.
     lock_gen: u64,
+    /// Counts connect attempts; a `ShareReady` from an earlier one is dropped.
+    share_attempt: u64,
     /// Weak observer of the live connection's sharing state (`Shared · N` badge + SFTP borrow).
     share_observer: Option<SharedSshObserver>,
     active_share_key: Option<SshShareKey>,
@@ -1480,8 +1485,9 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
+            share_attempt: 0,
             share_observer: None,
             active_share_key: None,
             shared_channels: 0,
@@ -1570,8 +1576,9 @@ impl SshView {
             pool,
             temporary_profile,
             sharing_enabled,
-            independent: false,
+            conn_mode: ConnMode::Pooled,
             lock_gen: 0,
+            share_attempt: 0,
             share_observer: None,
             active_share_key: None,
             shared_channels: 0,
@@ -1651,8 +1658,9 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
+            share_attempt: 0,
             share_observer: None,
             active_share_key: None,
             shared_channels: 0,
@@ -1780,8 +1788,9 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
+            share_attempt: 0,
             share_observer: None,
             active_share_key: None,
             shared_channels: 0,
@@ -1907,8 +1916,9 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
+            share_attempt: 0,
             share_observer: None,
             active_share_key: None,
             shared_channels: 0,
@@ -2094,7 +2104,7 @@ impl SshView {
             let handle = cx.update(|app| {
                 win_id
                     .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
-                    .or_else(|| app.windows().into_iter().next())
+                    .or_else(|| crate::window_hub::target_terminal_window(app))
             });
             if let Ok(Some(w)) = handle {
                 let _ = w.update(cx, |_, window, cx| {
@@ -2228,7 +2238,9 @@ impl SshView {
     /// True if this pane is running an explicitly independent connection that must not pool or
     /// lend to sibling Files panes.
     pub fn is_independent(&self) -> bool {
-        self.independent || self.edited || self.start.force_new_connection
+        // `edited` and `force_new_connection` are read live: an "Edit and retry" that was not
+        // allowed to restart yet has changed them without a new attempt deciding the mode.
+        self.conn_mode.files_dial_own() || self.edited || self.start.force_new_connection
     }
 
     /// Update whether connection sharing is enabled in Settings.
@@ -2259,13 +2271,7 @@ impl SshView {
         sharing_enabled: bool,
     ) -> Option<SharedSshLease> {
         if !sharing_enabled
-            || self.temporary_profile
-            || self.start.private
-            || self.edited
-            || self.independent
-            || self.start.degraded_secrets
-            || self.start.opts.forward_x11
-            || self.start.agent_forwarding.enabled
+            || !self.conn_mode.lends_to_split()
             || split_opts.forward_x11
             || !matches!(self.state, State::Running)
         {
@@ -2294,11 +2300,7 @@ impl SshView {
         sharing_enabled: bool,
     ) -> Option<SharedSshLease> {
         if !sharing_enabled
-            || self.temporary_profile
-            || self.start.private
-            || self.edited
-            || self.independent
-            || self.start.degraded_secrets
+            || !self.conn_mode.lends_to_files()
             || !matches!(self.state, State::Running)
         {
             return None;
@@ -2868,7 +2870,7 @@ impl SshView {
 
     /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
     pub fn start_for_files(&self) -> SshStart {
-        let mut s = start_for_files_of(&self.start, self.edited, self.independent);
+        let mut s = start_for_files_of(&self.start, self.edited, self.conn_mode.files_dial_own());
         if !s.private && !s.force_new_connection && !s.degraded_secrets {
             let auth = SavedSecrets::default().auth_material_for_bookmark(self.bookmark_id());
             s.reuse_lease = self.active_lease_for_files(&s.opts, &auth, self.sharing_enabled);
@@ -3059,38 +3061,51 @@ impl SshView {
         self.sharing_enabled = sharing_enabled;
         let pool = self.pool.clone();
         let reuse_lease = self.start.reuse_lease.take();
+        // A Files pane that borrows a forwarding tab's connection is on a connection that carries a
+        // grant, though it forwards nothing itself: it must not hand it on to a split.
+        let borrowed_forwarding = reuse_lease
+            .as_ref()
+            .is_some_and(|l| l.conn().carries_forwarding());
         let force_new = std::mem::take(&mut self.start.force_new_connection);
         if force_new {
             self.detach_from_pool();
         } else {
             self.clear_share_state();
         }
-        self.independent = force_new;
         let attempt_lock_gen = self.lock_gen;
+        self.share_attempt = self.share_attempt.wrapping_add(1);
+        let attempt = self.share_attempt;
         let pool_epoch = pool.as_ref().map(|p| p.epoch());
         let temporary_profile = self.temporary_profile;
         let private_session = self.start.private;
         let degraded_secrets = self.start.degraded_secrets;
         let auth_material = saved.auth_material_for_bookmark(self.bookmark_id());
         let saved_stale = saved.is_stale();
-        let allow_lending = sharing_enabled
-            && !temporary_profile
-            && !private_session
-            && !force_new
-            && !saved_stale
-            && !degraded_secrets;
         let has_agent_fwd = agent_endpoint.is_some();
+        // Decided once for this attempt; every later question about sharing reads it.
+        let mode = ConnMode::decide(&ModeInputs {
+            sharing_enabled,
+            temporary_profile,
+            private_session,
+            degraded_secrets,
+            fresh: force_new,
+            edited: self.edited,
+            stale_secrets: saved_stale,
+            forwarding: attempt_forwards(files_mode, forward || has_agent_fwd, borrowed_forwarding),
+        });
+        self.conn_mode = mode;
+        let allow_lending = mode.lends_to_files();
+        // A Files pane may borrow a forwarding tab's connection; a plain split only a plain one.
+        let reuse_ok = if files_mode {
+            mode.lends_to_files()
+        } else {
+            mode.lends_to_split()
+        };
         // Automatic cross-tab connection pooling applies to saved bookmarks so opening an
         // unbookmarked Quick Connect tab never silently reuses another tab's session or stalls
         // behind an unanswered background host-key prompt. Splits and Files opened from a live
         // Quick Connect pane still multiplex via explicit `reuse_lease` below.
-        let can_pool = should_auto_pool(
-            allow_lending,
-            self.bookmark_id().is_some(),
-            files_mode,
-            forward,
-            has_agent_fwd,
-        );
+        let can_pool = mode.pools(self.bookmark_id().is_some());
         let initial_share_key = if allow_lending {
             SshShareKey::from_options(&opts, &auth_material)
         } else {
@@ -3106,8 +3121,7 @@ impl SshView {
         ));
         let spawned = runtime::spawn(async move {
             let acquire_lease = async {
-                if allow_lending
-                    && (files_mode || (!forward && !has_agent_fwd))
+                if reuse_ok
                     && let Some(lease) = reuse_lease
                     && !lease.is_closed()
                 {
@@ -3203,6 +3217,7 @@ impl SshView {
                         count_rx,
                         reused,
                         lock_gen: attempt_lock_gen,
+                        attempt,
                         pool_epoch,
                     })));
                     Ok::<_, SshError>(((conn, sftp), failures))
@@ -3269,6 +3284,9 @@ impl SshView {
                 }
                 if let Some(endpoint) = agent_endpoint {
                     let conn = lease.conn().clone();
+                    // Before any Files pane can borrow it: from here on this connection is one that
+                    // carries (or is about to carry) the agent.
+                    conn.reserve_forwarding();
                     let events = conn.agent_forward_events();
                     let outcome = match conn.host_key_fingerprint() {
                         // Never enable agent forwarding without a verified host key to bind to.
@@ -3286,6 +3304,10 @@ impl SshView {
                                 return Err(SshError::Cancelled);
                             }
                             match answer.await {
+                                // `enable_agent_forward` is refused only on a connection the pool shares or
+                                // after Stop. A forwarding tab never pools (`ConnMode`) and never reuses a
+                                // lease, so the shared case cannot reach here; if it ever did, the outcome is
+                                // `Skipped` and the tab shows forwarding as skipped, never as on.
                                 Ok(crate::agent_fwd::Answer::Remembered) => {
                                     if conn.enable_agent_forward() {
                                         crate::agent_fwd::Outcome::Remembered
@@ -3364,6 +3386,7 @@ impl SshView {
                     count_rx,
                     reused,
                     lock_gen: attempt_lock_gen,
+                    attempt,
                     pool_epoch,
                 })));
                 if let Some(p) = &post_login {
@@ -3908,19 +3931,25 @@ impl SshView {
             mut count_rx,
             reused,
             lock_gen,
+            attempt,
             pool_epoch,
         } = info;
         if reused {
             self.log_ours("Reusing shared SSH connection.");
         }
+        if attempt != self.share_attempt {
+            // A late message from an earlier attempt: its connection is not this tab's now, and
+            // this attempt's share state is not its to touch.
+            if let Some(obs) = observer {
+                obs.forbid_lending();
+            }
+            return;
+        }
         let current_epoch = self.pool.as_ref().map(|p| p.epoch());
         if lock_gen != self.lock_gen
             || current_epoch != pool_epoch
             || !self.sharing_enabled
-            || self.independent
-            || self.temporary_profile
-            || self.start.private
-            || self.start.degraded_secrets
+            || !self.conn_mode.lends_to_files()
         {
             if let Some(obs) = observer {
                 obs.forbid_lending();
@@ -5542,6 +5571,12 @@ fn x11_plan_for(files_mode: bool, wanted: crate::x11::Plan) -> crate::x11::Plan 
 }
 
 /// The agent-forwarding plan for a view: a Files pane (SFTP only, no shell) never forwards.
+/// Does this attempt's connection carry X11 or agent forwarding? A Files pane forwards nothing
+/// itself but may sit on a lease borrowed from a tab that does.
+fn attempt_forwards(files_mode: bool, wants_forwarding: bool, borrowed_forwarding: bool) -> bool {
+    (!files_mode && wants_forwarding) || borrowed_forwarding
+}
+
 fn agent_fwd_plan_for(files_mode: bool, wanted: crate::agent_fwd::Plan) -> crate::agent_fwd::Plan {
     if files_mode {
         crate::agent_fwd::Plan {
@@ -5551,17 +5586,6 @@ fn agent_fwd_plan_for(files_mode: bool, wanted: crate::agent_fwd::Plan) -> crate
     } else {
         wanted
     }
-}
-
-/// Whether an SSH connect attempt may join or coalesce into the cross-tab connection pool.
-fn should_auto_pool(
-    allow_lending: bool,
-    has_bookmark: bool,
-    files_mode: bool,
-    forward_x11: bool,
-    has_agent_fwd: bool,
-) -> bool {
-    allow_lending && has_bookmark && (files_mode || (!forward_x11 && !has_agent_fwd))
 }
 
 #[cfg(test)]
@@ -5700,14 +5724,24 @@ mod tests {
     }
 
     #[test]
-    fn quick_connect_does_not_auto_pool_across_independent_tabs() {
-        assert!(!should_auto_pool(true, false, false, false, false));
-        assert!(!should_auto_pool(true, false, true, false, false));
-        assert!(should_auto_pool(true, true, false, false, false));
-        assert!(should_auto_pool(true, true, true, true, true));
-        assert!(!should_auto_pool(true, true, false, true, false));
-        assert!(!should_auto_pool(true, true, false, false, true));
-        assert!(!should_auto_pool(false, true, false, false, false));
+    fn files_on_a_borrowed_forwarding_connection_count_as_forwarding() {
+        assert!(!attempt_forwards(false, false, false));
+        assert!(attempt_forwards(false, true, false));
+        assert!(
+            !attempt_forwards(true, true, false),
+            "a Files pane forwards nothing itself"
+        );
+        assert!(
+            attempt_forwards(true, false, true),
+            "but it must not lend the grant on"
+        );
+        let m = ConnMode::decide(&ModeInputs {
+            sharing_enabled: true,
+            forwarding: attempt_forwards(true, false, true),
+            ..ModeInputs::default()
+        });
+        assert!(!m.lends_to_split());
+        assert!(m.lends_to_files());
     }
 
     #[test]
@@ -6787,6 +6821,7 @@ mod view_lifecycle_tests {
                     count_rx: rx.clone(),
                     reused: false,
                     lock_gen: lock_gen_before,
+                    attempt: v.share_attempt,
                     pool_epoch: None,
                 },
                 cx,
@@ -6799,6 +6834,45 @@ mod view_lifecycle_tests {
         });
         drop(tx);
         drop(rx);
+    }
+
+    #[gpui::test]
+    fn a_late_share_ready_from_an_earlier_attempt_is_dropped(cx: &mut TestAppContext) {
+        let (_host, view, cx) = open_ssh_view(cx, test_start(false));
+        let key = SshShareKey::from_options(
+            &ConnectOptions::new("example.com", 22, "alice"),
+            &AuthMaterial::new(),
+        )
+        .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(2usize);
+        let (_tx5, rx5) = tokio::sync::watch::channel(5usize);
+        view.update(cx, |v, cx| {
+            v.conn_mode = ConnMode::Pooled;
+            v.sharing_enabled = true;
+            let lg = v.lock_gen;
+            let info = |rx, attempt| ShareReadyInfo {
+                key: None,
+                observer: None,
+                count_rx: rx,
+                reused: false,
+                lock_gen: lg,
+                attempt,
+                pool_epoch: None,
+            };
+            let now = v.share_attempt;
+            v.apply_share_ready(
+                ShareReadyInfo {
+                    key: Some(key.clone()),
+                    ..info(rx, now)
+                },
+                cx,
+            );
+            assert_eq!(v.shared_channels, 2);
+            // Attempt B has started; a message of attempt A arrives late.
+            v.apply_share_ready(info(rx5, now.wrapping_sub(1)), cx);
+            assert_eq!(v.shared_channels, 2, "the late message must change nothing");
+            assert_eq!(v.active_share_key.as_ref(), Some(&key));
+        });
     }
 
     #[gpui::test]
@@ -6869,7 +6943,7 @@ mod view_lifecycle_tests {
         )
         .unwrap();
         view.update(cx, |v, cx| {
-            v.independent = false;
+            v.conn_mode = ConnMode::Pooled;
             v.sharing_enabled = true;
             v.apply_share_ready(
                 ShareReadyInfo {
@@ -6878,6 +6952,7 @@ mod view_lifecycle_tests {
                     count_rx: rx,
                     reused: false,
                     lock_gen: v.lock_gen,
+                    attempt: v.share_attempt,
                     pool_epoch: None,
                 },
                 cx,
@@ -6961,6 +7036,7 @@ mod view_lifecycle_tests {
                     count_rx: rx,
                     reused: false,
                     lock_gen: v.lock_gen,
+                    attempt: v.share_attempt,
                     pool_epoch: None,
                 },
                 cx,

@@ -8,11 +8,17 @@
 //! - [`SshShareKey`] only matches when every security-relevant transport parameter matches
 //!   identically (canonical target host/port/user, ordered jump chain, proxy settings, ordered
 //!   auth methods & key/agent/certificate paths, non-secret cryptographic auth material digest,
-//!   host-key verification policy & `known_hosts` path, X11 forwarding security flags, forwards,
+//!   host-key verification policy & `known_hosts` path, X11 forwarding security flags, agent
+//!   forwarding, forwards,
 //!   keepalive/timeout, and legacy algorithm flags).
 //! - Private / session-trusted connections (`ConnectOptions::session_trust.is_some()`) and
 //!   unresolved user prompts (`Endpoint::ask_user`) NEVER pool: [`SshShareKey::from_options`]
 //!   returns `None`.
+//! - Forwarding is a grant of the whole connection, so a connection with X11 or agent forwarding
+//!   is never pooled ([`SshShareKey::grants_forwarding`]), and a pooled connection takes no
+//!   forwarding grant after connecting (`SshConnection::enable_agent_forward`,
+//!   `x11_set_trusted(true)` return `false`). Stopping forwarding in one tab therefore cannot
+//!   reach another.
 //! - Plaintext secrets never appear in [`SshShareKey`], [`AuthMaterial`], logs, errors, or
 //!   `Debug` output; credential material is hashed immediately with a per-process random salt.
 //! - Each channel, shell, SFTP client, and port forward holds a [`SharedSshLease`] reference.
@@ -30,7 +36,7 @@ use super::sftp::{SftpClient, SftpError, SftpOptions};
 use super::shell::{ShellEvent, ShellOptions, ShellSession};
 use super::util::expand_tilde;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -281,6 +287,9 @@ pub struct SshShareKey {
     legacy_algorithms: bool,
     forwards: Vec<ForwardSpec>,
     x11: X11ShareKey,
+    /// Agent forwarding is a grant of the whole connection: a tab that did not ask for it must
+    /// never share a transport that carries it (and the other way round).
+    forward_agent: bool,
     auth_fingerprint: AuthFingerprint,
 }
 
@@ -334,6 +343,7 @@ impl SshShareKey {
             legacy_algorithms: opts.legacy_algorithms,
             forwards,
             x11,
+            forward_agent: opts.forward_agent,
             auth_fingerprint: auth.fingerprint(),
         })
     }
@@ -354,6 +364,14 @@ impl SshShareKey {
             && self.connect_timeout_secs == files_key.connect_timeout_secs
             && self.legacy_algorithms == files_key.legacy_algorithms
             && self.auth_fingerprint == files_key.auth_fingerprint
+    }
+
+    /// True if the connection this key describes carries X11 or agent forwarding. Forwarding is a
+    /// grant of the whole connection (the server opens X11 and agent channels on it, with no way
+    /// to tell which shell they belong to), so such a connection belongs to the one tab that
+    /// asked: the pool never hands it to another request and never registers it.
+    pub fn grants_forwarding(&self) -> bool {
+        self.x11.forward_x11 || self.forward_agent
     }
 
     /// Canonical target host for display/diagnostics (non-secret).
@@ -551,7 +569,31 @@ struct PoolEntry {
     key: SshShareKey,
     conn: Arc<SshConnection>,
     leases_tx: watch::Sender<usize>,
-    detached: AtomicBool,
+}
+
+/// Where one pooled transport is in its life. Every path that evicts, detaches, loses or
+/// disconnects an entry moves it along this one enum under the pool lock, instead of editing
+/// several maps and a flag. Phases only move forward: `Active`, `Draining`, `Disconnected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryPhase {
+    /// In the key index: hands out leases; disconnects politely when its last lease drops.
+    Active,
+    /// Out of the key index (replaced, detached, lending forbidden, transport lost): existing
+    /// leases keep running, no new lease is handed out, the last one still disconnects politely.
+    Draining,
+    /// Already disconnected by us, or dead: no new lease, and nothing to disconnect when the last
+    /// lease drops.
+    Disconnected,
+}
+
+/// What the pool knows about one pooled transport besides its identity.
+struct EntryRecord {
+    entry: Weak<PoolEntry>,
+    /// Active leases (shells, SFTP clients, forwards). The record goes when the last one drops.
+    leases: usize,
+    phase: EntryPhase,
+    /// The task that evicts the entry when the transport is lost.
+    watcher: Option<AbortHandle>,
 }
 
 struct UnpooledCounter {
@@ -564,18 +606,62 @@ struct UnpooledCounter {
 struct PoolState {
     next_id: u64,
     epoch: u64,
+    /// Lookup by key: `Active` entries only.
     entries: HashMap<SshShareKey, Arc<PoolEntry>>,
-    /// All pooled entries that still have active leases (including detached entries), pruned when
-    /// their final lease drops so `close_all*()` can disconnect them on shutdown.
-    live_entries: HashMap<u64, Weak<PoolEntry>>,
     in_flight: HashMap<SshShareKey, InFlight>,
-    /// Active lease count for every pooled `PoolEntry` (even after `detach_entry` / `detach_all`)
-    /// until its final lease drops.
-    leases: HashMap<u64, usize>,
-    /// Entries whose underlying connection should still be disconnected politely when their final
-    /// lease drops (`false` / removed when already disconnected by `close_all` / `disconnect_key`).
-    disconnect_on_last: HashSet<u64>,
-    watchers: HashMap<u64, AbortHandle>,
+    /// One record per pooled entry that still has leases (draining and disconnected ones too),
+    /// removed when its final lease drops. `close_all*()` walks it on shutdown.
+    records: HashMap<u64, EntryRecord>,
+}
+
+impl PoolState {
+    fn leases_of(&self, id: u64) -> usize {
+        self.records.get(&id).map_or(0, |r| r.leases)
+    }
+
+    /// Count one more lease on `id`; `None` when it has no record (nothing may lease it).
+    fn add_lease(&mut self, id: u64) -> Option<usize> {
+        let r = self.records.get_mut(&id)?;
+        r.leases += 1;
+        Some(r.leases)
+    }
+
+    fn is_active(&self, id: u64) -> bool {
+        self.records
+            .get(&id)
+            .is_some_and(|r| r.phase == EntryPhase::Active)
+    }
+
+    /// Take `id` out of future lookups: an `Active` entry becomes `Draining`, later phases stay.
+    fn mark_draining(&mut self, id: u64) {
+        if let Some(r) = self.records.get_mut(&id)
+            && r.phase == EntryPhase::Active
+        {
+            r.phase = EntryPhase::Draining;
+        }
+    }
+
+    /// `id` is disconnected by us, or dead: nothing to disconnect when its last lease drops.
+    /// Returns its loss watcher for the caller to abort.
+    fn mark_disconnected(&mut self, id: u64) -> Option<AbortHandle> {
+        let r = self.records.get_mut(&id)?;
+        r.phase = EntryPhase::Disconnected;
+        r.watcher.take()
+    }
+
+    /// Stop `entry` lending and remove it from the key index if it is still the one there.
+    fn detach(&mut self, entry: &PoolEntry) -> Option<Arc<PoolEntry>> {
+        self.mark_draining(entry.id);
+        if self
+            .entries
+            .get(&entry.key)
+            .is_some_and(|e| e.id == entry.id)
+        {
+            self.entries.remove(&entry.key)
+        } else {
+            None
+        }
+    }
 }
 
 struct PoolCore {
@@ -619,7 +705,10 @@ impl PoolCore {
         let mut evicted_old: Option<(Arc<PoolEntry>, Option<AbortHandle>, bool)> = None;
         let inserted = {
             let mut st = lock(&self.state);
-            if let Some(exp) = expected_epoch
+            if key.grants_forwarding() {
+                // Never pooled: see `SshShareKey::grants_forwarding`.
+                None
+            } else if let Some(exp) = expected_epoch
                 && st.epoch != exp
             {
                 None
@@ -630,19 +719,13 @@ impl PoolCore {
                     st.in_flight.remove(&key);
                 }
                 if let Some(old) = st.entries.remove(&key) {
-                    old.detached.store(true, Ordering::Release);
-                    let w = st.watchers.remove(&old.id);
-                    let active = st.leases.get(&old.id).copied().unwrap_or(0) > 0;
-                    if active {
+                    st.mark_draining(old.id);
+                    if st.leases_of(old.id) > 0 {
                         // Keep draining existing leases on `old`, just evict from future lookup.
-                        if let Some(w) = w {
-                            st.watchers.insert(old.id, w);
-                        }
                         evicted_old = None;
-                    } else {
-                        st.live_entries.remove(&old.id);
-                        let should_disc = st.disconnect_on_last.remove(&old.id);
-                        evicted_old = Some((old, w, should_disc));
+                    } else if let Some(rec) = st.records.remove(&old.id) {
+                        let should_disc = rec.phase != EntryPhase::Disconnected;
+                        evicted_old = Some((old, rec.watcher, should_disc));
                     }
                 }
                 let id = Self::next_id(&mut st);
@@ -652,15 +735,19 @@ impl PoolCore {
                     key: key.clone(),
                     conn: conn.clone(),
                     leases_tx,
-                    detached: AtomicBool::new(false),
                 });
                 st.entries.insert(key.clone(), entry.clone());
-                st.live_entries.insert(id, Arc::downgrade(&entry));
-                st.leases.insert(id, 1);
-                st.disconnect_on_last.insert(id);
-                if let Some(abort) = self.spawn_loss_watcher(id, key, &conn) {
-                    st.watchers.insert(id, abort);
-                }
+                conn.mark_pooled();
+                let watcher = self.spawn_loss_watcher(id, key, &conn);
+                st.records.insert(
+                    id,
+                    EntryRecord {
+                        entry: Arc::downgrade(&entry),
+                        leases: 1,
+                        phase: EntryPhase::Active,
+                        watcher,
+                    },
+                );
                 Some(entry)
             }
         };
@@ -708,13 +795,12 @@ impl PoolCore {
             };
             let removed = {
                 let mut st = lock(&core.state);
-                st.watchers.remove(&entry_id);
+                if let Some(r) = st.records.get_mut(&entry_id) {
+                    r.watcher = None;
+                }
                 if st.entries.get(&key).is_some_and(|e| e.id == entry_id) {
-                    let e = st.entries.remove(&key);
-                    if let Some(ref e) = e {
-                        e.detached.store(true, Ordering::Release);
-                    }
-                    e
+                    st.mark_draining(entry_id);
+                    st.entries.remove(&key)
                 } else {
                     None
                 }
@@ -728,17 +814,13 @@ impl PoolCore {
         let lease = {
             let mut st = lock(&self.state);
             let entry = st.entries.get(key).cloned()?;
-            if entry.detached.load(Ordering::Acquire) || entry.conn.is_closed() {
-                entry.detached.store(true, Ordering::Release);
+            if !st.is_active(entry.id) || entry.conn.is_closed() {
                 st.entries.remove(key);
-                st.disconnect_on_last.remove(&entry.id);
-                let abort = st.watchers.remove(&entry.id);
+                let abort = st.mark_disconnected(entry.id);
                 stale = Some((entry, abort));
                 None
             } else {
-                let count = st.leases.entry(entry.id).or_insert(0);
-                *count += 1;
-                let n = *count;
+                let n = st.add_lease(entry.id)?;
                 let _ = entry.leases_tx.send(n);
                 Some(SharedSshLease {
                     inner: LeaseInner::Pooled {
@@ -758,21 +840,17 @@ impl PoolCore {
     }
 
     fn try_lease_entry(self: &Arc<Self>, entry: &Arc<PoolEntry>) -> Option<SharedSshLease> {
-        if entry.detached.load(Ordering::Acquire) || entry.conn.is_closed() {
+        if entry.conn.is_closed() {
             return None;
         }
         let mut st = lock(&self.state);
-        // Require either still the active entry for its key or still holding >=1 live lease so
-        // we never resurrect an entry whose last lease already initiated disconnect, and never
-        // lease an entry that has been detached (e.g. via `detach_lease` or `detach_all`).
-        let still_active = st.entries.get(&entry.key).is_some_and(|e| e.id == entry.id)
-            || st.leases.get(&entry.id).copied().unwrap_or(0) > 0;
-        if !still_active || entry.detached.load(Ordering::Acquire) || entry.conn.is_closed() {
+        // Only an `Active` entry with a record lends: never one whose last lease already
+        // initiated disconnect (no record), and never one that was detached (e.g. via
+        // `detach_lease` or `detach_all`).
+        if !st.is_active(entry.id) || entry.conn.is_closed() {
             return None;
         }
-        let count = st.leases.entry(entry.id).or_insert(0);
-        *count += 1;
-        let n = *count;
+        let n = st.add_lease(entry.id)?;
         let _ = entry.leases_tx.send(n);
         Some(SharedSshLease {
             inner: LeaseInner::Pooled {
@@ -862,7 +940,11 @@ impl SshConnectionPool {
 
     /// Total active leases across all pooled (and draining detached) entries.
     pub fn total_leases(&self) -> usize {
-        lock(&self.core.state).leases.values().sum()
+        lock(&self.core.state)
+            .records
+            .values()
+            .map(|r| r.leases)
+            .sum()
     }
 
     /// Look up an existing healthy pooled connection by `key`, returning a fresh lease.
@@ -932,27 +1014,26 @@ impl SshConnectionPool {
             let mut stale: Option<(Arc<PoolEntry>, Option<AbortHandle>)> = None;
             let step = {
                 let mut st = lock(&self.core.state);
-                if st.epoch != start_epoch {
+                if st.epoch != start_epoch || key.grants_forwarding() {
                     Step::Unpooled
                 } else if let Some(entry) = st.entries.get(&key).cloned() {
-                    if entry.detached.load(Ordering::Acquire) || entry.conn.is_closed() {
-                        entry.detached.store(true, Ordering::Release);
-                        st.entries.remove(&key);
-                        st.disconnect_on_last.remove(&entry.id);
-                        let abort = st.watchers.remove(&entry.id);
-                        stale = Some((entry, abort));
-                        Step::Retry
-                    } else {
-                        let count = st.leases.entry(entry.id).or_insert(0);
-                        *count += 1;
-                        let n = *count;
-                        let _ = entry.leases_tx.send(n);
-                        Step::Hit(SharedSshLease {
-                            inner: LeaseInner::Pooled {
-                                core: self.core.clone(),
-                                entry,
-                            },
-                        })
+                    let lendable = st.is_active(entry.id) && !entry.conn.is_closed();
+                    match lendable.then(|| st.add_lease(entry.id)).flatten() {
+                        Some(n) => {
+                            let _ = entry.leases_tx.send(n);
+                            Step::Hit(SharedSshLease {
+                                inner: LeaseInner::Pooled {
+                                    core: self.core.clone(),
+                                    entry,
+                                },
+                            })
+                        }
+                        None => {
+                            st.entries.remove(&key);
+                            let abort = st.mark_disconnected(entry.id);
+                            stale = Some((entry, abort));
+                            Step::Retry
+                        }
                     }
                 } else if let Some(flight) = st.in_flight.get(&key) {
                     Step::Follower(flight.tx.subscribe())
@@ -1109,10 +1190,14 @@ impl SshConnectionPool {
     /// evicted connection keep running until their panes/channels close. Returns true if an entry
     /// was removed.
     pub fn evict(&self, key: &SshShareKey) -> bool {
-        let removed = lock(&self.core.state).entries.remove(key);
-        if let Some(ref e) = removed {
-            e.detached.store(true, Ordering::Release);
-        }
+        let removed = {
+            let mut st = lock(&self.core.state);
+            let removed = st.entries.remove(key);
+            if let Some(e) = &removed {
+                st.mark_draining(e.id);
+            }
+            removed
+        };
         let found = removed.is_some();
         drop(removed);
         found
@@ -1128,15 +1213,7 @@ impl SshConnectionPool {
         if !Arc::ptr_eq(core, &self.core) {
             return false;
         }
-        let removed = {
-            let mut st = lock(&self.core.state);
-            entry.detached.store(true, Ordering::Release);
-            if st.entries.get(&entry.key).is_some_and(|e| e.id == entry.id) {
-                st.entries.remove(&entry.key)
-            } else {
-                None
-            }
-        };
+        let removed = lock(&self.core.state).detach(entry);
         let detached = removed.is_some();
         drop(removed);
         detached
@@ -1150,12 +1227,9 @@ impl SshConnectionPool {
             let mut st = lock(&self.core.state);
             st.epoch = st.epoch.wrapping_add(1);
             let entries: Vec<_> = st.entries.drain().map(|(_, v)| v).collect();
-            for e in &entries {
-                e.detached.store(true, Ordering::Release);
-            }
-            for weak in st.live_entries.values() {
-                if let Some(e) = weak.upgrade() {
-                    e.detached.store(true, Ordering::Release);
+            for r in st.records.values_mut() {
+                if r.phase == EntryPhase::Active {
+                    r.phase = EntryPhase::Draining;
                 }
             }
             let flights = st.in_flight.drain().map(|(_, f)| f).collect();
@@ -1173,10 +1247,7 @@ impl SshConnectionPool {
         let target = {
             let mut st = lock(&self.core.state);
             if let Some(entry) = st.entries.remove(key) {
-                entry.detached.store(true, Ordering::Release);
-                st.live_entries.remove(&entry.id);
-                st.disconnect_on_last.remove(&entry.id);
-                let abort = st.watchers.remove(&entry.id);
+                let abort = st.mark_disconnected(entry.id);
                 Some((entry, abort))
             } else {
                 None
@@ -1228,31 +1299,26 @@ impl SshConnectionPool {
     ) -> (Vec<Arc<SshConnection>>, Vec<AbortHandle>, Vec<InFlight>) {
         let mut st = lock(&self.core.state);
         st.epoch = st.epoch.wrapping_add(1);
-        let mut seen_ids = HashSet::new();
         let entries: Vec<Arc<PoolEntry>> = st.entries.drain().map(|(_, v)| v).collect();
         let mut conns = Vec::with_capacity(entries.len());
         let mut aborts = Vec::new();
         for entry in entries {
-            entry.detached.store(true, Ordering::Release);
-            seen_ids.insert(entry.id);
-            st.live_entries.remove(&entry.id);
-            st.disconnect_on_last.remove(&entry.id);
-            if let Some(a) = st.watchers.remove(&entry.id) {
+            if let Some(a) = st.mark_disconnected(entry.id) {
                 aborts.push(a);
             }
             conns.push(entry.conn.clone());
         }
-        let live: Vec<Weak<PoolEntry>> = st.live_entries.drain().map(|(_, w)| w).collect();
-        for weak in live {
-            if let Some(entry) = weak.upgrade() {
-                entry.detached.store(true, Ordering::Release);
-                if seen_ids.insert(entry.id) {
-                    st.disconnect_on_last.remove(&entry.id);
-                    if let Some(a) = st.watchers.remove(&entry.id) {
-                        aborts.push(a);
-                    }
-                    conns.push(entry.conn.clone());
-                }
+        // Draining entries (detached, but with leases still running) are disconnected too.
+        for r in st.records.values_mut() {
+            if r.phase == EntryPhase::Disconnected {
+                continue;
+            }
+            r.phase = EntryPhase::Disconnected;
+            if let Some(a) = r.watcher.take() {
+                aborts.push(a);
+            }
+            if let Some(entry) = r.entry.upgrade() {
+                conns.push(entry.conn.clone());
             }
         }
         let flights = st.in_flight.drain().map(|(_, f)| f).collect();
@@ -1296,9 +1362,9 @@ impl Clone for SharedSshLease {
         match &self.inner {
             LeaseInner::Pooled { core, entry } => {
                 let mut st = lock(&core.state);
-                let count = st.leases.entry(entry.id).or_insert(0);
-                *count += 1;
-                let n = *count;
+                // A live lease always has its record; the count is only ever missing for a
+                // transport the pool already dropped, where there is nothing left to count.
+                let n = st.add_lease(entry.id).unwrap_or(1);
                 let _ = entry.leases_tx.send(n);
                 SharedSshLease {
                     inner: LeaseInner::Pooled {
@@ -1326,34 +1392,49 @@ impl Drop for SharedSshLease {
         let cleanup: Option<(Arc<PoolEntry>, Option<AbortHandle>, bool)> = match &self.inner {
             LeaseInner::Pooled { core, entry } => {
                 let mut st = lock(&core.state);
-                let remaining = match st.leases.get_mut(&entry.id) {
-                    Some(c) if *c > 1 => {
-                        *c -= 1;
-                        *c
+                let remaining = match st.records.get_mut(&entry.id) {
+                    Some(r) if r.leases > 1 => {
+                        r.leases -= 1;
+                        r.leases
                     }
-                    Some(_) => {
-                        st.leases.remove(&entry.id);
-                        0
-                    }
-                    None => 0,
+                    _ => 0,
                 };
                 let _ = entry.leases_tx.send(remaining);
                 if remaining == 0 {
                     if st.entries.get(&entry.key).is_some_and(|e| e.id == entry.id) {
                         st.entries.remove(&entry.key);
                     }
-                    entry.detached.store(true, Ordering::Release);
-                    st.live_entries.remove(&entry.id);
-                    let abort = st.watchers.remove(&entry.id);
-                    let should_disconnect = st.disconnect_on_last.remove(&entry.id);
+                    let (abort, should_disconnect) = match st.records.remove(&entry.id) {
+                        Some(r) => (r.watcher, r.phase != EntryPhase::Disconnected),
+                        None => (None, false),
+                    };
                     Some((entry.clone(), abort, should_disconnect))
                 } else {
                     None
                 }
             }
-            LeaseInner::Unpooled { counter, .. } => {
+            LeaseInner::Unpooled { conn, counter } => {
                 let prev = counter.leases.fetch_sub(1, Ordering::AcqRel);
                 let _ = counter.leases_tx.send(prev.saturating_sub(1));
+                if prev == 1 && conn.carries_forwarding() && !conn.is_closed() {
+                    // The last holder of a connection that carries a forwarding grant is gone
+                    // (the tab's shell ended). The tab can no longer reach the connection to stop
+                    // forwarding, and anything else still holding an `Arc` must not keep the grant
+                    // alive: stop forwarding (open X11 channels close, later ones are refused),
+                    // give the closes a moment to go out, then disconnect.
+                    conn.x11_halt();
+                    conn.stop_agent_forward();
+                    let conn = conn.clone();
+                    spawn_detached(async move {
+                        for _ in 0..50 {
+                            if conn.x11_status().is_none_or(|s| s.open_windows == 0) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        conn.disconnect().await;
+                    });
+                }
                 None
             }
         };
@@ -1419,11 +1500,7 @@ impl SharedSshLease {
     /// Current active lease count sharing this transport (1 when sole owner; >=2 when multiplexed).
     pub fn lease_count(&self) -> usize {
         match &self.inner {
-            LeaseInner::Pooled { core, entry } => lock(&core.state)
-                .leases
-                .get(&entry.id)
-                .copied()
-                .unwrap_or(0),
+            LeaseInner::Pooled { core, entry } => lock(&core.state).leases_of(entry.id),
             LeaseInner::Unpooled { counter, .. } => counter.leases.load(Ordering::Acquire),
         }
     }
@@ -1464,15 +1541,7 @@ impl SharedSshLease {
         let LeaseInner::Pooled { core, entry } = &self.inner else {
             return false;
         };
-        let removed = {
-            let mut st = lock(&core.state);
-            entry.detached.store(true, Ordering::Release);
-            if st.entries.get(&entry.key).is_some_and(|e| e.id == entry.id) {
-                st.entries.remove(&entry.key)
-            } else {
-                None
-            }
-        };
+        let removed = lock(&core.state).detach(entry);
         let ok = removed.is_some();
         drop(removed);
         ok
@@ -1551,11 +1620,7 @@ impl SharedSshObserver {
                 let (Some(core), Some(entry)) = (core.upgrade(), entry.upgrade()) else {
                     return 0;
                 };
-                lock(&core.state)
-                    .leases
-                    .get(&entry.id)
-                    .copied()
-                    .unwrap_or(0)
+                lock(&core.state).leases_of(entry.id)
             }
             ObserverInner::Unpooled { counter, .. } => counter
                 .upgrade()
@@ -1628,15 +1693,7 @@ impl SharedSshObserver {
         let (Some(core), Some(entry)) = (core.upgrade(), entry.upgrade()) else {
             return false;
         };
-        let removed = {
-            let mut st = lock(&core.state);
-            entry.detached.store(true, Ordering::Release);
-            if st.entries.get(&entry.key).is_some_and(|e| e.id == entry.id) {
-                st.entries.remove(&entry.key)
-            } else {
-                None
-            }
-        };
+        let removed = lock(&core.state).detach(&entry);
         let ok = removed.is_some();
         drop(removed);
         ok
@@ -1646,11 +1703,8 @@ impl SharedSshObserver {
     /// lock or when sharing is disabled, keeping the owner's own running channel alive).
     pub fn forbid_lending(&self) {
         match &self.inner {
-            ObserverInner::Pooled { entry, .. } => {
+            ObserverInner::Pooled { .. } => {
                 let _ = self.detach();
-                if let Some(entry) = entry.upgrade() {
-                    entry.detached.store(true, Ordering::Release);
-                }
             }
             ObserverInner::Unpooled { counter, .. } => {
                 if let Some(counter) = counter.upgrade() {
@@ -2134,6 +2188,19 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             } else {
                 session.data(channel, b"ready\n".as_slice())?;
             }
+            Ok(())
+        }
+
+        async fn x11_request(
+            &mut self,
+            channel: ChannelId,
+            _single_connection: bool,
+            _x11_auth_protocol: &str,
+            _x11_auth_cookie: &str,
+            _x11_screen_number: u32,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
             Ok(())
         }
 
@@ -3063,5 +3130,365 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
 
         drop(sh1);
         drop(sh2);
+    }
+
+    #[test]
+    fn forwarding_grants_are_part_of_the_share_key() {
+        let auth = AuthMaterial::new();
+        let plain = SshShareKey::from_options(&base_opts(), &auth).unwrap();
+
+        let mut agent = base_opts();
+        agent.forward_agent = true;
+        let agent_key = SshShareKey::from_options(&agent, &auth).unwrap();
+        assert_ne!(
+            agent_key, plain,
+            "agent forwarding must not share with a tab that did not ask"
+        );
+        assert_eq!(
+            agent_key,
+            SshShareKey::from_options(&agent, &auth).unwrap(),
+            "tabs that asked identically may share"
+        );
+
+        let mut x11 = base_opts();
+        x11.forward_x11 = true;
+        let mut x11_trusted = x11.clone();
+        x11_trusted.forward_x11_trusted = true;
+        let both = {
+            let mut o = x11.clone();
+            o.forward_agent = true;
+            o
+        };
+        let keys: Vec<_> = [&x11, &x11_trusted, &both, &agent]
+            .into_iter()
+            .map(|o| SshShareKey::from_options(o, &auth).unwrap())
+            .collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert_ne!(a, &plain);
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // SFTP opens a pure subsystem channel: it may borrow from an agent-forwarding tab.
+        assert!(agent_key.matches_for_sftp(&plain));
+        assert!(plain.matches_for_sftp(&agent_key));
+    }
+
+    async fn acquire_with(
+        pool: &SshConnectionPool,
+        srv: &MiniSshServer,
+        opts: &ConnectOptions,
+    ) -> AcquiredSsh {
+        let auth = AuthMaterial::new().with_hop_password(0, b"good");
+        let key = SshShareKey::from_options(opts, &auth).unwrap();
+        let prompter = Arc::new(AcceptHostAndPassword {
+            expected_fp: srv.host_fp.clone(),
+            password: "good",
+            prompts: Arc::new(AtomicU32::new(0)),
+        });
+        let opts = opts.clone();
+        pool.acquire_or_connect(key, move || async move {
+            SshConnection::connect(&opts, prompter).await
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pool_request_with_a_different_forwarding_grant_does_not_reuse_the_entry() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let mut agent = plain.clone();
+        agent.forward_agent = true;
+
+        // A plain tab opens first and is pooled; a tab that forwards the agent must not join it.
+        let first = acquire_with(&pool, &srv, &plain).await;
+        let fwd = acquire_with(&pool, &srv, &agent).await;
+        assert_eq!(fwd.status, AcquireStatus::Connected);
+        assert!(!Arc::ptr_eq(first.lease.conn(), fwd.lease.conn()));
+        // ... and a plain tab must not join the forwarding tab's connection either.
+        let second = acquire_with(&pool, &srv, &plain).await;
+        assert_eq!(second.status, AcquireStatus::Reused);
+        assert!(Arc::ptr_eq(first.lease.conn(), second.lease.conn()));
+        assert_eq!(srv.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn forwarding_connections_are_never_shared_between_pool_requests() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut agent = server_opts(&srv, dir.path());
+        agent.forward_agent = true;
+        let mut x11 = server_opts(&srv, dir.path());
+        x11.forward_x11 = true;
+        x11.forward_x11_trusted = true;
+        x11.x11_display = Some("127.0.0.1:0".into());
+
+        for opts in [agent, x11] {
+            let a = acquire_with(&pool, &srv, &opts).await;
+            let b = acquire_with(&pool, &srv, &opts).await;
+            assert_eq!(a.status, AcquireStatus::Connected);
+            assert_eq!(
+                b.status,
+                AcquireStatus::Connected,
+                "a grant is never reused"
+            );
+            assert!(!Arc::ptr_eq(a.lease.conn(), b.lease.conn()));
+            assert!(!a.lease.is_pooled() && !b.lease.is_pooled());
+        }
+        assert_eq!(
+            pool.len(),
+            0,
+            "nothing carrying a grant is left in the pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_x11_on_one_tab_leaves_the_other_tabs_forwarding_active() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut x11 = server_opts(&srv, dir.path());
+        x11.forward_x11 = true;
+        x11.forward_x11_trusted = true;
+        x11.x11_display = Some("127.0.0.1:0".into());
+
+        let a = acquire_with(&pool, &srv, &x11).await;
+        let b = acquire_with(&pool, &srv, &x11).await;
+        a.lease.conn().x11_halt();
+        assert_eq!(
+            a.lease.conn().x11_status().unwrap().state,
+            crate::ssh::X11State::Halted
+        );
+        assert_ne!(
+            b.lease.conn().x11_status().unwrap().state,
+            crate::ssh::X11State::Halted,
+            "Stop X11 in one tab must not stop it in another"
+        );
+        // Same for the agent: stopping one tab's forwarding leaves the other's enabled.
+        let mut agent = server_opts(&srv, dir.path());
+        agent.forward_agent = true;
+        let c = acquire_with(&pool, &srv, &agent).await;
+        let d = acquire_with(&pool, &srv, &agent).await;
+        assert!(c.lease.conn().agent_forward_status().enabled);
+        c.lease.conn().stop_agent_forward();
+        assert!(!c.lease.conn().agent_forward_status().enabled);
+        assert!(d.lease.conn().agent_forward_status().enabled);
+    }
+
+    #[tokio::test]
+    async fn a_connection_reports_that_it_carries_forwarding_to_whoever_borrows_it() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let a = acquire_with(&pool, &srv, &plain).await;
+        assert!(!a.lease.conn().carries_forwarding());
+
+        let mut x11 = plain.clone();
+        x11.forward_x11 = true;
+        let b = acquire_with(&pool, &srv, &x11).await;
+        assert!(b.lease.conn().carries_forwarding());
+
+        // The agent is granted after connecting; it counts from the moment it is reserved.
+        let c = SharedSshLease::unpooled(Arc::new(
+            SshConnection::connect(
+                &plain,
+                Arc::new(AcceptHostAndPassword {
+                    expected_fp: srv.host_fp.clone(),
+                    password: "good",
+                    prompts: Arc::new(AtomicU32::new(0)),
+                }),
+            )
+            .await
+            .unwrap(),
+        ));
+        assert!(!c.conn().carries_forwarding());
+        c.conn().reserve_forwarding();
+        assert!(c.conn().carries_forwarding());
+    }
+
+    #[tokio::test]
+    async fn a_pooled_connection_refuses_forwarding_grants_made_after_connecting() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let a = acquire_with(&pool, &srv, &plain).await;
+        let b = acquire_with(&pool, &srv, &plain).await;
+        assert!(a.lease.is_pooled() && b.lease.is_shared());
+        assert!(
+            !a.lease.conn().enable_agent_forward(),
+            "enabling the agent on a connection other tabs share would hand it to them"
+        );
+        assert!(!b.lease.conn().agent_forward_status().enabled);
+
+        // An unpooled connection can still be granted (the tab that asked owns it alone).
+        let own = SharedSshLease::unpooled(Arc::new(
+            SshConnection::connect(
+                &plain,
+                Arc::new(AcceptHostAndPassword {
+                    expected_fp: srv.host_fp.clone(),
+                    password: "good",
+                    prompts: Arc::new(AtomicU32::new(0)),
+                }),
+            )
+            .await
+            .unwrap(),
+        ));
+        assert!(own.conn().enable_agent_forward());
+    }
+
+    #[tokio::test]
+    async fn shell_that_ends_with_x11_armed_releases_its_lease_at_once() {
+        let srv = spawn_mini_server(true, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut opts = server_opts(&srv, dir.path());
+        opts.forward_x11 = true;
+        opts.forward_x11_trusted = true;
+        opts.x11_display = Some("127.0.0.1:0".into());
+
+        let acq = acquire_with(&pool, &srv, &opts).await;
+        let conn = acq.lease.conn().clone();
+        let obs = acq.lease.observer();
+        let (sh, mut rx) = acq
+            .lease
+            .into_open_shell(&ShellOptions::default())
+            .await
+            .unwrap();
+        let end = read_until(&mut rx, "never").await.unwrap_err();
+        assert_eq!(end, Some(ShellEnd::Exited(7)));
+        // The server accepted forwarding for this shell, so X11 really was armed.
+        assert!(
+            matches!(
+                conn.x11_status().unwrap().state,
+                crate::ssh::X11State::Ended
+                    | crate::ssh::X11State::Halted
+                    | crate::ssh::X11State::Stopped
+            ),
+            "{:?}",
+            conn.x11_status()
+        );
+        // The ended shell (still held by the "tab") must not keep the transport alive.
+        let mut left = obs.lease_count();
+        for _ in 0..100 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            left = obs.lease_count();
+        }
+        assert_eq!(
+            left, 0,
+            "an ended shell keeps its lease until the tab closes"
+        );
+        drop(sh);
+    }
+
+    /// The tab can reach its connection only through the lease its shell owns, so when that lease
+    /// was the last one on a connection that carries forwarding, releasing it must stop the
+    /// forwarding (open X connections close, later ones are refused) and disconnect. Something
+    /// else holding an `Arc` to the connection (here the test) must not keep it forwarding.
+    #[tokio::test]
+    async fn the_last_lease_of_a_forwarding_connection_halts_it_and_disconnects() {
+        let srv = spawn_mini_server(true, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut opts = server_opts(&srv, dir.path());
+        opts.forward_x11 = true;
+        opts.forward_x11_trusted = true;
+        opts.x11_display = Some("127.0.0.1:0".into());
+
+        let acq = acquire_with(&pool, &srv, &opts).await;
+        assert!(!acq.lease.is_pooled());
+        let conn = acq.lease.conn().clone();
+        let (sh, mut rx) = acq
+            .lease
+            .into_open_shell(&ShellOptions::default())
+            .await
+            .unwrap();
+        let end = read_until(&mut rx, "never").await.unwrap_err();
+        assert_eq!(end, Some(ShellEnd::Exited(7)));
+        let mut closed = false;
+        for _ in 0..100 {
+            if conn.is_closed() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "the connection outlived its last lease");
+        assert!(
+            matches!(
+                conn.x11_status().unwrap().state,
+                crate::ssh::X11State::Halted | crate::ssh::X11State::Stopped
+            ),
+            "forwarding was not stopped when its last lease went"
+        );
+        drop(sh);
+    }
+    fn phase_of(pool: &SshConnectionPool, lease: &SharedSshLease) -> Option<EntryPhase> {
+        let LeaseInner::Pooled { entry, .. } = &lease.inner else {
+            return None;
+        };
+        lock(&pool.core.state)
+            .records
+            .get(&entry.id)
+            .map(|r| r.phase)
+    }
+
+    #[tokio::test]
+    async fn entry_phase_moves_forward_only_and_gates_lending_and_disconnect() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let opts = server_opts(&srv, dir.path());
+        let auth = AuthMaterial::new().with_hop_password(0, b"good");
+        let key = SshShareKey::from_options(&opts, &auth).unwrap();
+        let prompter = Arc::new(AcceptHostAndPassword {
+            expected_fp: srv.host_fp.clone(),
+            password: "good",
+            prompts: Arc::new(AtomicU32::new(0)),
+        });
+        let pool = SshConnectionPool::new();
+        let o = opts.clone();
+        let acq = pool
+            .acquire_or_connect(key.clone(), move || async move {
+                SshConnection::connect(&o, prompter).await
+            })
+            .await
+            .unwrap();
+        let lease = acq.lease;
+        let obs = lease.observer();
+        assert_eq!(phase_of(&pool, &lease), Some(EntryPhase::Active));
+        let extra = obs.try_lease().expect("an active entry lends");
+        assert_eq!(lease.lease_count(), 2);
+
+        // Detaching: out of the key index, no new lease, existing ones keep counting.
+        assert!(lease.detach());
+        assert_eq!(phase_of(&pool, &lease), Some(EntryPhase::Draining));
+        assert!(pool.get(&key).is_none());
+        assert!(obs.try_lease().is_none());
+        assert_eq!(pool.total_leases(), 2);
+        // A second detach changes nothing.
+        assert!(!lease.detach());
+        assert_eq!(phase_of(&pool, &lease), Some(EntryPhase::Draining));
+
+        // Closing everything disconnects the draining entry and never moves it back.
+        pool.close_all().await;
+        assert_eq!(phase_of(&pool, &lease), Some(EntryPhase::Disconnected));
+        assert!(obs.try_lease().is_none());
+        lease.detach();
+        assert_eq!(phase_of(&pool, &lease), Some(EntryPhase::Disconnected));
+
+        // The record goes with the last lease.
+        drop(lease);
+        assert_eq!(pool.total_leases(), 1);
+        drop(extra);
+        assert_eq!(pool.total_leases(), 0);
     }
 }

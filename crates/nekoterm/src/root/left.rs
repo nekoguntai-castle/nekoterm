@@ -298,7 +298,15 @@ impl Root {
         // Every settings write (the panel's own included) reloads the settings. A read that
         // started before the panel's last write landed is older than the panel's own state and
         // is dropped (it put an old Show mode back); a newer one (an import) applies.
-        let stored = Docking::from_settings(s, f);
+        // The views in windows on disk; the panel is read with the list in memory while that one
+        // is not written yet (`view_window::list_for_read`), so a panel reload that lands before
+        // the list write never strips a view just docked, nor keeps one just put in a window.
+        let disk_list = s(left_panel::keys::VIEW_WINDOWS)
+            .as_deref()
+            .map_or(left_panel::Floats::NONE, left_panel::Floats::parse_list);
+        let in_memory = crate::view_window::list_for_read(disk_list, cx);
+        let stored = Docking::from_settings_using(s, f, |_| in_memory);
+        let floats_before = self.panel.floats;
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
         let read = read_gen.unwrap_or(u64::MAX);
         if let Some((state, saved)) = left_panel::on_reload(
@@ -322,6 +330,11 @@ impl Root {
                 self.save_panel(cx);
             }
         }
+        // The views in their own windows: the list read goes to the app-wide state, which takes
+        // it only when it is newer than what it holds (`view_window::FloatsState::on_read`); this
+        // window's copy is then set from that state, never from the read itself.
+        crate::view_window::on_settings(disk_list, read_gen, cx);
+        self.mirror_floats(floats_before, window, cx);
         if let Some(w) = settings
             .extra
             .get(left_panel::keys::RIGHT_WIDTH)
@@ -358,6 +371,9 @@ impl Root {
     fn save_panel(&mut self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.sides = self.panel_saved;
+        // The app-wide list, not this window's copy: a view floated by another window a moment
+        // ago is never written back on a side here.
+        kept.floats = crate::view_window::floats(cx);
         let values = kept.to_settings();
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
@@ -387,14 +403,22 @@ impl Root {
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local.is_some() || !self.panel.sides.shows(View::LocalFiles) {
+        if self.local.is_some() || !self.view_present(View::LocalFiles) {
+            return;
+        }
+        // Its subscription is bound to this root's own window, never to a view window (it would
+        // end with that window).
+        if self.foreign(window) {
+            self.in_own_window(false, cx, |r, window, cx| r.ensure_local(window, cx));
             return;
         }
         let view = cx.new(LocalView::new);
         let sub = cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
             LocalEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
-            LocalEvent::Leave => this.leave_dock(window, cx),
-            LocalEvent::Menu(m) => this.open_files_menu(m.clone(), window, cx),
+            LocalEvent::Leave => this.leave_browser(View::LocalFiles, window, cx),
+            LocalEvent::Menu(m) => {
+                this.open_files_menu(m.clone(), Some(View::LocalFiles), window, cx)
+            }
         });
         self.local = Some((view, sub));
     }
@@ -426,6 +450,10 @@ impl Root {
     /// in a pair it only leaves the pair; alone it goes back to what it replaced; with the panel
     /// collapsed and the drawer in the saved mode, the panel opens as it was).
     pub(super) fn toggle_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In its own window: the shortcut brings that window up.
+        if self.bring_up_view_window(View::QuickCommands, cx) {
+            return;
+        }
         // What is saved comes from the saved sides only (`quick_saved_after_toggle`): a view on
         // screen for the moment is never saved, on either side.
         let saved = left_panel::quick_saved_after_toggle(
@@ -519,6 +547,12 @@ impl Root {
         self.panel.sides = sides;
         self.panel_saved = saved;
         self.view_last = self.view_last.record(sides);
+        // A view that comes onto a side leaves its own window: never in both places. The
+        // app-wide list changes first, so the panel save below (which leaves the views in windows
+        // off the sides) keeps the view just docked.
+        let floats_before = self.panel.floats;
+        self.panel.floats = floats_before.off(sides).off(saved);
+        self.floats_changed(floats_before, window, cx);
         if save && changed {
             self.save_panel(cx);
         }
@@ -551,16 +585,27 @@ impl Root {
 
     /// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
     /// Server view's place (as the old switch's Local did).
+    /// In its own window, This computer takes that window (`left_panel::local_instead`).
     fn show_local_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sides = self.panel.sides;
-        let Some(side) = sides.side_of(View::Files) else {
+        if self.foreign(window) {
+            self.in_own_window(false, cx, |r, window, cx| r.show_local_instead(window, cx));
             return;
-        };
-        let Some(mode) = sides.get(side) else {
+        }
+        let s = self.rail_state();
+        let next = left_panel::local_instead(s);
+        if next == s {
             return;
-        };
-        let next = sides.put(side, mode.replacing(View::Files, View::LocalFiles));
-        self.set_sides(next, window, cx);
+        }
+        if next.floats != s.floats {
+            self.apply_rail(next, window, cx);
+        } else {
+            self.set_sides(next.sides, window, cx);
+        }
+    }
+
+    /// Is `v` anywhere: on a side, or in its own window?
+    pub(super) fn view_present(&self, v: View) -> bool {
+        self.rail_state().present(v)
     }
 
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
@@ -570,6 +615,11 @@ impl Root {
         if !self.prefer_bookmarks {
             self.prefer_bookmarks = true;
             cx.notify();
+        }
+        // The list in its own window: that window comes up instead. The shortcut's keyboard
+        // target (the list's search) is not moved into that window.
+        if self.bring_up_view_window(View::Bookmarks, cx) {
+            return;
         }
         if let Some((side, mode)) =
             left_panel::with_bookmarks(self.panel.sides, self.view_last.get(View::Bookmarks))
@@ -621,6 +671,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Connecting may ask questions (dialogs) and makes the browser's subscriptions: in this
+        // root's own window, not the view window the request came from.
+        if self.foreign(window) {
+            self.in_own_window(false, cx, move |r, window, cx| {
+                r.open_dock_for_pane(pane_id, window, cx)
+            });
+            return;
+        }
         let Some(ps) = self.ws.pane(pane_id) else {
             return;
         };
@@ -1322,8 +1380,10 @@ impl Root {
                 self.pending.drop_offer(id);
                 self.sync_unlock_dialog(window, cx);
             }
-            SshEvent::LeaveFiles => self.leave_dock(window, cx),
-            SshEvent::FilesMenu(m) => self.open_files_menu(m.clone(), window, cx),
+            SshEvent::LeaveFiles => self.leave_browser(View::Files, window, cx),
+            SshEvent::FilesMenu(m) => {
+                self.open_files_menu(m.clone(), Some(View::Files), window, cx)
+            }
             SshEvent::PortForwards => {
                 if let Some(v) = self.dock_view(id) {
                     self.open_port_forwards_for(&v, window, cx);
@@ -1399,7 +1459,10 @@ impl Root {
     /// Put the keyboard in the files area: the remote browser when the Server view is shown and
     /// has one, else the local one when This computer is shown.
     pub(super) fn focus_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dock_visible() {
+        let floats = self.panel.floats;
+        let (remote_floats, local_floats) =
+            (floats.holds(View::Files), floats.holds(View::LocalFiles));
+        if !self.dock_visible() && !remote_floats && !local_floats {
             return;
         }
         let active = self.active_host(cx).map(|a| a.0);
@@ -1407,7 +1470,7 @@ impl Root {
             active.as_ref(),
             self.docks.iter().map(|d| &d.host),
         ) {
-            Remote::Shown(i) if self.panel.sides.shows(View::Files) => {
+            Remote::Shown(i) if self.server_visible() || remote_floats => {
                 match &self.docks[i].state.view {
                     Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
                     _ => None,
@@ -1418,7 +1481,7 @@ impl Root {
         let local = self
             .local
             .as_ref()
-            .filter(|_| self.panel.sides.shows(View::LocalFiles))
+            .filter(|_| self.view_on_screen(View::LocalFiles) || local_floats)
             .map(|(l, _)| l.focus_handle(cx));
         // In a panel too short for everything, the side that takes the keyboard is the one shown
         // (the files rather than the bookmarks, this browser rather than the other).
@@ -1430,14 +1493,53 @@ impl Root {
         };
         if let Some((h, side)) = target {
             self.files_active = side;
-            self.intent = Some(Intent::Dock(h));
-            self.sync_focus(window, cx);
+            let view = match side {
+                Which::Remote => View::Files,
+                Which::Local => View::LocalFiles,
+            };
+            if floats.holds(view) {
+                // In its own window: that window comes up with the keyboard in the browser.
+                cx.defer(move |cx| {
+                    if !crate::view_window::focus_in(view, h, cx) {
+                        crate::view_window::reconcile(cx);
+                    }
+                });
+            } else {
+                self.intent = Some(Intent::Dock(h));
+                self.sync_focus(window, cx);
+            }
         }
         cx.notify();
     }
 
+    /// Esc in the browser of `view` (Server or This computer) with nothing to clear: the keyboard
+    /// goes back to the active tab. A browser in its own window is drawn only there, so that is
+    /// where the Esc came from: the terminal window comes up with the keyboard.
+    pub(super) fn leave_browser(
+        &mut self,
+        view: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel.floats.holds(view) {
+            self.in_own_window(true, cx, |r, window, cx| {
+                r.intent = Some(Intent::ActivePane);
+                r.sync_focus(window, cx);
+            });
+            return;
+        }
+        self.leave_dock(window, cx);
+    }
+
     /// Give the keyboard back to the active tab.
     pub(super) fn leave_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| {
+                r.intent = Some(Intent::ActivePane);
+                r.sync_focus(window, cx);
+            });
+            return;
+        }
         if self.dock_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
@@ -1456,7 +1558,8 @@ impl Root {
         let in_dock = self.dock_has_focus(window, cx);
         // Only the Server view counts as "the dock" here: with This computer alone the key opens
         // the host's Files pane as before (it is about the host's files).
-        match left_panel::files_key(in_dock, pane_for_host, self.server_visible(), active_is_ssh) {
+        let server = self.server_visible() || self.panel.floats.holds(View::Files);
+        match left_panel::files_key(in_dock, pane_for_host, server, active_is_ssh) {
             FilesKey::Pane => false,
             FilesKey::LeaveDock => {
                 self.leave_dock(window, cx);
@@ -1472,16 +1575,14 @@ impl Root {
 
     // ------------------------------------------------------------ the Files view's toolbar
 
-    /// The browser a key for the files acts on: the only one on a side, else the one used last.
+    /// The browser a key for the files acts on: the only one present (on a side or in its own
+    /// window), else the one used last.
     fn acting_side(&self) -> Which {
-        match (
-            self.panel.sides.shows(View::LocalFiles),
-            self.panel.sides.shows(View::Files),
-        ) {
-            (true, false) => Which::Local,
-            (false, true) => Which::Remote,
-            _ => self.files_active,
-        }
+        left_panel::acting_browser(
+            self.view_present(View::LocalFiles),
+            self.view_present(View::Files),
+            self.files_active,
+        )
     }
 
     /// The browser the toolbar of the files area on `side` acts on: the only one there, else
@@ -1500,7 +1601,8 @@ impl Root {
             Which::Local => View::LocalFiles,
             Which::Remote => View::Files,
         };
-        match (self.panel.sides.shows(view), w) {
+        let present = self.panel.sides.shows(view) || self.panel.floats.holds(view);
+        match (present, w) {
             (true, _) => w,
             (false, Which::Local) => Which::Remote,
             (false, Which::Remote) => Which::Local,
@@ -1682,7 +1784,7 @@ impl Root {
         }
         // When only the remote browser is shown, Compare opens the local folder picker rather
         // than silently pairing with a hidden local browser.
-        if !self.panel.sides.shows(View::LocalFiles) {
+        if !self.view_present(View::LocalFiles) {
             return (true, "Compare & sync remote folder with a local folder...");
         }
         let local_dir = self.local.as_ref().and_then(|(l, _)| l.read(cx).cwd_path());
@@ -1703,7 +1805,7 @@ impl Root {
         if !remote.read(cx).can_compare() {
             return;
         }
-        if !self.panel.sides.shows(View::LocalFiles) {
+        if !self.view_present(View::LocalFiles) {
             remote.update(cx, |v, cx| v.open_compare_picker(cx));
             cx.notify();
             return;
@@ -2075,15 +2177,17 @@ impl Root {
 
     /// The one toolbar of the Files view. It acts on one side: that side's colour as its left
     /// edge and its name as a label ("This computer" or "Server: name"), so which one is plain.
+    /// `side` is the browser it acts on and `panel_w` the width it is drawn in (a docked side,
+    /// or a view in its own window).
     fn files_toolbar(
         &mut self,
-        dock: Side,
+        side: Which,
+        panel_w: f32,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use crate::ui::icons;
         let p = self.palette;
-        let side = self.acting_on(dock);
         let s = self.bar_state_with(side, shown_remote, cx);
         let (colour, label, label_tooltip) = match side {
             Which::Local => (
@@ -2206,7 +2310,6 @@ impl Root {
                 side,
                 cx,
             ));
-        let panel_w = self.side_drawn_width(dock);
         let pin_shown = crate::files::pins::show_docked_pin_button(remote, panel_w);
         if pin_shown {
             let pin_tip = crate::files::pins::pin_button_tooltip(s.pin_private, s.pin, s.pinned);
@@ -2283,6 +2386,16 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        // Asked for in a view window: the menu lives in this root's own window (where it is
+        // drawn and its subscription lives), opened at the same place on screen.
+        if self.foreign(window) {
+            let from = Some(crate::view_window::rect_of(window.bounds()));
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let at = Root::point_in_own_window(at, from, window);
+                r.open_bar_menu(at, side, window, cx)
+            });
+            return;
+        }
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -2476,6 +2589,7 @@ impl Root {
         cx: &mut Context<Self>,
         on: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        let on = std::rc::Rc::new(on);
         let p = self.palette;
         let hover = p.hover;
         div()
@@ -2493,7 +2607,15 @@ impl Root {
             .cursor_pointer()
             .hover(move |s| s.bg(hsla(hover)))
             .child(label)
-            .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| on(this, window, cx)))
+            .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                // In a view window: done in this root's own window (what it opens lives there).
+                if this.foreign(window) {
+                    let on = on.clone();
+                    this.in_own_window(true, cx, move |r, window, cx| on(r, window, cx));
+                } else {
+                    on(this, window, cx)
+                }
+            }))
     }
 
     /// The divider between two halves: its own strip (never over a control), a line across and
@@ -2638,11 +2760,12 @@ impl Root {
     /// the sides are collapsed, show something else, or fold its half to a bar (its store
     /// subscription and refresh tick go with it).
     pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
-        let need = left_panel::transfers_panel_needed(
-            self.sidebar_visible,
-            self.panel.sides,
-            self.transfers_folded,
-        );
+        let need = self.panel.floats.holds(View::Transfers)
+            || left_panel::transfers_panel_needed(
+                self.sidebar_visible,
+                self.panel.sides,
+                self.transfers_folded,
+            );
         if need && self.transfers_panel.is_none() {
             let live = self.collect_all_live_transfers(cx);
             let root = cx.weak_entity();
@@ -2655,6 +2778,9 @@ impl Root {
 
     /// The Transfers shortcut: show the view, or hide it.
     pub(super) fn toggle_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bring_up_view_window(View::Transfers, cx) {
+            return;
+        }
         let next = left_panel::transfers_toggle(self.rail_state());
         self.apply_rail(next, window, cx);
     }
@@ -2666,23 +2792,55 @@ impl Root {
             sides: self.panel.sides,
             open: self.sidebar_visible,
             last: self.view_last,
+            floats: self.panel.floats,
         }
     }
 
-    /// A click on the icon of `v`.
+    /// A click on the icon of `v`. In its own window: that window comes up.
     pub(super) fn rail_pick(&mut self, v: View, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bring_up_view_window(v, cx) {
+            return;
+        }
         let next = left_panel::click(self.rail_state(), v);
         self.apply_rail(next, window, cx);
     }
 
+    /// When `v` is in its own window, bring that window up (deferred: this runs inside this
+    /// window's update) and say so. A window that is gone is opened again.
+    pub(super) fn bring_up_view_window(&mut self, v: View, cx: &mut Context<Self>) -> bool {
+        if !self.panel.floats.holds(v) {
+            return false;
+        }
+        cx.defer(move |cx| {
+            if !crate::view_window::focus(v, cx) {
+                crate::view_window::reconcile(cx);
+            }
+        });
+        true
+    }
+
     /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now).
-    fn rail_drop(&mut self, v: View, z: Zone, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rail_drop(
+        &mut self,
+        v: View,
+        z: Zone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rail_drag = None;
         let next = left_panel::place(self.rail_state(), v, z);
         self.apply_rail(next, window, cx);
     }
 
-    /// Put the sides in the state a rail click, drop or menu choice decided.
+    /// The rail icon being dragged was released outside the window: its own window.
+    pub(super) fn rail_drop_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(v) = self.rail_drag {
+            self.rail_drop(v, Zone::OwnWindow, window, cx);
+        }
+    }
+
+    /// Put the sides in the state a rail click, drop or menu choice decided, and the views'
+    /// own windows with them (saved in the same write).
     fn apply_rail(
         &mut self,
         next: left_panel::RailState,
@@ -2690,8 +2848,18 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.view_last = next.last;
+        let floats_before = self.panel.floats;
+        self.panel.floats = next.floats;
+        // The app-wide list first: the panel saves below leave its views off the sides.
+        self.floats_changed(floats_before, window, cx);
         if !next.open {
-            // Collapse to the rail: the views are kept for when it opens again.
+            // Collapse to the rail: the views are kept for when it opens again. A view that went
+            // to its own window is not among them (the sides are as decided).
+            if self.panel.sides != next.sides || self.panel_saved != next.sides {
+                self.panel.sides = next.sides;
+                self.panel_saved = next.sides;
+                self.save_panel(cx);
+            }
             self.set_sidebar_visible(false, window, cx);
             cx.notify();
             return;
@@ -2701,6 +2869,61 @@ impl Root {
         if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
         }
+    }
+
+    /// This window changed its copy of the views in windows from `before` (a rail click, drop
+    /// or menu choice, or a view docked): the change goes to the app-wide list
+    /// (`view_window::change`, which saves it and opens and closes the windows), and what showing
+    /// a view does is done here (the Server view connects for the active SSH tab: only in the
+    /// window where it was asked for).
+    fn floats_changed(
+        &mut self,
+        before: left_panel::Floats,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.panel.floats;
+        if now == before {
+            return;
+        }
+        crate::view_window::change(before, now, cx);
+        // The copy is the app-wide list from here on (it may hold windows this copy missed).
+        self.mirror_floats(before, window, cx);
+        if self.panel.floats.holds(View::Files) && !before.holds(View::Files) {
+            self.open_dock_for_active(window, cx);
+        }
+    }
+
+    /// The app-wide list of views in windows changed (`view_window::apply`): this window's copy
+    /// follows it.
+    pub(crate) fn floats_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.panel.floats;
+        self.mirror_floats(before, window, cx);
+    }
+
+    /// Set this window's copy of the views in windows from the app-wide list (it was `before`):
+    /// a view in a window leaves this window's sides (one place), and the views that a window
+    /// needs are made (the local browser, the Transfers view, the drawer's bookmark).
+    fn mirror_floats(
+        &mut self,
+        before: left_panel::Floats,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = crate::view_window::floats(cx);
+        self.panel.floats = now;
+        self.panel.sides = now.strip(self.panel.sides);
+        self.panel_saved = now.strip(self.panel_saved);
+        if now == before {
+            return;
+        }
+        self.ensure_local(window, cx);
+        self.sync_transfers_panel(cx);
+        if now.holds(View::QuickCommands) && !before.holds(View::QuickCommands) {
+            self.sync_quick_drawer_bookmark(cx);
+            self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        }
+        cx.notify();
     }
 
     /// The right-click menu of a rail icon: Dock left, Dock right, Stack with each other shown
@@ -2725,6 +2948,8 @@ impl Root {
                     left_panel::Choice::Dock(Side::Left) => "Dock left".to_string(),
                     left_panel::Choice::Dock(Side::Right) => "Dock right".to_string(),
                     left_panel::Choice::StackWith(o) => format!("Stack with {}", o.label()),
+                    left_panel::Choice::OwnWindow => "Own window".to_string(),
+                    left_panel::Choice::Hide if s.floats.holds(v) => "Close window".to_string(),
                     left_panel::Choice::Hide => "Hide".to_string(),
                 };
                 MenuItem::new(format!("rail-{i}"), label)
@@ -2775,6 +3000,7 @@ impl Root {
             View::Bookmarks | View::Recent => v.label().to_string(),
         };
         let state = match (shown, self.panel.sides.side_of(v)) {
+            _ if self.panel.floats.holds(v) => " - in its own window (click: bring it up)",
             (true, Some(Side::Right)) => " - shown on the right",
             (true, _) => " - shown",
             (false, _) => "",
@@ -2794,7 +3020,7 @@ impl Root {
             ""
         };
         format!(
-            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, or stack it with a shown view. Right-click: more.{pair_note}{note}"
+            "{name}{state}.{running_note} Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it with a shown view, or drop it anywhere else for its own window. Right-click: more.{pair_note}{note}"
         )
     }
 
@@ -2832,9 +3058,16 @@ impl Root {
             .pt(px(4.0))
             .bg(hsla(p.panel))
             .border_r_1()
-            .border_color(hsla(p.border));
+            .border_color(hsla(p.border))
+            // An icon dropped back on the rail: nothing happens (elsewhere outside the zones
+            // would give it its own window).
+            .on_drop(cx.listener(|this, _d: &RailDrag, _, cx| {
+                this.rail_drag = None;
+                cx.notify();
+            }));
         for (i, v) in View::RAIL.into_iter().enumerate() {
-            let shown = state.is_shown(v);
+            // In its own window it counts as shown (the mark), the tooltip says where.
+            let shown = state.is_shown(v) || state.floats.holds(v);
             let segs = match v {
                 View::Bookmarks => icons::BOOKMARK,
                 View::Files => icons::FILES,
@@ -2867,7 +3100,8 @@ impl Root {
                     this.rail_pick(v, window, cx);
                 }))
                 // Dragged: drop zones show at both edges and on the docked views
-                // (`dock_edge_zones`, `zone_overlay`); a drop anywhere else does nothing.
+                // (`dock_edge_zones`, `zone_overlay`); back on the rail nothing happens, anywhere
+                // else (also outside the window) gives the view its own window.
                 .on_drag(RailDrag(v), {
                     let me = cx.entity();
                     move |d: &RailDrag, _at, _w, cx| {
@@ -3246,7 +3480,7 @@ impl Root {
             let label = match z {
                 Zone::Above(v) => format!("Stack above {}", v.label()),
                 Zone::Below(v) => format!("Stack below {}", v.label()),
-                Zone::Edge(_) => continue,
+                Zone::Edge(_) | Zone::OwnWindow => continue,
             };
             col = col.child(
                 self.zone_band(z, label, cx)
@@ -3373,7 +3607,12 @@ impl Root {
                         .text_color(hsla(p.text_dim)),
                 )
         });
-        let toolbar = self.files_toolbar(side, shown_remote, cx);
+        let toolbar = self.files_toolbar(
+            self.acting_on(side),
+            self.side_drawn_width(side),
+            shown_remote,
+            cx,
+        );
 
         // Mark the side the toolbar acts on, and tell the remote browser it is docked.
         let acting = self.acting_side();
@@ -3381,25 +3620,7 @@ impl Root {
             let on = both && acting == Which::Local;
             l.update(cx, |v, _| v.set_marked(on));
         }
-        if let Some((i, f)) = shown_remote {
-            let i = *i;
-            let host = self.docks[i].host.clone();
-            let mut name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
-            if host_is_private(&host) {
-                name.push_str(" (private)");
-            }
-            let on = both && acting == Which::Remote;
-            // The × on its path line closes it whichever side the toolbar acts on.
-            let this = me.clone();
-            let close: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
-                let host = host.clone();
-                this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
-            });
-            f.update(cx, |v, _| {
-                v.set_docked(Some(name), Some(close));
-                v.set_marked(on);
-            });
-        }
+        self.mark_docked_remote(shown_remote, both && acting == Which::Remote, cx);
 
         let mut area = div()
             .relative()
@@ -3545,6 +3766,169 @@ impl Root {
             .into_any_element()
     }
 
+    /// Tell the remote browser shown for the active tab that it is docked (its path line gets the
+    /// server's name and a × that closes it) and whether it is the one the toolbar acts on.
+    fn mark_docked_remote(
+        &mut self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        marked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((i, f)) = shown_remote else {
+            return;
+        };
+        let i = *i;
+        let host = self.docks[i].host.clone();
+        let mut name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
+        if host_is_private(&host) {
+            name.push_str(" (private)");
+        }
+        // The × on its path line closes it whichever side the toolbar acts on.
+        let this = cx.entity();
+        let close: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
+            let host = host.clone();
+            this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
+        });
+        f.update(cx, |v, _| {
+            v.set_docked(Some(name), Some(close));
+            v.set_marked(marked);
+        });
+    }
+
+    /// What the own window of `v` shows (`view_window`; `window` is that window): a small header
+    /// with the view's name and a close button (back to the rail), then the view, drawn by the
+    /// same parts as on a side: the bookmark list, the drawer, the Transfers view, or a browser
+    /// with the files toolbar acting on it.
+    pub(crate) fn view_window_content(
+        &mut self,
+        v: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::ui::icons;
+        let p = self.palette;
+        let key = self.panel.floats.window_of(v).unwrap_or(v);
+        let title = crate::view_window::title_of(key);
+        let hover = p.hover;
+        let header = div()
+            .debug_selector(|| "view-window-header".to_string())
+            .h(px(28.0))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("view-window-close")
+                    .debug_selector(|| "view-window-close".to_string())
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .child(icons::icon(icons::CLOSE, hsla(p.text_dim)))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        "Close: the view goes back to the rail".to_string(),
+                        p,
+                    ))
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        crate::view_window::close_by_user(key, cx)
+                    }),
+            );
+        let fill = |d: Div| d.flex_1().min_h(px(0.0)).w_full();
+        let width = f32::from(window.viewport_size().width);
+        let body: gpui::AnyElement = match key {
+            View::Bookmarks | View::Recent => {
+                // The one list, with its Recent section.
+                self.sidebar.update(cx, |s, _| {
+                    s.set_part(left_panel::SidebarPart::Full);
+                    s.set_compact(false);
+                });
+                fill(self.other_half(Slot::Sidebar(left_panel::SidebarPart::Full)))
+                    .into_any_element()
+            }
+            View::QuickCommands => {
+                self.sync_quick_drawer_bookmark(cx);
+                fill(self.other_half(Slot::Quick)).into_any_element()
+            }
+            View::Transfers => fill(self.other_half(Slot::Transfers)).into_any_element(),
+            View::LocalFiles => {
+                if let Some((l, _)) = &self.local {
+                    l.update(cx, |v, _| v.set_marked(false));
+                }
+                let toolbar = self.files_toolbar(Which::Local, width, None, cx);
+                fill(div().flex().flex_col())
+                    .child(toolbar)
+                    .child(fill(div()).child(self.local_body()))
+                    .into_any_element()
+            }
+            View::Files => {
+                let shown_remote = self.shown_remote(cx);
+                self.mark_docked_remote(shown_remote.as_ref(), false, cx);
+                let toolbar = self.files_toolbar(Which::Remote, width, shown_remote.as_ref(), cx);
+                let el = self.side_el(Which::Remote, cx);
+                fill(div().flex().flex_col())
+                    .child(toolbar)
+                    .child(fill(div()).child(el))
+                    .into_any_element()
+            }
+        };
+        let mut el = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body);
+        // A question is open in the terminal window: the view waits for it, as the docked side
+        // does behind the dialog (no more Deletes asking again). A click brings that window up.
+        if !self.modals.is_empty() {
+            let id = self.window_id;
+            el = el.child(
+                div()
+                    .id("view-window-blocked")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(p.panel).opacity(0.85))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text))
+                    .child("Answer the question in the terminal window first.")
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        if let Some(h) = crate::window_hub::handle_of(id, cx) {
+                            cx.defer(move |cx| {
+                                let _ = h.update(cx, |_, w, _| w.activate_window());
+                            });
+                        }
+                    }),
+            );
+        }
+        el.into_any_element()
+    }
+
     fn local_body(&self) -> gpui::AnyElement {
         match &self.local {
             Some((l, _)) => div().size_full().child(l.clone()).into_any_element(),
@@ -3612,8 +3996,8 @@ impl Root {
                     cx,
                     |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
                 ));
-                // Offered only where the local side is not on screen already.
-                if !self.panel.sides.shows(View::LocalFiles) {
+                // Offered only where This computer is nowhere yet (a side or its own window).
+                if !self.view_present(View::LocalFiles) {
                     b = b.child(self.note_button(
                         "files-show-local",
                         "Show local files",
@@ -3691,14 +4075,33 @@ impl Root {
 }
 
 impl Root {
-    /// A file row's right-click menu. The browser gave the entries and takes the answer.
+    /// A file row's right-click menu. The browser gave the entries and takes the answer. `from`:
+    /// the view whose browser asked (None: a Files pane in a tab).
     pub(super) fn open_files_menu(
         &mut self,
         req: crate::files::menu::MenuRequest,
+        from: Option<View>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::ui::menu::{ContextMenu, MenuEvent};
+        // A browser in a view window (it is drawn only there): the request has a point in that
+        // window. The menu opens in this root's window at the same place on screen, this window
+        // brought up.
+        let source = if self.foreign(window) {
+            Some(crate::view_window::rect_of(window.bounds()))
+        } else {
+            from.filter(|v| self.panel.floats.holds(*v))
+                .and_then(|v| crate::view_window::view_rect(v, cx))
+        };
+        if let Some(src) = source {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let mut req = req;
+                req.at = Root::point_in_own_window(req.at, Some(src), window);
+                r.open_files_menu(req, None, window, cx)
+            });
+            return;
+        }
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -3947,10 +4350,21 @@ impl Root {
                     .hover(move |s| s.bg(hsla(hover)))
                     .child(text)
                     .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
-                        if gone {
-                            this.request_close_dock(host.clone(), window, cx);
+                        let host = host.clone();
+                        let act =
+                            move |r: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
+                                if gone {
+                                    r.request_close_dock(host, window, cx);
+                                } else {
+                                    r.activate_host(&host, window, cx);
+                                }
+                            };
+                        // In a view window: done in this root's own window (the close question
+                        // is a dialog there; the tab switch is that window's).
+                        if this.foreign(window) {
+                            this.in_own_window(gone, cx, act);
                         } else {
-                            this.activate_host(&host, window, cx);
+                            act(this, window, cx);
                         }
                     })),
             );

@@ -87,19 +87,7 @@ fn finish(window: &mut gpui::Window, b: Backdrop) -> Settled {
     settled
 }
 
-#[cfg(windows)]
-fn hwnd_of(window: &gpui::Window) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-        _ => None,
-    }
-}
-
-#[cfg(not(windows))]
-fn hwnd_of(_window: &gpui::Window) -> Option<isize> {
-    None
-}
+use crate::native_window::hwnd_of;
 
 #[cfg(test)]
 mod tests {
