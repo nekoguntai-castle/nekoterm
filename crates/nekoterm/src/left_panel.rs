@@ -1954,6 +1954,112 @@ pub struct PlaceSpan {
     pub rows: f32,
 }
 
+/// How a side with two places is drawn, for [`place_spans`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpanLayout {
+    /// Two slots stacked, each with its rows at its top: one keeps `fixed` px (rows not
+    /// counted; the first slot when `fixed_first`), the other takes the rest; a divider
+    /// (`metrics::GRIP`) between them when `divider`.
+    Slots {
+        fixed: f32,
+        fixed_first: bool,
+        divider: bool,
+    },
+    /// Server and This computer stacked in one files area: `head` px of toolbar (and note),
+    /// then the switch bar when one browser is folded, then each shown browser's half with its
+    /// row at its top (the first is `first` px high without its row), a divider between two.
+    FilesStacked {
+        head: f32,
+        first: Part,
+        second: Part,
+    },
+    /// The browsers side by side: both rows at the top of their columns under `head`.
+    SideBySide { head: f32 },
+    /// One list for both (Bookmarks with Recent): halves, no rows.
+    OneList,
+}
+
+/// Each place's stretch of a side of `full_h` px as it is drawn, top to bottom (`a` the first
+/// place's drawn view with rows `row_a` px high, `b` the second's), for [`side_bands`]. A place
+/// that is not drawn (a browser folded to the switch) gets no height.
+pub fn place_spans(
+    a: View,
+    b: Option<(View, f32)>,
+    row_a: f32,
+    full_h: f32,
+    layout: SpanLayout,
+) -> Vec<PlaceSpan> {
+    let full_h = if full_h.is_finite() {
+        full_h.max(0.0)
+    } else {
+        0.0
+    };
+    let span = |view, height: f32, rows_at, rows| PlaceSpan {
+        view,
+        height,
+        rows_at,
+        rows,
+    };
+    let Some((b, row_b)) = b else {
+        return vec![span(a, full_h, 0.0, row_a)];
+    };
+    let g = metrics::GRIP;
+    // The first place's height, its rows' offset and height, the second's rows' offset and
+    // height.
+    let (first_h, a_at, a_rows, b_at, b_rows) = match layout {
+        SpanLayout::Slots {
+            fixed,
+            fixed_first,
+            divider,
+        } => {
+            let grip = if divider { g } else { 0.0 };
+            let first_h = if fixed_first {
+                row_a + fixed
+            } else {
+                full_h - (grip + row_b + fixed)
+            };
+            (first_h, 0.0, row_a, grip, row_b)
+        }
+        SpanLayout::FilesStacked {
+            head,
+            first,
+            second,
+        } => match (first.is_shown(), second.is_shown()) {
+            (true, true) => (head + row_a + first.size(), head, row_a, g, row_b),
+            (true, false) => {
+                // The switch bar (if any) above the first browser.
+                let bar = if second == Part::Bar {
+                    metrics::BAR
+                } else {
+                    0.0
+                };
+                (full_h, head + bar, row_a, 0.0, 0.0)
+            }
+            (false, true) => {
+                let bar = if first == Part::Bar {
+                    metrics::BAR
+                } else {
+                    0.0
+                };
+                // The first browser is not drawn: the second has the whole side.
+                return vec![span(a, 0.0, 0.0, 0.0), span(b, full_h, head + bar, row_b)];
+            }
+            (false, false) => (full_h, 0.0, 0.0, 0.0, 0.0),
+        },
+        SpanLayout::SideBySide { head } => (full_h / 2.0, head, row_a.max(row_b), 0.0, 0.0),
+        SpanLayout::OneList => (full_h / 2.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    let first_h = if first_h.is_finite() {
+        first_h.clamp(0.0, full_h)
+    } else {
+        0.0
+    };
+    vec![
+        span(a, first_h, a_at, a_rows),
+        span(b, full_h - first_h, b_at, b_rows),
+    ]
+}
+
 /// The drop bands of a side while an icon (or a tab) is dragged, top to bottom, each with its
 /// height in pixels. For each place: the upper quarter, the middle half and the lower quarter of
 /// its height less its tab rows ([`side_zones`]); the tab rows themselves are a gap (None). A tab
@@ -2310,6 +2416,9 @@ pub fn arrange_sides(sides: Sides, server_home: Side) -> Sides {
     let (f, l) = (View::Files, View::LocalFiles);
     let side = sides.side_of(f).or(sides.side_of(l)).unwrap_or(server_home);
     let mode = match sides.get(side) {
+        // Each in a place of its own already: drawing both is enough (rebuilding from one of
+        // them would lose the other place and its tabs).
+        Some(m) if m.holds(f) && m.holds(l) && m.cell_of(f) != m.cell_of(l) => m,
         Some(m) if m.holds(f) => m.beside(f, l, true),
         Some(m) if m.holds(l) => m.beside(l, f, false),
         _ => PanelMode::BOTH_BROWSERS,
@@ -5831,6 +5940,127 @@ mod tests {
         assert_eq!(both.sides.right, Some(PanelMode::alone(Transfers)));
     }
 
+    /// The drop bands follow what is drawn when one browser of a shared files area is folded to
+    /// the switch bar: the switch is under the toolbar, the shown browser's row under the switch,
+    /// no divider; and with the Files view above a folded view, the Files place reaches the bar.
+    #[test]
+    fn a_folded_browser_puts_the_row_gap_under_the_switch_not_over_it() {
+        use View::LocalFiles;
+        let (row, bar, head) = (metrics::TAB_ROW, metrics::BAR, metrics::TOOLBAR);
+        let full = 400.0;
+        let gap_at = |spans: &[PlaceSpan]| -> Vec<(f32, f32)> {
+            // (top, height) of each gap, from the bands.
+            let mut top = 0.0;
+            let mut out = Vec::new();
+            for (z, h) in side_bands(spans) {
+                if z.is_none() {
+                    out.push((top, h));
+                }
+                top += h;
+            }
+            out
+        };
+        // This computer (a place with Transfers) above, Server folded below it.
+        let spans = place_spans(
+            LocalFiles,
+            Some((Files, 0.0)),
+            row,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Shown(200.0),
+                second: Part::Bar,
+            },
+        );
+        assert_eq!(gap_at(&spans), vec![(head + bar, row)]);
+        assert_eq!(spans[0].height, full);
+        // Server above folded, This computer (with Transfers) below: its row right under the
+        // switch, no grip before it.
+        let spans = place_spans(
+            Files,
+            Some((LocalFiles, row)),
+            0.0,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Bar,
+                second: Part::Shown(200.0),
+            },
+        );
+        assert_eq!(gap_at(&spans), vec![(head + bar, row)]);
+        assert_eq!(spans[1].height, full);
+        // Both shown: the first row under the toolbar, the second after the first half and
+        // the grip.
+        let spans = place_spans(
+            LocalFiles,
+            Some((Files, row)),
+            row,
+            full,
+            SpanLayout::FilesStacked {
+                head,
+                first: Part::Shown(150.0),
+                second: Part::Shown(150.0),
+            },
+        );
+        let first_h = head + row + 150.0;
+        assert_eq!(
+            gap_at(&spans),
+            vec![(head, row), (first_h + metrics::GRIP, row)]
+        );
+        // The Files view (a place with tabs) above a view folded to a bar: the Files place ends
+        // where the bar starts, whatever size the plan gave the Files view.
+        let spans = place_spans(
+            Files,
+            Some((Bookmarks, 0.0)),
+            row,
+            full,
+            SpanLayout::Slots {
+                fixed: Part::Bar.size(),
+                fixed_first: false,
+                divider: false,
+            },
+        );
+        assert_eq!(spans[0].height, full - bar);
+        assert_eq!(spans[1].height, bar);
+        assert_eq!(gap_at(&spans), vec![(0.0, row)]);
+        // The other view first with its planned size: the second place (with a row) after the
+        // grip.
+        let spans = place_spans(
+            Bookmarks,
+            Some((Files, row)),
+            0.0,
+            full,
+            SpanLayout::Slots {
+                fixed: 120.0,
+                fixed_first: true,
+                divider: true,
+            },
+        );
+        assert_eq!(spans[0].height, 120.0);
+        assert_eq!(gap_at(&spans), vec![(120.0 + metrics::GRIP, row)]);
+        // Never more than the side, never negative.
+        for sp in [
+            place_spans(Files, None, row, f32::NAN, SpanLayout::OneList),
+            place_spans(
+                Files,
+                Some((Bookmarks, row)),
+                row,
+                10.0,
+                SpanLayout::Slots {
+                    fixed: 500.0,
+                    fixed_first: false,
+                    divider: true,
+                },
+            ),
+        ] {
+            let total: f32 = sp.iter().map(|s| s.height).sum();
+            assert!(
+                sp.iter().all(|s| s.height >= 0.0) && total <= 10.0 + 1e-3,
+                "{sp:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_tab_let_go_on_its_own_row_lands_on_the_row_not_on_a_zone() {
         use View::LocalFiles;
@@ -6003,6 +6233,22 @@ mod tests {
         let m = a.left.expect("left");
         assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
         assert_eq!(m.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        // Both on one side in places of their own, This computer's with a drawn Transfers tab:
+        // both drawn, Transfers kept.
+        let split = PanelMode::two(LocalFiles, Files)
+            .with_tab(LocalFiles, Transfers)
+            .activate(Transfers);
+        assert!(
+            split.holds(Transfers) && !split.shows(LocalFiles),
+            "{split:?}"
+        );
+        let a = arrange_sides(Sides::left_only(split), Side::Right);
+        let m = a.left.expect("left");
+        assert_eq!(m.browsers(), Some(Browsers::Both { local_first: true }));
+        assert!(m.holds(Transfers), "{m:?}");
+        assert_eq!(m.tabs(LocalFiles), vec![LocalFiles, Transfers]);
+        assert_eq!(a.right, None);
+        whole(two(a.left, a.right));
         // Nothing of either: the pair where Server was last.
         let a = arrange_sides(Sides::left_only(PanelMode::BOOKMARKS), Side::Right);
         assert_eq!(a.right, Some(PanelMode::BOTH_BROWSERS));

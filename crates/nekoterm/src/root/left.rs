@@ -177,14 +177,20 @@ impl Root {
 
     /// The plan of `side` as it is now: from the size it last painted at and the current state,
     /// so a query made right after a change (before the next draw) never sees a stale layout.
-    /// None before the side was first drawn, or when it shows nothing.
+    /// None before the side was first drawn, or when it shows nothing. Made as the next draw
+    /// makes it: from the side's whole height (the stored input's lost that draw's tab rows),
+    /// through `plan_with_tabs`.
     pub(super) fn side_plan(&self, side: Side) -> Option<left_panel::DockPlan> {
         let state = self.panel.side_state(side)?;
         let (mut inp, _) = self.plan_cell(side).get()?;
+        if let Some((_, _, w, h)) = self.stack_cell(side).get() {
+            inp.width = w;
+            inp.height = h;
+        }
         inp.state = state;
         inp.prefer_bookmarks = self.prefer_bookmarks;
         inp.active = self.files_active;
-        Some(left_panel::plan(&inp))
+        Some(left_panel::plan_with_tabs(&inp).1)
     }
 
     /// Is `v` on screen (on a side, the sides open)? Not whether it is folded to a bar.
@@ -3264,8 +3270,15 @@ impl Root {
         let mut bands = self.zone_bands[usize::from(side == Side::Right)]
             .borrow()
             .clone();
-        if bands.is_empty() {
-            // Not drawn yet: the zones of an even split.
+        let shown = self.panel.sides.get(side);
+        let stale = bands.iter().any(|(z, _)| match z {
+            Some(Zone::Above(v) | Zone::Middle(v) | Zone::Below(v)) => {
+                !shown.is_some_and(|m| m.shows(*v))
+            }
+            _ => false,
+        });
+        if bands.is_empty() || stale {
+            // Not drawn yet (or drawn before the side changed): the zones of an even split.
             bands = left_panel::side_zones(self.panel.sides.get(side), 0.5)
                 .into_iter()
                 .map(|(z, s)| (Some(z), s))
@@ -3697,6 +3710,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(state) = self.panel.side_state(side) else {
+            self.zone_bands[usize::from(side == Side::Right)]
+                .borrow_mut()
+                .clear();
             return div().into_any_element();
         };
         let mode = state.mode;
@@ -3834,68 +3850,56 @@ impl Root {
         // drop; the tab rows do not (a tab let go on its own row is a click that moved a few
         // pixels: nothing happens). Each place's stretch of the height is the one drawn.
         let dragging = self.rail_drag.is_some() && cx.has_active_drag();
-        let grip = left_panel::metrics::GRIP;
         let note = if plan.side_by_side_refused {
             left_panel::metrics::NOTE_BAR
         } else {
             0.0
         };
-        let span = |view: View, height: f32, rows_at: f32, rows: f32| left_panel::PlaceSpan {
-            view,
-            height,
-            rows_at,
-            rows,
-        };
-        let spans: Vec<left_panel::PlaceSpan> = match mode.second() {
-            None => vec![span(mode.first(), full_h, 0.0, row_of(mode.first()))],
-            Some(b) => {
-                let a = mode.first();
-                // The first place's height, its rows' offset and height, and the second
-                // place's rows' offset and height.
-                let (first_h, a_at, a_rows, b_at, b_rows) = if slots.len() == 2 {
-                    let (first_body, divider) = if !mode.shows_files() {
-                        (left_panel::pair_sizes(h, state.split).0, true)
+        let head = left_panel::metrics::TOOLBAR + note;
+        let layout = if slots.len() == 2 {
+            if !mode.shows_files() {
+                left_panel::SpanLayout::Slots {
+                    fixed: left_panel::pair_sizes(h, state.split).0,
+                    fixed_first: true,
+                    divider: true,
+                }
+            } else {
+                // The Files view takes the rest (the other view its planned size, or the bar);
+                // with the Files view hidden, the other view takes it all.
+                let files_hidden = plan.files == Part::Hidden;
+                left_panel::SpanLayout::Slots {
+                    fixed: if files_hidden {
+                        0.0
                     } else {
-                        let divider = plan.bookmarks.is_shown() && plan.files.is_shown();
-                        let size = if files_first {
-                            plan.files.size()
-                        } else {
-                            plan.bookmarks.size()
-                        };
-                        (size, divider)
-                    };
-                    let b_at = if divider { grip } else { 0.0 };
-                    (first_body + row_of(a), 0.0, row_of(a), b_at, row_of(b))
-                } else if shared_files && !plan.side_by_side {
-                    // The toolbar (and the note), then the first browser's half with its row.
-                    let first_part = if plan.local_first {
-                        plan.local.size()
-                    } else {
-                        plan.remote.size()
-                    };
-                    let head = left_panel::metrics::TOOLBAR + note;
-                    (
-                        head + row_of(a) + first_part,
-                        head,
-                        row_of(a),
-                        grip,
-                        row_of(b),
-                    )
-                } else if shared_files {
-                    // Side by side: both rows at the top of their columns, under the toolbar.
-                    let head = left_panel::metrics::TOOLBAR + note;
-                    (full_h / 2.0, head, row_of(a).max(row_of(b)), 0.0, 0.0)
-                } else {
-                    // Bookmarks with Recent, drawn as one list (neither has other tabs).
-                    (full_h / 2.0, 0.0, 0.0, 0.0, 0.0)
-                };
-                let first_h = first_h.clamp(0.0, full_h);
-                vec![
-                    span(a, first_h, a_at, a_rows),
-                    span(b, full_h - first_h, b_at, b_rows),
-                ]
+                        plan.bookmarks.size()
+                    },
+                    fixed_first: files_first == files_hidden,
+                    divider: plan.bookmarks.is_shown() && plan.files.is_shown(),
+                }
             }
+        } else if shared_files && !plan.side_by_side {
+            let (first, second) = if plan.local_first {
+                (plan.local, plan.remote)
+            } else {
+                (plan.remote, plan.local)
+            };
+            left_panel::SpanLayout::FilesStacked {
+                head,
+                first,
+                second,
+            }
+        } else if shared_files {
+            left_panel::SpanLayout::SideBySide { head }
+        } else {
+            left_panel::SpanLayout::OneList
         };
+        let spans = left_panel::place_spans(
+            mode.first(),
+            mode.second().map(|b| (b, row_of(b))),
+            row_of(mode.first()),
+            full_h,
+            layout,
+        );
         let bands = left_panel::side_bands(&spans);
         // Kept for an icon let go here from the floating toolbar (`zone_at`).
         self.zone_bands[usize::from(side == Side::Right)].replace(bands.clone());
