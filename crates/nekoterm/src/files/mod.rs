@@ -526,7 +526,8 @@ pub struct FilesView {
     scroll: UniformListScrollHandle,
     panel_scroll: ScrollHandle,
     board: Board,
-    last_unfinished: usize,
+    /// What `sync_transfers_event` last told the window (see `transfers_signature`).
+    last_transfers: u64,
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
@@ -737,7 +738,7 @@ impl FilesView {
             scroll: UniformListScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             board: Board::default(),
-            last_unfinished: 0,
+            last_transfers: 0,
             panel_open: false,
             batch_seq: 0,
             batch_routes: HashMap::new(),
@@ -863,6 +864,7 @@ impl FilesView {
             }
         }
         self.link = link;
+        self.sync_transfers_event(cx);
         cx.notify();
     }
 
@@ -1044,6 +1046,16 @@ impl FilesView {
     /// Where this browser's own starts go from now on (see `list_route`).
     pub fn set_list_route(&mut self, route: StripRoute) {
         self.list_route = route;
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn list_route(&self) -> StripRoute {
+        self.list_route
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn add_row_for_test(&mut self, row: Row) {
+        self.board.add(row);
     }
 
     /// The routes of the transfers that still run (for the count on the rail).
@@ -1352,17 +1364,29 @@ impl FilesView {
     }
 
     pub fn live_transfer_snapshots(&self) -> Vec<LiveSftpSnapshot> {
+        self.live_transfer_snapshots_where(|_, _| true)
+    }
+
+    /// The snapshots of the rows `keep` takes (given the row and its ledger id), without
+    /// copying the others (the strips skip finished rows that already left them).
+    pub fn live_transfer_snapshots_where(
+        &self,
+        keep: impl Fn(&Row, &str) -> bool,
+    ) -> Vec<LiveSftpSnapshot> {
         let host_key = self.pin_state.host_key().unwrap_or("").to_string();
         let online = self.link == Link::Up;
         self.board
             .rows
             .iter()
-            .map(|r| {
+            .filter_map(|r| {
                 let meta = self.ledger_meta.get(&r.id);
                 let ledger_id = meta
                     .map(|m| m.ledger_id.clone())
                     .unwrap_or_else(|| format!("sftp-live:{}", r.id.0));
-                LiveSftpSnapshot {
+                if !keep(r, &ledger_id) {
+                    return None;
+                }
+                Some(LiveSftpSnapshot {
                     transfer_id: r.id,
                     ledger_id,
                     host_key: host_key.clone(),
@@ -1385,7 +1409,7 @@ impl FilesView {
                     local_path: meta.map(|m| m.local_path.clone()).unwrap_or_default(),
                     remote_path: meta.map(|m| m.remote_path.clone()).unwrap_or_default(),
                     created_at: meta.map(|m| m.created_at).unwrap_or(0),
-                }
+                })
             })
             .collect()
     }
@@ -1413,6 +1437,7 @@ impl FilesView {
             self.dests.remove(&id);
             self.ledger_meta.remove(&id);
         }
+        self.sync_transfers_event(cx);
         cx.notify();
     }
 
@@ -1500,10 +1525,27 @@ impl FilesView {
         has_unfinished_ledger_id_in(&self.board, &self.ledger_meta, ledger_id)
     }
 
+    /// Rows, their states and the link, as one number: the window's transfer strips and the
+    /// Transfers view must hear when a row is added, removed (a dismiss, a clear, a trim) or
+    /// changes state, or when the link goes up or down (a retrying row moves only while it is up);
+    /// progress alone does not count.
+    fn transfers_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.board.rows.len().hash(&mut h);
+        for r in &self.board.rows {
+            r.id.0.hash(&mut h);
+            std::mem::discriminant(&r.state).hash(&mut h);
+            r.cleaning.hash(&mut h);
+        }
+        (self.link == Link::Up).hash(&mut h);
+        h.finish()
+    }
+
     fn sync_transfers_event(&mut self, cx: &mut Context<Self>) {
-        let n = self.board.unfinished();
-        if n != self.last_unfinished {
-            self.last_unfinished = n;
+        let n = self.transfers_signature();
+        if n != self.last_transfers {
+            self.last_transfers = n;
             cx.emit(FilesEvent::TransfersChanged);
         }
     }
@@ -1794,6 +1836,7 @@ impl FilesView {
                 if self.board.cleaned(id) {
                     crate::stats::trace(&format!("files-row-cleaned id={}", id.0));
                     self.prune_finished_history();
+                    self.sync_transfers_event(cx);
                     cx.notify();
                 }
             }
@@ -1820,6 +1863,7 @@ impl FilesView {
                 if let Some(h) = helper {
                     self.queue.forget(h);
                 }
+                self.sync_transfers_event(cx);
                 cx.notify();
             }
             Msg::LinkTarget {
@@ -4733,9 +4777,7 @@ impl FilesView {
                 // for the first run does not decide for it.
                 self.answers.end_batch(old.batch);
                 let batch = self.new_batch(old.route);
-                let row = Row::new(new, batch, old.name.clone(), old.direction)
-                    .with_dest(old.dest_dir.clone(), old.dest_name.clone())
-                    .with_route(old.route);
+                let row = old.retried(new, batch);
                 self.board.replace(id, row);
                 self.batch_of.remove(&id);
                 self.batch_of.insert(new, batch);
@@ -4776,6 +4818,7 @@ impl FilesView {
             self.ledger_meta.remove(&id);
             crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
+        self.sync_transfers_event(cx);
         cx.notify();
     }
 
@@ -4790,6 +4833,7 @@ impl FilesView {
             self.ledger_meta.remove(&id);
             crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
+        self.sync_transfers_event(cx);
         cx.notify();
     }
 
@@ -7410,6 +7454,121 @@ mod focus_tests {
         view.read_with(cx, |v, _| {
             assert_eq!(v.pinned_paths().len(), 1);
             assert_eq!(v.pinned_paths()[0].path, "/srv/app");
+        });
+    }
+
+    /// The window's strips hear when a finished row is taken off the board (a dismiss, Clear
+    /// finished), not only when the number of unfinished ones changes: a failed row cleared here
+    /// must leave the strip too (its Retry would act on nothing).
+    #[gpui::test]
+    fn removing_a_finished_row_tells_the_window(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let heard = Rc::new(std::cell::Cell::new(0usize));
+        let h = heard.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if matches!(ev, FilesEvent::TransfersChanged) {
+                    h.set(h.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let finished = |id: u64, state: RowState| {
+            let mut r = Row::new(TransferId(id), 1, format!("f{id}"), Direction::Upload);
+            r.state = state;
+            // Its partial files are known to be gone: nothing to sweep first.
+            r.leftover = Some(String::new());
+            r
+        };
+        view.update(cx, |v, cx| {
+            v.board.add(finished(1, RowState::Failed));
+            v.board.add(finished(2, RowState::Completed));
+            v.board.add(finished(3, RowState::Cancelled));
+            v.sync_transfers_event(cx);
+        });
+        let base = heard.get();
+        view.update(cx, |v, cx| v.dismiss(TransferId(1), cx));
+        assert_eq!(v_rows(&view, cx), 2);
+        assert_eq!(heard.get(), base + 1, "a dismissed failure is heard");
+        view.update(cx, |v, cx| v.clear_finished(cx));
+        assert_eq!(v_rows(&view, cx), 0);
+        assert_eq!(heard.get(), base + 2, "Clear finished is heard");
+        // The link going down is heard too (a retrying row stops moving).
+        view.update(cx, |v, cx| v.set_link(Link::Up, cx));
+        assert_eq!(heard.get(), base + 3);
+    }
+
+    fn v_rows(view: &Entity<FilesView>, cx: &mut VisualTestContext) -> usize {
+        view.read_with(cx, |v, _| v.board.rows.len())
+    }
+
+    /// A docked browser leaves its transfer list as the user set it when a transfer fails (the
+    /// strip under the list shows it); a Files pane opens its list as before.
+    #[gpui::test]
+    fn a_docked_browser_does_not_open_its_list_by_itself(cx: &mut TestAppContext) {
+        for docked in [true, false] {
+            let queue = TransferQueue::new(Default::default()).expect("queue");
+            let (view, vcx) =
+                cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+            view.update(vcx, |v, cx| {
+                if docked {
+                    v.set_docked(Some("srv".into()), None);
+                }
+                v.board.add(
+                    Row::new(TransferId(1), 1, "a".into(), Direction::Upload)
+                        .with_route(StripRoute::Server(None)),
+                );
+                v.on_queue_event(
+                    QueueEvent::State {
+                        id: TransferId(1),
+                        state: TransferState::Running,
+                        attempt: 1,
+                    },
+                    cx,
+                );
+                assert!(!v.panel_open, "a start does not open it");
+                v.on_queue_event(
+                    QueueEvent::State {
+                        id: TransferId(1),
+                        state: TransferState::Failed {
+                            error: SftpError::Protocol("refused".into()),
+                        },
+                        attempt: 1,
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    v.board.row(TransferId(1)).map(|r| r.state.clone()),
+                    Some(RowState::Failed)
+                );
+                assert_eq!(v.panel_open, !docked, "docked: {docked}");
+            });
+        }
+    }
+
+    /// A drop records the list it was dropped for on the row (the strip reads it from there).
+    #[gpui::test]
+    fn a_dropped_upload_carries_its_route_to_the_row(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let term = crate::ui::panes::PaneId::alloc();
+        view.update(cx, |v, cx| {
+            v.link = Link::Up;
+            v.upload_paths(
+                RemotePath::from("/srv"),
+                vec![PathBuf::from("/local/report.pdf")],
+                StripRoute::Server(Some(term)),
+                cx,
+            );
+            assert_eq!(v.board.rows.len(), 1);
+            assert_eq!(v.board.rows[0].route, StripRoute::Server(Some(term)));
+            assert_eq!(
+                v.live_transfer_snapshots()[0].route,
+                StripRoute::Server(Some(term))
+            );
         });
     }
 }

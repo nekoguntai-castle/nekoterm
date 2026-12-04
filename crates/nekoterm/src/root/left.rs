@@ -1434,6 +1434,8 @@ impl Root {
             }
             SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
+                // Its own starts (a ledger resume below included) go to the Server list.
+                self.sync_dock_list_route(id, cx);
                 if let Some(v) = self.dock_view(id)
                     && let Some(f) = v.read(cx).files_view()
                 {
@@ -3806,6 +3808,17 @@ impl Root {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
             self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
         }
+        // This computer's strip under its list, with both lists stacked or side by side here: the
+        // least height of the files area grows by it too (it rides on the remote side's extra,
+        // which the plan adds to the area's least height).
+        let local_strip = match mode.browsers() {
+            Some(left_panel::Browsers::Both { .. })
+                if self.local_strip_at() == crate::transfer_strip::LocalStripAt::Local =>
+            {
+                self.local_strip.get().map_or(0.0, |c| c.3)
+            }
+            _ => 0.0,
+        };
         // The tab rows (a place that holds two or more views draws one) come off the height the
         // plan lays out, except the row of a place the plan folds or hides
         // (`left_panel::plan_with_tabs`): `h` from here on is what is left for the views
@@ -3817,7 +3830,7 @@ impl Root {
             bookmarks_content: content,
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
-            remote_extra: self.remote_extra,
+            remote_extra: self.remote_extra + local_strip,
         });
         let h = input.height;
         plan_cell.set(Some((input, plan)));
@@ -4363,8 +4376,19 @@ impl Root {
             // Its height, for what it draws besides its list (`remote_extra` of the plan).
             el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
         }
-        // The running transfers of this list under it (no space when there are none).
-        let strip = self.strip_el(which, cx);
+        // The running transfers of this list under it (no space when there are none). This
+        // computer's is measured: its height goes in the plan (`remote_extra` of the plan only
+        // covers the remote side).
+        let mut strip = self.strip_el(which, cx);
+        if which == Which::Local {
+            strip = div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .child(Self::measure(self.local_strip.clone(), cx.entity()))
+                .child(strip)
+                .into_any_element();
+        }
         el.flex()
             .flex_col()
             .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
@@ -4713,9 +4737,11 @@ impl Root {
                     l.update(cx, |v, _| v.set_marked(false));
                 }
                 let toolbar = self.files_toolbar(Which::Local, width, None, cx);
+                // The browser with its transfer strip, as on a side.
+                let el = self.side_el(Which::Local, cx);
                 fill(div().flex().flex_col())
                     .child(toolbar)
-                    .child(fill(div()).child(self.local_body()))
+                    .child(fill(div()).child(el))
                     .into_any_element()
             }
             View::Files => {

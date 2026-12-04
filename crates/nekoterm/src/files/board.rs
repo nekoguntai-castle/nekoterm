@@ -176,6 +176,14 @@ impl Row {
         self
     }
 
+    /// The row of a retry of this one: a new transfer `new` in batch `batch`, to the same place
+    /// and under the same list (the route recorded when it first started).
+    pub fn retried(&self, new: TransferId, batch: u64) -> Row {
+        Row::new(new, batch, self.name.clone(), self.direction)
+            .with_dest(self.dest_dir.clone(), self.dest_name.clone())
+            .with_route(self.route)
+    }
+
     /// Where the item goes (for the notes about partial files and renamed copies).
     pub fn with_dest(mut self, dir: String, name: Vec<u8>) -> Row {
         self.dest_dir = dir;
@@ -1231,6 +1239,28 @@ mod tests {
             id: TransferId(id),
             state: s,
             attempt,
+        }
+    }
+
+    /// A retry shows under the list the first run was started for (never the one in focus now).
+    #[test]
+    fn a_retry_keeps_the_route_of_the_first_run() {
+        let t = crate::ui::panes::PaneId::alloc();
+        for route in [
+            StripRoute::Local,
+            StripRoute::Server(Some(t)),
+            StripRoute::Server(None),
+            StripRoute::FilesPane,
+        ] {
+            let mut old = row(1)
+                .with_route(route)
+                .with_dest("/srv".into(), b"a".to_vec());
+            old.state = RowState::Failed;
+            let new = old.retried(TransferId(2), 7);
+            assert_eq!(new.route, route);
+            assert_eq!((new.id, new.batch), (TransferId(2), 7));
+            assert_eq!(new.state, RowState::Queued);
+            assert_eq!(new.dest_dir, "/srv");
         }
     }
 
