@@ -130,6 +130,8 @@ impl Services {
 
     pub fn forget_secret_store(&self) {
         self.secret_generation.fetch_add(1, Ordering::SeqCst);
+        // A different backend: what was said about the old one no longer applies.
+        crate::lasting_status::keychain_ok();
         *self.secret.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

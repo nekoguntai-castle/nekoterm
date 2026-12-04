@@ -122,6 +122,9 @@ impl Root {
             .and_then(|(_, p)| p.view.terminal(cx))
             .map(|t| t.read(cx).log_status())
             .unwrap_or(LogStatus::Off);
+        let log_stopped = self.ws.active_pane().is_some_and(|(_, p)| {
+            p.view.terminal(cx).is_some() && p.log.excluded(&self.settings.session_log)
+        });
         let has_active_terminal = self
             .ws
             .active_pane()
@@ -133,6 +136,7 @@ impl Root {
             session_label,
             session_connected,
             log_status,
+            log_stopped,
             has_active_terminal,
             known_bookmarks: self.known_bookmarks.clone(),
             known_quick_commands: self.known_quick_commands.clone(),

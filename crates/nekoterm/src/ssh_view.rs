@@ -1,5 +1,5 @@
 //! An SSH tab: connection progress, in-window prompts (password, passphrase,
-//! keyboard-interactilet secs = crate::update::hooks::offer_seconds().unwrap_or(OFFER_LIFETIME_SECS);e, host key confirmation), the terminal once connected,
+//! keyboard-interactive, host key confirmation), the terminal once connected,
 //! and the "press Enter to reconnect" state after the connection ends.
 //!
 //! Typed answers live in the shared [`TextField`] widget (masked for secrets, zeroised
@@ -960,10 +960,7 @@ const OFFER_LIFETIME_SECS: u64 = 120;
 
 /// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts (a `test-hooks` build only).
 fn offer_lifetime() -> std::time::Duration {
-    let secs = std::env::var("NEKOTERM_OFFER_SECONDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(OFFER_LIFETIME_SECS);
+    let secs = crate::update::hooks::offer_seconds().unwrap_or(OFFER_LIFETIME_SECS);
     std::time::Duration::from_secs(secs)
 }
 
@@ -4274,6 +4271,14 @@ impl SshView {
         let mut hint = String::from("Enter to confirm, Esc to cancel");
         let mut server_hop: Option<String> = None;
         let mut danger = false;
+        // Why no saved password was offered (a lasting status of the session, not a one-time note).
+        let keychain_line = |lines: &mut Vec<(String, nekoterm_store::Color)>| {
+            if let Some(l) = crate::lasting_status::keychain_prompt_line(
+                crate::lasting_status::keychain_reason().as_deref(),
+            ) {
+                lines.push((l, pal.warn));
+            }
+        };
         match req {
             Some(PromptReq::Password { req, .. }) => {
                 title = format!(
@@ -4287,6 +4292,7 @@ impl SshView {
                         pal.danger,
                     ));
                 }
+                keychain_line(&mut lines);
             }
             Some(PromptReq::Passphrase { req, .. }) => {
                 title = format!("Key passphrase, asked by {}", req.hop.describe());
@@ -4297,6 +4303,7 @@ impl SshView {
                         pal.danger,
                     ));
                 }
+                keychain_line(&mut lines);
             }
             Some(PromptReq::Kbd { req, .. }) => {
                 server_hop = Some(req.hop.describe());

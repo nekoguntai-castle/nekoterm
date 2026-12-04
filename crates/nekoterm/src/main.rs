@@ -58,6 +58,7 @@ mod inband_ui;
 mod keygen_ui;
 mod keys;
 mod known_hosts_ui;
+mod lasting_status;
 mod layouts_ui;
 mod left_panel;
 mod ligatures;

@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::Global;
+use gpui::{BorrowAppContext, Global};
 use nekoterm_store::StoreEvent;
 use nekoterm_store::settings::is_exchanged;
 use nekoterm_store::sync::SyncPlan;
@@ -110,6 +110,8 @@ pub enum SyncBadgeKind {
     Synced,
     Conflict,
     Attention,
+    /// The sync file has a newer revision than this computer applied (`SyncWaiting`).
+    UpdatesWaiting,
 }
 
 /// Compact badge description shared between the status bar and Settings → Updates and sync → Sync.
@@ -120,13 +122,95 @@ pub struct SyncStatusBadge {
     pub tooltip: String,
 }
 
+/// The remote file's (revision, content hash) a check reported.
+pub type NoticeStamp = (u64, [u8; 32]);
+
+/// "The sync file has updates this computer has not applied": found by the periodic header check,
+/// kept for the whole app (every window shows it) until the updates are applied (the next check
+/// finds nothing newer) or the person dismisses it. A dismissal is for that revision of the file:
+/// a newer one shows again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncWaiting {
+    seen: Option<NoticeStamp>,
+    dismissed: Option<NoticeStamp>,
+}
+
+impl SyncWaiting {
+    /// A check found updates. True when this is a file not noticed before (the caller may toast
+    /// once); the status itself stays either way.
+    pub fn note(&mut self, stamp: NoticeStamp) -> bool {
+        let new = self.seen != Some(stamp);
+        self.seen = Some(stamp);
+        new
+    }
+
+    /// Nothing newer waits (applied, or the check is off, or the file went): the status goes, and
+    /// so does a dismissal, which was for a file that is no longer there.
+    pub fn clear(&mut self) {
+        self.seen = None;
+        self.dismissed = None;
+    }
+
+    /// "Dismiss": hide the status for the file as it is now.
+    pub fn dismiss(&mut self) {
+        self.dismissed = self.seen;
+    }
+
+    /// The revision waiting, when the status shows.
+    pub fn revision(&self) -> Option<u64> {
+        match (self.seen, self.dismissed) {
+            (Some(s), Some(d)) if s == d => None,
+            (Some((rev, _)), _) => Some(rev),
+            _ => None,
+        }
+    }
+
+    pub fn badge(&self) -> Option<SyncStatusBadge> {
+        let rev = self.revision()?;
+        Some(SyncStatusBadge {
+            kind: SyncBadgeKind::UpdatesWaiting,
+            label: format!("Sync updates (r{rev})"),
+            tooltip: format!(
+                "The sync file has updates (revision {rev}) that this computer has not applied. Click to open Sync and review."
+            ),
+        })
+    }
+
+    /// The line for the sync place in Settings; None when nothing waits.
+    pub fn settings_line(&self) -> Option<String> {
+        self.revision().map(|rev| {
+            format!("The sync file has updates (revision {rev}) that have not been applied here.")
+        })
+    }
+}
+
 /// Global gpui snapshot of [`AutoSyncState`] updated by [`crate::window_hub::AppRuntime`].
 #[derive(Debug, Clone, Default)]
 pub struct SyncAutoGlobal {
     pub state: AutoSyncState,
+    /// Updates found in the sync file that are not applied yet (all windows show it).
+    pub waiting: SyncWaiting,
 }
 
 impl Global for SyncAutoGlobal {}
+
+/// Change the app-wide "updates waiting" status. Observers (every window's status bar, Settings)
+/// are told only when it really changed. Returns what `f` returned.
+pub fn update_waiting<R>(cx: &mut gpui::App, f: impl FnOnce(&mut SyncWaiting) -> R) -> R {
+    let mut w = cx
+        .try_global::<SyncAutoGlobal>()
+        .map(|g| g.waiting.clone())
+        .unwrap_or_default();
+    let before = w.clone();
+    let r = f(&mut w);
+    if w != before {
+        if cx.try_global::<SyncAutoGlobal>().is_none() {
+            cx.set_global(SyncAutoGlobal::default());
+        }
+        cx.update_global::<SyncAutoGlobal, _>(|g, _| g.waiting = w);
+    }
+    r
+}
 
 /// Result of comparing a freshly observed remote `(len, modified_ms)` metadata stamp against the
 /// guard's previous observations.
@@ -900,5 +984,60 @@ mod tests {
             Some(format!("open_bookmark:{}", bm.id).as_str())
         );
         assert!(crate::binding_trust::records(&local_settings).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+
+    const A: NoticeStamp = (5, [1; 32]);
+    const B: NoticeStamp = (6, [2; 32]);
+
+    #[test]
+    fn found_updates_stay_visible_in_every_window_until_applied() {
+        let mut w = SyncWaiting::default();
+        assert_eq!(w.badge(), None);
+        assert!(w.note(A), "the first sighting is news (one toast)");
+        let b = w.badge().expect("shows");
+        assert_eq!(b.kind, SyncBadgeKind::UpdatesWaiting);
+        assert_eq!(b.label, "Sync updates (r5)");
+        assert!(b.tooltip.contains("revision 5") && b.tooltip.contains("not applied"));
+        // The next check finds the same file: no second toast, the status is still there.
+        assert!(!w.note(A));
+        assert_eq!(w.revision(), Some(5));
+        assert!(w.settings_line().is_some_and(|l| l.contains("revision 5")));
+        // Applied: the check finds nothing newer.
+        w.clear();
+        assert_eq!(w.badge(), None);
+        assert_eq!(w.settings_line(), None);
+    }
+
+    #[test]
+    fn a_dismissal_hides_that_revision_only() {
+        let mut w = SyncWaiting::default();
+        w.note(A);
+        w.dismiss();
+        assert_eq!(w.badge(), None, "dismissed");
+        assert!(!w.note(A), "the same file stays dismissed");
+        assert_eq!(w.badge(), None);
+        assert!(w.note(B), "a newer revision is news again");
+        assert_eq!(w.revision(), Some(6), "and shows");
+        w.dismiss();
+        w.clear();
+        w.note(B);
+        assert_eq!(
+            w.revision(),
+            Some(6),
+            "after it was applied, a dismissal is forgotten"
+        );
+    }
+
+    #[test]
+    fn dismissing_with_nothing_waiting_does_nothing() {
+        let mut w = SyncWaiting::default();
+        w.dismiss();
+        w.note(A);
+        assert_eq!(w.revision(), Some(5));
     }
 }

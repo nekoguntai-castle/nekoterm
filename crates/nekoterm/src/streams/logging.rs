@@ -266,6 +266,14 @@ impl LogMeta {
         })
     }
 
+    /// Is this tab kept out of logging that would otherwise run? True when the user stopped it
+    /// (`stopped`, which a reconnect keeps) while the settings in force (global or the bookmark's
+    /// own) would log it. Nothing else on screen says so, so the tab strip, the status bar and the
+    /// toolbar show it until "Start logging".
+    pub fn excluded(&self, global: &LogSettings) -> bool {
+        self.stopped && effective(global, self.overrides.as_ref()).kind != LogKind::Off
+    }
+
     /// The spec for "Start logging" on a running tab: the settings, with the mode text when they say off.
     pub fn spec_forced(&self, global: &LogSettings) -> LogSpec {
         let mut eff = effective(global, self.overrides.as_ref());
@@ -285,6 +293,19 @@ impl LogMeta {
         directory(&effective(global, self.overrides.as_ref()))
     }
 }
+
+/// What the tab strip and the status bar show for a tab's logging: the live state (`REC`, a
+/// failure), else "log off" for a tab that was stopped and would otherwise log.
+pub fn tab_badge(status: &LogStatus, excluded: bool) -> Option<&'static str> {
+    status.badge().or_else(|| excluded.then_some(STOPPED_BADGE))
+}
+
+/// The mark for a tab that "Stop logging this tab" keeps out of logging.
+pub const STOPPED_BADGE: &str = "\u{25cb} LOG OFF";
+
+/// Tooltip and toolbar text for that state.
+pub const STOPPED_HINT: &str =
+    "Logging was stopped for this tab, so nothing is recorded. Click to start logging it again.";
 
 /// What a tab's log is doing, read from the live log handle (the one source of truth for the
 /// indicators): there is no copy of this to go stale.
@@ -527,6 +548,49 @@ mod tests {
         let off = LogSettings::default();
         assert!(m.spec(&off).is_none());
         assert_eq!(m.spec_forced(&off).eff.kind, LogKind::Text);
+    }
+
+    #[test]
+    fn a_stopped_tab_shows_it_while_logging_would_otherwise_run() {
+        let on = LogSettings {
+            mode: LogKind::Text,
+            ..Default::default()
+        };
+        let off = LogSettings::default();
+        let mut m = LogMeta::default();
+        assert!(!m.excluded(&on), "not stopped: nothing to say");
+        m.stopped = true;
+        assert!(m.excluded(&on), "global logging is on and this tab is out");
+        assert!(
+            !m.excluded(&off),
+            "logging is off anyway: a stopped tab is not news"
+        );
+        // The bookmark's own settings count, not only the global ones.
+        m.overrides = Some(LogOverrides {
+            mode: Some(LogKind::Text),
+            ..Default::default()
+        });
+        assert!(m.excluded(&off), "its own setting would log it");
+        // Start logging clears it.
+        m.stopped = false;
+        assert!(!m.excluded(&on));
+    }
+
+    #[test]
+    fn the_badge_is_the_live_state_else_log_off_for_a_stopped_tab() {
+        let rec = LogStatus::Logging(PathBuf::from("a.log"));
+        assert_eq!(tab_badge(&rec, false), Some("\u{25cf} REC"));
+        assert_eq!(tab_badge(&rec, true), Some("\u{25cf} REC"), "live wins");
+        assert_eq!(tab_badge(&LogStatus::Off, false), None);
+        assert_eq!(tab_badge(&LogStatus::Off, true), Some(STOPPED_BADGE));
+        assert!(
+            tab_badge(
+                &LogStatus::Failed(PathBuf::from("a.log"), "disk".into()),
+                true
+            )
+            .is_some_and(|b| b.contains("LOG STOPPED")),
+            "a failure keeps its own badge"
+        );
     }
 
     #[test]
