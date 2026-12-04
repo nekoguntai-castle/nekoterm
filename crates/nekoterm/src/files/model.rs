@@ -1454,62 +1454,16 @@ mod tests {
         l
     }
 
-    /// Temporary: CI measurement of pruning at several sizes (fails on purpose to print).
-    #[test]
-    fn zz_prune_scaling_measure() {
-        let mut out = String::from("\n");
-        for round in 0..2 {
-            for &n in &[1_000usize, 3_000, 10_000, 30_000, 100_000] {
-                let l = numbered_listing(n);
-                let (mut pr, mut rf, mut nm, mut rt) = (vec![], vec![], vec![], vec![]);
-                for _ in 0..7 {
-                    let mut s = Selection::default();
-                    s.select_all(&l);
-                    let sel = s.names.clone();
-                    let t = Instant::now();
-                    let k = linear_reference(&l, &sel);
-                    rf.push(t.elapsed());
-                    assert_eq!(k, n);
-                    let t = Instant::now();
-                    s.prune(&l);
-                    pr.push(t.elapsed());
-                    let t = Instant::now();
-                    let have = l.names();
-                    nm.push(t.elapsed());
-                    let t = Instant::now();
-                    s.names.retain(|x| have.contains(x.as_slice()));
-                    rt.push(t.elapsed());
-                }
-                for v in [&mut pr, &mut rf, &mut nm, &mut rt] {
-                    v.sort();
-                }
-                let per = |d: Duration| d.as_nanos() as f64 / n as f64;
-                let _ = writeln!(
-                    out,
-                    "MEASURE r{round} n={n:>6} prune min {:>9.3?} med {:>9.3?} ({:>6.1} ns/name) | reference min {:>9.3?} ({:>6.1} ns/name) | prune/ref {:>5.2} | warm names() {:>6.1} retain {:>6.1} ns/name",
-                    pr[0],
-                    pr[3],
-                    per(pr[0]),
-                    rf[0],
-                    per(rf[0]),
-                    pr[0].as_secs_f64() / rf[0].as_secs_f64(),
-                    per(nm[0]),
-                    per(rt[0])
-                );
-            }
-        }
-        panic!("{out}");
-    }
-
     #[test]
     fn pruning_100000_names_is_not_quadratic() {
-        // A select-all on the largest listing, pruned against that listing. The time is compared
-        // with `linear_reference` (the same hash pass, written out here) measured in the same
-        // conditions, not with a smaller listing: on a CI runner the cost per name grows about
-        // ten times between 10,000 and 100,000 names (the sets stop fitting in the caches and the
-        // runner is shared), so a size-to-size ratio cannot tell that from a search per name.
-        // A search of the listing per name is thousands of times the reference at this size;
-        // a linear prune is about the same as the reference.
+        // A select-all on the largest listing (`MAX_LISTED`), pruned against that listing. The
+        // time is compared with `linear_reference` (the same hash pass, written out here) timed
+        // in the same conditions, not with a smaller listing. Measured on the CI runner, the cost
+        // per name of both grows from about 70 ns at 3,000 names to 770-910 ns at 30,000 and
+        // 100,000 (the hash sets stop fitting in the caches; flat from 30,000 on, so not a search
+        // per name), which put a linear prune at 90-130 times the 10,000-name run; the old
+        // 40-times bound failed on it. Prune over the reference was 0.9-1.4 there and 0.8-1.1 on
+        // a laptop; a search of the listing per name was 1,470 times the reference (9.5 s).
         let n = MAX_LISTED;
         let l = numbered_listing(n);
         let mut prune_best = Duration::MAX;
