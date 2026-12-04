@@ -1295,7 +1295,7 @@ impl RemoteDesktopView {
         !self.plan.view_only
             && self.is_connected()
             && self.focus.is_focused(window)
-            && crate::ui::focus::terminal_accepts_input(cx)
+            && crate::ui::focus::terminal_accepts_input(window, cx)
     }
 
     fn pointer_coords(&self, pos: gpui::Point<Pixels>) -> Option<(u16, u16)> {
@@ -1315,7 +1315,7 @@ impl RemoteDesktopView {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.down() && !self.edit_open() {
-            if !crate::ui::focus::terminal_accepts_input(cx) {
+            if !crate::ui::focus::terminal_accepts_input(window, cx) {
                 return;
             }
             let ks = &ev.keystroke;
@@ -1394,7 +1394,7 @@ impl RemoteDesktopView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::ui::focus::terminal_accepts_click(cx) {
+        if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
         let was_focused = self.can_forward_input(window, cx);

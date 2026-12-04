@@ -2,8 +2,11 @@
 //!
 //! # The invariant
 //!
-//! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived*
-//!    from state ([`FocusState::owner`]); it is never stored as a flag of its own.
+//! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived* from
+//!    state ([`FocusState::owner`]), never stored as a flag of its own, and that state never
+//!    includes where gpui focus happens to be: which content layer the user last put the
+//!    keyboard in is the stored [`Home`] (set by a press or drop in a region, a keyboard move
+//!    into a panel, one function on the root); gpui focus is moved to follow it.
 //! 2. **One mover.** Exactly one function moves gpui focus *between layers and panes*:
 //!    `Root::apply_focus`, called only from `Root::sync_focus`. "The active pane" is always the
 //!    active pane of the active tab (`Workspace::active_pane`, ui/panes.rs): a tab may hold
@@ -98,6 +101,12 @@ pub struct FocusState {
 }
 
 impl FocusState {
+    /// Put the stored home in the three "the user has the keyboard in this panel" flags.
+    pub fn set_home(&mut self, home: Home) {
+        self.sidebar_active = home == Home::Sidebar;
+        self.ai_panel_active = home == Home::AiPanel;
+        self.widgets_panel_active = home == Home::WidgetsPanel;
+    }
     pub fn owner(&self) -> Layer {
         if self.menu_open {
             Layer::Menu
@@ -143,6 +152,13 @@ impl FocusState {
                 | Layer::PaneQuestion
                 | Layer::ToolbarEditor
         )
+    }
+
+    /// Does a press in the panes leave the keyboard where it is? Yes while a layer over the
+    /// content owns it, and also while the quick-connect bar does: a click in the panes closes
+    /// or ignores the bar, it must not take the earlier home away.
+    pub fn pointer_blocks_panes(&self) -> bool {
+        self.blocks_content() || self.quick_connect_open
     }
 }
 
@@ -231,6 +247,48 @@ pub fn needs_move(place: Place, settled: bool) -> bool {
     }
 }
 
+/// Where the keyboard was when an overlay (dialog, palette) opened: the stored home and, when
+/// gpui focus was on a handle of that very layer, the handle. A handle of another layer (the
+/// Files row a drag started from, while the drop had already put the keyboard in the panes) is
+/// not part of the place: restoring it would take the keyboard back to where the user had left.
+#[derive(Clone, Debug)]
+pub struct SavedPlace<H> {
+    pub home: Home,
+    pub handle: Option<H>,
+}
+
+/// Where a focused handle lives, for deciding what to save when a dialog opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleSite {
+    /// In a content layer (panes, sidebar, drawers).
+    Layer(Home),
+    /// Inside the overlay that is on top right now (a dialog, the palette, the toolbar editor, the
+    /// quick-connect bar, a pane question): a dialog opened over it must hand the keyboard back
+    /// into it, field included.
+    TopOverlay,
+    /// In no layer drawn now: a view that is gone, or a button its view does not draw this frame
+    /// (a dialog's Install while it shows its download progress). Kept: the restore checks it
+    /// again against what is drawn then, and a handle that is still nowhere is not used.
+    Nowhere,
+}
+
+/// The place to save: `home`, with `focused` kept unless it is in another content layer (`site_of`
+/// says where a handle is). What is kept is checked again when the place is restored.
+pub fn saved_place<H>(
+    home: Home,
+    focused: Option<H>,
+    site_of: impl Fn(&H) -> HandleSite,
+) -> SavedPlace<H> {
+    SavedPlace {
+        home,
+        handle: focused.filter(|h| match site_of(h) {
+            HandleSite::Layer(l) => l == home,
+            HandleSite::TopOverlay => true,
+            HandleSite::Nowhere => true,
+        }),
+    }
+}
+
 /// One-shot requests that the root turns into a focus move in `sync_focus` (never a direct
 /// `window.focus`).
 #[derive(Clone, Debug)]
@@ -245,22 +303,278 @@ pub enum Intent {
     WidgetsPanel,
     /// Focus a currently shown browser in the docked Files view.
     Dock(FocusHandle),
-    /// Give focus back to what had it before an overlay opened. Used only when that handle
-    /// still belongs to the owner.
-    Restore(FocusHandle),
+    /// Give the keyboard back to the place saved when an overlay opened: the layer that had it
+    /// (the stored home, not where gpui focus happened to be) and, when it belongs to that layer,
+    /// the handle in it. Used only when the layer is still there.
+    Restore(SavedPlace<FocusHandle>),
 }
 
-/// What the terminals consult before they accept a key. Set by the root.
+/// The content layer the user last put the keyboard in. Stored on the root, set by the user's own
+/// acts (a press or a drop in a region, a keyboard move into a panel) through one function, and
+/// never read back from gpui focus: gpui focus is *made to follow* it (`Root::sync_focus`). An
+/// act that focuses nothing (a divider drag, a wheel, a float move, a drop) used to leave the
+/// owner where gpui focus happened to be; now the press itself says where the keyboard is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Home {
+    /// The tab's content: terminal or its in-tab prompt.
+    #[default]
+    Panes,
+    /// The docked views, on the left side or the right one: bookmark list, Quick Commands drawer,
+    /// the Files views. One layer drawn in up to two places: each view is docked on one side at
+    /// most, so the handle that has gpui focus says which side the keyboard is on.
+    Sidebar,
+    AiPanel,
+    WidgetsPanel,
+}
+
+/// Where a pointer act happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Panes,
+    Sidebar,
+    AiPanel,
+    WidgetsPanel,
+}
+
+impl Region {
+    pub fn home(self) -> Home {
+        match self {
+            Region::Panes => Home::Panes,
+            Region::Sidebar => Home::Sidebar,
+            Region::AiPanel => Home::AiPanel,
+            Region::WidgetsPanel => Home::WidgetsPanel,
+        }
+    }
+}
+
+/// Where the keyboard lives after a press or a drop in `region`. A press in a side panel always
+/// moves it there (a click that focuses nothing included: a label, a divider, a scroll bar). A
+/// press in the panes is refused while an overlay (menu, palette, dialog, toolbar editor, a
+/// question in the window) is up, like a click on a terminal (`terminal_may_take_click`): the
+/// overlay keeps the keyboard and the first click only dismisses it.
+pub fn home_after_pointer(current: Home, region: Region, overlay_blocks_content: bool) -> Home {
+    match region {
+        Region::Panes if overlay_blocks_content => current,
+        r => r.home(),
+    }
+}
+
+/// The content layers: no overlay (menu, palette, dialog, toolbar editor, quick-connect bar, a
+/// question in the window) is above them, so a keyboard command may move the keyboard between
+/// them.
+pub fn is_content_layer(owner: Layer) -> bool {
+    matches!(
+        owner,
+        Layer::Terminal | Layer::SshPrompt | Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel
+    )
+}
+
+/// Where the keyboard lives after a shortcut that moves it into `to` (Search bookmarks puts it in
+/// the sidebar's search field). Such a command stores the home itself: gpui focus alone does not
+/// decide the owner, so a shortcut that only focused a field left the owner at the terminal; the
+/// next key then found focus off its owner, was dropped, and focus went back to the pane. Refused
+/// while an overlay owns the keyboard (it keeps it).
+pub fn home_after_shortcut(current: Home, to: Home, owner: Layer) -> Home {
+    if is_content_layer(owner) { to } else { current }
+}
+
+/// Does a release over a region move the keyboard home there? Only the release of a drag of
+/// Files rows or OS files does (what the regions accept); a tab, float or splitter drag that
+/// ends over a panel does not.
+pub fn drop_accepted(files_drag: bool, drag_active: bool) -> bool {
+    files_drag && drag_active
+}
+
+/// The home a side panel can keep: one that is not shown has nothing to hold the keyboard, so it
+/// falls back to the panes (instead of waking up with the keyboard when the panel comes back).
+pub fn home_when_shown(
+    home: Home,
+    docked_shown: bool,
+    ai_shown: bool,
+    widgets_shown: bool,
+) -> Home {
+    match home {
+        Home::Sidebar if !docked_shown => Home::Panes,
+        Home::AiPanel if !ai_shown => Home::Panes,
+        Home::WidgetsPanel if !widgets_shown => Home::Panes,
+        h => h,
+    }
+}
+
+/// What one window publishes for the views inside it: who owns its keyboard, whether a layer is
+/// open over its content, and the container Tab stays in. Written by that window's root only.
+#[derive(Clone, Debug)]
+pub struct Gate<C> {
+    /// `None` until the root has derived an owner (start-up): terminals accept input then.
+    pub owner: Option<Layer>,
+    /// A menu, the palette or a dialog is open over this window's content (tooltips hide).
+    pub dialog_open: bool,
+    /// A dialog (not a menu) is open in this window; a Files conflict question waits for it.
+    pub modals_open: bool,
+    /// The handle of the layer that traps Tab.
+    pub container: Option<C>,
+}
+
+impl<C> Default for Gate<C> {
+    fn default() -> Self {
+        Gate {
+            owner: None,
+            dialog_open: false,
+            modals_open: false,
+            container: None,
+        }
+    }
+}
+
+/// One [`Gate`] per window. Plain data over any key so the rule "a window's gate is its own"
+/// is tested without gpui. (They used to be app-wide globals written by whichever window counted
+/// as active, so a dialog in window A shut the terminals of window B.)
+#[derive(Debug)]
+pub struct Gates<K: std::hash::Hash + Eq, C> {
+    map: std::collections::HashMap<K, Gate<C>>,
+}
+
+impl<K: std::hash::Hash + Eq, C> Default for Gates<K, C> {
+    fn default() -> Self {
+        Gates {
+            map: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq, C> Gates<K, C> {
+    /// Change one window's gate (created on first use). No other window's gate is touched.
+    pub fn update(&mut self, window: K, f: impl FnOnce(&mut Gate<C>)) {
+        f(self.map.entry(window).or_default());
+    }
+
+    pub fn get(&self, window: &K) -> Option<&Gate<C>> {
+        self.map.get(window)
+    }
+
+    pub fn owner(&self, window: &K) -> Option<Layer> {
+        self.map.get(window).and_then(|g| g.owner)
+    }
+
+    /// The window is gone.
+    pub fn forget(&mut self, window: &K) {
+        self.map.remove(window);
+    }
+
+    /// Must a question of a view hosted by `host` wait? It waits while that window has a dialog
+    /// open, and also while the host is not known yet (not adopted or drawn) or its window is
+    /// gone: asking over a dialog, or reading a closed window as "no dialogs", is worse than
+    /// waiting for the next retry.
+    pub fn question_must_wait(&self, host: Option<&K>) -> bool {
+        host.is_none_or(|h| self.map.get(h).is_none_or(|g| g.modals_open))
+    }
+}
+
+/// The window whose gate decides about a question whose view says it is hosted in `host`: that
+/// window, or, for a view window (it has no gate), the terminal window it is drawn for
+/// (`terminal`, asked only then; None when there is none: the question waits).
+pub fn gate_host<K: Copy>(
+    host: Option<K>,
+    is_view_window: impl Fn(&K) -> bool,
+    terminal: impl FnOnce() -> Option<K>,
+) -> Option<K> {
+    match host {
+        Some(h) if is_view_window(&h) => terminal(),
+        other => other,
+    }
+}
+
+/// The gates of every window of the app.
 #[derive(Default)]
-pub struct KeyboardGate {
-    owner: Option<Layer>,
+pub struct WindowGates(Gates<gpui::WindowId, FocusHandle>);
+
+impl gpui::Global for WindowGates {}
+
+impl WindowGates {
+    /// Change the gate of `window` (the window that is being updated).
+    pub fn update(window: &Window, cx: &mut App, f: impl FnOnce(&mut Gate<FocusHandle>)) {
+        Self::update_id(window.window_handle().window_id(), cx, f);
+    }
+
+    pub fn update_id(id: gpui::WindowId, cx: &mut App, f: impl FnOnce(&mut Gate<FocusHandle>)) {
+        if !cx.has_global::<WindowGates>() {
+            cx.set_global(WindowGates::default());
+        }
+        cx.global_mut::<WindowGates>().0.update(id, f);
+    }
+
+    pub fn forget(id: gpui::WindowId, cx: &mut App) {
+        if cx.has_global::<WindowGates>() {
+            cx.global_mut::<WindowGates>().0.forget(&id);
+        }
+    }
+
+    /// See [`Gates::question_must_wait`]. Without any gate table (no root at all, as in the
+    /// Files unit tests) nothing is held back.
+    pub fn question_must_wait(host: Option<gpui::WindowId>, cx: &App) -> bool {
+        // A view in its own window draws itself there and records that window as its host (it has
+        // no gate): what holds it back is the terminal window it is drawn for.
+        let host = gate_host(
+            host,
+            |h| crate::view_window::is_view_window(*h, cx),
+            || crate::window_hub::active_root(cx).map(|(id, _, _)| id),
+        );
+        cx.try_global::<WindowGates>()
+            .is_some_and(|g| g.0.question_must_wait(host.as_ref()))
+    }
+
+    /// Read the gate of the window `id`.
+    pub fn read_id<R>(
+        id: gpui::WindowId,
+        cx: &App,
+        f: impl FnOnce(Option<&Gate<FocusHandle>>) -> R,
+    ) -> R {
+        f(cx.try_global::<WindowGates>().and_then(|g| g.0.get(&id)))
+    }
+
+    /// Read the gate of `window`.
+    pub fn read<R>(
+        window: &Window,
+        cx: &App,
+        f: impl FnOnce(Option<&Gate<FocusHandle>>) -> R,
+    ) -> R {
+        Self::read_id(window.window_handle().window_id(), cx, f)
+    }
 }
 
-impl gpui::Global for KeyboardGate {}
+/// What the terminals consult before they accept a key: their own window's keyboard owner.
+pub struct KeyboardGate;
 
 impl KeyboardGate {
-    pub fn set(cx: &mut App, owner: Layer) {
-        cx.set_global(KeyboardGate { owner: Some(owner) });
+    pub fn set(window: &Window, cx: &mut App, owner: Layer) {
+        WindowGates::update(window, cx, |g| g.owner = Some(owner));
+    }
+}
+
+/// The keyboard owner a window's own views consult. A view window (a view in its own OS window) is
+/// never synced, so it has no gate: it follows the terminal window it is drawn for.
+fn gate_owner(window: &Window, cx: &App) -> Option<Layer> {
+    let own = WindowGates::read(window, cx, |g| g.and_then(|g| g.owner));
+    if own.is_some() || !crate::view_window::is_view_window(window.window_handle().window_id(), cx)
+    {
+        return own;
+    }
+    let root = crate::window_hub::active_root(cx)
+        .and_then(|(id, _, _)| WindowGates::read_id(id, cx, |g| g.and_then(|g| g.owner)));
+    view_window_owner(root)
+}
+
+/// The owner a view window has, given the owner of the terminal window it is drawn for: an overlay
+/// there (a dialog, a menu, the palette, the toolbar editor) holds the view's keys back too, with
+/// no wait for the view window to be drawn again; anything else leaves the view the keyboard
+/// (it is the content layer the user is in). No terminal window yet: nothing is held back.
+pub fn view_window_owner(root: Option<Layer>) -> Option<Layer> {
+    match root {
+        Some(o @ (Layer::Modal(_) | Layer::Menu | Layer::Palette | Layer::ToolbarEditor)) => {
+            Some(o)
+        }
+        Some(_) => Some(Layer::Sidebar),
+        None => None,
     }
 }
 
@@ -271,24 +585,22 @@ pub fn terminal_may_have_keys(owner: Option<Layer>) -> bool {
 
 /// May a terminal handle keys right now? True only when the derived owner is the terminal
 /// (or nothing has been derived yet, at start-up).
-pub fn terminal_accepts_input(cx: &App) -> bool {
-    terminal_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn terminal_accepts_input(window: &Window, cx: &App) -> bool {
+    terminal_may_have_keys(gate_owner(window, cx))
 }
 
 /// May a Files-mode `SshView` (which can live either in a tab pane under `Layer::Terminal` or
 /// docked in the left panel under `Layer::Sidebar`) handle reconnect/cancel keys right now?
 /// False whenever a modal, menu, palette, quick-connect bar, or in-tab prompt owns the keyboard.
-pub fn files_view_accepts_input(cx: &App) -> bool {
-    cx.try_global::<KeyboardGate>()
-        .and_then(|g| g.owner)
-        .is_none_or(|o| matches!(o, Layer::Terminal | Layer::Sidebar))
+pub fn files_view_accepts_input(window: &Window, cx: &App) -> bool {
+    gate_owner(window, cx).is_none_or(|o| matches!(o, Layer::Terminal | Layer::Sidebar))
 }
 
 /// Does an in-tab prompt hold the keyboard right now? False while the user has put it elsewhere
 /// (the sidebar, the quick-connect bar): the prompt then says so, because a missing caret is the
 /// only other sign (rule 5).
-pub fn prompt_has_keyboard(cx: &App) -> bool {
-    prompt_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn prompt_has_keyboard(window: &Window, cx: &App) -> bool {
+    prompt_may_have_keys(gate_owner(window, cx))
 }
 
 /// The pure rule behind [`prompt_has_keyboard`].
@@ -314,21 +626,15 @@ pub fn terminal_may_take_click(owner: Option<Layer>) -> bool {
 }
 
 /// May a mouse press on a terminal focus it right now?
-pub fn terminal_accepts_click(cx: &App) -> bool {
-    terminal_may_take_click(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+pub fn terminal_accepts_click(window: &Window, cx: &App) -> bool {
+    terminal_may_take_click(gate_owner(window, cx))
 }
-
-/// The focus handle of the layer that currently traps Tab (set by the root every frame).
-#[derive(Default)]
-pub struct ActiveContainer(pub Option<FocusHandle>);
-
-impl gpui::Global for ActiveContainer {}
 
 /// Move focus to the next / previous tab stop, staying inside the active container
 /// (so Tab inside a dialog never reaches the terminal behind it). This is a within-layer
 /// move made in response to the user's Tab key.
 pub fn move_focus(window: &mut Window, cx: &mut App, forward: bool) {
-    let container = cx.try_global::<ActiveContainer>().and_then(|c| c.0.clone());
+    let container = WindowGates::read(window, cx, |g| g.and_then(|g| g.container.clone()));
     let step = |window: &mut Window| {
         if forward {
             window.focus_next()
@@ -347,6 +653,57 @@ pub fn move_focus(window: &mut Window, cx: &mut App, forward: bool) {
             step(window);
         }
         window.focus(&c);
+    }
+}
+
+/// What each open dialog saved when it opened: who had the keyboard (`prev`) and which dialog
+/// was on top then (`over`). Closing a dialog hands the keyboard back by *id*, whatever order
+/// the dialogs close in: closing the top one restores what it saved; closing one below the top
+/// passes what it saved on to the dialog that was opened over it, so that dialog's later close
+/// does not restore into a handle that is gone (which sent the keyboard to the terminal).
+#[derive(Debug)]
+pub struct SavedFocus<H> {
+    entries: Vec<SavedEntry<H>>,
+}
+
+#[derive(Debug)]
+struct SavedEntry<H> {
+    id: u64,
+    over: Option<u64>,
+    prev: Option<H>,
+}
+
+impl<H> Default for SavedFocus<H> {
+    fn default() -> Self {
+        SavedFocus {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<H: Clone> SavedFocus<H> {
+    /// Dialog `id` opened (now on top); `prev` had the keyboard before.
+    pub fn push(&mut self, id: u64, prev: Option<H>) {
+        let over = self.entries.last().map(|e| e.id);
+        self.entries.push(SavedEntry { id, over, prev });
+    }
+
+    /// Dialog `id` closed. Returns what to hand the keyboard back to: `Some` only when `id` was
+    /// the top dialog and had saved something. An id that is not open changes nothing.
+    pub fn close(&mut self, id: u64) -> Option<H> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        let was_top = pos + 1 == self.entries.len();
+        let gone = self.entries.remove(pos);
+        if was_top {
+            return gone.prev;
+        }
+        // The dialog opened directly over the closed one now sits over what the closed one sat
+        // over, and saved (as its own `prev`) a place inside the closed one: use the closed one's.
+        if let Some(above) = self.entries.iter_mut().find(|e| e.over == Some(id)) {
+            above.over = gone.over;
+            above.prev = gone.prev;
+        }
+        None
     }
 }
 
@@ -802,5 +1159,479 @@ mod tests {
         assert_eq!(s.owner(), Layer::WidgetsPanel);
         assert!(!terminal_may_have_keys(Some(s.owner())));
         assert!(terminal_may_take_click(Some(s.owner())));
+    }
+
+    // ---------------------------------------------------------------- one gate per window
+
+    type TestGates = Gates<&'static str, u32>;
+
+    fn publish(g: &mut TestGates, window: &'static str, owner: Layer, modals_open: bool) {
+        g.update(window, |gate| {
+            gate.owner = Some(owner);
+            gate.dialog_open = modals_open;
+            gate.modals_open = modals_open;
+        });
+    }
+
+    #[test]
+    fn a_dialog_in_one_window_does_not_close_the_terminals_of_another() {
+        let mut g = TestGates::default();
+        publish(&mut g, "a", Layer::Modal(1), true);
+        publish(&mut g, "b", Layer::Terminal, false);
+        // Window A's terminals are shut, B's are not: a drop or a key in B still reaches its pane.
+        assert!(!terminal_may_have_keys(g.owner(&"a")));
+        assert!(!terminal_may_take_click(g.owner(&"a")));
+        assert!(terminal_may_have_keys(g.owner(&"b")));
+        assert!(terminal_may_take_click(g.owner(&"b")));
+        assert!(
+            !g.get(&"b").unwrap().modals_open,
+            "a Files question in B need not wait for A"
+        );
+        assert!(!g.get(&"b").unwrap().dialog_open, "B's tooltips stay");
+        assert!(g.get(&"a").unwrap().modals_open);
+    }
+
+    #[test]
+    fn both_windows_counting_as_active_cannot_overwrite_each_other() {
+        // The old globals were last-writer-wins: A publishing after B (a focus switch where both
+        // count as active) put A's owner in front of B's terminals. Each window owns its entry.
+        let mut g = TestGates::default();
+        publish(&mut g, "b", Layer::Sidebar, false);
+        publish(&mut g, "a", Layer::Terminal, false);
+        publish(&mut g, "b", Layer::Modal(7), true);
+        publish(&mut g, "a", Layer::Terminal, false);
+        assert_eq!(g.owner(&"a"), Some(Layer::Terminal));
+        assert_eq!(g.owner(&"b"), Some(Layer::Modal(7)));
+    }
+
+    #[test]
+    fn a_window_that_has_published_nothing_accepts_input_and_a_closed_one_is_forgotten() {
+        let mut g = TestGates::default();
+        assert!(terminal_may_have_keys(g.owner(&"new")), "start-up");
+        publish(&mut g, "a", Layer::Palette, false);
+        assert!(!terminal_may_have_keys(g.owner(&"a")));
+        g.forget(&"a");
+        assert!(g.get(&"a").is_none());
+        assert!(terminal_may_have_keys(g.owner(&"a")));
+    }
+
+    #[test]
+    fn the_tab_container_is_per_window() {
+        let mut g = TestGates::default();
+        g.update("a", |gate| gate.container = Some(1));
+        g.update("b", |gate| gate.container = None);
+        assert_eq!(g.get(&"a").unwrap().container, Some(1));
+        assert_eq!(g.get(&"b").unwrap().container, None);
+    }
+
+    // ------------------------------------------------- dialogs hand the keyboard back by id
+
+    #[test]
+    fn the_top_dialog_gives_the_keyboard_back_to_what_it_saved() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("sidebar"));
+        assert_eq!(s.close(1), Some("sidebar"));
+        s.push(2, None);
+        assert_eq!(s.close(2), None, "nothing was saved: the terminal gets it");
+    }
+
+    #[test]
+    fn closing_the_lower_dialog_first_still_restores_the_original_keyboard_place() {
+        // Dialog 1 opened from the sidebar; dialog 2 opened over it (saved a field of dialog 1).
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("sidebar"));
+        s.push(2, Some("field-in-dialog-1"));
+        // The lower one goes first: nothing to restore yet, the top one keeps the keyboard.
+        assert_eq!(s.close(1), None);
+        // When the top one closes, the keyboard goes where dialog 1 found it, not to a field of a
+        // dialog that no longer exists (which the root refused, leaving it with the terminal).
+        assert_eq!(s.close(2), Some("sidebar"));
+    }
+
+    #[test]
+    fn a_dialog_closed_in_the_middle_of_three_passes_its_place_up_the_chain() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("terminal"));
+        s.push(2, Some("in-1"));
+        s.push(3, Some("in-2"));
+        assert_eq!(s.close(2), None);
+        // 3 now sits over 1 and restores what 2 had saved (a place inside 1).
+        assert_eq!(s.close(3), Some("in-1"));
+        assert_eq!(s.close(1), Some("terminal"));
+    }
+
+    #[test]
+    fn every_closing_order_of_three_dialogs_ends_at_the_original_place() {
+        let orders = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+        for order in orders {
+            let mut s = SavedFocus::<&str>::default();
+            s.push(1, Some("origin"));
+            s.push(2, Some("in-1"));
+            s.push(3, Some("in-2"));
+            let mut last = None;
+            for id in order {
+                last = s.close(id).or(last);
+            }
+            // Whichever closed last was the top of what remained; the final restore is the
+            // origin whenever the bottom dialog is the last to go or its place was handed up.
+            assert!(last.is_some(), "{order:?}");
+            if order[2] == 1 {
+                assert_eq!(last, Some("origin"), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_dialog_that_is_not_open_changes_nothing() {
+        let mut s = SavedFocus::<&str>::default();
+        s.push(1, Some("origin"));
+        assert_eq!(s.close(9), None);
+        assert_eq!(s.close(1), Some("origin"));
+        assert_eq!(s.close(1), None, "closing twice does not restore twice");
+    }
+
+    // ------------------------------------------- the keyboard home is set by the user's acts
+
+    fn owner_with_home(home: Home) -> Layer {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ai_panel_visible: true,
+            widgets_panel_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(home);
+        s.owner()
+    }
+
+    #[test]
+    fn each_home_is_the_owner_when_its_panel_is_shown() {
+        assert_eq!(owner_with_home(Home::Panes), Layer::Terminal);
+        assert_eq!(owner_with_home(Home::Sidebar), Layer::Sidebar);
+        assert_eq!(owner_with_home(Home::AiPanel), Layer::AiPanel);
+        assert_eq!(owner_with_home(Home::WidgetsPanel), Layer::WidgetsPanel);
+    }
+
+    #[test]
+    fn a_press_that_focuses_nothing_still_moves_the_keyboard_to_its_region() {
+        // The keyboard was in the sidebar; the user presses a pane divider (or the scroll bar, or
+        // starts a float move). Nothing takes gpui focus, so the old owner (read back from gpui
+        // focus) stayed the sidebar and the next keys went there. The press itself decides now.
+        let home = home_after_pointer(Home::Sidebar, Region::Panes, false);
+        assert_eq!(home, Home::Panes);
+        assert_eq!(owner_with_home(home), Layer::Terminal);
+        // The same for a press on a label in the AI drawer: it holds the keyboard from then on.
+        let home = home_after_pointer(Home::Panes, Region::AiPanel, false);
+        assert_eq!(owner_with_home(home), Layer::AiPanel);
+        let home = home_after_pointer(home, Region::WidgetsPanel, false);
+        assert_eq!(owner_with_home(home), Layer::WidgetsPanel);
+        let home = home_after_pointer(home, Region::Sidebar, false);
+        assert_eq!(owner_with_home(home), Layer::Sidebar);
+    }
+
+    #[test]
+    fn the_search_bookmarks_shortcut_puts_the_keyboard_in_the_sidebar() {
+        // Ctrl+Shift+L from the terminal: the typed name, Down and Return go to the search (the
+        // e2e `pick` helper). It used to leave the home in the panes, so the owner stayed the
+        // terminal and the keys went back to the shell.
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(home_after_shortcut(Home::Panes, Home::Sidebar, s.owner()));
+        assert_eq!(s.owner(), Layer::Sidebar, "from the terminal");
+        // The same while a prompt waits in the tab (e2e-focus 10): the prompt does not have the
+        // keyboard until Esc in the search brings it back.
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ssh_prompt_in_active_tab: true,
+            ..FocusState::default()
+        };
+        s.set_home(home_after_shortcut(Home::Panes, Home::Sidebar, s.owner()));
+        assert_eq!(s.owner(), Layer::Sidebar, "from a prompt");
+        // From another panel too.
+        assert_eq!(
+            home_after_shortcut(Home::AiPanel, Home::Sidebar, Layer::AiPanel),
+            Home::Sidebar
+        );
+    }
+
+    #[test]
+    fn a_shortcut_under_an_overlay_leaves_the_keyboard_where_it_is() {
+        for owner in [
+            Layer::Menu,
+            Layer::Palette,
+            Layer::Modal(1),
+            Layer::ToolbarEditor,
+            Layer::QuickConnect,
+            Layer::PaneQuestion,
+        ] {
+            assert_eq!(
+                home_after_shortcut(Home::Panes, Home::Sidebar, owner),
+                Home::Panes,
+                "{owner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_in_the_panes_under_an_overlay_leaves_the_keyboard_where_it_is() {
+        for home in [
+            Home::Panes,
+            Home::Sidebar,
+            Home::AiPanel,
+            Home::WidgetsPanel,
+        ] {
+            assert_eq!(home_after_pointer(home, Region::Panes, true), home);
+        }
+        // A press in a side panel is not refused by an overlay: it only reaches the panel when no
+        // dialog covers it, and a menu closes on that same press.
+        assert_eq!(
+            home_after_pointer(Home::Panes, Region::Sidebar, true),
+            Home::Sidebar
+        );
+    }
+
+    #[test]
+    fn exhaustively_the_owner_after_a_press_is_the_pressed_region_unless_an_overlay_is_up() {
+        let regions = [
+            Region::Panes,
+            Region::Sidebar,
+            Region::AiPanel,
+            Region::WidgetsPanel,
+        ];
+        let homes = [
+            Home::Panes,
+            Home::Sidebar,
+            Home::AiPanel,
+            Home::WidgetsPanel,
+        ];
+        for from in homes {
+            for r in regions {
+                let mut s = FocusState {
+                    sidebar_visible: true,
+                    ai_panel_visible: true,
+                    widgets_panel_visible: true,
+                    ..FocusState::default()
+                };
+                s.set_home(home_after_pointer(from, r, false));
+                let expect = match r {
+                    Region::Panes => Layer::Terminal,
+                    Region::Sidebar => Layer::Sidebar,
+                    Region::AiPanel => Layer::AiPanel,
+                    Region::WidgetsPanel => Layer::WidgetsPanel,
+                };
+                assert_eq!(s.owner(), expect, "{from:?} then a press in {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_that_is_not_shown_cannot_keep_the_keyboard() {
+        assert_eq!(
+            home_when_shown(Home::Sidebar, false, true, true),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::AiPanel, true, false, true),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::WidgetsPanel, true, true, false),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::Sidebar, true, false, false),
+            Home::Sidebar
+        );
+        assert_eq!(
+            home_when_shown(Home::Panes, false, false, false),
+            Home::Panes
+        );
+    }
+
+    #[test]
+    fn an_overlay_still_outranks_the_home_and_the_home_survives_it() {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            ..FocusState::default()
+        };
+        s.set_home(Home::Sidebar);
+        s.modals = vec![1];
+        assert_eq!(s.owner(), Layer::Modal(1));
+        s.modals.clear();
+        assert_eq!(
+            s.owner(),
+            Layer::Sidebar,
+            "closing the dialog gives it back"
+        );
+    }
+
+    #[test]
+    fn a_view_window_is_held_back_by_an_overlay_in_its_terminal_window() {
+        // The Files keys of a view in its own window: a dialog (or menu, palette, toolbar editor)
+        // in the terminal window holds them back at once; any content owner leaves them alone.
+        for o in [
+            Layer::Modal(3),
+            Layer::Menu,
+            Layer::Palette,
+            Layer::ToolbarEditor,
+        ] {
+            assert_eq!(view_window_owner(Some(o)), Some(o));
+            assert!(!matches!(
+                view_window_owner(Some(o)),
+                Some(Layer::Terminal | Layer::Sidebar)
+            ));
+        }
+        for o in [
+            Layer::Terminal,
+            Layer::Sidebar,
+            Layer::QuickConnect,
+            Layer::SshPrompt,
+            Layer::PaneQuestion,
+            Layer::AiPanel,
+        ] {
+            assert_eq!(view_window_owner(Some(o)), Some(Layer::Sidebar), "{o:?}");
+        }
+        assert_eq!(view_window_owner(None), None);
+    }
+
+    #[test]
+    fn a_question_in_a_view_window_waits_for_its_terminal_windows_dialogs_only() {
+        let mut g = TestGates::default();
+        publish(&mut g, "t", Layer::Terminal, false);
+        publish(&mut g, "u", Layer::Modal(1), true);
+        let view = |h: &&str| h.starts_with('v');
+        let waits = |host: Option<&'static str>, term: Option<&'static str>| {
+            g.question_must_wait(gate_host(host, view, || term).as_ref())
+        };
+        // Hosted in a view window whose terminal window has no dialog: asks (the view window has
+        // no gate of its own, which used to read as "gone").
+        assert!(!waits(Some("v1"), Some("t")));
+        assert!(
+            waits(Some("v1"), Some("u")),
+            "its terminal window has a dialog"
+        );
+        assert!(waits(Some("v1"), None), "no terminal window: hold back");
+        // Other hosts are decided as before.
+        assert!(!waits(Some("t"), None));
+        assert!(waits(None, Some("t")));
+    }
+
+    #[test]
+    fn a_question_waits_while_its_host_window_is_unknown_gone_or_has_a_dialog() {
+        let mut g = TestGates::default();
+        publish(&mut g, "a", Layer::Modal(1), true);
+        publish(&mut g, "b", Layer::Terminal, false);
+        assert!(
+            g.question_must_wait(None),
+            "not adopted or drawn yet: hold back"
+        );
+        assert!(
+            g.question_must_wait(Some(&"gone")),
+            "closed window: hold back"
+        );
+        assert!(g.question_must_wait(Some(&"a")), "own dialog: hold back");
+        assert!(
+            !g.question_must_wait(Some(&"b")),
+            "another window's dialog does not"
+        );
+    }
+
+    #[test]
+    fn a_saved_place_keeps_the_handle_only_inside_its_home_layer() {
+        // Rows dragged onto a terminal: home Panes, but the focused handle is a Files row of the
+        // sidebar. Closing the dialog must go back to the panes, not to the sidebar.
+        let p = saved_place(Home::Panes, Some("row"), |_| {
+            HandleSite::Layer(Home::Sidebar)
+        });
+        assert_eq!(p.home, Home::Panes);
+        assert_eq!(p.handle, None);
+        let p = saved_place(Home::Sidebar, Some("row"), |_| {
+            HandleSite::Layer(Home::Sidebar)
+        });
+        assert_eq!((p.home, p.handle), (Home::Sidebar, Some("row")));
+    }
+
+    #[test]
+    fn a_saved_place_keeps_a_handle_that_no_layer_draws_now() {
+        // e2e-update F: Install starts a download, the dialog draws Cancel in its place, and the
+        // quit question opens in the same update that ends the download. The focused Install
+        // button is in no drawn layer at that moment; dropping it sent the keyboard to the
+        // dialog's frame on Escape, and the next Return did nothing. It is kept: the restore
+        // checks it again against the layer as drawn then (`Root::apply_intent`).
+        let p = saved_place(Home::Panes, Some("install"), |_| HandleSite::Nowhere);
+        assert_eq!(p.handle, Some("install"));
+        // A handle of another content layer is still not kept.
+        let p = saved_place(Home::Panes, Some("row"), |_| {
+            HandleSite::Layer(Home::AiPanel)
+        });
+        assert_eq!(p.handle, None);
+    }
+
+    #[test]
+    fn a_press_in_the_panes_leaves_the_home_while_the_quick_connect_bar_owns_the_keyboard() {
+        let mut s = FocusState {
+            sidebar_visible: true,
+            quick_connect_open: true,
+            ..FocusState::default()
+        };
+        s.set_home(Home::Sidebar);
+        assert!(s.pointer_blocks_panes());
+        assert_eq!(
+            home_after_pointer(Home::Sidebar, Region::Panes, s.pointer_blocks_panes()),
+            Home::Sidebar
+        );
+        s.quick_connect_open = false;
+        assert!(!s.pointer_blocks_panes());
+    }
+
+    #[test]
+    fn only_a_files_drag_released_over_a_region_moves_the_home() {
+        assert!(drop_accepted(true, true));
+        assert!(!drop_accepted(false, true), "a tab or float drag");
+        assert!(!drop_accepted(true, false), "no drag in flight");
+    }
+
+    #[test]
+    fn a_hidden_sidebar_cannot_own_the_keyboard_through_a_stale_home() {
+        let shown = home_when_shown(Home::Sidebar, false, true, true);
+        let mut s = FocusState {
+            sidebar_visible: false,
+            ..FocusState::default()
+        };
+        s.set_home(shown);
+        assert_eq!(s.owner(), Layer::Terminal);
+    }
+
+    #[test]
+    fn a_dialog_over_a_dialog_saves_the_field_focused_in_the_one_below() {
+        // Dialog A has a field focused (a handle of no content layer). B opens over A: B saves
+        // that field, so closing B lands in the field and not on A's default target.
+        let p = saved_place(Home::Panes, Some("a-field"), |_| HandleSite::TopOverlay);
+        assert_eq!(p.handle, Some("a-field"));
+        // And the hand-up when A closes first keeps what A saved, not B's.
+        let mut s = SavedFocus::<SavedPlace<&str>>::default();
+        s.push(
+            1,
+            Some(saved_place(Home::Panes, Some("term"), |_| {
+                HandleSite::Layer(Home::Panes)
+            })),
+        );
+        s.push(
+            2,
+            Some(saved_place(Home::Panes, Some("a-field"), |_| {
+                HandleSite::TopOverlay
+            })),
+        );
+        assert_eq!(s.close(1).map(|p| p.handle), None);
+        let back = s.close(2).unwrap();
+        assert_eq!(back.handle, Some("term"));
     }
 }

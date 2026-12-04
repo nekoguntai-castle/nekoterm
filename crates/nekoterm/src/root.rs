@@ -37,8 +37,8 @@ use crate::theme::Theme;
 use crate::ui::broadcast::{self, Broadcast};
 use crate::ui::floating::{FloatRect, ResizeEdge, SnapZone};
 use crate::ui::focus::{
-    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus,
-    needs_move, pane_mark,
+    FocusState, Home, Intent, KeyboardGate, Layer, PaneMark, Place, Region, border_has_focus,
+    home_after_pointer, home_when_shown, needs_move, pane_mark,
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
@@ -491,8 +491,6 @@ struct ModalEntry {
     role: ModalRole,
     view: AnyView,
     focus: FocusHandle,
-    /// What had the keyboard before this dialog opened (restored when it closes, if still valid).
-    prev: Option<FocusHandle>,
     /// Called when the vault was locked (dialogs that show secrets drop them).
     on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
     /// Called when the vault was unlocked (dialogs that list secrets reload).
@@ -1106,6 +1104,14 @@ pub struct Root {
     /// A post-frame focus check is scheduled.
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
+    /// Which content layer the user last put the keyboard in (ui/focus.rs `Home`). Set by presses,
+    /// drops and keyboard moves through `set_key_home`; gpui focus follows it, never decides it.
+    key_home: Home,
+    /// A drag of Files rows or of OS files is in flight over this window (set while it moves,
+    /// cleared by the next press or by the drop). Only such a drop moves the keyboard home.
+    files_drag: bool,
+    /// What each open dialog saved when it opened; closing one hands the keyboard back by id.
+    modal_focus: crate::ui::focus::SavedFocus<crate::ui::focus::SavedPlace<FocusHandle>>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
     known_bookmarks: std::collections::HashSet<String>,
@@ -1570,9 +1576,8 @@ impl Root {
                     .expect("AppRuntime initializes UpdateController"),
             )
         };
+        KeyboardGate::set(window, cx, Layer::Terminal);
         if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
-            cx.set_global(ActiveContainer::default());
-            KeyboardGate::set(cx, Layer::Terminal);
             let vp = window.viewport_size();
             cx.set_global(ContentArea(gpui::size(
                 vp.width - px(DEFAULT_SIDEBAR_WIDTH),
@@ -1593,6 +1598,9 @@ impl Root {
         let toasts = cx.new(|_| ToastHost::new(palette));
         cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         let window_id = window.window_handle().window_id();
+        // The window's gate goes with it (ui/focus.rs `WindowGates`).
+        cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
+            .detach();
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -1682,6 +1690,9 @@ impl Root {
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
+            key_home: Home::Panes,
+            files_drag: false,
+            modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
             known_bookmarks: std::collections::HashSet::new(),
@@ -2498,6 +2509,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
+        // The pane now belongs to this window (new, or moved here from another): its Files view
+        // waits for this window's dialogs, not the old window's.
+        if let Pane::Ssh(v) = pane {
+            // This root's own window, not `window`: a pane subscribed from a view window's
+            // listener would otherwise name the view window as its host.
+            let id = self.window_id;
+            v.update(cx, |v, cx| v.set_host_window(id, cx));
+        }
         match pane {
             Pane::Local(view) => {
                 cx.subscribe_in(view, window, move |this, _v, ev, window, cx| match ev {
@@ -3308,18 +3327,45 @@ impl Root {
         crate::window_hub::is_active_window_for_globals(window, cx)
     }
 
+    /// Publish this window's own gate: the keyboard owner the terminals of this window consult,
+    /// the container Tab stays in, and whether a layer / dialog is open (tooltips, Files
+    /// questions). Per window, so a dialog here never closes another window's terminals. Called
+    /// from the event paths (`sync_focus_with`, each key), never from render.
+    fn publish_gate(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let owner = self.focus_state(window, cx).owner();
+        let container = self.active_container_for(owner, cx);
+        let layers = self.layers_open(cx);
+        let modals_open = !self.modals.is_empty();
+        let before = crate::ui::focus::WindowGates::read(window, cx, |g| g.map(|g| g.modals_open));
+        crate::ui::focus::WindowGates::update(window, cx, |g| {
+            g.owner = Some(owner);
+            g.container = container;
+            g.dialog_open = layers > 0;
+            g.modals_open = modals_open;
+        });
+        // The view windows cover their content while a question is open here: they draw again.
+        if before != Some(modals_open) {
+            crate::view_window::redraw_all(cx);
+        }
+    }
+
+    /// How many layers are open over the content: dialogs, the palette, menus, the toolbar editor.
+    fn layers_open(&self, cx: &gpui::App) -> usize {
+        self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.active_menu.is_some())
+            + usize::from(self.sidebar.read(cx).menu_open())
+            + usize::from(self.toolbar_editor.is_some())
+    }
+
     /// Re-apply this window's single-instance globals when this window becomes active so
-    /// background windows cannot leave stale `DialogOpen`/`WindowStatus`/`KeyboardGate` values.
+    /// background windows cannot leave stale `WindowStatus`/palette values. (The keyboard gate is
+    /// not one of them: every window has its own, `publish_gate`.)
     fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish_gate(window, cx);
         if !self.owns_window_globals(window, cx) {
             return;
         }
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open());
-        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
-        cx.set_global(crate::files::ModalsOpen(!self.modals.is_empty()));
         cx.set_global(self.palette);
         cx.set_global(app::ToastHostGlobal(self.toasts.downgrade()));
         self.publish_tab_theme(window, cx);
@@ -5100,7 +5146,7 @@ impl Root {
             && self.widgets_panel_visible
             && f32::from(window.viewport_size().height) < 600.0
         {
-            if self.widgets_panel_has_focus(window, cx) && !self.ai_panel_has_focus(window, cx) {
+            if self.key_home == Home::WidgetsPanel {
                 self.ai_panel_visible = false;
             } else {
                 self.widgets_panel_visible = false;
@@ -5515,6 +5561,12 @@ impl Root {
             .as_ref()
             .is_some_and(|d| d.upgrade().is_some())
         {
+            return;
+        }
+        // From a view in its own window: the dialog, its subscription and `update_dialog` are
+        // this window's, so all of it is made there.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.open_update_details(window, cx));
             return;
         }
         let ctl = self.update.clone();
@@ -6389,8 +6441,156 @@ impl Root {
             .any(|h| h.contains_focused(window, cx))
     }
 
+    /// Is any docked view that can hold the keyboard drawn (bookmark list, Quick Commands drawer,
+    /// a Files browser), on the left side or the right one? Each query looks at the side the view
+    /// is docked on, so a view docked on the right counts as shown.
+    fn left_target_shown(&self) -> bool {
+        let (local, remote) = self.dock_shown_sides();
+        self.sidebar_visible
+            && (self.bookmarks_shown() || self.quick_drawer_shown() || local || remote)
+    }
+
+    /// The stored keyboard home, as far as its panel is drawn (a hidden panel cannot hold it).
+    fn shown_key_home(&self) -> Home {
+        home_when_shown(
+            self.key_home,
+            self.left_target_shown(),
+            self.ai_panel_visible,
+            self.widgets_panel_visible,
+        )
+    }
+
+    /// The one function that records where the user put the keyboard. Called by every press and
+    /// drop in a region, and by the keyboard moves that carry it between layers
+    /// (`apply_intent`). Gpui focus is moved to follow it by `sync_focus`, which the caller
+    /// runs (or defers, from inside an event handler that has not finished yet).
+    fn set_key_home(&mut self, home: Home) -> bool {
+        let changed = self.key_home != home;
+        self.key_home = home;
+        changed
+    }
+
+    /// The user pressed, or dropped something, in `region`. The keyboard follows the pointer, also
+    /// when nothing in the region takes gpui focus (a divider, a label, a scroll bar, a float
+    /// header). The focus move is deferred to the end of the event, after the pressed view has
+    /// taken the focus it wants itself (a Files row, a search field).
+    fn pointer_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
+        let blocks = self.focus_state(window, cx).pointer_blocks_panes();
+        let next = home_after_pointer(self.key_home, region, blocks);
+        if self.set_key_home(next) {
+            cx.notify();
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.sync_focus(window, cx))
+            });
+        }
+    }
+
+    /// A drag was released in `region`. Only a drag of Files rows or OS files moves the keyboard
+    /// there (it is what the regions accept); a tab or float drag released over a panel leaves
+    /// the home alone.
+    fn drop_in(&mut self, region: Region, window: &mut Window, cx: &mut Context<Self>) {
+        let files = std::mem::take(&mut self.files_drag);
+        if crate::ui::focus::drop_accepted(files, cx.has_active_drag()) {
+            self.pointer_in(region, window, cx);
+        }
+    }
+
+    /// The home a saved place goes back to: its layer, or the panes when that layer is gone.
+    fn restore_home(&self, place: &crate::ui::focus::SavedPlace<FocusHandle>) -> Home {
+        home_when_shown(
+            place.home,
+            self.left_target_shown(),
+            self.ai_panel_visible,
+            self.widgets_panel_visible,
+        )
+    }
+
+    /// The place to give the keyboard back to when an overlay that opens now closes: the home
+    /// (as far as its panel is drawn) and, of what gpui focus is on, only a handle of that layer.
+    /// Is `h` inside the overlay that owns the keyboard now (dialog, palette, toolbar editor,
+    /// quick-connect bar, pane question)?
+    fn top_overlay_holds(&self, h: &FocusHandle, window: &Window, cx: &gpui::App) -> bool {
+        let owner = self.focus_state(window, cx).owner();
+        match owner {
+            Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
+                .focus_target(owner, cx)
+                .is_some_and(|c| c.contains(h, window)),
+            Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == *h),
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .is_some_and(|(_, p)| p.view.question_handles(cx).contains(h)),
+            _ => false,
+        }
+    }
+
+    fn saved_place_now(
+        &self,
+        focused: Option<FocusHandle>,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> crate::ui::focus::SavedPlace<FocusHandle> {
+        crate::ui::focus::saved_place(self.shown_key_home(), focused, |h| {
+            if self.top_overlay_holds(h, window, cx) {
+                crate::ui::focus::HandleSite::TopOverlay
+            } else {
+                self.home_of_handle(h, window, cx)
+                    .map_or(crate::ui::focus::HandleSite::Nowhere, |l| {
+                        crate::ui::focus::HandleSite::Layer(l)
+                    })
+            }
+        })
+    }
+
+    /// The handle a layer takes the keyboard with when nothing finer is known.
+    fn home_handle(&self, home: Home, cx: &gpui::App) -> Option<FocusHandle> {
+        match home {
+            Home::Panes => self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx)),
+            Home::Sidebar => {
+                if self.quick_drawer_shown() {
+                    Some(self.quick_drawer.read(cx).focus_handle(cx))
+                } else if self.bookmarks_shown() {
+                    Some(self.sidebar.read(cx).focus_handle(cx))
+                } else {
+                    None
+                }
+            }
+            Home::AiPanel => self
+                .ai_panel_visible
+                .then(|| self.ai_panel.read(cx).primary_focus_handle(cx)),
+            Home::WidgetsPanel => self
+                .widgets_panel_visible
+                .then(|| self.widgets_panel.read(cx).primary_focus_handle(cx)),
+        }
+    }
+
+    /// The home the layer of a focus handle stands for, when it is one of the content layers.
+    fn home_of_handle(&self, h: &FocusHandle, window: &Window, cx: &gpui::App) -> Option<Home> {
+        if self
+            .ws
+            .active_pane()
+            .is_some_and(|(_, p)| p.view.handles(cx).contains(h))
+        {
+            Some(Home::Panes)
+        } else if (self.bookmarks_shown() && h == &self.sidebar.read(cx).focus_handle(cx))
+            || (self.quick_drawer_shown() && self.quick_drawer.read(cx).owns_handle(h, window, cx))
+            || self.dock_owns_handle(h, cx)
+        {
+            Some(Home::Sidebar)
+        } else if self.ai_panel_visible && self.ai_panel.read(cx).focus_handles(cx).contains(h) {
+            Some(Home::AiPanel)
+        } else if self.widgets_panel_visible
+            && self.widgets_panel.read(cx).focus_handles(cx).contains(h)
+        {
+            Some(Home::WidgetsPanel)
+        } else {
+            None
+        }
+    }
+
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
-        FocusState {
+        let mut st = FocusState {
             menu_open: self.sidebar.read(cx).menu_open() || self.active_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
@@ -6401,13 +6601,15 @@ impl Root {
                 .active_pane()
                 .is_some_and(|(_, p)| p.view.has_prompt(cx)),
             quick_connect_open: self.quick.is_some(),
-            sidebar_active: self.left_has_focus(window, cx),
-            sidebar_visible: self.sidebar_visible,
-            ai_panel_active: self.ai_panel_has_focus(window, cx),
+            sidebar_active: false,
+            sidebar_visible: self.left_target_shown(),
+            ai_panel_active: false,
             ai_panel_visible: self.ai_panel_visible,
-            widgets_panel_active: self.widgets_panel_has_focus(window, cx),
+            widgets_panel_active: false,
             widgets_panel_visible: self.widgets_panel_visible,
-        }
+        };
+        st.set_home(self.shown_key_home());
+        st
     }
 
     /// The handle `owner` should have focused (None: nothing to move, e.g. a context menu).
@@ -6626,27 +6828,20 @@ impl Root {
         // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
+        // A panel that is no longer drawn cannot keep the keyboard (instead of getting it back
+        // when it reappears).
+        self.key_home = self.shown_key_home();
+        // Bookkeeping that used to run in render: the window question and the Files side the
+        // toolbar acts on.
+        self.track_window_question(window, cx);
+        self.follow_files_focus(window, cx);
         let owner = self.focus_state(window, cx).owner();
-        let owns_globals = self.owns_window_globals(window, cx);
-        if owns_globals {
-            KeyboardGate::set(cx, owner);
-            let container = self.active_container_for(owner, cx);
-            cx.set_global(ActiveContainer(container));
-        }
+        self.publish_gate(window, cx);
         if let Some(intent) = self.intent.take()
             && self.apply_intent(intent, owner, window, cx)
         {
-            if owns_globals {
-                let owner = self.focus_state(window, cx).owner();
-                KeyboardGate::set(cx, owner);
-                let container = self.active_container_for(owner, cx);
-                cx.set_global(ActiveContainer(container));
-            }
+            self.publish_gate(window, cx);
             return;
-        }
-        let container = self.active_container_for(owner, cx);
-        if owns_globals {
-            cx.set_global(ActiveContainer(container));
         }
         let Some(target) = self.focus_target(owner, cx) else {
             return;
@@ -6665,6 +6860,23 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let content_owner = matches!(
+            owner,
+            Layer::Terminal
+                | Layer::SshPrompt
+                | Layer::Sidebar
+                | Layer::AiPanel
+                | Layer::WidgetsPanel
+        );
+        // Where the keyboard lives once this request is carried out (None: it keeps its home).
+        let new_home = match &intent {
+            Intent::ActivePane => Some(Home::Panes),
+            Intent::Sidebar | Intent::Dock(_) => Some(Home::Sidebar),
+            Intent::AiPanel => Some(Home::AiPanel),
+            Intent::WidgetsPanel => Some(Home::WidgetsPanel),
+            Intent::Restore(place) if content_owner => Some(self.restore_home(place)),
+            Intent::Restore(_) => None,
+        };
         let target = match intent {
             Intent::ActivePane
                 if matches!(
@@ -6738,38 +6950,41 @@ impl Root {
             {
                 Some(h)
             }
-            Intent::Restore(h) => {
-                let valid = match owner {
-                    Layer::Terminal | Layer::SshPrompt => {
-                        self.ws
+            Intent::Restore(place) => {
+                if content_owner {
+                    // No overlay above: the keyboard goes to the layer it was in (its handle when
+                    // it is one of that layer's, else the layer's own), as far as that layer is
+                    // still drawn.
+                    let home = self.restore_home(&place);
+                    place
+                        .handle
+                        .filter(|h| self.home_of_handle(h, window, cx) == Some(home))
+                        .or_else(|| self.home_handle(home, cx))
+                } else {
+                    // A dialog below the one that closed (or the palette, the quick-connect bar,
+                    // the question) still has the keyboard: back into it, never past it.
+                    place.handle.filter(|h| match owner {
+                        Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
+                            .focus_target(owner, cx)
+                            .is_some_and(|c| c.contains(h, window)),
+                        Layer::QuickConnect => {
+                            self.focus_target(owner, cx).is_some_and(|c| c == *h)
+                        }
+                        Layer::PaneQuestion => self
+                            .ws
                             .active_pane()
-                            .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
-                            || (self.bookmarks_shown()
-                                && h == self.sidebar.read(cx).focus_handle(cx))
-                            || (self.quick_drawer_shown()
-                                && self.quick_drawer.read(cx).owns_handle(&h, window, cx))
-                            || self.dock_owns_handle(&h, cx)
-                            || (self.ai_panel_visible
-                                && self.ai_panel.read(cx).focus_handles(cx).contains(&h))
-                            || (self.widgets_panel_visible
-                                && self.widgets_panel.read(cx).focus_handles(cx).contains(&h))
-                    }
-                    Layer::Modal(_) | Layer::Palette | Layer::ToolbarEditor => self
-                        .focus_target(owner, cx)
-                        .is_some_and(|c| c.contains(&h, window)),
-                    Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == h),
-                    Layer::PaneQuestion => self
-                        .ws
-                        .active_pane()
-                        .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&h)),
-                    Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel | Layer::Menu => false,
-                };
-                valid.then_some(h)
+                            .is_some_and(|(_, p)| p.view.question_handles(cx).contains(h)),
+                        _ => false,
+                    })
+                }
             }
             _ => None,
         };
         match target {
             Some(h) => {
+                if let Some(home) = new_home {
+                    self.set_key_home(home);
+                }
                 self.apply_focus(window, &h);
                 true
             }
@@ -6777,11 +6992,23 @@ impl Root {
         }
     }
 
-    /// Cheap check used by `render`: is the focus somewhere the owner does not accept?
+    /// Cheap check used by `render`: is the focus somewhere the owner does not accept, or does
+    /// this window's published gate differ from what its state says? Render only *detects*; the
+    /// fix is made by `sync_focus_with` from the deferred callback, never by render itself.
     fn focus_needs_attention(&self, window: &Window, cx: &gpui::App) -> bool {
         let owner = self.focus_state(window, cx).owner();
-        self.focus_target(owner, cx).is_some()
-            && self.focus_place(owner, window, cx) != Place::Owner
+        let layers = self.layers_open(cx);
+        let modals_open = !self.modals.is_empty();
+        let gate_stale = crate::ui::focus::WindowGates::read(window, cx, |g| {
+            g.is_none_or(|g| {
+                g.owner != Some(owner)
+                    || g.dialog_open != (layers > 0)
+                    || g.modals_open != modals_open
+            })
+        });
+        gate_stale
+            || (self.focus_target(owner, cx).is_some()
+                && self.focus_place(owner, window, cx) != Place::Owner)
     }
 
     /// The user did something (key, click, scroll, mouse move, window activation).
@@ -7119,7 +7346,6 @@ impl Root {
             return;
         };
         self.quick_editor_closed(id, window, cx);
-        let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
         let closed_role = entry.role.clone();
         match &closed_role {
@@ -7136,8 +7362,10 @@ impl Root {
             | ModalRole::PortForwards
             | ModalRole::ShortcutTrust(_) => {}
         }
-        if was_top && let Some(h) = entry.prev.clone() {
-            self.intent = Some(Intent::Restore(h));
+        // By id: the top dialog gives the keyboard back to what it saved; one closed below the top
+        // hands what it saved to the dialog over it (ui/focus.rs `SavedFocus`).
+        if let Some(place) = self.modal_focus.close(id) {
+            self.intent = Some(Intent::Restore(place));
         }
         drop(entry);
         if should_drop_preview(&closed_role, self.modals.iter().map(|m| &m.role)) {
@@ -7182,6 +7410,12 @@ impl Root {
     /// function with the tests); this only carries them out. The remembered list is read from the
     /// settings this root holds at each decision, so a revoke or an earlier answer is seen at once.
     fn pump_x11_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It reads the id of the dialog it opens (`None` means "refused", and the ask is dropped),
+        // so it runs in this root's own window or not at all: a deferred open has no id yet.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.pump_x11_asks(window, cx));
+            return;
+        }
         let Some(svc) = app::services(cx) else {
             return;
         };
@@ -7321,6 +7555,11 @@ impl Root {
     }
 
     fn pump_agent_fwd_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // As `pump_x11_asks`: it needs the id of the dialog it opens.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.pump_agent_fwd_asks(window, cx));
+            return;
+        }
         let Some(svc) = app::services(cx) else {
             return;
         };
@@ -7483,7 +7722,8 @@ impl Root {
         Some(id)
     }
 
-    /// Show `dialog` as the topmost modal (called by `dialogs::open`).
+    /// Show `dialog` as the topmost modal (called by `dialogs::open`). Returns its id: everything
+    /// attached to the dialog afterwards (callbacks, backdrop) is attached by that id.
     pub(crate) fn push_modal<T>(
         &mut self,
         dialog: Entity<T>,
@@ -7491,24 +7731,26 @@ impl Root {
         prev: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) where
+    ) -> u64
+    where
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
-        // Every modal is this root's window's: one made while handling something from a view
-        // window is pushed there (its subscription would otherwise be bound to the view window
-        // and die with it, leaving the terminal stuck behind the modal).
-        if self.foreign(window) {
-            self.in_own_window(true, cx, move |r, window, cx| {
-                r.push_modal(dialog, role, prev, window, cx)
-            });
-            return;
-        }
+        // Every modal is this root's window's (a subscription bound to a view window would die
+        // with it, leaving the terminal stuck behind the modal). The id returned here is what the
+        // caller attaches its callbacks to, so a push cannot be deferred: a request from a view
+        // window is moved to this window at the entry points (`open_dialog_id`,
+        // `open_dialog_with_role`, `open_update_details`), before the dialog and its callbacks
+        // are made.
+        debug_assert!(
+            !self.foreign(window),
+            "push_modal runs in the root's own window; the entry point defers a foreign one"
+        );
         // Asked for while a view window is in front (a browser there emits its request through a
-        // subscription bound to this window, or a button there ran this in this window): this
-        // window comes up so the question is seen and the keyboard goes to it, not to the view
-        // window, whose content is blocked while a modal is open (`view_window_content`).
-        let raise = crate::view_window::view_window_active(cx);
-        if raise {
+        // subscription bound to this window): this window comes up so the question is seen and
+        // the keyboard goes to it, not to the view window, whose content is blocked while a modal
+        // is open (`view_window_content`). The caller runs `sync_focus` once its callbacks are
+        // attached.
+        if crate::view_window::view_window_active(cx) {
             window.activate_window();
         }
         let id = self.next_modal;
@@ -7523,59 +7765,63 @@ impl Root {
                 other => this.handle_request(other.clone(), Some(id), window, cx),
             },
         );
+        let place = self.saved_place_now(prev, window, cx);
+        self.modal_focus.push(id, Some(place));
         self.modals.push(ModalEntry {
             id,
             role,
             view: dialog.into(),
             focus,
-            prev,
             on_lock: None,
             on_unlock: None,
             dismiss: None,
             _sub: Some(sub),
         });
-        if raise {
-            self.sync_focus(window, cx);
-            cx.notify();
-        }
+        id
     }
 
-    /// Register what the topmost modal does when the vault gets unlocked.
-    pub(crate) fn on_unlock_for_top(
+    fn modal_mut(&mut self, id: u64) -> Option<&mut ModalEntry> {
+        self.modals.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Register what dialog `id` does when the vault gets unlocked.
+    pub(crate) fn on_unlock_for(
         &mut self,
+        id: u64,
         f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     ) {
-        if let Some(m) = self.modals.last_mut() {
+        if let Some(m) = self.modal_mut(id) {
             m.on_unlock = Some(f);
         }
     }
 
-    /// Register what the topmost modal does when the vault gets locked (drop revealed secrets).
-    pub(crate) fn on_lock_for_top(&mut self, f: std::rc::Rc<dyn Fn(&mut gpui::App)>) {
-        if let Some(m) = self.modals.last_mut() {
+    /// Register what dialog `id` does when the vault gets locked (drop revealed secrets).
+    pub(crate) fn on_lock_for(&mut self, id: u64, f: std::rc::Rc<dyn Fn(&mut gpui::App)>) {
+        if let Some(m) = self.modal_mut(id) {
             m.on_lock = Some(f);
         }
     }
 
-    /// Register what happens when the dimmed backdrop outside the topmost modal is clicked.
-    pub(crate) fn on_backdrop_dismiss_for_top(
+    /// Register what happens when the dimmed backdrop outside dialog `id` is clicked.
+    pub(crate) fn on_backdrop_dismiss_for(
         &mut self,
+        id: u64,
         f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     ) {
-        if let Some(m) = self.modals.last_mut() {
+        if let Some(m) = self.modal_mut(id) {
             m.dismiss = Some(f);
         }
     }
 
-    /// Allow clicking the dimmed backdrop outside the topmost modal to close it.
-    pub(crate) fn allow_backdrop_dismiss_for_top(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.modals.last().map(|m| m.id) else {
-            return;
-        };
+    /// Allow clicking the dimmed backdrop outside dialog `id` to close it.
+    pub(crate) fn allow_backdrop_dismiss_for(&mut self, id: u64, cx: &mut Context<Self>) {
         let me = cx.entity();
-        self.on_backdrop_dismiss_for_top(std::rc::Rc::new(move |window, cx| {
-            me.update(cx, |r, cx| r.remove_modal(id, window, cx));
-        }));
+        self.on_backdrop_dismiss_for(
+            id,
+            std::rc::Rc::new(move |window, cx| {
+                me.update(cx, |r, cx| r.remove_modal(id, window, cx));
+            }),
+        );
     }
 
     /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
@@ -7584,20 +7830,24 @@ impl Root {
         view: AnyView,
         focus: FocusHandle,
         prev: Option<FocusHandle>,
-    ) {
+        window: &Window,
+        cx: &gpui::App,
+    ) -> u64 {
         let id = self.next_modal;
         self.next_modal += 1;
+        let place = self.saved_place_now(prev, window, cx);
+        self.modal_focus.push(id, Some(place));
         self.modals.push(ModalEntry {
             id,
             role: ModalRole::General,
             view,
             focus,
-            prev,
             on_lock: None,
             on_unlock: None,
             dismiss: None,
             _sub: None,
         });
+        id
     }
 
     /// What the About dialog shows, read now.
@@ -7653,6 +7903,15 @@ impl Root {
     /// Returns whether the dialog is open afterwards. When it could not be opened the queue is
     /// dropped (offers go back to plain offers), so callers must not mark anything as waiting.
     fn open_unlock(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // It marks the dialog as the unlock queue's by its id, and drops the queue when none was
+        // opened. From a view window the whole call moves to this window (the queue stays and the
+        // dialog will be there: true), instead of reading a deferred open as a refusal.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                r.open_unlock(reason, window, cx);
+            });
+            return true;
+        }
         if self.unlock_queue_modal().is_some() {
             self.sync_unlock_dialog(window, cx);
             return true;
@@ -8077,7 +8336,16 @@ impl Root {
             Action::FocusSearch => {
                 self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
-                self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                // The shortcut puts the keyboard in the sidebar: store the home, or the owner
+                // stays the terminal and the next key is dropped and focus sent back to the pane.
+                let owner = self.focus_state(window, cx).owner();
+                let home =
+                    crate::ui::focus::home_after_shortcut(self.key_home, Home::Sidebar, owner);
+                if home == Home::Sidebar {
+                    self.set_key_home(home);
+                    self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                    self.sync_focus(window, cx);
+                }
             }
             Action::NewBookmark => self.open_dialog(
                 DialogKind::Editor(EditTarget::New {
@@ -9422,7 +9690,7 @@ impl Root {
     /// (Esc in the sidebar, a click on the pane or its mark) brings the dialog up.
     fn window_question(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &gpui::App,
     ) -> Option<(PaneId, crate::pane_question::Question)> {
         use crate::pane_question::{Place as QPlace, place_with};
@@ -9433,9 +9701,7 @@ impl Root {
         let q = ps.view.question(cx)?;
         let in_panes = self.quick.is_none()
             && self.toolbar_editor.is_none()
-            && !(self.sidebar_visible && self.left_has_focus(window, cx))
-            && !self.ai_panel_has_focus(window, cx)
-            && !self.widgets_panel_has_focus(window, cx);
+            && self.shown_key_home() == Home::Panes;
         (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
     }
 
@@ -9457,6 +9723,12 @@ impl Root {
             .map(|p| p.stable_label(cx))
             .unwrap_or_default();
         crate::pane_question::pane_name(tab + 1, index, leaves.len(), &label)
+    }
+
+    /// Does the window's question differ from the one `asked_in_window` recorded? (A pure read.)
+    fn window_question_changed(&self, window: &Window, cx: &gpui::App) -> bool {
+        let now = self.window_question(window, cx).map(|(p, q)| (p, q.id));
+        now != self.asked_in_window.as_ref().map(|(p, id, _)| (*p, *id))
     }
 
     /// Follow what the window's dialog shows: when it closes or shows another question, say why a
@@ -10433,6 +10705,8 @@ impl Root {
         {
             return;
         }
+        // A press (or a drop) on a pane puts the keyboard in the panes, whatever the pane does with it.
+        self.set_key_home(Home::Panes);
         self.focus_pane(id, window, cx);
     }
 
@@ -10557,7 +10831,8 @@ impl Root {
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_view = None;
         if let Some(h) = self.palette_prev.take() {
-            self.intent = Some(Intent::Restore(h));
+            let place = self.saved_place_now(Some(h), window, cx);
+            self.intent = Some(Intent::Restore(place));
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -10935,6 +11210,8 @@ impl Root {
 
     fn close_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
+        // The bar held the keyboard; closing it hands it to the tab, as before the home was stored.
+        self.set_key_home(Home::Panes);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -11850,9 +12127,7 @@ impl Root {
         let state = self.focus_state(window, cx);
         let owner = state.owner();
         // Refresh the gate before any terminal sees this key (ui/focus.rs rule 3).
-        if self.owns_window_globals(window, cx) {
-            KeyboardGate::set(cx, owner);
-        }
+        self.publish_gate(window, cx);
         // The keyboard is on a view that is not the owner (a terminal or the sidebar under a
         // dialog, a tab that is not shown): never let the key reach it. Fix the focus now and
         // drop this key. (Replaying it from here would re-enter the root and panic.)
@@ -12059,6 +12334,14 @@ impl Root {
             .when(
                 self.window.see_through() && !self.terminal_see_through,
                 |d| d.bg(hsla(self.palette.bg)),
+            )
+            // A press, or a drop, anywhere in the panes puts the keyboard there (a divider, an empty
+            // tile, a float header, a scroll bar: nothing of those takes gpui focus).
+            .capture_any_mouse_down(
+                cx.listener(|this, _e, window, cx| this.pointer_in(Region::Panes, window, cx)),
+            )
+            .capture_any_mouse_up(
+                cx.listener(|this, _e, window, cx| this.drop_in(Region::Panes, window, cx)),
             )
             .child(measure);
         let boxed = self.tile_box(window);
@@ -13379,11 +13662,16 @@ impl Render for Root {
         self.check_toolbar_menu(window, cx);
         self.check_snap_menu(window, cx);
         self.check_sidebar_menu(window, cx);
-        self.track_window_question(window, cx);
-        let gate_owner = self.focus_state(window, cx).owner();
-        let owns_globals = self.owns_window_globals(window, cx);
-        if owns_globals {
-            KeyboardGate::set(cx, gate_owner);
+        // Render only notices that the question shown in the window changed; `sync_focus_with`
+        // (an event path) does the bookkeeping.
+        if self.window_question_changed(window, cx) {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
         }
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
@@ -13409,33 +13697,13 @@ impl Render for Root {
                 });
             });
         }
-        let modal_open = !self.modals.is_empty();
         // A dialog, the palette or a menu that opened since the last frame drops the tooltips
         // that were showing (their element is now covered, and gpui keeps such a tooltip).
-        let layers = self.modals.len()
-            + usize::from(self.palette_view.is_some())
-            + usize::from(self.active_menu.is_some())
-            + usize::from(self.sidebar.read(cx).menu_open())
-            + usize::from(self.toolbar_editor.is_some());
+        let layers = self.layers_open(cx);
         if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
-        if owns_globals {
-            let dialog_open = layers > 0;
-            if cx
-                .try_global::<crate::ui::tooltip::DialogOpen>()
-                .is_none_or(|d| d.0 != dialog_open)
-            {
-                cx.set_global(crate::ui::tooltip::DialogOpen(dialog_open));
-            }
-            if cx
-                .try_global::<crate::files::ModalsOpen>()
-                .is_none_or(|m| m.0 != modal_open)
-            {
-                cx.set_global(crate::files::ModalsOpen(modal_open));
-            }
-        }
         let keychain_waiting = crate::window_hub::keychain_waiting(cx);
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
@@ -13749,6 +14017,12 @@ impl Render for Root {
                                 .h_full()
                                 .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::Sidebar, window, cx)
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                    this.drop_in(Region::Sidebar, window, cx)
+                                }))
                                 .child(self.side_column(crate::left_panel::Side::Left, window, cx)),
                         )
                         .child(splitter_handle(
@@ -13812,6 +14086,14 @@ impl Render for Root {
                                 .h_full()
                                 .bg(p.chrome(p.panel))
                                 .text_color(hsla(p.text))
+                                // Views docked on the right are the same keyboard home as the
+                                // left side's: one panel layer, drawn in two places.
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::Sidebar, window, cx)
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                    this.drop_in(Region::Sidebar, window, cx)
+                                }))
                                 .child(self.side_column(
                                     crate::left_panel::Side::Right,
                                     window,
@@ -13831,16 +14113,43 @@ impl Render for Root {
                                     .min_h_0()
                                     .border_b_1()
                                     .border_color(hsla(p.border))
+                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                        this.pointer_in(Region::WidgetsPanel, window, cx)
+                                    }))
+                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                        this.drop_in(Region::WidgetsPanel, window, cx)
+                                    }))
                                     .child(self.widgets_panel.clone()),
                             )
                         } else {
-                            drawer.child(div().flex_1().min_h_0().child(self.widgets_panel.clone()))
+                            drawer.child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                        this.pointer_in(Region::WidgetsPanel, window, cx)
+                                    }))
+                                    .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                        this.drop_in(Region::WidgetsPanel, window, cx)
+                                    }))
+                                    .child(self.widgets_panel.clone()),
+                            )
                         };
                         drawer = h_cls;
                     }
                     if self.ai_panel_visible {
-                        drawer =
-                            drawer.child(div().flex_1().min_h_0().child(self.ai_panel.clone()));
+                        drawer = drawer.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::AiPanel, window, cx)
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                    this.drop_in(Region::AiPanel, window, cx)
+                                }))
+                                .child(self.ai_panel.clone()),
+                        );
                     }
                     d.child(drawer)
                 })
@@ -13935,8 +14244,32 @@ impl Render for Root {
                 gpui::MouseButton::Right,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
             )
-            .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            .on_mouse_move(cx.listener(|this, _e, _w, cx| {
+                // A flag left by a drag of another window, or one that ended elsewhere, goes
+                // with the first move that has no drag in flight.
+                if !cx.has_active_drag() {
+                    this.files_drag = false;
+                }
+                this.touch(cx)
+            }))
+            // Whatever the release does, the flag is gone after this event (the region captures
+            // below have read it by then).
+            .capture_any_mouse_up(cx.listener(|_this, _e, window, cx| {
+                let this = cx.entity();
+                window.defer(cx, move |_w, cx| {
+                    this.update(cx, |r, _| r.files_drag = false)
+                });
+            }))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            // Remember that a drag of Files rows or OS files is in flight: only such a drop moves
+            // the keyboard home to the panel it is released over (`drop_in`).
+            .capture_any_mouse_down(cx.listener(|this, _e, _w, _cx| this.files_drag = false))
+            .on_drag_move::<crate::files::rows::DragData>(
+                cx.listener(|this, _e, _w, _cx| this.files_drag = true),
+            )
+            .on_drag_move::<gpui::ExternalPaths>(
+                cx.listener(|this, _e, _w, _cx| this.files_drag = true),
+            )
             .on_drag_move::<crate::ui::tab_drag::TabDrag>(cx.listener(
                 |this, ev: &gpui::DragMoveEvent<crate::ui::tab_drag::TabDrag>, window, cx| {
                     let drag = ev.drag(cx).clone();
@@ -16478,9 +16811,9 @@ mod gpui_regressions {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
-            assert!(crate::ui::focus::terminal_accepts_input(cx));
-            assert!(crate::ui::focus::terminal_accepts_click(cx));
+        vcx.update(|window, cx| {
+            assert!(crate::ui::focus::terminal_accepts_input(window, cx));
+            assert!(crate::ui::focus::terminal_accepts_click(window, cx));
         });
 
         root.update_in(vcx, |r, window, cx| {
@@ -16490,9 +16823,9 @@ mod gpui_regressions {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
+        vcx.update(|window, cx| {
             assert!(
-                !crate::ui::focus::terminal_accepts_click(cx),
+                !crate::ui::focus::terminal_accepts_click(window, cx),
                 "terminal must not accept clicks while tab picker is open"
             );
         });
@@ -16500,15 +16833,114 @@ mod gpui_regressions {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
 
-        vcx.read(|cx| {
+        vcx.update(|window, cx| {
             assert!(
-                crate::ui::focus::terminal_accepts_input(cx),
+                crate::ui::focus::terminal_accepts_input(window, cx),
                 "terminal must accept input immediately after Escape closes tab picker"
             );
             assert!(
-                crate::ui::focus::terminal_accepts_click(cx),
+                crate::ui::focus::terminal_accepts_click(window, cx),
                 "terminal must accept clicks immediately after Escape closes tab picker"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_dialog_publishes_its_own_windows_gate_and_closing_it_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.open_dialog(DialogKind::About, window, cx);
+        });
+        vcx.update(|window, cx| {
+            let (owner, modals_open, dialog_open) =
+                crate::ui::focus::WindowGates::read(window, cx, |g| {
+                    let g = g.expect("this window published a gate");
+                    (g.owner, g.modals_open, g.dialog_open)
+                });
+            assert!(matches!(owner, Some(Layer::Modal(_))));
+            assert!(modals_open && dialog_open);
+            assert!(!crate::ui::focus::terminal_accepts_input(window, cx));
+            // Another window's gate is not this one's: a window that never published accepts.
+            let other =
+                crate::ui::focus::WindowGates::read_id(gpui::WindowId::from(u64::MAX), cx, |g| {
+                    g.is_none()
+                });
+            assert!(other);
+        });
+        let id = root.read_with(vcx, |r, _| r.modals[0].id);
+        root.update_in(vcx, |r, window, cx| r.remove_modal(id, window, cx));
+        vcx.update(|window, cx| {
+            assert!(crate::ui::focus::terminal_accepts_input(window, cx));
+            let open = crate::ui::focus::WindowGates::read(window, cx, |g| {
+                g.is_some_and(|g| g.modals_open || g.dialog_open)
+            });
+            assert!(!open);
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_in_the_panes_takes_the_keyboard_from_the_sidebar_even_when_it_focuses_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            // The user has the keyboard in the sidebar (a click or the focus-sidebar shortcut).
+            r.sidebar_visible = true;
+            r.key_home = Home::Sidebar;
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Sidebar);
+            // A press on a divider or a float header: no view takes gpui focus.
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.key_home, Home::Panes);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+            // A press on a label in the AI drawer puts it there; one in the panes takes it back.
+            r.ai_panel_visible = true;
+            r.pointer_in(Region::AiPanel, window, cx);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::AiPanel);
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
+        });
+        vcx.run_until_parked();
+        root.read_with(vcx, |r, _| assert_eq!(r.key_home, Home::Panes));
+    }
+
+    #[gpui::test]
+    fn a_press_in_the_panes_under_a_dialog_leaves_the_home_alone(cx: &mut gpui::TestAppContext) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.sidebar_visible = true;
+            r.key_home = Home::Sidebar;
+            r.open_dialog(DialogKind::About, window, cx);
+            let before = r.key_home;
+            r.pointer_in(Region::Panes, window, cx);
+            assert_eq!(r.key_home, before, "the dialog keeps the keyboard");
+            assert!(matches!(r.focus_state(window, cx).owner(), Layer::Modal(_)));
+        });
+    }
+
+    #[gpui::test]
+    fn focus_state_reads_the_shown_home_not_the_raw_one(cx: &mut gpui::TestAppContext) {
+        let (root, vcx) = make_test_root(cx);
+        let (_id, _term, _tx) = add_null_terminal_tab(&root, vcx, "one");
+        vcx.run_until_parked();
+        root.update_in(vcx, |r, window, cx| {
+            r.key_home = Home::Sidebar;
+            r.sidebar_visible = false;
+            assert_eq!(
+                r.focus_state(window, cx).owner(),
+                Layer::Terminal,
+                "a hidden sidebar cannot keep the keyboard"
+            );
+            r.ai_panel_visible = false;
+            r.key_home = Home::AiPanel;
+            assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
         });
     }
 

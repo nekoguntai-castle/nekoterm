@@ -890,6 +890,8 @@ pub struct SshView {
     /// The file browser and the exact destination it was created for; stays through reconnects to
     /// the same destination and is dropped if the pane retargets to a different destination.
     files: Option<(Destination, Entity<crate::files::FilesView>)>,
+    /// The window hosting this pane, as told by the root (see `set_host_window`).
+    host_window: Option<gpui::WindowId>,
     /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
     pending_drop_uploads: Vec<PendingSshDropUpload>,
     _files_sub: Option<Subscription>,
@@ -1459,6 +1461,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
@@ -1549,6 +1552,7 @@ impl SshView {
             quick_secret: None,
             files_mode,
             files: None,
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
@@ -1630,6 +1634,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
@@ -1759,6 +1764,7 @@ impl SshView {
             quick_secret: None,
             files_mode: true,
             files: Some((dest, files_view)),
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
@@ -1886,6 +1892,7 @@ impl SshView {
             quick_secret: None,
             files_mode: false,
             files: None,
+            host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
             _watch: None,
@@ -2726,6 +2733,15 @@ impl SshView {
             None
         } else {
             crate::files::pins::pin_host_key_for(&self.host_key())
+        }
+    }
+
+    /// The window this pane now lives in (told by the root when it adopts or moves the pane). The
+    /// file browser inside, now or made later by `attach_files`, waits for that window's dialogs.
+    pub fn set_host_window(&mut self, id: gpui::WindowId, cx: &mut Context<Self>) {
+        self.host_window = Some(id);
+        if let Some((_, f)) = &self.files {
+            f.update(cx, |f, _| f.set_host_window(id));
         }
     }
 
@@ -4040,6 +4056,9 @@ impl SshView {
                     let private = self.start.private;
                     let pin_host_key = self.current_pin_host_key();
                     let view = cx.new(|cx| FilesView::new(host, queue, private, pin_host_key, cx));
+                    if let Some(id) = self.host_window {
+                        view.update(cx, |f, _| f.set_host_window(id));
+                    }
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
@@ -4146,9 +4165,9 @@ impl SshView {
         // banner only apply while the keyboard belongs to this layer (not while a modal, menu,
         // palette, or quick-connect bar is open).
         let accepts = if self.files_mode {
-            crate::ui::focus::files_view_accepts_input(cx)
+            crate::ui::focus::files_view_accepts_input(window, cx)
         } else {
-            crate::ui::focus::terminal_accepts_input(cx)
+            crate::ui::focus::terminal_accepts_input(window, cx)
         };
         if !accepts {
             return;
@@ -4546,8 +4565,14 @@ impl SshView {
     }
 
     /// The question inside the pane, centred over it.
-    fn prompt_box(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let has_keyboard = crate::ui::focus::prompt_has_keyboard(cx);
+    fn prompt_box(
+        &self,
+        p: &Prompt,
+        pal: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_keyboard = crate::ui::focus::prompt_has_keyboard(window, cx);
         let col = self.prompt_card(p, pal, cx);
         let mut stack = div().flex().flex_col().gap_2().w(px(640.0)).max_w_full();
         if has_keyboard {
@@ -5491,7 +5516,7 @@ impl Render for SshView {
             }
             let b = match too_small {
                 Some(k) => self.question_mark(k, &pal, cx),
-                None => self.prompt_box(p, &pal, cx),
+                None => self.prompt_box(p, &pal, window, cx),
             };
             root = root.child(b);
         } else if let Some(k) = too_small {

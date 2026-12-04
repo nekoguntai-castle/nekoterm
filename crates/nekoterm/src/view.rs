@@ -1164,13 +1164,13 @@ impl TerminalView {
     fn on_external_drop(
         &mut self,
         paths: &ExternalPaths,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver {
             cx.notify();
         }
-        if !crate::ui::focus::terminal_accepts_click(cx) {
+        if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
         // The user pointed at this pane: the host makes it the active one, as for a click.
@@ -1182,14 +1182,14 @@ impl TerminalView {
     fn on_files_drop(
         &mut self,
         data: &crate::files::rows::DragData,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::term_drop::{self, Outcome};
         if std::mem::take(&mut self.external_drag_hover) != crate::term_drop::Hover::NotOver {
             cx.notify();
         }
-        if !crate::ui::focus::terminal_accepts_click(cx) {
+        if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
         // As for a desktop drop: the keyboard leaves the Files view for this pane.
@@ -2438,11 +2438,11 @@ impl TerminalView {
     }
 
     /// Text the user committed (IME, dead keys): to the shell, like typing it.
-    fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn commit_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if text.is_empty()
             || !self.session_live()
             || self.inband_blocks_input()
-            || !crate::ui::focus::terminal_accepts_input(cx)
+            || !crate::ui::focus::terminal_accepts_input(window, cx)
         {
             return;
         }
@@ -2590,7 +2590,7 @@ impl TerminalView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
         // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.
-        if !crate::ui::focus::terminal_accepts_input(cx) {
+        if !crate::ui::focus::terminal_accepts_input(w, cx) {
             return;
         }
         // A key that bubbles up from the find field or an in-band path field belongs to that field.
@@ -3113,7 +3113,7 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::ui::focus::terminal_accepts_click(cx) {
+        if !crate::ui::focus::terminal_accepts_click(window, cx) {
             return;
         }
         // A click on the terminal: the user's own, within-layer focus move (ui/focus.rs rule 2).
@@ -3503,10 +3503,10 @@ impl EntityInputHandler for TerminalView {
             .map(|m| 0..utf16_len(m))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The platform accepts the composition as typed.
         if let Some(m) = self.lifecycle.running_mut().and_then(|s| s.marked.take()) {
-            self.commit_text(&m, cx);
+            self.commit_text(&m, window, cx);
         }
         cx.notify();
     }
@@ -3515,13 +3515,13 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(s) = self.lifecycle.running_mut() {
             s.marked = None;
         }
-        self.commit_text(text, cx);
+        self.commit_text(text, window, cx);
         cx.notify();
     }
 
@@ -3530,12 +3530,12 @@ impl EntityInputHandler for TerminalView {
         _range: Option<Range<usize>>,
         new_text: &str,
         _new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let marked = (!new_text.is_empty()
             && !self.inband_blocks_input()
-            && crate::ui::focus::terminal_accepts_input(cx))
+            && crate::ui::focus::terminal_accepts_input(window, cx))
         .then(|| new_text.to_string());
         if let Some(s) = self.lifecycle.running_mut() {
             s.marked = marked;
@@ -3694,7 +3694,7 @@ impl Render for TerminalView {
             );
         let can_drop_external = self.session_live()
             && !self.inband_blocks_input()
-            && crate::ui::focus::terminal_accepts_click(cx);
+            && crate::ui::focus::terminal_accepts_click(window, cx);
         if !can_drop_external {
             self.external_drag_hover = crate::term_drop::Hover::NotOver;
         }
@@ -3713,8 +3713,8 @@ impl Render for TerminalView {
                     }
                 })
                 .on_drag_move::<crate::files::rows::DragData>(cx.listener(
-                    |v, ev: &DragMoveEvent<crate::files::rows::DragData>, _w, cx| {
-                        let over = crate::ui::focus::terminal_accepts_click(cx)
+                    |v, ev: &DragMoveEvent<crate::files::rows::DragData>, w, cx| {
+                        let over = crate::ui::focus::terminal_accepts_click(w, cx)
                             && ev.bounds.contains(&ev.event.position);
                         let h = if over {
                             hover_of_files_drag(ev.drag(cx), cx)
@@ -3728,8 +3728,8 @@ impl Render for TerminalView {
                     },
                 ))
                 .on_drag_move::<ExternalPaths>(cx.listener(
-                    |v, ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
-                        let inside = crate::ui::focus::terminal_accepts_click(cx)
+                    |v, ev: &DragMoveEvent<ExternalPaths>, w, cx| {
+                        let inside = crate::ui::focus::terminal_accepts_click(w, cx)
                             && ev.bounds.contains(&ev.event.position);
                         let h = if inside {
                             crate::term_drop::Hover::Desktop
@@ -4247,7 +4247,7 @@ fn paint_grid(
         return;
     };
     let focused = focus.is_focused(window);
-    if crate::ui::focus::terminal_accepts_input(cx) {
+    if crate::ui::focus::terminal_accepts_input(window, cx) {
         window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
     }
 
