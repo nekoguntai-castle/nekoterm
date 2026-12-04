@@ -302,6 +302,12 @@ fn side_by_side_chosen(i: &DockInput) -> bool {
         && i.state.arrange == Arrange::SideBySide
 }
 
+/// The side width that fits two lists side by side, with room for the side's own edge and grip
+/// (the measured body is a little narrower than the stored width).
+pub fn side_by_side_width() -> f32 {
+    2.0 * metrics::MIN_LIST_W + metrics::GRIP + 12.0
+}
+
 /// Is side by side shown for this input?
 fn side_by_side_of(i: &DockInput) -> bool {
     side_by_side_chosen(i) && sane(i.width) - metrics::GRIP >= 2.0 * metrics::MIN_LIST_W
@@ -1345,7 +1351,7 @@ pub enum Zone {
 pub fn place(s: RailState, v: View, z: Zone) -> RailState {
     match z {
         Zone::OwnWindow => s.own_window(v),
-        Zone::Edge(side) => s.show(side, PanelMode::alone(v)),
+        Zone::Edge(side) => s.show(side, edge_mode(s, side, v)),
         Zone::Above(o) | Zone::Below(o) => {
             let Some(side) = s.sides.side_of(o).filter(|_| o != v && s.open) else {
                 return s;
@@ -1358,6 +1364,49 @@ pub fn place(s: RailState, v: View, z: Zone) -> RailState {
             s.show(side, mode)
         }
     }
+}
+
+/// What a side shows after `v` is dropped on its edge strip: `v` added below the view there (the
+/// owner's report: the strip overlaps the open side, and a drop there that replaced the view
+/// looked like a failed stack). A second view there gives way to it (never more than two); an
+/// empty or collapsed side, or one that already shows `v`, shows `v` alone or as it is.
+pub fn edge_mode(s: RailState, side: Side, v: View) -> PanelMode {
+    match (s.sides.get(side), side) {
+        (Some(m), _) if s.open && m.shows(v) => m,
+        // On the outer edge: the dragged view is the outer one (on the left first, on the right
+        // second); beside the other where the two can sit side by side (`edge_arrange`).
+        (Some(m), Side::Left) if s.open => PanelMode::pair(v, m.first()),
+        (Some(m), Side::Right) if s.open => PanelMode::pair(m.first(), v),
+        _ => PanelMode::alone(v),
+    }
+}
+
+/// The arrangement of Server and This computer after `v` was dropped on zone `z` from state
+/// `before` (None: unchanged). On the edge strip of a side that showed the other browser, the
+/// owner wants it alongside: side by side. On the upper or lower half of the other browser:
+/// stacked, as the drop said.
+pub fn drop_arrangement(before: RailState, v: View, z: Zone) -> Option<Arrange> {
+    let browser = |w: View| matches!(w, View::Files | View::LocalFiles);
+    if !browser(v) {
+        return None;
+    }
+    let after = place(before, v, z);
+    match z {
+        Zone::Edge(side) if edge_adds(before, side) => {
+            (after.sides.browsers_side() == Some(side)).then_some(Arrange::SideBySide)
+        }
+        Zone::Above(o) | Zone::Below(o)
+            if browser(o) && after.sides.browsers_side().is_some() && after != before =>
+        {
+            Some(Arrange::Stacked)
+        }
+        _ => None,
+    }
+}
+
+/// Does a drop on `side`'s edge strip add to what the side shows (its band says so)?
+pub fn edge_adds(s: RailState, side: Side) -> bool {
+    s.open && s.sides.get(side).is_some()
 }
 
 /// The zones a side offers while an icon is dragged, top to bottom, each with its share of the
@@ -1613,7 +1662,9 @@ pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
 /// What a choice from that menu does (a choice that no longer applies changes nothing).
 pub fn choose(s: RailState, v: View, c: Choice) -> RailState {
     match c {
-        Choice::Dock(side) => place(s, v, Zone::Edge(side)),
+        // The menu's Dock is alone on that side ("Stack with" adds); a drop on the edge strip
+        // adds (`edge_mode`).
+        Choice::Dock(side) => s.show(side, PanelMode::alone(v)),
         Choice::StackWith(o) => place(s, v, Zone::Below(o)),
         Choice::OwnWindow => s.own_window(v),
         Choice::Hide if s.floats.holds(v) => s.close_window(v),
@@ -3250,6 +3301,81 @@ mod tests {
         assert_eq!(
             place(two, Bookmarks, Zone::Below(Files)),
             rs(PanelMode::pair(Files, Bookmarks), true)
+        );
+    }
+
+    #[test]
+    fn a_drop_on_the_edge_of_an_open_side_adds_below_its_view() {
+        use View::LocalFiles;
+        // The owner's report: This computer on the right, Server dropped on the right edge strip
+        // took its place. Now it goes below it.
+        let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::LOCAL_FILES));
+        let d = place(s, Files, Zone::Edge(Side::Right));
+        assert_eq!(d.sides.right, Some(PanelMode::pair(LocalFiles, Files)));
+        assert_eq!(d.sides.left, Some(PanelMode::BOOKMARKS));
+        assert!(edge_adds(s, Side::Right));
+        // Alongside it, as the owner asked: the two browsers side by side, Server outermost.
+        assert_eq!(
+            drop_arrangement(s, Files, Zone::Edge(Side::Right)),
+            Some(Arrange::SideBySide)
+        );
+        // On the left edge the dropped view is the outer (left) one.
+        let l = two(Some(PanelMode::LOCAL_FILES), None);
+        assert_eq!(
+            place(l, Files, Zone::Edge(Side::Left)).sides.left,
+            Some(PanelMode::pair(Files, LocalFiles))
+        );
+        assert_eq!(
+            drop_arrangement(l, Files, Zone::Edge(Side::Left)),
+            Some(Arrange::SideBySide)
+        );
+        // On the lower half of the other browser: stacked, whatever was chosen before.
+        assert_eq!(
+            drop_arrangement(s, Files, Zone::Below(LocalFiles)),
+            Some(Arrange::Stacked)
+        );
+        // Not a browser pair, or nothing changed: the arrangement stays.
+        let b = two(None, Some(PanelMode::BOOKMARKS));
+        assert_eq!(drop_arrangement(b, Recent, Zone::Edge(Side::Right)), None);
+        assert_eq!(drop_arrangement(b, Files, Zone::Edge(Side::Right)), None);
+        assert_eq!(drop_arrangement(s, Files, Zone::Edge(Side::Left)), None);
+        let both = two(None, Some(PanelMode::pair(LocalFiles, Files)));
+        assert_eq!(drop_arrangement(both, Files, Zone::Below(LocalFiles)), None);
+        assert!(side_by_side_width() - metrics::GRIP >= 2.0 * metrics::MIN_LIST_W);
+        // From the other side: it leaves there.
+        let s = two(Some(PanelMode::FILES), Some(PanelMode::LOCAL_FILES));
+        let d = place(s, Files, Zone::Edge(Side::Right));
+        assert_eq!(d.sides.right, Some(PanelMode::pair(LocalFiles, Files)));
+        assert_eq!(d.sides.left, None);
+        // Two there already: the second gives way (never more than two).
+        let s = two(None, Some(PanelMode::pair(Bookmarks, LocalFiles)));
+        let d = place(s, Files, Zone::Edge(Side::Right));
+        assert_eq!(d.sides.right, Some(PanelMode::pair(Bookmarks, Files)));
+        // Already there: nothing changes.
+        let s = two(None, Some(PanelMode::pair(LocalFiles, Files)));
+        assert_eq!(place(s, Files, Zone::Edge(Side::Right)).sides, s.sides);
+        // An empty side: alone, as before; its band says Dock.
+        let s = two(Some(PanelMode::BOOKMARKS), None);
+        assert!(!edge_adds(s, Side::Right));
+        assert_eq!(
+            place(s, Files, Zone::Edge(Side::Right)).sides.right,
+            Some(PanelMode::FILES)
+        );
+        // Collapsed sides: alone, as before.
+        let c = RailState {
+            open: false,
+            ..two(None, Some(PanelMode::LOCAL_FILES))
+        };
+        assert!(!edge_adds(c, Side::Right));
+        assert_eq!(
+            place(c, Files, Zone::Edge(Side::Right)).sides.right,
+            Some(PanelMode::FILES)
+        );
+        // The menu's Dock right stays "alone there".
+        let s = two(None, Some(PanelMode::LOCAL_FILES));
+        assert_eq!(
+            choose(s, Files, Choice::Dock(Side::Right)).sides.right,
+            Some(PanelMode::FILES)
         );
     }
 
