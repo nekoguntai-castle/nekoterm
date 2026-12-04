@@ -342,6 +342,11 @@ impl Root {
             crate::rail_place::Place::default,
             crate::rail_place::Place::parse,
         );
+        // Where its window was: the same (a newer read, an import, replaces it).
+        let stored_origin = s(crate::rail_place::keys::WINDOW_BOUNDS)
+            .as_deref()
+            .and_then(crate::rail_place::parse_origin);
+        crate::rail_window::on_origin_settings(stored_origin, read_gen, cx);
         crate::rail_window::on_settings(stored_place, read_gen, cx);
         let now = crate::rail_window::place(cx);
         self.rail_moved(now, window, cx);
@@ -3246,7 +3251,9 @@ impl Root {
     }
 
     /// While the toolbar's grip is dragged over this window: where it would attach if let go
-    /// here (a band along that edge); nothing where it would float.
+    /// here (a band along that edge); nothing where it would float. Not for a grip dragged in
+    /// the floating toolbar's window: this window's pointer is stale then
+    /// (`rail_place::preview_edge`).
     pub(super) fn grip_preview(
         &self,
         window: &Window,
@@ -3259,14 +3266,13 @@ impl Root {
         let vp = window.viewport_size();
         let m = window.mouse_position();
         let body = self.body_rect(window);
-        let place = rail_place::snap(
+        let edge = rail_place::preview_edge(
+            self.rail,
             (f32::from(m.x), f32::from(m.y)),
             (f32::from(vp.width), f32::from(vp.height)),
             body,
-        );
-        let Place::Attached(edge) = place else {
-            return None;
-        };
+        )?;
+        let place = Place::Attached(edge);
         let p = self.palette;
         let t = rail_place::thickness(edge.orientation(), self.rail_labels());
         let band = div()

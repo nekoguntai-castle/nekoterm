@@ -998,7 +998,8 @@ pub fn focus(v: View, cx: &mut App) -> bool {
 
 /// After windows closed: a view window the system closed (not through [`close_by_user`] or
 /// [`reconcile`]) puts its view back on the rail (the toolbar's window: the toolbar back on the
-/// edge); with no terminal window left the rest close keeping their place.
+/// edge); with no terminal window left the rest close keeping their place; else the rest follow
+/// the terminal window used last of those left ([`follow_active`]).
 pub fn prune(cx: &mut App) {
     let gone = drop_stale(cx);
     if window_hub::is_quitting(cx) {
@@ -1023,6 +1024,11 @@ pub fn prune(cx: &mut App) {
             }
         });
     }
+    // A terminal window closed and no other may become active (its activation is what normally
+    // moves them): the view windows and the floating toolbar follow the terminal window used last
+    // of those left now, so none keeps drawing or acting on the closed one's root. On a later
+    // turn: this runs from a window's close.
+    later(follow_active, cx);
 }
 
 /// Esc in a view window: the keyboard goes back to the terminal window used last.
