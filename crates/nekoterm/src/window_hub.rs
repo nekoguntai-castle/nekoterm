@@ -2481,11 +2481,20 @@ pub fn on_manual_sync_completed(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    cx.update_global::<AppRuntime, _>(|rt, _| {
+    let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
+        // A completion older than one already recorded for this file (overlapping manual syncs)
+        // must not move the tracked stamp or revision backwards.
+        if !rt.sync_auto.accept_completion(path, revision, stamp) {
+            return false;
+        }
         rt.sync_auto.bump_generation();
         rt.sync_auto.clear_notifications();
         rt.sync_auto.mark_remote_synced_for_path(path, stamp);
+        true
     });
+    if !fresh {
+        return;
+    }
     if sync_auto_eligible_context(cx).is_some() {
         set_sync_auto_state(
             crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
@@ -2877,7 +2886,12 @@ fn finish_stale_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             .is_some_and(|(p, _)| crate::sync_auto::same_sync_path_str(&p, path));
         if same_path {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                if rt
+                    .sync_auto
+                    .accept_completion(path, outcome.revision, remote_stamp)
+                {
+                    rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                }
             });
         }
         if outcome.pulled + outcome.deleted_local > 0 {
@@ -3043,14 +3057,20 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             revision,
             remote_stamp,
         } => {
-            cx.update_global::<AppRuntime, _>(|rt, _| {
+            let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
+                if !rt.sync_auto.accept_completion(path, revision, remote_stamp) {
+                    return false;
+                }
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                true
             });
-            set_sync_auto_state(
-                crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
-                cx,
-            );
+            if fresh {
+                set_sync_auto_state(
+                    crate::sync_auto::AutoSyncState::Synced { revision, at_ms },
+                    cx,
+                );
+            }
         }
         AutoRunOutcome::Applied {
             outcome,
@@ -3059,17 +3079,26 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         } => {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
-            cx.update_global::<AppRuntime, _>(|rt, _| {
+            let fresh = cx.update_global::<AppRuntime, _>(|rt, _| {
+                if !rt
+                    .sync_auto
+                    .accept_completion(path, outcome.revision, remote_stamp)
+                {
+                    return false;
+                }
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+                true
             });
-            set_sync_auto_state(
-                crate::sync_auto::AutoSyncState::Synced {
-                    revision: outcome.revision,
-                    at_ms,
-                },
-                cx,
-            );
+            if fresh {
+                set_sync_auto_state(
+                    crate::sync_auto::AutoSyncState::Synced {
+                        revision: outcome.revision,
+                        at_ms,
+                    },
+                    cx,
+                );
+            }
         }
         AutoRunOutcome::Conflict {
             remote_revision,
