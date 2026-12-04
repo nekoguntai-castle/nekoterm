@@ -69,14 +69,14 @@ pub enum RowState {
     Inherited(Value),
     /// The profile holds a value that is not valid here (written by another build, or edited
     /// by hand); the resolver skips it, so the Settings value applies (carried).
-    Ignored(Value),
+    Ignored(Value, String),
 }
 
 impl RowState {
     /// The value the tab gets.
     pub fn effective(&self) -> &Value {
         match self {
-            RowState::Set(v) | RowState::Inherited(v) | RowState::Ignored(v) => v,
+            RowState::Set(v) | RowState::Inherited(v) | RowState::Ignored(v, _) => v,
         }
     }
 
@@ -113,13 +113,34 @@ pub fn profile_is_solid(profile: &Profile, global: &AppSettings) -> bool {
     ) >= crate::bg_effect::SOLID
 }
 
+/// Where the profile's value for `info` stands. Whether a value is used is the store's decision
+/// (`nekoterm_store::profiles::skipped_in_profile`, the list the resolver's skipping comes from),
+/// so this page cannot show a value as set that the resolver ignores.
 pub fn row_state(info: &SettingInfo, profile: &Profile, global: &AppSettings) -> RowState {
+    row_state_in(
+        info,
+        profile,
+        global,
+        &nekoterm_store::profiles::skipped_in_profile(profile),
+    )
+}
+
+/// [`row_state`] with the profile's skipped list already in hand: ask the store once per draw,
+/// not once per row.
+pub fn row_state_in(
+    info: &SettingInfo,
+    profile: &Profile,
+    global: &AppSettings,
+    skipped: &[nekoterm_store::profiles::SkippedValue],
+) -> RowState {
     let inherited = inherited_value(info, global);
     match profile.values.get(info.key) {
         None | Some(Value::Null) => RowState::Inherited(inherited),
         Some(v) if is_blank(info.key, v) => RowState::Inherited(inherited),
-        Some(v) if info.check_value(v) => RowState::Set(v.clone()),
-        Some(_) => RowState::Ignored(inherited),
+        Some(v) => match skipped.iter().find(|s| s.key == info.key) {
+            Some(s) => RowState::Ignored(inherited, s.reason.clone()),
+            None => RowState::Set(v.clone()),
+        },
     }
 }
 
@@ -198,9 +219,9 @@ pub fn status_text(
             }
         }
         RowState::Inherited(_) => format!("Inherited from Settings: {shown}"),
-        RowState::Ignored(_) => {
-            format!("The stored value is not valid here and is ignored. Uses Settings: {shown}")
-        }
+        RowState::Ignored(_, reason) => format!(
+            "Not in force: the stored value is not valid here ({reason}) and is ignored. Uses Settings: {shown}"
+        ),
     }
 }
 
@@ -637,9 +658,10 @@ impl SettingsDialog {
         let force = force || self.pf.synced_for.as_deref() != Some(profile.id.as_str());
         self.pf.synced_for = Some(profile.id.clone());
         let global = crate::app::settings(cx);
+        let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
         for info in profile_infos() {
             let waiting = self.pf.pending.has(info.key);
-            let state = row_state(info, &profile, &global);
+            let state = row_state_in(info, &profile, &global, &skipped);
             let v = state.effective().clone();
             match info.key {
                 "font_family" | "theme_id" => {
@@ -1333,8 +1355,10 @@ impl SettingsDialog {
                     format!("Settings in \"{}\"", display_text(&profile.name, 40)),
                     p,
                 ));
+                let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
                 for info in profile_infos() {
-                    values = values.child(self.pf_value_row(info, &profile, &global, p, cx));
+                    values =
+                        values.child(self.pf_value_row(info, &profile, &global, &skipped, p, cx));
                 }
             }
         }
@@ -1428,10 +1452,11 @@ impl SettingsDialog {
         info: &'static SettingInfo,
         profile: &Profile,
         global: &AppSettings,
+        skipped: &[nekoterm_store::profiles::SkippedValue],
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let state = row_state(info, profile, global);
+        let state = row_state_in(info, profile, global, skipped);
         let key = info.key;
         let control: AnyElement = match (key, info.kind) {
             (k, _) if super::background::is_profile_bg_key(k) => self
@@ -1490,7 +1515,7 @@ impl SettingsDialog {
                 .text_color(hsla(match state {
                     RowState::Set(_) => p.accent_fg,
                     RowState::Inherited(_) => p.text_dim,
-                    RowState::Ignored(_) => p.warn,
+                    RowState::Ignored(..) => p.warn,
                 }))
                 .child(status),
         );
@@ -1607,7 +1632,7 @@ mod tests {
             &profile(json!({"font_size": 99999.0})),
             &g,
         );
-        assert!(matches!(s, RowState::Ignored(_)));
+        assert!(matches!(s, RowState::Ignored(..)));
         assert!(s.can_clear());
         assert_eq!(s.effective(), &info("font_size").stored_value(&g));
         let wrong = row_state(
@@ -1615,7 +1640,7 @@ mod tests {
             &profile(json!({"cursor_style": "star"})),
             &g,
         );
-        assert!(matches!(wrong, RowState::Ignored(_)));
+        assert!(matches!(wrong, RowState::Ignored(..)));
     }
 
     #[test]
@@ -1636,7 +1661,24 @@ mod tests {
             "Set by this profile"
         );
         let bad = row_state(i, &profile(json!({"font_size": 1e9})), &g);
-        assert!(status_text(i, &bad, &no_themes, &no_env_labels).contains("not valid here"));
+        let line = status_text(i, &bad, &no_themes, &no_env_labels);
+        assert!(
+            line.contains("not valid here") && line.contains("it must be from"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_value_the_resolver_skips_is_never_shown_as_set() {
+        // Passes the registry's type and range check but is too long for the resolver.
+        let g = AppSettings::default();
+        let long = "x".repeat(600);
+        let p = profile(json!({"font_family": long}));
+        let s = row_state(info("font_family"), &p, &g);
+        assert!(matches!(s, RowState::Ignored(..)), "{s:?}");
+        let skipped = nekoterm_store::profiles::skipped_in_profile(&p);
+        assert!(skipped.iter().any(|k| k.key == "font_family"));
+        assert!(!status_text(info("font_family"), &s, &no_themes, &no_env_labels).contains("xxxx"));
     }
 
     #[test]

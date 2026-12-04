@@ -752,9 +752,13 @@ mod tests {
             )
         );
         // These two limits are literals in the code (no constant to read), so pin the text.
-        assert_eq!(r("auto_lock_minutes"), (0.0, 1440.0));
-        assert!(include_str!("settings_ui.rs").contains("0.0, 1440.0, 1.0"));
-        assert!(include_str!("root.rs").contains("auto_lock_minutes.min(1440)"));
+        assert_eq!(
+            r("auto_lock_minutes"),
+            (
+                0.0,
+                f64::from(nekoterm_store::settings::MAX_AUTO_LOCK_MINUTES)
+            )
+        );
         assert_eq!(r("scrollback_lines"), (0.0, 1_000_000.0));
         assert!(include_str!("settings_ui.rs").contains("1_000_000.0,"));
         assert!(include_str!("terminal.rs").contains("scrollback_lines.min(1_000_000)"));
