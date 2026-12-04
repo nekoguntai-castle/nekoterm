@@ -111,7 +111,7 @@ jobs:
 
       - name: Build GUI and seed binaries
         run: |
-          cargo build --release -p nekoterm
+          cargo build --release -p nekoterm --features test-hooks
           cargo test --release -p nekoterm-seed --lib --no-run
 
       - name: Stamp third_party trees

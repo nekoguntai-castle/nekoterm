@@ -13,6 +13,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
+. "$ROOT/scripts/lib-test-hooks.sh"
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.

@@ -499,6 +499,9 @@ struct Prompt {
     note: Option<String>,
     /// A Yes / No question (a new host key): its keys and the quiet period. No fields then.
     keys: Option<YesNoKeys>,
+    /// Why saved passwords are not used, as last read: the shape (fit rule) and the box drawn from
+    /// it say the same thing. Refreshed at the start of each render.
+    keychain: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -1031,12 +1034,9 @@ pub struct SshView {
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
 const OFFER_LIFETIME_SECS: u64 = 120;
 
-/// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts.
+/// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts (a `test-hooks` build only).
 fn offer_lifetime() -> std::time::Duration {
-    let secs = std::env::var("NEKOTERM_OFFER_SECONDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(OFFER_LIFETIME_SECS);
+    let secs = crate::update::hooks::offer_seconds().unwrap_or(OFFER_LIFETIME_SECS);
     std::time::Duration::from_secs(secs)
 }
 
@@ -3608,6 +3608,7 @@ impl SshView {
             cur: 0,
             note: None,
             keys: yes_no.then(|| YesNoKeys::new(std::time::Instant::now())),
+            keychain: crate::lasting_status::keychain_reason(),
             _subs: subs,
         });
         // Ask for the keyboard; the root gives it to the prompt's field only if this is the
@@ -4402,12 +4403,23 @@ impl SshView {
     /// the *server* talking: it gets a yellow "SERVER" badge, a thick yellow border and a
     /// warning, every server line is prefixed with `| ` and its prompt with `> `, and the server's
     /// name is never used as the title. Nothing the server writes can look like our own dialogs.
-    fn prompt_text(req: Option<&PromptReq>, cur: usize, pal: &Palette) -> PromptText {
+    fn prompt_text(
+        req: Option<&PromptReq>,
+        cur: usize,
+        keychain: Option<&str>,
+        pal: &Palette,
+    ) -> PromptText {
         let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
         let mut title = String::new();
         let mut hint = String::from("Enter to confirm, Esc to cancel");
         let mut server_hop: Option<String> = None;
         let mut danger = false;
+        // Why no saved password was offered (a lasting status of the session, not a one-time note).
+        let keychain_line = |lines: &mut Vec<(String, nekoterm_store::Color)>| {
+            if let Some(l) = crate::lasting_status::keychain_prompt_line(keychain) {
+                lines.push((l, pal.warn));
+            }
+        };
         match req {
             Some(PromptReq::Password { req, .. }) => {
                 title = format!(
@@ -4421,6 +4433,7 @@ impl SshView {
                         pal.danger,
                     ));
                 }
+                keychain_line(&mut lines);
             }
             Some(PromptReq::Passphrase { req, .. }) => {
                 title = format!("Key passphrase, asked by {}", req.hop.describe());
@@ -4431,6 +4444,7 @@ impl SshView {
                         pal.danger,
                     ));
                 }
+                keychain_line(&mut lines);
             }
             Some(PromptReq::Kbd { req, .. }) => {
                 server_hop = Some(req.hop.describe());
@@ -4443,6 +4457,9 @@ impl SshView {
                         .map(|l| (format!("| {l}"), pal.server_text)),
                 );
                 hint = "Enter to send your answer to the server, Esc to cancel".into();
+                if crate::connect::prompter::is_single_password_prompt(req) {
+                    keychain_line(&mut lines);
+                }
             }
             Some(PromptReq::Unknown { info, .. }) => {
                 title = format!("Unknown host {}", info.hop.describe());
@@ -4551,6 +4568,7 @@ impl SshView {
             p.fields.get(p.cur).is_some(),
             p.note.as_deref(),
             p.keys.is_some(),
+            p.keychain.as_deref(),
             pal,
         )
     }
@@ -4572,7 +4590,7 @@ impl SshView {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Vec<AnyElement>, Option<AnyElement>) {
-        let t = Self::prompt_text(p.req.as_ref(), p.cur, pal);
+        let t = Self::prompt_text(p.req.as_ref(), p.cur, p.keychain.as_deref(), pal);
         let id = p.id;
         let server = t.server_hop.is_some();
         let border = if t.danger {
@@ -5482,9 +5500,10 @@ fn prompt_shape_of(
     has_field: bool,
     note: Option<&str>,
     yes_no: bool,
+    keychain: Option<&str>,
     pal: &Palette,
 ) -> Shape {
-    let t = SshView::prompt_text(req, cur, pal);
+    let t = SshView::prompt_text(req, cur, keychain, pal);
     let mut rows = Vec::new();
     rows.push(match &t.server_hop {
         Some(h) => Row::text(&format!("SERVER  {h} asks:")),
@@ -5527,6 +5546,11 @@ fn shared_id(i: usize) -> gpui::SharedString {
 
 impl Render for SshView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The status of the keychain may have changed since the question was asked: it drops or
+        // gains its line here, and the fit rule and the box read the same value.
+        if let Some(p) = self.prompt.as_mut() {
+            p.keychain = crate::lasting_status::keychain_reason();
+        }
         if self.bound_window != Some(window.window_handle().window_id()) {
             self.rebind_window_subs(window, cx);
         }
@@ -6798,7 +6822,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn new_host_key() -> Shape {
@@ -6813,7 +6837,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, false, None, true, &pal())
+        prompt_shape_of(Some(&req), 0, false, None, true, None, &pal())
     }
 
     fn user_name() -> Shape {
@@ -6825,7 +6849,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn changed_host_key() -> Shape {
@@ -6846,7 +6870,7 @@ mod question_shape_tests {
             },
             reply,
         };
-        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+        prompt_shape_of(Some(&req), 0, true, None, false, None, &pal())
     }
 
     fn banner() -> Shape {
@@ -6899,6 +6923,56 @@ mod question_shape_tests {
         assert!(
             min_width(&new_host_key(), FS) >= 50.0 * cw,
             "fingerprint on one line"
+        );
+    }
+
+    #[test]
+    fn the_password_question_with_the_keychain_line_still_fits_a_quarter_pane() {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Password {
+            req: PasswordRequest {
+                hop: hop(),
+                attempt: 2,
+            },
+            reply,
+        };
+        // The worst case: the longest reason the line can carry (it is cut at 160 characters).
+        let long = "The system keychain did not answer, so saved passwords are not used and you will be asked for them. ".repeat(5);
+        let with = prompt_shape_of(Some(&req), 0, true, None, false, Some(&long), &pal());
+        let without = prompt_shape_of(Some(&req), 0, true, None, false, None, &pal());
+        assert_eq!(with.rows.len(), without.rows.len() + 1, "one more row");
+        for size in [FULL, HALF_W, HALF_H, QUARTER] {
+            assert!(fits_with_margin(&with, size), "with the line at {size:?}");
+        }
+    }
+
+    #[test]
+    fn a_keyboard_interactive_password_round_gets_the_keychain_line_and_other_rounds_do_not() {
+        let mk = |text: &str| {
+            let (reply, _rx) = oneshot::channel();
+            PromptReq::Kbd {
+                req: nekoterm_core::ssh::KbdIntRequest {
+                    hop: hop(),
+                    name: nekoterm_core::ssh::Untrusted::line("", 80),
+                    instructions: nekoterm_core::ssh::Untrusted::line("", 80),
+                    prompts: vec![nekoterm_core::ssh::KbdPrompt {
+                        text: nekoterm_core::ssh::Untrusted::line(text, 200),
+                        echo: false,
+                    }],
+                },
+                reply,
+            }
+        };
+        let has_line = |r: &PromptReq| {
+            SshView::prompt_text(Some(r), 0, Some("keychain down"), &pal())
+                .lines
+                .iter()
+                .any(|(l, _)| l.starts_with("Saved passwords are not being used"))
+        };
+        assert!(has_line(&mk("Password: ")));
+        assert!(
+            !has_line(&mk("Verification code: ")),
+            "a one-time code is not a saved password"
         );
     }
 
