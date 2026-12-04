@@ -146,6 +146,9 @@ pub enum AutoDecision {
     NeedsInitialSync,
 }
 
+/// Path, revision and remote `(len, modified_ms)` stamp of the newest recorded sync completion.
+pub type SyncedRevision = (String, u64, Option<(u64, Option<i128>)>);
+
 /// Mutable runtime guard coordinating debounce, 2-poll remote metadata stability, dialog pause,
 /// toast deduplication, and stale-task generation cancellation.
 #[derive(Debug, Default)]
@@ -163,6 +166,10 @@ pub struct AutoSyncGuard {
     pub last_remote_stamp: Option<(u64, Option<i128>)>,
     pub pending_stamp: Option<(u64, Option<i128>)>,
     pub local_dirty_since: Option<Instant>,
+    /// Newest sync revision a completion recorded for `last_synced_path`, with the remote stamp
+    /// it was recorded with. Lets [`Self::accept_completion`] drop an older completion that
+    /// arrives after a newer one for the same file.
+    pub last_synced_revision: Option<SyncedRevision>,
 }
 
 pub fn same_sync_path_str(a: &str, b: &str) -> bool {
@@ -203,6 +210,7 @@ impl AutoSyncGuard {
     pub fn reset_path_tracking(&mut self) -> u64 {
         self.last_synced_path = None;
         self.last_remote_stamp = None;
+        self.last_synced_revision = None;
         self.last_notified_conflict_rev = None;
         self.last_notified_attention = None;
         self.bump_generation()
@@ -223,6 +231,33 @@ impl AutoSyncGuard {
         if let Some(st) = stamp {
             self.mark_remote_synced(st);
         }
+    }
+
+    /// Decide whether a finished sync (`revision`, remote `stamp`) may update the tracked state,
+    /// and record it when so.
+    ///
+    /// Two syncs to the same file can finish out of order (their applies are serialised by the
+    /// store, their completions are not). A completion is stale, and must be ignored, only when
+    /// all of these hold: it is for the same path as the newest recorded completion, its revision
+    /// is lower, and both remote mtimes are known and its mtime is not newer. A deleted and
+    /// recreated sync file restarts at a low revision but has a newer mtime, so it is accepted;
+    /// unknown mtimes cannot prove staleness, so they are accepted too.
+    pub fn accept_completion(
+        &mut self,
+        path: &str,
+        revision: u64,
+        stamp: Option<(u64, Option<i128>)>,
+    ) -> bool {
+        if let Some((p, rec_rev, rec_stamp)) = &self.last_synced_revision
+            && same_sync_path_str(p, path)
+            && revision < *rec_rev
+            && let (Some((_, Some(old_m))), Some((_, Some(new_m)))) = (rec_stamp, stamp)
+            && new_m <= *old_m
+        {
+            return false;
+        }
+        self.last_synced_revision = Some((path.trim().to_string(), revision, stamp));
+        true
     }
 
     /// True when changing the configured sync path to `new_path` requires resetting remote
@@ -463,6 +498,42 @@ mod tests {
         g.reset_path_tracking();
         assert!(g.last_synced_path.is_none());
         assert!(g.should_reset_path_tracking("/sync/one.nekosync"));
+    }
+
+    #[test]
+    fn older_completion_for_same_file_is_ignored() {
+        let mut g = AutoSyncGuard::default();
+        let p = "/sync/one.nekosync";
+        // B (revision 6, newer stamp) completes first, then A (revision 5, older stamp).
+        assert!(g.accept_completion(p, 6, Some((200, Some(2000)))));
+        g.mark_remote_synced_for_path(p, Some((200, Some(2000))));
+        assert!(!g.accept_completion(p, 5, Some((190, Some(1000)))));
+        assert_eq!(g.last_remote_stamp, Some((200, Some(2000))));
+        // Same revision again (repeat completion) is fine.
+        assert!(g.accept_completion(p, 6, Some((200, Some(2000)))));
+        // A newer revision is accepted.
+        assert!(g.accept_completion(p, 7, Some((210, Some(3000)))));
+    }
+
+    #[test]
+    fn recreated_sync_file_restarting_at_revision_one_is_accepted() {
+        let mut g = AutoSyncGuard::default();
+        let p = "/sync/one.nekosync";
+        assert!(g.accept_completion(p, 9, Some((200, Some(2000)))));
+        // File deleted and recreated: revision restarts, but its mtime is newer.
+        assert!(g.accept_completion(p, 1, Some((90, Some(5000)))));
+        assert!(g.accept_completion(p, 2, Some((95, Some(6000)))));
+    }
+
+    #[test]
+    fn completion_for_another_path_or_after_reset_is_accepted() {
+        let mut g = AutoSyncGuard::default();
+        assert!(g.accept_completion("/a.nekosync", 9, Some((1, Some(2000)))));
+        assert!(g.accept_completion("/b.nekosync", 1, Some((1, Some(1000)))));
+        g.reset_path_tracking();
+        assert!(g.accept_completion("/b.nekosync", 1, Some((1, Some(500)))));
+        // Unknown stamps cannot prove staleness.
+        assert!(g.accept_completion("/b.nekosync", 0, None));
     }
 
     #[test]
