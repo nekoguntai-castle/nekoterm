@@ -10,6 +10,8 @@ cp /fixture/hostkeys/* /etc/fixture-ssh/ && chmod 600 /etc/fixture-ssh/*_key
 cp /fixture/ca.pub /etc/fixture-ssh/ca.pub
 # Unlock the account (password auth) and set the password.
 echo 'tester:secret-pw' | chpasswd
+# Alpine 3.25 ships PAM's configs in /usr/lib/pam.d and no /etc/pam.d; /etc/pam.d/sshd still wins over them.
+mkdir -p /etc/pam.d
 # PAM: keyboard-interactive. The default stack prompts once ("Password:").
 # With MULTI_PROMPT=1 the stack asks for the password and then a verification code (424242), to exercise multi-round auth.
 if [ "$MULTI_PROMPT" = 1 ]; then
