@@ -247,7 +247,9 @@ const DRAIN_PENDING_MAX: usize = 64 * 1024;
 
 enum St {
     Idle,
+    /// An offer is open (or being answered). It is the transfer `id` the events belong to.
     Offered {
+        id: TransferId,
         trig: Trigger,
         held: Vec<u8>,
         /// Everything that arrived after the signature, in order (output and other events).
@@ -255,7 +257,11 @@ enum St {
         buffered_len: usize,
         since: Instant,
     },
-    Running(Box<dyn Machine>),
+    /// The transfer `id` is running on `m`.
+    Running {
+        id: TransferId,
+        m: Box<dyn Machine>,
+    },
     /// After an abort: protocol leftovers are swallowed. Text-looking bytes after the last
     /// protocol-only byte wait in `pending` and are shown only after a quiet gap (the remote tool
     /// has stopped); more protocol bytes discard them (they were part of the stream).
@@ -304,8 +310,6 @@ struct Task {
     opts: InbandOptions,
     det: Detector,
     st: St,
-    /// The offer or running transfer the events belong to.
-    cur_id: Option<TransferId>,
     ids: Arc<AtomicU64>,
     detect_on: bool,
     /// The link is down or starting over: no offer may start until it is up again.
@@ -437,7 +441,6 @@ impl Task {
             ev_tx,
             opts,
             st: St::Idle,
-            cur_id: None,
             ids,
             detect_on,
             link_down: false,
@@ -470,8 +473,7 @@ impl Task {
         self.emit(InbandEvent::Transfer { id, event }).await;
     }
 
-    async fn emit_tx(&mut self, evs: Vec<TransferEvent>) {
-        let id = self.cur_id.unwrap_or(0);
+    async fn emit_tx(&mut self, id: TransferId, evs: Vec<TransferEvent>) {
         for e in evs {
             self.emit_tev(id, e).await;
         }
@@ -533,6 +535,14 @@ impl Task {
             .unwrap_or_else(|| PipeProps::of_session(self.session.as_ref()))
     }
 
+    /// The offer or running transfer the events belong to: it lives in the state that has it.
+    fn cur_id(&self) -> Option<TransferId> {
+        match &self.st {
+            St::Offered { id, .. } | St::Running { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     fn reset_detector(&mut self) {
         self.det = Detector::new(self.opts.detector.clone());
     }
@@ -541,7 +551,7 @@ impl Task {
         match &self.st {
             St::Idle => self.det.deadline(),
             St::Offered { since, .. } => Some(*since + self.opts.offer_timeout),
-            St::Running(m) => m.deadline(),
+            St::Running { m, .. } => m.deadline(),
             St::Draining { since, last, .. } => Some((*last + DRAIN_QUIET).min(*since + DRAIN_MAX)),
             St::Closed => None,
         }
@@ -597,7 +607,7 @@ impl Task {
 
     async fn pump(&mut self) {
         loop {
-            let want = matches!(&self.st, St::Running(m) if m.wants_pump());
+            let want = matches!(&self.st, St::Running { m, .. } if m.wants_pump());
             if !want
                 || self.queued.load(Ordering::Acquire) >= HIGH_WATER
                 || self.wfail_gen.load(Ordering::Acquire) == self.wgen.load(Ordering::Acquire)
@@ -611,7 +621,7 @@ impl Task {
 
     /// Run `f` on the machine, then deliver its events and output and act on a phase change.
     async fn call(&mut self, f: impl FnOnce(&mut dyn Machine, &mut Io)) {
-        let St::Running(mut m) = std::mem::replace(&mut self.st, St::Idle) else {
+        let St::Running { id, mut m } = std::mem::replace(&mut self.st, St::Idle) else {
             return;
         };
         let mut out = Vec::new();
@@ -632,12 +642,9 @@ impl Task {
             self.epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.queue(out);
-        self.emit_tx(events).await;
-        if phase != Phase::Running {
-            self.cur_id = None;
-        }
+        self.emit_tx(id, events).await;
         match phase {
-            Phase::Running => self.st = St::Running(m),
+            Phase::Running => self.st = St::Running { id, m },
             Phase::Done => {
                 let rest = m.take_rest();
                 self.st = St::Idle;
@@ -662,7 +669,7 @@ impl Task {
     /// the protocol's abort (the pipe is gone or does not read). `drain`: the pipe is alive, so
     /// protocol leftovers are swallowed for a while.
     async fn fail_running(&mut self, reason: FailReason, drain: bool) {
-        let St::Running(mut m) = std::mem::replace(&mut self.st, St::Idle) else {
+        let St::Running { id, mut m } = std::mem::replace(&mut self.st, St::Idle) else {
             return;
         };
         let mut out = Vec::new();
@@ -686,8 +693,7 @@ impl Task {
             })
             .collect();
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.emit_tx(events).await;
-        self.cur_id = None;
+        self.emit_tx(id, events).await;
         if drain {
             self.st = draining(tnow());
         } else {
@@ -707,7 +713,7 @@ impl Task {
                     *buffered_len += b.len();
                     buffered.push(SessionEvent::Data(b));
                 }
-                St::Running(_) => {
+                St::Running { .. } => {
                     self.call(move |m, io| m.input(io, &b)).await;
                 }
                 St::Draining {
@@ -763,7 +769,9 @@ impl Task {
                     SessionEvent::StateChanged(StateChange::Connecting | StateChange::LinkDown) => {
                         self.link_down = true;
                         match &self.st {
-                            St::Running(_) => self.fail_running(FailReason::LinkLost, false).await,
+                            St::Running { .. } => {
+                                self.fail_running(FailReason::LinkLost, false).await
+                            }
                             St::Offered { .. } => self.end_offer(OfferEnd::LinkLost).await,
                             _ => {}
                         }
@@ -829,14 +837,14 @@ impl Task {
                 let held = self.det.flush();
                 self.emit_data(Bytes::from(held)).await;
             }
-            St::Offered { held, buffered, .. } => {
+            St::Offered {
+                id, held, buffered, ..
+            } => {
                 self.release_raw(held, buffered).await;
-                if let Some(id) = self.cur_id.take() {
-                    self.emit_tev(id, TransferEvent::Cancelled { by_user: false })
-                        .await;
-                }
+                self.emit_tev(id, TransferEvent::Cancelled { by_user: false })
+                    .await;
             }
-            running @ St::Running(_) => {
+            running @ St::Running { .. } => {
                 // The pipe is gone: the abort bytes are not sent; the result is a failure.
                 self.st = running;
                 self.fail_running(FailReason::SessionEnded, false).await;
@@ -899,9 +907,9 @@ impl Task {
             source: OfferSource::Detected,
         };
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        self.cur_id = Some(id);
         self.last_offer = Some(now);
         self.st = St::Offered {
+            id,
             trig,
             held,
             buffered: Vec::new(),
@@ -918,7 +926,7 @@ impl Task {
                 self.emit_data(Bytes::from(held)).await;
             }
             St::Offered { .. } => self.end_offer(OfferEnd::Expire).await,
-            St::Running(_) => self.call(|m, io| m.tick(io)).await,
+            St::Running { .. } => self.call(|m, io| m.tick(io)).await,
             St::Draining { .. } => {
                 // Quiet (or out of time): the remote tool is done. Show what it said last.
                 let St::Draining { held, .. } = std::mem::replace(&mut self.st, St::Idle) else {
@@ -935,6 +943,7 @@ impl Task {
     /// and exactly once, and offers are suppressed for the rest of it and for a quiet period.
     async fn end_offer(&mut self, how: OfferEnd) {
         let St::Offered {
+            id,
             trig,
             held,
             buffered,
@@ -943,7 +952,6 @@ impl Task {
         else {
             return;
         };
-        let id = self.cur_id.take().unwrap_or(0);
         self.reset_detector();
         if let OfferEnd::Abort { announce } = how {
             if trig.protocol == Protocol::Trzsz {
@@ -1060,7 +1068,6 @@ impl Task {
                 // Bytes the detector still withholds are the terminal's: show them first.
                 let held = self.det.flush();
                 self.emit_data(Bytes::from(held)).await;
-                self.cur_id = Some(id);
                 let m = build_machine(
                     protocol,
                     role,
@@ -1068,10 +1075,10 @@ impl Task {
                     self.opts.limits.clone(),
                     tnow(),
                 );
-                self.st = St::Running(m);
+                self.st = St::Running { id, m };
             }
             Cmd::Accept(id, role) => {
-                if self.cur_id != Some(id) {
+                if self.cur_id() != Some(id) {
                     self.ignore(ControlKind::Accept, Some(id), IgnoreReason::UnknownId)
                         .await;
                     return;
@@ -1101,6 +1108,7 @@ impl Task {
                     .await;
                     // The remote is told to stop: the offer ends here, with this one final event.
                     self.st = St::Offered {
+                        id,
                         trig,
                         held,
                         buffered_len: 0,
@@ -1121,7 +1129,7 @@ impl Task {
                     self.opts.limits.clone(),
                     tnow(),
                 );
-                self.st = St::Running(m);
+                self.st = St::Running { id, m };
                 self.call(move |m, io| m.input(io, &held)).await;
                 for ev in buffered {
                     // Input while the transfer runs; if it ended on the first bytes, the rest is
@@ -1130,7 +1138,7 @@ impl Task {
                 }
             }
             Cmd::Decline(id, abort_remote) => {
-                if self.cur_id != Some(id) {
+                if self.cur_id() != Some(id) {
                     self.ignore(ControlKind::Decline, Some(id), IgnoreReason::UnknownId)
                         .await;
                 } else if !matches!(self.st, St::Offered { .. }) {
@@ -1143,14 +1151,14 @@ impl Task {
                 }
             }
             Cmd::Cancel(id) => {
-                if self.cur_id != Some(id) {
+                if self.cur_id() != Some(id) {
                     self.ignore(ControlKind::Cancel, Some(id), IgnoreReason::UnknownId)
                         .await;
                     return;
                 }
                 match &self.st {
                     St::Offered { .. } => self.end_offer(OfferEnd::Abort { announce: true }).await,
-                    St::Running(_) => self.call(|m, io| m.control(io, Control::Cancel)).await,
+                    St::Running { .. } => self.call(|m, io| m.control(io, Control::Cancel)).await,
                     _ => {
                         self.ignore(ControlKind::Cancel, Some(id), IgnoreReason::UnknownId)
                             .await
@@ -1158,10 +1166,10 @@ impl Task {
                 }
             }
             Cmd::Skip(id) => {
-                if self.cur_id != Some(id) {
+                if self.cur_id() != Some(id) {
                     self.ignore(ControlKind::Skip, Some(id), IgnoreReason::UnknownId)
                         .await;
-                } else if matches!(self.st, St::Running(_)) {
+                } else if matches!(self.st, St::Running { .. }) {
                     self.call(|m, io| m.control(io, Control::Skip)).await;
                 } else {
                     self.ignore(ControlKind::Skip, Some(id), IgnoreReason::NotRunning)
