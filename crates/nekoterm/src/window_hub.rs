@@ -1477,6 +1477,78 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     }
 }
 
+/// What to do with `session-restore.json` given every live window: one snapshot of all of them,
+/// in window order. Windows that are closing, still starting or on a temporary profile are left
+/// out. The setting is read from the runtime (not one window's copy). `final_write` is the app
+/// quit, where "no tabs anywhere" or "setting off" removes the file; see `plan_save`.
+pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restore::SaveAction {
+    use crate::layouts_ui::StartupRestoreMode;
+    use crate::session_restore::{SaveAction, plan_save};
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return SaveAction::Skip;
+    };
+    if app::is_temporary(cx) {
+        return SaveAction::Skip;
+    }
+    let mut any_ready = false;
+    let mut windows = Vec::new();
+    for (_, _, root) in live_windows(cx) {
+        let Some(root) = root.upgrade() else {
+            continue;
+        };
+        let root = root.read(cx);
+        if !root.session_save_ready() {
+            continue;
+        }
+        any_ready = true;
+        windows.extend(root.session_window(cx));
+    }
+    plan_save(
+        StartupRestoreMode::from_settings(&rt.settings) == StartupRestoreMode::LastSession,
+        any_ready.then_some(windows),
+        final_write,
+    )
+}
+
+/// Write `session-restore.json` right away with every open window (app quit).
+fn write_session_snapshot_now(cx: &App) {
+    use crate::session_restore::{self as sr, SaveAction};
+    let action = session_save_action(true, cx);
+    if matches!(action, SaveAction::Skip) {
+        return;
+    }
+    let Ok(dir) = nekoterm_store::default_data_dir() else {
+        return;
+    };
+    let save_gen = sr::next_save_gen();
+    match action {
+        SaveAction::Skip => {}
+        SaveAction::Remove => sr::remove_gen(&dir, save_gen),
+        SaveAction::Write(snap) => {
+            if let Err(e) = sr::sync_file_gen(&dir, Some(&snap), save_gen) {
+                eprintln!("nekoterm: could not save session-restore snapshot: {e}");
+            }
+        }
+    }
+}
+
+/// A window was closed while the app keeps running: have another open window save the session
+/// without it (a closing window is already left out of the snapshot).
+pub fn schedule_session_save_after_close(cx: &mut App) {
+    for (_, handle, root) in live_windows(cx) {
+        let Some(entity) = root.upgrade() else {
+            continue;
+        };
+        if !entity.read(cx).session_save_ready() || entity.read(cx).session_window_closing() {
+            continue;
+        }
+        let _ = handle.update(cx, |_, _, cx| {
+            entity.update(cx, |r, cx| r.schedule_session_save(cx));
+        });
+        return;
+    }
+}
+
 pub fn quit_now_all(install: bool, cx: &mut App) {
     if is_quitting(cx) {
         return;
@@ -1496,16 +1568,8 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         rt.quitting = true;
         std::mem::take(&mut rt.cleanups)
     });
-    // Flush the session-restore snapshot before SFTP shutdown waits while tabs are intact.
-    if let Some(handle) =
-        active_window_handle(cx).or_else(|| live_windows(cx).into_iter().next().map(|(_, h, _)| h))
-    {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.write_session_snapshot_now(cx));
-            }
-        });
-    }
+    // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
+    write_session_snapshot_now(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
@@ -2509,7 +2573,7 @@ fn on_local_store_changed_for_sync(cx: &mut App) {
         return;
     }
     let (paused, in_flight) = cx.try_global::<AppRuntime>().map_or((true, false), |rt| {
-        (rt.sync_auto.paused_by_dialog, rt.sync_auto.in_flight)
+        (rt.sync_auto.paused_by_dialog, rt.sync_auto.worker_running)
     });
     if paused {
         return;
@@ -2585,7 +2649,7 @@ fn ensure_sync_auto_poll_timer(cx: &mut App) {
                     false,
                     rt.sync_auto.paused_by_dialog,
                     true,
-                    rt.sync_auto.in_flight,
+                    rt.sync_auto.worker_running,
                     rt.manual_apply_in_flight,
                 ) {
                     return None;
@@ -2678,7 +2742,10 @@ fn handle_remote_poll_stat(
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
     };
-    if rt.sync_auto.generation != epoch || rt.sync_auto.paused_by_dialog || rt.sync_auto.in_flight {
+    if rt.sync_auto.generation != epoch
+        || rt.sync_auto.paused_by_dialog
+        || rt.sync_auto.worker_running
+    {
         return;
     }
     match stat_res {
@@ -2757,16 +2824,15 @@ fn trigger_auto_sync_run(cx: &mut App) {
         false,
         rt.sync_auto.paused_by_dialog,
         unlocked,
-        rt.sync_auto.in_flight,
+        rt.sync_auto.worker_running,
         rt.manual_apply_in_flight,
     ) {
         return;
     }
     let epoch = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.sync_auto.in_flight = true;
         rt.sync_auto.local_dirty_since = None;
         rt.sync_auto.pending_rerun = false;
-        rt.sync_auto.generation
+        rt.sync_auto.begin_worker()
     });
     set_sync_auto_state(crate::sync_auto::AutoSyncState::Syncing, cx);
 
@@ -2784,16 +2850,52 @@ fn trigger_auto_sync_run(cx: &mut App) {
             .await;
 
         let _ = cx.update(|cx| {
-            let stale = cx
-                .try_global::<AppRuntime>()
-                .is_none_or(|rt| rt.sync_auto.generation != epoch);
-            if stale {
-                return;
+            // The worker is over whatever happened to its generation; only then is another allowed.
+            let current = cx.try_global::<AppRuntime>().is_some()
+                && cx.update_global::<AppRuntime, _>(|rt, _| rt.sync_auto.finish_worker(epoch));
+            if current {
+                finish_auto_sync_run(&path, out, cx);
+            } else {
+                finish_stale_auto_sync_run(&path, out, cx);
             }
-            finish_auto_sync_run(&path, out, cx);
         });
     })
     .detach();
+}
+
+/// A worker finished after its generation was bumped (dialog opened, manual sync started, settings
+/// changed). Its UI effects (state, toasts, retries) are dropped, but `apply_sync` already changed
+/// the store and the remote file, so the bookkeeping that keeps both consistent still runs.
+fn finish_stale_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
+    if let AutoRunOutcome::Applied {
+        outcome,
+        remote_stamp,
+        layouts,
+    } = out
+    {
+        let same_path = sync_auto_eligible_context(cx)
+            .is_some_and(|(p, _)| crate::sync_auto::same_sync_path_str(&p, path));
+        if same_path {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
+            });
+        }
+        if outcome.pulled + outcome.deleted_local > 0 {
+            if let Some(lays) = layouts {
+                update_runtime_layouts(lays, cx);
+                broadcast_layouts_changed(None, cx);
+            }
+            reload_all(true, None, cx);
+            broadcast_bookmarks_changed(cx);
+        }
+    }
+    // Whatever stopped the worker from being current may be over by now; reconcile re-checks.
+    let can_resume = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| !rt.sync_auto.paused_by_dialog && rt.manual_apply_in_flight == 0);
+    if can_resume {
+        sync_auto_reconcile(true, cx);
+    }
 }
 
 fn classify_store_error(err: &nekoterm_store::Error) -> crate::sync_auto::AutoSyncAttention {
@@ -2942,7 +3044,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             remote_stamp,
         } => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
@@ -2959,7 +3060,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             refresh_ui = outcome.pulled + outcome.deleted_local > 0;
             pulled_layouts = layouts;
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.clear_notifications();
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
             });
@@ -2977,7 +3077,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
             remote_stamp,
         } => {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = false;
                 rt.sync_auto.mark_remote_synced_for_path(path, remote_stamp);
                 rt.sync_auto.take_conflict_toast_needed(remote_revision)
@@ -2998,7 +3097,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         }
         AutoRunOutcome::Attention(reason) => {
             let should_toast = cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = false;
                 rt.sync_auto.take_attention_toast_needed(&reason)
             });
@@ -3012,7 +3110,6 @@ fn finish_auto_sync_run(path: &str, out: AutoRunOutcome, cx: &mut App) {
         }
         AutoRunOutcome::Retry => {
             cx.update_global::<AppRuntime, _>(|rt, _| {
-                rt.sync_auto.in_flight = false;
                 rt.sync_auto.pending_rerun = true;
             });
         }

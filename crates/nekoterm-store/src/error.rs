@@ -26,6 +26,9 @@ pub enum Error {
     AlreadyExists { kind: &'static str, id: String },
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// A sync wrote the shared sync file but then failed to update this computer.
+    #[error("the sync file was updated, but this computer was not ({cause}); nothing was lost, sync again to finish")]
+    RemoteUpdatedLocalFailed { cause: String },
     #[error("{0} is built in and read-only")]
     ReadOnly(String),
     #[error("moving a group beneath itself or its own descendant would create a cycle")]

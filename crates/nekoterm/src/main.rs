@@ -296,7 +296,9 @@ fn main() -> std::process::ExitCode {
                             .collect();
                         Some(r)
                     }
-                    root::Initial::Stream(_) | root::Initial::Open(_) => None,
+                    root::Initial::Stream(_)
+                    | root::Initial::Open(_)
+                    | root::Initial::RestoredWindow(_) => None,
                 })
                 .collect(),
             stream: stream_texts,

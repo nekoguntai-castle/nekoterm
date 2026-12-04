@@ -10,6 +10,7 @@
 //! `/dev/fd` with `read_dir` and collects the numbers in a `Vec` after the fork,
 //! i.e. it allocates and takes locks in the child (not async-signal-safe).
 
+use super::dir_check::{Admission, DirCheck, StuckChecks};
 use crate::spec::SpawnSpec;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -108,7 +109,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
     let home = crate::platform::home_from_pairs(&spec.env, false);
     let mut cwds = Vec::new();
     for d in spec.cwd.iter().cloned().chain(home) {
-        if is_dir_bounded(&d, DIR_CHECK_WAIT) {
+        if is_dir_bounded(&d, DIR_CHECK_WAIT).keep() {
             cwds.push(cstr(d.as_os_str())?);
         }
     }
@@ -131,24 +132,42 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
 
 /// How long the start directory is given to answer `stat`.
 const DIR_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
-/// Checks abandoned on a hung mount that are still stuck: past this many, no more are started.
-const MAX_STUCK_CHECKS: usize = 4;
-static STUCK_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The checks abandoned on a hung mount that are still stuck, by path (see `dir_check`).
+fn stuck_checks() -> &'static std::sync::Mutex<StuckChecks> {
+    static STUCK: std::sync::OnceLock<std::sync::Mutex<StuckChecks>> = std::sync::OnceLock::new();
+    STUCK.get_or_init(|| std::sync::Mutex::new(StuckChecks::default()))
+}
+
+fn lock_stuck() -> std::sync::MutexGuard<'static, StuckChecks> {
+    stuck_checks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
 /// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
-/// and given up on after `wait`: "not a directory" then, and the next candidate (the home
-/// directory) is used. A few stuck helpers are tolerated, never a growing pile.
-fn is_dir_bounded(dir: &Path, wait: std::time::Duration) -> bool {
+/// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
+/// directory) is used. Stuck helpers are counted per path: a path at or below one that hung is
+/// not asked again (`Hung`), any other path is still checked, and only when many helpers are
+/// stuck at once is a check skipped (`Unknown`). Only `Dir` keeps the folder: an unchecked one is
+/// not passed on, because the child's `chdir` on a dead mount would block the tab being opened.
+/// (Canonicalising the path first would be a blocking `stat` itself, so it is not done.)
+fn is_dir_bounded(dir: &Path, wait: std::time::Duration) -> DirCheck {
     let path = dir.to_path_buf();
-    answer_within(wait, move || path.is_dir())
+    answer_within(dir, wait, move || path.is_dir())
 }
 
-/// `probe`'s answer, or `false` when it has not come within `wait` (or no helper may be started).
-fn answer_within(wait: std::time::Duration, probe: impl FnOnce() -> bool + Send + 'static) -> bool {
-    use std::sync::atomic::Ordering::SeqCst;
-    if STUCK_CHECKS.load(SeqCst) >= MAX_STUCK_CHECKS {
-        return false;
+/// `probe`'s answer for `key`, or what could be said without it.
+fn answer_within(
+    key: &Path,
+    wait: std::time::Duration,
+    probe: impl FnOnce() -> bool + Send + 'static,
+) -> DirCheck {
+    match lock_stuck().admit(key) {
+        Admission::Covered => return DirCheck::Hung,
+        Admission::Full => return DirCheck::Unknown,
+        Admission::Check => {}
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -157,21 +176,29 @@ fn answer_within(wait: std::time::Duration, probe: impl FnOnce() -> bool + Send 
             let _ = tx.send(probe());
         });
     if spawned.is_err() {
-        return false;
+        return DirCheck::Unknown;
     }
     match rx.recv_timeout(wait) {
-        Ok(is_dir) => is_dir,
-        Err(_) => {
-            // Still stuck: count it until it ends (the sender drops with the thread).
-            STUCK_CHECKS.fetch_add(1, SeqCst);
-            let _ = std::thread::Builder::new()
+        Ok(true) => DirCheck::Dir,
+        Ok(false) => DirCheck::NotDir,
+        // The helper ended without an answer (it panicked): nothing is stuck, nothing is known.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DirCheck::Unknown,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Still stuck: remember the path until the helper ends (the sender drops with it).
+            let key = key.to_path_buf();
+            lock_stuck().add(key.clone());
+            let k2 = key.clone();
+            let waiter = std::thread::Builder::new()
                 .name("dir-check-wait".into())
                 .spawn(move || {
                     // Disconnected = the helper finished (a value or not); nothing more to wait on.
                     let _ = rx.recv();
-                    STUCK_CHECKS.fetch_sub(1, SeqCst);
+                    lock_stuck().remove(&k2);
                 });
-            false
+            if waiter.is_err() {
+                lock_stuck().remove(&key);
+            }
+            DirCheck::Hung
         }
     }
 }
@@ -461,19 +488,64 @@ mod tests {
         assert_eq!(out, here_real.to_string_lossy());
     }
 
+    fn sleeping_probe() -> impl FnOnce() -> bool + Send + 'static {
+        || {
+            std::thread::sleep(Duration::from_secs(2));
+            true
+        }
+    }
+
     #[test]
     fn the_directory_check_gives_up_on_a_stat_that_hangs_and_does_not_pile_up_helpers() {
         // A probe that stays asleep stands in for `stat` on a dead mount.
         let t = Instant::now();
-        let hung = answer_within(Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_secs(2));
-            true
-        });
-        assert!(!hung, "no answer in time means not a directory");
+        let hung = answer_within(
+            Path::new("/dead-mount-a/x"),
+            Duration::from_millis(100),
+            sleeping_probe(),
+        );
+        assert_eq!(hung, DirCheck::Hung);
+        assert!(
+            !hung.keep(),
+            "a hung check falls back to the next candidate"
+        );
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        assert!(STUCK_CHECKS.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        // The same mount is not asked again: no new helper, no wait.
+        let t = Instant::now();
+        let again = answer_within(
+            Path::new("/dead-mount-a/x/y"),
+            Duration::from_secs(5),
+            sleeping_probe(),
+        );
+        assert_eq!(again, DirCheck::Hung);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         // A plain path still answers at once.
-        assert!(is_dir_bounded(Path::new("/"), DIR_CHECK_WAIT));
-        assert!(!is_dir_bounded(Path::new("/nonexistent/x"), DIR_CHECK_WAIT));
+        assert_eq!(
+            is_dir_bounded(Path::new("/"), DIR_CHECK_WAIT),
+            DirCheck::Dir
+        );
+        assert_eq!(
+            is_dir_bounded(Path::new("/nonexistent/x"), DIR_CHECK_WAIT),
+            DirCheck::NotDir
+        );
+    }
+
+    #[test]
+    fn tabs_under_several_dead_mounts_do_not_make_a_local_start_folder_look_missing() {
+        for i in 0..6 {
+            let p = format!("/dead-mount-b{i}/x");
+            let r = answer_within(Path::new(&p), Duration::from_millis(50), sleeping_probe());
+            assert_eq!(r, DirCheck::Hung);
+        }
+        let here = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            is_dir_bounded(here.path(), DIR_CHECK_WAIT),
+            DirCheck::Dir,
+            "a good local folder after several stuck checks"
+        );
+        let home = tempfile::tempdir().expect("tempdir");
+        let here_real = std::fs::canonicalize(here.path()).expect("canon");
+        let out = pwd_with(Some(here.path()), home.path()).expect("spawn");
+        assert_eq!(out, here_real.to_string_lossy());
     }
 }
