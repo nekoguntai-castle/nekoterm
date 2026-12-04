@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Result};
 use crate::model::Bookmark;
 use crate::settings::AppSettings;
-use crate::settings_registry::{self as registry, Scope, SettingInfo};
+use crate::settings_registry::{self as registry, Kind, Scope, SettingInfo};
 use crate::store::Store;
 use crate::theme::optional;
 use crate::util::{fold, new_id, now_ms, shown_name};
@@ -320,6 +320,8 @@ pub struct Profile {
 pub struct SkippedValue {
     pub layer: Layer,
     pub key: &'static str,
+    /// Why the value is not accepted, in words that name no value (see [`why_invalid`]).
+    pub reason: String,
 }
 
 /// The effective values and where each profile-capable one came from.
@@ -354,6 +356,53 @@ fn accept(info: &SettingInfo, v: &Value) -> Accept {
     } else {
         Accept::Bad
     }
+}
+
+/// Why the resolver does not use `v` for `info`: what is expected, never the value itself.
+pub fn why_invalid(info: &SettingInfo, v: &Value) -> String {
+    let num = |n: f64| {
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            format!("{}", n as i64)
+        } else {
+            format!("{n}")
+        }
+    };
+    if v.is_null() {
+        return "it holds no value".to_string();
+    }
+    match info.kind {
+        Kind::Bool => "it must be on or off".to_string(),
+        Kind::Int { min, max } if v.is_number() => format!("it must be from {min} to {max}"),
+        Kind::Float { min, max } if v.is_number() => {
+            format!("it must be from {} to {}", num(min), num(max))
+        }
+        Kind::Int { .. } => "it must be a whole number".to_string(),
+        Kind::Float { .. } => "it must be a number".to_string(),
+        Kind::Choice(choices) if v.is_string() => format!(
+            "it must be one of: {}",
+            choices
+                .iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Kind::Choice(_) => "it must be one of the listed choices".to_string(),
+        Kind::Text if v.is_string() => "the text is too long or not allowed here".to_string(),
+        Kind::Text => "it must be text".to_string(),
+        _ if v.is_string() => "the text is too long or not allowed here".to_string(),
+        _ => "it is not the kind of value this setting takes".to_string(),
+    }
+}
+
+/// The values of `profile` the resolver skips (they are not valid), in registry order, without
+/// logging. What Settings shows next to the field, so the page and the resolver cannot disagree:
+/// both decide through [`accept`].
+pub fn skipped_in_profile(profile: &Profile) -> Vec<SkippedValue> {
+    resolve_quiet(&AppSettings::default(), Some(profile), &Values::default())
+        .skipped
+        .into_iter()
+        .filter(|s| s.layer == Layer::Profile)
+        .collect()
 }
 
 /// Layer `profile` and `overrides` over `global`. Never fails: a value that is not valid at its
@@ -410,6 +459,7 @@ fn resolve_quiet(global: &AppSettings, profile: Option<&Profile>, overrides: &Va
                     skipped.push(SkippedValue {
                         layer,
                         key: info.key,
+                        reason: why_invalid(info, v),
                     });
                 }
             }
@@ -1018,7 +1068,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings_registry::Kind;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1120,6 +1169,58 @@ mod tests {
         assert_eq!(none.source["theme_id"], Layer::Global);
         assert_eq!(none.source["copy_on_select"], Layer::Default);
         assert!(none.skipped.is_empty());
+    }
+
+    fn profile_with(v: Value) -> Profile {
+        Profile {
+            id: "p".into(),
+            name: "P".into(),
+            sort_order: 0,
+            values: vals(v),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn skipped_profile_values_are_reported_with_a_reason_and_never_the_value() {
+        let p = profile_with(json!({
+            "font_size": 99999.0,
+            "cursor_style": "secret-looking-word",
+            "copy_on_select": "yes",
+            "scrollback_lines": 5000,
+            "font_family": "x".repeat(600),
+        }));
+        let got = skipped_in_profile(&p);
+        let keys: Vec<_> = got.iter().map(|s| s.key).collect();
+        assert!(keys.contains(&"font_size"));
+        assert!(keys.contains(&"cursor_style"));
+        assert!(keys.contains(&"copy_on_select"));
+        assert!(
+            keys.contains(&"font_family"),
+            "too long: the resolver skips it, so the list has it"
+        );
+        assert!(!keys.contains(&"scrollback_lines"), "a good value is used");
+        let why = |k: &str| got.iter().find(|s| s.key == k).unwrap().reason.clone();
+        assert!(
+            why("font_size").starts_with("it must be from"),
+            "{}",
+            why("font_size")
+        );
+        assert!(why("cursor_style").contains("one of"));
+        assert_eq!(why("copy_on_select"), "it must be on or off");
+        for s in &got {
+            assert!(!s.reason.contains("secret-looking-word"));
+            assert!(!s.reason.contains("99999"));
+        }
+        // The list is what the resolver reports for the same profile.
+        let r = resolve_quiet(&AppSettings::default(), Some(&p), &Values::default());
+        let mut a: Vec<_> = r.skipped.iter().map(|s| s.key).collect();
+        let mut b = keys.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert!(skipped_in_profile(&profile_with(json!({"font_size": 14.0}))).is_empty());
     }
 
     #[test]

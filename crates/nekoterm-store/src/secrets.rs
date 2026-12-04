@@ -457,6 +457,120 @@ pub struct MigrationReport {
     pub deleted_from_source: usize,
 }
 
+/// How many saved secrets (of the bookmarks) sit in each backend. A secret kept in both is
+/// counted once, under `both`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecretLocations {
+    pub only_keychain: usize,
+    pub only_vault: usize,
+    pub both: usize,
+}
+
+impl SecretLocations {
+    pub fn total(&self) -> usize {
+        self.only_keychain + self.only_vault + self.both
+    }
+    pub fn in_keychain(&self) -> usize {
+        self.only_keychain + self.both
+    }
+    pub fn in_vault(&self) -> usize {
+        self.only_vault + self.both
+    }
+    /// How many are not in `target`: what a move to `target` would bring over.
+    pub fn outside(&self, target: BackendKind) -> usize {
+        match target {
+            BackendKind::Keychain => self.only_vault,
+            BackendKind::Vault => self.only_keychain,
+        }
+    }
+    /// How many sit in `target` and also in the other backend (a stale copy a move removes).
+    pub fn duplicated(&self) -> usize {
+        self.both
+    }
+}
+
+/// Where each of `expected` is, given what each backend holds. Keys no bookmark owns are not
+/// counted. Pure: names only, no values.
+pub fn locate_secrets(
+    expected: &[SecretKey],
+    in_keychain: &std::collections::HashSet<SecretKey>,
+    in_vault: &std::collections::HashSet<SecretKey>,
+) -> SecretLocations {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = SecretLocations::default();
+    for k in expected {
+        if !seen.insert(k) {
+            continue;
+        }
+        match (in_keychain.contains(k), in_vault.contains(k)) {
+            (true, true) => out.both += 1,
+            (true, false) => out.only_keychain += 1,
+            (false, true) => out.only_vault += 1,
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+impl Store {
+    /// Where the bookmarks' saved secrets are. The vault is read by name only (it need not be
+    /// unlocked). The keychain is asked only when `keychain` is given, one entry at a time (the
+    /// caller decides whether this profile has used it at all, so a profile that never did is not
+    /// made to wake or prompt the keychain). Values are never kept or shown.
+    pub fn secret_locations(&self, keychain: Option<&dyn SecretStore>) -> Result<SecretLocations> {
+        let mut expected = Vec::new();
+        for b in self.list_bookmarks()? {
+            expected.extend(secret_keys_for_bookmark(&b));
+        }
+        let in_vault: std::collections::HashSet<SecretKey> =
+            self.vault().list_keys()?.into_iter().collect();
+        let mut in_keychain = std::collections::HashSet::new();
+        if let Some(kc) = keychain {
+            for k in &expected {
+                if kc.get(k)?.is_some() {
+                    in_keychain.insert(k.clone());
+                }
+            }
+        }
+        Ok(locate_secrets(&expected, &in_keychain, &in_vault))
+    }
+
+    /// Bring every saved secret into the `target` backend and remove the copies from the other
+    /// one (`keychain` and `vault` are the two backends' handles). A secret the target already
+    /// holds keeps the target's value (that backend has taken every save since the switch), and
+    /// the other copy is removed. Both must be usable, else nothing is touched
+    /// ([`Error::VaultLocked`]). Moves go through [`Store::migrate_secrets`], so the destination
+    /// digests are re-vouched; nothing is written in the clear and no value is logged.
+    pub fn move_secrets_to(
+        &self,
+        target: BackendKind,
+        keychain: &dyn SecretStore,
+        vault: &dyn SecretStore,
+    ) -> Result<MigrationReport> {
+        let (to, from): (&dyn SecretStore, &dyn SecretStore) = match target {
+            BackendKind::Keychain => (keychain, vault),
+            BackendKind::Vault => (vault, keychain),
+        };
+        for s in [from, to] {
+            if s.state()? != BackendState::Ready {
+                return Err(Error::VaultLocked);
+            }
+        }
+        let mut keys = Vec::new();
+        for b in self.list_bookmarks()? {
+            keys.extend(secret_keys_for_bookmark(&b));
+        }
+        // A copy the target has already wins; drop the older one so the migration cannot
+        // overwrite it.
+        for k in &keys {
+            if to.get(k)?.is_some() {
+                from.delete(k)?;
+            }
+        }
+        self.migrate_secrets(from, to, true)
+    }
+}
+
 impl Store {
     /// Resolve the configured backend (setting `secret_backend`) to a concrete
     /// one and return a handle for it.
