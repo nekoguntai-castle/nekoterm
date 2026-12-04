@@ -1433,42 +1433,105 @@ mod tests {
         assert!(!safe_name(b"my file").altered);
     }
 
+    /// The same linear work `prune` does (one hash set of the listing's names, one look-up per
+    /// selected name), written out independently: what pruning should cost on this machine, now.
+    fn linear_reference(list: &Listing, selected: &HashSet<Vec<u8>>) -> usize {
+        let have: HashSet<&[u8]> = list.entries.iter().map(|e| e.raw.as_ref()).collect();
+        selected
+            .iter()
+            .filter(|n| have.contains(n.as_slice()))
+            .count()
+    }
+
+    fn numbered_listing(n: usize) -> Listing {
+        let mut l = Listing::default();
+        let g = l.begin(false);
+        let v: Vec<FileEntry> = (0..n)
+            .map(|i| e(&format!("file-{i:06}"), FileType::File, 1, 1))
+            .collect();
+        l.batch(g, v);
+        l.finish(g, 0);
+        l
+    }
+
+    /// Temporary: CI measurement of pruning at several sizes (fails on purpose to print).
     #[test]
-    fn pruning_100000_names_is_not_quadratic() {
-        let make = |n: usize| {
-            let mut l = Listing::default();
-            let g = l.begin(false);
-            let v: Vec<FileEntry> = (0..n)
-                .map(|i| e(&format!("file-{i:06}"), FileType::File, 1, 1))
-                .collect();
-            l.batch(g, v);
-            l.finish(g, 0);
-            l
-        };
-        // Best of several runs: a single run on a loaded CI runner can take
-        // 100 times the small one for reasons that have nothing to do with
-        // the algorithm (a cold cache, a descheduled thread).
-        let time = |n: usize| {
-            let l = make(n);
-            (0..5)
-                .map(|_| {
+    fn zz_prune_scaling_measure() {
+        let mut out = String::from("\n");
+        for round in 0..2 {
+            for &n in &[1_000usize, 3_000, 10_000, 30_000, 100_000] {
+                let l = numbered_listing(n);
+                let (mut pr, mut rf, mut nm, mut rt) = (vec![], vec![], vec![], vec![]);
+                for _ in 0..7 {
                     let mut s = Selection::default();
                     s.select_all(&l);
+                    let sel = s.names.clone();
+                    let t = Instant::now();
+                    let k = linear_reference(&l, &sel);
+                    rf.push(t.elapsed());
+                    assert_eq!(k, n);
                     let t = Instant::now();
                     s.prune(&l);
-                    let took = t.elapsed();
-                    assert_eq!(s.count(), n);
-                    took
-                })
-                .min()
-                .unwrap_or_default()
-        };
-        let small = time(10_000);
-        let big = time(100_000);
-        // Linear is about 10 times the small run; a search per name would be about 100 times.
+                    pr.push(t.elapsed());
+                    let t = Instant::now();
+                    let have = l.names();
+                    nm.push(t.elapsed());
+                    let t = Instant::now();
+                    s.names.retain(|x| have.contains(x.as_slice()));
+                    rt.push(t.elapsed());
+                }
+                for v in [&mut pr, &mut rf, &mut nm, &mut rt] {
+                    v.sort();
+                }
+                let per = |d: Duration| d.as_nanos() as f64 / n as f64;
+                let _ = writeln!(
+                    out,
+                    "MEASURE r{round} n={n:>6} prune min {:>9.3?} med {:>9.3?} ({:>6.1} ns/name) | reference min {:>9.3?} ({:>6.1} ns/name) | prune/ref {:>5.2} | warm names() {:>6.1} retain {:>6.1} ns/name",
+                    pr[0],
+                    pr[3],
+                    per(pr[0]),
+                    rf[0],
+                    per(rf[0]),
+                    pr[0].as_secs_f64() / rf[0].as_secs_f64(),
+                    per(nm[0]),
+                    per(rt[0])
+                );
+            }
+        }
+        panic!("{out}");
+    }
+
+    #[test]
+    fn pruning_100000_names_is_not_quadratic() {
+        // A select-all on the largest listing, pruned against that listing. The time is compared
+        // with `linear_reference` (the same hash pass, written out here) measured in the same
+        // conditions, not with a smaller listing: on a CI runner the cost per name grows about
+        // ten times between 10,000 and 100,000 names (the sets stop fitting in the caches and the
+        // runner is shared), so a size-to-size ratio cannot tell that from a search per name.
+        // A search of the listing per name is thousands of times the reference at this size;
+        // a linear prune is about the same as the reference.
+        let n = MAX_LISTED;
+        let l = numbered_listing(n);
+        let mut prune_best = Duration::MAX;
+        let mut reference_best = Duration::MAX;
+        // Interleaved, best of five each: a descheduled thread or a cold cache hits one run, not
+        // both measurements.
+        for _ in 0..5 {
+            let mut s = Selection::default();
+            s.select_all(&l);
+            let selected = s.names.clone();
+            let t = Instant::now();
+            let kept = linear_reference(&l, &selected);
+            reference_best = reference_best.min(t.elapsed());
+            assert_eq!(kept, n);
+            let t = Instant::now();
+            s.prune(&l);
+            prune_best = prune_best.min(t.elapsed());
+            assert_eq!(s.count(), n);
+        }
         assert!(
-            big < Duration::from_secs(2) && big < small * 40 + Duration::from_millis(50),
-            "10k {small:?}, 100k {big:?}"
+            prune_best < reference_best * 10,
+            "prune {prune_best:?}, linear reference {reference_best:?} for {n} names"
         );
     }
 
