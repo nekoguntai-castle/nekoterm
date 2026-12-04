@@ -17703,6 +17703,143 @@ mod gpui_tests {
         assert!(!qc_close.contains(&point(px(925.0), px(51.0))));
     }
 
+    /// The owner's report: on the right side, an icon dragged onto the lower half of the view
+    /// there replaced it instead of stacking below it. Dragged with the mouse, as on screen.
+    #[gpui::test]
+    fn an_icon_dropped_on_the_lower_half_of_a_right_view_stacks_below_it(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        let drag =
+            |icon: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+                let from = cx.debug_bounds(icon).expect("icon drawn").center();
+                cx.simulate_mouse_down(from, MouseButton::Left, none());
+                cx.simulate_mouse_move(
+                    point(from.x + px(20.0), from.y),
+                    Some(MouseButton::Left),
+                    none(),
+                );
+                refresh(cx);
+                let mid = point((from.x + to.x) / 2.0, to.y);
+                cx.simulate_mouse_move(mid, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_up(to, MouseButton::Left, none());
+                refresh(cx);
+            };
+        for (alone, dragged, from_left) in [
+            (View::LocalFiles, View::Files, false),
+            (View::LocalFiles, View::Files, true),
+            (View::Files, View::LocalFiles, false),
+            (View::Bookmarks, View::Transfers, false),
+            (View::Bookmarks, View::QuickCommands, true),
+        ] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let (vw, top, h) = cx.update(|window, app| {
+                let r = root.read(app);
+                let b = r.body_rect(window);
+                (f32::from(window.viewport_size().width), b.y, b.h)
+            });
+            let (_, rw) = cx.update(|window, app| root.read(app).drawn_side_widths(window));
+            assert!(rw > 150.0, "right side drawn ({rw})");
+            // The middle of the right side's lower half, clear of the 56 px edge strip.
+            let x = vw - left_panel_strip() - (rw - left_panel_strip()) / 2.0;
+            let y = top + h * 0.75;
+            let icon: &'static str = Box::leak(format!("rail-{}", dragged.key()).into_boxed_str());
+            drag(icon, point(px(x), px(y)), cx);
+            let browsers = alone == View::LocalFiles || alone == View::Files;
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped below {alone:?} on the right (from the left: {from_left})"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::Stacked);
+                }
+            });
+            // Both browsers drawn, one above the other (not one at a time behind a switch).
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert!(
+                    cx.debug_bounds("files-short-switch").is_none(),
+                    "one at a time"
+                );
+                assert!(local.size.height > px(100.0) && remote.size.height > px(100.0));
+                assert_eq!(local.origin.x, remote.origin.x, "stacked");
+                assert!(local.origin.y != remote.origin.y, "stacked");
+            }
+            // The owner's steps: the same view let go on the right edge strip (which overlaps
+            // the side) is added alongside instead of replacing.
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: from_left.then(|| PanelMode::alone(dragged)),
+                            right: Some(PanelMode::alone(alone)),
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+            let ins = cx.update(|_, app| root.read(app).rail_insets());
+            let strip_x = vw - ins.right - left_panel_strip() / 2.0;
+            drag(icon, point(px(strip_x), px(y)), cx);
+            root.read_with(cx, |r, _| {
+                assert_eq!(
+                    r.panel.sides.right,
+                    Some(PanelMode::pair(alone, dragged)),
+                    "{dragged:?} dropped on the right edge strip next to {alone:?}"
+                );
+                if browsers {
+                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::SideBySide);
+                    assert!(r.right_width >= crate::left_panel::side_by_side_width());
+                }
+            });
+            // Side by side: the dropped one to the right of the other, both drawn.
+            if browsers {
+                let local = cx
+                    .debug_bounds("files-local-side")
+                    .expect("This computer drawn");
+                let remote = cx.debug_bounds("files-remote-side").expect("Server drawn");
+                assert_eq!(local.origin.y, remote.origin.y, "side by side");
+                let (outer, inner) = if dragged == View::Files {
+                    (remote, local)
+                } else {
+                    (local, remote)
+                };
+                assert!(outer.origin.x > inner.origin.x, "the dropped one outermost");
+            }
+        }
+    }
+
+    fn left_panel_strip() -> f32 {
+        crate::left_panel::EDGE_STRIP
+    }
+
     #[gpui::test]
     fn the_toolbar_keeps_its_first_place_and_moves_to_any_edge(cx: &mut TestAppContext) {
         use crate::left_panel::{View, Zone};
