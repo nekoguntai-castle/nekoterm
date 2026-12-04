@@ -265,6 +265,9 @@ pub struct ControlToken {
     /// A token made for one file of a tree also stops (as a cancel) when this turns true: the
     /// user skipped that file. The signal of the whole transfer still applies.
     skip: Option<watch::Receiver<bool>>,
+    /// Called when the attempt cancels its own transfer ([`ControlToken::cancel_by_attempt`]), so
+    /// the owner of the token can record that as the user's intent instead of reading it back.
+    on_self_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for ControlToken {
@@ -280,6 +283,20 @@ impl ControlToken {
             tx: Arc::new(tx),
             rx,
             skip: None,
+            on_self_cancel: None,
+        }
+    }
+    /// Have `f` called whenever the attempt itself cancels the transfer (a conflict answered
+    /// "cancel"). Not called for a cancel made through [`ControlToken::cancel`].
+    pub(crate) fn on_self_cancel(mut self, f: Arc<dyn Fn() + Send + Sync>) -> ControlToken {
+        self.on_self_cancel = Some(f);
+        self
+    }
+    /// Cancel the whole transfer on the attempt's own decision, and tell the owner of the token.
+    pub(crate) fn cancel_by_attempt(&self) {
+        self.cancel();
+        if let Some(f) = &self.on_self_cancel {
+            f();
         }
     }
     /// A token for one file of this transfer, and the switch that cancels only that file.
@@ -290,6 +307,7 @@ impl ControlToken {
                 tx: self.tx.clone(),
                 rx: self.rx.clone(),
                 skip: Some(rx),
+                on_self_cancel: self.on_self_cancel.clone(),
             },
             Arc::new(tx),
         )
@@ -1440,7 +1458,7 @@ async fn transfer_pass(
                 return Ok(Pass::Done(FileOutcome::Skipped(SkipReason::Existing)));
             }
             ConflictAction::Cancel => {
-                run.ctl.cancel();
+                run.ctl.cancel_by_attempt();
                 return Ok(Pass::Done(FileOutcome::Cancelled));
             }
             ConflictAction::Rename => {

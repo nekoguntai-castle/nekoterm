@@ -1139,6 +1139,19 @@ impl TransferQueue {
         }
     }
 
+    /// The running `attempt` of `id` cancelled its own transfer (the user answered a conflict with
+    /// "cancel"): that is a cancel request like any other, so the entry ends `Cancelled` even if
+    /// the attempt then fails with a transient error.
+    fn attempt_cancelled(&self, id: TransferId, attempt: u32) {
+        let mut g = lock(&self.sh.inner);
+        if let Some(e) = g.entries.get_mut(&id)
+            && e.attempt == attempt
+            && e.state == TransferState::Running
+        {
+            e.set_intent(Intent::Cancel);
+        }
+    }
+
     /// Cancel. Takes effect at once: a queued or paused transfer is `Cancelled` when this
     /// returns (its partial files are removed by a bounded background task that never
     /// reconnects); a running one is told to stop and ends `Cancelled` as soon as it has.
@@ -1492,7 +1505,11 @@ impl TransferQueue {
                     }
                 }
                 g.running_total += 1;
-                let ctl = ControlToken::new();
+                let hook_q = self.clone();
+                let attempt_no = g.entries.get(&id).map_or(0, |e| e.attempt + 1);
+                let ctl = ControlToken::new().on_self_cancel(Arc::new(move || {
+                    hook_q.attempt_cancelled(id, attempt_no);
+                }));
                 let mut attempt = 0;
                 if let Some(e) = g.entries.get_mut(&id) {
                     e.attempt += 1;
@@ -2636,6 +2653,20 @@ mod tests {
         e.set_intent(Intent::Run);
         assert_eq!(e.intent, Intent::Cancel);
         assert_eq!(e.ctl.as_ref().map(|c| c.signal()), Some(Signal::Cancel));
+    }
+
+    /// An attempt that cancels its own transfer (a conflict answered "cancel") and then ends with
+    /// a transient error is cancelled, not retried.
+    #[tokio::test]
+    async fn a_self_cancelled_attempt_ending_in_a_transient_error_is_cancelled() {
+        let (q, id) = hanging_queue(Duration::from_millis(5));
+        wait_attempt_running(&q, 1).await;
+        let ctl = lock(&q.sh.inner).entries[&id].ctl.clone().expect("token");
+        ctl.cancel_by_attempt();
+        assert_eq!(lock(&q.sh.inner).entries[&id].intent, Intent::Cancel);
+        assert!(!q.resume(id) && !q.pause(id));
+        end_attempt(&q, id, 1, lost());
+        assert_eq!(only_state(&q).0, TransferState::Cancelled);
     }
 
     /// A waiting (queued) transfer that is paused is parked at once and does not start; resume
