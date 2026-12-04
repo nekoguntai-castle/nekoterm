@@ -470,8 +470,14 @@ pub(crate) enum KeyPlan {
 }
 
 /// The decision for one secret. `src_ok` / `tgt_ok`: the copy verifies under its own backend's
-/// binding key for this profile's bookmark. Pure.
-pub(crate) fn plan_key(has_target: bool, equal: bool, src_ok: bool, tgt_ok: bool) -> KeyPlan {
+/// binding key for this profile's bookmark; `to_keychain`: the target is the (shared) system keychain. Pure.
+pub(crate) fn plan_key(
+    has_target: bool,
+    equal: bool,
+    src_ok: bool,
+    tgt_ok: bool,
+    to_keychain: bool,
+) -> KeyPlan {
     if !has_target {
         return KeyPlan::Copy {
             delete_source: src_ok,
@@ -484,7 +490,9 @@ pub(crate) fn plan_key(has_target: bool, equal: bool, src_ok: bool, tgt_ok: bool
             KeyPlan::KeepUnproven
         };
     }
-    if src_ok && !tgt_ok {
+    // The keychain names entries by bookmark id only, so an unproven copy there may be another
+    // profile's: it is never overwritten. The vault belongs to this profile alone.
+    if src_ok && !tgt_ok && !to_keychain {
         KeyPlan::Replace
     } else {
         KeyPlan::Differ
@@ -502,6 +510,12 @@ pub struct MigrationReport {
     /// does not verify): copied if the target lacked them, but the source copy is left, because
     /// another profile may own it.
     pub unproven: usize,
+    /// Key passphrases kept in both places: a passphrase has no binding record to check it
+    /// against, so a source copy of one is never deleted.
+    pub no_record: usize,
+    /// The chosen storage changed while the move ran: the copies were made but nothing was
+    /// removed from the source.
+    pub choice_changed: bool,
 }
 
 /// How many saved secrets (of the bookmarks) sit in each backend. A secret kept in both is
@@ -529,10 +543,6 @@ impl SecretLocations {
             BackendKind::Keychain => self.only_vault,
             BackendKind::Vault => self.only_keychain,
         }
-    }
-    /// How many sit in `target` and also in the other backend (a stale copy a move removes).
-    pub fn duplicated(&self) -> usize {
-        self.both
     }
 }
 
@@ -610,7 +620,11 @@ impl Store {
                 return Err(Error::VaultLocked);
             }
         }
-        self.migrate_secrets(from, to, true)
+        // The storage choice as it was when the move began: if it is different before the
+        // delete phase, the copies stay and nothing is removed.
+        let before = self.backend_pointers()?;
+        let wanted = || -> Result<bool> { Ok(self.backend_pointers()? == before) };
+        self.migrate_gated(from, to, true, Some(&wanted))
     }
 }
 
@@ -823,11 +837,29 @@ impl Store {
         to: &dyn SecretStore,
         delete_source: bool,
     ) -> Result<MigrationReport> {
+        self.migrate_gated(from, to, delete_source, None)
+    }
+
+    /// [`Store::migrate_secrets`] with a last look before the delete phase: `still_wanted` says
+    /// whether the move is still what the settings ask for; if not, nothing is removed.
+    pub(crate) fn migrate_gated(
+        &self,
+        from: &dyn SecretStore,
+        to: &dyn SecretStore,
+        delete_source: bool,
+        still_wanted: Option<&dyn Fn() -> Result<bool>>,
+    ) -> Result<MigrationReport> {
         for s in [from, to] {
             if s.state()? != BackendState::Ready {
                 return Err(Error::VaultLocked);
             }
         }
+        // One saver or mover at a time: see `Inner::secret_lock`.
+        let _guard = self
+            .inner
+            .secret_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut keys: Vec<SecretKey> = Vec::new();
         for b in self.list_bookmarks()? {
             keys.extend(secret_keys_for_bookmark(&b));
@@ -846,6 +878,7 @@ impl Store {
         let mut written = 0usize;
         let mut differ = 0usize;
         let mut unproven = 0usize;
+        let mut no_record = 0usize;
         for k in keys {
             let Some(v) = from.get(&k)? else { continue };
             if k.slot != slots::PASSPHRASE {
@@ -860,7 +893,13 @@ impl Store {
                 Some(t) => (*t == v, self.verified(to, &k)?),
                 None => (false, false),
             };
-            let plan = plan_key(found.is_some(), equal, src_ok, tgt_ok);
+            let plan = plan_key(
+                found.is_some(),
+                equal,
+                src_ok,
+                tgt_ok,
+                to.kind() == BackendKind::Keychain,
+            );
             // The record the source's digest made is under the source's key.
             let revouch = src_ok && !same_key;
             match plan {
@@ -869,11 +908,15 @@ impl Store {
                     continue;
                 }
                 KeyPlan::KeepUnproven => {
-                    unproven += 1;
+                    if k.slot == slots::PASSPHRASE {
+                        no_record += 1
+                    } else {
+                        unproven += 1
+                    }
                     continue;
                 }
                 KeyPlan::Copy { delete_source } => {
-                    to.set(&k, &v)?;
+                    put_checked(to, &k, &v)?;
                     written += 1;
                     if revouch {
                         if let Some(tk) = &tgt_key {
@@ -881,12 +924,16 @@ impl Store {
                         }
                     }
                     if !delete_source {
-                        unproven += 1;
+                        if k.slot == slots::PASSPHRASE {
+                            no_record += 1
+                        } else {
+                            unproven += 1
+                        }
                         continue;
                     }
                 }
                 KeyPlan::Replace => {
-                    to.set(&k, &v)?;
+                    put_checked(to, &k, &v)?;
                     written += 1;
                     if revouch {
                         if let Some(tk) = &tgt_key {
@@ -911,7 +958,7 @@ impl Store {
                 Some(t) if t != v => differ += 1,
                 Some(_) => ai_copied = true,
                 None => {
-                    to.set(&ai_key_id, &v)?;
+                    put_checked(to, &ai_key_id, &v)?;
                     written += 1;
                     ai_copied = true;
                 }
@@ -922,6 +969,16 @@ impl Store {
             deleted_from_source: 0,
             differ,
             unproven,
+            no_record,
+            choice_changed: false,
+        };
+        let delete_source = delete_source && {
+            let ok = match still_wanted {
+                Some(f) => f()?,
+                None => true,
+            };
+            report.choice_changed = !ok;
+            ok
         };
         if delete_source {
             for k in &copied {
@@ -949,10 +1006,48 @@ impl Store {
     }
 }
 
+/// Write `value` and read it back: a target that did not keep exactly this value is an error
+/// before anything is deleted from the source.
+fn put_checked(to: &dyn SecretStore, key: &SecretKey, value: &SecretString) -> Result<()> {
+    to.set(key, value)?;
+    match to.get(key)? {
+        Some(back) if back.expose() == value.expose() => Ok(()),
+        _ => Err(Error::Keychain(
+            "the copy could not be read back; nothing was removed".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn plan_key_covers_every_case() {
+        use KeyPlan::*;
+        // (has_target, equal, src_ok, tgt_ok, to_keychain)
+        assert_eq!(
+            plan_key(false, false, true, false, false),
+            Copy {
+                delete_source: true
+            }
+        );
+        assert_eq!(
+            plan_key(false, false, false, false, true),
+            Copy {
+                delete_source: false
+            }
+        );
+        assert_eq!(plan_key(true, true, true, false, false), DropSource);
+        assert_eq!(plan_key(true, true, true, true, true), DropSource);
+        assert_eq!(plan_key(true, true, false, true, false), KeepUnproven);
+        assert_eq!(plan_key(true, false, true, false, false), Replace);
+        // Into the shared keychain an unproven target is never overwritten.
+        assert_eq!(plan_key(true, false, true, false, true), Differ);
+        assert_eq!(plan_key(true, false, true, true, false), Differ);
+        assert_eq!(plan_key(true, false, false, true, false), Differ);
+        assert_eq!(plan_key(true, false, false, false, false), Differ);
+    }
     #[test]
     fn debug_never_shows_the_secret() {
         let s = SecretString::new("hunter2-very-secret");

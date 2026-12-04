@@ -38,6 +38,9 @@ pub(crate) struct Inner {
     pub(crate) vault_key: Mutex<Option<crate::vault::CachedKey>>,
     /// Lock generation and the holders to wipe when it advances (see `lease.rs`).
     pub(crate) lock_state: Arc<crate::lease::LockState>,
+    /// Taken by every save, delete and move of saved secrets, so a move cannot read a target copy,
+    /// have a save replace it, and then write the old one back.
+    pub(crate) secret_lock: Mutex<()>,
 }
 
 /// Handle to the persistent store. Cheap to clone; `Send + Sync`, so it can be
@@ -143,6 +146,7 @@ impl Store {
                 event_listeners: Mutex::new(Vec::new()),
                 vault_key: Mutex::new(None),
                 lock_state: Arc::default(),
+                secret_lock: Mutex::new(()),
             }),
         })
     }
