@@ -863,6 +863,26 @@ pub fn focus_in(v: View, target: FocusHandle, cx: &mut App) -> bool {
     .is_ok()
 }
 
+/// Is `id` the OS window of a view in its own window (or of the floating toolbar)?
+pub fn is_view_window(id: WindowId, cx: &App) -> bool {
+    cx.try_global::<ViewWindows>()
+        .is_some_and(|w| w.open.iter().any(|e| e.handle.window_id() == id))
+}
+
+/// Draw every view window again (a question opened or closed in a terminal window changes what
+/// they show: the "answer the question first" cover). Deferred: callers run inside an update.
+pub fn redraw_all(cx: &mut App) {
+    cx.defer(|cx| {
+        let hs: Vec<_> = cx
+            .try_global::<ViewWindows>()
+            .map(|w| w.open.iter().map(|e| e.handle).collect())
+            .unwrap_or_default();
+        for h in hs {
+            let _ = h.update(cx, |_, _, cx| cx.notify());
+        }
+    });
+}
+
 /// Is a view window (or the floating toolbar) the active OS window (a dialog asked for now came
 /// from it)? From the windows' own activation events, so it is safe inside any platform callback.
 pub fn view_window_active(cx: &App) -> bool {

@@ -226,7 +226,7 @@ impl Root {
 
     /// Which browsers are currently drawn, wherever they are docked: `(local_shown,
     /// remote_shown)`.
-    fn dock_shown_sides(&self) -> (bool, bool) {
+    pub(super) fn dock_shown_sides(&self) -> (bool, bool) {
         let drawn = |v: View, part: fn(&left_panel::DockPlan) -> Part| {
             self.view_on_screen(v)
                 && self.panel.sides.side_of(v).is_some_and(|side| {
@@ -1641,13 +1641,15 @@ impl Root {
         }
     }
 
-    /// The side that holds the keyboard is the one the toolbar acts on.
-    fn follow_focus_with(
-        &mut self,
+    /// The side the toolbar acts on and the side the keyboard was last seen in, after a look at
+    /// where gpui focus is inside the docked Files view. A pure read: render uses it to notice
+    /// that the stored pair is stale, `follow_files_focus` stores it from an event path.
+    fn follow_focus_target(
+        &self,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         window: &Window,
         cx: &gpui::App,
-    ) {
+    ) -> (Which, Option<Which>) {
         let in_local = self.local.as_ref().is_some_and(|(l, _)| {
             l.read(cx)
                 .handles(cx)
@@ -1670,15 +1672,32 @@ impl Root {
         // A click wins: the keyboard only takes over when it moves, and only into a side that
         // was drawn (gpui keeps the keyboard in a view that is no longer on screen).
         let (local_shown, remote_shown) = self.dock_shown_sides();
-        let (active, seen) = left_panel::follow_focus(
+        left_panel::follow_focus(
             self.files_active,
             self.focus_seen,
             now,
             local_shown,
             remote_shown,
-        );
+        )
+    }
+
+    /// The side that holds the keyboard is the one the toolbar acts on. Stored from event paths
+    /// (`sync_focus_with`), never from render.
+    pub(super) fn follow_files_focus(&mut self, window: &Window, cx: &gpui::App) {
+        let shown_remote = self.shown_remote(cx);
+        let (active, seen) = self.follow_focus_target(shown_remote.as_ref(), window, cx);
         self.files_active = active;
         self.focus_seen = seen;
+    }
+
+    /// Does the stored Files side differ from what a look at the keyboard says now?
+    pub(super) fn files_focus_stale(
+        &self,
+        shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        self.follow_focus_target(shown_remote, window, cx) != (self.files_active, self.focus_seen)
     }
 
     fn bar_state(&self, which: Which, cx: &gpui::App) -> BarState {
@@ -2909,6 +2928,10 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
+        // A view that left the sides takes the keyboard home with it: stored now, not at this
+        // window's next sync (a window in the background may not have one before the view comes
+        // back, and the stale home would own the keyboard again).
+        self.key_home = self.shown_key_home();
         if now == before {
             return;
         }
@@ -2918,6 +2941,9 @@ impl Root {
             self.sync_quick_drawer_bookmark(cx);
             self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         }
+        // The gate follows the stored home with it (its owner was Sidebar), and gpui focus follows
+        // the gate: this window is its own here (`apply` runs each root in its window).
+        self.sync_focus(window, cx);
         cx.notify();
     }
 
@@ -3620,7 +3646,16 @@ impl Root {
             // The drawer takes whatever it is given.
             _ => 100_000.0,
         };
-        self.follow_focus_with(shown_remote.as_ref(), window, cx);
+        // Render only notices that the Files side is stale; an event path stores the new one.
+        if self.files_focus_stale(shown_remote.as_ref(), window, cx) {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
         let (stack_cell, plan_cell) = (self.stack_cell(side).clone(), self.plan_cell(side).clone());
         let (w, h) = match stack_cell.get() {
             Some((_, _, w, h)) => (w, h),
