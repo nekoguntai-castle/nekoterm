@@ -1763,10 +1763,24 @@ impl Docking {
     /// Read from the settings' extra values (a missing or wrong value is the default). A layout
     /// saved with the old Remote / Local / Both switch is moved to the two browser views here
     /// ([`migrate_side`]); [`Docking::needs_migration_write`] says when to write it back. A view
-    /// listed on both sides stays left ([`Sides::normalized`]).
+    /// listed on both sides stays left ([`Sides::normalized`]). The app reads with
+    /// [`Docking::from_settings_using`]; this is the plain form its tests read with.
+    #[cfg(test)]
     pub fn from_settings(
         get_str: impl Fn(&str) -> Option<String>,
         get_f64: impl Fn(&str) -> Option<f64>,
+    ) -> Docking {
+        Docking::from_settings_using(get_str, get_f64, |disk| disk)
+    }
+
+    /// [`Docking::from_settings`] with the list of views in windows chosen by `list` from the
+    /// stored one: the app keeps the list in memory while a write of it is on its way
+    /// (`view_window::list_for_read`), so a panel reload that lands first never strips a view from
+    /// the sides by a list that is no longer true (or keeps one on a side that is in a window).
+    pub fn from_settings_using(
+        get_str: impl Fn(&str) -> Option<String>,
+        get_f64: impl Fn(&str) -> Option<f64>,
+        list: impl FnOnce(Floats) -> Floats,
     ) -> Docking {
         let d = Docking::default();
         let (views, old) = (get_str(keys::VIEWS), get_str(keys::MODE));
@@ -1785,9 +1799,11 @@ impl Docking {
         // A view saved both docked and in a window is in its window: the list is written on its
         // own and a terminal window's panel save may lag behind it (it never writes a floated view
         // on a side once it knows), so the list is the newer word.
-        let floats = get_str(keys::VIEW_WINDOWS)
-            .as_deref()
-            .map_or(Floats::NONE, Floats::parse_list);
+        let floats = list(
+            get_str(keys::VIEW_WINDOWS)
+                .as_deref()
+                .map_or(Floats::NONE, Floats::parse_list),
+        );
         let sides = floats.strip(Sides { left, right }.normalized());
         Docking {
             floats,
@@ -4445,6 +4461,24 @@ mod tests {
         assert_eq!(acting_browser(true, false, Which::Remote), Which::Local);
         assert_eq!(acting_browser(true, true, Which::Local), Which::Local);
         assert_eq!(acting_browser(false, false, Which::Remote), Which::Remote);
+    }
+
+    #[test]
+    fn a_panel_reload_before_the_list_write_lands_keeps_the_view_just_docked() {
+        // Server was in a window and was just docked: the panel write (Server on the left) landed
+        // before the list write, so the disk still lists Server in a window. Read with the list in
+        // memory (nothing in windows), Server stays on its side.
+        let get = |k: &str| match k {
+            k if k == keys::VIEWS => Some("bookmarks,files".to_string()),
+            k if k == keys::VIEW_WINDOWS => Some("files".to_string()),
+            _ => None,
+        };
+        let st = Docking::from_settings_using(get, |_| None, |_disk| Floats::NONE);
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS_FILES));
+        assert!(st.floats.is_empty());
+        // Read with the disk's list (nothing waiting to be written): in its window.
+        let st = Docking::from_settings_using(get, |_| None, |disk| disk);
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS));
     }
 
     #[test]

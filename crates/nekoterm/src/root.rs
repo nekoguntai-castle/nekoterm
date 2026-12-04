@@ -2539,7 +2539,7 @@ impl Root {
                 cx.subscribe_in(view, window, move |this, v, ev, window, cx| match ev {
                     _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
                     SshEvent::LeaveFiles => {}
-                    SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
+                    SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
@@ -6554,8 +6554,11 @@ impl Root {
         }
     }
 
-    /// `settled`: a frame has been drawn since the last state change, so a focused handle that
-    /// is still outside the owner really is stray (see [`needs_move`]).
+    /// Is a dialog (a modal) open in this window?
+    pub(crate) fn has_modal(&self) -> bool {
+        !self.modals.is_empty()
+    }
+
     /// Is `window` another OS window than this root's own: a view in its own window, whose
     /// listeners run with that window? Whatever lives in this root's window (dialogs, menus,
     /// subscriptions, focus) must then be made in it ([`Root::in_own_window`]): bound to the
@@ -6609,6 +6612,8 @@ impl Root {
         gpui::point(px(x), px(y))
     }
 
+    /// `settled`: a frame has been drawn since the last state change, so a focused handle that
+    /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Called from a view in its own window (its listeners run with that window): the focus
         // rules are this window's, so they run again in it, once the current update is over.
@@ -7498,6 +7503,14 @@ impl Root {
             });
             return;
         }
+        // Asked for while a view window is in front (a browser there emits its request through a
+        // subscription bound to this window, or a button there ran this in this window): this
+        // window comes up so the question is seen and the keyboard goes to it, not to the view
+        // window, whose content is blocked while a modal is open (`view_window_content`).
+        let raise = crate::view_window::view_window_active(cx);
+        if raise {
+            window.activate_window();
+        }
         let id = self.next_modal;
         self.next_modal += 1;
         let focus = dialog.read(cx).focus_handle(cx);
@@ -7521,6 +7534,10 @@ impl Root {
             dismiss: None,
             _sub: Some(sub),
         });
+        if raise {
+            self.sync_focus(window, cx);
+            cx.notify();
+        }
     }
 
     /// Register what the topmost modal does when the vault gets unlocked.
