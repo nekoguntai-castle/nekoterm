@@ -3,6 +3,7 @@
 //! delivery.
 
 use super::*;
+use crate::edit_merge::{Pick, merge_toolbar};
 use crate::quick_review;
 use crate::quick_run::{self, Decision, Facts, FinishFacts, Gate, Outcome};
 use crate::streams::logging::LogStatus;
@@ -17,6 +18,16 @@ use nekoterm_store::toolbar::{
     self, ToolbarConfig, ToolbarItemKind, ToolbarLabelMode, ToolbarPosition, ToolbarWidgetKind,
 };
 use std::collections::{HashMap, HashSet};
+
+/// How a toolbar write ended (see `Root::commit_toolbar`).
+enum ToolbarSave {
+    /// Written; the config now stored.
+    Saved(ToolbarConfig),
+    /// Fields changed on both sides; nothing written.
+    Ask(Vec<String>),
+    /// The merged toolbar is not valid; nothing written.
+    Invalid(String),
+}
 
 fn load_toolbar_picker_lists(store: &Store) -> (Vec<(String, String)>, Vec<(String, String)>) {
     let bms = store
@@ -224,6 +235,27 @@ impl Root {
         Some(self.attach_toolbar_height_measure(bar, cx))
     }
 
+    /// Make `cfg` this window's toolbar: the window's copy of the settings and the runtime copy
+    /// every window reads (`window_hub::update_settings_optimistic` writes both), then the
+    /// layout. The store is not touched here.
+    fn apply_toolbar_locally(
+        &mut self,
+        cfg: &ToolbarConfig,
+        trust_records: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = Arc::make_mut(&mut self.settings);
+        toolbar::save_to_settings(st, cfg);
+        binding_trust::apply(st, trust_records);
+        crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
+        self.measured.set(None);
+        self.apply_sizes(window, cx);
+        cx.notify();
+    }
+
+    /// A one-step change to the toolbar (a menu choice): shown at once, then merged into what is
+    /// stored (so a toolbar another window changed meanwhile keeps those changes) and written.
     pub(super) fn update_toolbar_config(
         &mut self,
         cfg: ToolbarConfig,
@@ -231,26 +263,78 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let st = Arc::make_mut(&mut self.settings);
-        toolbar::save_to_settings(st, &cfg);
-        binding_trust::apply(st, &trust_records);
-        cx.set_global(crate::app::SettingsGlobal(self.settings.clone()));
-        self.measured.set(None);
-        self.apply_sizes(window, cx);
-        cx.notify();
+        let opened = self.toolbar_config();
+        self.apply_toolbar_locally(&cfg, &trust_records, window, cx);
+        self.commit_toolbar(opened, cfg, trust_records, Pick::Mine, false, window, cx);
+    }
 
-        app::with_store(
+    /// Lay `mine` (a change from `opened`) over the toolbar stored now, inside the settings write,
+    /// so the merge and the write see the same stored value. With `Pick::Ask`, a field changed
+    /// on both sides writes nothing and the user is asked; `close_editor` is the customize
+    /// editor's Done, which stays open until the save is settled.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_toolbar(
+        &mut self,
+        opened: ToolbarConfig,
+        mine: ToolbarConfig,
+        trust_records: Vec<String>,
+        pick: Pick,
+        close_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = app::services(cx) else {
+            if close_editor {
+                self.toolbar_editor = None;
+            }
+            self.apply_toolbar_locally(&mine, &trust_records, window, cx);
+            self.sync_focus(window, cx);
+            return;
+        };
+        let (o, m, recs) = (opened.clone(), mine.clone(), trust_records.clone());
+        app::bg_in(
+            window,
             cx,
-            move |svc| {
-                svc.store()
-                    .update_settings(|st| {
-                        toolbar::save_to_settings(st, &cfg);
-                        binding_trust::apply(st, &trust_records);
-                    })
-                    .map(|_| ())
+            move || {
+                let mut out = ToolbarSave::Saved(m.clone());
+                let r = svc.store().update_settings(|st| {
+                    let stored = toolbar::load_from_settings(st);
+                    let merged = merge_toolbar(&o, &m, &stored, pick);
+                    if pick == Pick::Ask && !merged.conflicts.is_empty() {
+                        out = ToolbarSave::Ask(merged.conflicts);
+                        return;
+                    }
+                    if let Err(why) = toolbar::validate_config(&merged.value) {
+                        out = ToolbarSave::Invalid(why);
+                        return;
+                    }
+                    toolbar::save_to_settings(st, &merged.value);
+                    binding_trust::apply(st, &recs);
+                    out = ToolbarSave::Saved(merged.value);
+                });
+                r.map(|_| out)
             },
-            |root, r, cx| {
-                if let Some(Err(e)) = r {
+            move |root, r, window, cx| match r {
+                Ok(ToolbarSave::Saved(cfg)) => {
+                    if close_editor {
+                        root.toolbar_editor = None;
+                    }
+                    if close_editor || cfg != root.toolbar_config() {
+                        root.apply_toolbar_locally(&cfg, &trust_records, window, cx);
+                    }
+                    root.sync_focus(window, cx);
+                }
+                Ok(ToolbarSave::Ask(fields)) => {
+                    root.ask_toolbar_conflict(fields, opened, mine, trust_records, window, cx);
+                }
+                Ok(ToolbarSave::Invalid(why)) => {
+                    root.toast(
+                        ToastLevel::Error,
+                        format!("The toolbar could not be saved: {why}."),
+                        cx,
+                    );
+                }
+                Err(e) => {
                     root.toast(
                         ToastLevel::Error,
                         format!(
@@ -262,6 +346,57 @@ impl Root {
                 }
             },
         );
+    }
+
+    /// The toolbar was changed elsewhere (another window, a sync) in something this editor also
+    /// changed. The editor stays open; the question says which parts, and the choice saves.
+    fn ask_toolbar_conflict(
+        &mut self,
+        fields: Vec<String>,
+        opened: ToolbarConfig,
+        mine: ToolbarConfig,
+        trust_records: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = fields
+            .iter()
+            .map(|f| crate::ui::display::display_text(f, 60))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let this = cx.entity();
+        let alt_this = this.clone();
+        let (o2, m2, r2) = (opened.clone(), mine.clone(), trust_records.clone());
+        let spec = app::ConfirmSpec {
+            title: "Toolbar changed elsewhere".into(),
+            message: format!(
+                "The toolbar was changed somewhere else while you were customizing it: {list}. \
+                 Keep your changes to these, or take the ones stored now? Everything else you \
+                 did not change stays as it is stored."
+            ),
+            confirm_label: "Keep mine".into(),
+            danger: false,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: Some(app::ConfirmAlt {
+                label: "Use the stored ones".into(),
+                then: Rc::new(move |window, cx| {
+                    let (o, m, r) = (o2.clone(), m2.clone(), r2.clone());
+                    alt_this.update(cx, |root, cx| {
+                        root.commit_toolbar(o, m, r, Pick::Stored, true, window, cx)
+                    });
+                }),
+            }),
+            details: Vec::new(),
+            then: Rc::new(move |window, cx| {
+                let (o, m, r) = (opened.clone(), mine.clone(), trust_records.clone());
+                this.update(cx, |root, cx| {
+                    root.commit_toolbar(o, m, r, Pick::Mine, true, window, cx)
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
     }
 
     pub(super) fn toggle_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,7 +453,7 @@ impl Root {
         let sub = cx.subscribe_in(
             &ed,
             window,
-            |this, _ed, ev: &ToolbarEditorEvent, window, cx| match ev {
+            |this, ed, ev: &ToolbarEditorEvent, window, cx| match ev {
                 ToolbarEditorEvent::Done {
                     config,
                     trusted_external,
@@ -341,10 +476,10 @@ impl Root {
                             }
                         }
                     }
-                    let cfg = config.clone();
-                    this.toolbar_editor = None;
-                    this.update_toolbar_config(cfg, recs, window, cx);
-                    this.sync_focus(window, cx);
+                    // The editor stays open until the save is settled: a toolbar changed
+                    // elsewhere in the same parts is a question, and Cancel must still work.
+                    let opened = ed.read(cx).original().clone();
+                    this.commit_toolbar(opened, config.clone(), recs, Pick::Ask, true, window, cx);
                 }
                 ToolbarEditorEvent::Cancel => {
                     this.toolbar_editor = None;
