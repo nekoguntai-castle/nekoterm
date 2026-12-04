@@ -721,6 +721,19 @@ impl Selection {
         self.names.contains(name)
     }
 
+    /// Nothing selected and no cursor.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.anchor.is_none() && self.cursor.is_none()
+    }
+
+    /// A saved selection put back on a new listing of its folder: the names it no longer has are
+    /// simply not selected (also the anchor and the cursor).
+    pub fn restored_against(&self, list: &Listing) -> Selection {
+        let mut s = self.clone();
+        s.prune(list);
+        s
+    }
+
     #[cfg(test)]
     pub fn count(&self) -> usize {
         self.names.len()
@@ -1221,6 +1234,33 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_selection_keeps_only_names_the_new_listing_has() {
+        let old = listing_of(&["a", "b", "c", "d"]);
+        let mut s = Selection::default();
+        s.click(1, Mods::None, &old); // b
+        s.click(3, Mods::Ctrl, &old); // d, the cursor
+        assert_eq!(s.count(), 2);
+        // The folder changed meanwhile: d is gone, b is still there.
+        let new = listing_of(&["a", "b", "c", "e"]);
+        let r = s.restored_against(&new);
+        assert!(r.is_selected(b"b"));
+        assert!(!r.is_selected(b"d"));
+        assert_eq!(r.count(), 1);
+        assert_eq!(
+            r.cursor_name(),
+            None,
+            "a cursor on a vanished name is dropped"
+        );
+        assert!(!r.is_empty());
+        // Nothing left: an empty selection.
+        let gone = listing_of(&["x"]);
+        assert!(s.restored_against(&gone).is_empty());
+        // The saved one is not changed (it may be restored again later).
+        assert_eq!(s.count(), 2);
+        assert!(Selection::default().is_empty());
+    }
+
+    #[test]
     fn a_filter_shows_only_names_containing_the_text_ignoring_case() {
         let mut l = listing_of(&["Report.txt", "notes.md", "REPORT-2.csv", "a.rs"]);
         assert_eq!(l.len(), 4);
@@ -1405,14 +1445,23 @@ mod tests {
             l.finish(g, 0);
             l
         };
+        // Best of several runs: a single run on a loaded CI runner can take
+        // 100 times the small one for reasons that have nothing to do with
+        // the algorithm (a cold cache, a descheduled thread).
         let time = |n: usize| {
             let l = make(n);
-            let mut s = Selection::default();
-            s.select_all(&l);
-            let t = Instant::now();
-            s.prune(&l);
-            assert_eq!(s.count(), n);
-            t.elapsed()
+            (0..5)
+                .map(|_| {
+                    let mut s = Selection::default();
+                    s.select_all(&l);
+                    let t = Instant::now();
+                    s.prune(&l);
+                    let took = t.elapsed();
+                    assert_eq!(s.count(), n);
+                    took
+                })
+                .min()
+                .unwrap_or_default()
         };
         let small = time(10_000);
         let big = time(100_000);
