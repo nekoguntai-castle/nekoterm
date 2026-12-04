@@ -38,6 +38,28 @@ fn redraw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// Services over an in-memory store, as the app has: the open dialog reads the stored settings
+/// when they change, so a test that changes settings writes the store first.
+fn with_services(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        app.set_global(crate::app::Services::new(
+            nekoterm_store::Store::open_in_memory().unwrap(),
+        ));
+    });
+}
+
+/// Change the settings the way the app does: written to the store, then published.
+fn publish_settings(cx: &mut VisualTestContext, updated: nekoterm_store::AppSettings) {
+    cx.update(|_, app| {
+        let svc = crate::app::services(app).expect("services");
+        let stored = updated.clone();
+        svc.store()
+            .update_settings(move |s| *s = stored.clone())
+            .unwrap();
+        app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(updated)));
+    });
+}
+
 #[gpui::test]
 fn a_preview_the_root_drops_takes_the_chosen_theme_with_it(cx: &mut TestAppContext) {
     let (dialog, cx) = open(cx, SettingsSection::Appearance);
@@ -112,6 +134,7 @@ fn a_reset_to_the_saved_theme_previews_nothing(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sync_resync_updates_both_sync_path_and_sync_auto_check(cx: &mut TestAppContext) {
+    with_services(cx);
     let (dialog, cx) = open(cx, SettingsSection::Updates);
     let mut updated = nekoterm_store::AppSettings::default();
     updated.extra.insert(
@@ -126,7 +149,7 @@ fn sync_resync_updates_both_sync_path_and_sync_auto_check(cx: &mut TestAppContex
         crate::sync_ui::SYNC_AUTO_SYNC_KEY.to_string(),
         serde_json::json!(true),
     );
-    cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(updated))));
+    publish_settings(cx, updated);
     redraw(cx);
     dialog.read_with(cx, |d, app| {
         assert_eq!(crate::sync_ui::sync_path_of(&d.s), "/tmp/remote.nekosync");
@@ -224,6 +247,7 @@ fn unfocused_pane_dim_row_appears_on_the_background_page(cx: &mut TestAppContext
 
 #[gpui::test]
 fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppContext) {
+    with_services(cx);
     let (dialog, cx) = open(cx, SettingsSection::Ai);
     dialog.read_with(cx, |d, _| {
         assert!(crate::mcp_modal::load_servers(&d.s).is_empty());
@@ -243,9 +267,7 @@ fn settings_dialog_syncs_mcp_servers_live_from_settings_global(cx: &mut TestAppC
         crate::mcp_modal::MCP_SERVERS_KEY.into(),
         serde_json::Value::String(srv_json),
     );
-    cx.update(|_, app| {
-        app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(updated)));
-    });
+    publish_settings(cx, updated);
     redraw(cx);
 
     dialog.read_with(cx, |d, _| {
