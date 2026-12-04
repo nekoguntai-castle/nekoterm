@@ -1805,6 +1805,22 @@ static REGISTRY: &[SettingInfo] = &[
         "Width of the right side when views are docked there",
     ),
     row(
+        "ui.view_windows",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Views in own windows",
+        "The views each shown in a window of their own (the same names as Left panel views, comma separated); empty means none; a view also listed on a side is docked there instead",
+    ),
+    row(
+        "ui.view_window_bounds",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "View window places",
+        "Where each view's own window was last, as name=x,y,width,height separated by semicolons; a place no longer on a screen is not used",
+    ),
+    row(
         "ui.files_side",
         Kind::Choice(FILES_SIDES),
         DefaultValue::Absent(&DefaultValue::Text("remote")),

@@ -396,6 +396,34 @@ pub fn active_window_handle(cx: &App) -> Option<AnyWindowHandle> {
     rt.windows.get(&id).map(|w| w.handle)
 }
 
+/// The OS window of the terminal window `id`, while it is open.
+pub fn handle_of(id: WindowId, cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<AppRuntime>()?
+        .windows
+        .get(&id)
+        .map(|w| w.handle)
+}
+
+/// The terminal windows, in the order they opened.
+pub fn terminal_window_ids(cx: &App) -> Vec<WindowId> {
+    cx.try_global::<AppRuntime>()
+        .map_or_else(Vec::new, |rt| rt.registry.ordered_ids())
+}
+
+/// The root of the terminal window used last (the registry's active one), else of the first
+/// open one: whose views a view in its own window shows.
+pub fn active_root(cx: &App) -> Option<(WindowId, AnyWindowHandle, Entity<Root>)> {
+    let rt = cx.try_global::<AppRuntime>()?;
+    rt.registry
+        .active()
+        .into_iter()
+        .chain(rt.registry.ordered_ids())
+        .find_map(|id| {
+            let w = rt.windows.get(&id)?;
+            Some((id, w.handle, w.root.upgrade()?))
+        })
+}
+
 pub fn current_read_gen(cx: &App) -> u64 {
     cx.try_global::<AppRuntime>().map_or(0, |rt| rt.read_gen)
 }
@@ -501,12 +529,19 @@ pub fn note_window_activated(window: &Window, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    cx.update_global::<AppRuntime, _>(|rt, _| {
+    let moved = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let moved = rt.registry.active() != Some(id);
         rt.registry.set_active(id);
         if let Some(w) = rt.windows.get_mut(&id) {
             w.bounds = bounds;
         }
+        moved
     });
+    // Views in their own windows follow the terminal window used last (its data, and on Windows
+    // its ownership). Deferred: this runs inside that window's own update.
+    if moved {
+        cx.defer(crate::view_window::follow_active);
+    }
 }
 
 /// Remove closed windows from the registry (called from `cx.on_window_closed` and `Root` drop).
@@ -544,6 +579,8 @@ pub fn prune_closed_windows(cx: &mut App) {
     if sync_resumed {
         sync_auto_reconcile(true, cx);
     }
+    // A view window that went (closed by the system) or whose terminal windows all went.
+    crate::view_window::prune(cx);
 }
 
 /// Forward pending file-browser cleanup receivers from a closing non-last window so an app quit
