@@ -197,6 +197,7 @@ impl SshConnection {
                 banners: 0,
                 seen_key: seen_key.clone(),
                 seen_known: seen_known.clone(),
+                auto_added: super::handler::AutoAddedKeys::process(),
                 session_trust: opts.session_trust.clone(),
             };
             prompter.progress(Progress::Handshake {

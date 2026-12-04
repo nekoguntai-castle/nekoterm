@@ -306,6 +306,9 @@ struct SaveErr {
     /// Fields changed both in this editor and in the stored bookmark since it opened (labels).
     /// Non-empty: nothing was saved, the user is asked which to keep.
     conflicts: Vec<String>,
+    /// A typed or removed saved password was refused because the destination moved: the stored
+    /// bookmark and the user's edits laid over it. The editor takes both as its new base and form.
+    rebase: Option<(Bookmark, Bookmark)>,
 }
 
 /// What a save needs to lay the user's edits over the bookmark as stored now (see
@@ -356,7 +359,27 @@ fn form_to_reload(form: &FormModel, saved: &Bookmark) -> Option<FormModel> {
 
 /// Shown when a save would bind a typed (or removed) secret to a destination other than the one
 /// the form showed.
-const SECRET_DESTINATION_MOVED: &str = "Nothing was saved. This bookmark's host, user, port, proxy or jump hosts were changed somewhere else while you were editing it, and you typed or removed a saved password here: it would be saved for the new place, not the one you saw. Close the editor, open the bookmark again and enter the password once more.";
+const SECRET_DESTINATION_MOVED: &str = "Nothing was saved. This bookmark's host, user, port, proxy or jump hosts were changed somewhere else while you were editing it. The form now shows what is stored, with your other edits kept. A password you typed was cleared, and a password removal you asked for was not applied: type the password again for the new destination (or remove it again), then Save.";
+
+/// [`form_to_reload`] for a form that kept being edited while the save ran: `sent` is the
+/// bookmark the save was given, `now` what the form builds now. What the user changed since
+/// `sent` stays theirs; everything else becomes what is stored (`saved`). `None` when the form
+/// already shows that.
+fn reload_keeping_edits(
+    form: &FormModel,
+    sent: &Bookmark,
+    now: &Bookmark,
+    saved: &Bookmark,
+) -> Option<FormModel> {
+    let target = match merge_bookmark(sent, sent, now, saved, Pick::Mine) {
+        Ok(m) => FormModel::from_bookmark(&m.value),
+        Err(_) => return form_to_reload(form, saved),
+    };
+    (target != *form).then_some(target)
+}
+
+/// Shown when the bookmark was saved but moved again before a typed password could be stored.
+const SECRET_MOVED_AFTER_SAVE: &str = "The bookmark was saved, but its host, user, port, proxy or jump hosts were changed somewhere else a moment later, so the password you typed was not stored: it would have belonged to the old place. Type it again for the new destination.";
 
 /// The saved secrets this save writes or removes: the keys of what the user typed and of the
 /// "remove" choices (a key passphrase is not bound to a destination).
@@ -423,6 +446,7 @@ fn save_blocking(
         message: "The data store is not open.".into(),
         unlock: false,
         conflicts: Vec::new(),
+        rebase: None,
     })?;
     let st = svc.store();
     let plain = |e: nekoterm_store::Error| SaveErr {
@@ -430,6 +454,7 @@ fn save_blocking(
         message: describe_store_error(&e),
         unlock: false,
         conflicts: Vec::new(),
+        rebase: None,
     };
     let (saved, keys) = if let (true, Some(stale)) = (existing, stale) {
         // Lay the user's edits over the bookmark as it is stored *now*, inside the write
@@ -445,6 +470,7 @@ fn save_blocking(
                 message,
                 unlock: false,
                 conflicts,
+                rebase: None,
             };
             let m = merge_bookmark(&stale.opened, &stale.seen, &mine, stored, stale.pick).map_err(
                 |e| {
@@ -459,7 +485,9 @@ fn save_blocking(
             }
             let mut merged = m.value;
             if secrets_bound_elsewhere(&mine, &merged, &touched) {
-                return Err(fail(SECRET_DESTINATION_MOVED.into(), Vec::new()));
+                let mut e = fail(SECRET_DESTINATION_MOVED.into(), Vec::new());
+                e.rebase = Some((stored.clone(), merged));
+                return Err(e);
             }
             // A profile that is gone (deleted while the editor was open) is dropped, whether the
             // choice is the user's or the stored one.
@@ -517,6 +545,7 @@ fn save_blocking(
     let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
         saved: Some(saved.clone()),
         conflicts: Vec::new(),
+        rebase: None,
         message: if keychain_wait_ended(&e) {
             // One coherent message for a cancelled wait (the describe text for it says "nothing
             // was changed", which is not true of a save that wrote the bookmark).
@@ -563,8 +592,15 @@ fn save_blocking(
     for (k, v) in ops {
         match v {
             Some(v) => st
-                .save_secret(&*ss, &k, &v, None)
-                .map_err(|e| fail(e, &saved))?,
+                .save_secret_for(&*ss, &k, &v, &saved)
+                .map_err(|e| match e {
+                    nekoterm_store::Error::DestinationChanged { .. } => {
+                        let mut f = fail(e, &saved);
+                        f.message = SECRET_MOVED_AFTER_SAVE.into();
+                        f
+                    }
+                    e => fail(e, &saved),
+                })?,
             None => {
                 st.delete_secret(&*ss, &k).map_err(|e| fail(e, &saved))?;
             }
@@ -1509,6 +1545,7 @@ impl BookmarkEditor {
 
     fn save(&mut self, connect: bool, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
+        let sent = bookmark.clone();
         let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
         let opened_profile = self.initial.profile_id.clone();
@@ -1591,6 +1628,10 @@ impl BookmarkEditor {
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
+                        if let Some((stored, merged)) = e.rebase {
+                            this.rebase_after_refusal(stored, merged, e.message, window, cx);
+                            return;
+                        }
                         if !e.conflicts.is_empty() {
                             this.ask_stale(e.conflicts, connect, cx);
                             cx.notify();
@@ -1603,7 +1644,10 @@ impl BookmarkEditor {
                             // the stored value chosen for a conflict): left as it was, a retry would read
                             // the difference as new edits and put the user's old values back.
                             this.sync(cx);
-                            let reload = form_to_reload(&this.m, &saved);
+                            // Fields edited while the save ran are kept (rebased over what is
+                            // stored), not replaced.
+                            let now = this.build_bookmark();
+                            let reload = reload_keeping_edits(&this.m, &sent, &now, &saved);
                             this.initial = FormModel::from_bookmark(&saved);
                             this.target = EditTarget::Existing(saved.id.clone());
                             this.base = Some(saved);
@@ -1630,6 +1674,37 @@ impl BookmarkEditor {
                 cx.notify();
             },
         );
+    }
+
+    /// A typed or removed saved password was refused because the destination moved. Nothing was
+    /// saved. Take the stored bookmark as the base and show it with the user's other edits laid
+    /// over it, clear the typed secrets and the removal choices, and say so: the next Save has
+    /// nothing left to refuse.
+    fn rebase_after_refusal(
+        &mut self,
+        stored: Bookmark,
+        merged: Bookmark,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for f in [&self.password, &self.passphrase, &self.proxy_password]
+            .into_iter()
+            .chain(self.hop_pw.values())
+        {
+            f.update(cx, |f, cx| f.clear(cx));
+        }
+        self.remove_password = false;
+        self.remove_passphrase = false;
+        self.remove_proxy_password = false;
+        self.m = FormModel::from_bookmark(&merged);
+        self.initial = FormModel::from_bookmark(&stored);
+        self.base = Some(stored);
+        self.save_retry = SaveRetry::None;
+        self.save_error = Some(message);
+        self.rebuild(window, cx);
+        self.refresh_secret_status(window, cx);
+        cx.notify();
     }
 
     /// The bookmark changed elsewhere while this editor was open, in fields this editor also
@@ -3821,6 +3896,104 @@ mod tests {
                 ("web", "other.example.com")
             );
         }
+    }
+
+    #[test]
+    fn a_password_is_not_written_when_the_host_moves_after_the_merge_committed() {
+        // The keychain wait sits between the commit and the write: a sync (or another window)
+        // can move the bookmark there.
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let moved = std::cell::Cell::new(false);
+        let r = save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            Some(stale_for(&opened, Pick::Ask)),
+            typed_password(),
+            (false, false, false),
+            &|svc| {
+                move_host_underneath(svc.store(), &opened, "other.example.com");
+                moved.set(true);
+                svc.secret_store()
+            },
+        );
+        assert!(moved.get());
+        let Err(e) = r else {
+            panic!("the password of the old host must not be saved for the new one");
+        };
+        assert!(
+            e.message.contains("changed somewhere else"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("Type"), "{}", e.message);
+        assert!(e.saved.is_some(), "the bookmark itself was saved");
+        let key = SecretKey::password(&opened.id);
+        assert!(
+            st.secret_binding(&key).unwrap().is_none(),
+            "no binding was recorded for the new host"
+        );
+    }
+
+    #[test]
+    fn a_refused_secret_save_rebases_the_form_so_the_next_save_succeeds() {
+        let (svc, opened, _g) = stale_setup();
+        let st = svc.store();
+        move_host_underneath(st, &opened, "other.example.com");
+        let mut mine = opened.clone();
+        mine.title = "web (edited)".into();
+        let r = save_blocking(
+            Some(svc.clone()),
+            mine,
+            true,
+            None,
+            Some(stale_for(&opened, Pick::Ask)),
+            TypedSecrets::default(),
+            (true, false, false),
+            &|svc| svc.secret_store(),
+        );
+        let Err(e) = r else {
+            panic!("a removal for a moved destination is refused");
+        };
+        assert!(e.message.contains("not applied"), "{}", e.message);
+        let (stored, merged) = e.rebase.expect("the form can be rebased");
+        assert_eq!(host_of(&stored), "other.example.com");
+        assert_eq!(host_of(&merged), "other.example.com");
+        assert_eq!(merged.title, "web (edited)", "the non-secret edit is kept");
+        // The editor now holds the stored bookmark as its base; the second Save, with the
+        // secret fields cleared, goes through.
+        let (saved, _, _) = save_edit(&svc, merged, Some(stale_for(&stored, Pick::Ask)))
+            .expect("the second save succeeds");
+        assert_eq!(saved.title, "web (edited)");
+        assert_eq!(host_of(&saved), "other.example.com");
+    }
+
+    #[test]
+    fn edits_made_while_a_save_ran_survive_the_reload() {
+        let (svc, opened, _g) = stale_setup();
+        let mut sent = opened.clone();
+        sent.title = "sent".into();
+        // The stored bookmark after the save: the merge changed the notes underneath.
+        let mut saved = sent.clone();
+        saved.description = "from the merge".into();
+        // Typed after the save started.
+        let mut now = sent.clone();
+        now.title = "typed during the save".into();
+        let m = reload_keeping_edits(&FormModel::from_bookmark(&now), &sent, &now, &saved)
+            .expect("differs from stored");
+        assert_eq!(m.title, "typed during the save");
+        let mut back = saved.clone();
+        m.apply_to(&mut back);
+        assert_eq!(back.description, "from the merge");
+        // Nothing typed meanwhile: exactly what is stored.
+        let m = reload_keeping_edits(&FormModel::from_bookmark(&sent), &sent, &sent, &saved)
+            .expect("differs from stored");
+        assert_eq!(m, FormModel::from_bookmark(&saved));
+        let _ = svc;
     }
 
     #[test]

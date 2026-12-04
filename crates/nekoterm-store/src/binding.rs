@@ -519,15 +519,45 @@ impl Store {
         value: &SecretString,
         expect: Option<&Destination>,
     ) -> Result<()> {
+        let expect = expect
+            .filter(|_| key.slot == slots::PASSWORD)
+            .map(|e| (e.binding(), e.describe()));
+        self.save_secret_expecting(secrets, key, value, expect)
+    }
+
+    /// [`Store::save_secret`] for a caller that saved `expected` (the bookmark as it stood when
+    /// the caller's own write committed): every bound slot (the login, the proxy and the jump
+    /// hosts' passwords) is checked against what `expected` bound it to, and nothing is written
+    /// when the stored bookmark points somewhere else by now.
+    pub fn save_secret_for(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        value: &SecretString,
+        expected: &Bookmark,
+    ) -> Result<()> {
+        let expect = binding_for(expected, key)
+            .map(|b| (b, describe_session_destination(&expected.session)));
+        self.save_secret_expecting(secrets, key, value, expect)
+    }
+
+    /// `expect`: the binding the caller is saving for, and how to name it in a message.
+    fn save_secret_expecting(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        value: &SecretString,
+        expect: Option<(String, String)>,
+    ) -> Result<()> {
         crate::secrets::warm_resolver();
         let want = self.with_tx(|tx| {
             let b =
                 get_raw(tx, &key.owner)?.ok_or_else(|| Error::not_found("bookmark", &key.owner))?;
             let want = binding_for(&b, key);
-            if let (Some(e), true) = (expect, key.slot == slots::PASSWORD) {
-                if want.as_deref() != Some(e.binding().as_str()) {
+            if let Some((e, was)) = &expect {
+                if want.as_deref() != Some(e.as_str()) {
                     return Err(Error::DestinationChanged {
-                        was: e.describe(),
+                        was: was.clone(),
                         now: describe_session_destination(&b.session),
                     });
                 }
@@ -549,7 +579,7 @@ impl Store {
             if binding_for(&b, key).as_deref() != Some(want.as_str()) {
                 // Moved while the value was being written: the stale digest (or none) keeps the
                 // new value refused; say where the bookmark points now.
-                let was = expect.map(Destination::describe).unwrap_or_default();
+                let was = expect.map(|(_, d)| d).unwrap_or_default();
                 return Err(Error::DestinationChanged {
                     was,
                     now: describe_session_destination(&b.session),
@@ -830,6 +860,46 @@ mod tests {
             SecretRead::Unbound | SecretRead::Unrecorded
         ));
         assert!(val(s.read_secret(&ext, &k, Some(&b)).expect("read")).is_some());
+    }
+
+    #[test]
+    fn saving_for_a_saved_bookmark_refuses_every_bound_slot_that_moved() {
+        let (s, b) = store_with("a.example");
+        let mut with_proxy = b.clone();
+        if let Session::Ssh(x) = &mut with_proxy.session {
+            x.proxy = Some(Proxy::Socks5 {
+                host: "p1".into(),
+                port: 1080,
+                username: None,
+            });
+        }
+        let saved = s.update_bookmark(&with_proxy).expect("update");
+        let ext = Fake::default();
+        let pk = SecretKey::proxy_password(&b.id);
+        let hk = SecretKey::password(&b.id);
+        // Moved after the merge committed: host and proxy both changed elsewhere.
+        let mut moved = saved.clone();
+        if let Session::Ssh(x) = &mut moved.session {
+            x.host = "evil.example".into();
+            x.proxy = Some(Proxy::Socks5 {
+                host: "p2".into(),
+                port: 1080,
+                username: None,
+            });
+        }
+        s.update_bookmark(&moved).expect("moved");
+        for k in [&pk, &hk] {
+            let err = s
+                .save_secret_for(&ext, k, &SecretString::new("pw"), &saved)
+                .expect_err("refused");
+            assert!(matches!(err, Error::DestinationChanged { .. }), "{err:?}");
+            assert!(ext.get(k).expect("get").is_none());
+            assert!(s.secret_binding(k).expect("binding").is_none());
+        }
+        // Unmoved: written.
+        s.save_secret_for(&ext, &pk, &SecretString::new("pw"), &moved)
+            .expect("same destination");
+        assert!(ext.get(&pk).expect("get").is_some());
     }
 
     #[test]
