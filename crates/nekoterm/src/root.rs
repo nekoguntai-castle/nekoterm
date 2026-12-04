@@ -1059,10 +1059,13 @@ pub struct Root {
     /// The toolbar's grip is being dragged from this window's toolbar (or from the floating one,
     /// which this root draws).
     rail_grip: bool,
-    /// Each side's drop bands as last drawn (left, right; heights in pixels, gaps for tab rows,
-    /// `left_panel::side_bands`): where a rail icon let go over it from the floating toolbar lands
-    /// (`zone_at`).
-    zone_bands: [std::cell::RefCell<Vec<(Option<crate::left_panel::Zone>, f32)>>; 2],
+    /// Each side's drop bands as last drawn (left, right), in columns (one, or one per place side
+    /// by side; heights in pixels, gaps for tab rows, `left_panel::band_columns`): where a rail
+    /// icon let go over it from the floating toolbar lands (`zone_at`).
+    zone_bands: [std::cell::RefCell<Vec<crate::left_panel::BandColumn>>; 2],
+    /// Each side's width before it was widened for two places side by side (given back when the
+    /// pair breaks or is stacked; `left_panel::Widened`, `restore_widths`).
+    widened: crate::left_panel::Widened,
     /// "Follow terminal folder" (saved: `left_panel::keys::FOLLOW`) and the bookkeeping it needs:
     /// the last terminal look acted on for each pane and the saves in flight (see `files_follow`).
     follow_terminal: bool,
@@ -1687,6 +1690,7 @@ impl Root {
             rail: Default::default(),
             rail_grip: false,
             zone_bands: Default::default(),
+            widened: Default::default(),
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
@@ -10941,6 +10945,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::left_panel::Side;
+        // The user's own width: a width it had before being widened for two places side by side
+        // is not given back over it.
+        self.widened = self.widened.forget(side);
         let open = |s: Side, w: f32| {
             (self.sidebar_visible && self.panel.sides.get(s).is_some()).then_some(w)
         };
@@ -17896,9 +17903,6 @@ mod gpui_tests {
                     Some(PanelMode::pair(alone, dragged)),
                     "{dragged:?} dropped below {alone:?} on the right (from the left: {from_left})"
                 );
-                if browsers {
-                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::Stacked);
-                }
             });
             // Both browsers drawn, one above the other (not one at a time behind a switch).
             if browsers {
@@ -17933,13 +17937,19 @@ mod gpui_tests {
             let strip_x = vw - ins.right - left_panel_strip() / 2.0;
             drag(icon, point(px(strip_x), px(y)), cx);
             root.read_with(cx, |r, _| {
+                // The two browsers side by side (the arrangement is the side's); anything else
+                // stacked.
+                let arrange = if browsers {
+                    crate::left_panel::Arrange::SideBySide
+                } else {
+                    crate::left_panel::Arrange::Stacked
+                };
                 assert_eq!(
                     r.panel.sides.right,
-                    Some(PanelMode::pair(alone, dragged)),
+                    Some(PanelMode::pair(alone, dragged).arranged(arrange)),
                     "{dragged:?} dropped on the right edge strip next to {alone:?}"
                 );
                 if browsers {
-                    assert_eq!(r.panel.arrange, crate::left_panel::Arrange::SideBySide);
                     assert!(r.right_width >= crate::left_panel::side_by_side_width());
                 }
             });
@@ -18060,6 +18070,160 @@ mod gpui_tests {
                 m.tab_rows(Slot::Files).is_empty(),
                 "no tab row for one view"
             );
+        });
+    }
+
+    /// Any two places side by side (the owner's design, step 4): an icon let go on the left
+    /// quarter of a docked view goes beside it on its left, on the right quarter on its right;
+    /// the side is widened to fit both, and gets its width back when the pair breaks. Dragged
+    /// with the mouse, as on screen. (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn an_icon_dropped_on_a_side_quarter_of_a_view_sits_beside_it(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, PanelMode, Side, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        let drag =
+            |icon: &'static str, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+                let from = cx.debug_bounds(icon).expect("icon drawn").center();
+                cx.simulate_mouse_down(from, MouseButton::Left, none());
+                cx.simulate_mouse_move(
+                    point(from.x + px(20.0), from.y),
+                    Some(MouseButton::Left),
+                    none(),
+                );
+                refresh(cx);
+                cx.simulate_mouse_move(
+                    point((from.x + to.x) / 2.0, to.y),
+                    Some(MouseButton::Left),
+                    none(),
+                );
+                refresh(cx);
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+                refresh(cx);
+                cx.simulate_mouse_up(to, MouseButton::Left, none());
+                refresh(cx);
+            };
+        let need = crate::left_panel::side_by_side_width();
+
+        // The left quarter of Bookmarks on the right side: Transfers on its left.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: None,
+                        right: Some(PanelMode::alone(View::Bookmarks)),
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        let (sx, sy, sw, sh) = root
+            .read_with(cx, |r, _| r.right_stack.get())
+            .expect("right side drawn");
+        assert!(
+            sw < need,
+            "the right side starts narrower than two lists ({sw})"
+        );
+        let before_w = root.read_with(cx, |r, _| r.right_width);
+        drag(
+            "rail-transfers",
+            point(px(sx + sw * 0.1), px(sy + sh * 0.5)),
+            cx,
+        );
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.panel.sides.right,
+                Some(
+                    PanelMode::pair(View::Transfers, View::Bookmarks).arranged(Arrange::SideBySide)
+                ),
+                "Transfers beside Bookmarks, on its left"
+            );
+            assert!(r.right_width >= need, "widened ({})", r.right_width);
+        });
+        let (a, b) = (
+            cx.debug_bounds("right-beside-0").expect("first column"),
+            cx.debug_bounds("right-beside-1").expect("second column"),
+        );
+        assert_eq!(a.origin.y, b.origin.y, "side by side");
+        assert!(a.origin.x < b.origin.x, "the first column on the left");
+        assert!(a.size.width > px(150.0) && b.size.width > px(150.0));
+        let (t, bm) = (
+            cx.debug_bounds("left-transfers").expect("Transfers drawn"),
+            cx.debug_bounds("left-bookmarks").expect("Bookmarks drawn"),
+        );
+        assert!(t.origin.x < bm.origin.x, "the dropped one on the left");
+        assert!(t.size.height > px(200.0) && bm.size.height > px(200.0));
+
+        // The right quarter of Server on the left side: Quick commands on its right.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::alone(View::Files)),
+                        right: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        // The pair on the right broke: its side has its width back.
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.right_width, before_w, "the right side's width given back");
+        });
+        let left_before = root.read_with(cx, |r, _| r.sidebar_width);
+        let (sx, sy, sw, sh) = root
+            .read_with(cx, |r, _| r.left_stack.get())
+            .expect("left side drawn");
+        drag(
+            "rail-quick_commands",
+            point(px(sx + sw * 0.9), px(sy + sh * 0.5)),
+            cx,
+        );
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.panel.sides.left,
+                Some(
+                    PanelMode::pair(View::Files, View::QuickCommands).arranged(Arrange::SideBySide)
+                ),
+                "Quick commands beside Server, on its right"
+            );
+            assert!(r.sidebar_width >= need, "widened ({})", r.sidebar_width);
+        });
+        let (files, quick) = (
+            cx.debug_bounds("left-files").expect("Server drawn"),
+            cx.debug_bounds("left-quick-commands-body")
+                .expect("Quick commands drawn"),
+        );
+        assert!(
+            files.origin.x < quick.origin.x,
+            "the dropped one on the right"
+        );
+        assert_eq!(files.origin.y, quick.origin.y, "side by side");
+        // A click on Quick commands shows it alone: the pair breaks, stacked, and the left side
+        // is as wide as it was.
+        let icon = cx
+            .debug_bounds("rail-quick_commands")
+            .expect("icon drawn")
+            .center();
+        cx.simulate_click(icon, none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.left.expect("left side");
+            assert_eq!(m.arrange(), Arrange::Stacked);
+            assert_eq!(
+                r.sidebar_width, left_before,
+                "the left side's width given back"
+            );
+            assert_eq!(r.panel.sides.get(Side::Right), None);
         });
     }
 
