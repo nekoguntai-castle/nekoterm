@@ -2512,7 +2512,9 @@ impl Root {
         // The pane now belongs to this window (new, or moved here from another): its Files view
         // waits for this window's dialogs, not the old window's.
         if let Pane::Ssh(v) = pane {
-            let id = window.window_handle().window_id();
+            // This root's own window, not `window`: a pane subscribed from a view window's
+            // listener would otherwise name the view window as its host.
+            let id = self.window_id;
             v.update(cx, |v, cx| v.set_host_window(id, cx));
         }
         match pane {
@@ -3334,12 +3336,17 @@ impl Root {
         let container = self.active_container_for(owner, cx);
         let layers = self.layers_open(cx);
         let modals_open = !self.modals.is_empty();
+        let before = crate::ui::focus::WindowGates::read(window, cx, |g| g.map(|g| g.modals_open));
         crate::ui::focus::WindowGates::update(window, cx, |g| {
             g.owner = Some(owner);
             g.container = container;
             g.dialog_open = layers > 0;
             g.modals_open = modals_open;
         });
+        // The view windows cover their content while a question is open here: they draw again.
+        if before != Some(modals_open) {
+            crate::view_window::redraw_all(cx);
+        }
     }
 
     /// How many layers are open over the content: dialogs, the palette, menus, the toolbar editor.
@@ -7403,6 +7410,12 @@ impl Root {
     /// function with the tests); this only carries them out. The remembered list is read from the
     /// settings this root holds at each decision, so a revoke or an earlier answer is seen at once.
     fn pump_x11_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It reads the id of the dialog it opens (`None` means "refused", and the ask is dropped),
+        // so it runs in this root's own window or not at all: a deferred open has no id yet.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.pump_x11_asks(window, cx));
+            return;
+        }
         let Some(svc) = app::services(cx) else {
             return;
         };
@@ -7542,6 +7555,11 @@ impl Root {
     }
 
     fn pump_agent_fwd_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // As `pump_x11_asks`: it needs the id of the dialog it opens.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, |r, window, cx| r.pump_agent_fwd_asks(window, cx));
+            return;
+        }
         let Some(svc) = app::services(cx) else {
             return;
         };
@@ -7885,6 +7903,15 @@ impl Root {
     /// Returns whether the dialog is open afterwards. When it could not be opened the queue is
     /// dropped (offers go back to plain offers), so callers must not mark anything as waiting.
     fn open_unlock(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // It marks the dialog as the unlock queue's by its id, and drops the queue when none was
+        // opened. From a view window the whole call moves to this window (the queue stays and the
+        // dialog will be there: true), instead of reading a deferred open as a refusal.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                r.open_unlock(reason, window, cx);
+            });
+            return true;
+        }
         if self.unlock_queue_modal().is_some() {
             self.sync_unlock_dialog(window, cx);
             return true;
