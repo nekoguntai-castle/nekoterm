@@ -8,7 +8,8 @@
 //! one toolbar: the layout drag and drop between them needs.
 //!
 //! Each view can be docked on the left or the right side of the window ([`Side`], [`Sides`]):
-//! each side shows nothing, one place or two stacked, and a view is on one side at most. A place
+//! each side shows nothing, one place or two (stacked or side by side, [`Arrange`]), and a view is
+//! on one side at most. A place
 //! holds one view, or several of one [`Family`] as tabs with one drawn ([`PanelMode`]). The rail
 //! stays at the left edge; a click shows or hides a view where it was last, a drag of its icon
 //! (or of its tab) places it ([`place`], [`Zone`]). [`PanelState`] is the layout of one side, what [`plan`] is
@@ -49,19 +50,34 @@ pub mod keys {
     pub const FILES_SPLIT: &str = "ui.files_split";
     /// The left browser's share of the width when they are side by side.
     pub const SBS_SPLIT: &str = "ui.files_split_side_by_side";
+    /// The arrangement of Server and This computer as the versions before per-side arrangements
+    /// stored it ("stacked" or "side_by_side"). Still written (the arrangement of the side that
+    /// holds the two, else "stacked") so an older version keeps it; read for the side that holds
+    /// the two when its own key is missing, and it wins when it disagrees with that key (only an
+    /// older version writes one without the other).
     pub const ARRANGE: &str = "ui.files_arrange";
+    /// How the left side's two places sit: "stacked" or "side_by_side" (any two places; the
+    /// owner's design, step 4). Missing: see `ARRANGE`.
+    pub const LEFT_ARRANGE: &str = "ui.left_arrange";
+    pub const RIGHT_ARRANGE: &str = "ui.right_arrange";
+    /// The left place's share of the width when two places that are not the browser pair sit
+    /// side by side on the left side (the browser pair keeps `SBS_SPLIT`).
+    pub const BESIDE_SPLIT: &str = "ui.left_beside_split";
+    pub const RIGHT_BESIDE_SPLIT: &str = "ui.right_beside_split";
     /// The docked remote browser follows the active SSH terminal's folder (a plain bool, off by
     /// default; kept apart from `PanelState` so a settings reload cannot disturb the panel).
     pub const FOLLOW: &str = "ui.files_follow_terminal";
 }
 
-/// How the two browsers are laid out when Server and This computer are shown together.
+/// How the two places of a side are laid out (part of [`PanelMode`], so it always speaks of the
+/// two places the side holds). With Server and This computer as the two places it is the files
+/// area's arrangement, as it was before any two places could sit side by side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Arrange {
-    /// The first shown view above the second.
+    /// The first place above the second.
     #[default]
     Stacked,
-    /// The first shown view left of the second (needs a panel wide enough for two lists).
+    /// The first place left of the second (needs a side wide enough for two lists).
     SideBySide,
 }
 
@@ -253,6 +269,10 @@ pub struct DockPlan {
     pub side_by_side_refused: bool,
     /// The height under the toolbar (and the line of the refused note).
     pub files_body: f32,
+    /// Two places that are not the browser pair drawn side by side: the widths of the first
+    /// (left) and the second place's columns (the divider between them not counted). Each place
+    /// then has the side's whole height (`bookmarks` and `files` are both that). None: stacked.
+    pub columns: Option<(f32, f32)>,
 }
 
 /// Which browsers the files area shows: from the views shown (Server, This computer, or both).
@@ -300,10 +320,32 @@ fn share(room: f32, fraction: f32, first_min: f32, second_min: f32) -> (f32, f32
     (first, room - first)
 }
 
-/// Is side by side chosen for this input (both browsers shown and the arrangement says so)?
+/// Is side by side chosen for the browser pair (both browsers shown and the side's arrangement
+/// says so)?
 fn side_by_side_chosen(i: &DockInput) -> bool {
     matches!(i.state.mode.browsers(), Some(Browsers::Both { .. }))
-        && i.state.arrange == Arrange::SideBySide
+        && i.state.mode.arrange() == Arrange::SideBySide
+}
+
+/// Is side by side chosen for two places that are not the browser pair?
+fn columns_chosen(i: &DockInput) -> bool {
+    !matches!(i.state.mode.browsers(), Some(Browsers::Both { .. }))
+        && i.state.mode.arrange() == Arrange::SideBySide
+}
+
+/// Is the side wide enough for two lists side by side?
+fn fits_two(i: &DockInput) -> bool {
+    sane(i.width) - metrics::GRIP >= 2.0 * metrics::MIN_LIST_W
+}
+
+/// Two places that are not the browser pair drawn side by side for this input?
+fn columns_of(i: &DockInput) -> bool {
+    columns_chosen(i) && fits_two(i)
+}
+
+/// Side by side chosen (for any two places) but the side is too narrow: stacked instead.
+fn refused_of(i: &DockInput) -> bool {
+    i.state.mode.arrange() == Arrange::SideBySide && !fits_two(i)
 }
 
 /// The side width that fits two lists side by side, with room for the side's own edge and grip
@@ -312,16 +354,16 @@ pub fn side_by_side_width() -> f32 {
     2.0 * metrics::MIN_LIST_W + metrics::GRIP + 12.0
 }
 
-/// Is side by side shown for this input?
+/// Is side by side shown for the browser pair for this input?
 fn side_by_side_of(i: &DockInput) -> bool {
-    side_by_side_chosen(i) && sane(i.width) - metrics::GRIP >= 2.0 * metrics::MIN_LIST_W
+    side_by_side_chosen(i) && fits_two(i)
 }
 
 /// The most the bookmark half may get: what it has to show, and what leaves the files area its
 /// minimum.
 fn bookmarks_cap(i: &DockInput, room: f32) -> f32 {
     let sbs = side_by_side_of(i);
-    let refused = side_by_side_chosen(i) && !sbs;
+    let refused = refused_of(i);
     let need = files_min(i.state.mode.browsers(), sbs, refused, i.remote_extra);
     i.bookmarks_content
         .max(metrics::BOOKMARKS_MIN)
@@ -356,14 +398,25 @@ pub fn plan(i: &DockInput) -> DockPlan {
     let s = i.state;
     let browsers = s.mode.browsers();
     let side_by_side = side_by_side_of(i);
-    let refused = side_by_side_chosen(i) && !side_by_side;
+    let refused = refused_of(i);
     let extra = sane(i.remote_extra);
+    // Two places side by side (not the browser pair): each column has the whole height; the
+    // first place's share of the width is the side's own `beside_split`.
+    let columns = columns_of(i).then(|| {
+        share(
+            w - metrics::GRIP,
+            s.beside_split,
+            metrics::MIN_LIST_W,
+            metrics::MIN_LIST_W,
+        )
+    });
     // `bookmarks` is the half that is not a browser: the bookmark list, the Recent list, the
     // Transfers view or the Quick commands drawer.
     let (bookmarks, files) = match (s.mode.shows_other(), s.mode.shows_files()) {
         (true, false) => (Part::Shown(h), Part::Hidden),
         (false, true) => (Part::Hidden, Part::Shown(h)),
         (false, false) => (Part::Hidden, Part::Hidden),
+        (true, true) if columns.is_some() => (Part::Shown(h), Part::Shown(h)),
         (true, true) => {
             let room = h - metrics::GRIP;
             let need = files_min(browsers, side_by_side, refused, extra);
@@ -389,6 +442,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
         side_by_side,
         side_by_side_refused: refused,
         files_body: 0.0,
+        columns,
     };
     let (Part::Shown(fh), Some(browsers)) = (files, browsers) else {
         return out;
@@ -467,8 +521,11 @@ pub fn drawn_in(p: &DockPlan, mode: PanelMode, v: View) -> bool {
 pub fn plan_with_tabs(i: &DockInput) -> (DockInput, DockPlan, Vec<View>) {
     let mode = i.state.mode;
     let rows: Vec<View> = mode.views().filter(|v| mode.tabs(*v).len() > 1).collect();
+    // Two places side by side draw their rows in one line across the side (each over its own
+    // column): one row's height at most comes off.
+    let beside = columns_of(i);
     let with = |n: usize| DockInput {
-        height: (i.height - n as f32 * metrics::TAB_ROW).max(0.0),
+        height: (i.height - if beside { n.min(1) } else { n } as f32 * metrics::TAB_ROW).max(0.0),
         ..*i
     };
     let i1 = with(rows.len());
@@ -639,7 +696,8 @@ impl Cell {
     }
 }
 
-/// What one side shows: one place, or two stacked (the first above the second). Each place holds
+/// What one side shows: one place, or two stacked (the first above the second) or side by side
+/// (the first left of the second, [`PanelMode::arrange`]). Each place holds
 /// one view, or several of one [`Family`] as tabs with one of them drawn (the active tab). Never
 /// more than two places, never a view twice.
 ///
@@ -661,6 +719,11 @@ pub struct PanelMode {
     /// The members of the first and of the second place (bits over [`View::RAIL`], the active
     /// view included; 0 when there is no second place). Never sharing a view.
     tabs: [u8; 2],
+    /// The two places sit side by side (the first left of the second) instead of stacked. Only
+    /// ever true with two places that are not the one bookmark list ([`PanelMode::arranged`] is
+    /// the one writer), so a side with one place is never side by side, and the arrangement
+    /// always speaks of the places the side holds now.
+    beside: bool,
 }
 
 impl Default for PanelMode {
@@ -698,6 +761,7 @@ impl PanelMode {
             first: v,
             second: None,
             tabs: [v.bit(), 0],
+            beside: false,
         }
     }
 
@@ -707,6 +771,7 @@ impl PanelMode {
             first: a,
             second: Some(b),
             tabs: [a.bit(), b.bit()],
+            beside: false,
         }
     }
 
@@ -762,11 +827,13 @@ impl PanelMode {
                 first: a.active,
                 second: None,
                 tabs: [a.members, 0],
+                beside: false,
             }),
             [a, b, ..] => Some(PanelMode {
                 first: a.active,
                 second: Some(b.active),
                 tabs: [a.members, b.members],
+                beside: false,
             }),
         }
     }
@@ -784,6 +851,31 @@ impl PanelMode {
     /// The active view of the second place.
     pub fn second(self) -> Option<View> {
         self.second
+    }
+
+    /// How the two places sit. Always [`Arrange::Stacked`] with one place, and with Bookmarks
+    /// and Recent as the two places (they are drawn as one list).
+    pub fn arrange(self) -> Arrange {
+        match self.second {
+            Some(b) if self.beside && !draws_as_one(self.first, b) => Arrange::SideBySide,
+            _ => Arrange::Stacked,
+        }
+    }
+
+    /// The same places arranged as `a`; side by side only where there are two places that are
+    /// not the one bookmark list (anything else stays stacked).
+    pub fn arranged(self, a: Arrange) -> PanelMode {
+        let two = self.second.is_some_and(|b| !draws_as_one(self.first, b));
+        PanelMode {
+            beside: a == Arrange::SideBySide && two,
+            ..self
+        }
+    }
+
+    /// `self` (made from `before`'s places) in `before`'s arrangement: an operation that keeps
+    /// the side's two places keeps them side by side; one that leaves one place is stacked.
+    fn keeping(self, before: PanelMode) -> PanelMode {
+        self.arranged(before.arrange())
     }
 
     /// The drawn views (the active tab of each place), top to bottom.
@@ -829,7 +921,7 @@ impl PanelMode {
                 c
             }
         });
-        PanelMode::from_cells(cells).unwrap_or(self)
+        PanelMode::from_cells(cells).map_or(self, |m| m.keeping(self))
     }
 
     /// `v` joins the place of `at` as its active tab, leaving any other place it had here.
@@ -852,7 +944,7 @@ impl PanelMode {
                 c
             }
         });
-        PanelMode::from_cells(cells).unwrap_or(self)
+        PanelMode::from_cells(cells).map_or(self, |m| m.keeping(self))
     }
 
     /// `v` alone in the place of `at`, in place of every view that place held (they are hidden:
@@ -872,7 +964,7 @@ impl PanelMode {
                 }
             })
             .collect::<Vec<_>>();
-        PanelMode::from_cells(cells).unwrap_or(self)
+        PanelMode::from_cells(cells).map_or(self, |m| m.keeping(self))
     }
 
     /// `v` alone in a new place stacked above (or below) the place of `at`, with its tabs; the
@@ -880,6 +972,13 @@ impl PanelMode {
     /// taken out of it (the next tab becomes active there). Unchanged when `at` is not held, or
     /// when `v` is alone in that place (nothing to stack it beside).
     pub fn beside(self, at: View, v: View, above: bool) -> PanelMode {
+        self.next_to(at, v, above, Arrange::Stacked)
+    }
+
+    /// [`PanelMode::beside`] in arrangement `a`: `v` alone in a new place before (above, or left
+    /// of) the place of `at` when `before`, else after it, the two arranged as `a`. Unchanged
+    /// when `at` is not held, or when `v` is alone in that place.
+    pub fn next_to(self, at: View, v: View, before: bool, a: Arrange) -> PanelMode {
         let Some(cell) = self.cell_holding(at) else {
             return self;
         };
@@ -887,8 +986,8 @@ impl PanelMode {
             return self;
         };
         let new = Cell::alone(v);
-        let cells = if above { [new, rest] } else { [rest, new] };
-        PanelMode::from_cells(cells).unwrap_or(self)
+        let cells = if before { [new, rest] } else { [rest, new] };
+        PanelMode::from_cells(cells).map_or(self, |m| m.arranged(a))
     }
 
     /// `v` taken out of its place: when it was the active tab, the next tab becomes active; a
@@ -903,6 +1002,7 @@ impl PanelMode {
                 .filter_map(|c| c.without(v))
                 .collect::<Vec<_>>(),
         )
+        .map(|m| m.keeping(self))
     }
 
     /// `to` put in place of `from` where it is held (the same place, the same tab; active when
@@ -925,7 +1025,7 @@ impl PanelMode {
                 }
             })
             .collect::<Vec<_>>();
-        PanelMode::from_cells(cells).unwrap_or(self)
+        PanelMode::from_cells(cells).map_or(self, |m| m.keeping(self))
     }
 
     /// The browsers the files area shows, None when neither browser view is shown.
@@ -1774,6 +1874,11 @@ pub enum Zone {
     Middle(View),
     /// The lower quarter of a docked view: stacked below its place.
     Below(View),
+    /// The left quarter of a docked view: in a place of its own beside that view's place, on its
+    /// left (the two side by side; the side's other place gives way).
+    Left(View),
+    /// The right quarter of a docked view: beside its place, on its right.
+    Right(View),
     /// Anywhere outside the zones above (over the terminal, or outside the window): the view in
     /// a window of its own. Over the rail itself a drop cancels instead.
     OwnWindow,
@@ -1787,7 +1892,9 @@ pub fn middle_joins(v: View, o: View) -> bool {
 
 /// A rail icon dropped on a zone: the view moves there and leaves where it was. On a docked
 /// view's upper or lower quarter it is stacked with that view's place (the place keeps its tabs);
-/// the side's other place gives way (never more than two). On its middle half it joins that
+/// on its left or right quarter it is put beside that place, side by side, on that side of it;
+/// either way the side's other place gives way (never more than two places, also when the two
+/// were side by side: a drop on the lower quarter of one of them stacks below that one). On its middle half it joins that
 /// place as the active tab ([`middle_joins`]), or takes the place, whose views are hidden (the
 /// view drawn as one with it, Bookmarks with Recent, comes along as a tab of that place). A zone
 /// that no longer applies (the view under it is gone) changes nothing. The dragged view itself:
@@ -1799,7 +1906,7 @@ pub fn place(s: RailState, v: View, z: Zone) -> RailState {
     match z {
         Zone::OwnWindow => s.own_window(v),
         Zone::Edge(side) => s.show(side, edge_mode(s, side, v)),
-        Zone::Above(o) | Zone::Below(o) | Zone::Middle(o) => {
+        Zone::Above(o) | Zone::Below(o) | Zone::Middle(o) | Zone::Left(o) | Zone::Right(o) => {
             let Some((side, mode)) = s
                 .sides
                 .side_of(o)
@@ -1823,6 +1930,11 @@ pub fn place(s: RailState, v: View, z: Zone) -> RailState {
                         Some(p) => m.with_tab(v, p).activate(v),
                         None => m,
                     }
+                }
+                // Beside its place, left or right: side by side (Bookmarks and Recent, drawn as
+                // one list, are stacked: `PanelMode::arranged`).
+                Zone::Left(_) | Zone::Right(_) => {
+                    mode.next_to(o, v, matches!(z, Zone::Left(_)), Arrange::SideBySide)
                 }
                 _ => mode.beside(o, v, matches!(z, Zone::Above(_))),
             };
@@ -1850,33 +1962,31 @@ pub fn edge_mode(s: RailState, side: Side, v: View) -> PanelMode {
     match s.sides.get(side) {
         Some(m) if s.open && m.holds(v) => m.activate(v),
         // On the outer edge: the dragged view is the outer one (on the left first, on the right
-        // second); beside the other where the two can sit side by side (`drop_arrangement`).
-        Some(m) if s.open => m.beside(partner(m), v, side == Side::Left),
+        // second). Server and This computer added that way sit side by side (the owner wants
+        // the other browser alongside); anything else is stacked.
+        Some(m) if s.open => {
+            let next = m.beside(partner(m), v, side == Side::Left);
+            if v.is_browser() && matches!(next.browsers(), Some(Browsers::Both { .. })) {
+                next.arranged(Arrange::SideBySide)
+            } else {
+                next
+            }
+        }
         _ => PanelMode::alone(v),
     }
 }
 
-/// The arrangement of Server and This computer after `v` was dropped on zone `z` from state
-/// `before` (None: unchanged). On the edge strip of a side that showed the other browser, the
-/// owner wants it alongside: side by side. On the upper or lower half of the other browser:
-/// stacked, as the drop said.
-pub fn drop_arrangement(before: RailState, v: View, z: Zone) -> Option<Arrange> {
-    let browser = |w: View| matches!(w, View::Files | View::LocalFiles);
-    if !browser(v) {
-        return None;
-    }
-    let after = place(before, v, z);
-    match z {
-        Zone::Edge(side) if edge_adds(before, side, v) => {
-            (after.sides.browsers_side() == Some(side)).then_some(Arrange::SideBySide)
-        }
-        Zone::Above(o) | Zone::Below(o)
-            if browser(o) && after.sides.browsers_side().is_some() && after != before =>
-        {
-            Some(Arrange::Stacked)
-        }
-        _ => None,
-    }
+/// The sides of `after` that show two places side by side and did not in `before` (they are
+/// widened to fit two lists, [`side_by_side_width`]).
+pub fn newly_side_by_side(before: Sides, after: Sides) -> Vec<Side> {
+    let sbs = |s: Sides, side| {
+        s.get(side)
+            .is_some_and(|m| m.arrange() == Arrange::SideBySide)
+    };
+    Side::BOTH
+        .into_iter()
+        .filter(|side| sbs(after, *side) && !sbs(before, *side))
+        .collect()
 }
 
 /// Does a drop of `v` on `side`'s edge strip add it to what the side shows (its band says so)?
@@ -1973,8 +2083,11 @@ pub enum SpanLayout {
         first: Part,
         second: Part,
     },
-    /// The browsers side by side: both rows at the top of their columns under `head`.
-    SideBySide { head: f32 },
+    /// Two places side by side (the browser pair, or any two places): each has the side's whole
+    /// height, with its row `rows_at` from its top (under the files toolbar for the browser pair,
+    /// at the top of its column otherwise). The bands are then laid out in two columns
+    /// ([`band_columns`]).
+    Columns { rows_at: f32 },
     /// One list for both (Bookmarks with Recent): halves, no rows.
     OneList,
 }
@@ -2046,7 +2159,14 @@ pub fn place_spans(
             }
             (false, false) => (full_h, 0.0, 0.0, 0.0, 0.0),
         },
-        SpanLayout::SideBySide { head } => (full_h / 2.0, head, row_a.max(row_b), 0.0, 0.0),
+        SpanLayout::Columns { rows_at } => {
+            let at = if rows_at.is_finite() {
+                rows_at.max(0.0)
+            } else {
+                0.0
+            };
+            return vec![span(a, full_h, at, row_a), span(b, full_h, at, row_b)];
+        }
         SpanLayout::OneList => (full_h / 2.0, 0.0, 0.0, 0.0, 0.0),
     };
     let first_h = if first_h.is_finite() {
@@ -2134,6 +2254,158 @@ pub fn band_at_share(bands: &[(Option<Zone>, f32)], frac: f32) -> Option<Option<
         }
     }
     bands.last().map(|(z, _)| *z)
+}
+
+/// One column of a side's drop bands: its share of the side's width, and its bands top to
+/// bottom ([`side_bands`]).
+pub type BandColumn = (f32, Vec<(Option<Zone>, f32)>);
+
+/// The share of a quarter at each side of a place that puts a view beside it ([`Zone::Left`],
+/// [`Zone::Right`]); the middle half is cut into the bands of [`side_bands`].
+pub const BESIDE_SHARE: f32 = 0.25;
+
+/// The drop bands of a side in columns: one column for places stacked, one per place when
+/// `columns` (the two places' drawn widths) says they sit side by side.
+pub fn band_columns(spans: &[PlaceSpan], columns: Option<(f32, f32)>) -> Vec<BandColumn> {
+    match (spans, columns) {
+        ([a, b], Some((wa, wb))) => {
+            let (wa, wb) = (sane(wa), sane(wb));
+            let fa = if wa + wb > 0.0 { wa / (wa + wb) } else { 0.5 };
+            vec![(fa, side_bands(&[*a])), (1.0 - fa, side_bands(&[*b]))]
+        }
+        _ => vec![(1.0, side_bands(spans))],
+    }
+}
+
+/// The columns of an even split of `mode` (before a side is drawn): each place an equal share,
+/// side by side or stacked as its arrangement says.
+pub fn even_columns(mode: Option<PanelMode>) -> Vec<BandColumn> {
+    let Some(m) = mode else {
+        return Vec::new();
+    };
+    let some = |zs: Vec<(Zone, f32)>| zs.into_iter().map(|(z, s)| (Some(z), s)).collect();
+    match (m.arrange(), m.second()) {
+        (Arrange::SideBySide, Some(b)) => vec![
+            (
+                0.5,
+                some(side_zones(Some(PanelMode::alone(m.first())), 1.0)),
+            ),
+            (0.5, some(side_zones(Some(PanelMode::alone(b)), 1.0))),
+        ],
+        _ => vec![(1.0, some(side_zones(mode, 0.5)))],
+    }
+}
+
+/// The view a zone on a docked view is about.
+fn zone_view(z: Zone) -> Option<View> {
+    match z {
+        Zone::Above(v) | Zone::Middle(v) | Zone::Below(v) | Zone::Left(v) | Zone::Right(v) => {
+            Some(v)
+        }
+        Zone::Edge(_) | Zone::OwnWindow => None,
+    }
+}
+
+/// The three strips of one column as drawn, left to right: its left quarter (each place's
+/// [`Zone::Left`], one band per place), its middle half (the bands as they are) and its right
+/// quarter ([`Zone::Right`]). The tab rows stay gaps in all three, so a tab let go on its own
+/// row never lands beside its place.
+pub fn column_strips(bands: &[(Option<Zone>, f32)]) -> [Vec<(Option<Zone>, f32)>; 3] {
+    let outer = |to: fn(View) -> Zone| {
+        let mut out: Vec<(Option<Zone>, f32)> = Vec::new();
+        for (z, len) in bands {
+            let z = z.and_then(zone_view).map(to);
+            match out.last_mut() {
+                // One band for a place: its upper, middle and lower bands are one stretch.
+                Some((last, l)) if *last == z && z.is_some() => *l += len,
+                _ => out.push((z, *len)),
+            }
+        }
+        out
+    };
+    [outer(Zone::Left), bands.to_vec(), outer(Zone::Right)]
+}
+
+/// The zone under the point at `fx` of a side's width and `fy` of its height (0 at its left and
+/// top) among `cols` ([`band_columns`]): in a place's left or right quarter it is put beside
+/// that place, in the middle half the band's zone. Some(None) over a tab row (nothing
+/// happens), None for a side that offers none.
+pub fn zone_in_columns(cols: &[BandColumn], fx: f32, fy: f32) -> Option<Option<Zone>> {
+    let total: f32 = cols.iter().map(|c| sane(c.0)).sum();
+    if cols.is_empty() || total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let x = if fx.is_finite() { fx } else { 0.5 } * total;
+    let mut left = 0.0;
+    let mut pick = cols.len() - 1;
+    for (i, (share, _)) in cols.iter().enumerate() {
+        if x < left + sane(*share) {
+            pick = i;
+            break;
+        }
+        left += sane(*share);
+    }
+    let (share, bands) = &cols[pick];
+    let share = sane(*share);
+    let within = if share > 0.0 {
+        ((x - left) / share).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let z = band_at_share(bands, fy)?;
+    Some(z.map(|z| match zone_view(z) {
+        Some(v) if within < BESIDE_SHARE => Zone::Left(v),
+        Some(v) if within >= 1.0 - BESIDE_SHARE => Zone::Right(v),
+        _ => z,
+    }))
+}
+
+/// A side's own width, remembered when it was widened to fit two places side by side, so it
+/// goes back when the side no longer shows two places side by side (the pair broke or was
+/// stacked). A width the user drags in between is the user's: nothing is restored then.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Widened([Option<f32>; 2]);
+
+impl Widened {
+    fn at(side: Side) -> usize {
+        usize::from(side == Side::Right)
+    }
+
+    /// `side`, `width` wide, made wide enough for two lists side by side: the new width (never
+    /// narrower), and its old width remembered when it grew (a side widened twice keeps the
+    /// first).
+    pub fn widen(self, side: Side, width: f32) -> (Widened, f32) {
+        let need = side_by_side_width();
+        if !width.is_finite() || width >= need {
+            return (self, width);
+        }
+        let mut out = self;
+        out.0[Self::at(side)].get_or_insert(width);
+        (out, need)
+    }
+
+    /// The user set `side`'s width: nothing to give back there.
+    pub fn forget(self, side: Side) -> Widened {
+        let mut out = self;
+        out.0[Self::at(side)] = None;
+        out
+    }
+
+    /// After the sides changed to `sides`: the width each side goes back to (where it was
+    /// widened and no longer shows two places side by side), and what is still remembered.
+    pub fn after(self, sides: Sides) -> (Widened, [Option<f32>; 2]) {
+        let mut out = self;
+        let mut back = [None, None];
+        for side in Side::BOTH {
+            let sbs = sides
+                .get(side)
+                .is_some_and(|m| m.arrange() == Arrange::SideBySide);
+            if !sbs {
+                back[Self::at(side)] = out.0[Self::at(side)].take();
+            }
+        }
+        (out, back)
+    }
 }
 
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
@@ -2313,7 +2585,7 @@ pub enum Choice {
 }
 
 /// Bookmarks and Recent together are the one list with its Recent section, whichever is first.
-fn draws_as_one(a: View, b: View) -> bool {
+pub fn draws_as_one(a: View, b: View) -> bool {
     matches!(
         (a, b),
         (View::Bookmarks, View::Recent) | (View::Recent, View::Bookmarks)
@@ -2470,8 +2742,10 @@ pub struct PanelState {
     /// the stacked divider's fraction (often dragged well off the middle to give one list more
     /// rows) gave the local side a third of the width (rc.4 second on-screen check, item 6).
     pub sbs_split: f32,
-    /// Server and This computer together: stacked or side by side.
-    pub arrange: Arrange,
+    /// The first (left) place's share of the width when two places that are not the browser
+    /// pair sit side by side (the side's own value). Stacked or side by side is the mode's
+    /// ([`PanelMode::arrange`]).
+    pub beside_split: f32,
 }
 
 impl Default for PanelState {
@@ -2482,13 +2756,14 @@ impl Default for PanelState {
             split: 0.4,
             files_split: 0.5,
             sbs_split: 0.5,
-            arrange: Arrange::Stacked,
+            beside_split: 0.5,
         }
     }
 }
 
-/// Everything the two sides remember: what each shows, each one's divider, and the layout of the
-/// Server and This computer pair (on whichever side has it).
+/// Everything the two sides remember: what each shows (and how its two places sit, part of its
+/// [`PanelMode`]), each one's dividers, and the layout of the Server and This computer pair (on
+/// whichever side has it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Docking {
     pub sides: Sides,
@@ -2498,7 +2773,11 @@ pub struct Docking {
     pub right_split: f32,
     pub files_split: f32,
     pub sbs_split: f32,
-    pub arrange: Arrange,
+    /// The left side's divider between two places side by side (as
+    /// [`PanelState::beside_split`]).
+    pub beside_split: f32,
+    /// The right side's.
+    pub right_beside_split: f32,
     /// The views in a window of their own (none of them is on a side).
     pub floats: Floats,
 }
@@ -2512,7 +2791,8 @@ impl Default for Docking {
             right_split: d.split,
             files_split: d.files_split,
             sbs_split: d.sbs_split,
-            arrange: d.arrange,
+            beside_split: d.beside_split,
+            right_beside_split: d.beside_split,
             floats: Floats::NONE,
         }
     }
@@ -2533,6 +2813,20 @@ impl Docking {
         }
     }
 
+    pub fn beside_split(&self, side: Side) -> f32 {
+        match side {
+            Side::Left => self.beside_split,
+            Side::Right => self.right_beside_split,
+        }
+    }
+
+    pub fn beside_split_mut(&mut self, side: Side) -> &mut f32 {
+        match side {
+            Side::Left => &mut self.beside_split,
+            Side::Right => &mut self.right_beside_split,
+        }
+    }
+
     /// The layout of one side as [`plan`] takes it (None: the side shows nothing).
     pub fn side_state(&self, side: Side) -> Option<PanelState> {
         Some(PanelState {
@@ -2540,7 +2834,7 @@ impl Docking {
             split: self.split(side),
             files_split: self.files_split,
             sbs_split: self.sbs_split,
-            arrange: self.arrange,
+            beside_split: self.beside_split(side),
         })
     }
 
@@ -2579,6 +2873,23 @@ impl Docking {
         let right = get_str(keys::RIGHT_VIEWS)
             .as_deref()
             .and_then(PanelMode::parse_list);
+        // How each side's two places sit: its own key; the browser pair's old key for the side
+        // that holds the two when its own key is missing, or when the two disagree (only an older
+        // version writes the old key alone, so it is the later choice).
+        let old_arrange = get_str(keys::ARRANGE).map(|s| Arrange::parse(&s));
+        let arranged = |m: PanelMode, key: &str| {
+            let own = get_str(key).map(|s| Arrange::parse(&s));
+            let pair = matches!(m.browsers(), Some(Browsers::Both { .. }));
+            let a = match (own, old_arrange) {
+                (Some(o), Some(old)) if pair && o != old => old,
+                (Some(o), _) => o,
+                (None, Some(old)) if pair => old,
+                (None, _) => Arrange::Stacked,
+            };
+            m.arranged(a)
+        };
+        let left = left.map(|m| arranged(m, keys::LEFT_ARRANGE));
+        let right = right.map(|m| arranged(m, keys::RIGHT_ARRANGE));
         let split = |k: &str, d: f32| get_f64(k).map_or(d, |f| unit(f as f32));
         // A view saved both docked and in a window is in its window: the list is written on its
         // own and a terminal window's panel save may lag behind it (it never writes a floated view
@@ -2596,7 +2907,9 @@ impl Docking {
             right_split: split(keys::RIGHT_SPLIT, d.right_split),
             files_split: get_f64(keys::FILES_SPLIT).map_or(d.files_split, clamp_split),
             sbs_split: get_f64(keys::SBS_SPLIT).map_or(d.sbs_split, clamp_split),
-            arrange: get_str(keys::ARRANGE).map_or(d.arrange, |s| Arrange::parse(&s)),
+            beside_split: get_f64(keys::BESIDE_SPLIT).map_or(d.beside_split, clamp_split),
+            right_beside_split: get_f64(keys::RIGHT_BESIDE_SPLIT)
+                .map_or(d.right_beside_split, clamp_split),
         }
     }
 
@@ -2614,9 +2927,15 @@ impl Docking {
     /// `view_window` state, so a terminal window's panel save can never put an old list back.
     /// `floats` here is that state's list: a view in its own window is left out of the sides
     /// written, so a panel save made from a copy that lags behind never docks it again on disk.
-    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 8] {
+    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 12] {
         let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
         let sides = self.floats.strip(self.sides);
+        let arrange = |m: Option<PanelMode>| m.map_or(Arrange::Stacked, PanelMode::arrange);
+        // The old key: the arrangement of the side that holds the browser pair (older versions
+        // read it for the pair).
+        let pair = sides
+            .browsers_side()
+            .map_or(Arrange::Stacked, |s| arrange(sides.get(s)));
         [
             (keys::MODE, sides.left.map(|m| m.as_str().into())),
             (keys::VIEWS, Some(list(sides.left).into())),
@@ -2625,7 +2944,23 @@ impl Docking {
             (keys::RIGHT_SPLIT, Some(f64::from(self.right_split).into())),
             (keys::FILES_SPLIT, Some(f64::from(self.files_split).into())),
             (keys::SBS_SPLIT, Some(f64::from(self.sbs_split).into())),
-            (keys::ARRANGE, Some(self.arrange.as_str().into())),
+            (keys::ARRANGE, Some(pair.as_str().into())),
+            (
+                keys::LEFT_ARRANGE,
+                Some(arrange(sides.left).as_str().into()),
+            ),
+            (
+                keys::RIGHT_ARRANGE,
+                Some(arrange(sides.right).as_str().into()),
+            ),
+            (
+                keys::BESIDE_SPLIT,
+                Some(f64::from(self.beside_split).into()),
+            ),
+            (
+                keys::RIGHT_BESIDE_SPLIT,
+                Some(f64::from(self.right_beside_split).into()),
+            ),
         ]
     }
 }
@@ -3086,8 +3421,16 @@ mod tests {
             _ => None,
         };
         let st = Docking::from_settings(stored, |k| (k == keys::FILES_SPLIT).then_some(0.3));
-        assert_eq!(st.sides.left, Some(PanelMode::BOTH_BROWSERS));
-        assert_eq!(st.arrange, Arrange::SideBySide, "the arrangement is kept");
+        let st_left = st.sides.left;
+        assert_eq!(
+            st.sides.left,
+            Some(PanelMode::BOTH_BROWSERS.arranged(Arrange::SideBySide))
+        );
+        assert_eq!(
+            st.sides.left.map(PanelMode::arrange),
+            Some(Arrange::SideBySide),
+            "the arrangement is kept"
+        );
         assert!((st.files_split - 0.3).abs() < 1e-6, "the divider is kept");
         assert!(Docking::needs_migration_write(|k| stored(k).is_some()));
         // What is written back has no old switch in it, so the next read moves nothing.
@@ -3096,7 +3439,7 @@ mod tests {
         assert!(keys_retired().contains(&keys::SIDE));
         assert!(!Docking::needs_migration_write(|k| w.contains_key(k)));
         let again = read_back(&w);
-        assert_eq!(again.sides.left, Some(PanelMode::BOTH_BROWSERS));
+        assert_eq!(again.sides.left, st_left);
         // A later choice of Server alone is not moved back (the key is gone).
         let later = Docking {
             sides: Sides::left_only(PanelMode::FILES),
@@ -3204,14 +3547,19 @@ mod tests {
     fn the_state_is_remembered_in_the_settings_and_read_back() {
         let s = Docking {
             sides: Sides {
-                left: Some(PanelMode::pair(View::Files, View::LocalFiles)),
-                right: Some(PanelMode::pair(View::Transfers, View::Recent)),
+                left: Some(
+                    PanelMode::pair(View::Files, View::LocalFiles).arranged(Arrange::SideBySide),
+                ),
+                right: Some(
+                    PanelMode::pair(View::Transfers, View::Recent).arranged(Arrange::SideBySide),
+                ),
             },
             split: 0.3,
             right_split: 0.7,
             files_split: 0.6,
             sbs_split: 0.35,
-            arrange: Arrange::SideBySide,
+            beside_split: 0.4,
+            right_beside_split: 0.65,
             floats: Floats::NONE,
         };
         let back = read_back(&written(s));
@@ -3220,7 +3568,17 @@ mod tests {
         assert!((back.right_split - 0.7).abs() < 1e-6);
         assert!((back.files_split - 0.6).abs() < 1e-6);
         assert!((back.sbs_split - 0.35).abs() < 1e-6);
-        assert_eq!(back.arrange, Arrange::SideBySide);
+        assert!((back.beside_split - 0.4).abs() < 1e-6);
+        assert!((back.right_beside_split - 0.65).abs() < 1e-6);
+        for side in Side::BOTH {
+            let m = back.sides.get(side).expect("both sides");
+            assert_eq!(m.arrange(), Arrange::SideBySide, "{side:?}");
+        }
+        // The browser pair's old key says what an older version reads for it.
+        assert_eq!(
+            written(s).get(keys::ARRANGE).and_then(|v| v.as_str()),
+            Some("side_by_side")
+        );
         assert_eq!(Arrange::parse("x"), Arrange::Stacked);
     }
 
@@ -3277,7 +3635,7 @@ mod tests {
             for mode in file_modes() {
                 for arrange in [Arrange::Stacked, Arrange::SideBySide] {
                     let mut i = input(win, mode);
-                    i.state.arrange = arrange;
+                    i.state.mode = mode.arranged(arrange);
                     let p = plan(&i);
                     let mut shown = 0;
                     for (name, part) in [("local", p.local), ("remote", p.remote)] {
@@ -3316,17 +3674,31 @@ mod tests {
         modes.extend(PanelMode::ALL);
         for win in WINDOWS {
             for &mode in &modes {
-                for arrange in [Arrange::Stacked, Arrange::SideBySide] {
+                for (arrange, width) in [
+                    (Arrange::Stacked, 260.0),
+                    (Arrange::SideBySide, 260.0),
+                    (Arrange::SideBySide, 400.0),
+                ] {
                     let mut i = input(win, mode);
-                    i.state.arrange = arrange;
+                    i.state.mode = mode.arranged(arrange);
+                    i.width = width;
                     let p = plan(&i);
                     let grip = if p.bookmarks.is_shown() && p.files.is_shown() {
                         metrics::GRIP
                     } else {
                         0.0
                     };
-                    let outer = p.bookmarks.size() + p.files.size() + grip;
-                    assert!(outer <= i.height + 0.01, "{win:?} {mode:?}: {p:?}");
+                    if let Some((a, b)) = p.columns {
+                        // Side by side: each place the whole height, the widths and the
+                        // divider the whole width.
+                        assert!(p.bookmarks.size() <= i.height + 0.01, "{p:?}");
+                        assert!(p.files.size() <= i.height + 0.01, "{p:?}");
+                        assert!((a + b + metrics::GRIP - width).abs() < 0.01, "{p:?}");
+                        assert!(a >= metrics::MIN_LIST_W && b >= metrics::MIN_LIST_W);
+                    } else {
+                        let outer = p.bookmarks.size() + p.files.size() + grip;
+                        assert!(outer <= i.height + 0.01, "{win:?} {mode:?}: {p:?}");
+                    }
                     if p.files.is_shown() {
                         let note = if p.side_by_side_refused {
                             metrics::NOTE_BAR
@@ -3392,7 +3764,7 @@ mod tests {
     #[test]
     fn side_by_side_needs_room_for_two_lists_and_says_so_when_refused() {
         let mut i = input((1333.0, 853.0), PanelMode::BOTH_BROWSERS);
-        i.state.arrange = Arrange::SideBySide;
+        i.state.mode = i.state.mode.arranged(Arrange::SideBySide);
         let p = plan(&i);
         assert!(
             p.side_by_side_refused && !p.side_by_side,
@@ -3437,7 +3809,7 @@ mod tests {
         // rc.4 second on-screen check, item 6: the stacked divider had been dragged to give the
         // remote list more rows, and side by side then gave the local side a third of the width.
         let mut i = input((1333.0, 853.0), PanelMode::BOTH_BROWSERS);
-        i.state.arrange = Arrange::SideBySide;
+        i.state.mode = i.state.mode.arranged(Arrange::SideBySide);
         i.state.files_split = 0.3;
         i.width = 600.0;
         let p = plan(&i);
@@ -3449,11 +3821,10 @@ mod tests {
         let p = plan(&i);
         assert!(p.local.size() > p.remote.size());
         // With Server first (left), the same split gives the server's list the 60%.
-        i.state.mode = PanelMode::pair(View::Files, View::LocalFiles);
+        i.state.mode = PanelMode::pair(View::Files, View::LocalFiles).arranged(Arrange::SideBySide);
         let p = plan(&i);
         assert!(p.remote.size() > p.local.size());
         i.state.mode = PanelMode::BOTH_BROWSERS;
-        i.state.arrange = Arrange::Stacked;
         i.width = 260.0;
         let p = plan(&i);
         assert!(
@@ -4014,41 +4385,47 @@ mod tests {
         use View::LocalFiles;
         // The owner's report: This computer on the right, Server dropped on the right edge strip
         // took its place. Now it goes below it.
+        let sbs = |m: PanelMode| m.arranged(Arrange::SideBySide);
         let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::LOCAL_FILES));
         let d = place(s, Files, Zone::Edge(Side::Right));
-        assert_eq!(d.sides.right, Some(PanelMode::pair(LocalFiles, Files)));
+        // Alongside it, as the owner asked: the two browsers side by side, Server outermost.
+        assert_eq!(d.sides.right, Some(sbs(PanelMode::pair(LocalFiles, Files))));
         assert_eq!(d.sides.left, Some(PanelMode::BOOKMARKS));
         assert!(edge_adds(s, Side::Right, Files));
-        // Alongside it, as the owner asked: the two browsers side by side, Server outermost.
-        assert_eq!(
-            drop_arrangement(s, Files, Zone::Edge(Side::Right)),
-            Some(Arrange::SideBySide)
-        );
+        assert_eq!(newly_side_by_side(s.sides, d.sides), vec![Side::Right]);
         // On the left edge the dropped view is the outer (left) one.
         let l = two(Some(PanelMode::LOCAL_FILES), None);
         assert_eq!(
             place(l, Files, Zone::Edge(Side::Left)).sides.left,
+            Some(sbs(PanelMode::pair(Files, LocalFiles)))
+        );
+        // On the lower quarter of the other browser: stacked, whatever was chosen before.
+        assert_eq!(
+            place(s, Files, Zone::Below(LocalFiles)).sides.right,
+            Some(PanelMode::pair(LocalFiles, Files))
+        );
+        let sbs_pair = two(None, Some(sbs(PanelMode::pair(LocalFiles, Files))));
+        assert_eq!(
+            place(sbs_pair, Files, Zone::Above(LocalFiles)).sides.right,
             Some(PanelMode::pair(Files, LocalFiles))
         );
-        assert_eq!(
-            drop_arrangement(l, Files, Zone::Edge(Side::Left)),
-            Some(Arrange::SideBySide)
-        );
-        // On the lower half of the other browser: stacked, whatever was chosen before.
-        assert_eq!(
-            drop_arrangement(s, Files, Zone::Below(LocalFiles)),
-            Some(Arrange::Stacked)
-        );
-        // Not a browser pair, or nothing changed: the arrangement stays.
+        // Not a browser pair: an edge drop stacks.
         let b = two(None, Some(PanelMode::BOOKMARKS));
-        assert_eq!(drop_arrangement(b, Recent, Zone::Edge(Side::Right)), None);
-        assert_eq!(drop_arrangement(b, Files, Zone::Edge(Side::Right)), None);
-        assert_eq!(drop_arrangement(s, Files, Zone::Edge(Side::Left)), None);
+        assert_eq!(
+            place(b, Files, Zone::Edge(Side::Right)).sides.right,
+            Some(PanelMode::pair(Bookmarks, Files))
+        );
         let both = two(None, Some(PanelMode::pair(LocalFiles, Files)));
-        assert_eq!(drop_arrangement(both, Files, Zone::Below(LocalFiles)), None);
         // Dropped on the edge where it already is: nothing moves, the stacked choice stays, and
         // the band does not say "Add".
-        assert_eq!(drop_arrangement(both, Files, Zone::Edge(Side::Right)), None);
+        assert_eq!(
+            place(both, Files, Zone::Edge(Side::Right)).sides,
+            both.sides
+        );
+        assert_eq!(
+            place(sbs_pair, Files, Zone::Edge(Side::Right)).sides,
+            sbs_pair.sides
+        );
         assert!(!edge_adds(both, Side::Right, Files));
         assert!(edge_adds(both, Side::Right, Bookmarks));
         // Bookmarks and Recent are never parted by an edge drop: the dropped one keeps its
@@ -4067,7 +4444,7 @@ mod tests {
         // From the other side: it leaves there.
         let s = two(Some(PanelMode::FILES), Some(PanelMode::LOCAL_FILES));
         let d = place(s, Files, Zone::Edge(Side::Right));
-        assert_eq!(d.sides.right, Some(PanelMode::pair(LocalFiles, Files)));
+        assert_eq!(d.sides.right, Some(sbs(PanelMode::pair(LocalFiles, Files))));
         assert_eq!(d.sides.left, None);
         // Two there already: the second gives way (never more than two).
         let s = two(None, Some(PanelMode::pair(Bookmarks, LocalFiles)));
@@ -5526,6 +5903,14 @@ mod tests {
             assert!(m.tabs[0] & m.first().bit() != 0, "{m:?}");
             assert!(m.second().is_none_or(|b| m.tabs[1] & b.bit() != 0), "{m:?}");
             assert_eq!(m.tabs[0] & m.tabs[1], 0, "a view in two places: {m:?}");
+            // Side by side only ever with two places that are not the one bookmark list.
+            if m.beside {
+                let b = m.second().expect("side by side with one place");
+                assert!(!draws_as_one(m.first(), b), "{m:?}");
+                assert_eq!(m.arrange(), Arrange::SideBySide);
+            } else {
+                assert_eq!(m.arrange(), Arrange::Stacked);
+            }
             for v in m.views() {
                 let tabs = m.tabs(v);
                 assert!(tabs.contains(&v), "{m:?}");
@@ -6299,9 +6684,12 @@ mod tests {
                 z.push(Zone::Above(v));
                 z.push(Zone::Middle(v));
                 z.push(Zone::Below(v));
+                z.push(Zone::Left(v));
+                z.push(Zone::Right(v));
             }
             z
         };
+        let sbs = |m: PanelMode| m.arranged(Arrange::SideBySide);
         let starts = [
             rs(browser_tabs(), true),
             two(
@@ -6310,9 +6698,13 @@ mod tests {
             ),
             two(
                 Some(PanelMode::BOOKMARKS),
-                Some(PanelMode::pair(Files, QuickCommands)),
+                Some(sbs(PanelMode::pair(Files, QuickCommands))),
             ),
-            rs(PanelMode::pair(LocalFiles, Files), false),
+            rs(sbs(PanelMode::pair(LocalFiles, Files)), false),
+            two(
+                Some(sbs(PanelMode::BOOKMARKS.beside(Bookmarks, Transfers, false))),
+                Some(PanelMode::LOCAL_FILES),
+            ),
         ];
         let mut states: Vec<RailState> = starts.to_vec();
         for _ in 0..2 {
@@ -6391,6 +6783,405 @@ mod tests {
             Some(Zone::Above(View::Bookmarks))
         );
         assert_eq!(zone_at_share(&[], 0.5), None);
+    }
+
+    // ------------------------------------------------ any two places side by side (step 4)
+
+    fn sbs(m: PanelMode) -> PanelMode {
+        m.arranged(Arrange::SideBySide)
+    }
+
+    #[test]
+    fn the_left_and_right_quarters_put_any_view_beside_any_other() {
+        for o in View::RAIL {
+            for v in View::RAIL.into_iter().filter(|v| *v != o) {
+                // `o` alone on the right; `v` elsewhere (on the left, or nowhere).
+                for left in [None, Some(PanelMode::alone(v))] {
+                    let s = two(left, Some(PanelMode::alone(o)));
+                    // Bookmarks and Recent come along with each other, so the left is left
+                    // with nothing either way.
+                    for (z, first, second) in [(Zone::Left(o), v, o), (Zone::Right(o), o, v)] {
+                        let d = place(s, v, z);
+                        whole(d);
+                        let m = d.sides.right.expect("the right side");
+                        assert_eq!(
+                            (m.first(), m.second()),
+                            (first, Some(second)),
+                            "{v:?} {z:?}"
+                        );
+                        assert_eq!(
+                            m.arrange(),
+                            if draws_as_one(v, o) {
+                                // One list: stacked (above for the left quarter).
+                                Arrange::Stacked
+                            } else {
+                                Arrange::SideBySide
+                            },
+                            "{v:?} {z:?}"
+                        );
+                        assert_eq!(d.sides.left, None, "{v:?} left its side");
+                        assert!(d.open);
+                    }
+                }
+            }
+        }
+        // Two places stacked: the other place gives way (never a third).
+        let s = two(Some(PanelMode::pair(Bookmarks, Files)), None);
+        let d = place(s, QuickCommands, Zone::Left(Files));
+        assert_eq!(
+            d.sides.left,
+            Some(sbs(PanelMode::pair(QuickCommands, Files)))
+        );
+        // The one dragged from a stacked pair beside the other: the same two, side by side.
+        let d = place(s, Bookmarks, Zone::Right(Files));
+        assert_eq!(d.sides.left, Some(sbs(PanelMode::pair(Files, Bookmarks))));
+        // Side by side already: the one let go on the left of the other swaps them.
+        let p = two(Some(sbs(PanelMode::pair(Bookmarks, Files))), None);
+        assert_eq!(
+            place(p, Files, Zone::Left(Bookmarks)).sides.left,
+            Some(sbs(PanelMode::pair(Files, Bookmarks)))
+        );
+        // ... and on its own place, or on the side it is on already: nothing changes.
+        assert_eq!(place(p, Files, Zone::Right(Bookmarks)).sides, p.sides);
+        assert_eq!(place(p, Files, Zone::Left(Files)).sides, p.sides);
+        // The lower quarter of one of a side-by-side pair: stacked below it, the other gives
+        // way (two places at most).
+        let d = place(p, Transfers, Zone::Below(Bookmarks));
+        assert_eq!(
+            d.sides.left,
+            Some(PanelMode::pair(Bookmarks, Transfers)),
+            "stacked"
+        );
+        let d = place(p, Transfers, Zone::Above(Files));
+        assert_eq!(d.sides.left, Some(PanelMode::pair(Transfers, Files)));
+        // A tab beside its own place: out of it, the place keeps its other tabs.
+        let t = rs(browser_tabs(), true);
+        let d = place(t, View::LocalFiles, Zone::Right(View::LocalFiles));
+        assert_eq!(
+            d.sides.left,
+            Some(sbs(PanelMode::pair(Files, View::LocalFiles)))
+        );
+        // A view under a zone that is gone, or collapsed sides: nothing.
+        let gone = place(p, Transfers, Zone::Left(QuickCommands));
+        assert_eq!(gone, p);
+        let shut = RailState { open: false, ..p };
+        assert_eq!(place(shut, Transfers, Zone::Left(Files)), shut);
+        // The two sides are widened where a drop made two places side by side.
+        let d = place(s, QuickCommands, Zone::Left(Files));
+        assert_eq!(newly_side_by_side(s.sides, d.sides), vec![Side::Left]);
+        assert!(
+            newly_side_by_side(p.sides, place(p, Files, Zone::Left(Bookmarks)).sides).is_empty()
+        );
+    }
+
+    #[test]
+    fn the_arrangement_follows_the_places_the_side_holds() {
+        let p = sbs(PanelMode::pair(Bookmarks, Files));
+        assert_eq!(p.arrange(), Arrange::SideBySide);
+        // One place is never side by side, and Bookmarks with Recent is one list.
+        assert_eq!(sbs(PanelMode::FILES).arrange(), Arrange::Stacked);
+        assert_eq!(sbs(PanelMode::FILES), PanelMode::FILES);
+        assert_eq!(
+            sbs(PanelMode::pair(Bookmarks, Recent)).arrange(),
+            Arrange::Stacked
+        );
+        // The same two places: still side by side (a tab joins, a tab is drawn, a place takes
+        // another view).
+        let tabbed = p.with_tab(Files, Transfers);
+        assert_eq!(tabbed.arrange(), Arrange::SideBySide);
+        assert_eq!(tabbed.activate(Files).arrange(), Arrange::SideBySide);
+        assert_eq!(
+            p.replacing_cell(Files, QuickCommands).arrange(),
+            Arrange::SideBySide
+        );
+        assert_eq!(
+            p.replacing(Files, View::LocalFiles).arrange(),
+            Arrange::SideBySide
+        );
+        assert_eq!(
+            tabbed.without(Transfers).map(PanelMode::arrange),
+            Some(Arrange::SideBySide)
+        );
+        // One place left: stacked, whatever the view that left.
+        assert_eq!(p.without(Files), Some(PanelMode::BOOKMARKS));
+        assert_eq!(p.with_tab(Bookmarks, Recent).arrange(), Arrange::SideBySide);
+        // Stacking (a quarter above or below) is stacked.
+        assert_eq!(
+            p.beside(Files, Transfers, false).arrange(),
+            Arrange::Stacked
+        );
+        // The pair breaks: by hiding, a click, its tab's x, its own window, a move to the other
+        // side, or a view that takes the other's place from the middle.
+        let s = two(Some(p), None);
+        for d in [
+            s.hide(Files),
+            click(s, Bookmarks),
+            close_tab(s, Files),
+            s.own_window(Files),
+            place(s, Files, Zone::Edge(Side::Right)),
+            place(s, Bookmarks, Zone::Middle(Files)),
+            choose(s, Files, Choice::Dock(Side::Right)),
+        ] {
+            whole(d);
+            for m in Side::BOTH.into_iter().filter_map(|sd| d.sides.get(sd)) {
+                if m.second().is_none() {
+                    assert_eq!(m.arrange(), Arrange::Stacked, "{d:?}");
+                }
+            }
+            assert_eq!(
+                d.sides.left.map(PanelMode::arrange).unwrap_or_default(),
+                Arrange::Stacked,
+                "{d:?}"
+            );
+        }
+        // A view moved to the other side is never left pointed at: the side keeps the view it
+        // still has, stacked.
+        let moved = Sides {
+            left: Some(p),
+            right: None,
+        }
+        .put(Side::Right, PanelMode::FILES);
+        assert_eq!(moved.left, Some(PanelMode::BOOKMARKS));
+        // A drop on the middle of the other view of the same family keeps the two places.
+        let fp = two(Some(sbs(PanelMode::pair(Transfers, Bookmarks))), None);
+        let d = place(fp, Files, Zone::Middle(Transfers));
+        assert_eq!(
+            d.sides.left.map(PanelMode::arrange),
+            Some(Arrange::SideBySide)
+        );
+        // The Server reveal and the bookmark shortcuts stack (they add a place).
+        let reveal = reveal_dock_files_state(
+            Docking {
+                sides: Sides::left_only(sbs(PanelMode::pair(QuickCommands, Transfers))),
+                ..Docking::default()
+            },
+            Side::Left,
+            true,
+            false,
+        )
+        .0;
+        assert_eq!(
+            reveal.sides.left.map(PanelMode::arrange),
+            Some(Arrange::Stacked)
+        );
+    }
+
+    #[test]
+    fn side_by_side_needs_room_and_each_place_gets_the_whole_height() {
+        let mut i = input((1333.0, 853.0), sbs(PanelMode::BOOKMARKS_FILES));
+        // 260 px: too narrow for two lists; stacked, and said so on the files area's line.
+        let p = plan(&i);
+        assert_eq!(p.columns, None);
+        assert!(p.side_by_side_refused && !p.side_by_side);
+        assert!(p.bookmarks.size() + p.files.size() <= i.height + 0.01);
+        // Wide enough: a column each, each the whole height.
+        i.width = side_by_side_width();
+        let p = plan(&i);
+        let (a, b) = p.columns.expect("side by side");
+        assert!((a - b).abs() < 0.01 && a >= metrics::MIN_LIST_W);
+        assert_eq!(p.bookmarks, Part::Shown(i.height));
+        assert_eq!(p.files, Part::Shown(i.height));
+        assert!(p.remote.is_shown() && !p.side_by_side && !p.side_by_side_refused);
+        // The side's own divider moves the split.
+        i.state.beside_split = 0.7;
+        let (a, b) = plan(&i).columns.expect("side by side");
+        assert!(a > b);
+        // Two views that are not browsers: the same.
+        i.state.mode = sbs(PanelMode::pair(QuickCommands, Transfers));
+        assert!(plan(&i).columns.is_some());
+        // The browser pair keeps its own one files area (no columns of places).
+        i.state.mode = sbs(PanelMode::BOTH_BROWSERS);
+        let p = plan(&i);
+        assert!(p.side_by_side && p.columns.is_none());
+        // Tab rows side by side take one row's height off, not two.
+        let tabs = sbs(PanelMode::BOOKMARKS
+            .with_tab(Bookmarks, Recent)
+            .beside(Bookmarks, Files, false))
+        .with_tab(Files, Transfers);
+        assert_eq!(tabs.arrange(), Arrange::SideBySide);
+        i.state.mode = tabs;
+        let (inp, p, kept) = plan_with_tabs(&i);
+        assert_eq!(kept.len(), 2);
+        assert!((inp.height - (i.height - metrics::TAB_ROW)).abs() < 0.01);
+        assert!(p.columns.is_some());
+    }
+
+    #[test]
+    fn the_zones_of_places_side_by_side_are_columns_with_quarters_beside() {
+        // Two places side by side, Server's with a tab row at its top.
+        let spans = place_spans(
+            Bookmarks,
+            Some((Files, metrics::TAB_ROW)),
+            0.0,
+            400.0,
+            SpanLayout::Columns { rows_at: 0.0 },
+        );
+        assert!(spans.iter().all(|s| s.height == 400.0));
+        let cols = band_columns(&spans, Some((180.0, 180.0)));
+        assert_eq!(cols.len(), 2);
+        let at = |fx, fy| zone_in_columns(&cols, fx, fy);
+        // The first column, its left and right quarters and its middle.
+        assert_eq!(at(0.05, 0.5), Some(Some(Zone::Left(Bookmarks))));
+        assert_eq!(at(0.45, 0.5), Some(Some(Zone::Right(Bookmarks))));
+        assert_eq!(at(0.25, 0.5), Some(Some(Zone::Middle(Bookmarks))));
+        assert_eq!(at(0.25, 0.1), Some(Some(Zone::Above(Bookmarks))));
+        assert_eq!(at(0.25, 0.9), Some(Some(Zone::Below(Bookmarks))));
+        // The second, under its tab row: nothing; below it the zones of Server.
+        assert_eq!(at(0.75, 10.0 / 400.0), Some(None));
+        assert_eq!(at(0.55, 0.5), Some(Some(Zone::Left(Files))));
+        assert_eq!(at(0.99, 0.5), Some(Some(Zone::Right(Files))));
+        assert_eq!(at(0.75, 0.5), Some(Some(Zone::Middle(Files))));
+        // Wild input: a zone, never a panic; nothing: none.
+        assert!(at(f32::NAN, f32::NAN).is_some());
+        assert_eq!(zone_in_columns(&[], 0.5, 0.5), None);
+        // The strips as drawn: one band per place at each side, the tab row a gap in all three.
+        let [l, m, r] = column_strips(&cols[1].1);
+        assert_eq!(
+            l,
+            vec![(None, metrics::TAB_ROW), (Some(Zone::Left(Files)), 376.0)]
+        );
+        assert_eq!(r[1].0, Some(Zone::Right(Files)));
+        assert_eq!(m.len(), 4);
+        // Stacked places: one column, each place with its own beside bands.
+        let stacked = band_columns(
+            &place_spans(
+                Bookmarks,
+                Some((Files, 0.0)),
+                0.0,
+                400.0,
+                SpanLayout::Slots {
+                    fixed: 200.0,
+                    fixed_first: true,
+                    divider: false,
+                },
+            ),
+            None,
+        );
+        assert_eq!(stacked.len(), 1);
+        let [l, _, _] = column_strips(&stacked[0].1);
+        assert_eq!(
+            l,
+            vec![
+                (Some(Zone::Left(Bookmarks)), 200.0),
+                (Some(Zone::Left(Files)), 200.0)
+            ]
+        );
+        assert_eq!(
+            zone_in_columns(&stacked, 0.9, 0.75),
+            Some(Some(Zone::Right(Files)))
+        );
+        // Before a side is drawn: an even split in the arrangement it has.
+        assert_eq!(even_columns(Some(sbs(PanelMode::BOOKMARKS_FILES))).len(), 2);
+        assert_eq!(even_columns(Some(PanelMode::BOOKMARKS_FILES)).len(), 1);
+        assert!(even_columns(None).is_empty());
+    }
+
+    #[test]
+    fn a_side_widened_for_two_gets_its_width_back_when_the_pair_breaks() {
+        let need = side_by_side_width();
+        let sbs_left = Sides::left_only(sbs(PanelMode::BOOKMARKS_FILES));
+        let w = Widened::default();
+        let (w, now) = w.widen(Side::Left, 260.0);
+        assert_eq!(now, need);
+        // Widened twice: the first width is the one given back.
+        let (w, again) = w.widen(Side::Left, now);
+        assert_eq!(again, need);
+        // Still side by side: nothing given back.
+        let (w2, back) = w.after(sbs_left);
+        assert_eq!(back, [None, None]);
+        // Stacked, or one place: the width before.
+        let (w3, back) = w2.after(Sides::left_only(PanelMode::BOOKMARKS_FILES));
+        assert_eq!(back, [Some(260.0), None]);
+        assert_eq!(w3.after(Sides::left_only(PanelMode::FILES)).1, [None, None]);
+        let (_, back) = w2.after(Sides::left_only(PanelMode::FILES));
+        assert_eq!(back, [Some(260.0), None]);
+        // The user's own width in between: nothing given back over it.
+        let (_, back) = w2
+            .forget(Side::Left)
+            .after(Sides::left_only(PanelMode::FILES));
+        assert_eq!(back, [None, None]);
+        // Wide enough already: nothing remembered.
+        let (w4, same) = Widened::default().widen(Side::Right, 600.0);
+        assert_eq!(same, 600.0);
+        assert_eq!(w4, Widened::default());
+        // A nonsense width is left alone.
+        assert_eq!(
+            Widened::default().widen(Side::Right, f32::NAN).0,
+            Widened::default()
+        );
+    }
+
+    #[test]
+    fn an_old_saved_browser_arrangement_still_loads() {
+        let read = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Docking::from_settings(|k| map.get(k).cloned(), |_| None)
+        };
+        // Written before per-side arrangements: the pair's old key alone.
+        let old = read(&[
+            (keys::VIEWS, "local_files,files"),
+            (keys::MODE, "files"),
+            (keys::ARRANGE, "side_by_side"),
+        ]);
+        assert_eq!(
+            old.sides.left,
+            Some(sbs(PanelMode::pair(View::LocalFiles, Files)))
+        );
+        // On the right as well.
+        let right = read(&[
+            (keys::VIEWS, "bookmarks"),
+            (keys::RIGHT_VIEWS, "files,local_files"),
+            (keys::ARRANGE, "side_by_side"),
+        ]);
+        assert_eq!(
+            right.sides.right.map(PanelMode::arrange),
+            Some(Arrange::SideBySide)
+        );
+        assert_eq!(right.sides.left, Some(PanelMode::BOOKMARKS));
+        // The old key is about the browser pair only.
+        let other = read(&[
+            (keys::VIEWS, "bookmarks,files"),
+            (keys::ARRANGE, "side_by_side"),
+        ]);
+        assert_eq!(other.sides.left, Some(PanelMode::BOOKMARKS_FILES));
+        // A side's own key, for any two places.
+        let own = read(&[
+            (keys::VIEWS, "bookmarks,files"),
+            (keys::LEFT_ARRANGE, "side_by_side"),
+            (keys::ARRANGE, "stacked"),
+        ]);
+        assert_eq!(own.sides.left, Some(sbs(PanelMode::BOOKMARKS_FILES)));
+        // One place: never side by side, whatever is stored.
+        let one = read(&[(keys::VIEWS, "files"), (keys::LEFT_ARRANGE, "side_by_side")]);
+        assert_eq!(one.sides.left, Some(PanelMode::FILES));
+        // An older version changed only the old key for the pair: it wins.
+        let older = read(&[
+            (keys::VIEWS, "local_files,files"),
+            (keys::LEFT_ARRANGE, "side_by_side"),
+            (keys::ARRANGE, "stacked"),
+        ]);
+        assert_eq!(older.sides.left, Some(PanelMode::BOTH_BROWSERS));
+        // What this version writes reads back as it was, also for an older version's key.
+        for d in [old, right, own] {
+            let w = written(d);
+            assert_eq!(read_back(&w).sides, d.sides);
+        }
+        let w = written(old);
+        assert_eq!(
+            w.get(keys::ARRANGE).and_then(|v| v.as_str()),
+            Some("side_by_side")
+        );
+        assert_eq!(
+            w.get(keys::LEFT_ARRANGE).and_then(|v| v.as_str()),
+            Some("side_by_side")
+        );
+        assert_eq!(
+            w.get(keys::RIGHT_ARRANGE).and_then(|v| v.as_str()),
+            Some("stacked")
+        );
     }
 }
 
