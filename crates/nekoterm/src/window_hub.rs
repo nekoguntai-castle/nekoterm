@@ -1805,8 +1805,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     match opened {
         Ok(h) => {
             let _ = h.update(cx, |_, window, _| window.activate_window());
-            reconcile_broadcast(None, cx);
-            sync_all_broadcast_views(None, cx);
+            broadcast_transfer_end(cx);
             true
         }
         Err(e) => {
@@ -1820,6 +1819,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
                     }
                 });
             }
+            broadcast_transfer_end(cx);
             false
         }
     }
@@ -1951,6 +1951,7 @@ pub fn transfer_tab_to_window(
         if let Some(msg) = pending_toast {
             toast_active(ToastLevel::Info, msg, cx);
         }
+        broadcast_transfer_end(cx);
         return false;
     }
 
@@ -1965,8 +1966,7 @@ pub fn transfer_tab_to_window(
         }
     });
 
-    reconcile_broadcast(None, cx);
-    sync_all_broadcast_views(None, cx);
+    broadcast_transfer_end(cx);
     if let Some(msg) = pending_toast {
         toast_active(ToastLevel::Info, msg, cx);
     }
@@ -1988,6 +1988,11 @@ fn announce_stop(
     cx: &mut App,
 ) -> Option<Ended> {
     let s = stopped?;
+    // A broadcast of all tabs belongs to the whole app: the window where the cause happened says
+    // why (unless another window replaced it: then the window it was started in is told).
+    if s.scope == broadcast::Scope::All && s.why != Ended::StartedElsewhere && caller.is_some() {
+        return Some(s.why);
+    }
     if let Some(w) = s.window {
         if Some(w) == caller {
             return Some(s.why);
@@ -2041,7 +2046,7 @@ pub fn toggle_broadcast(
     local_all: &[PaneId],
     local_eligible: &[PaneId],
     cx: &mut App,
-) -> broadcast::Toggled {
+) -> (broadcast::Toggled, Option<Ended>) {
     ensure_runtime(cx);
     let (all, eligible) = if scope == broadcast::Scope::All {
         (
@@ -2055,15 +2060,18 @@ pub fn toggle_broadcast(
         rt.broadcast
             .toggle(scope, window, tab_id, shown_tab, &all, &eligible)
     });
-    announce_stop(replaced, Some(window), cx);
+    let ended = announce_stop(replaced, Some(window), cx);
     sync_all_broadcast_views(Some(window), cx);
-    res
+    (res, ended)
 }
 
 /// The stop action and the Stop button, from any window. True when one was running.
 pub fn stop_broadcast(caller: Option<WindowId>, cx: &mut App) -> bool {
     ensure_runtime(cx);
-    let was = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.stop());
+    let was = cx.update_global::<AppRuntime, _>(|rt, _| match caller {
+        Some(w) => rt.broadcast.stop_from(w),
+        None => rt.broadcast.stop(),
+    });
     if was {
         sync_all_broadcast_views(caller, cx);
     }
@@ -2095,6 +2103,22 @@ pub fn reconcile_broadcast(local: Option<LocalPanes<'_>>, cx: &mut App) -> Optio
     });
     sync_all_broadcast_views(caller, cx);
     announce_stop(stopped, caller, cx)
+}
+
+/// A tab with these panes was taken out of a window to go into another: until
+/// [`broadcast_transfer_end`] they are in no window, and reconcile must not drop them.
+pub fn broadcast_transfer_begin(panes: &[PaneId], cx: &mut App) {
+    ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.begin_transfer(panes));
+}
+
+/// The moved tab is in a window again (or back where it was): check the broadcast against the
+/// panes that exist now.
+pub fn broadcast_transfer_end(cx: &mut App) {
+    ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.end_transfer());
+    reconcile_broadcast(None, cx);
+    sync_all_broadcast_views(None, cx);
 }
 
 /// The pane `id` closed while it was the one being typed in.
@@ -3832,7 +3856,7 @@ mod gpui_tests {
         let tab2_id = cx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
             let ids = r1.tab_ids_for_test();
-            assert!(r1.local_broadcast_is_on_for_test(app));
+            assert!(r1.broadcast_seen_by_this_window_is_on_for_test(app));
             ids[1]
         });
 
@@ -3841,7 +3865,7 @@ mod gpui_tests {
 
         cx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
-            assert!(!r1.local_broadcast_is_on_for_test(app));
+            assert!(!r1.broadcast_seen_by_this_window_is_on_for_test(app));
             assert!(!global_broadcast(app).is_on());
         });
     }
@@ -3899,6 +3923,47 @@ mod gpui_tests {
         cx.update(prune_closed_windows);
         cx.run_until_parked();
         cx.read(|app| assert!(!global_broadcast(app).is_on()));
+    }
+
+    #[gpui::test]
+    fn moving_a_tab_between_windows_keeps_its_panes_in_an_all_tabs_broadcast(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        // Window 1: tab 1 (one pane) and tab 2 (two panes); window 2: one pane.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            root.run_action_for_test(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            );
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+        let (tab2, before) = cx.read(|app| {
+            let bc = global_broadcast(app);
+            assert!(bc.is_on());
+            assert_eq!(bc.members().len(), 4);
+            let tab2 = w1.entity(app).expect("r1").read(app).tab_ids_for_test()[1];
+            (tab2, bc.members().to_vec())
+        });
+
+        assert!(cx.update(|app| transfer_tab_to_window(w1_id, tab2, w2_id, None, None, app)));
+        cx.run_until_parked();
+
+        cx.read(|app| {
+            let bc = global_broadcast(app);
+            assert!(bc.is_on(), "the move must not end an all-tabs broadcast");
+            assert_eq!(bc.members(), &before[..], "the moved panes stay in the set");
+        });
     }
 
     #[gpui::test]
