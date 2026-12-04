@@ -59,6 +59,8 @@ pub enum Ended {
     ActivePaneClosed,
     /// Another window started its own broadcast; there is only ever one.
     StartedElsewhere,
+    /// The window being asked replaced a broadcast that had no window of its own left.
+    ReplacedHere,
     /// Scope `Tab` and its tab moved to another window.
     TabMoved,
     /// Scope `Tab` and the window it was started in closed.
@@ -73,6 +75,9 @@ impl Ended {
             Ended::ActivePaneClosed => "Broadcast stopped: the pane you were typing in closed.",
             Ended::StartedElsewhere => {
                 "Broadcast stopped: another window started broadcast typing."
+            }
+            Ended::ReplacedHere => {
+                "Broadcast stopped: the broadcast you just started replaced the one running."
             }
             Ended::TabMoved => "Broadcast stopped: the broadcast tab moved to another window.",
             Ended::WindowClosed => "Broadcast stopped: the window it was started in closed.",
@@ -409,7 +414,12 @@ impl<W: Copy + PartialEq> Owner<W> {
         let replaced = match (self.bc.scope(), self.origin) {
             (Some(old), o) if o != Some(window) => Some(Stopped {
                 window: o,
-                why: Ended::StartedElsewhere,
+                // No window of its own left to tell: the one asking says it, and it started this.
+                why: if o.is_some() {
+                    Ended::StartedElsewhere
+                } else {
+                    Ended::ReplacedHere
+                },
                 scope: old,
             }),
             _ => None,
@@ -445,9 +455,11 @@ impl<W: Copy + PartialEq> Owner<W> {
         }
     }
 
-    /// The moved tab has a window again.
-    pub fn end_transfer(&mut self) {
-        self.in_flight.clear();
+    /// The moved tab's `panes` have a window again. Only those leave the list. A transfer runs
+    /// from [`Owner::begin_transfer`] to here without returning to the event loop, so there is
+    /// at most one at a time; naming the panes keeps it right if that ever changes.
+    pub fn end_transfer(&mut self, panes: &[PaneId]) {
+        self.in_flight.retain(|p| !panes.contains(p));
     }
 
     /// [`Broadcast::reconcile`] against the panes that exist now in every window (`live`,
@@ -1403,7 +1415,7 @@ mod tests {
         assert_eq!(o.reconcile(Some(A), &p[2..], &p[2..], None), None);
         assert_eq!(o.current().members(), &p[..]);
         // It lands in B: every pane exists again.
-        o.end_transfer();
+        o.end_transfer(&p[..2]);
         assert_eq!(o.reconcile(Some(B), &p, &p, None), None);
         assert_eq!(o.current().members(), &p[..]);
         // Without the mark the same reconcile would drop them and end it (the old behaviour).
@@ -1453,7 +1465,7 @@ mod tests {
             stopped,
             Some(Stopped {
                 window: None,
-                why: Ended::StartedElsewhere,
+                why: Ended::ReplacedHere,
                 scope: Scope::All
             })
         );
@@ -1467,5 +1479,19 @@ mod tests {
         assert_eq!(s.map(|s| s.scope), Some(Scope::Tab));
         let s = o.reconcile(Some(B), &p[..1], &p[..1], None).expect("ends");
         assert_eq!(s.scope, Scope::All);
+    }
+
+    #[test]
+    fn a_new_start_clears_the_in_flight_marks() {
+        let p = ids(3);
+        let mut o = Owner::default();
+        o.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        o.begin_transfer(&p[..2]);
+        // Another window starts its own over the same panes before the move ended.
+        o.toggle(Scope::Tab, B, 9, &p[..2], &p, &p);
+        o.toggle(Scope::All, B, 9, &p, &p, &p);
+        // The marks are gone: panes that exist nowhere are closed.
+        let s = o.reconcile(Some(B), &p[2..], &p[2..], None).expect("ends");
+        assert_eq!(s.why, Ended::TooFew);
     }
 }

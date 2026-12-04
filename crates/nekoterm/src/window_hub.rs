@@ -1765,6 +1765,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let Some(((detached, quick_saves, moved_asks), _)) = extracted else {
         return false;
     };
+    let moved_panes: Vec<PaneId> = detached.tab.all_panes();
 
     let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
     let _ = src_handle.update(cx, |_, window, _| {
@@ -1805,7 +1806,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     match opened {
         Ok(h) => {
             let _ = h.update(cx, |_, window, _| window.activate_window());
-            broadcast_transfer_end(cx);
+            broadcast_transfer_end(&moved_panes, cx);
             true
         }
         Err(e) => {
@@ -1819,7 +1820,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
                     }
                 });
             }
-            broadcast_transfer_end(cx);
+            broadcast_transfer_end(&moved_panes, cx);
             false
         }
     }
@@ -1912,6 +1913,7 @@ pub fn transfer_tab_to_window(
     let Some((detached_payload, pending_toast)) = extracted else {
         return false;
     };
+    let moved_panes: Vec<PaneId> = detached_payload.0.tab.all_panes();
 
     let payload = std::rc::Rc::new(std::cell::RefCell::new(Some(detached_payload)));
     let payload_in = payload.clone();
@@ -1951,7 +1953,7 @@ pub fn transfer_tab_to_window(
         if let Some(msg) = pending_toast {
             toast_active(ToastLevel::Info, msg, cx);
         }
-        broadcast_transfer_end(cx);
+        broadcast_transfer_end(&moved_panes, cx);
         return false;
     }
 
@@ -1966,7 +1968,7 @@ pub fn transfer_tab_to_window(
         }
     });
 
-    broadcast_transfer_end(cx);
+    broadcast_transfer_end(&moved_panes, cx);
     if let Some(msg) = pending_toast {
         toast_active(ToastLevel::Info, msg, cx);
     }
@@ -2114,9 +2116,9 @@ pub fn broadcast_transfer_begin(panes: &[PaneId], cx: &mut App) {
 
 /// The moved tab is in a window again (or back where it was): check the broadcast against the
 /// panes that exist now.
-pub fn broadcast_transfer_end(cx: &mut App) {
+pub fn broadcast_transfer_end(panes: &[PaneId], cx: &mut App) {
     ensure_runtime(cx);
-    cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.end_transfer());
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.end_transfer(panes));
     reconcile_broadcast(None, cx);
     sync_all_broadcast_views(None, cx);
 }
@@ -3948,12 +3950,17 @@ mod gpui_tests {
             root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
         });
         cx.run_until_parked();
-        let (tab2, before) = cx.read(|app| {
+        let (tab2, before, moved) = cx.read(|app| {
             let bc = global_broadcast(app);
             assert!(bc.is_on());
             assert_eq!(bc.members().len(), 4);
             let tab2 = w1.entity(app).expect("r1").read(app).tab_ids_for_test()[1];
-            (tab2, bc.members().to_vec())
+            let moved = w1
+                .entity(app)
+                .expect("r1")
+                .read(app)
+                .tab_pane_ids_for_test(tab2);
+            (tab2, bc.members().to_vec(), moved)
         });
 
         assert!(cx.update(|app| transfer_tab_to_window(w1_id, tab2, w2_id, None, None, app)));
@@ -3963,6 +3970,14 @@ mod gpui_tests {
             let bc = global_broadcast(app);
             assert!(bc.is_on(), "the move must not end an all-tabs broadcast");
             assert_eq!(bc.members(), &before[..], "the moved panes stay in the set");
+            let r2 = w2.entity(app).expect("r2").read(app);
+            for id in &moved {
+                assert_eq!(
+                    r2.pane_broadcast_flag_for_test(*id, app),
+                    Some(true),
+                    "a moved member keeps its broadcast flag in the new window"
+                );
+            }
         });
     }
 
