@@ -39,6 +39,7 @@ pub fn describe_locations(
     l: &SecretLocations,
     chosen: Option<BackendKind>,
     keychain_checked: bool,
+    checked_earlier: bool,
 ) -> String {
     let mut text = match (l.only_keychain, l.only_vault, l.both) {
         (0, 0, 0) if !keychain_checked => "No passwords are saved in the vault.".to_string(),
@@ -59,7 +60,12 @@ pub fn describe_locations(
         }
     };
     if let Some(target) = chosen {
-        let away = l.outside(target);
+        // Before the keychain is read nothing is known about what is outside the chosen storage.
+        let away = if keychain_checked {
+            l.outside(target)
+        } else {
+            0
+        };
         if away > 0 {
             text.push_str(&format!(
                 " {} not in {}, where new ones are saved, so {} not found until moved.",
@@ -75,6 +81,8 @@ pub fn describe_locations(
     }
     if !keychain_checked {
         text.push_str(" The system keychain has not been read (it can ask you to unlock it).");
+    } else if checked_earlier {
+        text.push_str(" The keychain was checked earlier; passwords saved since are not counted until you check again.");
     }
     text
 }
@@ -98,6 +106,44 @@ pub fn move_offer(
     // alone (differing copies, copies not proven to be this profile's).
     let n = l.outside(target);
     (n > 0).then_some((target, n))
+}
+
+/// What to tell the user after a move, and whether it is a warning. Names no password.
+pub fn move_summary(
+    report: &nekoterm_store::secrets::MigrationReport,
+    target: BackendKind,
+) -> (String, bool) {
+    let mut text = format!(
+        "Moved {} saved password(s) to {}.",
+        report.copied,
+        backend_name(target)
+    );
+    if report.choice_changed {
+        text.push_str(
+            " The storage choice changed while this ran, so nothing was removed from the old place.",
+        );
+    }
+    if report.differ > 0 {
+        text.push_str(&format!(
+            " {} differ between the two places and were left in both.",
+            report.differ
+        ));
+    }
+    if report.unproven > 0 {
+        text.push_str(&format!(
+            " {} could not be shown to belong to this profile and were left where they are.",
+            report.unproven
+        ));
+    }
+    if report.no_record > 0 {
+        text.push_str(&format!(
+            " {} key passphrase(s) stay in both places: a passphrase has no record to check it against.",
+            report.no_record
+        ));
+    }
+    let warn =
+        report.choice_changed || report.differ > 0 || report.unproven > 0 || report.no_record > 0;
+    (text, warn)
 }
 
 /// The button's label for a [`move_offer`].
@@ -153,18 +199,18 @@ mod tests {
     fn the_summary_says_where_the_passwords_are() {
         let vault = Some(BackendKind::Vault);
         assert_eq!(
-            describe_locations(&l(0, 0, 0), vault, true),
+            describe_locations(&l(0, 0, 0), vault, true, false),
             "No passwords are saved yet."
         );
         assert_eq!(
-            describe_locations(&l(0, 3, 0), vault, true),
+            describe_locations(&l(0, 3, 0), vault, true, false),
             "3 saved passwords in the encrypted vault."
         );
         assert_eq!(
-            describe_locations(&l(1, 0, 0), None, true),
+            describe_locations(&l(1, 0, 0), None, true, false),
             "1 saved password in the system keychain."
         );
-        let mixed = describe_locations(&l(2, 1, 1), vault, true);
+        let mixed = describe_locations(&l(2, 1, 1), vault, true, false);
         assert!(mixed.contains("4 saved passwords in all"), "{mixed}");
         assert!(mixed.contains("2 only in the system keychain"), "{mixed}");
         assert!(mixed.contains("1 only in the vault"), "{mixed}");
@@ -173,25 +219,28 @@ mod tests {
 
     #[test]
     fn passwords_left_behind_by_a_switch_are_named() {
-        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault), true);
+        let t = describe_locations(&l(2, 0, 0), Some(BackendKind::Vault), true, false);
         assert!(t.contains("2 are not in the encrypted vault"), "{t}");
         assert!(t.contains("not found until moved"), "{t}");
-        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault), true);
+        let ok = describe_locations(&l(0, 2, 0), Some(BackendKind::Vault), true, false);
         assert!(!ok.contains("moved"), "{ok}");
         // No backend chosen yet: nothing is said to be misplaced.
-        assert!(!describe_locations(&l(2, 0, 0), None, true).contains("moved"));
+        assert!(!describe_locations(&l(2, 0, 0), None, true, false).contains("moved"));
     }
 
     #[test]
     fn until_the_keychain_is_read_nothing_is_claimed_about_it() {
-        let t = describe_locations(&l(0, 3, 0), Some(BackendKind::Keychain), false);
+        let t = describe_locations(&l(0, 3, 0), Some(BackendKind::Keychain), false, false);
         assert!(
             t.contains("3 saved passwords in the encrypted vault"),
             "{t}"
         );
         assert!(t.contains("not been read"), "{t}");
-        assert!(t.contains("3 are not in the system keychain"), "{t}");
-        assert!(describe_locations(&l(0, 0, 0), None, false).contains("not been read"));
+        assert!(
+            !t.contains("not in the system keychain"),
+            "nothing is claimed about the keychain: {t}"
+        );
+        assert!(describe_locations(&l(0, 0, 0), None, false, false).contains("not been read"));
         // A move into the keychain needs only the vault's names; one into the vault needs the
         // keychain looked at first.
         assert_eq!(
@@ -264,5 +313,51 @@ mod tests {
             !keychain_result_stands(false, true, false),
             "an error is not a result"
         );
+    }
+
+    #[test]
+    fn an_old_keychain_look_says_so() {
+        let t = describe_locations(&l(1, 0, 0), None, true, true);
+        assert!(t.contains("checked earlier"), "{t}");
+        assert!(!describe_locations(&l(1, 0, 0), None, true, false).contains("earlier"));
+    }
+
+    #[test]
+    fn the_move_summary_names_each_thing_left_behind() {
+        use nekoterm_store::secrets::MigrationReport;
+        let (t, warn) = move_summary(
+            &MigrationReport {
+                copied: 2,
+                ..Default::default()
+            },
+            BackendKind::Vault,
+        );
+        assert!(!warn, "{t}");
+        let (t, warn) = move_summary(
+            &MigrationReport {
+                copied: 1,
+                unproven: 1,
+                no_record: 2,
+                choice_changed: true,
+                ..Default::default()
+            },
+            BackendKind::Keychain,
+        );
+        assert!(warn);
+        assert!(
+            t.contains("could not be shown to belong to this profile"),
+            "{t}"
+        );
+        assert!(t.contains("key passphrase"), "{t}");
+        assert!(t.contains("storage choice changed"), "{t}");
+        // A passphrase is not blamed on ownership.
+        let (t, _) = move_summary(
+            &MigrationReport {
+                no_record: 1,
+                ..Default::default()
+            },
+            BackendKind::Vault,
+        );
+        assert!(!t.contains("belong to this profile"), "{t}");
     }
 }

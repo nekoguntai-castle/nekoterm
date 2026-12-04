@@ -520,6 +520,11 @@ impl Store {
         expect: Option<&Destination>,
     ) -> Result<()> {
         crate::secrets::warm_resolver();
+        let _guard = self
+            .inner
+            .secret_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let want = self.with_tx(|tx| {
             let b =
                 get_raw(tx, &key.owner)?.ok_or_else(|| Error::not_found("bookmark", &key.owner))?;
@@ -561,6 +566,11 @@ impl Store {
 
     /// Delete a secret through any backend and forget its binding.
     pub fn delete_secret(&self, secrets: &dyn SecretStore, key: &SecretKey) -> Result<bool> {
+        let _guard = self
+            .inner
+            .secret_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let r = secrets.delete(key)?;
         self.with_conn(|c| forget_binding(c, key))?;
         Ok(r)
@@ -643,6 +653,8 @@ mod tests {
         map: Mutex<std::collections::HashMap<SecretKey, String>>,
         pub fail_delete: std::sync::atomic::AtomicBool,
         pub fail_set: std::sync::atomic::AtomicBool,
+        /// `set` reports success but keeps nothing.
+        pub drop_set: std::sync::atomic::AtomicBool,
     }
     impl SecretStore for Fake {
         fn kind(&self) -> crate::secrets::BackendKind {
@@ -654,6 +666,9 @@ mod tests {
         fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
             if self.fail_set.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::Keychain("set refused".into()));
+            }
+            if self.drop_set.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
             }
             self.map
                 .lock()
@@ -1705,12 +1720,106 @@ mod tests {
         use crate::secrets::BackendKind;
         let s = Store::open_in_memory().expect("store");
         let (kc, vault, k1, _k2, _k3) = two_stores_with(&s);
-        vault.set(&k1, &SecretString::new("one")).expect("v one");
+        s.save_secret(&vault, &k1, &SecretString::new("one"), None)
+            .expect("save");
         kc.fail_set.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(s
             .move_secrets_to(BackendKind::Keychain, &kc, &vault)
             .is_err());
         assert_eq!(vault.get(&k1).expect("get").expect("kept").expose(), "one");
+    }
+
+    #[test]
+    fn a_move_into_the_keychain_never_overwrites_an_entry_this_profile_cannot_vouch_for() {
+        use crate::secrets::BackendKind;
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, k1, _k2, _k3) = two_stores_with(&s);
+        // This profile's own (proven) copy is in the vault. The keychain, shared by every
+        // profile, already holds an entry under the same name that this profile did not save.
+        s.save_secret(&vault, &k1, &SecretString::new("mine"), None)
+            .expect("save");
+        kc.set(&k1, &SecretString::new("another profiles"))
+            .expect("kc");
+        let r = s
+            .move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .expect("move");
+        assert_eq!(r.differ, 1);
+        assert_eq!(
+            kc.get(&k1).expect("g").expect("kept").expose(),
+            "another profiles",
+            "the other entry is untouched"
+        );
+        assert!(vault.get(&k1).expect("g").is_some(), "and ours stays");
+    }
+
+    #[test]
+    fn a_copy_the_target_did_not_keep_stops_the_move_before_any_delete() {
+        use crate::secrets::BackendKind;
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, k1, _k2, _k3) = two_stores_with(&s);
+        s.save_secret(&vault, &k1, &SecretString::new("one"), None)
+            .expect("save");
+        kc.drop_set.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(s
+            .move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .is_err());
+        assert_eq!(vault.get(&k1).expect("g").expect("kept").expose(), "one");
+    }
+
+    #[test]
+    fn a_storage_change_during_a_move_removes_nothing() {
+        use crate::secrets::{BackendKind, BackendState};
+        use crate::settings::SecretBackendChoice;
+        /// A keychain whose first write is the moment the user changes the storage choice.
+        #[derive(Debug)]
+        struct Flip(Fake, Store);
+        impl SecretStore for Flip {
+            fn kind(&self) -> BackendKind {
+                self.0.kind()
+            }
+            fn state(&self) -> Result<BackendState> {
+                self.0.state()
+            }
+            fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+                self.1
+                    .update_settings(|st| st.secret_backend = SecretBackendChoice::Vault)?;
+                self.0.set(key, value)
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+                self.0.get(key)
+            }
+            fn delete(&self, key: &SecretKey) -> Result<bool> {
+                self.0.delete(key)
+            }
+        }
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, k1, _k2, _k3) = two_stores_with(&s);
+        let kc = Flip(kc, s.clone());
+        s.save_secret(&vault, &k1, &SecretString::new("one"), None)
+            .expect("save");
+        s.update_settings(|st| st.secret_backend = SecretBackendChoice::Keychain)
+            .expect("settings");
+        let r = s
+            .move_secrets_to(BackendKind::Keychain, &kc, &vault)
+            .expect("move");
+        assert!(r.choice_changed);
+        assert_eq!(r.deleted_from_source, 0);
+        assert!(vault.get(&k1).expect("g").is_some(), "the source stays");
+    }
+
+    #[test]
+    fn a_key_passphrase_is_kept_in_both_places_and_counted_on_its_own() {
+        use crate::secrets::BackendKind;
+        let s = Store::open_in_memory().expect("store");
+        let (kc, vault, k1, _k2, _k3) = two_stores_with(&s);
+        let pass = SecretKey::passphrase(&k1.owner);
+        kc.set(&pass, &SecretString::new("phrase")).expect("kc");
+        let r = s
+            .move_secrets_to(BackendKind::Vault, &kc, &vault)
+            .expect("move");
+        assert_eq!((r.no_record, r.unproven), (1, 0));
+        assert!(kc.get(&pass).expect("g").is_some());
+        assert!(vault.get(&pass).expect("g").is_some());
     }
 
     #[test]

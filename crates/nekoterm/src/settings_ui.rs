@@ -779,6 +779,15 @@ pub struct SettingsDialog {
     keychain_checking: bool,
     /// The keychain result no longer describes the storage (a move or a storage change).
     keychain_check_stale: bool,
+    /// The kept keychain result is from before this visit to the page.
+    keychain_result_old: bool,
+    /// Something was typed in the font field since it got the focus.
+    font_typed: bool,
+    /// Bumped when the storage or the saved passwords change; a check that began before it does
+    /// not clear the stale mark.
+    secrets_epoch: u64,
+    /// Bumped by each write start and each resync read; an older read is dropped.
+    resync_gen: u64,
     /// Numbers the reads of where the passwords are, so a slow older read cannot replace a newer.
     secrets_gen: u64,
     /// The setting whose widget has the keyboard (set on focus in, cleared on focus out).
@@ -1062,6 +1071,7 @@ impl SettingsDialog {
                     cx.notify();
                 }
                 ComboEvent::Typed => {
+                    this.font_typed = true;
                     // Only a name that is installed is used while typing; any other name waits for
                     // Enter, a pick or leaving the field (a half-typed name would restyle the
                     // terminal with a fallback font).
@@ -1086,7 +1096,15 @@ impl SettingsDialog {
         // Leaving the field with a name typed in full applies it (the other ways are Enter and a pick).
         let font_focus = font.read(cx).focus_handle(cx);
         subs.push(cx.on_focus_out(&font_focus, window, |this, _ev, _w, cx| {
-            this.commit_font_text(cx)
+            // Typed text is applied; otherwise the field follows what is stored (it may have
+            // changed elsewhere while the field had the focus).
+            let held = this.held_changed.remove("font_family");
+            if this.font_typed {
+                this.font_typed = false;
+                this.commit_font_text(cx);
+            } else if held {
+                this.sync_widgets(&["font_family"], cx);
+            }
         }));
         // Numbers: write when valid.
         macro_rules! num {
@@ -1437,12 +1455,15 @@ impl SettingsDialog {
             for (key, handle) in fields {
                 subs.push(cx.on_focus_in(&handle, window, move |this, _w, _cx| {
                     this.focused_key = Some(key);
+                    if key == "font_family" {
+                        this.font_typed = false;
+                    }
                 }));
                 subs.push(cx.on_focus_out(&handle, window, move |this, _ev, _w, cx| {
                     if this.focused_key == Some(key) {
                         this.focused_key = None;
                     }
-                    // The font field commits what was typed in its own handler.
+                    // The font field applies what was typed in its own handler.
                     if key != "font_family" && this.held_changed.remove(key) {
                         this.sync_widgets(&[key], cx);
                     }
@@ -1503,6 +1524,10 @@ impl SettingsDialog {
             secrets_stale: false,
             keychain_checking: false,
             keychain_check_stale: false,
+            keychain_result_old: false,
+            font_typed: false,
+            secrets_epoch: 0,
+            resync_gen: 0,
             secrets_gen: 0,
             resync_deferred: false,
             focused_key: None,
@@ -1553,6 +1578,10 @@ impl SettingsDialog {
     /// finishes after a newer one was started is dropped.
     fn load_secrets_where(&mut self, check_keychain: bool, cx: &mut Context<Self>) {
         let check_keychain = check_keychain && !crate::app::is_temporary(cx);
+        if !check_keychain && self.keychain_checking {
+            // A look at the keychain is running; a vault-only read would drop its result.
+            return;
+        }
         if !check_keychain
             && secrets_where::keychain_result_stands(
                 self.secrets_where
@@ -1568,6 +1597,7 @@ impl SettingsDialog {
         }
         self.secrets_gen += 1;
         let generation = self.secrets_gen;
+        let epoch = self.secrets_epoch;
         if check_keychain {
             self.keychain_checking = true;
         }
@@ -1595,8 +1625,9 @@ impl SettingsDialog {
                 if let Some(w) = r
                     && generation == this.secrets_gen
                 {
-                    if check_keychain {
+                    if check_keychain && epoch == this.secrets_epoch {
                         this.keychain_check_stale = false;
+                        this.keychain_result_old = false;
                     }
                     this.secrets_where = Some(w);
                 }
@@ -1609,6 +1640,7 @@ impl SettingsDialog {
     /// the vault only.
     fn secrets_changed(&mut self, cx: &mut Context<Self>) {
         self.keychain_check_stale = true;
+        self.secrets_epoch += 1;
         self.load_secrets_where(false, cx);
     }
 
@@ -1659,25 +1691,7 @@ impl SettingsDialog {
                 this.move_op.finish();
                 match r {
                     Some(Ok((target, report))) => {
-                        let to = match target {
-                            nekoterm_store::secrets::BackendKind::Keychain => "the system keychain",
-                            nekoterm_store::secrets::BackendKind::Vault => "the encrypted vault",
-                        };
-                        let mut text =
-                            format!("Moved {} saved password(s) to {to}.", report.copied);
-                        if report.differ > 0 {
-                            text.push_str(&format!(
-                                " {} differ between the two places and were left in both.",
-                                report.differ
-                            ));
-                        }
-                        if report.unproven > 0 {
-                            text.push_str(&format!(
-                                " {} could not be shown to belong to this profile and were left where they are.",
-                                report.unproven
-                            ));
-                        }
-                        let warn = report.differ > 0 || report.unproven > 0;
+                        let (text, warn) = secrets_where::move_summary(&report, target);
                         this.toast(
                             if warn {
                                 ToastLevel::Warning
@@ -1774,12 +1788,18 @@ impl SettingsDialog {
     /// predate this dialog's own write, and applying it would put the old value back. If a write
     /// starts while the read runs, its completion looks again.
     fn resync_from_store(&mut self, cx: &mut Context<Self>) {
+        self.resync_gen += 1;
+        let read_id = self.resync_gen;
         with_store(
             cx,
             |svc| svc.store().settings().ok(),
-            |this, r, cx| {
+            move |this, r, cx| {
                 if this.writes.is_busy() {
                     this.resync_deferred = true;
+                    return;
+                }
+                if this.resync_gen != read_id {
+                    // A newer read (or a write that began and ended) took over.
                     return;
                 }
                 if let Some(Some(fresh)) = r {
@@ -2078,6 +2098,7 @@ impl SettingsDialog {
     /// One store call that applies `writes` in order.
     fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) {
         let seq = self.writes.begin();
+        self.resync_gen += 1;
         with_store(
             cx,
             move |svc| {
@@ -2139,9 +2160,15 @@ impl SettingsDialog {
                     self.apply_resync(&saved, cx);
                 }
             }
-            WriteFinish::Settle(None) => {}
+            WriteFinish::Settle(None) => {
+                if std::mem::take(&mut self.resync_deferred) {
+                    self.resync_from_store(cx);
+                }
+            }
             WriteFinish::Reconcile(current) => {
                 let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
+                // Everything is taken from what is stored: nothing is left to look at again.
+                self.resync_deferred = false;
                 self.reconcile_from_persisted(persisted, cx);
             }
         }
@@ -2340,6 +2367,7 @@ impl SettingsDialog {
         if section != self.section {
             self.leave_section(cx);
             if section == SettingsSection::Secrets {
+                self.keychain_result_old = true;
                 // Passwords can have been saved, deleted or moved since the last look.
                 self.load_secrets_where(false, cx);
             }
@@ -2503,6 +2531,7 @@ impl SettingsDialog {
         if sec != self.section {
             self.leave_section(cx);
             if sec == SettingsSection::Secrets {
+                self.keychain_result_old = true;
                 self.load_secrets_where(false, cx);
             }
         }
@@ -5561,7 +5590,7 @@ impl SettingsDialog {
                 let offer = secrets_where::move_offer(l, chosen, checked);
                 let away = chosen.is_some_and(|c| l.outside(c) > 0);
                 col = col.child(message(
-                    secrets_where::describe_locations(l, chosen, checked),
+                    secrets_where::describe_locations(l, chosen, checked, self.keychain_result_old),
                     if away { p.warn } else { p.text_dim },
                 ));
                 let temporary = crate::app::is_temporary(cx);
@@ -5580,7 +5609,7 @@ impl SettingsDialog {
                     )));
                 }
                 if let Some((target, n)) = offer.filter(|_| !temporary) {
-                    let busy = self.move_op.is_running();
+                    let busy = self.move_op.is_running() || self.keychain_checking;
                     col = col.child(div().child(button(
                         "move-secrets",
                         secrets_where::move_label(target, n),
@@ -5607,6 +5636,7 @@ impl SettingsDialog {
                     this.toast(ToastLevel::Warning, "The temporary profile always uses the in-memory vault; the storage cannot be changed.", cx);
                     return;
                 }
+                if this.move_op.is_running() {                    this.toast(ToastLevel::Info, "Wait for the move of the saved passwords to finish before changing the storage.", cx);                    return;                }
                 this.queue("secret_backend", move |s| s.secret_backend = v, cx);
                 this.flush(cx);
                 this.secrets_stale = true;
