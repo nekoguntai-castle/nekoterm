@@ -203,6 +203,7 @@ pub(crate) async fn start(
     mut channel: Channel<Msg>,
     opts: &ShellOptions,
     loss: watch::Receiver<Option<SshError>>,
+    torn_down: Arc<AtomicBool>,
     x11: Option<&X11Forwarder>,
     agent_forward: Option<&AgentForward>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
@@ -359,6 +360,7 @@ pub(crate) async fn start(
             signal,
             code,
             closed_locally: closed_flag.load(Ordering::SeqCst),
+            torn_down_locally: torn_down.load(Ordering::SeqCst),
             peer_closed: pipe.peer_closed(),
         };
         let end = match classify_end(facts) {
@@ -420,6 +422,9 @@ pub(crate) struct EndFacts {
     pub code: Option<i32>,
     /// We began closing the channel (`close()` or dropping the session).
     pub closed_locally: bool,
+    /// The connection under the channel was taken down on purpose by this side (`disconnect`: pool
+    /// eviction, close-all, a last lease ending). No peer close arrives then either.
+    pub torn_down_locally: bool,
     /// The server sent an explicit channel close message.
     pub peer_closed: bool,
 }
@@ -442,7 +447,7 @@ pub(crate) fn classify_end(f: EndFacts) -> Verdict {
     if let Some(c) = f.code {
         return Verdict::Known(ShellEnd::Exited(c));
     }
-    if f.closed_locally {
+    if f.closed_locally || f.torn_down_locally {
         return Verdict::Known(ShellEnd::ClosedLocally);
     }
     if f.peer_closed {
@@ -470,6 +475,7 @@ mod tests {
             signal: Some("KILL".into()),
             code: Some(1),
             closed_locally: true,
+            torn_down_locally: false,
             peer_closed: true,
         };
         assert_eq!(
@@ -494,6 +500,15 @@ mod tests {
         let f = EndFacts {
             closed_locally: true,
             peer_closed: true,
+            ..EndFacts::default()
+        };
+        assert_eq!(classify_end(f), Verdict::Known(ShellEnd::ClosedLocally));
+    }
+
+    #[test]
+    fn a_connection_we_tore_down_ourselves_is_never_lost() {
+        let f = EndFacts {
+            torn_down_locally: true,
             ..EndFacts::default()
         };
         assert_eq!(classify_end(f), Verdict::Known(ShellEnd::ClosedLocally));

@@ -382,6 +382,7 @@ fn rdp_target_changed(
         || prev.username != next.username
         || prev.domain != next.domain
         || prev.private != next.private
+        || prev.tls_accept_self_signed != next.tls_accept_self_signed
 }
 
 fn button_bit(b: MouseButton) -> u8 {
@@ -1872,6 +1873,23 @@ fn reason_from_message(msg: &str) -> Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_tls_choice_counts_as_a_different_target() {
+        let vnc = VncSession {
+            host: "h.example".into(),
+            ..VncSession::default()
+        };
+        let a = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        let same = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        assert!(!rdp_target_changed(&a, false, &same));
+        let mut b = RemoteDesktopPlan::from_vnc("h".into(), None, &vnc, None);
+        b.tls_accept_self_signed = true;
+        assert!(
+            rdp_target_changed(&a, false, &b),
+            "accepting a self-signed certificate can cure the failure, so the count starts over"
+        );
+    }
 
     #[test]
     fn coordinate_mapping_scale_to_fit_and_one_to_one() {
