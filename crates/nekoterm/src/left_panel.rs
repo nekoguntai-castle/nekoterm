@@ -33,6 +33,13 @@ pub mod keys {
     pub const RIGHT_SPLIT: &str = "ui.right_split";
     /// The right side's width (the left one's is `ui.sidebar_width`).
     pub const RIGHT_WIDTH: &str = "ui.right_width";
+    /// The views each in a window of their own, as a comma list (missing or empty: none). A
+    /// view listed here and on a side is docked (its window is not opened). Written with the
+    /// sides, in one transaction, so a view is never saved in both places.
+    pub const VIEW_WINDOWS: &str = "ui.view_windows";
+    /// Where each view's own window was last ("files=x,y,w,h;transfers=..."). Written on its
+    /// own when a window moves; only read when a window opens (`view_window::Remembered`).
+    pub const VIEW_WINDOW_BOUNDS: &str = "ui.view_window_bounds";
     /// Retired: the old Remote / Local / Both switch of the single Files view. Only read, to
     /// move an old layout to the Server and This computer views ([`migrate_side`]); every save
     /// of the panel removes it, so the move happens once.
@@ -1031,14 +1038,115 @@ impl LastSides {
     }
 }
 
+/// The views that are each in a window of their own (step 3 of the movable views). A view is in
+/// one place at a time: on a side or in its window, never both ([`Floats::off`] closes the window
+/// of a view that is docked). Bookmarks and Recent are the one bookmark list, so one window holds
+/// both: the window is named after the view that was put there, and the other one counts as in
+/// it too ([`Floats::holds`]). Shared by every terminal window (one window per view in the whole
+/// app) and saved as `ui.view_windows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Floats(u8);
+
+impl Floats {
+    pub const NONE: Floats = Floats(0);
+
+    fn bit(v: View) -> u8 {
+        1 << v.index()
+    }
+
+    fn has_own(self, v: View) -> bool {
+        self.0 & Self::bit(v) != 0
+    }
+
+    /// The window that shows `v`: its own, or the one of the view it is drawn as one with.
+    pub fn window_of(self, v: View) -> Option<View> {
+        View::RAIL
+            .into_iter()
+            .find(|w| self.has_own(*w) && (*w == v || draws_as_one(*w, v)))
+    }
+
+    /// Is `v` in a window (its own, or Bookmarks / Recent in the list's window)?
+    pub fn holds(self, v: View) -> bool {
+        self.window_of(v).is_some()
+    }
+
+    /// The views that have a window, in rail order.
+    pub fn views(self) -> impl Iterator<Item = View> {
+        View::RAIL.into_iter().filter(move |v| self.has_own(*v))
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// `v` in a window of its own (unchanged when it is in one already).
+    pub fn with(self, v: View) -> Floats {
+        if self.holds(v) {
+            self
+        } else {
+            Floats(self.0 | Self::bit(v))
+        }
+    }
+
+    /// The window that shows `v` closed.
+    pub fn without(self, v: View) -> Floats {
+        match self.window_of(v) {
+            Some(w) => Floats(self.0 & !Self::bit(w)),
+            None => self,
+        }
+    }
+
+    /// Every window that shows a view docked in `sides` closes: docking a view takes it out of
+    /// its window, so it is never in both places.
+    pub fn off(self, sides: Sides) -> Floats {
+        sides.views().fold(self, Floats::without)
+    }
+
+    /// `sides` less every view these windows hold.
+    pub fn strip(self, sides: Sides) -> Sides {
+        View::RAIL
+            .into_iter()
+            .filter(|v| self.holds(*v))
+            .fold(sides, Sides::without)
+    }
+
+    /// The change from `before` to `after` (made from a copy that may lag behind) applied to
+    /// these windows: the windows `after` closed close, the ones it opened open, and windows the
+    /// copy did not know about stay.
+    pub fn rebase(self, before: Floats, after: Floats) -> Floats {
+        let closed = before.views().filter(|v| !after.holds(*v));
+        let after_closed = closed.fold(self, Floats::without);
+        after
+            .views()
+            .filter(|v| !before.holds(*v))
+            .fold(after_closed, Floats::with)
+    }
+
+    /// The stored form: the views as a comma list ("files,transfers"); empty for none.
+    pub fn to_list(self) -> String {
+        self.views().map(View::key).collect::<Vec<_>>().join(",")
+    }
+
+    /// A stored list read back. Unknown words are skipped; a second view of the bookmark list
+    /// (Recent after Bookmarks) is already in the first one's window.
+    pub fn parse_list(s: &str) -> Floats {
+        s.split(',')
+            .filter_map(|w| View::parse_key(w.trim()))
+            .fold(Floats::NONE, Floats::with)
+    }
+}
+
 /// What the rail's clicks, drags and menu work on: what each side shows, whether the sides are
 /// open (not collapsed to the rail by the toggle or a narrow window: collapsing keeps the views,
-/// so opening again brings them back), and where each view was last.
+/// so opening again brings them back), where each view was last, and which views are in a window
+/// of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailState {
     pub sides: Sides,
     pub open: bool,
     pub last: LastSides,
+    pub floats: Floats,
 }
 
 impl RailState {
@@ -1047,16 +1155,23 @@ impl RailState {
         self.open && self.sides.shows(v)
     }
 
+    /// Is `v` anywhere: on a side (the sides open or collapsed) or in a window of its own?
+    pub fn present(self, v: View) -> bool {
+        self.sides.shows(v) || self.floats.holds(v)
+    }
+
     /// Where `v` is, else where it was last.
     pub fn home(self, v: View) -> Side {
         self.sides.side_of(v).unwrap_or(self.last.get(v))
     }
 
+    /// `sides` on screen; a window that showed one of their views closes ([`Floats::off`]).
     fn with(self, sides: Sides) -> RailState {
         RailState {
             sides,
             open: true,
             last: self.last.record(sides),
+            floats: self.floats.off(sides),
         }
     }
 
@@ -1097,17 +1212,49 @@ impl RailState {
         }
     }
 
-    /// The same sides and the same open state (where hidden views were last aside).
+    /// The same sides, open state and windows (where hidden views were last aside).
     fn same(self, o: RailState) -> bool {
-        self.sides == o.sides && self.open == o.open
+        self.sides == o.sides && self.open == o.open && self.floats == o.floats
+    }
+
+    /// `v` in a window of its own: it leaves its side (with Bookmarks or Recent the whole list
+    /// leaves, the window draws it); a side left with nothing shows nothing, and when nothing is
+    /// left on either side they collapse to the rail. Where it was docked last is kept, so after
+    /// its window is closed a click docks it there again. Unchanged when it is in a window.
+    pub fn own_window(self, v: View) -> RailState {
+        if self.floats.holds(v) {
+            return self;
+        }
+        let floats = self.floats.with(v);
+        let sides = floats.strip(self.sides);
+        RailState {
+            sides,
+            open: self.open && !sides.is_empty(),
+            last: self.last,
+            floats,
+        }
+    }
+
+    /// The window that shows `v` closed: the view goes back to the rail, hidden; a click shows it
+    /// on the side it was docked on before the window (the left when it never was). Nothing on
+    /// the sides changes.
+    pub fn close_window(self, v: View) -> RailState {
+        RailState {
+            floats: self.floats.without(v),
+            ..self
+        }
     }
 }
 
 /// A plain click on the icon of `v`: it is shown alone on its side (where it is, else where it
 /// was last) and the sides open if they were collapsed; a click on a view alone on its side hides
 /// it (the only view on screen collapses the sides). With the sides collapsed, the icon of a view
-/// that is on a side opens them again as they were (a pair comes back).
+/// that is on a side opens them again as they were (a pair comes back). A view in its own window
+/// changes nothing here: the click brings that window up (the root does that).
 pub fn click(s: RailState, v: View) -> RailState {
+    if s.floats.holds(v) {
+        return s;
+    }
     if !s.open && s.sides.shows(v) {
         return s.with(s.sides);
     }
@@ -1118,16 +1265,55 @@ pub fn click(s: RailState, v: View) -> RailState {
     s.show(side, PanelMode::alone(v))
 }
 
+/// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
+/// Server view's place, on its side or in its window (This computer leaves where it was, so it
+/// is in one place). Unchanged when the Server view is nowhere.
+pub fn local_instead(s: RailState) -> RailState {
+    let (f, l) = (View::Files, View::LocalFiles);
+    if s.floats.holds(f) {
+        let floats = s.floats.without(f).with(l);
+        let sides = s.sides.without(l);
+        return RailState {
+            sides,
+            open: s.open && !sides.is_empty(),
+            floats,
+            ..s
+        };
+    }
+    match s
+        .sides
+        .side_of(f)
+        .and_then(|side| Some((side, s.sides.get(side)?)))
+    {
+        // Docking it closes its window, if it had one (`RailState::with`).
+        Some((side, mode)) => s.with(s.sides.put(side, mode.replacing(f, l))),
+        None => s,
+    }
+}
+
+/// The browser a key for the files acts on: the only one present (on a side or in its own
+/// window), else the one used last.
+pub fn acting_browser(local: bool, remote: bool, last: Which) -> Which {
+    match (local, remote) {
+        (true, false) => Which::Local,
+        (false, true) => Which::Remote,
+        _ => last,
+    }
+}
+
 /// Is the Transfers view worth keeping alive (its store subscription and 250 ms refresh)? Only
 /// while the sides are open, one shows it, and the half it is in is not folded to a bar.
 pub fn transfers_panel_needed(open: bool, sides: Sides, folded: bool) -> bool {
     open && sides.shows(View::Transfers) && !folded
 }
 
-/// The Transfers shortcut: show the view, or hide it when it is on screen.
+/// The Transfers shortcut: show the view, or hide it when it is on screen. In its own window it
+/// stays there (the root brings the window up).
 pub fn transfers_toggle(s: RailState) -> RailState {
     let t = View::Transfers;
-    if s.is_shown(t) {
+    if s.floats.holds(t) {
+        s
+    } else if s.is_shown(t) {
         s.hide(t)
     } else if !s.open && s.sides.shows(t) {
         s.with(s.sides)
@@ -1145,14 +1331,18 @@ pub enum Zone {
     Above(View),
     /// The lower half of a docked view: stacked below it.
     Below(View),
+    /// Anywhere outside the zones above (over the terminal, or outside the window): the view in
+    /// a window of its own. Over the rail itself a drop cancels instead.
+    OwnWindow,
 }
 
 /// A rail icon dropped on a zone: the view moves there and leaves where it was. On a docked
 /// view's half it is stacked with that view; a third view on that side gives way (never more
 /// than two). A zone that no longer applies (the view under it is gone, or it is the dragged view
-/// itself) changes nothing.
+/// itself) changes nothing. Docking a view that is in its own window closes that window.
 pub fn place(s: RailState, v: View, z: Zone) -> RailState {
     match z {
+        Zone::OwnWindow => s.own_window(v),
         Zone::Edge(side) => s.show(side, PanelMode::alone(v)),
         Zone::Above(o) | Zone::Below(o) => {
             let Some(side) = s.sides.side_of(o).filter(|_| o != v && s.open) else {
@@ -1207,6 +1397,10 @@ pub fn side_zones(mode: Option<PanelMode>, first_share: f32) -> Vec<(Zone, f32)>
 pub fn quick_toggle(s: RailState, saved: Sides, prev: QuickBack) -> (RailState, QuickBack) {
     let qc = View::QuickCommands;
     let side = s.home(qc);
+    // In its own window: it stays there (the root brings the window up).
+    if s.floats.holds(qc) {
+        return (s, prev);
+    }
     if s.is_shown(qc) {
         if s.sides.get(side) == Some(PanelMode::QUICK_COMMANDS) {
             let back = match prev {
@@ -1298,7 +1492,9 @@ impl QuickBack {
 /// * else: the drawer alone on its side of the saved layout.
 pub fn quick_saved_after_toggle(s: RailState, saved: Sides, prev: QuickBack) -> Sides {
     let qc = View::QuickCommands;
-    if s.is_shown(qc) {
+    if s.floats.holds(qc) {
+        saved
+    } else if s.is_shown(qc) {
         quick_saved_after_toggle_off(saved, prev)
     } else if s.sides.shows(qc) || (s.open && saved.shows(qc)) {
         saved
@@ -1338,6 +1534,9 @@ pub enum Choice {
     Dock(Side),
     /// Stacked under this shown view, on its side.
     StackWith(View),
+    /// In a window of its own ("Own window").
+    OwnWindow,
+    /// Off the screen; for a view in its own window, that window closed ("Close window").
     Hide,
 }
 
@@ -1351,7 +1550,9 @@ fn draws_as_one(a: View, b: View) -> bool {
 
 /// The entries of the menu of the icon of `v`, in order. Transfers has one like the others.
 /// Not offered when it would change nothing: `v` alone on that side already, `v` below `o`
-/// already, or the two drawn the same (Bookmarks with Recent is the one list).
+/// already, or the two drawn the same (Bookmarks with Recent is the one list). Own window is
+/// offered unless `v` is in one; then Hide is that window's Close window, and the dock choices
+/// bring it back to a side.
 pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
     let mut out = Vec::new();
     for side in Side::BOTH {
@@ -1366,7 +1567,10 @@ pub fn menu_choices(s: RailState, v: View) -> Vec<Choice> {
             }
         }
     }
-    if s.is_shown(v) {
+    if !s.floats.holds(v) {
+        out.push(Choice::OwnWindow);
+    }
+    if s.is_shown(v) || s.floats.holds(v) {
         out.push(Choice::Hide);
     }
     out
@@ -1377,6 +1581,8 @@ pub fn choose(s: RailState, v: View, c: Choice) -> RailState {
     match c {
         Choice::Dock(side) => place(s, v, Zone::Edge(side)),
         Choice::StackWith(o) => place(s, v, Zone::Below(o)),
+        Choice::OwnWindow => s.own_window(v),
+        Choice::Hide if s.floats.holds(v) => s.close_window(v),
         Choice::Hide => s.hide(v),
     }
 }
@@ -1509,6 +1715,8 @@ pub struct Docking {
     pub files_split: f32,
     pub sbs_split: f32,
     pub arrange: Arrange,
+    /// The views in a window of their own (none of them is on a side).
+    pub floats: Floats,
 }
 
 impl Default for Docking {
@@ -1521,6 +1729,7 @@ impl Default for Docking {
             files_split: d.files_split,
             sbs_split: d.sbs_split,
             arrange: d.arrange,
+            floats: Floats::NONE,
         }
     }
 }
@@ -1554,10 +1763,24 @@ impl Docking {
     /// Read from the settings' extra values (a missing or wrong value is the default). A layout
     /// saved with the old Remote / Local / Both switch is moved to the two browser views here
     /// ([`migrate_side`]); [`Docking::needs_migration_write`] says when to write it back. A view
-    /// listed on both sides stays left ([`Sides::normalized`]).
+    /// listed on both sides stays left ([`Sides::normalized`]). The app reads with
+    /// [`Docking::from_settings_using`]; this is the plain form its tests read with.
+    #[cfg(test)]
     pub fn from_settings(
         get_str: impl Fn(&str) -> Option<String>,
         get_f64: impl Fn(&str) -> Option<f64>,
+    ) -> Docking {
+        Docking::from_settings_using(get_str, get_f64, |disk| disk)
+    }
+
+    /// [`Docking::from_settings`] with the list of views in windows chosen by `list` from the
+    /// stored one: the app keeps the list in memory while a write of it is on its way
+    /// (`view_window::list_for_read`), so a panel reload that lands first never strips a view from
+    /// the sides by a list that is no longer true (or keeps one on a side that is in a window).
+    pub fn from_settings_using(
+        get_str: impl Fn(&str) -> Option<String>,
+        get_f64: impl Fn(&str) -> Option<f64>,
+        list: impl FnOnce(Floats) -> Floats,
     ) -> Docking {
         let d = Docking::default();
         let (views, old) = (get_str(keys::VIEWS), get_str(keys::MODE));
@@ -1573,8 +1796,18 @@ impl Docking {
             .as_deref()
             .and_then(PanelMode::parse_list);
         let split = |k: &str, d: f32| get_f64(k).map_or(d, |f| unit(f as f32));
+        // A view saved both docked and in a window is in its window: the list is written on its
+        // own and a terminal window's panel save may lag behind it (it never writes a floated view
+        // on a side once it knows), so the list is the newer word.
+        let floats = list(
+            get_str(keys::VIEW_WINDOWS)
+                .as_deref()
+                .map_or(Floats::NONE, Floats::parse_list),
+        );
+        let sides = floats.strip(Sides { left, right }.normalized());
         Docking {
-            sides: Sides { left, right }.normalized(),
+            floats,
+            sides,
             split: split(keys::SPLIT, d.split),
             right_split: split(keys::RIGHT_SPLIT, d.right_split),
             files_split: get_f64(keys::FILES_SPLIT).map_or(d.files_split, clamp_split),
@@ -1593,13 +1826,18 @@ impl Docking {
     /// The values as the settings store them, all written together: a value, or None for a key
     /// to remove. The old word (`MODE`) is the left side's nearest old value; with nothing on the
     /// left it is removed (an older version then reads its default, the bookmark list).
+    /// The windows' list (`VIEW_WINDOWS`) is not among them: it has one owner, the app-global
+    /// `view_window` state, so a terminal window's panel save can never put an old list back.
+    /// `floats` here is that state's list: a view in its own window is left out of the sides
+    /// written, so a panel save made from a copy that lags behind never docks it again on disk.
     pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 8] {
         let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
+        let sides = self.floats.strip(self.sides);
         [
-            (keys::MODE, self.sides.left.map(|m| m.as_str().into())),
-            (keys::VIEWS, Some(list(self.sides.left).into())),
+            (keys::MODE, sides.left.map(|m| m.as_str().into())),
+            (keys::VIEWS, Some(list(sides.left).into())),
             (keys::SPLIT, Some(f64::from(self.split).into())),
-            (keys::RIGHT_VIEWS, Some(list(self.sides.right).into())),
+            (keys::RIGHT_VIEWS, Some(list(sides.right).into())),
             (keys::RIGHT_SPLIT, Some(f64::from(self.right_split).into())),
             (keys::FILES_SPLIT, Some(f64::from(self.files_split).into())),
             (keys::SBS_SPLIT, Some(f64::from(self.sbs_split).into())),
@@ -1638,7 +1876,8 @@ pub fn on_reload(
         Some((cur, saved)) => {
             let mut s = stored;
             if cur.sides != saved && stored.sides == saved {
-                s.sides = cur.sides;
+                // Less a view another window just put in its own window: never in both.
+                s.sides = stored.floats.strip(cur.sides);
             }
             Some((s, stored.sides))
         }
@@ -1648,7 +1887,7 @@ pub fn on_reload(
 /// Transiently reveal the Server view without mutating saved preferences. It comes on the side
 /// where it was last (`server_home`): a This computer view there stays, with Server under it
 /// (the pair drag and drop needs); otherwise Server joins the first view of that side, or is
-/// alone on it.
+/// alone on it. Server in its own window is shown there instead: nothing here changes.
 ///
 /// Returns `(next_panel, prefer_bookmarks, files_reveal_opened_sidebar)`.
 pub fn reveal_dock_files_state(
@@ -1657,6 +1896,9 @@ pub fn reveal_dock_files_state(
     sidebar_visible: bool,
     mut files_reveal_opened_sidebar: bool,
 ) -> (Docking, bool, bool) {
+    if panel.floats.holds(View::Files) {
+        return (panel, false, files_reveal_opened_sidebar);
+    }
     if !panel.sides.shows(View::Files) {
         let mode = match panel.sides.get(server_home) {
             Some(m) if m.shows_local_files() => PanelMode::BOTH_BROWSERS,
@@ -2180,6 +2422,7 @@ mod tests {
             files_split: 0.6,
             sbs_split: 0.35,
             arrange: Arrange::SideBySide,
+            floats: Floats::NONE,
         };
         let back = read_back(&written(s));
         assert_eq!(back.sides, s.sides);
@@ -2752,6 +2995,7 @@ mod tests {
             sides: Sides::left_only(mode),
             open,
             last: LastSides::default(),
+            floats: Floats::NONE,
         }
     }
 
@@ -2762,6 +3006,7 @@ mod tests {
             sides,
             open: true,
             last: LastSides::default().record(sides),
+            floats: Floats::NONE,
         }
     }
 
@@ -2801,6 +3046,7 @@ mod tests {
             vec![
                 Choice::Dock(Side::Left),
                 Choice::Dock(Side::Right),
+                Choice::OwnWindow,
                 Choice::Hide
             ]
         );
@@ -2810,6 +3056,7 @@ mod tests {
                 Choice::Dock(Side::Left),
                 Choice::Dock(Side::Right),
                 Choice::StackWith(Files),
+                Choice::OwnWindow,
                 Choice::Hide
             ]
         );
@@ -2929,7 +3176,8 @@ mod tests {
             vec![
                 Choice::Dock(Side::Left),
                 Choice::Dock(Side::Right),
-                Choice::StackWith(Files)
+                Choice::StackWith(Files),
+                Choice::OwnWindow
             ]
         );
         assert_eq!(
@@ -3167,6 +3415,7 @@ mod tests {
             sides: Sides::left_only(PanelMode::BOOKMARKS_FILES),
             open: true,
             last: qc_right,
+            floats: Floats::NONE,
         };
         let (on, p) = quick_toggle(shown, saved, QuickBack::Unknown);
         // On screen the reveal stays; saved is the user's layout with the drawer added.
@@ -3199,6 +3448,7 @@ mod tests {
             },
             open: true,
             last: LastSides::default(),
+            floats: Floats::NONE,
         };
         let (on, p) = quick_toggle(shown, saved, QuickBack::Unknown);
         assert_eq!(on.sides.right, Some(PanelMode::pair(Transfers, Files)));
@@ -3462,40 +3712,54 @@ mod tests {
         let docks = [Choice::Dock(Side::Left), Choice::Dock(Side::Right)];
         assert_eq!(
             menu_choices(files, Recent),
-            [&docks[..], &[Choice::StackWith(Files)]].concat()
+            [&docks[..], &[Choice::StackWith(Files), Choice::OwnWindow]].concat()
         );
-        // Alone on the left already: only the right side and Hide.
+        // Alone on the left already: only the right side, its own window and Hide.
         assert_eq!(
             menu_choices(files, Files),
-            vec![Choice::Dock(Side::Right), Choice::Hide]
+            vec![Choice::Dock(Side::Right), Choice::OwnWindow, Choice::Hide]
         );
         let pair = rs(PanelMode::BOOKMARKS_FILES, true);
         // Files is below the bookmarks already: "Stack with Bookmarks" would change nothing.
         assert_eq!(
             menu_choices(pair, Files),
-            [&docks[..], &[Choice::Hide]].concat()
+            [&docks[..], &[Choice::OwnWindow, Choice::Hide]].concat()
         );
         // The bookmarks can go below Files (a reorder).
         assert_eq!(
             menu_choices(pair, Bookmarks),
-            [&docks[..], &[Choice::StackWith(Files), Choice::Hide]].concat()
+            [
+                &docks[..],
+                &[Choice::StackWith(Files), Choice::OwnWindow, Choice::Hide]
+            ]
+            .concat()
         );
         // Recent with Bookmarks draws the same as Bookmarks alone: not offered.
         assert_eq!(
             menu_choices(pair, Recent),
-            [&docks[..], &[Choice::StackWith(Files)]].concat()
+            [&docks[..], &[Choice::StackWith(Files), Choice::OwnWindow]].concat()
         );
-        assert_eq!(menu_choices(rs(PanelMode::BOOKMARKS, true), Recent), docks);
+        assert_eq!(
+            menu_choices(rs(PanelMode::BOOKMARKS, true), Recent),
+            [&docks[..], &[Choice::OwnWindow]].concat()
+        );
         // Collapsed: nothing to stack with; hide has nothing to hide; "Dock left" opens.
         let c = rs(PanelMode::FILES, false);
-        assert_eq!(menu_choices(c, Files), docks);
+        assert_eq!(
+            menu_choices(c, Files),
+            [&docks[..], &[Choice::OwnWindow]].concat()
+        );
         // A view on the right offers to stack with the views of either side.
         let s = two(Some(PanelMode::BOOKMARKS), Some(PanelMode::FILES));
         assert_eq!(
             menu_choices(s, Transfers),
             [
                 &docks[..],
-                &[Choice::StackWith(Bookmarks), Choice::StackWith(Files)]
+                &[
+                    Choice::StackWith(Bookmarks),
+                    Choice::StackWith(Files),
+                    Choice::OwnWindow
+                ]
             ]
             .concat()
         );
@@ -3508,6 +3772,7 @@ mod tests {
             vec![
                 Choice::Dock(Side::Left),
                 Choice::StackWith(Bookmarks),
+                Choice::OwnWindow,
                 Choice::Hide
             ]
         );
@@ -4009,6 +4274,313 @@ mod tests {
         assert_eq!(st.sides.left, Some(PanelMode::BOTH_BROWSERS));
         assert_eq!(st.sides.right, Some(PanelMode::QUICK_COMMANDS));
     }
+
+    // ------------------------------------------------------------ a view in its own window
+
+    /// Never both docked and in a window, whatever the state came from.
+    fn one_place(s: RailState) {
+        for v in View::RAIL {
+            assert!(
+                !(s.sides.shows(v) && s.floats.holds(v)),
+                "{v:?} docked and in a window: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn own_window_takes_the_view_off_its_side_and_remembers_the_side() {
+        let s = two(
+            Some(PanelMode::pair(Bookmarks, Files)),
+            Some(PanelMode::alone(Transfers)),
+        );
+        let w = place(s, Files, Zone::OwnWindow);
+        one_place(w);
+        assert!(w.floats.holds(Files));
+        assert_eq!(w.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(w.sides.right, s.sides.right);
+        assert!(w.open);
+        // The menu choice does the same as the drop.
+        assert_eq!(choose(s, Files, Choice::OwnWindow), w);
+        // Transfers was alone on the right: that side shows nothing now.
+        let t = w.own_window(Transfers);
+        one_place(t);
+        assert_eq!(t.sides.right, None);
+        assert!(t.open);
+        // Again: unchanged.
+        assert_eq!(t.own_window(Transfers), t);
+        // Closed: hidden, and a click docks it where it was before the window.
+        let closed = t.close_window(Transfers);
+        assert!(!closed.floats.holds(Transfers));
+        assert!(!closed.sides.shows(Transfers));
+        let back = click(closed, Transfers);
+        assert_eq!(back.sides.right, Some(PanelMode::alone(Transfers)));
+        one_place(back);
+    }
+
+    #[test]
+    fn the_last_docked_view_in_a_window_collapses_the_sides() {
+        let s = rs(PanelMode::alone(Transfers), true);
+        let w = s.own_window(Transfers);
+        assert!(w.sides.is_empty());
+        assert!(!w.open);
+        // Another icon then opens that view alone, the window stays.
+        let c = click(w, Files);
+        assert_eq!(c.sides, Sides::left_only(PanelMode::FILES));
+        assert!(c.open);
+        assert!(c.floats.holds(Transfers));
+    }
+
+    #[test]
+    fn a_click_or_a_shortcut_on_a_view_in_a_window_changes_nothing() {
+        let w = two(Some(PanelMode::BOOKMARKS), None)
+            .own_window(Transfers)
+            .own_window(QuickCommands);
+        assert_eq!(click(w, Transfers), w);
+        assert_eq!(transfers_toggle(w), w);
+        assert_eq!(
+            quick_toggle(w, w.sides, QuickBack::Unknown),
+            (w, QuickBack::Unknown)
+        );
+        assert_eq!(
+            quick_saved_after_toggle(w, w.sides, QuickBack::Unknown),
+            w.sides
+        );
+    }
+
+    #[test]
+    fn docking_a_view_in_a_window_closes_the_window() {
+        let w = two(Some(PanelMode::BOOKMARKS), None).own_window(Files);
+        for z in [
+            Zone::Edge(Side::Right),
+            Zone::Below(Bookmarks),
+            Zone::Above(Bookmarks),
+        ] {
+            let d = place(w, Files, z);
+            one_place(d);
+            assert!(d.sides.shows(Files), "{z:?}");
+            assert!(!d.floats.holds(Files), "{z:?}");
+        }
+        let d = choose(w, Files, Choice::Dock(Side::Left));
+        assert_eq!(d.sides.left, Some(PanelMode::FILES));
+        assert!(d.floats.is_empty());
+        // Close window from the menu: hidden, nothing on the sides changes.
+        let h = choose(w, Files, Choice::Hide);
+        assert!(h.floats.is_empty());
+        assert_eq!(h.sides, w.sides);
+    }
+
+    #[test]
+    fn the_menu_offers_own_window_or_close_window() {
+        let s = two(Some(PanelMode::BOOKMARKS), None);
+        let m = menu_choices(s, Transfers);
+        assert!(m.contains(&Choice::OwnWindow));
+        assert!(!m.contains(&Choice::Hide));
+        let w = s.own_window(Transfers);
+        let m = menu_choices(w, Transfers);
+        assert!(!m.contains(&Choice::OwnWindow));
+        // Hide closes the window; both docks bring it back.
+        assert!(m.contains(&Choice::Hide));
+        assert!(m.contains(&Choice::Dock(Side::Left)));
+        assert!(m.contains(&Choice::Dock(Side::Right)));
+    }
+
+    #[test]
+    fn bookmarks_and_recent_are_one_window() {
+        let s = two(Some(PanelMode::pair(Bookmarks, Recent)), None);
+        let w = s.own_window(Recent);
+        // The whole list went: one window, named after the view put there.
+        assert!(w.sides.is_empty());
+        assert!(w.floats.holds(Bookmarks) && w.floats.holds(Recent));
+        assert_eq!(w.floats.views().collect::<Vec<_>>(), vec![Recent]);
+        assert_eq!(w.floats.window_of(Bookmarks), Some(Recent));
+        assert_eq!(w.own_window(Bookmarks), w);
+        // Docking Bookmarks closes the list's window.
+        let d = place(w, Bookmarks, Zone::Edge(Side::Left));
+        one_place(d);
+        assert!(d.floats.is_empty());
+        // Closing it from either icon's menu closes the one window.
+        assert!(choose(w, Bookmarks, Choice::Hide).floats.is_empty());
+    }
+
+    #[test]
+    fn show_local_files_in_a_server_window_puts_this_computer_in_that_window() {
+        let rs = |sides: Sides, floats: Floats| RailState {
+            sides,
+            open: !sides.is_empty(),
+            last: LastSides::default(),
+            floats,
+        };
+        // Server in its own window, Bookmarks docked: This computer takes the window.
+        let s = rs(sl(PanelMode::BOOKMARKS), Floats::NONE.with(Files));
+        let n = local_instead(s);
+        assert_eq!(n.floats, Floats::NONE.with(View::LocalFiles));
+        assert_eq!(n.sides, s.sides);
+        assert!(n.open);
+        // This computer was docked alone: it leaves its side for the window; the sides collapse.
+        let s = rs(
+            sl(PanelMode::alone(View::LocalFiles)),
+            Floats::NONE.with(Files).with(Transfers),
+        );
+        let n = local_instead(s);
+        assert_eq!(
+            n.floats,
+            Floats::NONE.with(View::LocalFiles).with(Transfers)
+        );
+        assert!(n.sides.is_empty());
+        assert!(!n.open);
+        // Docked: it takes the Server view's place on its side (as before).
+        let s = rs(sl(PanelMode::BOOKMARKS_FILES), Floats::NONE);
+        let n = local_instead(s);
+        assert!(n.sides.shows(View::LocalFiles) && !n.sides.shows(Files));
+        assert_eq!(n.sides.side_of(View::LocalFiles), Some(Side::Left));
+        // Docked while This computer was in a window: that window closes (one place).
+        let s = rs(sl(PanelMode::FILES), Floats::NONE.with(View::LocalFiles));
+        let n = local_instead(s);
+        assert!(n.sides.shows(View::LocalFiles) && n.floats.is_empty());
+        // The Server view nowhere: nothing changes.
+        let s = rs(sl(PanelMode::BOOKMARKS), Floats::NONE);
+        assert_eq!(local_instead(s), s);
+        assert!(rs(sl(PanelMode::BOOKMARKS), Floats::NONE.with(Files)).present(Files));
+    }
+
+    #[test]
+    fn a_key_for_the_files_acts_on_a_browser_in_its_own_window_too() {
+        let rs = RailState {
+            sides: sl(PanelMode::BOOKMARKS),
+            open: true,
+            last: LastSides::default(),
+            floats: Floats::NONE.with(Files),
+        };
+        // Only the Server view is anywhere (in its window): it is the one, whatever was last.
+        let b = acting_browser(
+            rs.present(View::LocalFiles),
+            rs.present(Files),
+            Which::Local,
+        );
+        assert_eq!(b, Which::Remote);
+        assert_eq!(acting_browser(true, false, Which::Remote), Which::Local);
+        assert_eq!(acting_browser(true, true, Which::Local), Which::Local);
+        assert_eq!(acting_browser(false, false, Which::Remote), Which::Remote);
+    }
+
+    #[test]
+    fn a_panel_reload_before_the_list_write_lands_keeps_the_view_just_docked() {
+        // Server was in a window and was just docked: the panel write (Server on the left) landed
+        // before the list write, so the disk still lists Server in a window. Read with the list in
+        // memory (nothing in windows), Server stays on its side.
+        let get = |k: &str| match k {
+            k if k == keys::VIEWS => Some("bookmarks,files".to_string()),
+            k if k == keys::VIEW_WINDOWS => Some("files".to_string()),
+            _ => None,
+        };
+        let st = Docking::from_settings_using(get, |_| None, |_disk| Floats::NONE);
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS_FILES));
+        assert!(st.floats.is_empty());
+        // Read with the disk's list (nothing waiting to be written): in its window.
+        let st = Docking::from_settings_using(get, |_| None, |disk| disk);
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS));
+    }
+
+    #[test]
+    fn a_change_made_from_an_old_copy_keeps_the_windows_it_did_not_know() {
+        // The app-wide list has Server and Transfers; a terminal window whose copy only had
+        // Server closes Server: Transfers stays.
+        let global = Floats::NONE.with(Files).with(Transfers);
+        let stale = Floats::NONE.with(Files);
+        assert_eq!(
+            global.rebase(stale, Floats::NONE),
+            Floats::NONE.with(Transfers)
+        );
+        // It adds Quick commands: the others stay.
+        assert_eq!(
+            global.rebase(stale, stale.with(QuickCommands)),
+            global.with(QuickCommands)
+        );
+        // Recent put in a window while the list's window is already open: still one window.
+        let list = Floats::NONE.with(Bookmarks);
+        assert_eq!(list.rebase(Floats::NONE, Floats::NONE.with(Recent)), list);
+        // No change: nothing changes.
+        assert_eq!(global.rebase(stale, stale), global);
+    }
+
+    #[test]
+    fn floats_stored_form_round_trips_and_bad_words_are_skipped() {
+        let f = Floats::NONE.with(Files).with(Transfers);
+        assert_eq!(f.to_list(), "files,transfers");
+        assert_eq!(Floats::parse_list(&f.to_list()), f);
+        assert_eq!(Floats::parse_list(""), Floats::NONE);
+        assert_eq!(
+            Floats::parse_list(" transfers , nonsense,,files"),
+            Floats::NONE.with(Transfers).with(Files)
+        );
+        // Recent after Bookmarks is already in the list's window.
+        assert_eq!(
+            Floats::parse_list("bookmarks,recent").to_list(),
+            "bookmarks"
+        );
+    }
+
+    #[test]
+    fn a_panel_save_never_writes_the_windows_list_nor_docks_a_floated_view() {
+        // The list has one owner (the app-wide view-window state): a terminal window's panel
+        // save, made from a copy that may lag behind, never writes it.
+        let d = Docking {
+            floats: Floats::NONE.with(Transfers).with(Files),
+            ..dk(sl(PanelMode::BOOKMARKS))
+        };
+        let w = written(d);
+        assert!(!w.contains_key(keys::VIEW_WINDOWS));
+        assert_eq!(read_back(&w).sides, d.sides);
+        // A copy that still has a floated view on a side saves it off the side.
+        let both = Docking {
+            floats: Floats::NONE.with(Files),
+            ..dk(sl(PanelMode::BOOKMARKS_FILES))
+        };
+        let w = written(both);
+        assert!(!w.contains_key(keys::VIEW_WINDOWS));
+        assert_eq!(read_back(&w).sides, sl(PanelMode::BOOKMARKS));
+        // Stored docked and in a window (a panel save that lagged behind the list, or an edited
+        // file): the list, written on its own, wins; the view is in one place.
+        let st = Docking::from_settings(
+            |k| match k {
+                k if k == keys::VIEWS => Some("bookmarks,files".to_string()),
+                k if k == keys::VIEW_WINDOWS => Some("files,transfers,???".to_string()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(st.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(st.floats, Floats::NONE.with(Files).with(Transfers));
+        // Missing: no windows.
+        assert_eq!(read_back(&Default::default()).floats, Floats::NONE);
+    }
+
+    #[test]
+    fn a_reload_never_keeps_a_reveal_of_a_view_another_window_floated() {
+        // On screen: the saved Bookmarks with Server revealed for a drop. Another window then put
+        // Server in its own window (same saved sides).
+        let saved = sl(PanelMode::BOOKMARKS);
+        let cur = dk(sl(PanelMode::BOOKMARKS_FILES));
+        let stored = Docking {
+            floats: Floats::NONE.with(Files),
+            ..dk(saved)
+        };
+        let (s, chosen) = on_reload(Some((cur, saved)), stored, 5, 1, 0).unwrap();
+        assert_eq!(s.sides, saved);
+        assert_eq!(chosen, saved);
+        assert!(s.floats.holds(Files));
+    }
+
+    #[test]
+    fn the_server_reveal_leaves_a_server_window_alone() {
+        let d = Docking {
+            floats: Floats::NONE.with(Files),
+            ..dk(sl(PanelMode::BOOKMARKS))
+        };
+        let (next, _, opened) = reveal_dock_files_state(d, Side::Left, false, false);
+        assert_eq!(next, d);
+        assert!(!opened);
+    }
 }
 
 #[cfg(test)]
@@ -4157,6 +4729,7 @@ mod sidebar_tests {
             sides: Sides::left_only(mode),
             open,
             last: LastSides::default(),
+            floats: Floats::NONE,
         };
         // Not shown: it is shown alone and the panel opens.
         let s = rs(PanelMode::FILES, true);

@@ -2539,7 +2539,7 @@ impl Root {
                 cx.subscribe_in(view, window, move |this, v, ev, window, cx| match ev {
                     _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
                     SshEvent::LeaveFiles => {}
-                    SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
+                    SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), None, window, cx),
                     SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
                     SshEvent::Typed(t) => this.typed_in(id, t, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
@@ -5654,6 +5654,8 @@ impl Root {
         self.active_tab_drag = None;
         let waits = self.begin_window_shutdown(cx);
         crate::window_hub::add_cleanups(waits, cx);
+        // Before the OS window goes: on Windows it would take the view windows it owns with it.
+        crate::view_window::owner_closing(self.window_id, cx);
         window.remove_window();
         // The closed window drops out of the saved session right away, not at the next change.
         cx.defer(crate::window_hub::schedule_session_save_after_close);
@@ -6552,9 +6554,75 @@ impl Root {
         }
     }
 
+    /// Is a dialog (a modal) open in this window?
+    pub(crate) fn has_modal(&self) -> bool {
+        !self.modals.is_empty()
+    }
+
+    /// Is `window` another OS window than this root's own: a view in its own window, whose
+    /// listeners run with that window? Whatever lives in this root's window (dialogs, menus,
+    /// subscriptions, focus) must then be made in it ([`Root::in_own_window`]): bound to the
+    /// view window it would be drawn in the wrong place and die with that window.
+    pub(crate) fn foreign(&self, window: &Window) -> bool {
+        window.window_handle().window_id() != self.window_id
+    }
+
+    /// Run `f` in this root's own window once the current update is over. `raise`: bring that
+    /// window up as well (it is about to show a dialog or a menu).
+    pub(crate) fn in_own_window(
+        &self,
+        raise: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Root, &mut Window, &mut Context<Root>) + 'static,
+    ) {
+        let (me, id) = (cx.entity().downgrade(), self.window_id);
+        cx.defer(move |cx| {
+            let Some(h) = crate::window_hub::handle_of(id, cx) else {
+                return;
+            };
+            let _ = h.update(cx, |_, window, cx| {
+                if raise {
+                    window.activate_window();
+                }
+                if let Some(me) = me.upgrade() {
+                    me.update(cx, |r, cx| f(r, window, cx));
+                }
+            });
+        });
+    }
+
+    /// A point `at` in the view window `window` (this root's own window: returned as it is),
+    /// for a menu that opens in this root's window: the place on screen, inside it.
+    pub(crate) fn point_in_own_window(
+        at: gpui::Point<gpui::Pixels>,
+        from: Option<crate::view_window::Rect>,
+        window: &Window,
+    ) -> gpui::Point<gpui::Pixels> {
+        let Some(from) = from else {
+            return at;
+        };
+        let b = window.bounds();
+        let to = crate::view_window::Rect {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        let (x, y) = crate::view_window::map_point((f32::from(at.x), f32::from(at.y)), from, to);
+        gpui::point(px(x), px(y))
+    }
+
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Called from a view in its own window (its listeners run with that window): the focus
+        // rules are this window's, so they run again in it, once the current update is over.
+        if self.foreign(window) {
+            self.in_own_window(false, cx, move |r, window, cx| {
+                r.sync_focus_with(settled, window, cx)
+            });
+            return;
+        }
         // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
         // brought the prompt or the tab.
         self.end_zoom_over_prompt(self.ws.active, window, cx);
@@ -7367,6 +7435,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        // Asked for from a view in its own window: the dialog is this window's (drawn here, its
+        // close subscription bound here), and this window comes up to show it.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let _ = r.open_dialog_id(kind, window, cx);
+            });
+            return None;
+        }
         let temp = self.is_temporary_session(cx);
         if !crate::dialogs::can_open(&kind, self.services_ready(), temp) {
             if temp && matches!(kind, DialogKind::Sync) {
@@ -7396,6 +7472,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                let _ = r.open_dialog_with_role(kind, role, window, cx);
+            });
+            return None;
+        }
         let id = self.open_dialog_id(kind, window, cx)?;
         self.set_modal_role(id, role);
         Some(id)
@@ -7412,6 +7494,23 @@ impl Root {
     ) where
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
+        // Every modal is this root's window's: one made while handling something from a view
+        // window is pushed there (its subscription would otherwise be bound to the view window
+        // and die with it, leaving the terminal stuck behind the modal).
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| {
+                r.push_modal(dialog, role, prev, window, cx)
+            });
+            return;
+        }
+        // Asked for while a view window is in front (a browser there emits its request through a
+        // subscription bound to this window, or a button there ran this in this window): this
+        // window comes up so the question is seen and the keyboard goes to it, not to the view
+        // window, whose content is blocked while a modal is open (`view_window_content`).
+        let raise = crate::view_window::view_window_active(cx);
+        if raise {
+            window.activate_window();
+        }
         let id = self.next_modal;
         self.next_modal += 1;
         let focus = dialog.read(cx).focus_handle(cx);
@@ -7435,6 +7534,10 @@ impl Root {
             dismiss: None,
             _sub: Some(sub),
         });
+        if raise {
+            self.sync_focus(window, cx);
+            cx.notify();
+        }
     }
 
     /// Register what the topmost modal does when the vault gets unlocked.
@@ -7845,6 +7948,12 @@ impl Root {
     }
 
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // From a view in its own window (a button there): actions are this window's (tabs,
+        // dialogs, menus, the keyboard), so they run in it, brought up.
+        if self.foreign(window) {
+            self.in_own_window(true, cx, move |r, window, cx| r.run_action(a, window, cx));
+            return;
+        }
         // Arguments can come from an imported settings file: check them again before running.
         if let Err(e) = a.validate() {
             self.toast(
@@ -13624,7 +13733,7 @@ impl Render for Root {
                     .min_h_0()
                     .w_full();
                 row = row.child(self.rail(cx));
-                // A rail icon dropped nowhere (or the drag cancelled): the zones go.
+                // The drag cancelled (Esc): the zones go.
                 if self.rail_drag.is_some() && !cx.has_active_drag() {
                     self.rail_drag = None;
                 }
@@ -13778,6 +13887,22 @@ impl Render for Root {
                         touch_scroll.update(cx, |r, cx| r.touch(cx));
                     }
                 });
+                // A rail icon released outside the window (the system still sends the release
+                // here while the button is held): the view in its own window. Inside the window
+                // the drop targets decide (`RailDrag`).
+                let rail_out = touch_capture.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !cx.has_active_drag() {
+                        return;
+                    }
+                    let vp = window.viewport_size();
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let outside =
+                        x < 0.0 || y < 0.0 || x >= f32::from(vp.width) || y >= f32::from(vp.height);
+                    if outside {
+                        rail_out.update(cx, |r, cx| r.rail_drop_outside(window, cx));
+                    }
+                });
             },
         )
         .absolute()
@@ -13790,6 +13915,12 @@ impl Render for Root {
             .relative()
             .flex()
             .flex_col()
+            // A rail icon dropped outside every drop zone (over the terminal, the tab bar, a
+            // side's own parts): the view in its own window. The zones and the rail take their
+            // drops first (the innermost target takes the drag).
+            .on_drop(cx.listener(|this, d: &left::RailDrag, window, cx| {
+                this.rail_drop(d.0, crate::left_panel::Zone::OwnWindow, window, cx)
+            }))
             // With a window backdrop the material shows through where the terminal fill is translucent.
             .bg(if !self.window.see_through() {
                 hsla(p.bg)
