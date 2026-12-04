@@ -11,7 +11,7 @@ use crate::app::{
 };
 use crate::files::board;
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
-use crate::ui::broadcast::{self, Broadcast, Ended};
+use crate::ui::broadcast::{self, Broadcast, Ended, Stopped};
 use crate::ui::palette::Palette;
 use crate::ui::panes::{DetachedTab, Layout, PaneId};
 use crate::ui::tiles::Dir;
@@ -221,7 +221,8 @@ pub struct AppRuntime {
     pending_restore: Option<(Option<PathBuf>, crate::update::restore::Taken)>,
     initial_restore_taken: bool,
     pub update: Option<Entity<crate::update::UpdateController>>,
-    pub global_broadcast: Broadcast,
+    /// The one broadcast of the app and the window that started it (`ui/broadcast.rs`).
+    pub broadcast: broadcast::Owner<WindowId>,
     last_activity: Instant,
     idle_locked: bool,
     lock_task: Option<Task<()>>,
@@ -262,7 +263,7 @@ impl Default for AppRuntime {
             pending_restore: None,
             initial_restore_taken: false,
             update: None,
-            global_broadcast: Broadcast::default(),
+            broadcast: broadcast::Owner::default(),
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
@@ -586,7 +587,10 @@ pub fn prune_closed_windows(cx: &mut App) {
         crate::ui::tooltip::clear_live_group_for_owner(id.as_u64());
     }
     if !gone.is_empty() {
-        reconcile_global_broadcast(cx);
+        for id in &gone {
+            broadcast_window_closed(*id, cx);
+        }
+        reconcile_broadcast(None, cx);
     }
     if sync_resumed {
         sync_auto_reconcile(true, cx);
@@ -1801,7 +1805,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     match opened {
         Ok(h) => {
             let _ = h.update(cx, |_, window, _| window.activate_window());
-            reconcile_global_broadcast(cx);
+            reconcile_broadcast(None, cx);
             sync_all_broadcast_views(None, cx);
             true
         }
@@ -1961,7 +1965,7 @@ pub fn transfer_tab_to_window(
         }
     });
 
-    reconcile_global_broadcast(cx);
+    reconcile_broadcast(None, cx);
     sync_all_broadcast_views(None, cx);
     if let Some(msg) = pending_toast {
         toast_active(ToastLevel::Info, msg, cx);
@@ -1971,10 +1975,188 @@ pub fn transfer_tab_to_window(
 
 // ---------------------------------------------------------------- cross-window broadcast
 
+// The one broadcast of the app lives in `AppRuntime::broadcast` (`ui/broadcast.rs`, `Owner`). Every
+// change below goes through it, then tells the window whose broadcast ended why (`announce_stop`)
+// and re-derives every pane's flag (`sync_all_broadcast_views`). `caller` is the window that is
+// inside its own update right now: it cannot be updated again from here, so its reason is
+// returned for it to toast itself.
+
+/// Tell the window whose broadcast ended why. Returns the reason when the caller must show it.
+fn announce_stop(
+    stopped: Option<Stopped<WindowId>>,
+    caller: Option<WindowId>,
+    cx: &mut App,
+) -> Option<Ended> {
+    let s = stopped?;
+    if let Some(w) = s.window {
+        if Some(w) == caller {
+            return Some(s.why);
+        }
+        if let Some((_, handle, _)) = live_windows(cx).into_iter().find(|(id, _, _)| *id == w) {
+            let msg = s.why.message().to_string();
+            let _ = handle.update(cx, |view, _, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| r.toast_public(ToastLevel::Info, msg, cx));
+                }
+            });
+            return None;
+        }
+    }
+    // No window of its own left: the window in front says it.
+    if caller.is_some() {
+        return Some(s.why);
+    }
+    toast_active(ToastLevel::Info, s.why.message().into(), cx);
+    None
+}
+
+/// The running broadcast, whichever window started it.
 pub fn global_broadcast(cx: &App) -> Broadcast {
     cx.try_global::<AppRuntime>()
-        .map(|rt| rt.global_broadcast.clone())
+        .map(|rt| rt.broadcast.current().clone())
         .unwrap_or_default()
+}
+
+/// The broadcast as `window` sees it: a broadcast of one tab concerns the window that started it
+/// only; one of all tabs concerns every window.
+pub fn broadcast_for(window: WindowId, cx: &App) -> Broadcast {
+    let Some(rt) = cx.try_global::<AppRuntime>() else {
+        return Broadcast::default();
+    };
+    let o = &rt.broadcast;
+    if o.current().scope() == Some(broadcast::Scope::Tab) && o.origin() != Some(window) {
+        return Broadcast::default();
+    }
+    o.current().clone()
+}
+
+/// The toggle actions from `window` (`Owner::toggle`). Scope `All` reaches the panes of every
+/// window; scope `Tab` those of the shown tab. A broadcast of another window that this replaces is
+/// told so in its own window.
+pub fn toggle_broadcast(
+    window: WindowId,
+    scope: broadcast::Scope,
+    tab_id: u64,
+    shown_tab: &[PaneId],
+    local_all: &[PaneId],
+    local_eligible: &[PaneId],
+    cx: &mut App,
+) -> broadcast::Toggled {
+    ensure_runtime(cx);
+    let (all, eligible) = if scope == broadcast::Scope::All {
+        (
+            all_panes_across_windows_with_local(Some((window, local_all)), cx),
+            eligible_panes_across_windows_with_local(Some((window, local_eligible)), cx),
+        )
+    } else {
+        (local_all.to_vec(), local_eligible.to_vec())
+    };
+    let (res, replaced) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.broadcast
+            .toggle(scope, window, tab_id, shown_tab, &all, &eligible)
+    });
+    announce_stop(replaced, Some(window), cx);
+    sync_all_broadcast_views(Some(window), cx);
+    res
+}
+
+/// The stop action and the Stop button, from any window. True when one was running.
+pub fn stop_broadcast(caller: Option<WindowId>, cx: &mut App) -> bool {
+    ensure_runtime(cx);
+    let was = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.stop());
+    if was {
+        sync_all_broadcast_views(caller, cx);
+    }
+    was
+}
+
+fn broadcast_is_on(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.broadcast.current().is_on())
+}
+
+/// The calling window: its id, all its panes, those at their terminal, its shown tab.
+pub type LocalPanes<'a> = (WindowId, &'a [PaneId], &'a [PaneId], Option<u64>);
+
+/// Keep the broadcast true to the panes of every window (`Owner::reconcile`). `local`: the calling
+/// window, its panes, those at their terminal and its shown tab (`None` between two states), used
+/// instead of reading it again.
+pub fn reconcile_broadcast(local: Option<LocalPanes<'_>>, cx: &mut App) -> Option<Ended> {
+    if !broadcast_is_on(cx) {
+        return None;
+    }
+    let caller = local.map(|(w, _, _, _)| w);
+    let live = all_panes_across_windows_with_local(local.map(|(w, all, _, _)| (w, all)), cx);
+    let eligible =
+        eligible_panes_across_windows_with_local(local.map(|(w, _, elig, _)| (w, elig)), cx);
+    let shown = local.and_then(|(_, _, _, t)| t);
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.broadcast.reconcile(caller, &live, &eligible, shown)
+    });
+    sync_all_broadcast_views(caller, cx);
+    announce_stop(stopped, caller, cx)
+}
+
+/// The pane `id` closed while it was the one being typed in.
+pub fn broadcast_active_closed(
+    caller: Option<WindowId>,
+    id: PaneId,
+    cx: &mut App,
+) -> Option<Ended> {
+    if !broadcast_is_on(cx) {
+        return None;
+    }
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.active_closed(id));
+    if stopped.is_some() {
+        sync_all_broadcast_views(caller, cx);
+    }
+    announce_stop(stopped, caller, cx)
+}
+
+/// Members that would not take a secret leave.
+pub fn broadcast_leave(caller: Option<WindowId>, ids: &[PaneId], cx: &mut App) -> Option<Ended> {
+    if !broadcast_is_on(cx) || ids.is_empty() {
+        return None;
+    }
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.leave(ids));
+    sync_all_broadcast_views(caller, cx);
+    announce_stop(stopped, caller, cx)
+}
+
+/// The tab `tab_id` is leaving `window` for another window: a broadcast of that tab ends.
+pub fn broadcast_tab_moved(window: WindowId, tab_id: u64, cx: &mut App) -> Option<Ended> {
+    ensure_runtime(cx);
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.tab_moved(window, tab_id));
+    if stopped.is_some() {
+        sync_all_broadcast_views(Some(window), cx);
+    }
+    announce_stop(stopped, Some(window), cx)
+}
+
+/// The window `window` closed: a broadcast of its tab ends and the window in front says so.
+fn broadcast_window_closed(window: WindowId, cx: &mut App) {
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.window_closed(window));
+    if stopped.is_some() {
+        sync_all_broadcast_views(None, cx);
+    }
+    announce_stop(stopped, None, cx);
+}
+
+/// Derive every pane's flag from the owner, in every window but `excluding`.
+pub fn sync_all_broadcast_views(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| {
+                    r.derive_broadcast_flags(cx);
+                    cx.notify();
+                });
+            }
+        });
+    }
 }
 
 /// All live panes across all open windows in window -> tab -> layout order.
@@ -2067,142 +2249,6 @@ pub fn collect_live_transfers_across_windows(
     cx: &App,
 ) -> Vec<crate::transfers_view::UnifiedTransferRow> {
     collect_live_transfers_across_windows_with_local(None, cx)
-}
-
-/// Stop any per-window `Scope::Tab` broadcast across every window except `excluding`.
-pub fn stop_all_tab_broadcasts(excluding: Option<WindowId>, cx: &mut App) {
-    for (id, handle, _) in live_windows(cx) {
-        if excluding == Some(id) {
-            continue;
-        }
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.stop_local_broadcast_quietly(cx));
-            }
-        });
-    }
-}
-
-pub fn toggle_global_broadcast_all(
-    origin_window: WindowId,
-    tab_id: u64,
-    shown_tab: &[PaneId],
-    local_all: &[PaneId],
-    local_eligible: &[PaneId],
-    cx: &mut App,
-) -> broadcast::Toggled {
-    stop_all_tab_broadcasts(Some(origin_window), cx);
-    let all = all_panes_across_windows_with_local(Some((origin_window, local_all)), cx);
-    let eligible =
-        eligible_panes_across_windows_with_local(Some((origin_window, local_eligible)), cx);
-    let res = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.global_broadcast
-            .toggle(broadcast::Scope::All, tab_id, shown_tab, &all, &eligible)
-    });
-    sync_all_broadcast_views(Some(origin_window), cx);
-    res
-}
-
-pub fn stop_global_broadcast(excluding: Option<WindowId>, cx: &mut App) -> bool {
-    let was = cx
-        .try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.global_broadcast.is_on());
-    if !was {
-        return false;
-    }
-    cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.stop());
-    sync_all_broadcast_views(excluding, cx);
-    true
-}
-
-pub fn reconcile_global_broadcast(cx: &mut App) -> Option<Ended> {
-    reconcile_global_broadcast_with_local(None, cx)
-}
-
-pub fn reconcile_global_broadcast_with_local(
-    local: Option<(WindowId, &[PaneId], &[PaneId])>,
-    cx: &mut App,
-) -> Option<Ended> {
-    let is_on = cx
-        .try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.global_broadcast.is_on());
-    if !is_on {
-        return None;
-    }
-    let excluding = local.map(|(w, _, _)| w);
-    let live = all_panes_across_windows_with_local(local.map(|(w, all, _)| (w, all)), cx);
-    let eligible =
-        eligible_panes_across_windows_with_local(local.map(|(w, _, elig)| (w, elig)), cx);
-    let ended = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.global_broadcast.reconcile(&live, &eligible, None)
-    });
-    sync_all_broadcast_views(excluding, cx);
-    if excluding.is_none()
-        && let Some(e) = ended
-    {
-        toast_active(ToastLevel::Info, e.message().into(), cx);
-    }
-    ended
-}
-
-pub fn global_broadcast_active_closed(
-    excluding: Option<WindowId>,
-    id: PaneId,
-    cx: &mut App,
-) -> Option<Ended> {
-    let is_on = cx
-        .try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.global_broadcast.is_on());
-    if !is_on {
-        return None;
-    }
-    let ended = cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.active_closed(id));
-    if let Some(e) = ended {
-        sync_all_broadcast_views(excluding, cx);
-        if excluding.is_none() {
-            toast_active(ToastLevel::Info, e.message().into(), cx);
-        }
-    }
-    ended
-}
-
-pub fn global_broadcast_leave(
-    excluding: Option<WindowId>,
-    ids: &[PaneId],
-    cx: &mut App,
-) -> Option<Ended> {
-    let is_on = cx
-        .try_global::<AppRuntime>()
-        .is_some_and(|rt| rt.global_broadcast.is_on());
-    if !is_on || ids.is_empty() {
-        return None;
-    }
-    let ended = cx.update_global::<AppRuntime, _>(|rt, _| rt.global_broadcast.leave(ids));
-    sync_all_broadcast_views(excluding, cx);
-    if excluding.is_none()
-        && let Some(e) = ended
-    {
-        toast_active(ToastLevel::Info, e.message().into(), cx);
-    }
-    ended
-}
-
-pub fn sync_all_broadcast_views(excluding: Option<WindowId>, cx: &mut App) {
-    let global = global_broadcast(cx);
-    for (id, handle, _) in live_windows(cx) {
-        if excluding == Some(id) {
-            continue;
-        }
-        let g = global.clone();
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| {
-                    r.sync_broadcast_views_with(&g, cx);
-                    cx.notify();
-                });
-            }
-        });
-    }
 }
 
 pub fn echo_off_for_pane_excluding(excluding: Option<WindowId>, pane_id: PaneId, cx: &App) -> bool {
@@ -3786,7 +3832,7 @@ mod gpui_tests {
         let tab2_id = cx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
             let ids = r1.tab_ids_for_test();
-            assert!(r1.local_broadcast_is_on_for_test());
+            assert!(r1.local_broadcast_is_on_for_test(app));
             ids[1]
         });
 
@@ -3795,9 +3841,64 @@ mod gpui_tests {
 
         cx.read(|app| {
             let r1 = w1.entity(app).expect("r1").read(app);
-            assert!(!r1.local_broadcast_is_on_for_test());
+            assert!(!r1.local_broadcast_is_on_for_test(app));
             assert!(!global_broadcast(app).is_on());
         });
+    }
+
+    #[gpui::test]
+    fn an_all_tabs_start_in_another_window_replaces_a_tab_broadcast_and_closing_the_owner_ends_it(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        // Window 1: a tab of two panes with "This tab" broadcast.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(
+                Action::SplitPaneLocal {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            );
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::Tab }, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(global_broadcast(app).scope(), Some(Scope::Tab));
+            assert_eq!(app.global::<AppRuntime>().broadcast.origin(), Some(w1_id));
+            // Window 2 does not see window 1's tab broadcast.
+            assert!(!broadcast_for(w2_id, app).is_on());
+            assert!(broadcast_for(w1_id, app).is_on());
+        });
+
+        // Window 2 starts "All tabs": it replaces window 1's, which is no longer on.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(global_broadcast(app).scope(), Some(Scope::All));
+            assert_eq!(app.global::<AppRuntime>().broadcast.origin(), Some(w2_id));
+            assert!(broadcast_for(w1_id, app).is_on());
+        });
+
+        // A "This tab" broadcast of window 1 ends when window 1 closes.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::Tab }, window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| assert_eq!(global_broadcast(app).scope(), Some(Scope::Tab)));
+        let _ = w1.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+        cx.read(|app| assert!(!global_broadcast(app).is_on()));
     }
 
     #[gpui::test]
