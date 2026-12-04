@@ -7,6 +7,7 @@
 //! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
 
 use crate::banner::{Click, DownBanner, EditForm};
+use crate::conn_mode::{ConnMode, ModeInputs};
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
@@ -933,9 +934,9 @@ pub struct SshView {
     pool: Option<Arc<SshConnectionPool>>,
     temporary_profile: bool,
     sharing_enabled: bool,
-    /// True when the active/most recent connect attempt was explicitly independent (`NewTabFresh`,
-    /// `ReconnectFresh`, or retargeted via "Edit and retry"), so it must never pool or lend.
-    independent: bool,
+    /// How the active/most recent connect attempt relates to other tabs' connections, decided once
+    /// per attempt in `start_connect` (see `conn_mode.rs`).
+    conn_mode: ConnMode,
     /// Incremented on every `clear_secrets()` (vault lock) so stale `ShareReady` messages from
     /// in-flight connects cannot repopulate `active_share_key` or `share_observer`.
     lock_gen: u64,
@@ -1477,7 +1478,7 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_observer: None,
             active_share_key: None,
@@ -1566,7 +1567,7 @@ impl SshView {
             pool,
             temporary_profile,
             sharing_enabled,
-            independent: false,
+            conn_mode: ConnMode::Pooled,
             lock_gen: 0,
             share_observer: None,
             active_share_key: None,
@@ -1646,7 +1647,7 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_observer: None,
             active_share_key: None,
@@ -1774,7 +1775,7 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_observer: None,
             active_share_key: None,
@@ -1900,7 +1901,7 @@ impl SshView {
             pool: None,
             temporary_profile: true,
             sharing_enabled: false,
-            independent: true,
+            conn_mode: ConnMode::Independent(crate::conn_mode::OwnReason::Fresh),
             lock_gen: 0,
             share_observer: None,
             active_share_key: None,
@@ -2221,7 +2222,7 @@ impl SshView {
     /// True if this pane is running an explicitly independent connection that must not pool or
     /// lend to sibling Files panes.
     pub fn is_independent(&self) -> bool {
-        self.independent || self.edited || self.start.force_new_connection
+        self.conn_mode.files_dial_own() || self.start.force_new_connection
     }
 
     /// Update whether connection sharing is enabled in Settings.
@@ -2252,13 +2253,7 @@ impl SshView {
         sharing_enabled: bool,
     ) -> Option<SharedSshLease> {
         if !sharing_enabled
-            || self.temporary_profile
-            || self.start.private
-            || self.edited
-            || self.independent
-            || self.start.degraded_secrets
-            || self.start.opts.forward_x11
-            || self.start.agent_forwarding.enabled
+            || !self.conn_mode.lends_to_split()
             || split_opts.forward_x11
             || !matches!(self.state, State::Running)
         {
@@ -2287,11 +2282,7 @@ impl SshView {
         sharing_enabled: bool,
     ) -> Option<SharedSshLease> {
         if !sharing_enabled
-            || self.temporary_profile
-            || self.start.private
-            || self.edited
-            || self.independent
-            || self.start.degraded_secrets
+            || !self.conn_mode.lends_to_files()
             || !matches!(self.state, State::Running)
         {
             return None;
@@ -2852,7 +2843,7 @@ impl SshView {
 
     /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
     pub fn start_for_files(&self) -> SshStart {
-        let mut s = start_for_files_of(&self.start, self.edited, self.independent);
+        let mut s = start_for_files_of(&self.start, self.edited, self.conn_mode.files_dial_own());
         if !s.private && !s.force_new_connection && !s.degraded_secrets {
             let auth = SavedSecrets::default().auth_material_for_bookmark(self.bookmark_id());
             s.reuse_lease = self.active_lease_for_files(&s.opts, &auth, self.sharing_enabled);
@@ -3049,7 +3040,6 @@ impl SshView {
         } else {
             self.clear_share_state();
         }
-        self.independent = force_new;
         let attempt_lock_gen = self.lock_gen;
         let pool_epoch = pool.as_ref().map(|p| p.epoch());
         let temporary_profile = self.temporary_profile;
@@ -3057,24 +3047,31 @@ impl SshView {
         let degraded_secrets = self.start.degraded_secrets;
         let auth_material = saved.auth_material_for_bookmark(self.bookmark_id());
         let saved_stale = saved.is_stale();
-        let allow_lending = sharing_enabled
-            && !temporary_profile
-            && !private_session
-            && !force_new
-            && !saved_stale
-            && !degraded_secrets;
         let has_agent_fwd = agent_endpoint.is_some();
+        // Decided once for this attempt; every later question about sharing reads it.
+        let mode = ConnMode::decide(&ModeInputs {
+            sharing_enabled,
+            temporary_profile,
+            private_session,
+            degraded_secrets,
+            fresh: force_new,
+            edited: self.edited,
+            stale_secrets: saved_stale,
+            forwarding: !files_mode && (forward || has_agent_fwd),
+        });
+        self.conn_mode = mode;
+        let allow_lending = mode.lends_to_files();
+        // A Files pane may borrow a forwarding tab's connection; a plain split only a plain one.
+        let reuse_ok = if files_mode {
+            mode.lends_to_files()
+        } else {
+            mode.lends_to_split()
+        };
         // Automatic cross-tab connection pooling applies to saved bookmarks so opening an
         // unbookmarked Quick Connect tab never silently reuses another tab's session or stalls
         // behind an unanswered background host-key prompt. Splits and Files opened from a live
         // Quick Connect pane still multiplex via explicit `reuse_lease` below.
-        let can_pool = should_auto_pool(
-            allow_lending,
-            self.bookmark_id().is_some(),
-            files_mode,
-            forward,
-            has_agent_fwd,
-        );
+        let can_pool = mode.pools(self.bookmark_id().is_some());
         let initial_share_key = if allow_lending {
             SshShareKey::from_options(&opts, &auth_material)
         } else {
@@ -3090,8 +3087,7 @@ impl SshView {
         ));
         let spawned = runtime::spawn(async move {
             let acquire_lease = async {
-                if allow_lending
-                    && (files_mode || (!forward && !has_agent_fwd))
+                if reuse_ok
                     && let Some(lease) = reuse_lease
                     && !lease.is_closed()
                 {
@@ -3901,10 +3897,7 @@ impl SshView {
         if lock_gen != self.lock_gen
             || current_epoch != pool_epoch
             || !self.sharing_enabled
-            || self.independent
-            || self.temporary_profile
-            || self.start.private
-            || self.start.degraded_secrets
+            || !self.conn_mode.lends_to_files()
         {
             if let Some(obs) = observer {
                 obs.forbid_lending();
@@ -5528,17 +5521,6 @@ fn agent_fwd_plan_for(files_mode: bool, wanted: crate::agent_fwd::Plan) -> crate
     }
 }
 
-/// Whether an SSH connect attempt may join or coalesce into the cross-tab connection pool.
-fn should_auto_pool(
-    allow_lending: bool,
-    has_bookmark: bool,
-    files_mode: bool,
-    forward_x11: bool,
-    has_agent_fwd: bool,
-) -> bool {
-    allow_lending && has_bookmark && (files_mode || (!forward_x11 && !has_agent_fwd))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5672,17 +5654,6 @@ mod tests {
         s.retarget(&edited());
         assert!(s.force_new_connection);
         assert!(s.reuse_lease.is_none());
-    }
-
-    #[test]
-    fn quick_connect_does_not_auto_pool_across_independent_tabs() {
-        assert!(!should_auto_pool(true, false, false, false, false));
-        assert!(!should_auto_pool(true, false, true, false, false));
-        assert!(should_auto_pool(true, true, false, false, false));
-        assert!(should_auto_pool(true, true, true, true, true));
-        assert!(!should_auto_pool(true, true, false, true, false));
-        assert!(!should_auto_pool(true, true, false, false, true));
-        assert!(!should_auto_pool(false, true, false, false, false));
     }
 
     #[test]
@@ -6844,7 +6815,7 @@ mod view_lifecycle_tests {
         )
         .unwrap();
         view.update(cx, |v, cx| {
-            v.independent = false;
+            v.conn_mode = ConnMode::Pooled;
             v.sharing_enabled = true;
             v.apply_share_ready(
                 ShareReadyInfo {

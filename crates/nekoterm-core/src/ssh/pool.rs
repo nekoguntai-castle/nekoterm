@@ -8,11 +8,17 @@
 //! - [`SshShareKey`] only matches when every security-relevant transport parameter matches
 //!   identically (canonical target host/port/user, ordered jump chain, proxy settings, ordered
 //!   auth methods & key/agent/certificate paths, non-secret cryptographic auth material digest,
-//!   host-key verification policy & `known_hosts` path, X11 forwarding security flags, forwards,
+//!   host-key verification policy & `known_hosts` path, X11 forwarding security flags, agent
+//!   forwarding, forwards,
 //!   keepalive/timeout, and legacy algorithm flags).
 //! - Private / session-trusted connections (`ConnectOptions::session_trust.is_some()`) and
 //!   unresolved user prompts (`Endpoint::ask_user`) NEVER pool: [`SshShareKey::from_options`]
 //!   returns `None`.
+//! - Forwarding is a grant of the whole connection, so a connection with X11 or agent forwarding
+//!   is never pooled ([`SshShareKey::grants_forwarding`]), and a pooled connection takes no
+//!   forwarding grant after connecting (`SshConnection::enable_agent_forward`,
+//!   `x11_set_trusted(true)` return `false`). Stopping forwarding in one tab therefore cannot
+//!   reach another.
 //! - Plaintext secrets never appear in [`SshShareKey`], [`AuthMaterial`], logs, errors, or
 //!   `Debug` output; credential material is hashed immediately with a per-process random salt.
 //! - Each channel, shell, SFTP client, and port forward holds a [`SharedSshLease`] reference.
@@ -281,6 +287,9 @@ pub struct SshShareKey {
     legacy_algorithms: bool,
     forwards: Vec<ForwardSpec>,
     x11: X11ShareKey,
+    /// Agent forwarding is a grant of the whole connection: a tab that did not ask for it must
+    /// never share a transport that carries it (and the other way round).
+    forward_agent: bool,
     auth_fingerprint: AuthFingerprint,
 }
 
@@ -334,6 +343,7 @@ impl SshShareKey {
             legacy_algorithms: opts.legacy_algorithms,
             forwards,
             x11,
+            forward_agent: opts.forward_agent,
             auth_fingerprint: auth.fingerprint(),
         })
     }
@@ -354,6 +364,14 @@ impl SshShareKey {
             && self.connect_timeout_secs == files_key.connect_timeout_secs
             && self.legacy_algorithms == files_key.legacy_algorithms
             && self.auth_fingerprint == files_key.auth_fingerprint
+    }
+
+    /// True if the connection this key describes carries X11 or agent forwarding. Forwarding is a
+    /// grant of the whole connection (the server opens X11 and agent channels on it, with no way
+    /// to tell which shell they belong to), so such a connection belongs to the one tab that
+    /// asked: the pool never hands it to another request and never registers it.
+    pub fn grants_forwarding(&self) -> bool {
+        self.x11.forward_x11 || self.forward_agent
     }
 
     /// Canonical target host for display/diagnostics (non-secret).
@@ -687,7 +705,10 @@ impl PoolCore {
         let mut evicted_old: Option<(Arc<PoolEntry>, Option<AbortHandle>, bool)> = None;
         let inserted = {
             let mut st = lock(&self.state);
-            if let Some(exp) = expected_epoch
+            if key.grants_forwarding() {
+                // Never pooled: see `SshShareKey::grants_forwarding`.
+                None
+            } else if let Some(exp) = expected_epoch
                 && st.epoch != exp
             {
                 None
@@ -716,6 +737,7 @@ impl PoolCore {
                     leases_tx,
                 });
                 st.entries.insert(key.clone(), entry.clone());
+                conn.mark_pooled();
                 let watcher = self.spawn_loss_watcher(id, key, &conn);
                 st.records.insert(
                     id,
@@ -992,7 +1014,7 @@ impl SshConnectionPool {
             let mut stale: Option<(Arc<PoolEntry>, Option<AbortHandle>)> = None;
             let step = {
                 let mut st = lock(&self.core.state);
-                if st.epoch != start_epoch {
+                if st.epoch != start_epoch || key.grants_forwarding() {
                     Step::Unpooled
                 } else if let Some(entry) = st.entries.get(&key).cloned() {
                     let lendable = st.is_active(entry.id) && !entry.conn.is_closed();
@@ -2150,6 +2172,19 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             Ok(())
         }
 
+        async fn x11_request(
+            &mut self,
+            channel: ChannelId,
+            _single_connection: bool,
+            _x11_auth_protocol: &str,
+            _x11_auth_cookie: &str,
+            _x11_screen_number: u32,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
         async fn exec_request(
             &mut self,
             channel: ChannelId,
@@ -3076,6 +3111,226 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
 
         drop(sh1);
         drop(sh2);
+    }
+
+    #[test]
+    fn forwarding_grants_are_part_of_the_share_key() {
+        let auth = AuthMaterial::new();
+        let plain = SshShareKey::from_options(&base_opts(), &auth).unwrap();
+
+        let mut agent = base_opts();
+        agent.forward_agent = true;
+        let agent_key = SshShareKey::from_options(&agent, &auth).unwrap();
+        assert_ne!(
+            agent_key, plain,
+            "agent forwarding must not share with a tab that did not ask"
+        );
+        assert_eq!(
+            agent_key,
+            SshShareKey::from_options(&agent, &auth).unwrap(),
+            "tabs that asked identically may share"
+        );
+
+        let mut x11 = base_opts();
+        x11.forward_x11 = true;
+        let mut x11_trusted = x11.clone();
+        x11_trusted.forward_x11_trusted = true;
+        let both = {
+            let mut o = x11.clone();
+            o.forward_agent = true;
+            o
+        };
+        let keys: Vec<_> = [&x11, &x11_trusted, &both, &agent]
+            .into_iter()
+            .map(|o| SshShareKey::from_options(o, &auth).unwrap())
+            .collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert_ne!(a, &plain);
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // SFTP opens a pure subsystem channel: it may borrow from an agent-forwarding tab.
+        assert!(agent_key.matches_for_sftp(&plain));
+        assert!(plain.matches_for_sftp(&agent_key));
+    }
+
+    async fn acquire_with(
+        pool: &SshConnectionPool,
+        srv: &MiniSshServer,
+        opts: &ConnectOptions,
+    ) -> AcquiredSsh {
+        let auth = AuthMaterial::new().with_hop_password(0, b"good");
+        let key = SshShareKey::from_options(opts, &auth).unwrap();
+        let prompter = Arc::new(AcceptHostAndPassword {
+            expected_fp: srv.host_fp.clone(),
+            password: "good",
+            prompts: Arc::new(AtomicU32::new(0)),
+        });
+        let opts = opts.clone();
+        pool.acquire_or_connect(key, move || async move {
+            SshConnection::connect(&opts, prompter).await
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pool_request_with_a_different_forwarding_grant_does_not_reuse_the_entry() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let mut agent = plain.clone();
+        agent.forward_agent = true;
+
+        // A plain tab opens first and is pooled; a tab that forwards the agent must not join it.
+        let first = acquire_with(&pool, &srv, &plain).await;
+        let fwd = acquire_with(&pool, &srv, &agent).await;
+        assert_eq!(fwd.status, AcquireStatus::Connected);
+        assert!(!Arc::ptr_eq(first.lease.conn(), fwd.lease.conn()));
+        // ... and a plain tab must not join the forwarding tab's connection either.
+        let second = acquire_with(&pool, &srv, &plain).await;
+        assert_eq!(second.status, AcquireStatus::Reused);
+        assert!(Arc::ptr_eq(first.lease.conn(), second.lease.conn()));
+        assert_eq!(srv.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn forwarding_connections_are_never_shared_between_pool_requests() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut agent = server_opts(&srv, dir.path());
+        agent.forward_agent = true;
+        let mut x11 = server_opts(&srv, dir.path());
+        x11.forward_x11 = true;
+        x11.forward_x11_trusted = true;
+        x11.x11_display = Some("127.0.0.1:0".into());
+
+        for opts in [agent, x11] {
+            let a = acquire_with(&pool, &srv, &opts).await;
+            let b = acquire_with(&pool, &srv, &opts).await;
+            assert_eq!(a.status, AcquireStatus::Connected);
+            assert_eq!(
+                b.status,
+                AcquireStatus::Connected,
+                "a grant is never reused"
+            );
+            assert!(!Arc::ptr_eq(a.lease.conn(), b.lease.conn()));
+            assert!(!a.lease.is_pooled() && !b.lease.is_pooled());
+        }
+        assert_eq!(
+            pool.len(),
+            0,
+            "nothing carrying a grant is left in the pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_x11_on_one_tab_leaves_the_other_tabs_forwarding_active() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut x11 = server_opts(&srv, dir.path());
+        x11.forward_x11 = true;
+        x11.forward_x11_trusted = true;
+        x11.x11_display = Some("127.0.0.1:0".into());
+
+        let a = acquire_with(&pool, &srv, &x11).await;
+        let b = acquire_with(&pool, &srv, &x11).await;
+        a.lease.conn().x11_halt();
+        assert_eq!(
+            a.lease.conn().x11_status().unwrap().state,
+            crate::ssh::X11State::Halted
+        );
+        assert_ne!(
+            b.lease.conn().x11_status().unwrap().state,
+            crate::ssh::X11State::Halted,
+            "Stop X11 in one tab must not stop it in another"
+        );
+        // Same for the agent: stopping one tab's forwarding leaves the other's enabled.
+        let mut agent = server_opts(&srv, dir.path());
+        agent.forward_agent = true;
+        let c = acquire_with(&pool, &srv, &agent).await;
+        let d = acquire_with(&pool, &srv, &agent).await;
+        assert!(c.lease.conn().agent_forward_status().enabled);
+        c.lease.conn().stop_agent_forward();
+        assert!(!c.lease.conn().agent_forward_status().enabled);
+        assert!(d.lease.conn().agent_forward_status().enabled);
+    }
+
+    #[tokio::test]
+    async fn a_pooled_connection_refuses_forwarding_grants_made_after_connecting() {
+        let srv = spawn_mini_server(false, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let plain = server_opts(&srv, dir.path());
+        let a = acquire_with(&pool, &srv, &plain).await;
+        let b = acquire_with(&pool, &srv, &plain).await;
+        assert!(a.lease.is_pooled() && b.lease.is_shared());
+        assert!(
+            !a.lease.conn().enable_agent_forward(),
+            "enabling the agent on a connection other tabs share would hand it to them"
+        );
+        assert!(!b.lease.conn().agent_forward_status().enabled);
+
+        // An unpooled connection can still be granted (the tab that asked owns it alone).
+        let own = SharedSshLease::unpooled(Arc::new(
+            SshConnection::connect(
+                &plain,
+                Arc::new(AcceptHostAndPassword {
+                    expected_fp: srv.host_fp.clone(),
+                    password: "good",
+                    prompts: Arc::new(AtomicU32::new(0)),
+                }),
+            )
+            .await
+            .unwrap(),
+        ));
+        assert!(own.conn().enable_agent_forward());
+    }
+
+    #[tokio::test]
+    async fn shell_that_ends_with_x11_armed_releases_its_lease_at_once() {
+        let srv = spawn_mini_server(true, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SshConnectionPool::new();
+        let mut opts = server_opts(&srv, dir.path());
+        opts.forward_x11 = true;
+        opts.forward_x11_trusted = true;
+        opts.x11_display = Some("127.0.0.1:0".into());
+
+        let acq = acquire_with(&pool, &srv, &opts).await;
+        let conn = acq.lease.conn().clone();
+        let obs = acq.lease.observer();
+        let (sh, mut rx) = acq
+            .lease
+            .into_open_shell(&ShellOptions::default())
+            .await
+            .unwrap();
+        let end = read_until(&mut rx, "never").await.unwrap_err();
+        assert_eq!(end, Some(ShellEnd::Exited(7)));
+        // The server accepted forwarding for this shell, so X11 really was armed.
+        assert_eq!(
+            conn.x11_status().unwrap().state,
+            crate::ssh::X11State::Ended
+        );
+        // The ended shell (still held by the "tab") must not keep the transport alive.
+        let mut left = obs.lease_count();
+        for _ in 0..100 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            left = obs.lease_count();
+        }
+        assert_eq!(
+            left, 0,
+            "an ended shell keeps its lease until the tab closes"
+        );
+        drop(sh);
     }
 
     fn phase_of(pool: &SshConnectionPool, lease: &SharedSshLease) -> Option<EntryPhase> {
