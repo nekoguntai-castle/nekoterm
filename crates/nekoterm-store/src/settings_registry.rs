@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use crate::settings::{AppSettings, DEFAULT_AUTO_LOCK_MINUTES};
+use crate::settings::{AppSettings, DEFAULT_AUTO_LOCK_MINUTES, MAX_AUTO_LOCK_MINUTES};
 use crate::stream_model::DEFAULT_LOG_PATTERN;
 use crate::theme::DEFAULT_DARK_ID;
 
@@ -380,6 +380,16 @@ pub fn changed_between(before: &AppSettings, now: &AppSettings) -> Vec<&'static 
     all()
         .iter()
         .filter(|i| i.is_resettable() && !same_json(&i.stored_in(&a), &i.stored_in(&b)))
+        .collect()
+}
+
+/// Every setting whose stored value differs between `before` and `now`, with or without a
+/// control (for a window that keeps its own copy and must follow a change made elsewhere).
+pub fn differing(before: &AppSettings, now: &AppSettings) -> Vec<&'static SettingInfo> {
+    let (a, b) = (settings_map(before), settings_map(now));
+    all()
+        .iter()
+        .filter(|i| !same_json(&i.stored_in(&a), &i.stored_in(&b)))
         .collect()
 }
 
@@ -1740,7 +1750,7 @@ static REGISTRY: &[SettingInfo] = &[
         "Auto-lock the vault after",
         "Minutes idle before the vault locks; 0 means never",
     )
-    .ui_range(0.0, 1440.0)
+    .ui_range(0.0, MAX_AUTO_LOCK_MINUTES as f64)
     .secret()
     .keywords(&["lock", "idle", "timeout", "password", "vault"]),
     // No control: decisions and window state

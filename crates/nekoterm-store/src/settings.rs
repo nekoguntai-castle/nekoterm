@@ -47,6 +47,17 @@ pub enum UpdateChannel {
 /// Idle minutes before the vault locks unless the user chose otherwise (a vault holds passwords).
 pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
 
+/// The longest idle time the application honours (a day). Storage accepts more (an imported file
+/// may hold a larger number); [`clamp_auto_lock_minutes`] is the one place that turns what is
+/// stored into what is in force. The window's field, the registry's UI range and the lock timer
+/// all read these two.
+pub const MAX_AUTO_LOCK_MINUTES: u32 = 1440;
+
+/// Idle minutes in force for a stored value: at most [`MAX_AUTO_LOCK_MINUTES`] (0 stays "never").
+pub fn clamp_auto_lock_minutes(stored: u32) -> u32 {
+    stored.min(MAX_AUTO_LOCK_MINUTES)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -447,6 +458,23 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn auto_lock_has_one_clamp() {
+        assert_eq!(clamp_auto_lock_minutes(0), 0, "0 stays never");
+        assert_eq!(clamp_auto_lock_minutes(15), 15);
+        assert_eq!(
+            clamp_auto_lock_minutes(MAX_AUTO_LOCK_MINUTES),
+            MAX_AUTO_LOCK_MINUTES
+        );
+        assert_eq!(clamp_auto_lock_minutes(100_000), MAX_AUTO_LOCK_MINUTES);
+        assert_eq!(clamp_auto_lock_minutes(u32::MAX), MAX_AUTO_LOCK_MINUTES);
+        // The registry's range for the window's field is the same number.
+        let r = crate::settings_registry::find("auto_lock_minutes")
+            .and_then(|i| i.ui_range)
+            .expect("range");
+        assert_eq!(r, (0.0, f64::from(MAX_AUTO_LOCK_MINUTES)));
+    }
 
     #[test]
     fn defaults_when_empty() {
