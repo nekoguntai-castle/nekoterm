@@ -1393,7 +1393,11 @@ impl Root {
             }
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::SeparateConnection => self.separate_connection_question(id, window, cx),
-            SshEvent::TitleChanged | SshEvent::WantsFocus => cx.notify(),
+            SshEvent::TitleChanged => {
+                self.sync_share_roster(cx);
+                cx.notify();
+            }
+            SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
                 if let Some(v) = self.dock_view(id)
                     && let Some(f) = v.read(cx).files_view()

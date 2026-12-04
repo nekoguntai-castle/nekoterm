@@ -458,6 +458,16 @@ impl ForwardingPopover {
     }
 }
 
+/// The open forwarding popover once the Shared chip is (or is not) drawn: a hidden chip cannot have
+/// its popover open, or it would reopen by itself when the chip came back.
+fn popover_after(chip_visible: bool, p: ForwardingPopover) -> ForwardingPopover {
+    if !chip_visible && p == ForwardingPopover::Shared {
+        ForwardingPopover::None
+    } else {
+        p
+    }
+}
+
 /// What a question box says (`SshView::prompt_text`).
 struct PromptText {
     title: String,
@@ -722,7 +732,7 @@ pub(crate) trait LiveSshConn: Send + Sync {
     fn forwards(&self) -> Vec<nekoterm_core::ssh::ForwardInfo>;
     fn stop_forwards(&self);
     /// Identity of the transport: equal for every view on one connection. 0 is "unknown".
-    fn conn_id(&self) -> usize {
+    fn conn_id(&self) -> u64 {
         0
     }
     fn backend(
@@ -745,8 +755,8 @@ impl LiveSshConn for SshConnection {
         SshConnection::stop_forwards(self);
     }
 
-    fn conn_id(&self) -> usize {
-        std::ptr::from_ref(self) as usize
+    fn conn_id(&self) -> u64 {
+        self.id()
     }
 
     fn backend(
@@ -784,8 +794,8 @@ impl LiveSshConn for WeakSshConn {
         }
     }
 
-    fn conn_id(&self) -> usize {
-        self.0.as_ptr() as usize
+    fn conn_id(&self) -> u64 {
+        self.0.upgrade().map_or(0, |c| c.id())
     }
 
     fn backend(
@@ -964,6 +974,8 @@ pub struct SshView {
     share_attempt: u64,
     /// Weak observer of the live connection's sharing state (`Shared · N` badge + SFTP borrow).
     share_observer: Option<SharedSshObserver>,
+    /// This view's own entity id (set when a connect starts), for the share roster.
+    me: u64,
     active_share_key: Option<SshShareKey>,
     shared_channels: usize,
     _share_watch: Option<Task<()>>,
@@ -1262,12 +1274,17 @@ impl SshView {
     }
 
     /// The connection this pane runs on, when it is running on a live one.
-    pub fn share_conn_id(&self) -> Option<usize> {
+    pub fn share_conn_id(&self) -> Option<u64> {
         if !matches!(self.state, State::Running) {
             return None;
         }
         let live = self.ssh_conn.as_ref().filter(|c| !c.conn.is_closed())?;
         Some(live.conn.conn_id()).filter(|id| *id != 0)
+    }
+
+    /// This view's id as the roster lists it.
+    pub fn me_for_roster(&self) -> u64 {
+        self.me
     }
 
     /// The tabs that use this pane's connection (this one included), as the window roots last
@@ -1284,7 +1301,17 @@ impl SshView {
     fn shared_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tabs = self.sharing_tabs(cx.entity_id(), cx);
         let running = matches!(self.state, State::Running);
-        if !crate::share_chip::chip_visible(running, self.offer.is_some(), tabs.len()) {
+        let visible = crate::share_chip::chip_visible(running, self.offer.is_some(), tabs.len());
+        if popover_after(visible, self.forwarding_popover) != self.forwarding_popover {
+            // Drawing only notices; the fix is made once the frame is done.
+            let this = cx.entity();
+            cx.defer(move |cx| {
+                this.update(cx, |v, _| {
+                    v.forwarding_popover = popover_after(false, v.forwarding_popover);
+                })
+            });
+        }
+        if !visible {
             return None;
         }
         let tunnels: Vec<String> = self
@@ -1582,6 +1609,7 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
+            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1671,6 +1699,7 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
+            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1752,6 +1781,7 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
+            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -1881,6 +1911,7 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
+            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -2008,6 +2039,7 @@ impl SshView {
             lock_gen: 0,
             share_attempt: 0,
             share_observer: None,
+            me: 0,
             active_share_key: None,
             shared_channels: 0,
             _share_watch: None,
@@ -3070,6 +3102,8 @@ impl SshView {
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.stop_and_clear_forwards();
+        // The roster drops this pane until it is connected again.
+        cx.emit(SshEvent::TitleChanged);
         self.x11_waiting = false;
         self.x11.display = crate::x11::display_name();
         // No host key yet and nothing remembered: restricted goes ahead, trusted will ask.
@@ -3133,6 +3167,7 @@ impl SshView {
         let detect_inband = self.settings.inband_transfers;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         self.msg_tx = Some(tx.clone());
+        self.me = cx.entity_id().as_u64();
         let sharing_enabled = crate::app::settings(cx).ssh_connection_sharing;
         let pool = self.pool.clone();
         let reuse_lease = self.start.reuse_lease.take();
@@ -3176,6 +3211,9 @@ impl SshView {
         } else {
             mode.lends_to_split()
         };
+        // A split or Files pane opened from this tab takes the tab's own connection: not news.
+        let borrowed_from_own_tab =
+            reuse_ok && reuse_lease.as_ref().is_some_and(|l| !l.is_closed());
         // Automatic cross-tab connection pooling applies to saved bookmarks so opening an
         // unbookmarked Quick Connect tab never silently reuses another tab's session or stalls
         // behind an unanswered background host-key prompt. Splits and Files opened from a live
@@ -3290,7 +3328,7 @@ impl SshView {
                         key: share_key,
                         observer,
                         count_rx,
-                        reused,
+                        reused: crate::share_chip::told_reused(reused, borrowed_from_own_tab),
                         lock_gen: attempt_lock_gen,
                         attempt,
                         pool_epoch,
@@ -3459,7 +3497,7 @@ impl SshView {
                     key: share_key,
                     observer,
                     count_rx,
-                    reused,
+                    reused: crate::share_chip::told_reused(reused, borrowed_from_own_tab),
                     lock_gen: attempt_lock_gen,
                     attempt,
                     pool_epoch,
@@ -4064,11 +4102,16 @@ impl SshView {
         cx.notify();
     }
 
+    /// Forget the connection, and stop its tunnels when this pane was their last user. The cached
+    /// channel count is zeroed by a vault lock while the pane stays on the connection, so it never
+    /// decides alone: the roster says whether any other pane (tab, split, Files, docked Files) is
+    /// on the same connection.
     fn stop_and_clear_forwards(&mut self) {
-        if self.shared_channels <= 1
-            && let Some(live) = self.ssh_conn.as_ref()
-        {
-            live.conn.stop_forwards();
+        if let Some(live) = self.ssh_conn.as_ref() {
+            let others = crate::share_chip::others_use(live.conn.conn_id(), self.me);
+            if crate::share_chip::may_stop_forwards(self.shared_channels, others) {
+                live.conn.stop_forwards();
+            }
         }
         self.ssh_conn = None;
     }
@@ -4082,11 +4125,9 @@ impl SshView {
         self.conn = None;
         self._metrics = None;
         self.stop_agent_fwd_on_end();
-        let had_shared = self.shared_channels > 0;
         self.clear_share_state();
-        if had_shared {
-            cx.emit(SshEvent::TitleChanged);
-        }
+        // Always: the roster drops this pane, and the other tabs' chips follow.
+        cx.emit(SshEvent::TitleChanged);
         if end.is_clean() {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
@@ -6257,6 +6298,19 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_shared_chip_cannot_keep_its_popover_open() {
+        use ForwardingPopover as P;
+        assert_eq!(popover_after(false, P::Shared), P::None);
+        assert_eq!(popover_after(true, P::Shared), P::Shared);
+        assert_eq!(
+            popover_after(false, P::X11),
+            P::X11,
+            "other popovers are theirs"
+        );
+        assert_eq!(popover_after(false, P::None), P::None);
+    }
+
+    #[test]
     fn forwarding_popover_toggle_closes_other_popover() {
         let mut p = ForwardingPopover::None;
         p.toggle(ForwardingPopover::X11);
@@ -7062,7 +7116,6 @@ mod view_lifecycle_tests {
             crate::share_chip::publish(
                 cx.windows().first().map_or(1, |w| w.window_id().as_u64()),
                 vec![roster("web", 1, me), roster("logs", 2, me + 1000)],
-                cx,
             );
             let pal = palette::current(cx);
             v.forwarding_chips(&pal, cx).is_some()
@@ -7161,7 +7214,7 @@ impl TestLiveConn {
 
 #[cfg(all(test, not(windows)))]
 impl LiveSshConn for TestLiveConn {
-    fn conn_id(&self) -> usize {
+    fn conn_id(&self) -> u64 {
         0x7e57
     }
 

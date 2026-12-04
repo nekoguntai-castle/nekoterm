@@ -4911,6 +4911,7 @@ impl Root {
     /// The tab's label does not change (`PaneState::stable_label`); only a working directory a
     /// local shell reports can move a local pane's label.
     fn pane_title_changed(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_share_roster(cx);
         self.broadcast_reconcile(true, cx);
         let Some(ps) = self.ws.pane(pane) else {
             return;
@@ -4935,10 +4936,10 @@ impl Root {
         self.connect_pane_with_mode(pane, false, auto, window, cx)
     }
 
-    /// Tell the SSH panes which tabs share a connection (read by their Shared chips as they draw,
-    /// in this same frame): one entry per SSH pane that runs on a live connection.
-    fn publish_share_roster(&self, window: &Window, cx: &mut Context<Self>) {
-        let wid = window.window_handle().window_id().as_u64();
+    /// One entry per SSH pane of this window that runs on a live connection: tabs' panes (labelled
+    /// with the tab) and docked Files panes (a tab number of their own).
+    fn collect_sharers(&self, cx: &gpui::App) -> Vec<crate::share_chip::Sharer> {
+        let wid = self.window_id.as_u64();
         let mut out = Vec::new();
         for t in &self.ws.tabs {
             for id in t.all_panes() {
@@ -4956,7 +4957,41 @@ impl Root {
                 }
             }
         }
-        crate::share_chip::publish(wid, out, cx);
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view
+                && let Some(conn) = v.read(cx).share_conn_id()
+            {
+                out.push(crate::share_chip::Sharer {
+                    conn,
+                    window: wid,
+                    tab: (1 << 63) | v.entity_id().as_u64(),
+                    view: v.entity_id().as_u64(),
+                    label: "Files panel".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Publish this window's SSH panes for the Shared chips, and redraw the other windows when that
+    /// changed what anyone can see. Called from the events that change it (a pane's connection, a
+    /// tab or dock coming or going, a window closing); `notice_stale_share_roster` is the net.
+    fn sync_share_roster(&self, cx: &mut Context<Self>) {
+        let list = self.collect_sharers(cx);
+        if crate::share_chip::publish(self.window_id.as_u64(), list) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// Draw code only notices that the published list is behind (a change no event reported) and
+    /// has it fixed once the frame is done.
+    fn notice_stale_share_roster(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::share_chip::published(self.window_id.as_u64()) != self.collect_sharers(cx) {
+            let this = cx.entity();
+            window.defer(cx, move |_, cx| {
+                this.update(cx, |r, cx| r.sync_share_roster(cx))
+            });
+        }
     }
 
     /// "Use a separate connection" on the Shared chip of a pane: ask, then reconnect the pane on its
@@ -4970,12 +5005,19 @@ impl Root {
         let Some(title) = self.pane_any(id).map(|p| p.title.clone()) else {
             return;
         };
+        let siblings = match self.pane_any(id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => {
+                let v = v.read(cx);
+                v.share_conn_id().map_or(0, |c| {
+                    crate::share_chip::siblings_for_view(c, v.me_for_roster())
+                })
+            }
+            _ => 0,
+        };
         let this = cx.entity();
         let spec = app::ConfirmSpec {
             title: "Use a separate connection?".into(),
-            message: format!(
-                "\"{title}\" will end its session and reconnect on its own SSH connection. The other tabs keep the shared connection and the tunnels on it."
-            ),
+            message: crate::share_chip::separate_question(&title, siblings),
             confirm_label: "Reconnect".into(),
             danger: true,
             starts_on_confirm: true,
@@ -5771,6 +5813,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        // Its panes leave the roster; the other windows' chips follow.
+        crate::share_chip::forget_window(self.window_id.as_u64());
+        cx.refresh_windows();
         let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
@@ -5896,6 +5941,7 @@ impl Root {
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
+        self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
         let moved_ssh: Vec<gpui::EntityId> = detached
             .panes
@@ -5994,6 +6040,7 @@ impl Root {
         self.select(idx, window, cx);
         self.sync_broadcast_views(cx);
         self.pump_x11_asks(window, cx);
+        self.sync_share_roster(cx);
         self.pump_agent_fwd_asks(window, cx);
         cx.notify();
         inserted_tab_id
@@ -6350,6 +6397,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_share_roster(cx);
         if self.ws.is_empty() {
             if crate::window_hub::is_last_window(self.window_id, cx) {
                 cx.defer(move |cx| {
@@ -13706,7 +13754,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
-        self.publish_share_roster(window, cx);
+        self.notice_stale_share_roster(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
         self.check_files_menu(window, cx);
