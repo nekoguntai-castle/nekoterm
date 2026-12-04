@@ -2757,6 +2757,11 @@ impl SshView {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
 
+    /// The road of the session the browser is attached to (see `route_identity`).
+    pub(crate) fn files_route(&self) -> Option<crate::route_identity::RouteIdentity> {
+        self.files_route.clone()
+    }
+
     /// True if any terminal-drop uploads are still queued on this view waiting for SFTP attach.
     pub fn has_pending_drop_uploads(&self) -> bool {
         !self.pending_drop_uploads.is_empty()
@@ -4064,6 +4069,7 @@ impl SshView {
         let route = crate::route_identity::RouteIdentity::of_options(
             &self.start.opts,
             conn.host_key_fingerprint(),
+            conn.host_key_was_known(),
         );
         if let Some((_, f)) = &self.files {
             let change = match &self.files_route {
@@ -4082,7 +4088,7 @@ impl SshView {
                 self.pending_drop_uploads.clear();
                 if had_work {
                     cx.emit(SshEvent::Notice(
-                        crate::route_identity::route_changed_notice(change),
+                        crate::route_identity::route_changed_notice(change, !self.start.private),
                     ));
                 }
             }

@@ -815,6 +815,9 @@ impl ActiveMenu {
 struct PendingLedgerResume {
     entry: nekoterm_store::TransferLedgerEntry,
     expected_dest: nekoterm_store::Destination,
+    /// The road the pane's browser last used (jump chain, proxy, host key): a resume the user
+    /// asked for on that road is not run on another. `None` when no pane was there to ask.
+    expected_route: Option<crate::route_identity::RouteIdentity>,
 }
 
 /// Queue of persisted SFTP transfer ledger entries waiting for a host's `FilesView` to connect
@@ -865,6 +868,16 @@ impl PendingLedgerResumes {
         entry: nekoterm_store::TransferLedgerEntry,
         expected_dest: nekoterm_store::Destination,
     ) -> bool {
+        self.queue_routed(host_key, entry, expected_dest, None)
+    }
+
+    fn queue_routed(
+        &mut self,
+        host_key: String,
+        entry: nekoterm_store::TransferLedgerEntry,
+        expected_dest: nekoterm_store::Destination,
+        expected_route: Option<crate::route_identity::RouteIdentity>,
+    ) -> bool {
         self.in_flight.remove(&entry.id);
         if self
             .by_host
@@ -879,6 +892,7 @@ impl PendingLedgerResumes {
             .push(PendingLedgerResume {
                 entry,
                 expected_dest,
+                expected_route,
             });
         true
     }
@@ -898,38 +912,54 @@ impl PendingLedgerResumes {
     }
 
     /// Drain pending resumes for `host_key`, splitting them into entries whose expected destination
-    /// matches `actual_dest` and retargeted entries that must be dropped with a warning.
+    /// (and, when one was recorded, road) matches what the pane connected to; retargeted entries
+    /// and entries whose road changed (another jump chain, proxy or host key) must be dropped
+    /// with a warning.
     fn drain_verified(
         &mut self,
         host_key: &str,
         actual_dest: Option<&nekoterm_store::Destination>,
-    ) -> (
-        Vec<nekoterm_store::TransferLedgerEntry>,
-        Vec<nekoterm_store::TransferLedgerEntry>,
-    ) {
+        actual_route: Option<&crate::route_identity::RouteIdentity>,
+    ) -> Drained {
+        let mut out = Drained::default();
         let Some(entries) = self.by_host.remove(host_key) else {
-            return (Vec::new(), Vec::new());
+            return out;
         };
-        let mut matched = Vec::new();
-        let mut retargeted = Vec::new();
         for p in entries {
-            if actual_dest.is_some_and(|d| d == &p.expected_dest) {
-                matched.push(p.entry);
+            if !actual_dest.is_some_and(|d| d == &p.expected_dest) {
+                out.retargeted.push(p.entry);
+            } else if let Some(was) = &p.expected_route
+                && actual_route
+                    .is_none_or(|now| crate::route_identity::route_change(was, now).any())
+            {
+                out.rerouted.push(p.entry);
             } else {
-                retargeted.push(p.entry);
+                out.matched.push(p.entry);
             }
         }
-        (matched, retargeted)
+        out
     }
+}
+
+/// What `PendingLedgerResumes::drain_verified` sorted out.
+#[derive(Default)]
+struct Drained {
+    matched: Vec<nekoterm_store::TransferLedgerEntry>,
+    retargeted: Vec<nekoterm_store::TransferLedgerEntry>,
+    rerouted: Vec<nekoterm_store::TransferLedgerEntry>,
 }
 
 enum FoundFiles {
     Connected(Entity<crate::files::FilesView>),
-    Connecting(nekoterm_store::Destination),
+    Connecting(
+        nekoterm_store::Destination,
+        Option<crate::route_identity::RouteIdentity>,
+    ),
     Offline {
         pane_id: PaneId,
         is_dock: bool,
         dest: nekoterm_store::Destination,
+        route: Option<crate::route_identity::RouteIdentity>,
     },
 }
 
@@ -1123,6 +1153,10 @@ pub struct Root {
     modal_focus: crate::ui::focus::SavedFocus<crate::ui::focus::SavedPlace<FocusHandle>>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
+    /// Toolbar writes, one at a time in the order asked (`Root::commit_toolbar`).
+    toolbar_commits: crate::edit_merge::Serial<toolbar::ToolbarCommit>,
+    /// The customize editor whose Done is being saved.
+    toolbar_saving: Option<gpui::EntityId>,
     known_bookmarks: std::collections::HashSet<String>,
     known_quick_commands: std::collections::HashSet<String>,
     /// The one root-owned context menu open at a time (terminal, tab strip, shell picker, files, or toolbar).
@@ -1707,6 +1741,8 @@ impl Root {
             modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
+            toolbar_commits: Default::default(),
+            toolbar_saving: None,
             known_bookmarks: std::collections::HashSet::new(),
             known_quick_commands: std::collections::HashSet::new(),
             active_menu: None,
@@ -2606,7 +2642,8 @@ impl Root {
                         this.quick_established(id, cx);
                         if let Some(f) = v.read(cx).files_view() {
                             let dest = v.read(cx).files_destination();
-                            this.drain_pending_ledger_resumes(&f, dest, cx);
+                            let route = v.read(cx).files_route();
+                            this.drain_pending_ledger_resumes(&f, dest, route, cx);
                         }
                         if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
                             && let Some((t, tgt, kind)) = ht.clone()
@@ -9121,16 +9158,18 @@ impl Root {
                         .read(cx)
                         .files_destination()
                         .unwrap_or_else(|| v.read(cx).current_destination());
+                    let route = v.read(cx).files_route();
                     match fr.link_state() {
                         crate::files::Link::Up => return Some(FoundFiles::Connected(f)),
                         crate::files::Link::Connecting if connecting.is_none() => {
-                            connecting = Some(FoundFiles::Connecting(dest));
+                            connecting = Some(FoundFiles::Connecting(dest, route));
                         }
                         crate::files::Link::Down(_) if offline.is_none() => {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: id,
                                 is_dock: false,
                                 dest,
+                                route,
                             });
                         }
                         _ => {}
@@ -9148,16 +9187,18 @@ impl Root {
                         .read(cx)
                         .files_destination()
                         .unwrap_or_else(|| v.read(cx).current_destination());
+                    let route = v.read(cx).files_route();
                     match fr.link_state() {
                         crate::files::Link::Up => return Some(FoundFiles::Connected(f)),
                         crate::files::Link::Connecting if connecting.is_none() => {
-                            connecting = Some(FoundFiles::Connecting(dest));
+                            connecting = Some(FoundFiles::Connecting(dest, route));
                         }
                         crate::files::Link::Down(_) if offline.is_none() => {
                             offline = Some(FoundFiles::Offline {
                                 pane_id: d.id,
                                 is_dock: true,
                                 dest,
+                                route,
                             });
                         }
                         _ => {}
@@ -9205,9 +9246,12 @@ impl Root {
                     }
                     self.notify_transfers_changed(cx);
                 }
-                FoundFiles::Connecting(dest) => {
+                FoundFiles::Connecting(dest, route) => {
                     let host_key = entry.host_key.clone();
-                    if self.pending_ledger_resumes.queue(host_key, entry, dest) {
+                    if self
+                        .pending_ledger_resumes
+                        .queue_routed(host_key, entry, dest, route)
+                    {
                         self.toast(
                             ToastLevel::Info,
                             format!("Waiting for connection to resume \"{safe_name}\"..."),
@@ -9219,9 +9263,13 @@ impl Root {
                     pane_id,
                     is_dock,
                     dest,
+                    route,
                 } => {
                     let host_key = entry.host_key.clone();
-                    if self.pending_ledger_resumes.queue(host_key, entry, dest) {
+                    if self
+                        .pending_ledger_resumes
+                        .queue_routed(host_key, entry, dest, route)
+                    {
                         if is_dock {
                             self.reconnect_dock(pane_id, false, window, cx);
                         } else {
@@ -9362,19 +9410,36 @@ impl Root {
         &mut self,
         files: &Entity<crate::files::FilesView>,
         actual_dest: Option<nekoterm_store::Destination>,
+        actual_route: Option<crate::route_identity::RouteIdentity>,
         cx: &mut Context<Self>,
     ) {
         let Some(host_key) = files.read(cx).host_key().map(str::to_string) else {
             return;
         };
-        let (matched, retargeted) = self
-            .pending_ledger_resumes
-            .drain_verified(&host_key, actual_dest.as_ref());
+        let Drained {
+            matched,
+            retargeted,
+            rerouted,
+        } = self.pending_ledger_resumes.drain_verified(
+            &host_key,
+            actual_dest.as_ref(),
+            actual_route.as_ref(),
+        );
         for entry in retargeted {
             let safe_name = crate::ui::display::display_text(&entry.name, 80);
             self.toast(
                 ToastLevel::Warning,
                 format!("Skipped resuming \"{safe_name}\": destination host changed."),
+                cx,
+            );
+        }
+        for entry in rerouted {
+            let safe_name = crate::ui::display::display_text(&entry.name, 80);
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "Skipped resuming \"{safe_name}\": the connection route changed (jump hosts, proxy or host key). Resume it again if that is what you want."
+                ),
                 cx,
             );
         }
@@ -14658,7 +14723,7 @@ mod tests {
 
     #[test]
     fn pending_ledger_resumes_deduplicate_clear_on_cancel_and_reject_retargeted_host() {
-        use super::PendingLedgerResumes;
+        use super::{Drained, PendingLedgerResumes};
         use nekoterm_store::{
             Destination, TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus,
         };
@@ -14707,17 +14772,83 @@ mod tests {
 
         // Re-queue and verify retargeted destination is refused (never drained to new host).
         assert!(pending.queue(hk.clone(), sample("sftp:2", &hk), dest_old.clone()));
-        let (matched, retargeted) = pending.drain_verified(&hk, Some(&dest_new));
+        let Drained {
+            matched,
+            retargeted,
+            ..
+        } = pending.drain_verified(&hk, Some(&dest_new), None);
         assert!(matched.is_empty());
         assert_eq!(retargeted.len(), 1);
         assert_eq!(retargeted[0].id, "sftp:2");
 
         // Matching destination drains cleanly.
         assert!(pending.queue(hk.clone(), sample("sftp:3", &hk), dest_old.clone()));
-        let (matched2, retargeted2) = pending.drain_verified(&hk, Some(&dest_old));
+        let Drained {
+            matched: matched2,
+            retargeted: retargeted2,
+            ..
+        } = pending.drain_verified(&hk, Some(&dest_old), None);
         assert_eq!(matched2.len(), 1);
         assert_eq!(matched2[0].id, "sftp:3");
         assert!(retargeted2.is_empty());
+
+        // A resume asked for on one road is not run on another: the same destination over a
+        // different bastion (or host key) is refused, the same road goes through, and a resume
+        // with no recorded road is checked on the destination alone.
+        {
+            use crate::route_identity::RouteIdentity;
+            use nekoterm_core::ssh::{ConnectOptions, Endpoint};
+            let target = Endpoint {
+                host: "10.0.0.5".into(),
+                port: 22,
+                user: "alice".into(),
+                ..Endpoint::default()
+            };
+            let via = |bastion: &str| {
+                let o = ConnectOptions {
+                    target: target.clone(),
+                    jumps: vec![Endpoint {
+                        host: bastion.into(),
+                        port: 22,
+                        user: "jump".into(),
+                        ..Endpoint::default()
+                    }],
+                    ..ConnectOptions::default()
+                };
+                RouteIdentity::of_options(&o, Some("SHA256:k"), true)
+            };
+            let hk_r = nekoterm_store::pinned_paths::host_key_for_bookmark("bm-route");
+            assert!(pending.queue_routed(
+                hk_r.clone(),
+                sample("sftp:r1", &hk_r),
+                dest_old.clone(),
+                Some(via("bastion-a.example"))
+            ));
+            let d = pending.drain_verified(&hk_r, Some(&dest_old), Some(&via("bastion-b.example")));
+            assert!(d.matched.is_empty() && d.retargeted.is_empty());
+            assert_eq!(d.rerouted.len(), 1);
+            assert!(pending.queue_routed(
+                hk_r.clone(),
+                sample("sftp:r2", &hk_r),
+                dest_old.clone(),
+                Some(via("bastion-a.example"))
+            ));
+            let d = pending.drain_verified(&hk_r, Some(&dest_old), Some(&via("bastion-a.example")));
+            assert_eq!(d.matched.len(), 1);
+            assert!(d.rerouted.is_empty());
+            assert!(pending.queue(hk_r.clone(), sample("sftp:r3", &hk_r), dest_old.clone()));
+            let d = pending.drain_verified(&hk_r, Some(&dest_old), Some(&via("anywhere.example")));
+            assert_eq!(d.matched.len(), 1);
+            // A recorded road with no road to compare it to is not run.
+            assert!(pending.queue_routed(
+                hk_r.clone(),
+                sample("sftp:r4", &hk_r),
+                dest_old.clone(),
+                Some(via("bastion-a.example"))
+            ));
+            let d = pending.drain_verified(&hk_r, Some(&dest_old), None);
+            assert_eq!(d.rerouted.len(), 1);
+        }
 
         // Bookmark edit clears all bookmark-keyed pending resumes while preserving host-keyed ones.
         let hk_host = nekoterm_store::pinned_paths::host_key_for_target("alice", "old.example", 22);

@@ -19,6 +19,17 @@ use nekoterm_store::toolbar::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// One toolbar write waiting for its turn (see `Root::commit_toolbar`).
+#[derive(Clone)]
+pub(super) struct ToolbarCommit {
+    opened: ToolbarConfig,
+    mine: ToolbarConfig,
+    trust_records: Vec<String>,
+    pick: Pick,
+    /// The customize editor this is the Done of.
+    editor: Option<gpui::EntityId>,
+}
+
 /// How a toolbar write ended (see `Root::commit_toolbar`).
 enum ToolbarSave {
     /// Written; the config now stored.
@@ -265,13 +276,15 @@ impl Root {
     ) {
         let opened = self.toolbar_config();
         self.apply_toolbar_locally(&cfg, &trust_records, window, cx);
-        self.commit_toolbar(opened, cfg, trust_records, Pick::Mine, false, window, cx);
+        self.commit_toolbar(opened, cfg, trust_records, Pick::Mine, None, window, cx);
     }
 
-    /// Lay `mine` (a change from `opened`) over the toolbar stored now, inside the settings write,
-    /// so the merge and the write see the same stored value. With `Pick::Ask`, a field changed
-    /// on both sides writes nothing and the user is asked; `close_editor` is the customize
-    /// editor's Done, which stays open until the save is settled.
+    /// Ask for `mine` (a change from `opened`) to be laid over the toolbar stored now, inside the
+    /// settings write. Commits run one at a time in the order they were asked (`Serial`), so a
+    /// quick second change can never be overtaken by the first one's write, and only the last
+    /// result is shown. With `Pick::Ask`, a field changed on both sides writes nothing and the
+    /// user is asked. `editor` is the customize editor this is the Done of: it stays open until
+    /// the save is settled, and only that editor is closed by the result.
     #[allow(clippy::too_many_arguments)]
     fn commit_toolbar(
         &mut self,
@@ -279,19 +292,52 @@ impl Root {
         mine: ToolbarConfig,
         trust_records: Vec<String>,
         pick: Pick,
-        close_editor: bool,
+        editor: Option<gpui::EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = editor {
+            // A second Done, or an answer for an editor that is gone, does nothing.
+            if self.toolbar_saving == Some(id) || !self.is_toolbar_editor(id) {
+                return;
+            }
+            self.toolbar_saving = Some(id);
+        }
+        let job = ToolbarCommit {
+            opened,
+            mine,
+            trust_records,
+            pick,
+            editor,
+        };
+        if let Some(job) = self.toolbar_commits.push(job) {
+            self.run_toolbar_commit(job, window, cx);
+        }
+    }
+
+    fn is_toolbar_editor(&self, id: gpui::EntityId) -> bool {
+        self.toolbar_editor
+            .as_ref()
+            .is_some_and(|(e, _)| e.entity_id() == id)
+    }
+
+    fn run_toolbar_commit(
+        &mut self,
+        job: ToolbarCommit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(svc) = app::services(cx) else {
-            if close_editor {
-                self.toolbar_editor = None;
-            }
-            self.apply_toolbar_locally(&mine, &trust_records, window, cx);
-            self.sync_focus(window, cx);
+            let saved = job.mine.clone();
+            self.toolbar_commit_done(job, Ok(ToolbarSave::Saved(saved)), window, cx);
             return;
         };
-        let (o, m, recs) = (opened.clone(), mine.clone(), trust_records.clone());
+        let (o, m, recs, pick) = (
+            job.opened.clone(),
+            job.mine.clone(),
+            job.trust_records.clone(),
+            job.pick,
+        );
         app::bg_in(
             window,
             cx,
@@ -314,38 +360,61 @@ impl Root {
                 });
                 r.map(|_| out)
             },
-            move |root, r, window, cx| match r {
-                Ok(ToolbarSave::Saved(cfg)) => {
-                    if close_editor {
-                        root.toolbar_editor = None;
-                    }
-                    if close_editor || cfg != root.toolbar_config() {
-                        root.apply_toolbar_locally(&cfg, &trust_records, window, cx);
-                    }
-                    root.sync_focus(window, cx);
-                }
-                Ok(ToolbarSave::Ask(fields)) => {
-                    root.ask_toolbar_conflict(fields, opened, mine, trust_records, window, cx);
-                }
-                Ok(ToolbarSave::Invalid(why)) => {
-                    root.toast(
-                        ToastLevel::Error,
-                        format!("The toolbar could not be saved: {why}."),
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    root.toast(
-                        ToastLevel::Error,
-                        format!(
-                            "Could not save toolbar settings: {}",
-                            app::describe_store_error(&e)
-                        ),
-                        cx,
-                    );
-                }
-            },
+            move |root, r, window, cx| root.toolbar_commit_done(job, r, window, cx),
         );
+    }
+
+    fn toolbar_commit_done(
+        &mut self,
+        job: ToolbarCommit,
+        r: Result<ToolbarSave, nekoterm_store::Error>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Nothing waits behind this one: its result is the latest word on the toolbar.
+        let latest = self.toolbar_commits.is_latest();
+        let editor_here = job.editor.is_some_and(|id| self.is_toolbar_editor(id));
+        if job.editor.is_some() && self.toolbar_saving == job.editor {
+            self.toolbar_saving = None;
+        }
+        match r {
+            Ok(ToolbarSave::Saved(cfg)) => {
+                if editor_here {
+                    self.toolbar_editor = None;
+                }
+                // An older result never overwrites what a later change already shows.
+                let show = if latest { cfg } else { self.toolbar_config() };
+                if editor_here || show != self.toolbar_config() {
+                    self.apply_toolbar_locally(&show, &job.trust_records, window, cx);
+                }
+            }
+            Ok(ToolbarSave::Ask(fields)) => {
+                if editor_here {
+                    self.ask_toolbar_conflict(fields, job, window, cx);
+                }
+            }
+            Ok(ToolbarSave::Invalid(why)) => {
+                self.toast(
+                    ToastLevel::Error,
+                    format!("The toolbar could not be saved: {why}."),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.toast(
+                    ToastLevel::Error,
+                    format!(
+                        "Could not save toolbar settings: {}",
+                        app::describe_store_error(&e)
+                    ),
+                    cx,
+                );
+            }
+        }
+        self.sync_focus(window, cx);
+        if let Some(next) = self.toolbar_commits.finish() {
+            self.run_toolbar_commit(next, window, cx);
+        }
     }
 
     /// The toolbar was changed elsewhere (another window, a sync) in something this editor also
@@ -353,9 +422,7 @@ impl Root {
     fn ask_toolbar_conflict(
         &mut self,
         fields: Vec<String>,
-        opened: ToolbarConfig,
-        mine: ToolbarConfig,
-        trust_records: Vec<String>,
+        job: ToolbarCommit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -366,7 +433,7 @@ impl Root {
             .join(", ");
         let this = cx.entity();
         let alt_this = this.clone();
-        let (o2, m2, r2) = (opened.clone(), mine.clone(), trust_records.clone());
+        let alt_job = job.clone();
         let spec = app::ConfirmSpec {
             title: "Toolbar changed elsewhere".into(),
             message: format!(
@@ -382,17 +449,33 @@ impl Root {
             alt: Some(app::ConfirmAlt {
                 label: "Use the stored ones".into(),
                 then: Rc::new(move |window, cx| {
-                    let (o, m, r) = (o2.clone(), m2.clone(), r2.clone());
+                    let j = alt_job.clone();
                     alt_this.update(cx, |root, cx| {
-                        root.commit_toolbar(o, m, r, Pick::Stored, true, window, cx)
+                        root.commit_toolbar(
+                            j.opened,
+                            j.mine,
+                            j.trust_records,
+                            Pick::Stored,
+                            j.editor,
+                            window,
+                            cx,
+                        )
                     });
                 }),
             }),
             details: Vec::new(),
             then: Rc::new(move |window, cx| {
-                let (o, m, r) = (opened.clone(), mine.clone(), trust_records.clone());
+                let j = job.clone();
                 this.update(cx, |root, cx| {
-                    root.commit_toolbar(o, m, r, Pick::Mine, true, window, cx)
+                    root.commit_toolbar(
+                        j.opened,
+                        j.mine,
+                        j.trust_records,
+                        Pick::Mine,
+                        j.editor,
+                        window,
+                        cx,
+                    )
                 });
             }),
         };
@@ -479,10 +562,21 @@ impl Root {
                     // The editor stays open until the save is settled: a toolbar changed
                     // elsewhere in the same parts is a question, and Cancel must still work.
                     let opened = ed.read(cx).original().clone();
-                    this.commit_toolbar(opened, config.clone(), recs, Pick::Ask, true, window, cx);
+                    this.commit_toolbar(
+                        opened,
+                        config.clone(),
+                        recs,
+                        Pick::Ask,
+                        Some(ed.entity_id()),
+                        window,
+                        cx,
+                    );
                 }
                 ToolbarEditorEvent::Cancel => {
                     this.toolbar_editor = None;
+                    // A Done that has not started writing is withdrawn; one already writing finishes.
+                    this.toolbar_commits.forget_waiting(|j| j.editor.is_some());
+                    this.toolbar_saving = None;
                     this.measured.set(None);
                     this.apply_sizes(window, cx);
                     this.sync_focus(window, cx);

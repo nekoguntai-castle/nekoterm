@@ -57,6 +57,9 @@ pub struct RouteIdentity {
     jumps: Vec<HopId>,
     proxy: ProxyId,
     host_key: Option<String>,
+    /// The host key was already in `known_hosts` for this host when this session connected (not
+    /// accepted just now). Only meaningful on the newer of two routes.
+    host_key_trusted: bool,
 }
 
 /// What differs between two routes (more than one can).
@@ -68,7 +71,11 @@ pub struct RouteChange {
 }
 
 impl RouteIdentity {
-    pub fn of_options(opts: &ConnectOptions, host_key: Option<&str>) -> RouteIdentity {
+    pub fn of_options(
+        opts: &ConnectOptions,
+        host_key: Option<&str>,
+        host_key_trusted: bool,
+    ) -> RouteIdentity {
         let proxy = |p: &Proxy| match p {
             Proxy::Socks5 {
                 host,
@@ -97,6 +104,7 @@ impl RouteIdentity {
             jumps: opts.jumps.iter().map(HopId::of).collect(),
             proxy: opts.proxy.as_ref().map_or(ProxyId::None, proxy),
             host_key: host_key.map(str::to_string),
+            host_key_trusted,
         }
     }
 }
@@ -130,20 +138,32 @@ impl RouteChange {
 
 /// How the new route differs from the one the browser was attached to. A different target is not
 /// a route change (the browser is dropped for that already); the host key counts as changed when
-/// the two differ at all, including one known and one not, because then the machine cannot be
-/// told to be the same.
+/// the two differ and the new one was not already trusted for the host (one known and one not
+/// is a difference, because then the machine cannot be told to be the same).
 pub fn route_change(old: &RouteIdentity, new: &RouteIdentity) -> RouteChange {
     RouteChange {
         jumps: old.jumps != new.jumps,
         proxy: old.proxy != new.proxy,
-        host_key: old.host_key != new.host_key,
+        // A server can present another of its keys on a later connection (another negotiated
+        // algorithm, a key added by UpdateHostKeys). That is the same server when the new key was
+        // already trusted for this host; a key that had to be accepted just now is not known to
+        // be the same machine.
+        host_key: old.host_key != new.host_key && !new.host_key_trusted,
     }
 }
 
-/// The notice shown when queued work was not carried over.
-pub fn route_changed_notice(change: RouteChange) -> String {
+/// The notice shown when unfinished work was not carried over. What happens to it is what it
+/// says: uploads that had not started are gone; transfers that had started are recorded as
+/// cancelled in the ledger (`recorded`: not for a private connection, which keeps no ledger) and
+/// can be resumed from Transfers on purpose.
+pub fn route_changed_notice(change: RouteChange, recorded: bool) -> String {
+    let tail = if recorded {
+        "Uploads that had not started were dropped; transfers that had started are listed as cancelled in Transfers, where you can resume them."
+    } else {
+        "Queued transfers were dropped (this private connection keeps no record of them)."
+    };
     format!(
-        "The connection route changed ({}), so queued transfers were not resumed.",
+        "The connection route changed ({}), so queued transfers were not resumed. {tail}",
         change.describe()
     )
 }
@@ -175,7 +195,7 @@ mod tests {
     }
 
     fn id(o: &ConnectOptions, key: Option<&str>) -> RouteIdentity {
-        RouteIdentity::of_options(o, key)
+        RouteIdentity::of_options(o, key, false)
     }
 
     #[test]
@@ -270,15 +290,41 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_names_what_changed() {
+    fn the_notice_names_what_changed_and_what_happened_to_the_work() {
         let c = RouteChange {
             jumps: true,
             proxy: false,
             host_key: true,
         };
-        assert_eq!(
-            route_changed_notice(c),
+        let n = route_changed_notice(c, true);
+        assert!(n.starts_with(
             "The connection route changed (the jump hosts and the server's host key), so queued transfers were not resumed."
-        );
+        ));
+        assert!(n.contains("not started were dropped") && n.contains("listed as cancelled"));
+        let p = route_changed_notice(c, false);
+        assert!(p.contains("private") && !p.contains("listed as cancelled"));
+    }
+
+    fn trusted(o: &ConnectOptions, key: &str) -> RouteIdentity {
+        RouteIdentity::of_options(o, Some(key), true)
+    }
+
+    #[test]
+    fn another_key_of_the_same_trusted_server_is_not_a_change() {
+        // The server presents its ed25519 key one time and its rsa key the next, both in known_hosts.
+        let o = opts();
+        let old = id(&o, Some("SHA256:ed25519"));
+        assert!(!route_change(&old, &trusted(&o, "SHA256:rsa")).any());
+    }
+
+    #[test]
+    fn a_different_key_that_had_to_be_accepted_is_a_change() {
+        let o = opts();
+        let old = trusted(&o, "SHA256:ed25519");
+        let c = route_change(&old, &id(&o, Some("SHA256:other")));
+        assert!(c.host_key);
+        // The trusted flag of the OLD route never excuses the new key.
+        let c = route_change(&trusted(&o, "SHA256:a"), &id(&o, Some("SHA256:b")));
+        assert!(c.host_key);
     }
 }

@@ -72,20 +72,23 @@ fn scalar<T: Clone + PartialEq>(
 // Bookmarks
 // ---------------------------------------------------------------------------------------------
 
-/// The `kind` tags of the present values agree (or none is present): objects with different
-/// tags are different things (an SSH session and a local one), not two versions of one.
+/// The tags of the present values agree (or none is present): objects with different tags are
+/// different things (an SSH session and a local one, a SOCKS proxy and an HTTP one), not two
+/// versions of one. The session is tagged `type`, a proxy or a hop `kind`.
 fn tags_agree(vals: &[Option<&Map<String, Value>>]) -> bool {
-    let mut seen: Option<&Value> = None;
-    for m in vals.iter().flatten() {
-        if let Some(t) = m.get("kind") {
-            match seen {
-                None => seen = Some(t),
-                Some(s) if s != t => return false,
-                _ => {}
+    ["type", "kind"].iter().all(|tag| {
+        let mut seen: Option<&Value> = None;
+        for m in vals.iter().flatten() {
+            if let Some(t) = m.get(*tag) {
+                match seen {
+                    None => seen = Some(t),
+                    Some(s) if s != t => return false,
+                    _ => {}
+                }
             }
         }
-    }
-    true
+        true
+    })
 }
 
 fn merge_value(
@@ -156,6 +159,7 @@ fn field_label(path: &str) -> String {
         "description" => "Description",
         "profile_id" => "Profile",
         "log" => "Session logging",
+        "session" => "Connection",
         "session.host" => "Host",
         "session.port" => "Port",
         "session.username" => "User name",
@@ -383,6 +387,81 @@ pub fn merge_toolbar(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Secrets and destinations
+// ---------------------------------------------------------------------------------------------
+
+/// Would a secret the user typed or removed in the form end up bound to somewhere other than
+/// where the form pointed? `mine` is the bookmark the form describes, `merged` what would be
+/// saved, `touched` the secrets the user writes or removes. A secret is bound to the destination
+/// (host, port, user, jump chain, proxy) it was typed for; when the merge took one of those from
+/// the stored bookmark (sync or another window changed it meanwhile) a password typed for the old
+/// place would be saved for the new one.
+pub fn secrets_bound_elsewhere(
+    mine: &Bookmark,
+    merged: &Bookmark,
+    touched: &[nekoterm_store::SecretKey],
+) -> bool {
+    // Both directions: a key the form has (host changed) and a key only the stored side has (a
+    // proxy added elsewhere, whose password the user removes without ever having seen it).
+    let moved = nekoterm_store::secrets::unbound_secret_keys(mine, merged);
+    let appeared = nekoterm_store::secrets::unbound_secret_keys(merged, mine);
+    touched
+        .iter()
+        .any(|k| moved.contains(k) || appeared.contains(k))
+}
+
+// ---------------------------------------------------------------------------------------------
+// One at a time
+// ---------------------------------------------------------------------------------------------
+
+/// Jobs that must run one after another, in the order they were asked: two parallel writers
+/// could finish in either order and leave the older value stored.
+#[derive(Debug)]
+pub struct Serial<T> {
+    running: bool,
+    waiting: std::collections::VecDeque<T>,
+}
+
+impl<T> Default for Serial<T> {
+    fn default() -> Self {
+        Serial {
+            running: false,
+            waiting: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<T> Serial<T> {
+    /// Ask for `job`. Returns it when it may start now; otherwise it waits its turn.
+    pub fn push(&mut self, job: T) -> Option<T> {
+        if self.running {
+            self.waiting.push_back(job);
+            None
+        } else {
+            self.running = true;
+            Some(job)
+        }
+    }
+
+    /// The running job is done. Returns the next one to start, if any.
+    pub fn finish(&mut self) -> Option<T> {
+        let next = self.waiting.pop_front();
+        self.running = next.is_some();
+        next
+    }
+
+    /// Nothing waits behind the running job: its result is the latest word.
+    pub fn is_latest(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Drop the jobs that have not started and match `drop`.
+    pub fn forget_waiting(&mut self, drop: impl Fn(&T) -> bool) {
+        self.waiting.retain(|j| !drop(j));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +602,78 @@ mod tests {
         assert_eq!(m.value.title, "renamed");
     }
 
+    #[test]
+    fn a_changed_session_type_is_one_value_not_a_mix_of_two_sessions() {
+        use nekoterm_store::model::LocalSession;
+        let opened = bm();
+        let mut mine = opened.clone();
+        mine.session = Session::Local(LocalSession::default());
+        let mut stored = opened.clone();
+        ssh(&mut stored).host = "web2.example".into();
+        let ask = merged(&opened, &mine, &stored, Pick::Ask);
+        assert_eq!(ask.conflicts, vec!["Connection".to_string()]);
+        assert!(
+            matches!(ask.value.session, Session::Ssh(_)),
+            "stored one meanwhile"
+        );
+        let keep = merged(&opened, &mine, &stored, Pick::Mine);
+        assert!(matches!(keep.value.session, Session::Local(_)));
+        let take = merged(&opened, &mine, &stored, Pick::Stored);
+        let Session::Ssh(s) = &take.value.session else {
+            panic!("ssh")
+        };
+        assert_eq!(s.host, "web2.example");
+    }
+
+    #[test]
+    fn a_secret_stays_with_the_destination_the_form_showed() {
+        use nekoterm_store::SecretKey;
+        let mine = bm();
+        let pw = [SecretKey::password(&mine.id)];
+        // The stored bookmark moved to another host meanwhile and the merge kept that.
+        let mut other_host = mine.clone();
+        ssh(&mut other_host).host = "web2.example".into();
+        assert!(secrets_bound_elsewhere(&mine, &other_host, &pw));
+        let mut other_user = mine.clone();
+        ssh(&mut other_user).username = "root".into();
+        assert!(secrets_bound_elsewhere(&mine, &other_user, &pw));
+        // A rename or a folder move leaves the destination alone.
+        let mut renamed = mine.clone();
+        renamed.title = "x".into();
+        renamed.group_id = Some("g".into());
+        assert!(!secrets_bound_elsewhere(&mine, &renamed, &pw));
+        // Nothing typed or removed: nothing to bind.
+        assert!(!secrets_bound_elsewhere(&mine, &other_host, &[]));
+    }
+
+    #[test]
+    fn serial_runs_one_job_at_a_time_in_order() {
+        let mut s: Serial<u32> = Serial::default();
+        assert_eq!(s.push(1), Some(1));
+        assert_eq!(s.push(2), None);
+        assert_eq!(s.push(3), None);
+        assert!(
+            !s.is_latest(),
+            "1 is not the latest word while 2 and 3 wait"
+        );
+        assert_eq!(s.finish(), Some(2));
+        assert!(!s.is_latest());
+        assert_eq!(s.finish(), Some(3));
+        assert!(s.is_latest(), "3 is the last: its result may be shown");
+        assert_eq!(s.finish(), None);
+        // Idle again: the next one starts at once.
+        assert_eq!(s.push(4), Some(4));
+    }
+
+    #[test]
+    fn serial_can_forget_jobs_that_have_not_started() {
+        let mut s: Serial<(u32, bool)> = Serial::default();
+        assert!(s.push((1, true)).is_some());
+        s.push((2, true));
+        s.push((3, false));
+        s.forget_waiting(|j| j.1);
+        assert_eq!(s.finish(), Some((3, false)));
+    }
     #[test]
     fn overrides_merge_key_by_key() {
         let mut opened = bm();
