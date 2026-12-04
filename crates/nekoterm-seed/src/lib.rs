@@ -56,7 +56,7 @@ mod tests {
     fn resolved_destination(host: &str, port: u16, user: &str) -> (String, u16, String) {
         let raw = (host.to_string(), port, user.to_string());
         let cfg = if nekoterm_store::secrets::store_lock_held() {
-            nekoterm_core::ssh::SshConfig::cached_snapshot()
+            nekoterm_core::ssh::SshConfig::cached_snapshot().map(|c| c.config().clone())
         } else {
             nekoterm_core::ssh::SshConfig::load_default_cached().ok()
         };
