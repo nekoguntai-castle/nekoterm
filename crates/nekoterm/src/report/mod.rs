@@ -703,6 +703,29 @@ mod tests {
     }
 
     #[test]
+    fn names_seen_after_the_set_is_full_are_still_removed_from_the_log() {
+        let mut s = seen::Seen::default();
+        for i in 0..seen::MAX_ENTRIES {
+            s.note(
+                &format!("early-box-{i:04}"),
+                &format!("early-user-{i:04}"),
+                "",
+            );
+        }
+        // The 513th name of each kind: the host and the user of a late connection.
+        s.note("late-host.example", "late-user", "Late Title");
+        let log = vec!["nekoterm: late-host.example refused late-user for Late Title".to_string()];
+        let t = text_with(&log, &BookmarkList::Read(&[]), &s, Sections::default());
+        for bad in ["late-host.example", "late-user", "Late Title"] {
+            assert!(!t.contains(bad), "{bad} in\n{t}");
+        }
+        // Still bounded: the oldest name made room.
+        assert_eq!(s.hosts().count(), seen::MAX_ENTRIES);
+        assert!(!s.hosts().any(|h| h == "early-box-0000"));
+        assert!(s.hosts().any(|h| h == "early-box-0001"));
+    }
+
+    #[test]
     fn the_setting_guard_bans_local_path_settings() {
         assert!(!SETTINGS.contains(&bg_image().as_str()));
         assert!(is_local_path_key(&bg_image()));
