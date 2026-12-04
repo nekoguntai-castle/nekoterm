@@ -7,19 +7,20 @@
 //! process only: it is never written to disk, never logged, and has no Debug output. It is
 //! bounded, so a script that opens thousands of connections cannot grow it without limit.
 
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
-/// Entries kept per kind. Past this, new names are dropped (the oldest names stay).
+/// Entries kept per kind. Past this, the oldest name makes room for the new one: a name seen
+/// late must still be redacted, one not seen for 512 newer names is the one to forget.
 pub const MAX_ENTRIES: usize = 512;
 /// Characters kept of one name.
 pub const MAX_NAME_CHARS: usize = 255;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Seen {
-    hosts: BTreeSet<String>,
-    users: BTreeSet<String>,
-    titles: BTreeSet<String>,
+    hosts: VecDeque<String>,
+    users: VecDeque<String>,
+    titles: VecDeque<String>,
 }
 
 // Never print the names.
@@ -33,11 +34,19 @@ impl std::fmt::Debug for Seen {
     }
 }
 
-fn add(set: &mut BTreeSet<String>, name: &str) {
+fn add(set: &mut VecDeque<String>, name: &str) {
     let n: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
-    if !n.is_empty() && set.len() < MAX_ENTRIES {
-        set.insert(n);
+    if n.is_empty() {
+        return;
     }
+    // A name seen again is the newest again (the set is small: a scan is cheap).
+    if let Some(i) = set.iter().position(|x| *x == n) {
+        set.remove(i);
+    }
+    if set.len() >= MAX_ENTRIES {
+        set.pop_front();
+    }
+    set.push_back(n);
 }
 
 impl Seen {
