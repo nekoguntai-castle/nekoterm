@@ -87,9 +87,9 @@ def pkg_name_from(pkg_id, manifest_dir, target_name):
 def priority(target_name, pkg_name):
     n = (target_name or "").lower()
     p = (pkg_name or "").lower()
-    if n in ("keychain_unlock", "keychain_hang"):
+    if n in ("inband_suite", "sftp_suite", "keychain_unlock", "keychain_split"):
         return 0
-    if n == "nekoterm_store" or p == "nekoterm-store":
+    if n in ("keychain_hang", "nekoterm_store") or p == "nekoterm-store":
         return 1
     if n == "nekoterm_core" or p == "nekoterm-core":
         return 2
@@ -184,8 +184,15 @@ function pkgNameFrom(pkgId, manifestDir, targetName) {
 function priority(targetName, pkgName) {
   const n = (targetName || "").toLowerCase();
   const p = (pkgName || "").toLowerCase();
-  if (n === "keychain_unlock" || n === "keychain_hang") return 0;
-  if (n === "nekoterm_store" || p === "nekoterm-store") return 1;
+  if (
+    n === "inband_suite" ||
+    n === "sftp_suite" ||
+    n === "keychain_unlock" ||
+    n === "keychain_split"
+  ) {
+    return 0;
+  }
+  if (n === "keychain_hang" || n === "nekoterm_store" || p === "nekoterm-store") return 1;
   if (n === "nekoterm_core" || p === "nekoterm-core") return 2;
   if (n === "nekoterm" || p === "nekoterm") return 3;
   for (const kw of ["keychain", "store", "core", "ssh", "sftp", "update", "telnet", "inband"]) {

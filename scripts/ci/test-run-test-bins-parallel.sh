@@ -205,4 +205,34 @@ rc=$?
 check_eq "spaces in paths exit 0" "0" "$rc"
 check_contains "spaces in paths preserve cwd, CARGO_MANIFEST_DIR, and pkg" "space cwd=$space_phys manifest=$TMP/pkg with spaces pkg=space-pkg" "$out"
 
+# 7. Priority scheduling: slowest binaries (inband_suite, sftp_suite, keychain_unlock, keychain_split)
+#    run before lower-priority binaries (keychain_hang, core_suite, nekoterm).
+mkdir -p "$TMP/prio"
+: > "$TMP/prio/order.log"
+for name in nekoterm core_suite keychain_hang inband_suite sftp_suite keychain_unlock keychain_split; do
+  cat > "$TMP/prio/$name.sh" <<EOF
+#!/usr/bin/env bash
+echo "$name" >> "$TMP/prio/order.log"
+EOF
+  chmod +x "$TMP/prio/$name.sh"
+done
+
+cat > "$TMP/prio.json" <<EOF
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm#nekoterm@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"nekoterm"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/nekoterm.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-core#nekoterm-core@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"core_suite"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/core_suite.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-store#nekoterm-store@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"keychain_hang"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/keychain_hang.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-core#nekoterm-core@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"inband_suite"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/inband_suite.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-core#nekoterm-core@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"sftp_suite"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/sftp_suite.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-store#nekoterm-store@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"keychain_unlock"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/keychain_unlock.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-store#nekoterm-store@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"keychain_split"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio/keychain_split.sh")"}
+EOF
+
+out=$(TEST_JOBS=1 bash "$RUNNER" "$TMP/prio.json" 2>&1)
+rc=$?
+check_eq "priority run exits 0" "0" "$rc"
+got_order=$(tr '\n' ',' < "$TMP/prio/order.log" | sed 's/,$//')
+check_eq "slowest binaries scheduled first" \
+  "inband_suite,sftp_suite,keychain_unlock,keychain_split,keychain_hang,core_suite,nekoterm" \
+  "$got_order"
+
 exit "$fail"
