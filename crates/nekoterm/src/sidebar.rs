@@ -597,6 +597,21 @@ pub fn rebuild_rows(
     flatten(nodes, expanded, filter)
 }
 
+/// The selected key after the rows changed. A row the user chose stays selected while it is
+/// shown and is dropped (not replaced) when it is not. An automatic pick (`auto`: the keyboard
+/// moved from the search box into the list) follows the first row, so a search that answers after
+/// the move still leaves its first result selected.
+pub fn selection_after_rebuild(
+    rows: &[FlatRow],
+    selected: Option<&str>,
+    auto: bool,
+) -> Option<String> {
+    if auto {
+        return rows.first().map(|r| r.key.clone());
+    }
+    restore_selection(rows, selected).map(|i| rows[i].key.clone())
+}
+
 /// Index of the previously selected key after rows changed.
 pub fn restore_selection(rows: &[FlatRow], key: Option<&str>) -> Option<usize> {
     let k = key?;
@@ -863,7 +878,22 @@ pub struct Sidebar {
     expanded_save_gen: u64,
     query: String,
     search_gen: u64,
+    /// The search whose result is applied (`search_gen` while none is running).
+    search_done_gen: u64,
     search_hits: Option<HashSet<String>>,
+    /// The row picked for the user when the keyboard moved from the search box into the list.
+    /// While `selected_key` still equals it and a search is running, the pick follows the first
+    /// row; the search's result moves it to the first result and makes it an ordinary selection.
+    /// A row the user chooses clears it.
+    auto_pick: Option<String>,
+    /// Enter was pressed on the automatic pick while search `n` was still running: open the
+    /// first result when that search answers, if the list still has the keyboard. Dropped by
+    /// any other key, a click, a query change, Esc in the search box and focus leaving the list.
+    enter_after_search: Option<u64>,
+    /// The window the sidebar is in (to check, when a search answers, that the list still has
+    /// the keyboard).
+    window: gpui::AnyWindowHandle,
+    _blur_sub: Subscription,
     filter_bar_open: bool,
     protocol_filter: ProtocolFilter,
     tag_filter: Option<String>,
@@ -913,6 +943,7 @@ impl Sidebar {
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => this.query_changed(cx),
                 FieldEvent::Cancel => {
+                    this.enter_after_search = None;
                     this.search.update(cx, |f, cx| f.clear(cx));
                     this.query_changed(cx);
                     window.focus(&this.focus);
@@ -920,8 +951,14 @@ impl Sidebar {
                 FieldEvent::Submit => this.focus_list_first(window, cx),
             },
         );
+        let focus = cx.focus_handle().tab_stop(true);
+        let blur_sub = cx.on_focus_out(&focus, window, |this, _ev, _window, _cx| {
+            this.enter_after_search = None;
+        });
         let mut s = Sidebar {
-            focus: cx.focus_handle().tab_stop(true),
+            focus,
+            window: window.window_handle(),
+            _blur_sub: blur_sub,
             search,
             _search_sub: sub,
             loaded: None,
@@ -932,7 +969,10 @@ impl Sidebar {
             expanded_save_gen: 0,
             query: String::new(),
             search_gen: 0,
+            search_done_gen: 0,
             search_hits: None,
+            auto_pick: None,
+            enter_after_search: None,
             filter_bar_open: false,
             protocol_filter: ProtocolFilter::All,
             tag_filter: None,
@@ -968,6 +1008,7 @@ impl Sidebar {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_after_search = None;
         self.search.update(cx, |f, cx| {
             f.select_all(cx);
             f.focus(window);
@@ -985,8 +1026,12 @@ impl Sidebar {
     }
 
     fn focus_list_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_key.is_none() {
+        // While a search runs the rows are the previous results: a row selected among them is
+        // not what the new query is looking for, so the pick starts over (and follows the
+        // first row until the answer).
+        if self.selected_key.is_none() || self.selection_is_auto() || self.search_pending() {
             self.selected_key = self.rows.first().map(|r| r.key.clone());
+            self.auto_pick = self.selected_key.clone();
         }
         window.focus(&self.focus);
         cx.notify();
@@ -1146,6 +1191,11 @@ impl Sidebar {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_with(false, cx);
+    }
+
+    /// Rebuild the rows; `search_result`: a search's result is being applied.
+    fn rebuild_with(&mut self, search_result: bool, cx: &mut Context<Self>) {
         self.hint = None;
         let Some(l) = &self.loaded else { return };
         let nodes = sort_tree_nodes(&l.nodes, &l.index, self.sort_mode);
@@ -1156,11 +1206,16 @@ impl Sidebar {
             self.tag_filter.as_deref(),
         );
         let rows = rebuild_rows(&nodes, &self.expanded, eff_filter.as_ref());
-        if let Some(i) = restore_selection(&rows, self.selected_key.as_deref()) {
-            let _ = i;
+        // The automatic pick follows the first row only while a search is replacing the rows it
+        // was picked from; once the result is applied (or with no search running: a reload, a
+        // sort or filter change) it is an ordinary selection.
+        let follow = self.selection_is_auto() && (search_result || self.search_pending());
+        self.selected_key = selection_after_rebuild(&rows, self.selected_key.as_deref(), follow);
+        self.auto_pick = if follow && !search_result {
+            self.selected_key.clone()
         } else {
-            self.selected_key = None;
-        }
+            None
+        };
         crate::stats::trace(&format!("sidebar-rows-ready {}", rows.len()));
         self.rows = Arc::new(rows);
         cx.notify();
@@ -1171,6 +1226,7 @@ impl Sidebar {
         if q == self.query {
             return;
         }
+        self.enter_after_search = None;
         self.query = q;
         if self.query.is_empty() {
             self.search_gen += 1;
@@ -1185,6 +1241,11 @@ impl Sidebar {
         crate::stats::trace(&format!("search-start {}", self.query));
         self.search_gen += 1;
         let g = self.search_gen;
+        // A waiting Enter is always for the current query (a query change drops it), so a
+        // re-run of the same search (a reload) carries it over.
+        if self.enter_after_search.is_some() {
+            self.enter_after_search = Some(g);
+        }
         let q = self.query.clone();
         with_store(
             cx,
@@ -1193,10 +1254,20 @@ impl Sidebar {
                 if g != this.search_gen {
                     return;
                 }
+                this.search_done_gen = g;
+                let enter = this.enter_after_search.take() == Some(g);
                 match r {
                     Some(Ok(ids)) => {
                         this.search_hits = Some(filter_set(&ids));
-                        this.rebuild(cx);
+                        this.rebuild_with(true, cx);
+                        // The automatic pick is now the first result; a row the user chose is
+                        // still selected only if the results show it.
+                        if enter
+                            && this.list_has_keyboard(cx)
+                            && let Some(k) = this.selected_key.clone()
+                        {
+                            this.activate(&k, true, cx);
+                        }
                     }
                     Some(Err(e)) => cx.emit(AppRequest::Toast(
                         ToastLevel::Error,
@@ -1258,8 +1329,26 @@ impl Sidebar {
         restore_selection(&self.rows, self.selected_key.as_deref())
     }
 
+    /// The selection is the automatic pick, not a row the user chose.
+    fn selection_is_auto(&self) -> bool {
+        self.auto_pick.is_some() && self.auto_pick == self.selected_key
+    }
+
+    /// The list has the keyboard now (false when the window cannot be read, e.g. mid-update).
+    fn list_has_keyboard(&self, cx: &mut Context<Self>) -> bool {
+        let focus = self.focus.clone();
+        cx.update_window(self.window, |_, window, _| focus.is_focused(window))
+            .unwrap_or(false)
+    }
+
+    /// A search was started for the current query and has not answered yet.
+    fn search_pending(&self) -> bool {
+        !self.query.is_empty() && self.search_done_gen != self.search_gen
+    }
+
     fn select_index(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(r) = self.rows.get(i) {
+            self.auto_pick = None;
             self.selected_key = Some(r.key.clone());
             scroll_to(&self.scroll, i);
             cx.notify();
@@ -1336,6 +1425,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus);
+        self.auto_pick = None;
+        self.enter_after_search = None;
         self.selected_key = Some(key.clone());
         let is_group = self
             .rows
@@ -1355,6 +1446,7 @@ impl Sidebar {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        self.enter_after_search = None;
         if m.control && !m.shift && !m.alt || m.platform {
             return;
         }
@@ -1388,6 +1480,12 @@ impl Sidebar {
             }
             "/" => {
                 self.focus_search(window, cx);
+                true
+            }
+            // Enter on the automatic pick before the search answered: the pick is a row of the
+            // previous results, so wait and open the first new result instead.
+            "enter" if self.search_pending() => {
+                self.enter_after_search = Some(self.search_gen);
                 true
             }
             _ => {
@@ -1449,6 +1547,7 @@ impl Sidebar {
         window.focus(&self.focus);
         let Some(r) = self.rows.get(row) else { return };
         let key = r.key.clone();
+        self.auto_pick = None;
         self.selected_key = Some(key.clone());
         let (items, target) = match self.info(&key).cloned() {
             Some(NodeInfo::Bookmark(b)) => {
@@ -1676,6 +1775,7 @@ impl Sidebar {
                 svc.store().create_bookmark(b)
             },
             |s, b, cx| {
+                s.auto_pick = None;
                 s.selected_key = Some(b.id.clone());
                 s.toast(
                     cx,
@@ -3876,6 +3976,31 @@ mod tests {
     }
 
     #[test]
+    fn automatic_pick_follows_the_first_row_and_a_chosen_row_does_not() {
+        let (nodes, _) = build_nodes(sample());
+        let all = rebuild_rows(&nodes, &HashSet::new(), None);
+        let hits = rebuild_rows(
+            &nodes,
+            &HashSet::new(),
+            Some(&filter_set(&["b4".to_string()])),
+        );
+        let first = all[0].key.clone();
+        assert_ne!(first, "b4");
+        // Picked by moving into the list before the search answered: follows to the result.
+        assert_eq!(
+            selection_after_rebuild(&hits, Some(&first), true).as_deref(),
+            Some("b4")
+        );
+        // Chosen by the user: dropped when hidden, kept when shown.
+        assert_eq!(selection_after_rebuild(&hits, Some(&first), false), None);
+        assert_eq!(
+            selection_after_rebuild(&hits, Some("b4"), false).as_deref(),
+            Some("b4")
+        );
+        assert_eq!(selection_after_rebuild(&[], Some("b4"), true), None);
+    }
+
+    #[test]
     fn group_labels_are_indented_and_can_exclude_a_subtree() {
         let (nodes, index) = build_nodes(sample());
         let all = group_labels(&nodes, &index, None);
@@ -5022,5 +5147,340 @@ mod gpui_tests {
                 preselect: Some(alias)
             }) if alias == "bastion-tun"
         ));
+    }
+
+    type Emitted = std::rc::Rc<std::cell::RefCell<Vec<AppRequest>>>;
+
+    /// A loaded sidebar over bookmarks "alpha" (first row) and "beta"; returns beta's id and the
+    /// requests the sidebar emits.
+    fn search_sidebar(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Sidebar>, &mut VisualTestContext, String, Emitted) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("alpha", "10.0.0.1", "ops"))
+            .unwrap();
+        let beta = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("beta", "10.0.0.2", "ops"))
+            .unwrap()
+            .id;
+        let (sb, vcx, emitted) = sidebar_over(cx, store);
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 2);
+            assert_ne!(s.rows[0].key, beta, "alpha is the first row");
+        });
+        (sb, vcx, beta, emitted)
+    }
+
+    /// A loaded sidebar over `store`, and the requests it emits.
+    fn sidebar_over(
+        cx: &mut TestAppContext,
+        store: nekoterm_store::Store,
+    ) -> (Entity<Sidebar>, &mut VisualTestContext, Emitted) {
+        let services = crate::app::Services::new(store);
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut VisualTestContext) = cx.add_window_view(Sidebar::new);
+        vcx.run_until_parked();
+        let emitted: Emitted = Default::default();
+        let emitted_cb = emitted.clone();
+        vcx.update(|_w, cx| {
+            cx.subscribe(&sb, move |_s, req: &AppRequest, _cx| {
+                emitted_cb.borrow_mut().push(req.clone());
+            })
+            .detach();
+        });
+        (sb, vcx, emitted)
+    }
+
+    fn press(key: &str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.into(),
+                key_char: None,
+            },
+            is_held: false,
+        }
+    }
+
+    fn connects(emitted: &Emitted) -> Vec<String> {
+        emitted
+            .borrow()
+            .iter()
+            .filter_map(|r| match r {
+                AppRequest::Connect { bookmark_id, .. } => Some(bookmark_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Type `q` in the search box, move into the list (Down) and press Enter, all before the
+    /// search answers: Enter waits for the result.
+    fn type_down_enter(sb: &Entity<Sidebar>, vcx: &mut VisualTestContext, q: &str) {
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text(q, cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+            s.on_key(&press("enter"), window, cx);
+        });
+    }
+
+    /// Search, answer, back to the search box ("/"), a new query, Down and Enter before the new
+    /// search answers: Enter opens the new search's result, not the row selected from the
+    /// previous results.
+    #[gpui::test]
+    fn a_second_search_opens_its_own_result_not_the_previous_selection(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("alpha", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+        });
+        vcx.run_until_parked();
+        sb.update_in(vcx, |s, window, cx| {
+            assert_eq!(s.rows.len(), 1);
+            s.on_key(&press("/"), window, cx);
+        });
+        type_down_enter(&sb, vcx, "beta");
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), vec![beta]);
+    }
+
+    /// A row the user arrows to among the previous results while the new search runs: Enter
+    /// waits for the answer, and opens nothing when the answer hides that row.
+    #[gpui::test]
+    fn enter_on_a_row_of_the_previous_results_waits_for_the_search(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("alpha", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+        });
+        vcx.run_until_parked();
+        sb.update_in(vcx, |s, window, cx| {
+            s.focus_search(window, cx);
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+            s.on_key(&press("home"), window, cx);
+            s.on_key(&press("enter"), window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), Vec::<String>::new());
+    }
+
+    /// A reload (bookmarks changed elsewhere) while Enter waits re-runs the same search (what
+    /// `reload` does once the tree arrives, called here directly so the re-run surely comes
+    /// before the first answer): the wait carries over and the result still opens.
+    #[gpui::test]
+    fn a_waiting_enter_survives_a_reload(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, emitted) = search_sidebar(cx);
+        type_down_enter(&sb, vcx, "beta");
+        sb.update_in(vcx, |s, _window, cx| s.run_search(cx));
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), vec![beta]);
+    }
+
+    /// A waiting Enter belongs to the search it was pressed for: the query edited with the
+    /// mouse (another search) does not open that search's first result.
+    #[gpui::test]
+    fn a_waiting_enter_is_dropped_when_the_query_changes(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        type_down_enter(&sb, vcx, "beta");
+        sb.update_in(vcx, |s, _window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("alpha", cx));
+            s.query_changed(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), Vec::<String>::new());
+    }
+
+    /// Esc in the search box drops a waiting Enter: a later search opens nothing by itself.
+    #[gpui::test]
+    fn a_waiting_enter_is_dropped_by_escape_in_the_search_box(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        type_down_enter(&sb, vcx, "beta");
+        sb.update_in(vcx, |s, _window, cx| {
+            s.search.update(cx, |_f, cx| cx.emit(FieldEvent::Cancel));
+        });
+        vcx.run_until_parked();
+        sb.update_in(vcx, |s, _window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("alpha", cx));
+            s.query_changed(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), Vec::<String>::new());
+    }
+
+    /// A shortcut chord (Ctrl+...) in the list drops a waiting Enter, as any other key does.
+    #[gpui::test]
+    fn a_waiting_enter_is_dropped_by_a_shortcut_chord(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        type_down_enter(&sb, vcx, "beta");
+        sb.update_in(vcx, |s, window, cx| {
+            let mut chord = press("k");
+            chord.keystroke.modifiers.control = true;
+            s.on_key(&chord, window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), Vec::<String>::new());
+    }
+
+    /// Focus leaving the list (a dialog, the terminal) drops a waiting Enter.
+    #[gpui::test]
+    fn a_waiting_enter_is_dropped_when_the_list_loses_focus(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, emitted) = search_sidebar(cx);
+        type_down_enter(&sb, vcx, "beta");
+        vcx.update(|window, _| window.blur());
+        vcx.run_until_parked();
+        assert_eq!(connects(&emitted), Vec::<String>::new());
+    }
+
+    /// With no search running, the row picked on moving into the list is an ordinary selection:
+    /// a rebuild (here a sort change) does not move it to whatever row is first now.
+    #[gpui::test]
+    fn without_a_search_the_picked_row_stays_through_a_rebuild(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let zulu = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("zulu", "10.0.0.1", "ops"))
+            .unwrap()
+            .id;
+        store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("alpha", "10.0.0.2", "ops"))
+            .unwrap();
+        let (sb, vcx, _emitted) = sidebar_over(cx, store);
+        sb.update_in(vcx, |s, window, cx| {
+            s.focus_list_first(window, cx);
+            assert_eq!(s.selected_key.as_deref(), Some(zulu.as_str()));
+            s.set_sort_mode(SortMode::Name, cx);
+            assert_ne!(s.rows[0].key, zulu, "alpha sorts first");
+            assert_eq!(s.selected_key.as_deref(), Some(zulu.as_str()));
+        });
+    }
+
+    /// Up or Home before the search answers is the user's own choice: it is not moved to the
+    /// first result, and dropped if the results hide it.
+    #[gpui::test]
+    fn an_arrow_before_the_search_answers_is_a_choice(cx: &mut TestAppContext) {
+        let (sb, vcx, _beta, _emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+            s.on_key(&press("home"), window, cx);
+        });
+        vcx.run_until_parked();
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 1);
+            assert_eq!(s.selected_key, None, "alpha was chosen and is hidden");
+        });
+    }
+
+    /// A result inside a folder: the first row after the answer is the folder (shown as the
+    /// result's ancestor), and the result is the row after it.
+    #[gpui::test]
+    fn a_result_inside_a_folder_selects_the_folder_row_first(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("alpha", "10.0.0.1", "ops"))
+            .unwrap();
+        let g = store.create_group("servers", None).unwrap().id;
+        let mut b = nekoterm_store::Bookmark::ssh("beta", "10.0.0.2", "ops");
+        b.group_id = Some(g.clone());
+        let beta = store.create_bookmark(b).unwrap().id;
+        let (sb, vcx, _emitted) = sidebar_over(cx, store);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+        });
+        vcx.run_until_parked();
+        sb.read_with(vcx, |s, _| {
+            let keys: Vec<&str> = s.rows.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(keys, vec![g.as_str(), beta.as_str()]);
+            assert_eq!(s.selected_key.as_deref(), Some(g.as_str()));
+        });
+    }
+
+    /// Type a query and move into the list (Down) before the search answers: the old code
+    /// selected the unfiltered first row, then the search result's rebuild dropped it, leaving
+    /// no row selected, so Enter opened nothing.
+    #[gpui::test]
+    fn search_result_after_moving_into_the_list_selects_its_first_row(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+        });
+        vcx.run_until_parked();
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 1, "search applied");
+            assert_eq!(s.selected_key.as_deref(), Some(beta.as_str()));
+        });
+        sb.update_in(vcx, |s, window, cx| s.on_key(&press("enter"), window, cx));
+        vcx.run_until_parked();
+        let reqs = emitted.borrow();
+        assert!(
+            matches!(&reqs[..], [AppRequest::Connect { bookmark_id, .. }] if *bookmark_id == beta),
+            "Enter opens the search result"
+        );
+    }
+
+    /// Enter pressed before the search answers acts on the result, not on the stale first row.
+    #[gpui::test]
+    fn enter_before_the_search_answers_opens_its_first_result(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+            s.focus_list_first(window, cx);
+            s.on_key(&press("enter"), window, cx);
+        });
+        vcx.run_until_parked();
+        let reqs = emitted.borrow();
+        assert!(
+            matches!(&reqs[..], [AppRequest::Connect { bookmark_id, .. }] if *bookmark_id == beta),
+            "Enter opens the search result, {} requests",
+            reqs.len()
+        );
+    }
+
+    /// A row the user chose stays chosen when the list rebuilds, and one that the filter hides is
+    /// not replaced by another row behind the user's back.
+    #[gpui::test]
+    fn chosen_row_is_kept_across_a_search(cx: &mut TestAppContext) {
+        let (sb, vcx, beta, _emitted) = search_sidebar(cx);
+        sb.update_in(vcx, |s, window, cx| {
+            s.focus_list_first(window, cx);
+            s.on_key(&press("down"), window, cx);
+            assert_eq!(s.selected_key.as_deref(), Some(beta.as_str()));
+            s.search.update(cx, |f, cx| f.set_text("bet", cx));
+            s.query_changed(cx);
+        });
+        vcx.run_until_parked();
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.selected_key.as_deref(), Some(beta.as_str()));
+        });
+        sb.update_in(vcx, |s, _window, cx| {
+            s.search.update(cx, |f, cx| f.set_text("alp", cx));
+            s.query_changed(cx);
+        });
+        vcx.run_until_parked();
+        sb.read_with(vcx, |s, _| {
+            assert_eq!(s.rows.len(), 1);
+            assert_eq!(s.selected_key, None, "hidden choice is dropped, not moved");
+        });
     }
 }
