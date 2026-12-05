@@ -35,6 +35,8 @@ pub(super) struct PendingDropUpload {
     pub expected_dest: nekoterm_store::Destination,
     pub target_dir: Option<String>,
     pub paths: Vec<std::path::PathBuf>,
+    /// The list it shows under: the Server list of the terminal it was dropped on.
+    pub route: crate::transfer_strip::StripRoute,
 }
 
 /// Pure TOCTOU check run when the user answers `DropUploadDialog`, before touching any Files view,
@@ -249,7 +251,7 @@ impl Root {
     }
 
     /// Index of the docked remote browser currently shown for the active tab, if any.
-    fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
+    pub(super) fn shown_remote_dock(&self, cx: &gpui::App) -> Option<usize> {
         let active = self.active_host(cx).map(|a| a.0);
         match left_panel::remote_for_iter(active.as_ref(), self.docks.iter().map(|d| &d.host)) {
             Remote::Shown(i) => Some(i),
@@ -800,6 +802,7 @@ impl Root {
                             item.expected_dest,
                             item.target_dir,
                             item.paths,
+                            item.route,
                             cx,
                         );
                     }
@@ -833,8 +836,13 @@ impl Root {
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
-                    let _ =
-                        s.queue_drop_upload(item.expected_dest, item.target_dir, item.paths, cx);
+                    let _ = s.queue_drop_upload(
+                        item.expected_dest,
+                        item.target_dir,
+                        item.paths,
+                        item.route,
+                        cx,
+                    );
                 }
             });
         }
@@ -1134,6 +1142,8 @@ impl Root {
             }
         }
         let host = confirmed_host;
+        // Shown under the Server list while it shows this terminal (`transfer_strip`).
+        let route = crate::transfer_strip::StripRoute::Server(Some(pane_id));
 
         let items = if uploadable == 1 {
             "1 item".to_string()
@@ -1150,7 +1160,7 @@ impl Root {
         if let Some((files_ssh, is_docked)) = self.find_live_files_ssh_for_host(pane_id, &host, cx)
         {
             let queued = files_ssh.update(cx, |s, cx| {
-                s.queue_drop_upload(confirmed_dest, target_dir, paths, cx)
+                s.queue_drop_upload(confirmed_dest, target_dir, paths, route, cx)
             });
             if queued {
                 if is_docked {
@@ -1171,7 +1181,7 @@ impl Root {
             };
             let is_bookmark = dock_ssh.read(cx).bookmark_id().is_some();
             let queued = dock_ssh.update(cx, |s, cx| {
-                s.queue_drop_upload_for_reconnect(confirmed_dest, target_dir, paths, cx)
+                s.queue_drop_upload_for_reconnect(confirmed_dest, target_dir, paths, route, cx)
             });
             if !queued {
                 return;
@@ -1208,6 +1218,7 @@ impl Root {
                 expected_dest: confirmed_dest,
                 target_dir,
                 paths,
+                route,
             });
         self.reveal_dock_files(window, cx);
         self.open_dock_for_pane(pane_id, window, cx);
@@ -1428,6 +1439,8 @@ impl Root {
             }
             SshEvent::WantsFocus => cx.notify(),
             SshEvent::Established => {
+                // Its own starts (a ledger resume below included) go to the Server list.
+                self.sync_dock_list_route(id, cx);
                 if let Some(v) = self.dock_view(id)
                     && let Some(f) = v.read(cx).files_view()
                 {
@@ -1963,9 +1976,14 @@ impl Root {
                 } else {
                     None
                 };
-                f.update(cx, |v, cx| match rec {
-                    Some(p) => v.restore_place(p, cx),
-                    None => v.fresh_place(cx),
+                // What the browser's own starts go to follows the terminal it shows.
+                let route = self.dock_list_route(i, &f);
+                f.update(cx, |v, cx| {
+                    v.set_list_route(route);
+                    match rec {
+                        Some(p) => v.restore_place(p, cx),
+                        None => v.fresh_place(cx),
+                    }
                 });
                 cx.notify();
             }
@@ -3511,6 +3529,9 @@ impl Root {
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
+        // Server transfers waiting for their terminal: the tooltip of the Files icon, and its badge
+        // when one of them failed.
+        let unfocused = self.strip_unfocused(cx);
         let attention = self
             .docks_wanting_attention(cx)
             .iter()
@@ -3570,7 +3591,10 @@ impl Root {
             };
             let color = hsla(if shown { p.selected_text } else { p.text_dim });
             let hover = p.hover;
-            let tip = self.rail_tip(v, shown, files && attention, running);
+            let mut tip = self.rail_tip(v, shown, files && attention, running);
+            if files && let Some(note) = crate::transfer_strip::badge_note(unfocused) {
+                tip.push_str(&note);
+            }
             let mut item = div()
                 .id(("rail-icon", i))
                 .debug_selector(move || format!("rail-{}", v.key()))
@@ -3670,26 +3694,10 @@ impl Root {
                 );
             }
             // A number, not a colour alone: how many transfers run, in every window (History is
-            // a tab of the Files icon).
-            if files && let Some(text) = crate::transfers_view::badge_text(running) {
-                item = item.child(
-                    div()
-                        .debug_selector(|| "rail-badge-transfers".to_string())
-                        .absolute()
-                        .top(px(2.0))
-                        .right(px(3.0))
-                        .min_w(px(14.0))
-                        .h(px(14.0))
-                        .px(px(3.0))
-                        .rounded(px(7.0))
-                        .bg(hsla(p.accent))
-                        .text_color(hsla(crate::ui::palette::text_on(p.accent)))
-                        .text_size(px(10.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(text),
-                );
+            // a tab of the Files icon); a failure waiting for its terminal turns it the failure
+            // colour with a "!" (`files_badge`).
+            if files && let Some(el) = self.files_badge(running, unfocused, &p) {
+                item = item.child(el);
             }
             col = col.child(item);
         }
@@ -3845,6 +3853,16 @@ impl Root {
             use left_panel::metrics::{CRUMB, HEADER, STATUS};
             self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
         }
+        // This computer's strip under its list on this side: its least height grows by it (the
+        // plan's `local_extra`), alone or with the Server list.
+        let local_extra = match mode.browsers() {
+            Some(left_panel::Browsers::Local | left_panel::Browsers::Both { .. })
+                if self.local_strip_at() == crate::transfer_strip::LocalStripAt::Local =>
+            {
+                self.local_strip.get().map_or(0.0, |c| c.3)
+            }
+            _ => 0.0,
+        };
         // The tab rows (a place that holds two or more views draws one) come off the height the
         // plan lays out, except the row of a place the plan folds or hides
         // (`left_panel::plan_with_tabs`): `h` from here on is what is left for the views
@@ -3857,6 +3875,7 @@ impl Root {
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
             remote_extra: self.remote_extra,
+            local_extra,
         });
         let h = input.height;
         plan_cell.set(Some((input, plan)));
@@ -4422,7 +4441,23 @@ impl Root {
             // Its height, for what it draws besides its list (`remote_extra` of the plan).
             el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
         }
-        el.child(inner).into_any_element()
+        // The running transfers of this list under it (no space when there are none). This
+        // computer's is measured: its height goes in the plan (`local_extra`).
+        let mut strip = self.strip_el(which, cx);
+        if which == Which::Local {
+            strip = div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .child(Self::measure(self.local_strip.clone(), cx.entity()))
+                .child(strip)
+                .into_any_element();
+        }
+        el.flex()
+            .flex_col()
+            .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
+            .child(strip)
+            .into_any_element()
     }
 
     /// The files area: the one toolbar, the note when side by side does not fit, and the
@@ -4678,9 +4713,11 @@ impl Root {
             let host = host.clone();
             this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
         });
+        let route = self.dock_list_route(i, f);
         f.update(cx, |v, _| {
             v.set_docked(Some(name), Some(close));
             v.set_marked(marked);
+            v.set_list_route(route);
         });
     }
 
@@ -4764,9 +4801,11 @@ impl Root {
                     l.update(cx, |v, _| v.set_marked(false));
                 }
                 let toolbar = self.files_toolbar(Which::Local, width, None, cx);
+                // The browser with its transfer strip, as on a side.
+                let el = self.side_el(Which::Local, cx);
                 fill(div().flex().flex_col())
                     .child(toolbar)
-                    .child(fill(div()).child(self.local_body()))
+                    .child(fill(div()).child(el))
                     .into_any_element()
             }
             View::Files => {
