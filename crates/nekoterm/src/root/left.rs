@@ -111,6 +111,11 @@ const DRAG_RIGHT: u64 = 7003;
 // 7004 is the right side's width grip (root.rs). The dividers between two places side by side:
 const DRAG_LEFT_BESIDE: u64 = 7005;
 const DRAG_RIGHT_BESIDE: u64 = 7006;
+// The bottom dock: its stacked divider (a window too narrow for side by side), the one between
+// its two places side by side, and its height grip (root.rs, by `BOTTOM_GRIP`).
+const DRAG_BOTTOM: u64 = 7007;
+const DRAG_BOTTOM_BESIDE: u64 = 7008;
+pub(super) const DRAG_BOTTOM_GRIP: u64 = 7009;
 
 /// A side's last plan and what it was made from (for the divider drags and nudges).
 pub(super) type PlanCell = Rc<Cell<Option<(left_panel::DockInput, left_panel::DockPlan)>>>;
@@ -170,6 +175,7 @@ impl Root {
         match side {
             Side::Left => &self.left_stack,
             Side::Right => &self.right_stack,
+            Side::Bottom => &self.bottom_stack,
         }
     }
 
@@ -178,6 +184,7 @@ impl Root {
         match side {
             Side::Left => &self.last_plan,
             Side::Right => &self.right_last_plan,
+            Side::Bottom => &self.bottom_last_plan,
         }
     }
 
@@ -327,6 +334,14 @@ impl Root {
             .and_then(left_panel::stored_side_width)
         {
             self.right_width = w;
+        }
+        // The bottom dock's height as the user set it (fitted to the window when drawn).
+        if let Some(h) =
+            f(left_panel::keys::BOTTOM_HEIGHT).and_then(left_panel::stored_bottom_height)
+            && (h - self.bottom_height).abs() > 0.5
+        {
+            self.bottom_height = h;
+            self.resize_all(window, cx);
         }
         let stored = Docking::from_settings_using(s, f, |_| in_memory);
         let floats_before = self.panel.floats;
@@ -1913,10 +1928,12 @@ impl Root {
     }
 
     /// The width `side` was last drawn at (before its first draw: its remembered width).
-    fn side_drawn_width(&self, side: Side) -> f32 {
+    fn side_drawn_width(&self, side: Side, window: &Window) -> f32 {
         let stored = match side {
             Side::Left => self.sidebar_width,
             Side::Right => self.right_width,
+            // Across the whole window: the width it was drawn at, else the window's.
+            Side::Bottom => f32::from(window.viewport_size().width),
         };
         self.stack_cell(side).get().map_or(stored, |m| m.2)
     }
@@ -2178,6 +2195,16 @@ impl Root {
     /// asked to see both. Side by side widens the side to fit two lists (`sync_widths`, which
     /// tells the user when the window is too narrow for that).
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.sides.browsers_side() == Some(Side::Bottom) {
+            // Along the bottom the two lists always sit side by side; the pair's preference for
+            // the sides is not changed by it.
+            self.toast(
+                ToastLevel::Info,
+                "Along the bottom the two lists always sit side by side.".into(),
+                cx,
+            );
+            return;
+        }
         if let Some(side) = self.panel.sides.browsers_side() {
             // The arrangement is the side's (`PanelMode::arrange`): flipped on screen, and in the
             // saved choice where that holds the same pair there (a Server shown for now is not
@@ -2989,6 +3016,7 @@ impl Root {
         let narrow = s.announce.iter().any(|side| match side {
             Side::Left => l < need,
             Side::Right => r < need,
+            Side::Bottom => false,
         });
         if narrow {
             self.toast(
@@ -3131,6 +3159,13 @@ impl Root {
                 let label = match c {
                     left_panel::Choice::Dock(Side::Left) => "Dock left".to_string(),
                     left_panel::Choice::Dock(Side::Right) => "Dock right".to_string(),
+                    left_panel::Choice::Dock(Side::Bottom) => "Dock bottom".to_string(),
+                    // Along the bottom two places sit side by side: "stack" would mislead.
+                    left_panel::Choice::StackWith(o)
+                        if s.sides.side_of(*o) == Some(Side::Bottom) =>
+                    {
+                        format!("Put beside {}", o.label())
+                    }
                     left_panel::Choice::StackWith(o) => format!("Stack with {}", o.label()),
                     left_panel::Choice::OwnWindow if icon == Icon::Files => {
                         "Own windows".to_string()
@@ -3195,13 +3230,14 @@ impl Root {
         let state = match (shown, self.panel.sides.side_of(v)) {
             _ if self.panel.floats.holds(v) => " - in its own window (click: bring it up)",
             (true, Some(Side::Right)) => " - shown on the right",
+            (true, Some(Side::Bottom)) => " - shown along the bottom",
             (true, _) => " - shown",
             // A tab that is not the active one of its place (or on collapsed sides).
             (false, Some(_)) if self.sidebar_visible => " - a tab behind another (click: show it)",
             (false, _) => "",
         };
         format!(
-            "{name}{state}. Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more."
+            "{name}{state}. Click: show alone where it was last, or hide it. Drag: dock it on the left or right edge or along the bottom, stack it above or below a shown view, drop it on a view's middle to make it a tab there (or to take its place), or drop it anywhere else for its own window. Right-click: more."
         )
     }
 
@@ -3227,7 +3263,7 @@ impl Root {
             ""
         };
         format!(
-            "Files: This computer, {server}, {history}{state}.{running_note} Click: show them as tabs where they were last, or hide them. Drag: move them together as one place (an edge, above or below a shown view, a view's middle, or their own windows); drag one tab to move it alone. Right-click: more. Server and This computer can also be docked on opposite sides, or stacked on one side with one toolbar: drag files between them.{note}"
+            "Files: This computer, {server}, {history}{state}.{running_note} Click: show them as tabs where they were last, or hide them. Drag: move them together as one place (an edge or the bottom, above or below a shown view, a view's middle, or their own windows); drag one tab to move it alone. Right-click: more. Server and This computer can also be docked on opposite sides, or stacked on one side with one toolbar: drag files between them.{note}"
         )
     }
 
@@ -3342,7 +3378,9 @@ impl Root {
         let ins = self.rail_insets();
         let (rx0, rx1) = (ins.left, vw - ins.right);
         let (ry0, ry1) = (body.y + ins.top, body.y + body.h - ins.bottom);
-        let in_row_y = y >= ry0 && y < ry1;
+        // The row of the sides and the terminal ends where the bottom dock (and its grip) starts.
+        let row_y1 = ry1 - self.bottom_taken(window);
+        let in_row_y = y >= ry0 && y < row_y1;
         let on_toolbar = match self.rail.edge() {
             Some(Edge::Left) => in_row_y && x < rx0,
             Some(Edge::Right) => in_row_y && x >= rx1,
@@ -3352,6 +3390,18 @@ impl Root {
         };
         if on_toolbar {
             return None;
+        }
+        // The band along the bottom (between the left and right strips) wins over the dock
+        // under it, as the side strips win over their sides.
+        if left_panel::bottom_band_at(x, y, rx0, rx1, ry1) {
+            return Some(Zone::Edge(Side::Bottom));
+        }
+        // In the bottom dock: its places across the whole window width.
+        let bottom_h = self.bottom_drawn_height(window);
+        if bottom_h > 0.0 && y >= ry1 - bottom_h && y < ry1 && x >= 0.0 && x < vw {
+            let fy = (y - (ry1 - bottom_h)) / bottom_h;
+            let fx = if vw > 1.0 { x / vw } else { 0.5 };
+            return self.zone_in_side(Side::Bottom, fx, fy);
         }
         if !in_row_y || x < rx0 || x >= rx1 {
             return Some(Zone::OwnWindow);
@@ -3372,23 +3422,30 @@ impl Root {
         let Some((side, x0, sw)) = side else {
             return Some(Zone::OwnWindow);
         };
-        let (drawn_for, mut cols) = self.zone_bands[usize::from(side == Side::Right)]
-            .borrow()
-            .clone();
+        let frac = if row_y1 - ry0 > 1.0 {
+            (y - ry0) / (row_y1 - ry0)
+        } else {
+            0.5
+        };
+        let fx = if sw > 1.0 { (x - x0) / sw } else { 0.5 };
+        self.zone_in_side(side, fx, frac)
+    }
+
+    /// The zone at `fx` of `side`'s width and `fy` of its height, as its bands were last drawn
+    /// (for the layout it shows now; else an even split of it).
+    fn zone_in_side(&self, side: Side, fx: f32, fy: f32) -> Option<Zone> {
+        let (drawn_for, mut cols) = self.zone_bands[side.index()].borrow().clone();
         let shown = self.panel.sides.get(side);
         // Drawn for another layout of the side (other views, tabs or arrangement): not used.
         let stale = drawn_for != shown;
         if cols.is_empty() || stale {
             // Not drawn yet (or drawn before the side changed): the zones of an even split.
             cols = left_panel::even_columns(shown);
+            if side == Side::Bottom {
+                cols = left_panel::bottom_columns(cols);
+            }
         }
-        let frac = if ry1 - ry0 > 1.0 {
-            (y - ry0) / (ry1 - ry0)
-        } else {
-            0.5
-        };
-        let fx = if sw > 1.0 { (x - x0) / sw } else { 0.5 };
-        match left_panel::zone_in_columns(&cols, fx, frac) {
+        match left_panel::zone_in_columns(&cols, fx, fy) {
             Some(Some(z)) => Some(z),
             // Over a tab row: nothing happens (as for a drop on the row itself).
             Some(None) => None,
@@ -3806,10 +3863,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(state) = self.panel.side_state(side) else {
-            self.zone_bands[usize::from(side == Side::Right)]
-                .borrow_mut()
-                .1
-                .clear();
+            self.zone_bands[side.index()].borrow_mut().1.clear();
             return div().into_any_element();
         };
         let mode = state.mode;
@@ -3851,13 +3905,18 @@ impl Root {
         let (stack_cell, plan_cell) = (self.stack_cell(side).clone(), self.plan_cell(side).clone());
         let (w, h) = match stack_cell.get() {
             Some((_, _, w, h)) => (w, h),
-            None => (self.side_drawn_width(side), {
+            None if side == Side::Bottom => (
+                self.side_drawn_width(side, window),
+                self.bottom_drawn_height(window),
+            ),
+            None => (self.side_drawn_width(side, window), {
                 let ins = self.rail_insets();
                 f32::from(window.viewport_size().height)
                     - crate::ui::tabs::TAB_BAR_HEIGHT
                     - self.toolbar_height()
                     - ins.top
                     - ins.bottom
+                    - self.bottom_drawn_height(window)
             }),
         };
         let full_h = h;
@@ -4021,8 +4080,14 @@ impl Root {
             })
         });
         let cols = left_panel::band_columns(&spans, widths);
+        // Along the bottom the places sit side by side: no stacking quarters there.
+        let cols = if side == Side::Bottom {
+            left_panel::bottom_columns(cols)
+        } else {
+            cols
+        };
         // Kept for an icon let go here from the floating toolbar (`zone_at`).
-        self.zone_bands[usize::from(side == Side::Right)].replace((Some(mode), cols.clone()));
+        self.zone_bands[side.index()].replace((Some(mode), cols.clone()));
         let zones = dragging.then(|| self.zone_overlay(cols, cx));
 
         let mut body = div()
@@ -4035,6 +4100,7 @@ impl Root {
         let (stack_id, stack_drag) = match side {
             Side::Left => ("left-stack", DRAG_LEFT),
             Side::Right => ("right-stack", DRAG_RIGHT),
+            Side::Bottom => ("bottom-stack", DRAG_BOTTOM),
         };
 
         // Two places side by side (not the browser pair, whose one files area lays its two
@@ -4043,6 +4109,7 @@ impl Root {
             let (beside_id, beside_drag) = match side {
                 Side::Left => ("left-beside", DRAG_LEFT_BESIDE),
                 Side::Right => ("right-beside", DRAG_RIGHT_BESIDE),
+                Side::Bottom => ("bottom-beside", DRAG_BOTTOM_BESIDE),
             };
             let mut cells: Vec<gpui::AnyElement> = Vec::with_capacity(2);
             for (k, (slot, rows)) in [(*a, rows_a), (*b, rows_b)].into_iter().enumerate() {
@@ -4051,7 +4118,7 @@ impl Root {
                     let col_w = match plan.columns {
                         Some((fw, _)) if k == 0 => fw,
                         Some((_, sw)) => sw,
-                        None => self.side_drawn_width(side),
+                        None => self.side_drawn_width(side, window),
                     };
                     let files =
                         self.files_view(side, &plan, shown_remote.as_ref(), Vec::new(), col_w, cx);
@@ -4264,7 +4331,7 @@ impl Root {
                     &plan,
                     shown_remote.as_ref(),
                     browser_rows,
-                    self.side_drawn_width(side),
+                    self.side_drawn_width(side, window),
                     cx,
                 );
                 Some(
@@ -4545,8 +4612,9 @@ impl Root {
     }
 
     /// The strips at the window's left and right edges while a rail icon is dragged: a drop
-    /// there docks the view alone on that side. Drawn over the window's body (the caller puts
-    /// them last, so they are above the sides' own zones).
+    /// there docks the view alone on that side. Drawn over the window's body row (the caller puts
+    /// them last, so they are above the sides' own zones). The band along the bottom is
+    /// [`Root::bottom_edge_zone`].
     pub(super) fn dock_edge_zones(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         if self.rail_drag.is_none() || !cx.has_active_drag() {
             return Vec::new();
@@ -4554,40 +4622,100 @@ impl Root {
         const STRIP: f32 = left_panel::EDGE_STRIP;
         // Inside the toolbar when it is attached on that side (the strips are in the same row).
         let ins = self.rail_insets();
-        let state = self.rail_state();
-        let dragged = self.rail_drag;
         Side::BOTH
             .into_iter()
             .map(|side| {
-                let adds = dragged.is_some_and(|d| match d {
-                    Icon::One(v) => left_panel::edge_adds(state, side, v),
-                    Icon::Files => left_panel::files_edge_adds(state, side),
-                });
-                let label = match (side, adds) {
-                    (Side::Left, false) => "Dock left",
-                    (Side::Right, false) => "Dock right",
-                    (Side::Left, true) => "Add to left side",
-                    (Side::Right, true) => "Add to right side",
-                };
                 let band = self
-                    .zone_band(Zone::Edge(side), label.to_string(), cx)
+                    .zone_band(Zone::Edge(side), self.edge_label(side), cx)
                     .absolute()
                     .top_0()
                     .bottom_0()
                     .w(px(STRIP))
                     .occlude();
                 match side {
-                    Side::Left => band.left(px(ins.left)),
                     Side::Right => band.right(px(ins.right)),
+                    _ => band.left(px(ins.left)),
                 }
                 .into_any_element()
             })
             .collect()
     }
 
+    /// The band along the window's bottom edge while a rail icon is dragged ("Dock along the
+    /// bottom", or "Add along the bottom" when the bottom dock shows something the drop is
+    /// added to): over the bottom of the body (the bottom dock when it is drawn), above a toolbar
+    /// attached at the bottom, between the left and right edge strips (they keep the corners;
+    /// `left_panel::bottom_band_at` is the same rule for a drop from another window).
+    pub(super) fn bottom_edge_zone(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.rail_drag.is_none() || !cx.has_active_drag() {
+            return None;
+        }
+        const STRIP: f32 = left_panel::EDGE_STRIP;
+        let ins = self.rail_insets();
+        Some(
+            self.zone_band(Zone::Edge(Side::Bottom), self.edge_label(Side::Bottom), cx)
+                .debug_selector(|| "dock-bottom-band".to_string())
+                .absolute()
+                .left(px(ins.left + STRIP))
+                .right(px(ins.right + STRIP))
+                .bottom(px(ins.bottom))
+                .h(px(STRIP))
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    /// What a drop on the edge strip of `side` says it does: dock there, or add to what is
+    /// there (`left_panel::edge_adds`).
+    fn edge_label(&self, side: Side) -> String {
+        let state = self.rail_state();
+        let adds = self.rail_drag.is_some_and(|d| match d {
+            Icon::One(v) => left_panel::edge_adds(state, side, v),
+            Icon::Files => left_panel::files_edge_adds(state, side),
+        });
+        match (side, adds) {
+            (Side::Left, false) => "Dock left",
+            (Side::Right, false) => "Dock right",
+            (Side::Bottom, false) => "Dock along the bottom",
+            (Side::Left, true) => "Add to left side",
+            (Side::Right, true) => "Add to right side",
+            (Side::Bottom, true) => "Add along the bottom",
+        }
+        .to_string()
+    }
+
+    /// The one transfer strip under This computer and Server side by side (the owner's design,
+    /// step 5): across both lists, This computer's rows and then the Server list's, each row with
+    /// its direction; the strips' own rules (leaving, failed rows, "+N more") are unchanged.
+    /// Drawn only when both lists are (`left_panel::strips_for`), so This computer's strip is
+    /// never also under the Server list (`local_strip_at` is `Local` then) and no transfer shows
+    /// twice. Measured as This computer's strip is: its height is in the plan (`local_extra`),
+    /// so both lists keep their rows above it.
+    fn merged_strip_el(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let local = self.strip_el(Which::Local, cx);
+        let server = self.strip_el(Which::Remote, cx);
+        div()
+            .debug_selector(|| "files-merged-strip".to_string())
+            .relative()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(Self::measure(self.local_strip.clone(), cx.entity()))
+            .child(local)
+            .child(server)
+            .into_any_element()
+    }
+
     /// One browser of the Files view, wrapped so a click into it makes it the side the toolbar
-    /// acts on.
-    fn side_el(&mut self, which: Which, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// acts on. `own_strip`: its transfer strip under it (not when the pair draws one merged
+    /// strip under both, `left_panel::strips_for`).
+    fn side_el(
+        &mut self,
+        which: Which,
+        own_strip: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let (id, inner) = match which {
             Which::Local => ("files-local-side", self.local_body()),
             Which::Remote => ("files-remote-side", self.remote_body(cx)),
@@ -4608,6 +4736,13 @@ impl Root {
         }
         // The running transfers of this list under it (no space when there are none). This
         // computer's is measured: its height goes in the plan (`local_extra`).
+        if !own_strip {
+            return el
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
+                .into_any_element();
+        }
         let mut strip = self.strip_el(which, cx);
         if which == Which::Local {
             strip = div()
@@ -4739,6 +4874,9 @@ impl Root {
             );
         }
         let both_shown = plan.local.is_shown() && plan.remote.is_shown();
+        // The two lists side by side: one strip under the pair across both, with the rows of
+        // either (`left_panel::strips_for`); neither list draws its own.
+        let merged = left_panel::strips_for(plan) == left_panel::StripsAt::Merged;
         // The two browsers in the order of their views: the first one has a fixed size (the
         // split is its share), the second takes the rest.
         let (first, first_part, second, second_part) = if plan.local_first {
@@ -4771,7 +4909,7 @@ impl Root {
             }
         };
         if let Part::Shown(a) = first_part {
-            let el = self.side_el(first, cx);
+            let el = self.side_el(first, !merged, cx);
             let half = div().overflow_hidden().child(with_row(first_row, el));
             area = area.child(match (both_shown, plan.side_by_side) {
                 (true, true) => half.w(px(a)).h_full().flex_none(),
@@ -4831,7 +4969,7 @@ impl Root {
             ));
         }
         if second_part.is_shown() {
-            let el = self.side_el(second, cx);
+            let el = self.side_el(second, !merged, cx);
             area = area.child(
                 div()
                     .flex_1()
@@ -4848,6 +4986,7 @@ impl Root {
             .child(toolbar)
             .children(note)
             .child(area)
+            .children(merged.then(|| self.merged_strip_el(cx)))
             .into_any_element()
     }
 
@@ -4963,7 +5102,7 @@ impl Root {
                 }
                 let toolbar = self.files_toolbar(Which::Local, width, None, cx);
                 // The browser with its transfer strip, as on a side.
-                let el = self.side_el(Which::Local, cx);
+                let el = self.side_el(Which::Local, true, cx);
                 fill(div().flex().flex_col())
                     .child(toolbar)
                     .child(fill(div()).child(el))
@@ -4973,7 +5112,7 @@ impl Root {
                 let shown_remote = self.shown_remote(cx);
                 self.mark_docked_remote(shown_remote.as_ref(), false, cx);
                 let toolbar = self.files_toolbar(Which::Remote, width, shown_remote.as_ref(), cx);
-                let el = self.side_el(Which::Remote, cx);
+                let el = self.side_el(Which::Remote, true, cx);
                 fill(div().flex().flex_col())
                     .child(toolbar)
                     .child(fill(div()).child(el))
