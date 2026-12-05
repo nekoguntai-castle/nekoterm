@@ -7768,7 +7768,10 @@ mod tests {
             let (_, p, _) = plan_with_tabs(&i);
             assert_eq!(p.columns, bare.columns, "{mode:?}");
             assert_eq!(p.column_heights, bare.column_heights, "{mode:?}");
-            assert!(p.column_heights.is_some_and(|(a, b)| a <= full && b <= full));
+            assert!(
+                p.column_heights
+                    .is_some_and(|(a, b)| a <= full && b <= full)
+            );
             if let Part::Shown(h) = p.local {
                 assert!(metrics::rows_in(h - 120.0) >= 4, "local {mode:?}");
             }
