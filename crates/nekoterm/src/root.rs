@@ -478,7 +478,6 @@ pub(crate) enum ModalRole {
     General,
     Settings,
     Sync,
-    Transfers,
     Link,
     X11Trust,
     AgentFwdTrust,
@@ -1221,8 +1220,6 @@ pub struct Root {
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
-    /// The unified Transfers dialog while open, for live refresh notifications.
-    transfers_dialog: Option<gpui::WeakEntity<crate::transfers_view::TransfersDialog>>,
     /// The Transfers view of the left panel while the panel shows it (made on first show,
     /// dropped when it is not shown any more so its refresh ticker stops).
     transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
@@ -1768,7 +1765,6 @@ impl Root {
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
-            transfers_dialog: None,
             transfers_panel: None,
             strips: strip::Strips::new(cx),
             transfers_folded: false,
@@ -7568,9 +7564,6 @@ impl Root {
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
             ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
-            ModalRole::Transfers => {
-                self.transfers_dialog = None;
-            }
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust
@@ -9140,22 +9133,6 @@ impl Root {
         out
     }
 
-    pub(crate) fn set_transfers_dialog(
-        &mut self,
-        dialog: gpui::WeakEntity<crate::transfers_view::TransfersDialog>,
-    ) {
-        self.transfers_dialog = Some(dialog);
-    }
-
-    /// Open the full history window (the History view's "Open history window"); one already
-    /// open stays.
-    pub(crate) fn open_transfers_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modals.iter().any(|m| m.role == ModalRole::Transfers) {
-            return;
-        }
-        self.open_dialog(DialogKind::Transfers, window, cx);
-    }
-
     pub(crate) fn collect_all_live_transfers(
         &self,
         cx: &gpui::App,
@@ -9168,13 +9145,6 @@ impl Root {
     }
 
     pub(crate) fn refresh_transfers_from_other_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(d_weak) = self.transfers_dialog.clone() {
-            cx.defer(move |cx| {
-                if let Some(d) = d_weak.upgrade() {
-                    d.update(cx, |d, cx| d.refresh_live(cx));
-                }
-            });
-        }
         if let Some(panel) = self.transfers_panel.clone() {
             cx.defer(move |cx| panel.update(cx, |p, cx| p.refresh_live(cx)));
         }
@@ -17426,7 +17396,6 @@ mod gpui_tests {
         let about = DialogKind::About;
         let settings = DialogKind::Settings(SettingsSection::Appearance);
         let settings_quick_new = DialogKind::SettingsQuickNew;
-        let transfers = DialogKind::Transfers;
         let drop_upload = DialogKind::DropUpload(crate::drop_upload_dialog::DropUploadSpec {
             host_label: "web-01".into(),
             summary: "notes.txt".into(),
@@ -17465,11 +17434,6 @@ mod gpui_tests {
                 "settings-quick-new",
                 crate::ui::modal::backdrop_dismisses(&settings_quick_new),
                 settings_quick_new,
-            ),
-            (
-                "transfers",
-                crate::ui::modal::backdrop_dismisses(&transfers),
-                transfers,
             ),
             (
                 "drop-upload",

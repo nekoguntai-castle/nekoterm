@@ -31,16 +31,14 @@ pub(crate) struct Strips {
 impl Strips {
     pub fn new(cx: &mut Context<Root>) -> Strips {
         let root = cx.weak_entity();
-        let data = cx.new(|_| StripData::for_root(root.clone()));
+        let data = cx.new(|_| StripData::for_root(root));
         let local = {
-            let (data, root) = (data.clone(), root.clone());
-            cx.new(|cx| TransferStrip::new(data, StripList::Local, root, cx))
+            let data = data.clone();
+            cx.new(|cx| TransferStrip::new(data, StripList::Local, cx))
         };
         let server = {
             let data = data.clone();
-            cx.new(|cx| {
-                TransferStrip::new(data, StripList::Server(ServerShown::default()), root, cx)
-            })
+            cx.new(|cx| TransferStrip::new(data, StripList::Server(ServerShown::default()), cx))
         };
         Strips {
             data,

@@ -1,89 +1,95 @@
-//! Unified Transfers view (`DialogKind::Transfers`, `Action::ToggleTransfers`).
+//! The transfer rows every transfer surface shares: History (the Files place's tab,
+//! `transfers_panel.rs`) and the strips under the docked lists (`transfer_strip_view.rs`).
 //!
 //! Combines live SFTP transfers (across all open panes and docked Files views), live in-band
 //! transfers (ZMODEM, XMODEM, YMODEM, trzsz across all open terminals), and persisted
-//! `transfer_ledger` rows from SQLite into one filterable, deduplicated modal dialog.
+//! `transfer_ledger` rows from SQLite into one deduplicated list, and says which buttons a row
+//! offers. History lists only what does not run any more; what runs is in the strips.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, WeakEntity, Window,
-    div, px,
+    AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, px,
 };
 use nekoterm_core::ssh::sftp::TransferId as SftpTransferId;
 use nekoterm_store::{TransferDirection, TransferLedgerEntry, TransferProtocol, TransferStatus};
 
-use crate::app::AppRequest;
 use crate::files::board::RowState;
 use crate::files::board::SkipKind;
 use crate::files::model::{format_eta, format_rate, format_size};
 use crate::files::{FilesView, LiveSftpSnapshot};
 use crate::inband_ui::LiveInbandSnapshot;
-use crate::root::Root;
-use crate::transfers_data::TransfersData;
 use crate::ui::display::display_text;
-use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
-use crate::ui::palette::{self, Palette, hsla, text_on};
+use crate::ui::palette::{Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
-use crate::ui::widgets::{ButtonKind, button};
 use crate::view::TerminalView;
 
 /// What a ledger row says about a file that was kept because nobody could be asked.
 pub const NO_ANSWER_TEXT: &str = "Nobody answered; the file that was there was kept";
 const REMOVE_LABEL: &str = "\u{00d7}";
-const DIALOG_W: f32 = 600.0;
-const ROW_H: f32 = 58.0;
-const LIST_MIN_H: f32 = 160.0;
-const LIST_MAX_ROWS: usize = 5;
 
+/// Does a row with this status belong in History: everything that does not run or wait any
+/// more (finished, skipped, failed, cancelled, interrupted). Active and paused rows are in the
+/// strips; a ledger row still marked active with no live handle here is another process's.
+pub fn in_history(status: TransferStatus) -> bool {
+    !matches!(status, TransferStatus::Active | TransferStatus::Paused)
+}
+
+/// The chips at the top of History.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransferFilter {
     #[default]
     All,
-    Active,
-    Interrupted,
-    Completed,
+    /// Completed and skipped.
+    Done,
+    /// Failed and cancelled.
     Failed,
+    Interrupted,
 }
 
 impl TransferFilter {
     pub const ALL: &[TransferFilter] = &[
         TransferFilter::All,
-        TransferFilter::Active,
-        TransferFilter::Interrupted,
-        TransferFilter::Completed,
+        TransferFilter::Done,
         TransferFilter::Failed,
+        TransferFilter::Interrupted,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             TransferFilter::All => "All",
-            TransferFilter::Active => "Active",
-            TransferFilter::Interrupted => "Interrupted",
-            TransferFilter::Completed => "Completed",
+            TransferFilter::Done => "Done",
             TransferFilter::Failed => "Failed",
+            TransferFilter::Interrupted => "Interrupted",
         }
     }
 
-    pub fn matches(self, status: TransferStatus) -> bool {
+    /// What History says when this chip finds nothing.
+    pub fn empty_text(self) -> &'static str {
         match self {
-            TransferFilter::All => true,
-            TransferFilter::Active => {
-                matches!(status, TransferStatus::Active | TransferStatus::Paused)
-            }
-            TransferFilter::Interrupted => status == TransferStatus::Interrupted,
-            TransferFilter::Completed => {
-                matches!(status, TransferStatus::Completed | TransferStatus::Skipped)
-            }
-            TransferFilter::Failed => {
-                matches!(status, TransferStatus::Failed | TransferStatus::Cancelled)
-            }
+            TransferFilter::All => "No finished transfers yet.",
+            TransferFilter::Done => "No completed transfers.",
+            TransferFilter::Failed => "No failed or cancelled transfers.",
+            TransferFilter::Interrupted => "No interrupted transfers to resume.",
         }
+    }
+
+    /// Only History's rows match (never one that runs).
+    pub fn matches(self, status: TransferStatus) -> bool {
+        in_history(status)
+            && match self {
+                TransferFilter::All => true,
+                TransferFilter::Done => {
+                    matches!(status, TransferStatus::Completed | TransferStatus::Skipped)
+                }
+                TransferFilter::Failed => {
+                    matches!(status, TransferStatus::Failed | TransferStatus::Cancelled)
+                }
+                TransferFilter::Interrupted => status == TransferStatus::Interrupted,
+            }
     }
 }
 
@@ -106,7 +112,7 @@ pub enum LiveSource {
     },
 }
 
-/// One row displayed in the unified Transfers view (either live or persisted from SQLite).
+/// One row displayed in History or a strip (either live or persisted from SQLite).
 #[derive(Clone)]
 pub struct UnifiedTransferRow {
     pub id: String,
@@ -180,11 +186,12 @@ pub struct TransferSummary {
 }
 
 impl TransferSummary {
-    /// The short line of the panel view: what runs and what waits to be resumed.
+    /// The short line under History's title: what runs (it is not listed here: it is in the
+    /// strips under the file lists) and what waits to be resumed.
     pub fn panel_text(self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.running > 0 {
-            parts.push(format!("{} running", self.running));
+            parts.push(format!("{} running, under the file lists", self.running));
         }
         if self.interrupted > 0 {
             parts.push(format!("{} interrupted", self.interrupted));
@@ -197,13 +204,6 @@ impl TransferSummary {
             };
         }
         parts.join(" \u{00b7} ")
-    }
-
-    pub fn format_summary(self) -> String {
-        format!(
-            "{} active \u{00b7} {} interrupted \u{00b7} {} history",
-            self.active, self.interrupted, self.history
-        )
     }
 }
 
@@ -362,16 +362,6 @@ pub fn merge_unified_rows(
     out
 }
 
-pub fn filter_unified_rows(
-    rows: &[UnifiedTransferRow],
-    filter: TransferFilter,
-) -> Vec<UnifiedTransferRow> {
-    rows.iter()
-        .filter(|r| filter.matches(r.status))
-        .cloned()
-        .collect()
-}
-
 /// Does a row count as running? It has a live handle in this process (any window) and is active
 /// or paused. The rail's badge counts the same thing.
 pub fn is_running(live: bool, status: TransferStatus) -> bool {
@@ -482,7 +472,7 @@ pub fn has_clearable(rows: &[UnifiedTransferRow]) -> bool {
     })
 }
 
-/// What a button on a transfer row does. The dialog and the panel view offer the same ones.
+/// What a button on a transfer row does. History and the strips offer the same ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowAction {
     Pause,
@@ -655,52 +645,82 @@ pub fn without_resume_when_pending(actions: Vec<RowAction>, pending: bool) -> Ve
         .collect()
 }
 
-/// Most live rows and most recent rows the panel view draws (the window lists them all).
-pub const PANEL_LIVE_MAX: usize = 50;
-pub const PANEL_RECENT_MAX: usize = 15;
+/// How many History rows are drawn at first, and how many more each "Show more" adds. The
+/// ledger keeps up to `MAX_LEDGER_ENTRIES`; all of them can be reached this way.
+pub const HISTORY_PAGE: usize = 50;
 
-/// One line of the panel view's list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelItem {
-    /// A section title with the size of the whole section.
-    Header { title: &'static str, count: usize },
-    /// The row at this index of the merged list.
-    Row(usize),
-    /// This many rows of the section above are not drawn.
-    More(usize),
+/// How many of History's rows each chip finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryCounts {
+    pub all: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub interrupted: usize,
 }
 
-/// The panel view's lines for the merged `rows`: what runs or is paused first, then the rest
-/// (interrupted ones, then the finished), each section capped and an empty one left out.
-pub fn panel_items(rows: &[UnifiedTransferRow]) -> Vec<PanelItem> {
-    let (running, recent): (Vec<usize>, Vec<usize>) = (0..rows.len()).partition(|&i| {
-        matches!(
-            rows[i].status,
-            TransferStatus::Active | TransferStatus::Paused
-        )
-    });
-    let mut out = Vec::new();
-    for (title, idxs, max) in [
-        ("Running", running, PANEL_LIVE_MAX),
-        ("Recent", recent, PANEL_RECENT_MAX),
-    ] {
-        if idxs.is_empty() {
-            continue;
-        }
-        out.push(PanelItem::Header {
-            title,
-            count: idxs.len(),
-        });
-        out.extend(idxs.iter().take(max).map(|&i| PanelItem::Row(i)));
-        if idxs.len() > max {
-            out.push(PanelItem::More(idxs.len() - max));
+impl HistoryCounts {
+    pub fn of(self, f: TransferFilter) -> usize {
+        match f {
+            TransferFilter::All => self.all,
+            TransferFilter::Done => self.done,
+            TransferFilter::Failed => self.failed,
+            TransferFilter::Interrupted => self.interrupted,
         }
     }
-    out
+
+    /// The chips worth drawing: none when the rows are all of one kind (the chips would only
+    /// repeat the list), else All, the kinds that have rows, and the selected one.
+    pub fn chips(self, selected: TransferFilter) -> Vec<TransferFilter> {
+        let kinds = [
+            TransferFilter::Done,
+            TransferFilter::Failed,
+            TransferFilter::Interrupted,
+        ];
+        let non_empty = kinds.iter().filter(|f| self.of(**f) > 0).count();
+        if non_empty < 2 && selected == TransferFilter::All {
+            return Vec::new();
+        }
+        TransferFilter::ALL
+            .iter()
+            .copied()
+            .filter(|f| *f == TransferFilter::All || *f == selected || self.of(*f) > 0)
+            .collect()
+    }
+}
+
+pub fn history_counts(rows: &[UnifiedTransferRow]) -> HistoryCounts {
+    let mut c = HistoryCounts::default();
+    for r in rows {
+        for f in TransferFilter::ALL {
+            if f.matches(r.status) {
+                match f {
+                    TransferFilter::All => c.all += 1,
+                    TransferFilter::Done => c.done += 1,
+                    TransferFilter::Failed => c.failed += 1,
+                    TransferFilter::Interrupted => c.interrupted += 1,
+                }
+            }
+        }
+    }
+    c
+}
+
+/// History's list for the merged `rows`: the indexes of the rows `filter` finds (never one
+/// that runs), at most `limit` of them, and how many more there are.
+pub fn history_list(
+    rows: &[UnifiedTransferRow],
+    filter: TransferFilter,
+    limit: usize,
+) -> (Vec<usize>, usize) {
+    let all: Vec<usize> = (0..rows.len())
+        .filter(|&i| filter.matches(rows[i].status))
+        .collect();
+    let more = all.len().saturating_sub(limit);
+    (all.into_iter().take(limit).collect(), more)
 }
 
 pub fn more_text(n: usize) -> String {
-    format!("{n} more in the History window")
+    format!("Show {} more", n.min(HISTORY_PAGE))
 }
 
 /// The count on the rail's Files icon (History is its tab): a number while something runs,
@@ -788,232 +808,6 @@ pub fn status_color(status: TransferStatus, p: &Palette) -> nekoterm_store::Colo
     }
 }
 
-fn list_height(n: usize) -> f32 {
-    let rows = n.clamp(1, LIST_MAX_ROWS) as f32;
-    (rows * ROW_H + 4.0).max(LIST_MIN_H)
-}
-
-pub struct TransfersDialog {
-    filter: TransferFilter,
-    data: Entity<TransfersData>,
-    filtered: Vec<UnifiedTransferRow>,
-    list: UniformListScrollHandle,
-    focus: FocusHandle,
-    _data_sub: Subscription,
-}
-
-impl EventEmitter<AppRequest> for TransfersDialog {}
-
-impl Focusable for TransfersDialog {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl TransfersDialog {
-    pub fn new(
-        root: WeakEntity<Root>,
-        initial_live: Vec<UnifiedTransferRow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus);
-        let data = cx.new(|cx| TransfersData::new(root, initial_live, cx));
-        let sub = cx.observe(&data, |this, _data, cx| {
-            this.recompute(cx);
-            cx.notify();
-        });
-        let mut dialog = Self {
-            filter: TransferFilter::All,
-            data,
-            filtered: Vec::new(),
-            list: UniformListScrollHandle::new(),
-            focus,
-            _data_sub: sub,
-        };
-        dialog.recompute(cx);
-        dialog
-    }
-
-    pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
-        self.data.update(cx, |d, cx| d.refresh_live(cx));
-    }
-
-    fn set_filter(&mut self, filter: TransferFilter, cx: &mut Context<Self>) {
-        if self.filter != filter {
-            self.filter = filter;
-            self.recompute(cx);
-            cx.notify();
-        }
-    }
-
-    fn recompute(&mut self, cx: &Context<Self>) {
-        self.filtered = filter_unified_rows(&self.data.read(cx).merged, self.filter);
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ModalKey::Cancel) = dialog_key(ev, window, cx) {
-            cx.stop_propagation();
-            cx.emit(AppRequest::CloseDialog);
-        }
-    }
-
-    fn render_row(
-        &self,
-        _idx: usize,
-        row: &UnifiedTransferRow,
-        p: &Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let proto_bg = match row.protocol {
-            TransferProtocol::Sftp => p.accent,
-            _ => p.hover,
-        };
-        let proto_fg = match row.protocol {
-            TransferProtocol::Sftp => text_on(p.accent),
-            _ => p.text,
-        };
-        let status_color = status_color(row.status, p);
-
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .flex_none();
-        let offered = self.data.read(cx).actions_of(row);
-        for action in offered {
-            let row = row.clone();
-            actions = actions.child(small_btn(
-                ("tr-action", action_key(&row.id, action)),
-                action.label(),
-                action.is_primary(),
-                p,
-                cx.listener(move |this, _e, window, cx| {
-                    this.data
-                        .update(cx, |d, cx| d.perform(action, &row, window, cx));
-                }),
-            ));
-        }
-
-        let mut top = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full();
-
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_1()
-            .min_w_0();
-
-        left = left
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .bg(hsla(proto_bg))
-                    .text_color(hsla(proto_fg))
-                    .text_size(px(10.0))
-                    .child(row.protocol.badge()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(hsla(status_color))
-                    .text_size(px(12.0))
-                    .child(row.direction.arrow()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(hsla(p.text))
-                    .text_size(px(12.0))
-                    .child(row.name.clone()),
-            );
-
-        if !row.host_label.is_empty() {
-            left = left.child(
-                div()
-                    .flex_none()
-                    .max_w(px(140.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(hsla(p.text_dim))
-                    .text_size(px(11.0))
-                    .child(row.host_label.clone()),
-            );
-        }
-
-        top = top.child(left).child(actions);
-
-        let mut bottom = div().flex().flex_col().gap(px(3.0)).w_full();
-
-        if matches!(
-            row.status,
-            TransferStatus::Active | TransferStatus::Paused | TransferStatus::Interrupted
-        ) && let Some(frac) = progress_fraction(row)
-        {
-            bottom = bottom.child(
-                div()
-                    .w_full()
-                    .h(px(4.0))
-                    .rounded(px(2.0))
-                    .bg(hsla(p.border))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(frac))
-                            .bg(hsla(status_color)),
-                    ),
-            );
-        }
-
-        bottom = bottom.child(
-            div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(11.0))
-                .text_color(if row.status == TransferStatus::Failed {
-                    hsla(p.danger)
-                } else {
-                    hsla(p.text_dim)
-                })
-                .child(detail_line(row)),
-        );
-
-        div()
-            .w_full()
-            .h(px(ROW_H))
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(top)
-            .child(bottom)
-            .into_any_element()
-    }
-}
-
 pub(crate) fn small_btn(
     id: (&'static str, u64),
     label: &'static str,
@@ -1043,182 +837,6 @@ pub(crate) fn small_btn(
         .on_click(on_click)
         .child(label)
         .into_any_element()
-}
-
-impl Render for TransfersDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette::current(cx);
-        let (summary, loading) = {
-            let d = self.data.read(cx);
-            (d.summary, d.loading)
-        };
-
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .flex_none();
-        for &f in TransferFilter::ALL {
-            let selected = self.filter == f;
-            let (bg, fg) = if selected {
-                (p.accent, text_on(p.accent))
-            } else {
-                (p.panel, p.text_dim)
-            };
-            let label = match f {
-                TransferFilter::Active if summary.active > 0 => {
-                    format!("Active ({})", summary.active)
-                }
-                TransferFilter::Interrupted if summary.interrupted > 0 => {
-                    format!("Interrupted ({})", summary.interrupted)
-                }
-                _ => f.label().to_string(),
-            };
-            let hover_bg = p.hover;
-            tabs = tabs.child(
-                div()
-                    .id(("transfers-filter", f as usize))
-                    .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(hsla(bg))
-                    .hover(move |s| if selected { s } else { s.bg(hsla(hover_bg)) })
-                    .text_color(hsla(fg))
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.set_filter(f, cx);
-                    }))
-                    .child(label),
-            );
-        }
-
-        let list_area: AnyElement = if loading && self.filtered.is_empty() {
-            div()
-                .h(px(LIST_MIN_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(hsla(p.text_dim))
-                .text_size(px(12.0))
-                .child("Loading transfers...")
-                .into_any_element()
-        } else if self.filtered.is_empty() {
-            let empty_msg = match self.filter {
-                TransferFilter::All => "No file transfers yet.",
-                TransferFilter::Active => "No active transfers.",
-                TransferFilter::Interrupted => "No interrupted transfers to resume.",
-                TransferFilter::Completed => "No completed transfers.",
-                TransferFilter::Failed => "No failed or cancelled transfers.",
-            };
-            div()
-                .h(px(LIST_MIN_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(hsla(p.text_dim))
-                .text_size(px(12.0))
-                .child(empty_msg)
-                .into_any_element()
-        } else {
-            let count = self.filtered.len();
-            let h = list_height(count);
-            let list = virtual_list(
-                "transfers-list",
-                count,
-                &self.list,
-                &p,
-                cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
-                    let p = palette::current(cx);
-                    range
-                        .filter_map(|i| {
-                            this.filtered
-                                .get(i)
-                                .map(|row| this.render_row(i, row, &p, cx))
-                        })
-                        .collect()
-                }),
-            );
-            div()
-                .h(px(h))
-                .min_h(px(LIST_MIN_H))
-                .w_full()
-                .border_1()
-                .border_color(hsla(p.border))
-                .rounded(px(6.0))
-                .bg(hsla(p.panel))
-                .overflow_hidden()
-                .child(list)
-                .into_any_element()
-        };
-
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .w_full()
-            .min_h_0()
-            .child(tabs)
-            .child(list_area)
-            .into_any_element();
-
-        let has_finished = self.data.read(cx).has_clearable();
-        let footer = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .debug_selector(|| "transfers-summary".to_string())
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child(summary.format_summary()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(button(
-                        "transfers-clear-finished",
-                        "Clear finished",
-                        ButtonKind::Secondary,
-                        has_finished,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.data.update(cx, |d, cx| d.clear_finished(cx))
-                        }),
-                    ))
-                    .child(button(
-                        "transfers-close",
-                        "Close",
-                        ButtonKind::Primary,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-                    )),
-            )
-            .into_any_element();
-
-        div()
-            .id("transfers-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "History",
-                DIALOG_W,
-                body,
-                Some(footer),
-            ))
-    }
 }
 
 #[cfg(test)]
@@ -1365,10 +983,6 @@ mod tests {
                 history: 2,
             }
         );
-        assert_eq!(
-            summary.format_summary(),
-            "2 active \u{00b7} 1 interrupted \u{00b7} 2 history"
-        );
     }
 
     #[test]
@@ -1429,17 +1043,120 @@ mod tests {
             ],
         );
 
-        assert_eq!(filter_unified_rows(&rows, TransferFilter::All).len(), 7);
-        assert_eq!(filter_unified_rows(&rows, TransferFilter::Active).len(), 3);
+        let ids = |f| {
+            history_list(&rows, f, usize::MAX)
+                .0
+                .into_iter()
+                .map(|i| rows[i].id.as_str())
+                .collect::<Vec<_>>()
+        };
+        // History never lists what runs or is paused: those are in the strips.
         assert_eq!(
-            filter_unified_rows(&rows, TransferFilter::Interrupted).len(),
-            1
+            ids(TransferFilter::All),
+            ["sftp:int", "ym:can", "xm:err", "zm:ok"]
         );
+        assert_eq!(ids(TransferFilter::Interrupted), ["sftp:int"]);
+        assert_eq!(ids(TransferFilter::Done), ["zm:ok"]);
+        assert_eq!(ids(TransferFilter::Failed), ["ym:can", "xm:err"]);
         assert_eq!(
-            filter_unified_rows(&rows, TransferFilter::Completed).len(),
-            1
+            history_counts(&rows),
+            HistoryCounts {
+                all: 4,
+                done: 1,
+                failed: 2,
+                interrupted: 1,
+            }
         );
-        assert_eq!(filter_unified_rows(&rows, TransferFilter::Failed).len(), 2);
+    }
+
+    /// A running row is not in History; the same row is, once it has finished (or failed, or
+    /// was cut off), and a paused one only when it no longer has a live handle and was marked
+    /// interrupted.
+    #[test]
+    fn a_running_row_appears_in_history_once_it_finishes() {
+        let mut r = row_of("x", TransferStatus::Active, 1);
+        let listed = |r: &UnifiedTransferRow| {
+            !history_list(std::slice::from_ref(r), TransferFilter::All, 10)
+                .0
+                .is_empty()
+        };
+        assert!(!listed(&r));
+        r.status = TransferStatus::Paused;
+        assert!(!listed(&r));
+        for st in [
+            TransferStatus::Completed,
+            TransferStatus::Skipped,
+            TransferStatus::Failed,
+            TransferStatus::Cancelled,
+            TransferStatus::Interrupted,
+        ] {
+            r.status = st;
+            assert!(listed(&r), "{st:?}");
+        }
+        // No chip finds a running row either.
+        for f in TransferFilter::ALL {
+            assert!(!f.matches(TransferStatus::Active), "{f:?}");
+            assert!(!f.matches(TransferStatus::Paused), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn history_draws_a_page_and_says_how_many_more() {
+        let rows: Vec<UnifiedTransferRow> = (0..HISTORY_PAGE * 2 + 7)
+            .map(|i| row_of(&format!("d{i}"), TransferStatus::Completed, i as i64))
+            .collect();
+        let (shown, more) = history_list(&rows, TransferFilter::All, HISTORY_PAGE);
+        assert_eq!((shown.len(), more), (HISTORY_PAGE, HISTORY_PAGE + 7));
+        assert_eq!(more_text(more), format!("Show {HISTORY_PAGE} more"));
+        let (shown, more) = history_list(&rows, TransferFilter::All, HISTORY_PAGE * 2);
+        assert_eq!((shown.len(), more), (HISTORY_PAGE * 2, 7));
+        assert_eq!(more_text(more), "Show 7 more");
+        let (shown, more) = history_list(&rows, TransferFilter::All, HISTORY_PAGE * 3);
+        assert_eq!((shown.len(), more), (rows.len(), 0));
+        // A chip that finds nothing.
+        assert_eq!(
+            history_list(&rows, TransferFilter::Failed, HISTORY_PAGE),
+            (vec![], 0)
+        );
+    }
+
+    #[test]
+    fn chips_show_only_when_history_holds_more_than_one_kind() {
+        let one_kind = HistoryCounts {
+            all: 3,
+            done: 3,
+            failed: 0,
+            interrupted: 0,
+        };
+        assert!(one_kind.chips(TransferFilter::All).is_empty());
+        // A chip that is selected stays (its rows were cleared under it).
+        assert_eq!(
+            one_kind.chips(TransferFilter::Failed),
+            [
+                TransferFilter::All,
+                TransferFilter::Done,
+                TransferFilter::Failed
+            ]
+        );
+        let mixed = HistoryCounts {
+            all: 4,
+            done: 3,
+            failed: 0,
+            interrupted: 1,
+        };
+        assert_eq!(
+            mixed.chips(TransferFilter::All),
+            [
+                TransferFilter::All,
+                TransferFilter::Done,
+                TransferFilter::Interrupted
+            ]
+        );
+        assert!(
+            HistoryCounts::default()
+                .chips(TransferFilter::All)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1477,9 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_line_and_modal_dimensions_fit_640x480() {
-        const { assert!(DIALOG_W <= 640.0) };
-        assert!(list_height(100) <= 320.0);
+    fn detail_line_names_the_state_progress_and_error() {
         let mut r = live_row("a", TransferProtocol::Sftp, TransferStatus::Active, 500, 1);
         let line = detail_line(&r);
         assert!(line.contains("Active"));
@@ -1518,70 +1233,6 @@ mod tests {
 
     fn row_of(id: &str, status: TransferStatus, updated_at: i64) -> UnifiedTransferRow {
         live_row(id, TransferProtocol::Sftp, status, 100, updated_at)
-    }
-
-    fn header(title: &'static str, count: usize) -> PanelItem {
-        PanelItem::Header { title, count }
-    }
-
-    #[test]
-    fn panel_lists_running_first_then_recent_with_counts() {
-        let rows = vec![
-            row_of("done1", TransferStatus::Completed, 5),
-            row_of("run1", TransferStatus::Active, 9),
-            row_of("int1", TransferStatus::Interrupted, 4),
-            row_of("pause1", TransferStatus::Paused, 8),
-            row_of("fail1", TransferStatus::Failed, 3),
-        ];
-        assert_eq!(
-            panel_items(&rows),
-            vec![
-                header("Running", 2),
-                PanelItem::Row(1),
-                PanelItem::Row(3),
-                header("Recent", 3),
-                PanelItem::Row(0),
-                PanelItem::Row(2),
-                PanelItem::Row(4),
-            ]
-        );
-    }
-
-    #[test]
-    fn panel_has_no_header_for_an_empty_group_and_nothing_when_empty() {
-        assert!(panel_items(&[]).is_empty());
-        let only_done = vec![row_of("d", TransferStatus::Completed, 1)];
-        assert_eq!(
-            panel_items(&only_done),
-            vec![header("Recent", 1), PanelItem::Row(0)]
-        );
-        let only_run = vec![row_of("r", TransferStatus::Active, 1)];
-        assert_eq!(
-            panel_items(&only_run),
-            vec![header("Running", 1), PanelItem::Row(0)]
-        );
-    }
-
-    #[test]
-    fn panel_caps_each_group_and_says_how_many_are_left() {
-        let mut rows: Vec<UnifiedTransferRow> = (0..PANEL_RECENT_MAX + 4)
-            .map(|i| row_of(&format!("d{i}"), TransferStatus::Completed, i as i64))
-            .collect();
-        rows.extend(
-            (0..PANEL_LIVE_MAX + 2).map(|i| row_of(&format!("r{i}"), TransferStatus::Active, 1)),
-        );
-        let items = panel_items(&rows);
-        let shown = items
-            .iter()
-            .filter(|i| matches!(i, PanelItem::Row(_)))
-            .count();
-        assert_eq!(shown, PANEL_LIVE_MAX + PANEL_RECENT_MAX);
-        assert!(items.contains(&PanelItem::More(2)));
-        assert!(items.contains(&PanelItem::More(4)));
-        // The header counts are of the whole group, not of what is drawn.
-        assert!(items.contains(&header("Running", PANEL_LIVE_MAX + 2)));
-        assert_eq!(more_text(4), "4 more in the History window");
-        assert_eq!(more_text(1), "1 more in the History window");
     }
 
     #[test]
@@ -1776,8 +1427,11 @@ mod tests {
         };
         assert_eq!(s(0, 0, 0).panel_text(), "No transfers yet");
         assert_eq!(s(0, 0, 4).panel_text(), "Nothing running");
-        assert_eq!(s(2, 0, 4).panel_text(), "2 running");
-        assert_eq!(s(1, 3, 0).panel_text(), "1 running \u{00b7} 3 interrupted");
+        assert_eq!(s(2, 0, 4).panel_text(), "2 running, under the file lists");
+        assert_eq!(
+            s(1, 3, 0).panel_text(),
+            "1 running, under the file lists \u{00b7} 3 interrupted"
+        );
     }
 
     #[test]
@@ -1843,15 +1497,15 @@ mod tests {
     }
 
     /// A skipped transfer is its own finished outcome: it is history (not active), it can be
-    /// cleared, the Completed filter finds it, and its row says "Skipped", not a success.
+    /// cleared, the Done chip finds it, and its row says "Skipped", not a success.
     #[test]
     fn a_skipped_transfer_is_finished_history_that_says_skipped() {
         let rows = vec![row_of("s", TransferStatus::Skipped, 1)];
         let s = summarize_rows(&rows);
         assert_eq!((s.active, s.history), (0, 1));
         assert!(has_clearable(&rows));
-        assert!(TransferFilter::Completed.matches(TransferStatus::Skipped));
-        assert!(!TransferFilter::Active.matches(TransferStatus::Skipped));
+        assert!(TransferFilter::Done.matches(TransferStatus::Skipped));
+        assert!(!TransferFilter::Failed.matches(TransferStatus::Skipped));
         assert!(can_remove_persisted_row(TransferStatus::Skipped));
         assert_eq!(TransferStatus::Skipped.label(), "Skipped");
         assert!(TransferStatus::Skipped.is_terminal());
